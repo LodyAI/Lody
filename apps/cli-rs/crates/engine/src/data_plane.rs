@@ -1,3 +1,6 @@
+use crate::acp_capabilities::{
+    assess_acp_capability_overwrite, is_usable_observed_model_config_options_summary,
+};
 use crate::hub::{
     LoroEngineHub, flock_key, flock_key_strings, map_v2_err, value_to_wire, wire_to_value,
 };
@@ -7,13 +10,13 @@ use flock::{
     ChangeReport, ExportBundle, Flock, FormatConfig, Hlc, VersionVector as FlockVersionVector,
 };
 use lody_ports::{
-    AcpConfigOptionSummary, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
-    DataPlaneSyncResult, LocalMachineRegistration, LoroSessionDocMutation, PortError,
-    PortErrorKind, PortResult, RemoteRoomConnectionSyncStatus, RoostExportFramesBatch,
-    RoostImportFramesOutcome, SessionDocReadSnapshot, WireChunkExportOutcome,
-    WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
-    WorkspaceBundleImportPlanResult, WorkspaceCatalogBaselineStatus, WorkspaceId,
-    WorkspaceSecurityMode, encode_uri_component,
+    AcpCapabilityWriteContext, AcpCapabilityWriteOutcome, AcpConfigOptionSummary, DataPlaneDelta,
+    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
+    LocalMachineRegistration, LoroSessionDocMutation, PortError, PortErrorKind, PortResult,
+    RemoteRoomConnectionSyncStatus, RoostExportFramesBatch, RoostImportFramesOutcome,
+    SessionDocReadSnapshot, WireChunkExportOutcome, WorkspaceBundleApplyRoomRequest,
+    WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest, WorkspaceBundleImportPlanResult,
+    WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
@@ -222,18 +225,18 @@ impl LoroEngineHub {
         Ok((room_tx_id, rows))
     }
 
-    fn update_acp_rows(
+    fn update_acp_rows<T>(
         &self,
         workspace_id: &WorkspaceId,
         room: &RoomKey,
-        plan: impl Fn() -> PortResult<(TxId, Vec<FlockOp>)>,
-    ) -> PortResult<()> {
+        plan: impl Fn() -> PortResult<(TxId, Vec<FlockOp>, T)>,
+    ) -> PortResult<T> {
         self.ensure_room(workspace_id, room, BTreeMap::new())?;
         let mut retries = 3;
         loop {
-            let (room_tx_id, ops) = plan()?;
+            let (room_tx_id, ops, outcome) = plan()?;
             if ops.is_empty() {
-                return Ok(());
+                return Ok(outcome);
             }
             match self.execute(ClientRequest::FlockBatch {
                 namespace: workspace_id.0.clone(),
@@ -244,7 +247,7 @@ impl LoroEngineHub {
                 }),
                 writer: None,
             }) {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(outcome),
                 Err(err) if err.kind == PortErrorKind::Conflict && retries > 0 => retries -= 1,
                 Err(err) => return Err(err),
             }
@@ -1918,7 +1921,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
         machine_id: &str,
         config_id: &str,
         entry: &Value,
-    ) -> PortResult<()> {
+        context: AcpCapabilityWriteContext,
+    ) -> PortResult<AcpCapabilityWriteOutcome> {
         if !entry.is_object() {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
@@ -1929,15 +1933,44 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.update_acp_rows(workspace_id, &room, || {
             let (tx, previous) = self.read_acp_capability_row(workspace_id, &room, config_id)?;
             let mut next = entry.clone();
-            if let Some(previous) = previous
+            if let Some(previous) = previous.as_ref()
                 && next.get("authMethods").is_none()
                 && previous.get("sourceVersion") == next.get("sourceVersion")
                 && let Some(methods) = previous.get("authMethods").filter(|value| value.is_array())
             {
                 next["authMethods"] = methods.clone();
             }
+            if let Err(reason) = assess_acp_capability_overwrite(
+                previous.as_ref(),
+                &next,
+                context.launch_inputs_changed,
+            ) {
+                lody_telemetry::tracing::warn!(
+                    config_id = config_id,
+                    reason = reason,
+                    "rejected degraded ACP capability write; keeping the previous entry"
+                );
+                return Ok((
+                    tx,
+                    Vec::new(),
+                    AcpCapabilityWriteOutcome::Rejected {
+                        reason: reason.to_string(),
+                    },
+                ));
+            }
+            if previous.as_ref() == Some(&next) {
+                return Ok((
+                    tx,
+                    Vec::new(),
+                    AcpCapabilityWriteOutcome::Accepted { changed: false },
+                ));
+            }
             let op = acp_flock_put(&[ACP_CAPABILITY, config_id], &next)?;
-            Ok((tx, vec![op]))
+            Ok((
+                tx,
+                vec![op],
+                AcpCapabilityWriteOutcome::Accepted { changed: true },
+            ))
         })
     }
 
@@ -1994,7 +2027,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
             }
             next["authMethods"] = auth_methods.clone();
             let op = acp_flock_put(&[ACP_CAPABILITY, config_id], &next)?;
-            Ok((tx, vec![op]))
+            Ok((tx, vec![op], ()))
         })
     }
 
@@ -2009,26 +2042,36 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let per_model = per_model
             .iter()
             .filter(|(id, _)| !id.trim().is_empty())
-            .map(|(id, value)| {
-                let mut options: Vec<AcpConfigOptionSummary> =
-                    serde_json::from_value(value.clone()).map_err(|err| {
-                        PortError::new(PortErrorKind::InvalidInput, err.to_string())
-                    })?;
-                if options.iter().any(|option| {
-                    !matches!(option.option_type.as_str(), "select" | "boolean")
-                        || !(option.current_value.is_string() || option.current_value.is_boolean())
-                }) {
-                    return Err(PortError::new(
-                        PortErrorKind::InvalidInput,
-                        "unsupported ACP config option",
-                    ));
-                }
-                options.retain(|option| {
-                    !(option.category.as_deref() == Some("model") && option.option_type == "select")
-                });
-                Ok((id.clone(), options))
-            })
-            .collect::<PortResult<BTreeMap<_, _>>>()?;
+            .map(
+                |(id, value)| -> PortResult<Option<(String, Vec<AcpConfigOptionSummary>)>> {
+                    let mut options: Vec<AcpConfigOptionSummary> =
+                        serde_json::from_value(value.clone()).map_err(|err| {
+                            PortError::new(PortErrorKind::InvalidInput, err.to_string())
+                        })?;
+                    if options.iter().any(|option| {
+                        !matches!(option.option_type.as_str(), "select" | "boolean")
+                            || !(option.current_value.is_string()
+                                || option.current_value.is_boolean())
+                    }) {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "unsupported ACP config option",
+                        ));
+                    }
+                    if !is_usable_observed_model_config_options_summary(&options, false) {
+                        return Ok(None);
+                    }
+                    options.retain(|option| {
+                        !(option.category.as_deref() == Some("model")
+                            && option.option_type == "select")
+                    });
+                    Ok(Some((id.clone(), options)))
+                },
+            )
+            .collect::<PortResult<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect::<BTreeMap<_, _>>();
         if per_model.is_empty() {
             return Ok(());
         }
@@ -2040,7 +2083,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 self.read_acp_rows(workspace_id, &room, &[ACP_OPTION_SHAPE, config_id])?;
             let ops =
                 plan_acp_option_writes(config_id, source_version, &per_model, pointers, shapes)?;
-            Ok((tx, ops))
+            Ok((tx, ops, ()))
         })
     }
 

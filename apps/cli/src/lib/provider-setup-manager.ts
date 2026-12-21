@@ -7,8 +7,8 @@ import {
   findBuiltinAgentOptOutToRetract,
   getMachineFlockProviderSetupCancellations,
   getServerNow,
+  getAcpCapabilityDegradationReason,
   hasBuiltinRuntimeOverrideValues,
-  hasEmptyModelSelectOption,
   isManagedBuiltinAgentType,
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
@@ -282,7 +282,11 @@ export class ProviderSetupManager {
         force: true,
       });
       if (response.success) {
-        if (hasEmptyModelSelectOption(response.capability?.configOptions)) {
+        if (
+          getAcpCapabilityDegradationReason(response.capability, {
+            runtimeOverrides: verifying.config.runtimeOverrides,
+          }) !== undefined
+        ) {
           // The agent answered but its model catalog is empty: the provider is
           // degraded, not verified. Do not publish it as a working config — a
           // later setup attempt can verify again once the catalog heals.

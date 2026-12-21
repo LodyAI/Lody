@@ -76,12 +76,12 @@ describe('MachineDocument ACP capabilities', () => {
         options: values.map((value) => ({ value, name: value })),
       }));
     const commands = [{ name: 'help', description: 'Synthetic command catalog '.repeat(1000) }];
-    const write = (
+    const write = async (
       configOptions: AcpConfigOptionSummary[],
       sourceVersion = 'runtime-1',
       goalActions?: SessionGoalAction[]
-    ) =>
-      document.updateAcpCapabilities(
+    ) => {
+      const result = await document.updateAcpCapabilities(
         configId,
         'registry',
         'example',
@@ -95,6 +95,9 @@ describe('MachineDocument ACP capabilities', () => {
         false,
         goalActions
       );
+      if (result.kind !== 'accepted') throw new Error(`unexpected ${result.reason}`);
+      return result.entry;
+    };
     const defaults = selections('a', 'normal', 'low');
     await write(defaults);
     // Record both model declarations first; new observations are legitimate writes.
@@ -237,8 +240,8 @@ describe('MachineDocument ACP capabilities', () => {
       'workspace-1' as WorkspaceId,
       'machine-1' as MachineId
     );
-    const write = (authMethods?: { type: 'agent'; id: string; name: string }[]) =>
-      document.updateAcpCapabilities(
+    const write = async (authMethods?: { type: 'agent'; id: string; name: string }[]) => {
+      const result = await document.updateAcpCapabilities(
         'config-1' as AgentConfigId,
         'registry',
         'opencode',
@@ -253,6 +256,9 @@ describe('MachineDocument ACP capabilities', () => {
         undefined,
         { authMethods }
       );
+      if (result.kind !== 'accepted') throw new Error(`unexpected ${result.reason}`);
+      return result.entry;
+    };
 
     await write([{ type: 'agent', id: 'oauth', name: 'OAuth' }]);
     // A session-created capability update never asked the agent again.
@@ -261,6 +267,201 @@ describe('MachineDocument ACP capabilities', () => {
     });
     // A probe that did ask, and found none, clears the list.
     await expect(write([])).resolves.toMatchObject({ authMethods: [] });
+  });
+
+  it('rejects degraded overwrites without touching the persisted row or per-model rows', async () => {
+    const flock = new FakeMachineFlock();
+    const document = new MachineDocument(
+      {
+        openFlockDoc: async () => ({ flock, syncOnce: async () => undefined }),
+        flush: async () => {},
+      } as unknown as LoroRepo,
+      'workspace-1' as WorkspaceId,
+      'machine-1' as MachineId
+    );
+    const configId = 'config-1' as AgentConfigId;
+    const model = (options: { value: string; name: string }[]) => ({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select' as const,
+      currentValue: 'model-a',
+      options,
+    });
+    const healthy = await document.updateAcpCapabilities(
+      configId,
+      'registry',
+      'opencode',
+      [],
+      [],
+      [model([{ value: 'model-a', name: 'Model A' }])],
+      undefined,
+      false,
+      'opencode@1.0.0',
+      undefined,
+      false,
+      undefined
+    );
+    expect(healthy.kind).toBe('accepted');
+    const checkpoint = JSON.stringify([...flock.rows.entries()]);
+    const commits = flock.commits;
+
+    const degraded = await document.updateAcpCapabilities(
+      configId,
+      'registry',
+      'opencode',
+      [],
+      [],
+      [model([])],
+      undefined,
+      false,
+      'opencode@1.0.0',
+      undefined,
+      false,
+      undefined,
+      {
+        modelConfigOptions: {
+          'model-b': [{ ...model([]), currentValue: 'model-b' }],
+        },
+        modelCapabilities: { 'model-b': { effortValues: ['low'] } },
+      }
+    );
+    expect(degraded).toEqual({
+      kind: 'rejected',
+      reason: 'empty-model-catalog',
+      retained: expect.objectContaining({ sourceVersion: 'opencode@1.0.0' }),
+    });
+    expect(JSON.stringify([...flock.rows.entries()])).toBe(checkpoint);
+    expect(flock.commits).toBe(commits);
+
+    const emptyOverwrite = await document.updateAcpCapabilities(
+      configId,
+      'registry',
+      'opencode',
+      [],
+      [],
+      undefined,
+      undefined,
+      false,
+      'opencode@1.0.0',
+      undefined,
+      false,
+      undefined
+    );
+    expect(emptyOverwrite).toMatchObject({
+      kind: 'rejected',
+      reason: 'empty-catalog-overwrite',
+    });
+
+    const newSource = await document.updateAcpCapabilities(
+      configId,
+      'registry',
+      'opencode',
+      [],
+      [],
+      undefined,
+      undefined,
+      false,
+      'opencode@2.0.0',
+      undefined,
+      false,
+      undefined
+    );
+    expect(newSource.kind).toBe('accepted');
+  });
+
+  it('preserves a model’s prior options when a per-model observation is degraded', async () => {
+    const flock = new FakeMachineFlock();
+    const document = new MachineDocument(
+      {
+        openFlockDoc: async () => ({ flock, syncOnce: async () => undefined }),
+        flush: async () => {},
+      } as unknown as LoroRepo,
+      'workspace-1' as WorkspaceId,
+      'machine-1' as MachineId
+    );
+    const configId = 'config-1' as AgentConfigId;
+    const model = (currentValue: string, options: { value: string; name: string }[]) => ({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select' as const,
+      currentValue,
+      options,
+    });
+    const effort = (options: { value: string; name: string }[]) => ({
+      id: 'thought_level',
+      name: 'Thinking',
+      category: 'thought_level',
+      type: 'select' as const,
+      currentValue: options[0]?.value ?? '',
+      options,
+    });
+    const base = await document.updateAcpCapabilities(
+      configId,
+      'registry',
+      'opencode',
+      [],
+      [],
+      [
+        model('model-a', [{ value: 'model-a', name: 'Model A' }]),
+        effort([{ value: 'low', name: 'Low' }]),
+      ],
+      undefined,
+      false,
+      'opencode@1.0.0',
+      undefined,
+      false,
+      undefined,
+      {
+        modelConfigOptions: {
+          'model-b': [
+            model('model-b', [{ value: 'model-b', name: 'Model B' }]),
+            effort([{ value: 'high', name: 'High' }]),
+          ],
+        },
+      }
+    );
+    expect(base.kind).toBe('accepted');
+    const before = getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock))[configId]
+      ?.observedModelConfigOptions?.['model-b'];
+    expect(before).toEqual([effort([{ value: 'high', name: 'High' }])]);
+
+    const degraded = await document.updateAcpCapabilities(
+      configId,
+      'registry',
+      'opencode',
+      [],
+      [],
+      [model('model-a', [{ value: 'model-a', name: 'Model A' }])],
+      undefined,
+      false,
+      'opencode@1.0.0',
+      undefined,
+      false,
+      undefined,
+      {
+        modelConfigOptions: {
+          'model-b': [
+            model('model-b', [{ value: 'model-b', name: 'Model B' }]),
+            effort([{ value: 'high', name: 'High' }]),
+            {
+              id: 'permission_mode',
+              name: 'Permissions',
+              category: '_permission',
+              type: 'select' as const,
+              currentValue: 'ask',
+              options: [],
+            },
+          ] as AcpConfigOptionSummary[],
+        },
+      }
+    );
+    expect(degraded.kind).toBe('accepted');
+    expect(
+      getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock))[configId]
+        ?.observedModelConfigOptions?.['model-b']
+    ).toEqual(before);
   });
 });
 

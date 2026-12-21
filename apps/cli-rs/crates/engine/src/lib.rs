@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod acp_capabilities;
 mod agent_store;
 pub mod at_rest;
 pub mod data_plane;

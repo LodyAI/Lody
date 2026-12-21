@@ -1,5 +1,7 @@
 use lody_engine::LoroEngineHub;
-use lody_ports::{DataPlaneSyncPort, MachineId, WorkspaceId};
+use lody_ports::{
+    AcpCapabilityWriteContext, AcpCapabilityWriteOutcome, DataPlaneSyncPort, MachineId, WorkspaceId,
+};
 use loro_repo_engine::RoomKey;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -181,8 +183,19 @@ fn auth_only_first_probe_creates_a_readable_row_and_preserves_probe_states() {
         "fetchedAt": 42, "sourceVersion": "runtime-1"
     });
     let write_capabilities = |entry: &Value| {
-        hub.write_acp_capabilities(&workspace, MACHINE, CONFIG, entry)
+        let outcome = hub
+            .write_acp_capabilities(
+                &workspace,
+                MACHINE,
+                CONFIG,
+                entry,
+                AcpCapabilityWriteContext::default(),
+            )
             .unwrap();
+        assert!(matches!(
+            outcome,
+            AcpCapabilityWriteOutcome::Accepted { .. }
+        ));
     };
     write_capabilities(&capabilities);
     assert_eq!(read().unwrap(), capabilities);
@@ -199,6 +212,158 @@ fn auth_only_first_probe_creates_a_readable_row_and_preserves_probe_states() {
     capabilities["authMethods"] = json!([]);
     write_capabilities(&capabilities);
     assert_eq!(read().unwrap(), capabilities);
+}
+
+#[test]
+fn rejects_degraded_capability_overwrites_and_filters_degraded_per_model_options() {
+    let hub = LoroEngineHub::in_memory(MachineId(MACHINE.into()));
+    let (workspace, room) = machine_flock();
+    let read = || {
+        hub.flock_get_optional(&workspace, &room, &["acpCapability", CONFIG])
+            .unwrap()
+    };
+    let healthy = json!({
+        "cliType": "registry",
+        "agentType": "test-agent",
+        "sourceVersion": "runtime-1",
+        "models": [{"modelId": "alpha", "name": "Alpha"}],
+        "modes": [],
+        "fetchedAt": 42
+    });
+    assert!(matches!(
+        hub.write_acp_capabilities(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &healthy,
+            AcpCapabilityWriteContext::default()
+        )
+        .unwrap(),
+        AcpCapabilityWriteOutcome::Accepted { changed: true }
+    ));
+    let degraded = json!({
+        "cliType": "registry",
+        "agentType": "test-agent",
+        "sourceVersion": "runtime-1",
+        "models": [],
+        "modes": [],
+        "configOptions": [{
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "alpha",
+            "options": []
+        }],
+        "fetchedAt": 99
+    });
+    let outcome = hub
+        .write_acp_capabilities(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &degraded,
+            AcpCapabilityWriteContext::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        AcpCapabilityWriteOutcome::Rejected {
+            reason: "empty-model-catalog".to_string()
+        }
+    );
+    assert_eq!(read().unwrap(), healthy);
+
+    let empty_same_source = json!({
+        "cliType": "registry",
+        "agentType": "test-agent",
+        "sourceVersion": "runtime-1",
+        "models": [],
+        "modes": [],
+        "fetchedAt": 100
+    });
+    let outcome = hub
+        .write_acp_capabilities(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &empty_same_source,
+            AcpCapabilityWriteContext::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        AcpCapabilityWriteOutcome::Rejected {
+            reason: "empty-catalog-overwrite".to_string()
+        }
+    );
+    assert_eq!(read().unwrap(), healthy);
+
+    let new_source = json!({
+        "cliType": "registry",
+        "agentType": "test-agent",
+        "sourceVersion": "runtime-2",
+        "models": [],
+        "modes": [],
+        "fetchedAt": 101
+    });
+    assert!(matches!(
+        hub.write_acp_capabilities(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &new_source,
+            AcpCapabilityWriteContext::default()
+        )
+        .unwrap(),
+        AcpCapabilityWriteOutcome::Accepted { changed: true }
+    ));
+    assert_eq!(read().unwrap(), new_source);
+
+    let per_model = BTreeMap::from([
+        (
+            "model-a".to_string(),
+            json!([{
+                "id": "permission_mode",
+                "name": "Permissions",
+                "category": "_permission",
+                "type": "select",
+                "currentValue": "ask",
+                "options": []
+            }]),
+        ),
+        (
+            "model-b".to_string(),
+            json!([{
+                "id": "effort",
+                "name": "Effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [{"value": "high", "name": "High"}]
+            }]),
+        ),
+    ]);
+    hub.write_acp_model_config_options(&workspace, MACHINE, CONFIG, "runtime-2", &per_model)
+        .unwrap();
+    assert!(
+        hub.flock_get_optional(
+            &workspace,
+            &room,
+            &["acpModelConfigOptions", CONFIG, "model-a"]
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        hub.flock_get_optional(
+            &workspace,
+            &room,
+            &["acpModelConfigOptions", CONFIG, "model-b"]
+        )
+        .unwrap()
+        .is_some()
+    );
 }
 
 #[test]

@@ -7,8 +7,8 @@ import { CheckCircle2, ChevronDown, ChevronUp, Copy, Plus, Trash2, XCircle } fro
 import { Spinner } from '@lody/ui/spinner';
 import {
   REGISTRY_ACP_AGENTS,
+  getAcpCapabilityDegradationReason,
   getBuiltinAgentByAgentType,
-  hasEmptyModelSelectOption,
   isManagedBuiltinAgentType,
   type AgentBrandId,
   type BuiltinAgentType,
@@ -1137,7 +1137,10 @@ export function ProvidersScreen({
           clearTestActivity(config.id);
           clearFailureReason(config.id);
           const emptyModelCatalog =
-            !response.authRequired && hasEmptyModelSelectOption(response.capability?.configOptions);
+            !response.authRequired &&
+            getAcpCapabilityDegradationReason(response.capability, {
+              runtimeOverrides: config.runtimeOverrides,
+            }) !== undefined;
           setStatus(
             config.id,
             response.authRequired ? 'needs-auth' : emptyModelCatalog ? 'failed' : 'passed'

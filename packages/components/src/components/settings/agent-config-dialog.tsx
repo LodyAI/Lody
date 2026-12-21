@@ -27,12 +27,12 @@ import {
   formatCustomAcpCommandLine,
   getAcpCapabilityCacheEntryAuthority,
   getAcpCapabilityCacheKey,
+  getAcpCapabilityDegradationReason,
   getStaticBuiltinAcpCapabilities,
   getBuiltinTitleGenerationDefaults,
   getManagedBuiltinRuntimeByAgentType,
   getRegistryAcpLaunchKind,
   hasBuiltinRuntimeOverrideValues,
-  hasEmptyModelSelectOption,
   machineSupportsProviderSetupProtocol,
   machineSupportsProtocolCapability,
   getDeepSeekHarnessProviderConfigPath,
@@ -1659,7 +1659,13 @@ function resolveInitialTestedCustomKey(
   // A degraded persisted entry (e.g. an empty model catalog) never proves a
   // working provider — the config needs a fresh test instead of inheriting the
   // degraded verification.
-  if (hasEmptyModelSelectOption(entry.configOptions)) return null;
+  if (
+    getAcpCapabilityDegradationReason(entry, {
+      runtimeOverrides: config.runtimeOverrides,
+    }) !== undefined
+  ) {
+    return null;
+  }
   return formatCustomAcpCommandLine(config.customAcp);
 }
 
@@ -2364,8 +2370,12 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           );
           return;
         }
-        if (hasEmptyModelSelectOption(response.capability?.configOptions)) {
-          // The probe succeeded but the agent advertised an empty model
+        if (
+          getAcpCapabilityDegradationReason(response.capability, {
+            runtimeOverrides: effectiveRuntimeOverrides,
+          }) !== undefined
+        ) {
+          // The probe succeeded but the agent advertised a degraded or empty
           // catalog: unusable for real sessions and never a verified state.
           setAuthRequired(false);
           setManuallyTested(false);
@@ -2442,7 +2452,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           response.error ?? t('settings.agent.dialog.probeFailed', 'Provider verification failed.')
         );
       }
-      if (hasEmptyModelSelectOption(response.capability?.configOptions)) {
+      if (
+        getAcpCapabilityDegradationReason(response.capability, {
+          runtimeOverrides: effectiveRuntimeOverrides,
+        }) !== undefined
+      ) {
         throw new Error(
           t(
             'settings.agent.dialog.emptyModelCatalog',

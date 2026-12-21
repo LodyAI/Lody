@@ -122,6 +122,10 @@ agent config 弹窗与 onboarding provider test 还会把空目录显示为验�
 开销分析：降级条目在每次非强制刷新时重探，直到自愈。强制请求本来就重探；自动的启动刷新按
 config、按 runtime 生命周期做 latch，因此一个持续降级的 config 至多每次渲染端启动探一次。
 
+写入现在也会在两条 CLI 的持久化行边界拒绝显式退化（空 model/mode/permission select 或全空
+builtin 目录）以及同 source 的空覆盖，因此只有历史行会进入该 stale 状态；被拒绝的刷新会失败、
+使其启动输入记录失效，并独立保留声明的 `authMethods`。
+
 不显然的一点是如何算出"一次探测会打上的版本"。存下的版本是*启动器*产生的，对 managed builtin
 还包含已安装的 runtime 版本（`builtin-kimi:0.36.0`），单靠
 `getAcpCapabilitySourceVersion(input)` 复现不出来。因此

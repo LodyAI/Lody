@@ -61,6 +61,24 @@ fn required<'a>(p: &'a Value, k: &str) -> PortResult<&'a str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= 1024 && !s.contains('\0'))
         .ok_or_else(invalid)
 }
+fn acp_launch_input_fingerprint(cfg: &AgentConfigRecord) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    cfg.cli_type.hash(&mut hasher);
+    cfg.agent_type.hash(&mut hasher);
+    for (key, value) in &cfg.env {
+        key.hash(&mut hasher);
+        value.hash(&mut hasher);
+    }
+    serde_json::to_string(&cfg.custom_acp)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    serde_json::to_string(&cfg.runtime_overrides)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
 impl DaemonRuntime {
     pub(super) fn probe_config(
         &self,
@@ -69,7 +87,7 @@ impl DaemonRuntime {
         cfg: AgentConfigRecord,
         saved: Option<AgentConfigRecord>,
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
-        let outcome = self.deps.artifacts.probe_acp_capabilities(
+        let mut outcome = self.deps.artifacts.probe_acp_capabilities(
             &cfg,
             request.read_model_options,
             on_progress,
@@ -93,33 +111,71 @@ impl DaemonRuntime {
                 "Provider changed during verification",
             ));
         }
+        let launch_fingerprint = acp_launch_input_fingerprint(&cfg);
+        let fingerprint_key = (request.workspace_id.clone(), request.config_id.clone());
         if let Some(dp) = &self.data_plane {
             if outcome.success {
                 let entry = build_acp_capability_cache_entry(
                     &outcome,
                     self.deps.clock.now_epoch_ms().as_u64(),
                 );
-                dp.write_acp_capabilities(
+                let recorded = self
+                    .acp_probe_launch_fingerprints
+                    .lock()
+                    .get(&fingerprint_key)
+                    .copied();
+                let launch_inputs_changed =
+                    recorded.is_some_and(|previous| previous != launch_fingerprint);
+                let write_result = dp.write_acp_capabilities(
                     &request.workspace_id,
                     &self.deps.machine_id.0,
                     &request.config_id,
                     &entry,
-                )
-                .log_warn_if_err("runtime.write_acp_capabilities");
-                if !outcome.observed_model_config_options.is_empty() {
-                    let per_model: BTreeMap<String, Value> = outcome
-                        .observed_model_config_options
-                        .iter()
-                        .map(|(m, opts)| (m.clone(), json!(opts)))
-                        .collect();
-                    dp.write_acp_model_config_options(
-                        &request.workspace_id,
-                        &self.deps.machine_id.0,
-                        &request.config_id,
-                        &outcome.source_version,
-                        &per_model,
-                    )
-                    .log_warn_if_err("runtime.write_acp_model_config_options");
+                    lody_ports::AcpCapabilityWriteContext {
+                        launch_inputs_changed,
+                    },
+                );
+                match write_result {
+                    Ok(lody_ports::AcpCapabilityWriteOutcome::Accepted { .. }) => {
+                        self.acp_probe_launch_fingerprints
+                            .lock()
+                            .insert(fingerprint_key, launch_fingerprint);
+                        if !outcome.observed_model_config_options.is_empty() {
+                            let per_model: BTreeMap<String, Value> = outcome
+                                .observed_model_config_options
+                                .iter()
+                                .map(|(m, opts)| (m.clone(), json!(opts)))
+                                .collect();
+                            dp.write_acp_model_config_options(
+                                &request.workspace_id,
+                                &self.deps.machine_id.0,
+                                &request.config_id,
+                                &outcome.source_version,
+                                &per_model,
+                            )
+                            .log_warn_if_err("runtime.write_acp_model_config_options");
+                        }
+                    }
+                    Ok(lody_ports::AcpCapabilityWriteOutcome::Rejected { reason }) => {
+                        lody_telemetry::tracing::warn!(
+                            config_id = %request.config_id,
+                            reason = %reason,
+                            "rejected degraded ACP capability probe; keeping the previous entry"
+                        );
+                        outcome.success = false;
+                        outcome.error = Some(format!(
+                            "Provider returned an empty or degraded capability catalog ({reason}). The previous capabilities were kept."
+                        ));
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            config_id = %request.config_id,
+                            error = %err.message(),
+                            "failed to write ACP capability probe"
+                        );
+                        outcome.success = false;
+                        outcome.error = Some(err.message().to_string());
+                    }
                 }
             } else if outcome.auth_required && !outcome.auth_methods.is_empty() {
                 let methods = Value::Array(normalize_auth_methods_json(&outcome.auth_methods));

@@ -1,7 +1,10 @@
 import { atom } from 'jotai';
 import {
   applyMachineFlockRowEvents,
+  getAcpCapabilityDegradationReason,
+  type AcpCapabilityCacheEntry,
   type MachineFlockEvent,
+  type MachineFlockRow,
   type MachineFlockRowId,
   type MachineFlockRowMap,
   type MachineId,
@@ -18,36 +21,72 @@ function machineFlockRowsEmpty(rows: MachineFlockRowMap): boolean {
   return Object.keys(rows).length === 0;
 }
 
+const isAcpCapabilityRow = (
+  row: MachineFlockRow | undefined
+): row is MachineFlockRow & { key: readonly ['acpCapability', unknown]; value: AcpCapabilityCacheEntry } =>
+  row?.key[0] === 'acpCapability';
+
+const readRowFetchedAt = (row: MachineFlockRow | undefined): number | undefined => {
+  const fetchedAt = (row?.value as { fetchedAt?: unknown } | undefined)?.fetchedAt;
+  return typeof fetchedAt === 'number' ? fetchedAt : undefined;
+};
+
 /**
- * Merges incoming snapshot rows without letting an older Flock replica overwrite
- * a newer in-memory `acpCapability` entry previously applied via RPC overlay.
+ * Chooses whether an incoming `acpCapability` row may replace an in-memory one.
+ * A degraded row never hides a healthy catalog; a healthy row heals a degraded
+ * one; otherwise the fresher fetchedAt wins.
  */
-function mergeMachineFlockRowsPreservingFresherCapabilities(
+export function shouldPreferIncomingAcpCapabilityRow(
+  currentRow: MachineFlockRow,
+  incomingRow: MachineFlockRow
+): boolean {
+  if (!isAcpCapabilityRow(currentRow) || !isAcpCapabilityRow(incomingRow)) return true;
+  const currentDegraded =
+    getAcpCapabilityDegradationReason(currentRow.value) !== undefined;
+  const incomingDegraded =
+    getAcpCapabilityDegradationReason(incomingRow.value) !== undefined;
+  if (!currentDegraded && incomingDegraded) return false;
+  if (currentDegraded && !incomingDegraded) return true;
+  const currentFetchedAt = readRowFetchedAt(currentRow);
+  const incomingFetchedAt = readRowFetchedAt(incomingRow);
+  if (
+    typeof currentFetchedAt === 'number' &&
+    typeof incomingFetchedAt === 'number' &&
+    currentFetchedAt > incomingFetchedAt
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Merges incoming snapshot rows without letting an older replica or a degraded
+ * capability overwrite a healthier in-memory `acpCapability` entry. `preserveAbsent`
+ * keeps current-family rows omitted from a partial merge; replace mode drops them
+ * so explicit deletions are honored.
+ */
+function mergeMachineFlockRowsPreservingCapabilities(
   currentRows: MachineFlockRowMap,
-  incomingRows: MachineFlockRowMap
+  incomingRows: MachineFlockRowMap,
+  preserveAbsent: boolean
 ): MachineFlockRowMap {
-  const merged: MachineFlockRowMap = { ...currentRows, ...incomingRows };
+  let merged: MachineFlockRowMap | null = preserveAbsent
+    ? { ...currentRows, ...incomingRows }
+    : null;
   for (const [key, incomingRow] of Object.entries(incomingRows)) {
     const rowKey = key as MachineFlockRowId;
     const currentRow = currentRows[rowKey];
     if (
       currentRow &&
       currentRow.key[0] === 'acpCapability' &&
-      incomingRow.key[0] === 'acpCapability'
+      incomingRow.key[0] === 'acpCapability' &&
+      !shouldPreferIncomingAcpCapabilityRow(currentRow, incomingRow)
     ) {
-      const currentFetchedAt = (currentRow.value as { fetchedAt?: unknown } | undefined)?.fetchedAt;
-      const incomingFetchedAt = (incomingRow.value as { fetchedAt?: unknown } | undefined)
-        ?.fetchedAt;
-      if (
-        typeof currentFetchedAt === 'number' &&
-        typeof incomingFetchedAt === 'number' &&
-        currentFetchedAt > incomingFetchedAt
-      ) {
-        merged[rowKey] = currentRow;
-      }
+      merged ??= { ...incomingRows };
+      merged[rowKey] = currentRow;
     }
   }
-  return merged;
+  return merged ?? incomingRows;
 }
 
 export const setMachineFlockRowsForMachineAtom = atom(
@@ -68,10 +107,13 @@ export const setMachineFlockRowsForMachineAtom = atom(
       const machineKey = String(update.machineId);
       const workspaceRows = previous[workspaceKey] ?? {};
       const currentRows = workspaceRows[machineKey];
-      const nextRows =
-        update.mode === 'merge' && currentRows
-          ? mergeMachineFlockRowsPreservingFresherCapabilities(currentRows, update.rows)
-          : update.rows;
+      const nextRows = currentRows
+        ? mergeMachineFlockRowsPreservingCapabilities(
+            currentRows,
+            update.rows,
+            update.mode === 'merge'
+          )
+        : update.rows;
       if (
         update.preserveExistingOnEmpty &&
         machineFlockRowsEmpty(update.rows) &&

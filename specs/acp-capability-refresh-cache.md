@@ -23,15 +23,22 @@ these hold:
   **including the config's environment**. The source version cannot carry this: for custom and
   registry configs, and for every builtin except DeepSeek's endpoint, it does not depend on the
   environment at all, yet a token or endpoint change can change what the agent advertises.
-- The entry is not a degraded result. An agent that advertises a model-typed select option with
-  zero choices was probed while its model catalog was unavailable — a cold upstream cache, a
-  startup race, auth that had not settled — not an agent that legitimately has no models. No flag
-  is persisted: `hasEmptyModelSelectOption` reads the persisted `configOptions` themselves, so
-  `getAcpCapabilityCacheStaleReason` misses on such an entry (`empty-model-catalog`) even when it
-  was written before this rule existed. The same predicate drives the capability authority: the
+- The entry is not a degraded result. Explicit degradation — a model, mode or permission select
+  with zero choices, or a builtin with a static catalog reporting no modes, models or options —
+  is never written over a persisted entry. The machine rejects the write at the persisted-row
+  boundary, keeps the previous entry whole, returns `success: false`, records any advertised
+  `authMethods` independently, and invalidates the launch-input record so an unforced refresh
+  probes again instead of answering from stale memory. A completely empty incoming catalog is
+  also rejected against a healthy entry with the same launch identity; a changed source or
+  launch-input identity may replace it once valid, and legitimate reductions (fewer models,
+  removed effort or fast controls, an omitted model selector alongside healthy options) are
+  accepted. Historical degraded entries remain readable as `degraded`/stale because
+  `getAcpCapabilityDegradationReason` derives the state from the stored row, so they miss and
+  self-heal on the next refresh. The same predicate drives the capability authority: such an
   entry is `degraded` rather than `authoritative`, which keeps verification flows (onboarding,
-  provider test, agent config verification) from reporting a usable provider, and makes the model
-  selector fall back to the currently selected model instead of rendering an empty picker.
+  provider test, agent config verification) from reporting a usable provider, and makes the
+  selector fall back to the currently selected model — or, for a completely collapsed builtin
+  row, to static options as `provisional` display-only data — never as verified authority.
 
 Changing any launch input — binary, override, command, or any environment value — is a miss.
 
@@ -101,8 +108,14 @@ validated against a previous-generation schema derived from the current one, on 
 starts no agent; override change, expiry, an environment edit, a restart, and `force` all do; an
 expired entry re-probed with identical content is served from the cache again; a young one is not
 rewritten; no environment value or digest prefix reaches the persisted rows),
-`apps/cli/src/lib/loro/machine-document-capabilities.test.ts` (renewal threshold), `apps/cli/tests/agent-setting.test.ts` (the expected version equals
+`apps/cli/src/lib/loro/machine-document-capabilities.test.ts` (renewal threshold, rejected
+degraded overwrites and per-model filtering), `apps/cli/tests/agent-setting.test.ts` (the expected version equals
 what a launch stamps, and is unavailable while a managed runtime is missing),
+`apps/cli/tests/session-execution-service-turns-part-2.test.ts` (degraded probe failure, retained
+entry across a failed forced refresh, fingerprint invalidation and historical row healing),
+`packages/components/tests/use-machine-flock-rows.test.tsx` (degraded snapshots and incremental
+events preserve a healthy row while explicit deletion still wins),
+`packages/components/tests/acp-selector-options.test.ts` (provisional static fallback) and
 `packages/components/tests/startup-acp-capabilities-refresh.test.ts` (an aborted pass does not
 re-probe what already answered). Measured behavior before the change is recorded in
 `.agents/notes/implemented/bug-fix/2026-09-16-acp-capability-refresh-cache.md`. Draft for human

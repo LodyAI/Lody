@@ -1,8 +1,9 @@
 use lody_app::CustomCommandSpec;
 use lody_kernel::{Generation, KernelEvent};
 use lody_ports::{
-    AcpAuthMethodSummary, AcpCapabilityRefreshOutcome, AcpFailure, AcpObservedSessionCapabilities,
-    AcpUserAction, AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, WorkspaceId,
+    AcpAuthMethodSummary, AcpCapabilityRefreshOutcome, AcpCapabilityWriteContext,
+    AcpCapabilityWriteOutcome, AcpFailure, AcpObservedSessionCapabilities, AcpUserAction,
+    AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
@@ -415,6 +416,51 @@ pub(crate) fn has_empty_model_select_option_json(config_options: Option<&Value>)
         })
 }
 
+fn has_empty_core_select_option_json(config_options: Option<&Value>) -> bool {
+    config_options
+        .and_then(Value::as_array)
+        .is_some_and(|opts| {
+            opts.iter().any(|opt| {
+                opt.get("type").and_then(Value::as_str) == Some("select")
+                    && opt
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+                    && (opt.get("id").and_then(Value::as_str) == Some("permission_mode")
+                        || matches!(
+                            opt.get("category").and_then(Value::as_str),
+                            Some("model" | "mode" | "_permission")
+                        ))
+            })
+        })
+}
+
+fn is_degraded_acp_capability_json(entry: &Value) -> bool {
+    if has_empty_model_select_option_json(entry.get("configOptions"))
+        || has_empty_core_select_option_json(entry.get("configOptions"))
+    {
+        return true;
+    }
+    let cli = entry.get("cliType").and_then(Value::as_str).unwrap_or("");
+    let agent = entry.get("agentType").and_then(Value::as_str).unwrap_or("");
+    let source = entry
+        .get("sourceVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if cli == "builtin"
+        && matches!(agent, "claude" | "codex" | "kimi" | "grok" | "deepseek")
+        && !source.contains("+override:")
+    {
+        return !["modes", "models", "configOptions"].iter().any(|field| {
+            entry
+                .get(*field)
+                .and_then(Value::as_array)
+                .is_some_and(|values| !values.is_empty())
+        });
+    }
+    false
+}
+
 #[cfg(test)]
 pub(crate) fn acp_capability_cache_entry_needs_refresh(
     existing: Option<&Value>,
@@ -442,7 +488,7 @@ pub(crate) fn acp_capability_cache_entry_needs_refresh_for_source(
     if !obj.get("acknowledgedSteer").is_some_and(Value::is_boolean) {
         return true;
     }
-    if has_empty_model_select_option_json(obj.get("configOptions")) {
+    if is_degraded_acp_capability_json(existing.unwrap_or(&Value::Null)) {
         return true;
     }
     if let Some(expected) = expected_source_version
@@ -491,6 +537,14 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
         return false;
     }
     let mid = &deps.machine_id.0;
+    // A session created before the Provider was edited must not write its old
+    // launch identity back over the newer configuration.
+    if let Ok(Some(current_raw)) = data_plane.read_agent_config(workspace_id, mid, &cfg.id) {
+        let current = parse_agent_config_record(&cfg.id, &current_raw);
+        if current != *cfg {
+            return false;
+        }
+    }
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
     };
@@ -512,27 +566,33 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
         entry.as_object_mut(),
         existing.as_ref().and_then(Value::as_object),
     ) {
-        let same_agent = existing_obj.get("cliType").and_then(Value::as_str)
-            == Some(cfg.cli_type.as_str())
-            && existing_obj.get("agentType").and_then(Value::as_str)
-                == Some(cfg.agent_type.as_str());
-        if same_agent {
-            preserve_non_empty_array_field(entry_obj, existing_obj, "modes");
-            preserve_non_empty_array_field(entry_obj, existing_obj, "models");
-            preserve_non_empty_array_field(entry_obj, existing_obj, "configOptions");
-            let same_source = existing_obj
-                .get("sourceVersion")
-                .and_then(Value::as_str)
-                .is_some_and(|v| v == outcome.source_version);
-            if same_source {
-                preserve_non_empty_array_field(entry_obj, existing_obj, "authMethods");
-                preserve_non_empty_array_field(entry_obj, existing_obj, "availableCommands");
-            }
+        let same_source = existing_obj
+            .get("sourceVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v == outcome.source_version);
+        if same_source {
+            // Sessions own actual commands; only probes replace the Provider preview.
+            preserve_non_empty_array_field(entry_obj, existing_obj, "availableCommands");
         }
     }
 
-    let wrote = match data_plane.write_acp_capabilities(workspace_id, mid, &cfg.id, &entry) {
-        Ok(()) => true,
+    match data_plane.write_acp_capabilities(
+        workspace_id,
+        mid,
+        &cfg.id,
+        &entry,
+        AcpCapabilityWriteContext::default(),
+    ) {
+        Ok(AcpCapabilityWriteOutcome::Accepted { .. }) => {}
+        Ok(AcpCapabilityWriteOutcome::Rejected { reason }) => {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %workspace_id.0,
+                config_id = %cfg.id,
+                reason = %reason,
+                "rejected degraded live ACP capabilities; keeping the previous entry"
+            );
+            return false;
+        }
         Err(err) => {
             lody_telemetry::tracing::warn!(
                 workspace_id = %workspace_id.0,
@@ -540,9 +600,9 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
                 error = %err.message(),
                 "failed to write live ACP capabilities"
             );
-            false
+            return false;
         }
-    };
+    }
     if !outcome.observed_model_config_options.is_empty() {
         let per_model: BTreeMap<String, Value> = outcome
             .observed_model_config_options
@@ -559,7 +619,7 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
             )
             .log_warn_if_err("runtime.write_live_acp_model_config_options");
     }
-    wrote
+    true
 }
 
 pub(crate) fn run_authenticate_acp(
@@ -828,6 +888,55 @@ mod tests {
                 Some("v1")
             ),
             "empty model select option must stay stale so post-login models replace it"
+        );
+        assert!(
+            super::acp_capability_cache_entry_needs_refresh_for_source(
+                Some(&json!({
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "cacheVersion": 14,
+                    "acknowledgedSteer": false,
+                    "sourceVersion": "v1",
+                    "configOptions": [{
+                        "id": "mode",
+                        "name": "Mode",
+                        "category": "mode",
+                        "type": "select",
+                        "currentValue": "default",
+                        "options": []
+                    }],
+                    "fetchedAt": 1_000
+                })),
+                &cfg,
+                Some("v1")
+            ),
+            "empty mode select option must stay stale"
+        );
+        let builtin_cfg = AgentConfigRecord {
+            id: "cfg-claude".to_string(),
+            cli_type: "builtin".to_string(),
+            agent_type: "claude".to_string(),
+            name: "Claude".to_string(),
+            env: BTreeMap::new(),
+            custom_acp: None,
+            runtime_overrides: None,
+        };
+        assert!(
+            super::acp_capability_cache_entry_needs_refresh_for_source(
+                Some(&json!({
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "cacheVersion": 14,
+                    "acknowledgedSteer": false,
+                    "sourceVersion": "claude-1",
+                    "modes": [],
+                    "models": [],
+                    "fetchedAt": 1_000
+                })),
+                &builtin_cfg,
+                Some("claude-1")
+            ),
+            "an empty builtin catalog must stay stale"
         );
         assert!(
             super::acp_capability_cache_entry_needs_refresh_for_source(

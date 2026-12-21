@@ -258,7 +258,17 @@ const createBaseDeps = (
       })),
     },
     getOrCreateSessionDoc: vi.fn(),
-    updateAcpCapabilities: vi.fn(async () => {}),
+    updateAcpCapabilities: vi.fn(async () => ({
+      kind: 'accepted' as const,
+      changed: true,
+      entry: {
+        cliType: 'registry' as const,
+        agentType: 'codex',
+        modes: [],
+        models: [],
+        fetchedAt: 1,
+      },
+    })),
     persistPendingChanges: vi.fn(async () => {}),
   } as unknown as LoroDocumentManager;
 

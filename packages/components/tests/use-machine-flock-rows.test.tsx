@@ -74,6 +74,9 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
  */
 function flockChanges() {
   const listeners = new Set<(batch: { events: MachineFlockEvent[] }) => void>();
+  const emit = (events: MachineFlockEvent[]) => {
+    for (const listener of [...listeners]) listener({ events });
+  };
   return {
     subscribe: vi.fn((listener: (batch: { events: MachineFlockEvent[] }) => void) => {
       listeners.add(listener);
@@ -81,9 +84,8 @@ function flockChanges() {
         listeners.delete(listener);
       };
     }),
-    imported: () => {
-      for (const listener of [...listeners]) listener({ events: [] });
-    },
+    emit,
+    imported: () => emit([]),
   };
 }
 
@@ -333,6 +335,113 @@ describe('useMachineFlockRows', () => {
 
     const capabilityRowId = serializeMachineFlockKey(machineFlockKeys.acpCapability(configId));
     expect(updates.at(-1)?.[capabilityRowId]?.value).toEqual(capability);
+  });
+
+  it('keeps a healthy ACP capability over degraded snapshots and live events until explicitly deleted', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+    const store = createStore();
+    const workspaceId = 'workspace-capability-degraded-event' as WorkspaceId;
+    const workspaceSlug = 'workspace-capability-degraded-event';
+    const machineId = 'machine-capability-degraded-event' as MachineId;
+    const configId = 'config-capability-degraded-event' as AgentConfigId;
+    const healthy: AcpCapabilityCacheEntry = {
+      cliType: 'registry',
+      agentType: 'opencode',
+      cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+      provenance: 'runtime',
+      sourceVersion: 'opencode@1',
+      modes: [],
+      models: [{ modelId: 'model-a', name: 'Model A' }],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-a',
+          options: [{ value: 'model-a', name: 'Model A' }],
+        },
+      ],
+      fetchedAt: 10,
+    };
+    const degraded: AcpCapabilityCacheEntry = {
+      ...healthy,
+      models: [],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-a',
+          options: [],
+        },
+      ],
+      fetchedAt: 20,
+    };
+    const changes = flockChanges();
+    const handle = {
+      flock: {
+        scan: vi.fn(() => []),
+        subscribe: changes.subscribe,
+      },
+      syncOnce: vi.fn(async () => ({ ok: true, transports: [] })),
+      joinRoom: vi.fn(),
+    };
+    const runtime = {
+      workspaceId,
+      workspaceSlug,
+      repo: { openFlockDoc: vi.fn(async () => handle) },
+    } as unknown as WorkspaceRuntime;
+    store.set(runtimeAtom, runtime);
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(currentWorkspaceSlugAtom, workspaceSlug);
+
+    const updates: MachineFlockRowMap[] = [];
+    render(
+      createElement(
+        Provider,
+        { store },
+        createElement(RowsProbe, {
+          machineId,
+          remoteMachineIds: [],
+          families: ['acpCapability'],
+          onRows: (rows) => updates.push(rows),
+        })
+      )
+    );
+    await flushMicrotasks();
+    const rowKey = machineFlockKeys.acpCapability(configId);
+    const rowId = serializeMachineFlockKey(rowKey);
+    const lastValue = () => updates.at(-1)?.[rowId]?.value;
+
+    act(() => {
+      applyRefreshedCapability(runtime, machineId, { configId, value: healthy });
+    });
+    await flushMicrotasks();
+    expect(lastValue()).toEqual(healthy);
+
+    // A newer degraded RPC overlay must not replace it.
+    act(() => {
+      applyRefreshedCapability(runtime, machineId, { configId, value: degraded });
+    });
+    await flushMicrotasks();
+    expect(lastValue()).toEqual(healthy);
+
+    // Incremental Flock events obey the same rule.
+    act(() => {
+      changes.emit([{ key: rowKey, value: degraded }]);
+    });
+    await flushMicrotasks();
+    expect(lastValue()).toEqual(healthy);
+
+    // An explicit deletion is still honored and does not resurrect an overlay.
+    act(() => {
+      changes.emit([{ key: rowKey, value: undefined }]);
+    });
+    await flushMicrotasks();
+    expect(lastValue()).toBeUndefined();
   });
 
   it('surfaces refreshedCapability immediately before a slow remote syncOnce settles', async () => {

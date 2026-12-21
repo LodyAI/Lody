@@ -3734,9 +3734,10 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
         machine_id: &str,
         config_id: &str,
         entry: &Value,
-    ) -> lody_ports::PortResult<()> {
+        context: lody_ports::AcpCapabilityWriteContext,
+    ) -> lody_ports::PortResult<lody_ports::AcpCapabilityWriteOutcome> {
         self.inner
-            .write_acp_capabilities(workspace_id, machine_id, config_id, entry)
+            .write_acp_capabilities(workspace_id, machine_id, config_id, entry, context)
     }
 
     fn write_acp_auth_methods(

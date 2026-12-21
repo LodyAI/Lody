@@ -1,8 +1,8 @@
 import { useCallback, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  getAcpCapabilityDegradationReason,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
-  hasEmptyModelSelectOption,
   type AgentConfigMeta,
   type MachineAcpCapabilitiesRefreshResponse,
   type MachineViewMeta,
@@ -35,7 +35,9 @@ export function previousModelListTime(
     cached.agentType !== config.agentType ||
     !Number.isFinite(cached.fetchedAt) ||
     cached.fetchedAt <= 0 ||
-    hasEmptyModelSelectOption(cached.configOptions)
+    getAcpCapabilityDegradationReason(cached, {
+      runtimeOverrides: config.runtimeOverrides,
+    }) !== undefined
   )
     return;
   // Registry and custom providers expose their models through config options.
@@ -99,7 +101,11 @@ export function useProviderRefresh({
       if (!result.success) {
         throw new Error(result.error || t('agents.acpCapabilities.refreshError', 'Refresh failed'));
       }
-      if (hasEmptyModelSelectOption(result.capability?.configOptions)) {
+      if (
+        getAcpCapabilityDegradationReason(result.capability, {
+          runtimeOverrides: config.runtimeOverrides,
+        }) !== undefined
+      ) {
         throw new Error(
           t(
             'settings.agent.provider.refreshEmptyCatalog',

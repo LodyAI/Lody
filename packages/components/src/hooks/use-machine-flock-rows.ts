@@ -21,6 +21,7 @@ import {
   applyMachineFlockRowEventsForMachineAtom,
   machineFlockRowsByWorkspaceAtom,
   setMachineFlockRowsForMachineAtom,
+  shouldPreferIncomingAcpCapabilityRow,
 } from '@/atoms/machine-flock';
 import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
@@ -588,6 +589,21 @@ function acquireMachineFlockEvents(
       unsubscribe: handle.flock.subscribe((batch) => {
         const events = (batch as { events?: MachineFlockEvent[] }).events ?? [];
         if (events.length === 0) return;
+        for (const event of events) {
+          if (
+            event.value === undefined &&
+            event.key[0] === 'acpCapability' &&
+            typeof event.key[1] === 'string'
+          ) {
+            clearAppliedCapabilityOverride(
+              runtime,
+              machineId,
+              serializeMachineFlockKey(
+                machineFlockKeys.acpCapability(event.key[1] as AgentConfigId)
+              )
+            );
+          }
+        }
         const cacheKey = getMachineFlockRowsCacheKey(runtime.workspaceId, machineId);
         const version = readMachineFlockVersion(handle.flock);
         for (const activeStore of refCountsByStore.keys()) {
@@ -721,17 +737,24 @@ function recordAppliedCapabilityOverride(
     byMachine.set(machineId, byRowKey);
   }
   const existing = byRowKey.get(rowKey);
-  const existingFetchedAt = (existing?.value as { fetchedAt?: unknown } | undefined)?.fetchedAt;
-  const incomingFetchedAt = (row.value as { fetchedAt?: unknown } | undefined)?.fetchedAt;
-  if (
-    existing &&
-    typeof existingFetchedAt === 'number' &&
-    typeof incomingFetchedAt === 'number' &&
-    existingFetchedAt > incomingFetchedAt
-  ) {
-    return;
+  if (existing && row.key[0] === 'acpCapability') {
+    if (!shouldPreferIncomingAcpCapabilityRow(existing, row)) return;
   }
   byRowKey.set(rowKey, row);
+}
+
+function clearAppliedCapabilityOverride(
+  runtime: Pick<WorkspaceRuntime, 'repo'>,
+  machineId: MachineId,
+  rowKey: MachineFlockRowId
+): void {
+  const byMachine = APPLIED_ACP_CAPABILITY_OVERRIDES.get(runtime.repo);
+  const byRowKey = byMachine?.get(machineId);
+  if (!byRowKey?.delete(rowKey)) return;
+  if (byRowKey.size === 0) {
+    byMachine?.delete(machineId);
+    if (byMachine?.size === 0) APPLIED_ACP_CAPABILITY_OVERRIDES.delete(runtime.repo);
+  }
 }
 
 function mergeAppliedCapabilityOverrides(
@@ -745,20 +768,29 @@ function mergeAppliedCapabilityOverrides(
   }
   const overrides = APPLIED_ACP_CAPABILITY_OVERRIDES.get(runtime.repo)?.get(machineId);
   if (!overrides || overrides.size === 0) return rows;
+  const rowsMayListAgentConfigs =
+    !readOptions?.families || readOptions.families.includes('agentConfig');
+  const rowsContainAgentConfigs =
+    rowsMayListAgentConfigs &&
+    Object.values(rows).some((row) => row.key[0] === 'agentConfig');
   let result: MachineFlockRowMap | null = null;
   for (const [rowKey, overrideRow] of overrides) {
     const existing = rows[rowKey];
-    const existingFetchedAt = (existing?.value as { fetchedAt?: unknown } | undefined)?.fetchedAt;
-    const overrideFetchedAt = (overrideRow.value as { fetchedAt?: unknown } | undefined)?.fetchedAt;
-    if (
-      !existing ||
-      (typeof overrideFetchedAt === 'number' &&
-        typeof existingFetchedAt === 'number' &&
-        overrideFetchedAt > existingFetchedAt)
-    ) {
-      result ??= { ...rows };
-      result[rowKey] = overrideRow;
+    if (existing && !shouldPreferIncomingAcpCapabilityRow(existing, overrideRow)) {
+      continue;
     }
+    if (!existing && rowsContainAgentConfigs) {
+      const configId =
+        overrideRow.key[0] === 'acpCapability' ? overrideRow.key[1] : undefined;
+      if (
+        configId &&
+        !(serializeMachineFlockKey(machineFlockKeys.agentConfig(configId)) in rows)
+      ) {
+        continue;
+      }
+    }
+    result ??= { ...rows };
+    result[rowKey] = overrideRow;
   }
   return result ?? rows;
 }

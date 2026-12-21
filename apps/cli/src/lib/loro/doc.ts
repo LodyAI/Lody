@@ -112,6 +112,8 @@ import {
   getMachineFlockAcpCapabilities,
   getAcpConfigOptionsModelId,
   getAcpConfigOptionStructureKey,
+  assessAcpCapabilityOverwrite,
+  isUsableObservedModelConfigOptions,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
   getMachineFlockProviderSetups,
@@ -134,6 +136,8 @@ import {
   type AcpCommandSummary,
   type AcpAuthMethodSummary,
   type AcpModelControls,
+  type AcpCapabilityOverwriteRejectionReason,
+  type BuiltinRuntimeOverrides,
   type SessionGoalAction,
   type AcpCapabilityCacheEntry,
   type SessionForkOperation,
@@ -4854,7 +4858,7 @@ export class LoroDocumentManager {
     acknowledgedSteer = false,
     goalActions?: SessionGoalAction[],
     options: AcpCapabilityWriteOptions = {}
-  ): Promise<AcpCapabilityCacheEntry> {
+  ): Promise<AcpCapabilityWriteResult> {
     options.signal?.throwIfAborted();
     if (!this.machine) {
       this.machine = this.createMachineDocument(machineId);
@@ -4941,9 +4945,15 @@ export class LoroDocumentManager {
   }
 
   private createMachineDocument(machineId: MachineId): MachineDocument {
-    return new MachineDocument(this.repo, this.workspaceId, machineId, (reason) => {
-      this.markMachineFlockDocDirty(machineId, { reason });
-    });
+    return new MachineDocument(
+      this.repo,
+      this.workspaceId,
+      machineId,
+      (reason) => {
+        this.markMachineFlockDocDirty(machineId, { reason });
+      },
+      this.logger
+    );
   }
 
   /**
@@ -7259,10 +7269,26 @@ const getAliveDocMeta = async <Meta>(repo: LoroRepo, roomId: string): Promise<Me
 
 type MachineMetaPatch = Partial<MachineMeta> & Pick<MachineMeta, 'id'>;
 
+export type AcpCapabilityWriteResult =
+  | {
+      kind: 'accepted';
+      entry: AcpCapabilityCacheEntry;
+      changed: boolean;
+    }
+  | {
+      kind: 'rejected';
+      reason: AcpCapabilityOverwriteRejectionReason;
+      retained?: AcpCapabilityCacheEntry;
+    };
+
 export type AcpCapabilityWriteOptions = {
   signal?: AbortSignal;
   sessionTitle?: boolean;
   rateLimits?: LodyRateLimitsCapability;
+  /** Runtime overrides of the launch that produced this entry, when known. */
+  runtimeOverrides?: BuiltinRuntimeOverrides;
+  /** The daemon's launch-input record changed since the stored entry was written. */
+  launchInputsChanged?: boolean;
   /**
    * Every model's controls from the adapter's `_meta.lody.modelCapabilities`,
    * stored in the config's own `acpModelCapability` row. Absent means this
@@ -7313,7 +7339,8 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     private repo: LoroRepo,
     private workspaceId: WorkspaceId,
     private machineId: MachineId,
-    private markMachineFlockDirty?: (reason: string) => void
+    private markMachineFlockDirty?: (reason: string) => void,
+    private readonly logger: Logger = getLogger('loro')
   ) {
     this.roomId = getMachineRoomId(this.machineId);
   }
@@ -7444,7 +7471,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     acknowledgedSteer = false,
     goalActions?: SessionGoalAction[],
     options: AcpCapabilityWriteOptions = {}
-  ): Promise<AcpCapabilityCacheEntry> {
+  ): Promise<AcpCapabilityWriteResult> {
     options.signal?.throwIfAborted();
     const normalizedModes = modes.map((mode) => ({
       id: mode.id,
@@ -7501,6 +7528,26 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     if (availableCommands === undefined && existing?.sourceVersion === sourceVersion) {
       entry.availableCommands = getReadableAcpCapabilityCacheEntry(existing)?.availableCommands;
     }
+    const overwrite = assessAcpCapabilityOverwrite({
+      existing,
+      incoming: entry,
+      runtimeOverrides: options.runtimeOverrides,
+      launchInputsChanged: options.launchInputsChanged,
+    });
+    if (!overwrite.accepted) {
+      this.logger.warn(
+        `[acp-capabilities] Rejected ${cliType}/${agentType} capability write (${overwrite.reason}); keeping the previous entry`,
+        {
+          configId,
+          cliType,
+          agentType,
+          sourceVersion,
+          reason: overwrite.reason,
+          retainedFetchedAt: existing?.fetchedAt,
+        }
+      );
+      return { kind: 'rejected', reason: overwrite.reason, retained: existing };
+    }
     // The per-model row holds no timestamp, so an unchanged declaration is
     // skipped by the row comparison and costs no write or sync.
     const modelCapabilitiesChanged =
@@ -7511,11 +7558,20 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       });
     // The snapshot is also its own model's answer; keep it beside the other
     // models' answers so a later snapshot of another model does not lose it.
-    const modelAnswers: Record<string, AcpConfigOptionSummary[]> = {
-      ...options.modelConfigOptions,
-    };
+    const modelAnswers: Record<string, AcpConfigOptionSummary[]> = {};
+    for (const [modelId, answer] of Object.entries(options.modelConfigOptions ?? {})) {
+      if (isUsableObservedModelConfigOptions(answer, { requireModelSelector: true })) {
+        modelAnswers[modelId] = answer;
+      }
+    }
     const snapshotModelId = getAcpConfigOptionsModelId(entry.configOptions);
-    if (snapshotModelId && entry.configOptions) modelAnswers[snapshotModelId] = entry.configOptions;
+    if (
+      snapshotModelId &&
+      entry.configOptions &&
+      isUsableObservedModelConfigOptions(entry.configOptions, { requireModelSelector: true })
+    ) {
+      modelAnswers[snapshotModelId] = entry.configOptions;
+    }
     const modelAnswersChanged = writeAcpModelConfigOptionsToFlock(
       handle.flock,
       configId,
@@ -7542,13 +7598,14 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       // and then miss on every later request, re-probing forever.
       !shouldRenewAcpCapabilityFetchTime(existing, entry.fetchedAt);
     options.signal?.throwIfAborted();
-    const changed =
+    const capabilityChanged =
       !capabilityUnchanged &&
       writeMachineFlockRowToFlock(handle.flock, {
         key: machineFlockKeys.acpCapability(configId),
         value: entry,
       });
-    if (changed || modelCapabilitiesChanged || modelAnswersChanged) {
+    const changed = capabilityChanged || modelCapabilitiesChanged || modelAnswersChanged;
+    if (changed) {
       await this.repo.flush();
       if (this.markMachineFlockDirty) {
         this.markMachineFlockDirty('acp-capability-update');
@@ -7556,7 +7613,11 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
         await handle.syncOnce().catch(() => undefined);
       }
     }
-    return (capabilityUnchanged ? existing : undefined) ?? entry;
+    return {
+      kind: 'accepted',
+      entry: (capabilityUnchanged ? existing : undefined) ?? entry,
+      changed,
+    };
   }
 
   /**
@@ -7602,7 +7663,13 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     configOptions: AcpConfigOptionSummary[]
   ): Promise<boolean> {
     const modelId = getAcpConfigOptionsModelId(configOptions);
-    if (!modelId || !sourceVersion || configOptions.length === 0) return false;
+    if (
+      !modelId ||
+      !sourceVersion ||
+      !isUsableObservedModelConfigOptions(configOptions, { requireModelSelector: true })
+    ) {
+      return false;
+    }
     const handle = await this.openAgentRows();
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })

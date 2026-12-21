@@ -20,14 +20,18 @@ Translation: current
 - 机器自己记录过：该条目正是由当前这组启动输入产生的，**包括 config 的环境变量**。source
   version 承载不了这一点：对 custom 与 registry config，以及除 DeepSeek endpoint 之外的所有
   builtin，它根本不依赖环境变量，而 token 或 endpoint 的变化却可能改变 Agent 声明的能力。
-- 该条目不是一次降级探测的结果。一个声明了 model 类型 select configOption、却给出零个选项的
-  Agent，是在模型目录不可用时被探测的——上游缓存冷、启动竞态、凭据尚未就绪——而不是一个合法地
-  没有任何模型的 Agent。这里不持久化任何 flag：`hasEmptyModelSelectOption` 直接读持久化的
-  `configOptions`，因此 `getAcpCapabilityCacheStaleReason` 会对这类条目 miss
-  （`empty-model-catalog`），包括该规则出现之前写下的旧行。同一个谓词也驱动 capability
+- 该条目不是一次降级探测的结果。显式退化——选项数为零的 model、mode 或 permission select，
+  或带静态目录的 builtin 回报 modes、models 与 configOptions 全空——绝不会覆盖已持久化的条目。
+  机器在持久化行的写入边界拒绝该写入，整条保留旧条目，返回 `success: false`，独立记录本次
+  声明的 `authMethods`，并使启动输入记录失效，让下一次非强制刷新重新探测，而不是从旧内存命中。
+  对于相同启动身份下的健康条目，完全为空的传入目录也会被拒绝；改变了 source 或启动输入身份时，
+  合法的新结果可以替换它，合法的缩减（模型变少、移除 effort/fast 控件、在其它选项健康时省略
+  model 选择器）照常接受。历史退化行仍可经 `getAcpCapabilityDegradationReason` 从已存行本身
+  派生为 `degraded`/stale，因此会在下次刷新时 miss 并自愈。同一个谓词也驱动 capability
   authority：此类条目是 `degraded` 而非 `authoritative`，使验证流程（onboarding、provider
   test、agent config 验证）不会把不可用的 provider 报告为已验证，同时让模型选择器回退到当前
-  已选模型，而不是渲染一个空列表。
+  已选模型；完全塌缩的 builtin 行则仅以 `provisional` 身份回退到静态选项用于展示，绝不作为
+  已验证 authority。
 
 任何启动输入的变化——二进制、override、命令或任一环境变量值——都会 miss。
 
@@ -85,9 +89,14 @@ commands 与能力条目，客户端按同样的方式写入自己的 Machine Fl
 `apps/cli/tests/session-execution-service.test.ts`，经由真实的 `MachineDocument`（命中缓存
 不启动 Agent；override 变化、过期、环境变量编辑、重启与 `force` 都会启动；过期条目被探测出相同
 内容后会再次由缓存回答；年轻条目不会被重写；持久化的行里不含任何环境变量值或摘要前缀）、
-`apps/cli/src/lib/loro/machine-document-capabilities.test.ts`（续期阈值）、`apps/cli/tests/agent-setting.test.ts`（期望版本等于启动会打上的
+`apps/cli/src/lib/loro/machine-document-capabilities.test.ts`（续期阈值、拒绝退化覆盖与
+每模型过滤）、`apps/cli/tests/agent-setting.test.ts`（期望版本等于启动会打上的
 版本，且 managed runtime 缺失时不可得）、
-`packages/components/tests/startup-acp-capabilities-refresh.test.ts`（被打断的一遍不会重复
-探测已回答的 config）。改动前的实测行为记录在
+`apps/cli/tests/session-execution-service-turns-part-2.test.ts`（退化探测失败、强制刷新失败
+保留旧条目、启动指纹失效与历史行自愈）、
+`packages/components/tests/use-machine-flock-rows.test.tsx`（退化快照与增量事件保留健康行，
+显式删除仍生效）、`packages/components/tests/acp-selector-options.test.ts`（provisional
+静态回退）与 `packages/components/tests/startup-acp-capabilities-refresh.test.ts`（被打断的
+一遍不会重复探测已回答的 config）。改动前的实测行为记录在
 `.agents/notes/implemented/bug-fix/2026-09-16-acp-capability-refresh-cache.md`。
 Draft 待人工评审；测试不构成批准。

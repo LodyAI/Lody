@@ -121,7 +121,11 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
 - Static builtin capabilities exclude runtime overrides. Cache probes by `agentConfigId`
   and launched version; requests/responses carry that id. Only probes replace Provider
   command previews; actual lists stay in Session control state. Aborted probes never
-  write, and updates never hot-swap ACP. Flock ignores `fetchedAt`.
+  write, and updates never hot-swap ACP. Flock ignores `fetchedAt`. Degraded probes
+  (empty model/mode/permission select or an empty builtin catalog) never overwrite a
+  persisted capability row, and a same-source empty catalog is rejected against a healthy
+  row; the active session's full-snapshot `configOptions` contract (including `[]`)
+  stays separate so permission state always follows the agent's latest report.
 - Capability probes own unique temporary workdirs, never inherited cwd/projects. Remove
   after shutdown even on failure/cancellation; removal errors never replace probe
   outcomes. Keep provider homes unchanged.

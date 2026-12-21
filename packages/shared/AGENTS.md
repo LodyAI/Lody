@@ -122,7 +122,9 @@ Stopped queue rows retain paused drafts; explicit resends use new input identiti
 - Machine Flock retains complete `acpCapability` rows for older readers. Same-source
   option structures retain their stored current values; session selections live in Sessions.
   Per-model option rows may share a same-source shape across different current values.
-  Quota deduplication compares reset jitter with the persisted baseline, never the last notification.
+  Degraded capability entries (empty core select or empty builtin catalog) are never written
+  over healthy rows and read back as `degraded`/stale; an empty same-source observation is
+  rejected unless its launch identity changed. Quota deduplication compares reset jitter with the persisted baseline, never the last notification.
 - Quota: share `src/subscription-quota.ts`; key `agentConfigId + limitId`.
   Bound Providers ignore legacy; delete scoped rows.
 

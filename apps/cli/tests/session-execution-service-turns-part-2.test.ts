@@ -5,6 +5,7 @@ import {
   ACP_CAPABILITY_CACHE_VERSION,
   ACP_CAPABILITY_REFRESH_CACHE_TTL_MS,
   getAcpCapabilityCacheEntryAuthority,
+  machineFlockKeys,
   getMachineRoomId,
   getSessionRoomId,
   hasPendingUserTurnActivation,
@@ -822,7 +823,17 @@ describe('SessionExecutionService', () => {
     const authenticate = vi
       .spyOn(AcpAuthenticationManager.prototype, 'authenticate')
       .mockResolvedValue({ success: true, disposition: 'authenticated' });
-    const updateAcpCapabilities = vi.fn(async () => {});
+    const updateAcpCapabilities = vi.fn(async () => ({
+      kind: 'accepted' as const,
+      changed: true,
+      entry: {
+        cliType: 'registry' as const,
+        agentType: 'codex',
+        modes: [],
+        models: [],
+        fetchedAt: 1,
+      },
+    }));
     const service = new SessionExecutionService(
       createBaseDeps({
         fetchAcpCapabilities: vi.fn(() => {
@@ -1138,25 +1149,8 @@ describe('SessionExecutionService', () => {
       acknowledgedSteer: true,
     }));
     const updateAcpCapabilities = vi.fn(async () => ({
-      cliType: 'registry' as const,
-      agentType: 'deepseek',
-      modes: [],
-      models: [],
-      configOptions: [
-        {
-          id: 'model',
-          name: 'Model',
-          category: 'model',
-          type: 'select' as const,
-          currentValue: 'model-a',
-          options: [],
-        },
-      ],
-      sessionFork: false,
-      acknowledgedSteer: true,
-      sessionTitle: false,
-      sessionForkWorktree: false,
-      fetchedAt: 1,
+      kind: 'rejected' as const,
+      reason: 'empty-model-catalog' as const,
     }));
     const service = new SessionExecutionService(
       createBaseDeps({
@@ -1186,10 +1180,11 @@ describe('SessionExecutionService', () => {
           success: true,
           disposition: 'authenticated',
           capabilitiesRefreshed: false,
-          error: 'Authentication succeeded, but the provider reported no usable models',
+          error: expect.stringContaining(
+            'Provider returned an empty or degraded capability catalog (empty-model-catalog)'
+          ),
         })
       );
-      // The degraded probe is still persisted so the cache can identify it.
       expect(updateAcpCapabilities).toHaveBeenCalledOnce();
     } finally {
       authenticate.mockRestore();
@@ -1286,7 +1281,11 @@ describe('SessionExecutionService', () => {
       sessionForkWorktree: false,
       fetchedAt: 1,
     };
-    const updateAcpCapabilities = vi.fn(async () => capability);
+    const updateAcpCapabilities = vi.fn(async () => ({
+      kind: 'accepted' as const,
+      entry: capability,
+      changed: true,
+    }));
     const fetchAcpCapabilities = vi.fn(async () => ({
       modes: [],
       models: capability.models,
@@ -1382,11 +1381,15 @@ describe('SessionExecutionService', () => {
       });
       const answer = [model('deepseek-flash')];
       const updateAcpCapabilities = vi.fn(async () => ({
-        cliType,
-        agentType: 'dimcode',
-        modes: [],
-        models: [],
-        fetchedAt: 1,
+        kind: 'accepted' as const,
+        changed: true,
+        entry: {
+          cliType,
+          agentType: 'dimcode',
+          modes: [],
+          models: [],
+          fetchedAt: 1,
+        },
       }));
       const fetchAcpCapabilities = vi.fn(
         async (...args: Parameters<SessionExecutionServiceDeps['fetchAcpCapabilities']>) => {
@@ -1504,6 +1507,7 @@ describe('SessionExecutionService', () => {
         expectedSourceVersion?: () => string | undefined;
         getAcpCapabilities?: () => Promise<AcpCapabilityCacheEntry | undefined>;
         probeConfigOptions?: () => AcpConfigOptionSummary[] | undefined;
+        probeAuthMethods?: () => Array<{ type: 'agent'; id: string; name: string }> | undefined;
       } = {}
     ) => {
       const flock = new InMemoryMachineFlock();
@@ -1522,6 +1526,7 @@ describe('SessionExecutionService', () => {
         env: options.env ?? { OPENCODE_API_KEY: secretToken },
       });
       let probes = 0;
+      let writes = 0;
       let probeCommands: Array<{ name: string }> | undefined = [{ name: 'review' }];
       let onWrite: (() => void) | undefined;
       const deps = createBaseDeps({
@@ -1539,15 +1544,17 @@ describe('SessionExecutionService', () => {
             _machineId: MachineId,
             ...rest: Parameters<MachineDocument['updateAcpCapabilities']>
           ) => {
-            const entry = await machine.updateAcpCapabilities(...rest);
+            const result = await machine.updateAcpCapabilities(...rest);
+            writes += 1;
             onWrite?.();
             onWrite = undefined;
-            return entry;
+            return result;
           },
           getAgentConfigForMachineLaunch: vi.fn(async () => launchConfig),
         } as unknown as LoroDocumentManager,
         fetchAcpCapabilities: async () => {
           probes += 1;
+          const authMethods = options.probeAuthMethods?.();
           return {
             modes: [{ id: 'default', name: 'Default' }],
             models: [{ modelId: 'model-a', name: 'Model A' }],
@@ -1556,6 +1563,7 @@ describe('SessionExecutionService', () => {
             sessionFork: false,
             acknowledgedSteer: true,
             capabilitySourceVersion: sourceVersion,
+            ...(authMethods ? { authMethods } : {}),
           };
         },
         resolveAcpCapabilitySourceVersion: async () =>
@@ -1564,6 +1572,8 @@ describe('SessionExecutionService', () => {
       const service = new SessionExecutionService(deps);
       return {
         service,
+        deps,
+        writes: () => writes,
         setProbeCommands: (commands: typeof probeCommands) => {
           probeCommands = commands;
         },
@@ -1792,7 +1802,7 @@ describe('SessionExecutionService', () => {
         expect(harness.probes()).toBe(0);
       }));
 
-    it('re-probes a persisted entry whose model select advertised zero choices, then caches the healed result', () =>
+    it('fails a degraded first probe without writing, then heals when a real catalog lands', () =>
       withClock(async () => {
         let catalog: AcpConfigOptionSummary[] | undefined = [
           {
@@ -1806,20 +1816,16 @@ describe('SessionExecutionService', () => {
         ];
         const harness = createHarness({ probeConfigOptions: () => catalog });
 
-        // The degraded probe persists like any other result...
         const degraded = await harness.service.refreshMachineAcpCapabilities(request);
-        expect(degraded.success).toBe(true);
-        expect(harness.storedEntry()?.configOptions?.[0]?.options).toEqual([]);
-        expect(getAcpCapabilityCacheEntryAuthority(harness.storedEntry(), undefined)).toBe(
-          'degraded'
+        expect(degraded).toEqual(
+          expect.objectContaining({
+            success: false,
+            error: expect.stringContaining('(empty-model-catalog)'),
+          })
         );
+        expect(harness.storedEntry()).toBeUndefined();
 
-        // ...but it never answers a refresh: the cache misses and probes again.
-        await harness.service.refreshMachineAcpCapabilities(request);
-        expect(harness.probes()).toBe(2);
-
-        // Once a real catalog lands, the entry is authoritative again and the
-        // next refresh is served from it without another probe.
+        // No stale fingerprint was recorded, so the next ordinary refresh probes.
         catalog = [
           {
             id: 'model',
@@ -1830,15 +1836,179 @@ describe('SessionExecutionService', () => {
             options: [{ value: 'model-a', name: 'Model A' }],
           },
         ];
-        await harness.service.refreshMachineAcpCapabilities(request);
-        expect(harness.probes()).toBe(3);
+        const healed = await harness.service.refreshMachineAcpCapabilities(request);
+        expect(healed.success).toBe(true);
+        expect(harness.probes()).toBe(2);
         expect(getAcpCapabilityCacheEntryAuthority(harness.storedEntry(), undefined)).toBe(
           'authoritative'
         );
-
         const cached = await harness.service.refreshMachineAcpCapabilities(request);
-        expect(harness.probes()).toBe(3);
+        expect(harness.probes()).toBe(2);
         expect(cached.success).toBe(true);
+      }));
+
+    it('re-probes a historical degraded row and heals it', () =>
+      withClock(async () => {
+        const harness = createHarness({
+          probeConfigOptions: () => [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-a',
+              options: [{ value: 'model-a', name: 'Model A' }],
+            },
+          ],
+        });
+        harness.flock.set(machineFlockKeys.acpCapability(capabilityConfigId), {
+          cliType: 'registry',
+          agentType: 'opencode',
+          cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+          provenance: 'runtime',
+          sourceVersion,
+          modes: [],
+          models: [{ modelId: 'model-a', name: 'Model A' }],
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-a',
+              options: [],
+            },
+          ],
+          fetchedAt: start,
+        });
+        expect(getAcpCapabilityCacheEntryAuthority(harness.storedEntry(), undefined)).toBe(
+          'degraded'
+        );
+
+        const refreshed = await harness.service.refreshMachineAcpCapabilities(request);
+        expect(refreshed.success).toBe(true);
+        expect(harness.probes()).toBe(1);
+        expect(getAcpCapabilityCacheEntryAuthority(harness.storedEntry(), undefined)).toBe(
+          'authoritative'
+        );
+      }));
+
+    it('keeps the full previous entry when a forced refresh degrades, and re-probes next time', () =>
+      withClock(async () => {
+        let catalog: AcpConfigOptionSummary[] = [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'model-a',
+            options: [{ value: 'model-a', name: 'Model A' }],
+          },
+        ];
+        const harness = createHarness({ probeConfigOptions: () => catalog });
+        await harness.service.refreshMachineAcpCapabilities(request);
+        const healthy = harness.storedEntry();
+        const checkpoint = JSON.stringify([...harness.flock.rows.entries()]);
+
+        catalog = [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'model-a',
+            options: [],
+          },
+        ];
+        const degraded = await harness.service.refreshMachineAcpCapabilities({
+          ...request,
+          force: true,
+        });
+        expect(degraded.success).toBe(false);
+        expect(harness.storedEntry()).toEqual(healthy);
+        expect(JSON.stringify([...harness.flock.rows.entries()])).toBe(checkpoint);
+
+        catalog = [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'model-a',
+            options: [{ value: 'model-a', name: 'Model A' }],
+          },
+        ];
+        const ordinary = await harness.service.refreshMachineAcpCapabilities(request);
+        expect(ordinary.success).toBe(true);
+        // The forced failure invalidated the fingerprint, so the ordinary call
+        // probed instead of answering from the old entry.
+        expect(harness.probes()).toBe(3);
+      }));
+
+    it('ignores a created-session capability update whose Provider launch changed', () =>
+      withClock(async () => {
+        const harness = createHarness();
+        await harness.service.refreshMachineAcpCapabilities(request);
+        const stored = harness.storedEntry();
+        const writes = harness.writes();
+        harness.editEnv({ OPENCODE_API_KEY: `${secretToken}-rotated` });
+        const debug = vi.spyOn(harness.deps.logger, 'debug');
+        harness.service['scheduleCreatedSessionCapabilityUpdate'](
+          {
+            sessionId: 'stale-session' as SessionId,
+            getAcpCapabilities: () => ({
+              modes: [{ id: 'default', name: 'Default' }],
+              models: [{ modelId: 'model-a', name: 'Model A' }],
+              sessionFork: false,
+              acknowledgedSteer: true,
+            }),
+            getAcpCapabilitySourceVersion: () => sourceVersion,
+          } as unknown as Parameters<
+            SessionExecutionService['scheduleCreatedSessionCapabilityUpdate']
+          >[0],
+          {
+            agentConfigId: capabilityConfigId,
+            agentCliType: 'registry',
+            agentType: 'opencode',
+            env: { OPENCODE_API_KEY: secretToken },
+          } as SessionConfig
+        );
+
+        await vi.waitFor(() =>
+          expect(debug).toHaveBeenCalledWith(
+            expect.stringContaining('stale Provider launch'),
+            expect.anything()
+          )
+        );
+        expect(harness.writes()).toBe(writes);
+        expect(harness.storedEntry()).toEqual(stored);
+      }));
+
+    it('keeps advertised auth methods on a degraded refresh failure without granting authRequired', () =>
+      withClock(async () => {
+        const harness = createHarness({
+          probeAuthMethods: () => [{ type: 'agent', id: 'oauth', name: 'OAuth' }],
+          probeConfigOptions: () => [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-a',
+              options: [],
+            },
+          ],
+        });
+
+        const failed = await harness.service.refreshMachineAcpCapabilities(request);
+        expect(failed).toEqual(
+          expect.objectContaining({
+            success: false,
+            authMethods: [{ type: 'agent', id: 'oauth', name: 'OAuth' }],
+          })
+        );
+        expect(failed.authRequired).toBeUndefined();
+        expect(harness.storedEntry()).toBeUndefined();
       }));
   });
 
@@ -1851,7 +2021,17 @@ describe('SessionExecutionService', () => {
       await fetched;
       return { modes: [], models: [] };
     });
-    const updateAcpCapabilities = vi.fn(async () => {});
+    const updateAcpCapabilities = vi.fn(async () => ({
+      kind: 'accepted' as const,
+      changed: true,
+      entry: {
+        cliType: 'registry' as const,
+        agentType: 'codex',
+        modes: [],
+        models: [],
+        fetchedAt: 1,
+      },
+    }));
 
     const deps = createBaseDeps({
       workspaceDocument: {
@@ -1906,7 +2086,17 @@ describe('SessionExecutionService', () => {
       await fetched;
       return { modes: [], models: [] };
     });
-    const updateAcpCapabilities = vi.fn(async () => {});
+    const updateAcpCapabilities = vi.fn(async () => ({
+      kind: 'accepted' as const,
+      changed: true,
+      entry: {
+        cliType: 'registry' as const,
+        agentType: 'codex',
+        modes: [],
+        models: [],
+        fetchedAt: 1,
+      },
+    }));
     const service = new SessionExecutionService(
       createBaseDeps({
         fetchAcpCapabilities,
@@ -1969,7 +2159,17 @@ describe('SessionExecutionService', () => {
       });
       throw new Error('unreachable');
     });
-    const updateAcpCapabilities = vi.fn(async () => {});
+    const updateAcpCapabilities = vi.fn(async () => ({
+      kind: 'accepted' as const,
+      changed: true,
+      entry: {
+        cliType: 'registry' as const,
+        agentType: 'codex',
+        modes: [],
+        models: [],
+        fetchedAt: 1,
+      },
+    }));
     const service = new SessionExecutionService(
       createBaseDeps({
         fetchAcpCapabilities,

@@ -2239,6 +2239,15 @@ describe('SessionExecutionService', () => {
           },
           getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
           getAcpCapabilities: vi.fn(async () => undefined),
+          getAgentConfigForMachineLaunch: vi.fn(async () => ({
+            id: capabilityConfigId,
+            machineId,
+            name: 'Test Provider',
+            description: undefined,
+            cliType: 'builtin' as const,
+            agentType: titleAgentType,
+            env: {},
+          })),
           updateAcpCapabilities,
         } as unknown as LoroDocumentManager,
         buildAcpPromptBlocks: async ({ inputBlocks }) =>

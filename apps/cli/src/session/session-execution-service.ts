@@ -112,6 +112,7 @@ import type { AuthMethod, ContentBlock } from '@/agent/drivers/protocol-driver';
 import type { ModelInfo } from '@lody/shared';
 import {
   type AcpCapabilityCacheEntry,
+  type AcpCapabilityOverwriteRejectionReason,
   type AcpCommandSummary,
   type AcpConfigOptionSummary,
   type AcpConfigOptionValue,
@@ -132,6 +133,7 @@ import {
   type ChatFailedReason,
   type CustomAcpLaunchSpec,
   decideAcpCapabilityRefreshCache,
+  getAcpCapabilityDegradationReason,
   getMachineHostType,
   getMachineRoomId,
   getManagedBuiltinRuntimeByAgentType,
@@ -139,7 +141,6 @@ import {
   getServerNow,
   getSessionRoomId,
   hasBuiltinRuntimeOverrideValues,
-  hasEmptyModelSelectOption,
   hasManagedAccountProfile,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
@@ -1734,6 +1735,9 @@ export class SessionExecutionService {
    * An empty map after restart just means each config probes once.
    */
   private readonly acpCapabilityLaunchInputFingerprints = new Map<AgentConfigId, string>();
+  /** Latest started refresh per config, so an older probe cannot commit after a newer one. */
+  private readonly acpCapabilityRefreshGenerations = new Map<AgentConfigId, number>();
+  private readonly acpCapabilityCommitQueues = new Map<AgentConfigId, Promise<void>>();
 
   // Coalesce concurrent install requests for the same agent so the user clicking
   // "download" twice (or a refresh racing an install) triggers a single download.
@@ -10288,6 +10292,47 @@ export class SessionExecutionService {
     }
 
     void (async () => {
+      const document = this.deps.workspaceDocument;
+      if (typeof document.getAgentConfigForMachineLaunch === 'function') {
+        const currentConfig = await document.getAgentConfigForMachineLaunch(
+          agentConfigId,
+          this.deps.machineId
+        );
+        if (!currentConfig) return;
+        const sessionFingerprint = fingerprintAcpLaunchInputs({
+          configId: agentConfigId,
+          cliType: config.agentCliType,
+          agentType: config.agentType,
+          env: config.env,
+          customAcp: config.customAcp,
+          runtimeOverrides: config.runtimeOverrides,
+          magpieGatewayUrl: config.magpieGatewayUrl,
+          codexAuth: config.codexAuth,
+          accountProfile: config.accountProfile,
+          profileSharedAssets: config.profileSharedAssets,
+        });
+        const currentFingerprint = fingerprintAcpLaunchInputs({
+          configId: agentConfigId,
+          cliType: currentConfig.cliType,
+          agentType: currentConfig.agentType,
+          env: currentConfig.env,
+          customAcp: currentConfig.customAcp,
+          runtimeOverrides: currentConfig.runtimeOverrides,
+          magpieGatewayUrl: currentConfig.magpieGatewayUrl,
+          codexAuth: currentConfig.codexAuth,
+          accountProfile: currentConfig.accountProfile,
+          profileSharedAssets: currentConfig.profileSharedAssets,
+        });
+        // A fire-and-forget write from an old launch must not replace the
+        // capabilities of a Provider that has since been edited.
+        if (sessionFingerprint !== currentFingerprint) {
+          this.deps.logger.debug(
+            `[${session.sessionId}] Skipped ACP capability update from a stale Provider launch`,
+            { configId: agentConfigId }
+          );
+          return;
+        }
+      }
       const sourceVersion =
         session.getAcpCapabilitySourceVersion?.() ??
         getAcpCapabilitySourceVersion({
@@ -10298,7 +10343,7 @@ export class SessionExecutionService {
           magpieGatewayUrl: config.magpieGatewayUrl,
           env: config.env,
         });
-      await this.deps.workspaceDocument.updateAcpCapabilities(
+      const result = await document.updateAcpCapabilities(
         this.deps.machineId,
         agentConfigId,
         config.agentCliType,
@@ -10316,8 +10361,15 @@ export class SessionExecutionService {
           sessionTitle: capabilities.sessionTitle,
           rateLimits: capabilities.rateLimits,
           modelCapabilities: capabilities.modelCapabilities,
+          runtimeOverrides: config.runtimeOverrides,
         }
       );
+      if (result.kind === 'rejected') {
+        this.deps.logger.debug(
+          `[${session.sessionId}] Ignored degraded ACP capability update from created session (${result.reason})`,
+          { configId: agentConfigId }
+        );
+      }
     })().catch((error: unknown) => {
       this.deps.logger.debug(
         `[${session.sessionId}] Failed to update ACP capabilities from created session: ${formatErrorMessage(
@@ -10572,7 +10624,11 @@ export class SessionExecutionService {
             error: refresh.error ?? 'Authentication succeeded, but capability refresh failed',
           };
         }
-        if (hasEmptyModelSelectOption(refresh.capability?.configOptions)) {
+        if (
+          getAcpCapabilityDegradationReason(refresh.capability, {
+            runtimeOverrides: config.runtimeOverrides,
+          }) !== undefined
+        ) {
           // Auth worked, but the agent's catalog is still degraded: that is not
           // a successful verification, and the caller must not mark the provider
           // verified on the strength of the authentication alone.
@@ -10826,12 +10882,33 @@ export class SessionExecutionService {
     return decision.entry;
   }
 
+  private serializeAcpCapabilityCommit<T>(
+    configId: AgentConfigId,
+    operation: () => Promise<T>
+  ): Promise<T> {
+    const previous = this.acpCapabilityCommitQueues.get(configId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(operation);
+    const tail = next.then(
+      () => undefined,
+      () => undefined
+    );
+    this.acpCapabilityCommitQueues.set(configId, tail);
+    void tail.then(() => {
+      if (this.acpCapabilityCommitQueues.get(configId) === tail) {
+        this.acpCapabilityCommitQueues.delete(configId);
+      }
+    });
+    return next;
+  }
+
   private async executeAcpRefresh(
     message: ResolvedMachineAcpCapabilitiesRefreshRequest,
     options: AcpBinaryProgressOptions = {}
   ): Promise<MachineAcpCapabilitiesRefreshResponse> {
     try {
       options.signal?.throwIfAborted();
+      const generation = (this.acpCapabilityRefreshGenerations.get(message.configId) ?? 0) + 1;
+      this.acpCapabilityRefreshGenerations.set(message.configId, generation);
       let managedProfile: ResolvedManagedProfile | undefined;
       if (hasManagedAccountProfile(message)) {
         const config = await this.deps.workspaceDocument.getAgentConfigForMachineLaunch(
@@ -10936,47 +11013,88 @@ export class SessionExecutionService {
         authMethods && usesAcpProtocolAuthentication(message.cliType, message.agentType)
           ? authMethods.map(summarizeAcpAuthMethod)
           : undefined;
-      const capability = await this.deps.workspaceDocument.updateAcpCapabilities(
-        this.deps.machineId,
-        message.configId,
-        message.cliType,
-        message.agentType,
-        modes,
-        models,
-        configOptions,
-        availableCommands,
-        sessionFork,
-        capabilitySourceVersion ??
-          getAcpCapabilitySourceVersion({
-            cliType: message.cliType,
-            agentType: message.agentType,
-            customAcp: message.customAcp,
-            runtimeOverrides: message.runtimeOverrides,
-            magpieGatewayUrl: message.magpieGatewayUrl,
-            env: message.env,
-          }),
-        modelReasoningEfforts,
-        acknowledgedSteer,
-        goalActions,
-        {
-          signal: options.signal,
-          sessionTitle,
-          rateLimits,
-          modelCapabilities,
-          authMethods: advertisedAuthMethods,
-          modelConfigOptions,
+      const launchFingerprint = fingerprintAcpLaunchInputs(message);
+      const recordedFingerprint = this.acpCapabilityLaunchInputFingerprints.get(message.configId);
+      const launchInputsChanged =
+        recordedFingerprint !== undefined && recordedFingerprint !== launchFingerprint;
+      const commit = await this.serializeAcpCapabilityCommit(message.configId, async () => {
+        if (this.acpCapabilityRefreshGenerations.get(message.configId) !== generation) {
+          return { kind: 'superseded' as const };
         }
-      );
-      this.acpCapabilityLaunchInputFingerprints.set(
-        message.configId,
-        fingerprintAcpLaunchInputs(message)
-      );
-      if (hasEmptyModelSelectOption(configOptions)) {
-        this.deps.logger.warn(
-          `[acp-refresh] ${message.cliType}/${message.agentType} advertised a model select with zero options; the persisted entry stays degraded and will be re-probed on the next refresh`,
-          { configId: message.configId }
+        const write = await this.deps.workspaceDocument.updateAcpCapabilities(
+          this.deps.machineId,
+          message.configId,
+          message.cliType,
+          message.agentType,
+          modes,
+          models,
+          configOptions,
+          availableCommands,
+          sessionFork,
+          capabilitySourceVersion ??
+            getAcpCapabilitySourceVersion({
+              cliType: message.cliType,
+              agentType: message.agentType,
+              customAcp: message.customAcp,
+              runtimeOverrides: message.runtimeOverrides,
+              magpieGatewayUrl: message.magpieGatewayUrl,
+              env: message.env,
+            }),
+          modelReasoningEfforts,
+          acknowledgedSteer,
+          goalActions,
+          {
+            signal: options.signal,
+            sessionTitle,
+            rateLimits,
+            modelCapabilities,
+            authMethods: advertisedAuthMethods,
+            modelConfigOptions,
+            ...(message.runtimeOverrides !== undefined
+              ? { runtimeOverrides: message.runtimeOverrides }
+              : {}),
+            ...(launchInputsChanged ? { launchInputsChanged: true } : {}),
+          }
+        );
+        if (write.kind === 'rejected') {
+          // A failed forced refresh must not leave the old fingerprint behind,
+          // or the next unforced request would answer from the old entry.
+          if (
+            this.acpCapabilityLaunchInputFingerprints.get(message.configId) === launchFingerprint
+          ) {
+            this.acpCapabilityLaunchInputFingerprints.delete(message.configId);
+          }
+          return { kind: 'rejected' as const, reason: write.reason };
+        }
+        this.acpCapabilityLaunchInputFingerprints.set(message.configId, launchFingerprint);
+        return { kind: 'accepted' as const, capability: write.entry };
+      });
+      if (commit.kind === 'superseded') {
+        this.deps.logger.debug(
+          `[acp-capabilities] Ignored superseded refresh result (cliType=${message.cliType} agentType=${message.agentType})`
+        );
+        return await this.buildFailedAcpRefreshResponse(
+          message,
+          new Error('Provider changed during verification')
         );
       }
+      if (commit.kind === 'rejected') {
+        this.deps.logger.warn(
+          `[acp-capabilities] Rejected degraded capability result (cliType=${message.cliType} agentType=${message.agentType} reason=${commit.reason}); keeping the previous entry`,
+          {
+            configId: message.configId,
+            cliType: message.cliType,
+            agentType: message.agentType,
+            reason: commit.reason,
+          }
+        );
+        return await this.buildFailedAcpRefreshResponse(
+          message,
+          new Error(formatAcpCapabilityDegradationError(commit.reason)),
+          { advertisedAuthMethods }
+        );
+      }
+      const capability = commit.capability;
 
       return {
         type: 'machine/acp-capabilities-refresh_response',
@@ -11004,7 +11122,8 @@ export class SessionExecutionService {
 
   private async buildFailedAcpRefreshResponse(
     message: ResolvedMachineAcpCapabilitiesRefreshRequest,
-    error: unknown
+    error: unknown,
+    options: { advertisedAuthMethods?: MachineAcpAuthMethodSummary[] } = {}
   ): Promise<MachineAcpCapabilitiesRefreshResponse> {
     const errorMessage = formatErrorMessage(error);
     this.deps.logger.debug(
@@ -11014,16 +11133,18 @@ export class SessionExecutionService {
       error instanceof AcpAuthenticationRequiredError
         ? error.authMethods.map(summarizeAcpAuthMethod)
         : undefined;
-    if (requiredAuthMethods) {
-      // The agent answered "authenticate first" before any capability write, yet it did
-      // publish its methods. Record them: a Provider added a moment ago becomes a visible
-      // sign-in method without a second probe.
+    const methodsToRecord = requiredAuthMethods ?? options.advertisedAuthMethods;
+    if (methodsToRecord) {
+      // The agent answered "authenticate first" or completed initialize before
+      // its catalog degraded. Record the advertised methods independently so a
+      // Provider becomes visible as a sign-in target without refreshing its
+      // capability timestamp.
       await Promise.resolve()
         .then(() =>
           this.deps.workspaceDocument.updateAcpAuthMethods?.(
             this.deps.machineId,
             message.configId,
-            requiredAuthMethods
+            methodsToRecord
           )
         )
         .catch((cause: unknown) => {
@@ -11032,6 +11153,11 @@ export class SessionExecutionService {
           );
         });
     }
+    const authFields = requiredAuthMethods
+      ? { authRequired: true, authMethods: requiredAuthMethods }
+      : options.advertisedAuthMethods !== undefined
+        ? { authMethods: options.advertisedAuthMethods }
+        : {};
     return {
       type: 'machine/acp-capabilities-refresh_response',
       machineId: this.deps.machineId,
@@ -11039,7 +11165,7 @@ export class SessionExecutionService {
       cliType: message.cliType,
       agentType: message.agentType,
       success: false,
-      ...(requiredAuthMethods ? { authRequired: true, authMethods: requiredAuthMethods } : {}),
+      ...authFields,
       error: errorMessage,
     };
   }
@@ -11409,6 +11535,11 @@ const findRegistryAcpAgent = (agentType: string): RegistryAcpAgent | undefined =
  * only so the long-lived map does not retain another plaintext copy of the env;
  * it is never persisted, synced, or logged.
  */
+const formatAcpCapabilityDegradationError = (
+  reason: AcpCapabilityOverwriteRejectionReason
+): string =>
+  `Provider returned an empty or degraded capability catalog (${reason}). The previous capabilities were kept.`;
+
 const fingerprintAcpLaunchInputs = (inputs: {
   configId: AgentConfigId;
   cliType: AgentConfigCliType;

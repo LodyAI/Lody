@@ -17,6 +17,18 @@ use std::sync::Arc;
 
 pub const MAX_SCHEDULE_PROMPT_BYTES: usize = 32 * 1024;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcpCapabilityWriteContext {
+    /// Whether the daemon observed different launch inputs than the entry's source.
+    pub launch_inputs_changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpCapabilityWriteOutcome {
+    Accepted { changed: bool },
+    Rejected { reason: String },
+}
+
 pub fn validate_schedule_identifier(label: &str, raw: &str) -> PortResult<String> {
     let trimmed = raw.trim();
     let valid = !trimmed.is_empty()
@@ -1657,8 +1669,9 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _machine_id: &str,
         _config_id: &str,
         _entry: &Value,
-    ) -> PortResult<()> {
-        Ok(())
+        _context: AcpCapabilityWriteContext,
+    ) -> PortResult<AcpCapabilityWriteOutcome> {
+        Ok(AcpCapabilityWriteOutcome::Accepted { changed: false })
     }
 
     fn write_acp_auth_methods(

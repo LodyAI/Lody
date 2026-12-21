@@ -27,7 +27,7 @@ describe('provider-status', () => {
     cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
     provenance: 'runtime',
     sourceVersion: 'builtin-kimi:0.29.0',
-    modes: [],
+    modes: [{ id: 'auto', name: 'Auto' }],
     models: [],
     configOptions: [],
     availableCommands: [],
@@ -62,6 +62,33 @@ describe('provider-status', () => {
           capabilities({ ...runtimeEntry, cacheVersion: ACP_CAPABILITY_CACHE_VERSION - 1 })
         )
       ).toBe('passed');
+    });
+
+    it('does not treat a degraded or empty builtin probe as verified', () => {
+      expect(
+        resolveInitialOnboardingProviderStatus(
+          config,
+          capabilities({ ...runtimeEntry, modes: [], configOptions: [] })
+        )
+      ).toBe('untested');
+      expect(
+        resolveInitialOnboardingProviderStatus(
+          config,
+          capabilities({
+            ...runtimeEntry,
+            configOptions: [
+              {
+                id: 'model',
+                name: 'Model',
+                category: 'model',
+                type: 'select',
+                currentValue: 'model-a',
+                options: [],
+              },
+            ],
+          })
+        )
+      ).toBe('untested');
     });
   });
 });

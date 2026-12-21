@@ -118,6 +118,11 @@ Cost analysis: a degraded entry re-probes on each non-forced refresh until it he
 requests already re-probed; automatic startup refresh is latched per config per runtime pass, so
 a stuck-degraded config costs at most one probe per renderer start.
 
+Writes now also reject explicit degradation (an empty model/mode/permission select or an empty
+builtin catalog) and same-source empty overwrites at the persisted-row boundary in both CLIs,
+so only historical rows can reach that stale state; rejected refreshes fail, invalidate their
+launch-input record, and keep advertised `authMethods` independent.
+
 Resolving "the version a probe would stamp" is the non-obvious part. The stored version is the one
 the *launcher* produced, and for managed builtins that includes the installed runtime version
 (`builtin-kimi:0.36.0`), which `getAcpCapabilitySourceVersion(input)` alone cannot reproduce.

@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
+  assessAcpCapabilityOverwrite,
   decideAcpCapabilityRefreshCache,
   getAcpCapabilityCacheEntryAuthority,
   getAcpCapabilityCacheStaleReason,
+  getAcpCapabilityDegradationReason,
   getReadableAcpCapabilityCacheEntry,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
+  hasEmptyCoreSelectOption,
   hasEmptyModelSelectOption,
   isAcpCapabilityCacheEntryCurrent,
+  isUsableObservedModelConfigOptions,
   type AcpCapabilityCacheEntry,
 } from '../src/ai';
 import {
@@ -258,6 +262,242 @@ describe('ACP capability refresh cache decision', () => {
         nowMs: 1_000_000,
       })
     ).toEqual({ hit: false, reason: 'not-runtime-provenance' });
+  });
+});
+
+describe('ACP capability degradation and overwrite protection', () => {
+  const currentEntry = (
+    overrides: Partial<AcpCapabilityCacheEntry> = {}
+  ): AcpCapabilityCacheEntry => ({
+    ...entry(ACP_CAPABILITY_CACHE_VERSION),
+    fetchedAt: 1_000_000,
+    ...overrides,
+  });
+  const healthy = currentEntry({
+    modes: [{ id: 'default', name: 'Default' }],
+    models: [{ modelId: 'model-a', name: 'Model A' }],
+    configOptions: [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'model-a',
+        options: [{ value: 'model-a', name: 'Model A' }],
+      },
+    ],
+  });
+  const emptyCustom = currentEntry({
+    cliType: 'registry',
+    agentType: 'opencode',
+    sourceVersion: 'opencode@1.0.0',
+    modes: [],
+    models: [],
+    configOptions: undefined,
+  });
+
+  it('classifies empty core selects and builtin empty catalogs as degraded', () => {
+    const emptyMode = currentEntry({
+      configOptions: [
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          currentValue: 'default',
+          options: [],
+        },
+      ],
+    });
+    expect(hasEmptyCoreSelectOption(emptyMode.configOptions)).toBe(true);
+    expect(getAcpCapabilityDegradationReason(emptyMode)).toBe('empty-core-select');
+    expect(getAcpCapabilityCacheEntryAuthority(emptyMode, undefined)).toBe('degraded');
+    expect(getAcpCapabilityCacheStaleReason(emptyMode, emptyMode.sourceVersion!)).toBe(
+      'empty-core-select'
+    );
+
+    const emptyBuiltin = currentEntry({
+      sourceVersion: 'builtin-codex:test',
+      modes: [],
+      models: [],
+      configOptions: undefined,
+    });
+    expect(getAcpCapabilityDegradationReason(emptyBuiltin)).toBe('empty-builtin-catalog');
+    expect(getAcpCapabilityCacheEntryAuthority(emptyBuiltin, undefined)).toBe('degraded');
+    expect(getAcpCapabilityCacheStaleReason(emptyBuiltin, emptyBuiltin.sourceVersion!)).toBe(
+      'empty-builtin-catalog'
+    );
+
+    // Boolean options carry `options: []` by contract, and minimal custom agents
+    // may legitimately expose no catalog at all.
+    const booleanOnly = currentEntry({
+      configOptions: [
+        {
+          id: 'plan',
+          name: 'Plan',
+          type: 'boolean',
+          currentValue: false,
+          options: [],
+        },
+      ],
+    });
+    expect(getAcpCapabilityDegradationReason(booleanOnly)).toBeUndefined();
+    expect(getAcpCapabilityDegradationReason(emptyCustom)).toBeUndefined();
+    // Runtime overrides are not described by the static table.
+    expect(
+      getAcpCapabilityDegradationReason(
+        { ...emptyBuiltin, sourceVersion: `${emptyBuiltin.sourceVersion}+override:{"codexPath":"/x"}` },
+        { runtimeOverrides: { codexPath: '/x' } }
+      )
+    ).toBeUndefined();
+  });
+
+  it('accepts legitimate reductions and changed sources but rejects empty overwrites', () => {
+    expect(
+      assessAcpCapabilityOverwrite({
+        existing: healthy,
+        incoming: currentEntry({
+          ...healthy,
+          models: [],
+        }),
+      })
+    ).toEqual({ accepted: true });
+    expect(
+      assessAcpCapabilityOverwrite({
+        existing: healthy,
+        incoming: {
+          ...healthy,
+          modes: [],
+          models: [],
+          configOptions: undefined,
+        },
+      })
+    ).toEqual({ accepted: false, reason: 'empty-catalog-overwrite' });
+    expect(
+      assessAcpCapabilityOverwrite({
+        existing: healthy,
+        incoming: {
+          ...healthy,
+          models: [],
+          configOptions: [
+            {
+              id: 'mode',
+              name: 'Mode',
+              category: 'mode',
+              type: 'select',
+              currentValue: 'default',
+              options: [{ value: 'default', name: 'Default' }],
+            },
+          ],
+        },
+      })
+    ).toEqual({ accepted: true });
+    expect(
+      assessAcpCapabilityOverwrite({
+        existing: healthy,
+        incoming: { ...healthy, models: [{ modelId: 'model-b', name: 'Model B' }] },
+      })
+    ).toEqual({ accepted: true });
+    const emptyBuiltin = currentEntry({
+      sourceVersion: 'builtin-codex:test',
+      modes: [],
+      models: [],
+      configOptions: undefined,
+    });
+    expect(
+      assessAcpCapabilityOverwrite({
+        existing: healthy,
+        incoming: emptyBuiltin,
+      })
+    ).toEqual({ accepted: false, reason: 'empty-builtin-catalog' });
+    expect(
+      assessAcpCapabilityOverwrite({
+        existing: healthy,
+        incoming: { ...emptyCustom, sourceVersion: 'opencode@2.0.0' },
+      })
+    ).toEqual({ accepted: true });
+    expect(
+      assessAcpCapabilityOverwrite({
+        existing: { ...healthy, cliType: 'registry', agentType: 'opencode', sourceVersion: 'opencode@1.0.0' },
+        incoming: { ...emptyCustom, sourceVersion: 'opencode@1.0.0' },
+        launchInputsChanged: true,
+      })
+    ).toEqual({ accepted: true });
+    expect(
+      assessAcpCapabilityOverwrite({
+        existing: undefined,
+        incoming: emptyCustom,
+      })
+    ).toEqual({ accepted: true });
+    expect(
+      assessAcpCapabilityOverwrite({
+        existing: currentEntry({
+          cliType: 'registry',
+          agentType: 'opencode',
+          sourceVersion: 'opencode@1.0.0',
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-a',
+              options: [],
+            },
+          ],
+        }),
+        incoming: { ...healthy, cliType: 'registry', agentType: 'opencode', sourceVersion: 'opencode@1.0.0' },
+      })
+    ).toEqual({ accepted: true });
+  });
+
+  it('validates raw per-model observations without rejecting an empty stored shape', () => {
+    expect(
+      isUsableObservedModelConfigOptions(
+        [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'model-a',
+            options: [{ value: 'model-a', name: 'Model A' }],
+          },
+        ],
+        { requireModelSelector: true }
+      )
+    ).toBe(true);
+    expect(
+      isUsableObservedModelConfigOptions(
+        [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'model-a',
+            options: [],
+          },
+        ],
+        { requireModelSelector: true }
+      )
+    ).toBe(false);
+    expect(isUsableObservedModelConfigOptions([], {})).toBe(true);
+    expect(
+      isUsableObservedModelConfigOptions(
+        [
+          {
+            id: 'permission_mode',
+            name: 'Permissions',
+            category: '_permission',
+            type: 'select',
+            currentValue: 'ask',
+            options: [],
+          },
+        ],
+        {}
+      )
+    ).toBe(false);
   });
 });
 

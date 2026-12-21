@@ -552,6 +552,28 @@ describe('buildAcpSelectorOptions', () => {
     expect(options.modelOptions.map((option) => option.value)).toEqual(['gpt-5.6-sol']);
   });
 
+  it('falls back to static builtin options for a completely degraded catalog without granting authority', () => {
+    const options = buildAcpSelectorOptions({
+      configId: agentConfigId,
+      cliType: 'builtin',
+      agentType: 'codex',
+      machine: machineWithCapabilities({
+        [agentConfigId]: {
+          cliType: 'builtin',
+          agentType: 'codex',
+          cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+          provenance: 'runtime',
+          modes: [],
+          models: [],
+          fetchedAt: 1,
+        },
+      }),
+    });
+
+    expect(options.capabilityAuthority).toBe('provisional');
+    expect(options.modelOptions.length).toBeGreaterThan(0);
+  });
+
   it('keeps a provisional persisted value visible until runtime validation', () => {
     const options = buildAcpSelectorOptions({
       configId: agentConfigId,

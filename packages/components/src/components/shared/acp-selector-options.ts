@@ -13,6 +13,7 @@ import {
   isAcpThoughtLevelConfigOption,
   getAcpCapabilityCacheKey,
   getAcpCapabilityCacheEntryAuthority,
+  getAcpCapabilityDegradationReason,
   getBuiltinDefaultModeId,
   getStaticBuiltinAcpCapabilities,
   type AcpCapabilityAuthority,
@@ -355,6 +356,29 @@ const resolveConfigOptions = (target?: AcpSelectorTarget): ResolvedConfigOptions
             name: m.name ?? m.modelId,
           })),
         });
+      }
+      if (synthesized.length === 0) {
+        const degraded =
+          getAcpCapabilityDegradationReason(capability, {
+            runtimeOverrides: target.runtimeOverrides,
+          }) !== undefined;
+        if (degraded) {
+          // A builtin whose persisted catalog collapsed completely can still
+          // render its static defaults for the picker only, never as verified
+          // authority for fork/steer/validation.
+          const staticFallback = getStaticBuiltinAcpCapabilities(
+            target.cliType,
+            target.agentType,
+            target.runtimeOverrides
+          );
+          if (staticFallback) {
+            return {
+              authority: 'provisional',
+              configOptions: staticFallback.configOptions,
+              modelReasoningEfforts: staticFallback.modelReasoningEfforts,
+            };
+          }
+        }
       }
       return {
         authority,

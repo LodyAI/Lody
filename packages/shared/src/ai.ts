@@ -616,6 +616,133 @@ export const isAcpCapabilityCacheEntryCurrentForRuntimeOverrides = (
   );
 };
 
+export type AcpCapabilityDegradationReason =
+  | 'empty-model-catalog'
+  | 'empty-core-select'
+  | 'empty-builtin-catalog';
+
+export type AcpCapabilityOverwriteRejectionReason =
+  | AcpCapabilityDegradationReason
+  | 'empty-catalog-overwrite';
+
+type AcpCapabilityDegradationContext = {
+  runtimeOverrides?: BuiltinRuntimeOverrides;
+};
+
+type AcpCapabilityDegradationInput = Pick<
+  AcpCapabilityCacheEntry,
+  'cliType' | 'agentType' | 'modes' | 'models' | 'configOptions' | 'sourceVersion'
+>;
+
+const hasAcpCapabilityCatalog = (entry: Pick<AcpCapabilityCacheEntry, 'modes' | 'models' | 'configOptions'>): boolean =>
+  entry.modes.length > 0 || entry.models.length > 0 || (entry.configOptions?.length ?? 0) > 0;
+
+const hasRuntimeOverrideSourceVersion = (sourceVersion: string | undefined): boolean =>
+  sourceVersion?.includes('+override:') === true;
+
+/**
+ * Why a capability entry is not a complete, usable catalog.
+ *
+ * The explicit forms are unambiguous probe failures: a select option that
+ * advertises no choices (the picker renders it directly), or a builtin with a
+ * static catalog reporting no modes, models or options at all. A minimal
+ * custom/registry agent that legitimately exposes nothing stays usable, and a
+ * Codex gateway that omits the model selector while keeping other options is
+ * not treated as degraded merely because `models` is empty.
+ */
+export const getAcpCapabilityDegradationReason = (
+  entry: AcpCapabilityDegradationInput | undefined,
+  context: AcpCapabilityDegradationContext = {}
+): AcpCapabilityDegradationReason | undefined => {
+  if (!entry) return undefined;
+  if (hasEmptyModelSelectOption(entry.configOptions)) return 'empty-model-catalog';
+  if (hasEmptyCoreSelectOption(entry.configOptions)) return 'empty-core-select';
+  const runtimeOverridden =
+    context.runtimeOverrides !== undefined
+      ? hasBuiltinRuntimeOverrideValues(context.runtimeOverrides)
+      : hasRuntimeOverrideSourceVersion(entry.sourceVersion);
+  if (runtimeOverridden) return undefined;
+  const staticCapabilities = getStaticBuiltinAcpCapabilities(entry.cliType, entry.agentType);
+  if (
+    staticCapabilities &&
+    hasAcpCapabilityCatalog(staticCapabilities) &&
+    !hasAcpCapabilityCatalog(entry)
+  ) {
+    return 'empty-builtin-catalog';
+  }
+  return undefined;
+};
+
+export type AcpCapabilityOverwriteDecision =
+  | { accepted: true }
+  | { accepted: false; reason: AcpCapabilityOverwriteRejectionReason };
+
+/**
+ * Decides whether a probe or session observation may replace a persisted
+ * capability row.
+ *
+ * Explicit degradation is rejected even on a first probe. A completely empty
+ * incoming catalog is also rejected as a relative overwrite while the existing
+ * row is healthy for the same launch identity; valid reductions (fewer models,
+ * a removed effort control, an omitted model selector with healthy options) and
+ * a changed source or launch fingerprint are accepted so a real configuration
+ * change cannot be locked behind its predecessor.
+ */
+export const assessAcpCapabilityOverwrite = (args: {
+  existing: AcpCapabilityCacheEntry | undefined;
+  incoming: AcpCapabilityCacheEntry;
+  runtimeOverrides?: BuiltinRuntimeOverrides;
+  launchInputsChanged?: boolean;
+}): AcpCapabilityOverwriteDecision => {
+  const incomingDegradation = getAcpCapabilityDegradationReason(args.incoming, {
+    runtimeOverrides: args.runtimeOverrides,
+  });
+  if (incomingDegradation) {
+    return { accepted: false, reason: incomingDegradation };
+  }
+  const { existing, incoming } = args;
+  if (!existing || args.launchInputsChanged === true) {
+    return { accepted: true };
+  }
+  const sameSource =
+    existing.cliType === incoming.cliType &&
+    existing.agentType === incoming.agentType &&
+    existing.sourceVersion === incoming.sourceVersion;
+  if (!sameSource) {
+    return { accepted: true };
+  }
+  const existingDegradation = getAcpCapabilityDegradationReason(existing, {
+    runtimeOverrides: args.runtimeOverrides,
+  });
+  if (
+    existingDegradation ||
+    !hasAcpCapabilityCatalog(existing) ||
+    hasAcpCapabilityCatalog(incoming)
+  ) {
+    return { accepted: true };
+  }
+  return { accepted: false, reason: 'empty-catalog-overwrite' };
+};
+
+/**
+ * Whether raw observed options (with a model selector) or an already-stripped
+ * per-model shape is safe to persist. Raw observations must identify a model
+ * with choices; a stored shape may legitimately be empty when that model has no
+ * other controls, but may never contain an empty core select.
+ */
+export const isUsableObservedModelConfigOptions = (
+  configOptions: readonly AcpConfigOptionSummary[] | undefined,
+  options: { requireModelSelector?: boolean } = {}
+): boolean => {
+  if (options.requireModelSelector) {
+    const modelOption = configOptions?.find(
+      (option) => option.type === 'select' && option.category === 'model'
+    );
+    if (!modelOption || modelOption.options.length === 0) return false;
+  }
+  return !hasEmptyCoreSelectOption(configOptions);
+};
+
 export const getAcpCapabilityCacheEntryAuthority = (
   entry: AcpCapabilityCacheEntry | undefined,
   runtimeOverrides: BuiltinRuntimeOverrides | undefined
@@ -630,11 +757,12 @@ export const getAcpCapabilityCacheEntryAuthority = (
   if (readableEntry.provenance !== 'runtime') {
     return 'provisional';
   }
-  // A runtime-probed entry that advertises a model select with zero choices was
-  // read while the agent's catalog was unavailable — the picker the user sees
-  // renders that select directly, so the entry is verified-but-degraded rather
-  // than authoritative.
-  if (hasEmptyModelSelectOption(readableEntry.configOptions)) {
+  // A runtime-probed entry with an empty core selector or an empty builtin
+  // catalog was read while the agent's catalog was unavailable — the entry is
+  // verified-but-degraded rather than authoritative.
+  if (
+    getAcpCapabilityDegradationReason(readableEntry, { runtimeOverrides }) !== undefined
+  ) {
     return 'degraded';
   }
   return 'authoritative';
@@ -650,18 +778,32 @@ export const getAcpCapabilityCacheEntryAuthority = (
  * never answer a capability refresh or be presented as fully verified.
  */
 export const hasEmptyModelSelectOption = (
-  configOptions: AcpConfigOptionSummary[] | undefined
+  configOptions: readonly AcpConfigOptionSummary[] | undefined
 ): boolean =>
   (configOptions ?? []).some(
     (option) =>
       option.type === 'select' && option.category === 'model' && option.options.length === 0
   );
 
+/** Whether any select option for model, mode or permission has no choices. */
+export const hasEmptyCoreSelectOption = (
+  configOptions: readonly AcpConfigOptionSummary[] | undefined
+): boolean =>
+  (configOptions ?? []).some(
+    (option) =>
+      option.type === 'select' &&
+      option.options.length === 0 &&
+      (option.id === 'permission_mode' ||
+        option.category === 'model' ||
+        option.category === 'mode' ||
+        option.category === '_permission')
+  );
+
 export type AcpCapabilityCacheStaleReason =
   | 'missing'
   | 'cache-version-mismatch'
   | 'source-version-mismatch'
-  | 'empty-model-catalog';
+  | AcpCapabilityDegradationReason;
 
 export const getAcpCapabilityCacheStaleReason = (
   entry: AcpCapabilityCacheEntry | undefined,
@@ -676,8 +818,9 @@ export const getAcpCapabilityCacheStaleReason = (
   if (entry.sourceVersion !== expectedSourceVersion) {
     return 'source-version-mismatch';
   }
-  if (hasEmptyModelSelectOption(entry.configOptions)) {
-    return 'empty-model-catalog';
+  const degradation = getAcpCapabilityDegradationReason(entry);
+  if (degradation) {
+    return degradation;
   }
   return undefined;
 };
