@@ -31,6 +31,7 @@ import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
 import type {
+  GitHostKind,
   PrDisplayStatus,
   SessionHistoryBackendKind,
   SessionPullRequestCiState,
@@ -367,6 +368,8 @@ export type SessionInfoCardProps = {
   latestMessageAt: RelativeTimeValue;
   now: Date;
   repoFullName?: string | null;
+  /** Remote Git host provider for `repoFullName`, including local projects linked to GitLab. */
+  repoProvider?: GitHostKind | null;
   /** Local project folder name (shown as "Folder" for local-project sessions). */
   folderName?: string | null;
   /** Name of the machine the session runs on. */
@@ -414,6 +417,7 @@ export function SessionInfoCard({
   latestMessageAt,
   now,
   repoFullName,
+  repoProvider,
   folderName,
   machineName,
   historyBackend,
@@ -459,6 +463,8 @@ export function SessionInfoCard({
   const BranchIcon = isWorktree ? WorktreeIcon : GitBranch;
   const glyph = stylex.props(styles.glyph);
 
+  const isGitLabRepo = repoProvider === 'gitlab' || (repoProvider == null && kind === 'gitlab');
+
   // Where the work lives, then on which branch, then whose it is and on which
   // machine, then its history backend, then who may open it.
   const rows: { key: string; mark: ReactNode; label: string; value: ReactNode }[] = [];
@@ -467,7 +473,7 @@ export function SessionInfoCard({
       key: 'place',
       mark: !repoFullName ? (
         <Folder {...glyph} aria-hidden="true" />
-      ) : kind === 'gitlab' ? (
+      ) : isGitLabRepo ? (
         <GitLabIcon {...glyph} aria-hidden="true" />
       ) : (
         <GitHubOwnerIcon

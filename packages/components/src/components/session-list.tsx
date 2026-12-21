@@ -60,6 +60,7 @@ import { useTranslation } from 'react-i18next';
 import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import {
   parsePullRequestUrl,
+  type GitHostKind,
   type LocalProjectHistoryProvider,
   type MachineId,
   type PrDisplayStatus,
@@ -92,6 +93,7 @@ import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
+import { GitLabIcon } from '@/lib/git-host-presentation';
 import {
   GitHubOwnerIcon,
   SessionPrIcon,
@@ -621,6 +623,7 @@ export type SessionListRow = {
   machineName?: string | null;
   historyBackend?: SessionHistoryBackendKind;
   repoFullName?: string | null;
+  repoProvider?: GitHostKind | null;
   branchName: string;
   prUrl?: string | null;
   prNumber?: number | null;
@@ -766,6 +769,7 @@ export type SessionRowGroup = {
   label: string;
   kind: 'repo' | 'chat' | 'projectGroup';
   repoFullName: string | null;
+  repoProvider?: GitHostKind | null;
   /** Set for `projectGroup` groups. */
   projectId?: string;
   /** A deleted Project group still listing its conversations: nothing to edit or start. */
@@ -835,6 +839,10 @@ export function sessionGroupOverflowsPreview(group: SessionRowGroup): boolean {
 function normalizeRepoFullName(value: SessionListRow['repoFullName']): string | null {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   return trimmed ? trimmed : null;
+}
+
+function resolveGroupRepoProvider(sessions: readonly SessionListRow[]): GitHostKind | null {
+  return sessions.find((session) => session.repoProvider)?.repoProvider ?? null;
 }
 
 function normalizePrUrl(value: SessionListRow['prUrl']): string | null {
@@ -955,6 +963,7 @@ export function buildGroups(
       label: repoName,
       kind: 'repo',
       repoFullName: repoName,
+      repoProvider: resolveGroupRepoProvider(repoSessions),
       collapsed: repo.collapsed,
       sessions: sortSessionRowsByLatestMessage(repoSessions),
     });
@@ -971,6 +980,7 @@ export function buildGroups(
       label: repoFullName,
       kind: 'repo',
       repoFullName,
+      repoProvider: resolveGroupRepoProvider(repoSessions),
       collapsed: false,
       sessions: sortSessionRowsByLatestMessage(repoSessions),
     });
@@ -1155,6 +1165,7 @@ type SessionGroupRowProps = Pick<
   isSelected: boolean;
   groupKind: SessionRowGroup['kind'];
   groupRepoFullName: SessionRowGroup['repoFullName'];
+  groupRepoProvider?: SessionRowGroup['repoProvider'];
   showTreeGutter: boolean;
   /** The previous visible row is a top-level one, so this child is the first under its opener. */
   followsOpener: boolean;
@@ -1217,6 +1228,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   isSelected,
   groupKind,
   groupRepoFullName,
+  groupRepoProvider,
   showTreeGutter,
   followsOpener,
   isMobile,
@@ -1946,6 +1958,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   // The hover info card (right side) carries the time / repo / branch / PR /
   // diff pulled out of the now single-line row. It is a hoverable card, so the
   // branch is copyable and the PR opens on click.
+  const rowRepoProvider = session.repoProvider ?? groupRepoProvider ?? null;
   const desktopRow = showInfoCard ? (
     <SessionInfoHoverCard
       extraContent={
@@ -1953,12 +1966,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
       }
       key={session.sessionId}
       menuOpen={hasMenuActions && rowMenuOpen}
-      kind={isChatSession ? 'chat' : 'github'}
+      kind={isChatSession ? 'chat' : rowRepoProvider === 'gitlab' ? 'gitlab' : 'github'}
       author={session.owner ?? undefined}
       title={session.title}
       isWorktree={session.isWorktree}
       latestMessageAt={session.latestMessageAt}
       repoFullName={groupRepoFullName}
+      repoProvider={rowRepoProvider}
       machineName={session.machineName}
       historyBackend={session.historyBackend}
       branchName={session.branchName}
@@ -2479,15 +2493,27 @@ const SessionGroupSection = memo(function SessionGroupSection({
                         : undefined
                     }
                   >
-                    <GitHubOwnerIcon
-                      repoFullName={group.repoFullName}
-                      className={
-                        stylex.props(
-                          rowStyles.groupMark,
-                          canToggle && (isMobile ? rowStyles.hidden : rowStyles.groupFade)
-                        ).className
-                      }
-                    />
+                    {group.repoProvider === 'gitlab' ? (
+                      <GitLabIcon
+                        aria-hidden="true"
+                        className={
+                          stylex.props(
+                            rowStyles.groupMark,
+                            canToggle && (isMobile ? rowStyles.hidden : rowStyles.groupFade)
+                          ).className
+                        }
+                      />
+                    ) : (
+                      <GitHubOwnerIcon
+                        repoFullName={group.repoFullName}
+                        className={
+                          stylex.props(
+                            rowStyles.groupMark,
+                            canToggle && (isMobile ? rowStyles.hidden : rowStyles.groupFade)
+                          ).className
+                        }
+                      />
+                    )}
                     {canToggle && (
                       <ChevronDown
                         {...stylex.props(
@@ -2612,6 +2638,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 isSelected={node.item.sessionId === selectedSessionId}
                 groupKind={group.kind}
                 groupRepoFullName={group.repoFullName}
+                groupRepoProvider={group.repoProvider}
                 showTreeGutter={showTreeGutter}
                 followsOpener={visibleNodes[nodeIndex - 1]?.depth === 0}
                 isMobile={isMobile}

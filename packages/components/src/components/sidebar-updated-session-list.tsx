@@ -150,6 +150,7 @@ import { CustomSnoozeDialog, type CustomSnoozeDialogTarget } from './sidebar-sta
 import { SidebarFocusDndContainer } from './sidebar-status-focus-dnd';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
 import type {
+  GitHostKind,
   LocalProjectHistoryProvider,
   PrDisplayStatus,
   SessionHistoryBackendKind,
@@ -211,6 +212,8 @@ export type SidebarUpdatedItem = {
   /** Repo full name; set for `kind === 'github'` / `kind === 'gitlab'`, and for
    * `kind === 'local'` rows whose project is linked to a remote repo. */
   repoFullName?: string | null;
+  /** Remote Git host provider for `repoFullName`, including linked local rows. */
+  repoProvider?: GitHostKind | null;
   /**
    * Branch name surfaced via the row's context menu (Copy Current Branch).
    * Populated for GitHub, GitLab, and local worktree rows.
@@ -1902,6 +1905,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       latestMessageAt={item.latestMessageAt}
       now={now}
       repoFullName={repoFullName}
+      repoProvider={item.repoProvider ?? undefined}
       // Local items carry the folder name as their subtitle; surface it in the card
       // so a local session in the Updated list isn't left with only title + time.
       folderName={item.kind === 'local' ? (item.subtitle ?? undefined) : undefined}

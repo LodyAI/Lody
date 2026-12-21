@@ -188,6 +188,9 @@ describe('sidebar-updated-project-context', () => {
       expect(project?.getAttribute('data-sidebar-updated-project')).toBe('gitlab');
       expect(project?.textContent).toContain('acme/platform');
       expect(project?.querySelector('img')).toBeNull();
+      expect(project?.querySelector('svg')).not.toBeNull();
+      expect(project?.querySelector('.lucide-github')).toBeNull();
+      expect(project?.querySelector('.lucide-folder')).toBeNull();
       expect(project?.querySelector('.lucide-message-circle')).toBeNull();
       expect(row?.querySelector('[data-sidebar-session-meta]')?.textContent).toContain(
         'chore/renovate'
@@ -326,6 +329,64 @@ describe('sidebar-updated-session-list-worktree', () => {
       // hide it just because `kind` is 'local'.
       const row = container.querySelector('[data-sidebar-updated-id="session-local-with-pr"]');
       expect(row?.querySelector('.lucide-git-pull-request')).not.toBeNull();
+    });
+
+    it('renders the GitLab mark instead of a GitHub owner avatar on Workspace repo group headers', () => {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+
+      flushSync(() => {
+        root?.render(
+          React.createElement(SessionList, {
+            sessions: [
+              {
+                sessionId: 'gitlab-session',
+                title: 'Configure Renovate',
+                repoFullName: 'acme/platform/core',
+                repoProvider: 'gitlab',
+                branchName: 'chore/renovate',
+                latestMessageAt: '2026-07-19T00:00:00.000Z',
+                addedLines: 12,
+                deletedLines: 4,
+                isWorking: false,
+                hasUnreadMessages: false,
+                isOffline: false,
+                isWaitingPermission: false,
+              },
+              {
+                sessionId: 'github-session',
+                title: 'GitHub task',
+                repoFullName: 'loro-dev/lody',
+                repoProvider: 'github',
+                branchName: 'main',
+                latestMessageAt: '2026-07-19T00:00:00.000Z',
+                addedLines: 1,
+                deletedLines: 0,
+                isWorking: false,
+                hasUnreadMessages: false,
+                isOffline: false,
+                isWaitingPermission: false,
+              },
+            ],
+            repos: [
+              { repoFullName: 'acme/platform/core', collapsed: false },
+              { repoFullName: 'loro-dev/lody', collapsed: false },
+            ],
+          })
+        );
+      });
+
+      const gitlabHeader = container.querySelector('[data-sidebar-group-key="acme/platform/core"]');
+      expect(gitlabHeader?.textContent).toContain('acme/platform/core');
+      expect(gitlabHeader?.querySelector('img')).toBeNull();
+      expect(gitlabHeader?.querySelector('svg')).not.toBeNull();
+      expect(gitlabHeader?.querySelector('.lucide-github')).toBeNull();
+
+      const githubHeader = container.querySelector('[data-sidebar-group-key="loro-dev/lody"]');
+      expect(githubHeader?.querySelector('img')?.getAttribute('src')).toBe(
+        'https://avatars.githubusercontent.com/loro-dev?size=80'
+      );
     });
   });
 });

@@ -5,7 +5,14 @@ import {
 import { getSessionGitHubState } from '../src/lib/session-github-state';
 import { describe, expect, test } from 'vitest';
 
-import { planPullRequestLifecycle, type MachineId, type SessionId, type SessionMeta, type SessionStatus } from '@lody/shared';
+import {
+  planPullRequestLifecycle,
+  type LocalProjectId,
+  type MachineId,
+  type SessionId,
+  type SessionMeta,
+  type SessionStatus,
+} from '@lody/shared';
 
 import {
   buildChildSessionsByParent,
@@ -359,6 +366,68 @@ describe('buildSessionListRows repo + PR mapping', () => {
     expect(infoBar.latestPr?.url).toBe(api);
     expect([row?.prUrl, row?.prStatus, row?.prCiState]).toEqual([api, 'merged', null]);
     expect([task.prUrl, task.prStatus, task.prCiState]).toEqual([api, 'merged', null]);
+  });
+
+  test('derives repoProvider for GitLab, GitLab-linked local, GitHub, legacy, and plain chat sessions', () => {
+    const managedGitLab = makeSession({
+      id: 'managed-gitlab',
+      title: 'Managed GitLab',
+      project: {
+        kind: 'gitlab',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal',
+          repoPath: 'acme/platform/core',
+        },
+        branch: 'main',
+      },
+    });
+    const localGitLab = makeSession({
+      id: 'local-gitlab',
+      title: 'Local GitLab',
+      project: {
+        kind: 'local',
+        localProjectId: 'proj-1' as LocalProjectId,
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal',
+          repoPath: 'corp/svc',
+        },
+      },
+    });
+    const managedGitHub = makeSession({
+      id: 'managed-github',
+      title: 'Managed GitHub',
+      project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+    });
+    const legacyGitHub = makeSession({
+      id: 'legacy-github',
+      title: 'Legacy GitHub',
+      repoFullName: 'loro-dev/legacy',
+    });
+    const plainChat = makeSession({
+      id: 'plain-chat',
+      title: 'Plain chat',
+    });
+
+    const rows = buildSessionListRows(
+      [managedGitLab, localGitLab, managedGitHub, legacyGitHub, plainChat],
+      { scope: 'my', currentUserId: 'user-1', defaultTitle: 'Untitled' }
+    );
+
+    expect(
+      rows.map((row) => ({
+        id: row.sessionId,
+        repoFullName: row.repoFullName,
+        repoProvider: row.repoProvider,
+      }))
+    ).toEqual([
+      { id: 'managed-gitlab', repoFullName: 'acme/platform/core', repoProvider: 'gitlab' },
+      { id: 'local-gitlab', repoFullName: 'corp/svc', repoProvider: 'gitlab' },
+      { id: 'managed-github', repoFullName: 'loro-dev/lody', repoProvider: 'github' },
+      { id: 'legacy-github', repoFullName: 'loro-dev/legacy', repoProvider: 'github' },
+      { id: 'plain-chat', repoFullName: null, repoProvider: null },
+    ]);
   });
 
   test('derives no readiness when the PR merge state is not clean', () => {

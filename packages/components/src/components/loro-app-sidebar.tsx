@@ -56,6 +56,7 @@ import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   machineSupportsLocalProjectRemovalProtocol,
+  resolveProjectRemoteRepo,
   resolveProjectRepoLabel,
   resolveSessionHistoryBackendKind,
   type LocalProjectId,
@@ -873,6 +874,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   const prInfo = getLatestPullRequestInfo(session);
   const prStatus: PrDisplayStatus = prInfo.status ?? 'open';
   const showPr = Boolean(prInfo.url);
+  const prRemoteRepo = resolveProjectRemoteRepo(session.project);
   const prRepoFullName = resolveProjectRepoLabel(session.project) ?? null;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
   const openParentPicker = useOpenParentConversationPicker();
@@ -1227,6 +1229,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
           isWorktree={showWorktreeIcon}
           latestMessageAt={effectiveLatestMessageAt}
           repoFullName={prRepoFullName}
+          repoProvider={prRemoteRepo?.provider ?? null}
           folderName={projectName}
           machineName={machineName}
           historyBackend={resolveSessionHistoryBackendKind(session)}
@@ -3230,7 +3233,11 @@ export function LoroAppSidebar({
 
     for (const task of repoSessions) {
       const repoName = (task.repoFullName ?? '').trim();
-      const isGitlab = sessionById.get(task.sessionId)?.project?.kind === 'gitlab';
+      const repoProvider =
+        task.repoProvider ??
+        resolveProjectRemoteRepo(sessionById.get(task.sessionId)?.project)?.provider ??
+        null;
+      const isGitlab = repoProvider === 'gitlab';
       items.push({
         id: task.sessionId,
         kind: isGitlab ? 'gitlab' : 'github',
@@ -3238,6 +3245,7 @@ export function LoroAppSidebar({
         sectionLabel: repoName || (isGitlab ? 'GitLab' : 'GitHub Worktrees'),
         subtitle: repoName || null,
         repoFullName: repoName || null,
+        repoProvider,
         branchName: task.branchName,
         machineName: task.machineName ?? null,
         historyBackend: task.historyBackend,
@@ -3279,6 +3287,10 @@ export function LoroAppSidebar({
         sectionLabel: `${projectGroupsLabel} · ${groupName}`,
         subtitle: groupName || null,
         repoFullName: task.repoFullName ?? null,
+        repoProvider:
+          task.repoProvider ??
+          resolveProjectRemoteRepo(sessionById.get(task.sessionId)?.project)?.provider ??
+          null,
         branchName: task.branchName,
         machineName: task.machineName ?? null,
         historyBackend: task.historyBackend,
@@ -3323,6 +3335,7 @@ export function LoroAppSidebar({
           // Local projects linked to a GitHub repo can have a PR; carry it so the
           // row shows the same PR icon / hover info as GitHub rows.
           const prInfo = getLatestPullRequestInfo(session);
+          const remoteRepo = resolveProjectRemoteRepo(session.project);
           items.push({
             id: session.id,
             kind: 'local',
@@ -3330,6 +3343,7 @@ export function LoroAppSidebar({
             sectionLabel,
             subtitle: project.name,
             repoFullName: resolveProjectRepoLabel(session.project) ?? null,
+            repoProvider: remoteRepo?.provider ?? null,
             branchName: session.branchName,
             machineName: section.machineDisplayName,
             historyBackend: resolveSessionHistoryBackendKind(session),

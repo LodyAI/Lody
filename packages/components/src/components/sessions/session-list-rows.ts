@@ -13,6 +13,7 @@ import {
   resolveSessionPrimaryPullRequest,
 } from '@lody/shared';
 import type {
+  GitHostKind,
   LocalProjectHistoryProvider,
   MachineId,
   PrDisplayStatus,
@@ -22,7 +23,11 @@ import type {
   SessionMeta,
   SessionStatus,
 } from '@lody/shared';
-import { resolveProjectRepoLabel, resolveSessionHistoryBackendKind } from '@lody/shared';
+import {
+  resolveProjectRemoteRepo,
+  resolveProjectRepoLabel,
+  resolveSessionHistoryBackendKind,
+} from '@lody/shared';
 import type { SessionListRow, SessionListRowOwner } from '@/components/session-list';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
 import {
@@ -405,7 +410,10 @@ export function mapSessionMetaToSessionListRow(
   // Align with the info bar (`getSessionGitHubState`): the repository identity
   // lives on `session.project` for current writes (GitHub, GitLab, or local
   // linked remote); legacy top-level `repoFullName` is only a fallback.
+  const remoteRepo = resolveProjectRemoteRepo(session.project);
   const repoFullNameRaw = resolveProjectRepoLabel(session.project, session.repoFullName) ?? '';
+  const repoProvider: GitHostKind | null =
+    remoteRepo?.provider ?? (repoFullNameRaw ? 'github' : null);
   const branchName = normalizeString(session.branchName);
   const latestMessageAt =
     typeof session.lastMessageAt === 'number'
@@ -440,6 +448,7 @@ export function mapSessionMetaToSessionListRow(
     machineId: session.machineId,
     historyBackend: resolveSessionHistoryBackendKind(session),
     repoFullName: repoFullNameRaw ? repoFullNameRaw : null,
+    repoProvider,
     branchName,
     prUrl: prInfo.url,
     prNumber: prInfo.number,

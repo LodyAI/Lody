@@ -158,5 +158,31 @@ describe('SessionInfoHoverCard', () => {
 
     expect(container!.textContent).toContain('acme/platform');
     expect(container!.querySelector('img')).toBeNull();
+    expect(container!.querySelector('svg')).not.toBeNull();
+    expect(container!.querySelector('.lucide-folder')).toBeNull();
+    expect(container!.querySelector('.lucide-github')).toBeNull();
+  });
+
+  it('uses the GitLab mark for local rows linked to a GitLab remote instead of requesting a GitHub avatar', async () => {
+    await act(async () => {
+      root!.render(
+        <SessionInfoCard
+          kind="local"
+          title={TITLE}
+          latestMessageAt={null}
+          now={new Date(0)}
+          repoFullName="corp/platform/svc"
+          repoProvider="gitlab"
+          folderName="svc"
+          standalone
+        />
+      );
+    });
+
+    expect(container!.textContent).toContain('corp/platform/svc');
+    expect(container!.querySelector('img')).toBeNull();
+    expect(container!.querySelector('svg')).not.toBeNull();
+    expect(container!.querySelector('.lucide-folder')).toBeNull();
+    expect(container!.querySelector('.lucide-github')).toBeNull();
   });
 });
