@@ -234,6 +234,12 @@ The Support tab patches only `harnessFeedback.enabled` in Sorbet Host settings o
 selected machine. It defaults to off; ACP and TUI register `harness_feedback` when
 assembling a new Session, so changing it leaves existing tool lists intact.
 
+The Tools tab patches Sorbet's `tools` read/search/edit execution policy on the selected
+machine. Control replaces the whole `tools` object on update, so each control merges its
+change over the stored policy; omitted fields keep Sorbet's defaults. The running agent
+re-reads the policy before each new Session and Run. Machines below Host settings v5,
+which do not carry `tools` or accept `includeTools`, show these controls as unsupported.
+
 ### Session defaults
 
 The Models and Permissions pages write the selected device's Sorbet Provider

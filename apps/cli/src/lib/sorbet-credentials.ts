@@ -33,10 +33,16 @@ function clearablePatch(
   return translated as never;
 }
 
+export interface HostSettingsReplyOptions {
+  includeHarnessFeedback?: boolean;
+  includeLocale?: boolean;
+  includeTools?: boolean;
+}
+
 // Legacy clients strictly validate settings replies and reject new keys.
 function settingsReply(
-  { harnessFeedback, locale, ...base }: SorbetHostSettings,
-  options: { includeHarnessFeedback: boolean; includeLocale: boolean }
+  { harnessFeedback, locale, tools, ...base }: SorbetHostSettings,
+  options: HostSettingsReplyOptions
 ) {
   return {
     ...base,
@@ -44,6 +50,7 @@ function settingsReply(
       ? { harnessFeedback: harnessFeedback ?? { enabled: false } }
       : {}),
     ...(options.includeLocale && locale !== undefined ? { locale } : {}),
+    ...(options.includeTools && tools !== undefined ? { tools } : {}),
   };
 }
 
@@ -224,15 +231,18 @@ export function createSorbetCredentialsHandler(
      * config, so they read and patch without the per-config credential check.
      */
     async getHostSettings(
-      options: boolean | { includeHarnessFeedback: boolean; includeLocale?: boolean },
+      options:
+        | boolean
+        | { includeHarnessFeedback: boolean; includeLocale?: boolean; includeTools?: boolean },
       signal?: AbortSignal
     ) {
       const normalized =
         typeof options === 'boolean'
-          ? { includeHarnessFeedback: options, includeLocale: false }
+          ? { includeHarnessFeedback: options, includeLocale: false, includeTools: false }
           : {
               includeHarnessFeedback: options.includeHarnessFeedback,
               includeLocale: options.includeLocale === true,
+              includeTools: options.includeTools === true,
             };
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
@@ -244,13 +254,14 @@ export function createSorbetCredentialsHandler(
     async updateHostSettings(
       patch: SorbetHostSettingsUpdate,
       signal?: AbortSignal,
-      options?: { includeLocale?: boolean }
+      options?: { includeLocale?: boolean; includeTools?: boolean }
     ) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
         return settingsReply(await control.hostSettings.update(clearablePatch(patch), { signal }), {
           includeHarnessFeedback: patch.harnessFeedback !== undefined,
           includeLocale: options?.includeLocale === true || patch.locale !== undefined,
+          includeTools: options?.includeTools === true || patch.tools !== undefined,
         });
       } finally {
         await control.close();

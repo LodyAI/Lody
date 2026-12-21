@@ -354,7 +354,9 @@ describe('daemon Sorbet credentials', () => {
       { getAgentConfigForMachineLaunch: vi.fn() },
       machine
     );
-    expect(await handler.getHostSettings(true)).toEqual({ harnessFeedback: { enabled: false } });
+    expect(await handler.getHostSettings(true)).toEqual({
+      harnessFeedback: { enabled: false },
+    });
     expect(await handler.getHostSettings(false)).toEqual({});
   });
 
@@ -375,7 +377,11 @@ describe('daemon Sorbet credentials', () => {
 
     expect(await handler.getHostSettings(false)).toEqual({ sandboxMode: 'workspace-write' });
     expect(await handler.updateHostSettings({})).toEqual({ sandboxMode: 'workspace-write' });
-    expect(SorbetHostSettingsSchema.parse(await handler.getHostSettings(true))).toEqual(settings);
+    expect(
+      SorbetHostSettingsSchema.parse(
+        await handler.getHostSettings({ includeHarnessFeedback: true })
+      )
+    ).toEqual(settings);
     const patch = SorbetHostSettingsSchema.parse({ harnessFeedback: { enabled: false } });
     expect(SorbetHostSettingsSchema.parse(await handler.updateHostSettings(patch))).toEqual({
       sandboxMode: 'workspace-write',
@@ -383,6 +389,43 @@ describe('daemon Sorbet credentials', () => {
     });
     expect(document.getAgentConfigForMachineLaunch).not.toHaveBeenCalled();
     expect(instance.close).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps the tool policy behind the v5 include flag and strips unrequested locale', async () => {
+    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const stored = {
+      sandboxMode: 'workspace-write' as const,
+      tools: { edit: { mode: 'anchored' as const } },
+      locale: 'zh-CN',
+    };
+    const instance = control({
+      hostSettings: {
+        get: async () => stored,
+        update: async (patch: Record<string, unknown>) => ({ ...stored, ...patch }),
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+    const handler = createSorbetCredentialsHandler(document, machine);
+
+    expect(await handler.getHostSettings(false)).toEqual({ sandboxMode: 'workspace-write' });
+    expect(
+      await handler.getHostSettings({ includeHarnessFeedback: false, includeTools: true })
+    ).toEqual({
+      sandboxMode: 'workspace-write',
+      tools: { edit: { mode: 'anchored' } },
+    });
+    expect(await handler.updateHostSettings({ tools: { edit: { mode: 'anchored' } } })).toEqual({
+      sandboxMode: 'workspace-write',
+      tools: { edit: { mode: 'anchored' } },
+    });
+    expect(
+      await handler.updateHostSettings({ sandboxMode: 'disabled' }, undefined, {
+        includeTools: true,
+      })
+    ).toEqual({
+      sandboxMode: 'disabled',
+      tools: { edit: { mode: 'anchored' } },
+    });
   });
 
   it('translates a null model reference into the deletion control merges', async () => {
