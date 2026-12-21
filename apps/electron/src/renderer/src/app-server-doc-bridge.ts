@@ -261,16 +261,18 @@ export class AppServerDocBridgeAdapter {
           `doc_bridge_commit_bytes_mismatch: expected ${view.byteLength}, got ${record.appliedBytes}`
         )
       }
-      if (typeof record.docId === 'string' && record.docId !== params.docId) {
+      if (typeof record.docId !== 'string' || record.docId.length === 0) {
+        throw new Error('doc_bridge_missing_receipt')
+      }
+      if (record.docId !== params.docId) {
         throw new Error(
           `doc_bridge_commit_doc_mismatch: expected ${params.docId}, got ${record.docId}`
         )
       }
-      if (
-        params.workspaceId &&
-        typeof record.workspaceId === 'string' &&
-        record.workspaceId !== params.workspaceId
-      ) {
+      if (typeof record.workspaceId !== 'string' || record.workspaceId.length === 0) {
+        throw new Error('doc_bridge_missing_receipt')
+      }
+      if (params.workspaceId && record.workspaceId !== params.workspaceId) {
         throw new Error(
           `doc_bridge_commit_workspace_mismatch: expected ${params.workspaceId}, got ${record.workspaceId}`
         )
@@ -424,8 +426,11 @@ export function createAppServerIpcRouter(options: {
   readonly getCutoverState: () => AppServerCutoverRoutingState
 }): RendererIpcFallback {
   const workspaceDocOwners = new Map<string, 'main' | 'app-server'>()
+  const mainLegacyDocs = new Set<string>()
   const activeDocSessions = new Map<string, () => Promise<void>>()
   const docChannelListeners = new Set<(payload: unknown) => void>()
+
+  const docOwnerKey = (workspaceId: string, docId: string): string => `${workspaceId}\0${docId}`
 
   const emitDocChannelEvent = (payload: unknown): void => {
     for (const listener of [...docChannelListeners]) {
@@ -470,6 +475,27 @@ export function createAppServerIpcRouter(options: {
         return available
       }
 
+      if (channel === 'nativeWorkspaceMeta.needsLegacyDoc') {
+        const input = (args[0] ?? {}) as { workspaceId?: string; docId?: string }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        const needed = await options.fallbackIpc.invoke(channel, ...args)
+        if (needed === true && workspaceId && docId) {
+          mainLegacyDocs.add(docOwnerKey(workspaceId, docId))
+        }
+        return needed
+      }
+
+      if (channel === 'nativeWorkspaceMeta.importLegacyDoc') {
+        const input = (args[0] ?? {}) as { workspaceId?: string; docId?: string }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        if (workspaceId && docId) {
+          mainLegacyDocs.add(docOwnerKey(workspaceId, docId))
+        }
+        return await options.fallbackIpc.invoke(channel, ...args)
+      }
+
       if (channel === 'nativeWorkspaceMeta.openDoc') {
         const input = (args[0] ?? {}) as {
           workspaceId?: string
@@ -483,7 +509,7 @@ export function createAppServerIpcRouter(options: {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
         const owner = workspaceDocOwners.get(workspaceId)
-        if (owner !== 'app-server') {
+        if (owner !== 'app-server' || mainLegacyDocs.has(docOwnerKey(workspaceId, docId))) {
           if (owner === undefined) workspaceDocOwners.set(workspaceId, 'main')
           return await options.fallbackIpc.invoke(channel, ...args)
         }
@@ -537,7 +563,7 @@ export function createAppServerIpcRouter(options: {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
         const owner = workspaceDocOwners.get(workspaceId)
-        if (owner !== 'app-server') {
+        if (owner !== 'app-server' || mainLegacyDocs.has(docOwnerKey(workspaceId, docId))) {
           if (owner === undefined) workspaceDocOwners.set(workspaceId, 'main')
           return await options.fallbackIpc.invoke(channel, ...args)
         }

@@ -1306,3 +1306,265 @@ void test('P1-b: app-server-only env (Main nativeWorkspaceMeta=false) reports un
     client.close('test_done')
   }
 })
+
+void test('docs needing legacy import in an app-server-active workspace stay on Main for openDoc and commitDoc', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  const rustDocCalls = []
+  port2.on('message', ({ data }) => {
+    if (data.type === 'binary' && data.kind === 'doc_local_update') {
+      rustDocCalls.push({ kind: data.kind, docId: data.header?.streamKey })
+      if (data.header?.correlationId) {
+        port2.postMessage({
+          type: 'rpc-response',
+          id: data.header.correlationId,
+          result: {
+            workspaceId: data.header.workspaceId,
+            docId: data.header.streamKey,
+            appliedBytes: data.payload.byteLength
+          }
+        })
+      }
+      return
+    }
+    if (data.type !== 'rpc-request') return
+    if (data.method === METHOD_CLIENT_EXECUTE && data.params?.command?.domain === 'workspace') {
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          reply: {
+            kind: 'json',
+            data: {
+              workspaceId: data.params.command.workspace_id,
+              activeWorkspace: data.params.command.workspace_id
+            }
+          }
+        }
+      })
+      return
+    }
+    if (data.method === METHOD_DOC_BRIDGE_OPEN) {
+      rustDocCalls.push({ method: data.method, docId: data.params.docId })
+      port2.postMessage({
+        type: 'binary',
+        kind: 'doc_open_snapshot',
+        header: { streamKey: data.params.docId, workspaceId: data.params.workspaceId },
+        payload: new Uint8Array([9, 9]),
+        streamId: 1,
+        seqId: 1
+      })
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          workspaceId: data.params.workspaceId,
+          docId: data.params.docId,
+          snapshotBytes: 2,
+          wireFrameKind: 'doc_open_snapshot'
+        }
+      })
+      return
+    }
+    if (data.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES) {
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: { workspaceId: data.params.workspaceId, docId: data.params.docId, subscribed: true }
+      })
+      return
+    }
+    port2.postMessage({ type: 'rpc-response', id: data.id, result: {} })
+  })
+
+  const mainCalls = []
+  const router = createAppServerIpcRouter({
+    docBridge: new AppServerDocBridgeAdapter({ client }),
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    fallbackIpc: {
+      nativeWorkspaceMeta: true,
+      async invoke(channel, payload) {
+        mainCalls.push({ channel, payload })
+        if (channel === 'nativeWorkspaceMeta.available') return true
+        if (channel === 'nativeWorkspaceMeta.needsLegacyDoc') {
+          return payload.docId === 'doc-legacy'
+        }
+        return { owner: 'main', channel, docId: payload?.docId }
+      },
+      on: () => () => {},
+      send: () => {}
+    }
+  })
+
+  try {
+    // Workspace is active in app-server
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-active' }),
+      true
+    )
+
+    // 1. Doc needing legacy import: needsLegacyDoc -> importLegacyDoc -> openDoc -> commitDoc MUST all stay on Main
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.needsLegacyDoc', {
+        workspaceId: 'ws-active',
+        docId: 'doc-legacy',
+        source: 'renderer:test'
+      }),
+      true
+    )
+    assert.deepEqual(
+      await router.invoke('nativeWorkspaceMeta.importLegacyDoc', {
+        workspaceId: 'ws-active',
+        docId: 'doc-legacy',
+        source: 'renderer:test',
+        snapshot: new Uint8Array([1, 2, 3]),
+        version: {}
+      }),
+      { owner: 'main', channel: 'nativeWorkspaceMeta.importLegacyDoc', docId: 'doc-legacy' }
+    )
+    assert.deepEqual(
+      await router.invoke('nativeWorkspaceMeta.openDoc', {
+        workspaceId: 'ws-active',
+        docId: 'doc-legacy',
+        observationId: 'obs-legacy'
+      }),
+      { owner: 'main', channel: 'nativeWorkspaceMeta.openDoc', docId: 'doc-legacy' }
+    )
+    assert.deepEqual(
+      await router.invoke('nativeWorkspaceMeta.commitDoc', {
+        workspaceId: 'ws-active',
+        docId: 'doc-legacy',
+        updates: [new Uint8Array([4, 5])]
+      }),
+      { owner: 'main', channel: 'nativeWorkspaceMeta.commitDoc', docId: 'doc-legacy' }
+    )
+    assert.equal(rustDocCalls.length, 0)
+
+    // 2. Direct importLegacyDoc (even without prior needsLegacyDoc) also keeps that doc on Main
+    await router.invoke('nativeWorkspaceMeta.importLegacyDoc', {
+      workspaceId: 'ws-active',
+      docId: 'doc-direct-import',
+      source: 'renderer:test',
+      snapshot: new Uint8Array([7]),
+      version: {}
+    })
+    assert.deepEqual(
+      await router.invoke('nativeWorkspaceMeta.openDoc', {
+        workspaceId: 'ws-active',
+        docId: 'doc-direct-import',
+        observationId: 'obs-direct'
+      }),
+      { owner: 'main', channel: 'nativeWorkspaceMeta.openDoc', docId: 'doc-direct-import' }
+    )
+    assert.equal(rustDocCalls.length, 0)
+
+    // 3. Another doc in the same workspace that does NOT need legacy import still routes through Rust doc-bridge
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.needsLegacyDoc', {
+        workspaceId: 'ws-active',
+        docId: 'doc-fresh',
+        source: 'renderer:test'
+      }),
+      false
+    )
+    const openedFresh = await router.invoke('nativeWorkspaceMeta.openDoc', {
+      workspaceId: 'ws-active',
+      docId: 'doc-fresh',
+      observationId: 'obs-fresh'
+    })
+    assert.deepEqual(openedFresh.snapshot, new Uint8Array([9, 9]))
+    const committedFresh = await router.invoke('nativeWorkspaceMeta.commitDoc', {
+      workspaceId: 'ws-active',
+      docId: 'doc-fresh',
+      updates: [new Uint8Array([1, 2])]
+    })
+    assert.deepEqual(committedFresh, { ok: true })
+    assert.deepEqual(rustDocCalls, [
+      { method: METHOD_DOC_BRIDGE_OPEN, docId: 'doc-fresh' },
+      { kind: 'doc_local_update', docId: 'doc-fresh' }
+    ])
+  } finally {
+    client.close('test_done')
+  }
+})
+
+void test('binary write receipt requires matching docId and workspaceId (rejects missing fields)', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  let receiptFactory = () => ({})
+  port2.on('message', ({ data }) => {
+    if (data.type === 'binary' && data.kind === 'doc_local_update' && data.header?.correlationId) {
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.header.correlationId,
+        result: receiptFactory(data)
+      })
+    }
+  })
+
+  const adapter = new AppServerDocBridgeAdapter({ client })
+  try {
+    // Missing docId must reject
+    receiptFactory = (data) => ({
+      workspaceId: data.header.workspaceId,
+      appliedBytes: data.payload.byteLength
+    })
+    await assert.rejects(
+      () =>
+        adapter.applyLocalUpdate({ workspaceId: 'ws-1', docId: 'doc-1' }, new Uint8Array([1, 2])),
+      /doc_bridge_missing_receipt/
+    )
+
+    // Missing workspaceId must reject
+    receiptFactory = (data) => ({
+      docId: data.header.streamKey,
+      appliedBytes: data.payload.byteLength
+    })
+    await assert.rejects(
+      () =>
+        adapter.applyLocalUpdate({ workspaceId: 'ws-1', docId: 'doc-1' }, new Uint8Array([1, 2])),
+      /doc_bridge_missing_receipt/
+    )
+
+    // Wrong docId must reject
+    receiptFactory = (data) => ({
+      workspaceId: data.header.workspaceId,
+      docId: 'wrong-doc',
+      appliedBytes: data.payload.byteLength
+    })
+    await assert.rejects(
+      () =>
+        adapter.applyLocalUpdate({ workspaceId: 'ws-1', docId: 'doc-1' }, new Uint8Array([1, 2])),
+      /doc_bridge_commit_doc_mismatch/
+    )
+
+    // Wrong workspaceId must reject
+    receiptFactory = (data) => ({
+      workspaceId: 'wrong-ws',
+      docId: data.header.streamKey,
+      appliedBytes: data.payload.byteLength
+    })
+    await assert.rejects(
+      () =>
+        adapter.applyLocalUpdate({ workspaceId: 'ws-1', docId: 'doc-1' }, new Uint8Array([1, 2])),
+      /doc_bridge_commit_workspace_mismatch/
+    )
+
+    // Complete matching receipt passes
+    receiptFactory = (data) => ({
+      workspaceId: data.header.workspaceId,
+      docId: data.header.streamKey,
+      appliedBytes: data.payload.byteLength
+    })
+    await adapter.applyLocalUpdate({ workspaceId: 'ws-1', docId: 'doc-1' }, new Uint8Array([1, 2]))
+  } finally {
+    client.close('test_done')
+  }
+})
