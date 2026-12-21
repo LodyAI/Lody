@@ -63,6 +63,8 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
+const MIN_RECOVERY_PBKDF2_ITERATIONS: u32 = 100_000;
+const MAX_RECOVERY_PBKDF2_ITERATIONS: u32 = 2_000_000;
 
 fn rp_id_from_locator(locator: &str) -> PortResult<String> {
     url::Url::parse(locator)
@@ -786,11 +788,18 @@ pub(super) fn seal_recovery_bundle_json(
     payload: &Value,
     password: Option<&str>,
 ) -> PortResult<(String, String)> {
-    let pw = password
+    let trimmed = password
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| Zeroizing::new(s.to_string()))
-        .unwrap_or_else(|| Zeroizing::new(hex::encode(random_bytes::<16>().unwrap_or([0u8; 16]))));
+        .ok_or_else(|| {
+            inv("invalid_params: recovery password must not be empty and must be at least 12 characters")
+        })?;
+    if normalize_recovery_password(trimmed).is_err() {
+        return Err(inv(
+            "invalid_params: recovery password must be at least 12 characters",
+        ));
+    }
+    let pw = Zeroizing::new(trimmed.to_string());
     let (salt, iv) = (random_bytes::<16>()?, random_bytes::<12>()?);
     let key = Zeroizing::new(pbkdf2_hmac_sha256(
         pw.as_bytes(),
@@ -846,8 +855,11 @@ pub(super) fn open_recovery_bundle_json(bundle_json: &str, password: &str) -> Po
             .unwrap_or(def_it),
     )
     .map_err(|_| bad())?;
-    if iterations < 100_000 {
+    if iterations < MIN_RECOVERY_PBKDF2_ITERATIONS {
         return Err(inv("e2ee_recovery_weak_kdf"));
+    }
+    if iterations > MAX_RECOVERY_PBKDF2_ITERATIONS {
+        return Err(inv("e2ee_recovery_kdf_too_expensive"));
     }
     let b64 = |m: &serde_json::Map<String, Value>, k: &str| -> PortResult<Vec<u8>> {
         BASE64_STANDARD
@@ -2933,59 +2945,5 @@ pub(super) async fn try_install_custody_from_mailbox(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recovery_parsers_and_rp_id_contracts() {
-        let (h, d) = ("aa".repeat(32), "bb".repeat(32));
-        let p1 = parse_checkpoint_anchor(&format!("7:{h}")).unwrap();
-        assert_eq!((p1.0, p1.1, p1.2), (7, [0xaa; 32], None));
-        let j = format!(r#"{{"position":3,"head":"{h}","stateDigest":"{d}"}}"#);
-        let p2 = parse_checkpoint_anchor(&j).unwrap();
-        assert_eq!((p2.0, p2.2), (3, Some([0xbb; 32])));
-        let bad = format!(r#"{{"position":1,"head":"{h}","stateDigest":"bad"}}"#);
-        assert!(parse_checkpoint_anchor(&bad).is_none());
-        assert!(parse_checkpoint_anchor("not-an-anchor").is_none());
-        assert_eq!(strip_pairing_uri_prefix("LODY://PAIR/abc-123 "), "abc-123");
-        let u = "lody://e2ee/pair?x=1&code=xyz";
-        assert_eq!(strip_pairing_uri_prefix(u), "xyz");
-        assert_eq!(strip_pairing_uri_prefix("raw"), "raw");
-        let rp = rp_id_from_locator("HTTPS://Lody.Example:8443/v").unwrap();
-        assert_eq!(rp, "lody.example");
-        assert!(rp_id_from_locator("not-a-url").is_err());
-        let kdf = parse_kdf_params(&json!({})).unwrap();
-        assert_eq!((kdf.m_cost_kib, kdf.t_cost, kdf.p_cost), (65_536, 3, 1));
-    }
-
-    #[test]
-    fn recovery_bundle_v2_roundtrip_and_failure_contracts() {
-        let (gh, dev, pw) = ("11".repeat(32), "22".repeat(32), "pw");
-        let payload = json!({
-            "workspaceId": "ws", "genesisHash": gh, "deviceId": dev,
-            "deviceCredential": "33".repeat(32),
-            "epochKeys": [{"epoch": 0, "keyHex": "44".repeat(32)}],
-        });
-        let (b, fname) = seal_recovery_bundle_json("ws", &gh, &dev, &payload, Some(pw)).unwrap();
-        assert_eq!(fname, "lody-recovery-ws.json");
-        let opened = open_recovery_bundle_json(&b, pw).unwrap();
-        assert_eq!(opened["deviceCredential"], json!("33".repeat(32)));
-        assert_eq!(opened["epochKeys"][0]["keyHex"], json!("44".repeat(32)));
-        assert_eq!(
-            open_recovery_bundle_json(&b, "bad").unwrap_err().kind,
-            PortErrorKind::Forbidden
-        );
-        let mut weak: Value = serde_json::from_str(&b).unwrap();
-        weak["kdf"]["iterations"] = json!(5000);
-        assert!(
-            open_recovery_bundle_json(&weak.to_string(), pw)
-                .unwrap_err()
-                .message
-                .contains("weak_kdf")
-        );
-        let mut tampered: Value = serde_json::from_str(&b).unwrap();
-        tampered["workspaceId"] = json!("other");
-        let err = open_recovery_bundle_json(&tampered.to_string(), pw).unwrap_err();
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
-    }
-}
+#[path = "recovery_tests.rs"]
+mod tests;

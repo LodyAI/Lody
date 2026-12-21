@@ -10,6 +10,7 @@
     "dev:site-docs": "pnpm --filter @lody/site-docs dev",
     "dev:local": "pnpm --dir apps/electron dev:local",
     "start:local": "pnpm --dir apps/electron start:local",
+    "demo": "node --no-use-env-proxy --import ./apps/electron/scripts/node-test-ts-resolve.mjs ./demos/run-demo.mts",
     "storybook": "pnpm --filter @lody/components storybook",
     "clean": "pnpm -r run clean",
     "format": "pnpm -r --workspace-concurrency=4 --filter \"!{**/acp-extension-*}\" run format",

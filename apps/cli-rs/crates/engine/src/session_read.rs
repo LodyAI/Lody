@@ -8,7 +8,6 @@ use lody_ports::{
 use loro::{Container, LoroDoc, LoroMovableList, LoroValue, ValueOrContainer};
 use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RpcResult};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
 
 fn loro_value_to_json(val: &LoroValue) -> Value {
     match val {
@@ -36,47 +35,100 @@ pub(crate) fn list_workspace_session_meta_fields(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
 ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
-    let meta_room = RoomKey::meta();
-    let existence_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["e"])?;
-    let mut active_rooms = BTreeSet::new();
-    for (key, val) in existence_rows {
-        if key.len() == 2 && key[1].starts_with("session-") && val.as_bool() == Some(true) {
-            active_rooms.insert(key[1].clone());
-        }
-    }
-    if active_rooms.is_empty() {
-        return Ok(Vec::new());
-    }
+    crate::session_loro::list_session_meta_fields(hub, workspace_id)
+}
 
-    let meta_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m"])?;
-    let mut grouped: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
-    for room_id in &active_rooms {
-        grouped.insert(room_id.clone(), serde_json::Map::new());
-    }
-    for (key, val) in meta_rows {
-        if key.len() < 2 || !active_rooms.contains(&key[1]) {
-            continue;
-        }
-        let fields = grouped.entry(key[1].clone()).or_default();
-        if key.len() == 2
-            && let Some(obj) = val.as_object()
-        {
-            for (k, v) in obj {
-                fields.insert(k.clone(), v.clone());
-            }
-        } else if key.len() >= 3 {
-            fields.insert(key[2].clone(), val);
-        }
-    }
-
-    Ok(grouped
-        .into_iter()
-        .filter_map(|(room_id, fields)| {
-            room_id
-                .strip_prefix("session-")
-                .map(|sid| (sid.to_string(), fields))
+/// Page one immutable Meta export so active writers cannot invalidate the
+/// cursor between pages. Keep only IDs and the current session's raw fields.
+pub(crate) fn visit_session_meta_snapshot(
+    flock: &mut flock::Flock,
+    visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+) -> PortResult<()> {
+    use flock::{ScanBound, ScanBudget, ScanOptions, ScanProjection, ScanRange};
+    // Adjacent pages share compressed blocks. Keep a small decoded window
+    // while walking the immutable snapshot instead of reopening each block.
+    flock.set_read_cache_budget_bytes(1024 * 1024);
+    let mut active = std::collections::BTreeSet::new();
+    let mut current = None::<String>;
+    let mut fields = serde_json::Map::new();
+    for section in ["e", "m"] {
+        let range = ScanRange::new(ScanOptions {
+            start: Some(ScanBound::Inclusive(vec![
+                json!(section),
+                json!("session-"),
+            ])),
+            end: Some(ScanBound::Exclusive(vec![
+                json!(section),
+                json!("session."),
+            ])),
+            prefix: None,
         })
-        .collect())
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let page = flock
+                .try_scan_page(
+                    &range,
+                    cursor.as_deref(),
+                    ScanBudget {
+                        max_rows: 512,
+                        max_bytes: 256 * 1024,
+                    },
+                    ScanProjection::Value,
+                )
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            for row in page.rows {
+                if !row.live {
+                    continue;
+                }
+                let Some(id) = row
+                    .key
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.strip_prefix("session-"))
+                else {
+                    continue;
+                };
+                let value = row.value.unwrap_or(Value::Null);
+                if section == "e" {
+                    if row.key.len() == 2 && value == Value::Bool(true) {
+                        active.insert(id.to_owned());
+                    }
+                    continue;
+                }
+                if current.as_deref() != Some(id) {
+                    if !active.remove(id) {
+                        continue;
+                    }
+                    if let Some(prev) = current.replace(id.to_owned()) {
+                        visit(&prev, &fields);
+                        fields.clear();
+                    }
+                }
+                if row.key.len() == 2 {
+                    if let Value::Object(map) = value {
+                        fields.extend(map);
+                    }
+                } else if let Some(field) = row.key[2].as_str() {
+                    fields.insert(field.to_owned(), value);
+                }
+            }
+            if page.eof {
+                break;
+            }
+            cursor = Some(page.last_inspected_key.ok_or_else(|| {
+                PortError::new(PortErrorKind::Internal, "incomplete session metadata page")
+            })?);
+        }
+    }
+    if let Some(id) = current {
+        visit(&id, &fields);
+    }
+    fields.clear();
+    for id in active {
+        visit(&id, &fields);
+    }
+    Ok(())
 }
 
 /// Reads all metadata fields for a single alive session from the workspace meta room without
@@ -436,6 +488,72 @@ mod tests {
     use super::*;
     use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, MachineId};
     use loro::ExportMode;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn session_list_streams_one_snapshot_across_pages_and_concurrent_deletion() {
+        let hub = LoroEngineHub::in_memory(MachineId("list".into()));
+        let ws = WorkspaceId("list".into());
+        let room = DataPlaneRoom::Meta;
+        let ids: Vec<_> = (0..1100).map(|i| format!("session-{i:03}")).collect();
+        let active = json!(true);
+        let legacy = json!({"title":"old","ownerUserId":"owner"});
+        let keys: Vec<_> = ids
+            .iter()
+            .flat_map(|id| [(["e", id.as_str()], &active), (["m", id.as_str()], &legacy)])
+            .collect();
+        let mut rows: Vec<_> = keys
+            .iter()
+            .map(|(key, value)| (key.as_slice(), *value))
+            .collect();
+        let title = json!("new");
+        rows.push((&["m", "session-529", "title"], &title));
+        rows.push((&["e", "session-empty"], &active));
+        hub.flock_put_batch(&ws, &room, &rows).unwrap();
+        let expected: BTreeMap<_, _> = hub
+            .list_workspace_session_meta_fields(&ws)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let mut actual = BTreeMap::new();
+        assert!(
+            hub.try_visit_live_sessions(&ws, &mut |id, fields| {
+                assert!(actual.insert(id.to_owned(), fields.clone()).is_none());
+            })
+            .unwrap()
+        );
+        assert_eq!(actual, expected);
+        actual.clear();
+        let complete = hub
+            .try_visit_live_sessions(&ws, &mut |id, fields| {
+                if actual.is_empty() {
+                    hub.flock_put_batch(&ws, &room, &[(&["e", "session-529"], &json!(false))])
+                        .unwrap();
+                }
+                assert!(actual.insert(id.to_owned(), fields.clone()).is_none());
+            })
+            .unwrap();
+        assert!(!complete);
+        assert!(!actual.is_empty() && actual.len() < expected.len());
+        actual.clear();
+        hub.visit_workspace_session_meta_fields(&ws, &mut |id, _| assert_ne!(id, "529"))
+            .unwrap();
+        hub.flock_put_batch(&ws, &room, &[(&["e", "session-529"], &active)])
+            .unwrap();
+        hub.visit_workspace_session_meta_fields(&ws, &mut |id, fields| {
+            if actual.is_empty() {
+                hub.flock_put_batch(&ws, &room, &[(&["e", "session-529"], &json!(false))])
+                    .unwrap();
+            }
+            assert!(actual.insert(id.to_owned(), fields.clone()).is_none());
+        })
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual["529"]["title"], "new");
+        assert!(actual["empty"].is_empty());
+        hub.visit_workspace_session_meta_fields(&ws, &mut |id, _| assert_ne!(id, "529"))
+            .unwrap();
+    }
 
     #[test]
     fn session_read_scans_alive_meta_and_reads_doc_without_materializing_missing_rooms() {

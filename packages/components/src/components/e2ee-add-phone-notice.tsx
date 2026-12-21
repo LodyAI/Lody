@@ -6,6 +6,7 @@ import { Button } from '@lody/ui/button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useIsHandheldScanner } from '@/hooks/use-mobile';
+import { safeStorage } from '@/lib/e2ee-actionable-failure';
 import { addPhonePromptOffered, finishAddPhonePrompt } from '@/lib/e2ee-add-phone-prompt';
 import { canAddPhone, E2eeAddPhoneDialog, type AddPhoneRuntime } from './pages/e2ee-add-phone';
 
@@ -22,13 +23,13 @@ export function E2eeAddPhoneNotice({
   const { t } = useTranslation();
   const handheld = useIsHandheldScanner();
   const [offered, setOffered] = useState(() =>
-    addPhonePromptOffered(localStorage, accountId, workspaceId)
+    addPhonePromptOffered(safeStorage(), accountId, workspaceId)
   );
   const [open, setOpen] = useState(false);
   const [added, setAdded] = useState(false);
   if (!offered || handheld || !runtime || !canAddPhone(runtime)) return null;
   const finish = () => {
-    finishAddPhonePrompt(localStorage, accountId, workspaceId);
+    finishAddPhonePrompt(safeStorage(), accountId, workspaceId);
     setOffered(false);
   };
   return (
@@ -77,7 +78,7 @@ export function E2eeAddPhoneNotice({
         }}
         runtime={runtime}
         onAdded={() => {
-          finishAddPhonePrompt(localStorage, accountId, workspaceId);
+          finishAddPhonePrompt(safeStorage(), accountId, workspaceId);
           setAdded(true);
         }}
       />

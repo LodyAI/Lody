@@ -738,6 +738,18 @@ it('routes machine calls to the installation that owns the machine over a worksp
     expect(() => owner.resolveMachine('instabox', 'm', { allowDisabled: true })).toThrow(
       /Machine offline/
     );
+
+    // An online machine whose plugin host is only reachable locally surfaces
+    // local_only instead of generic not_found when no machine catalog is present.
+    owner.setOnlineMachines(['m']);
+    owner.setLocalOnlyMachines(['m']);
+    await owner.update([workspaceHalf]);
+    try {
+      owner.resolveMachine('instabox', 'm', { allowDisabled: true });
+      throw Error('Expected local_only error');
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'local_only' });
+    }
   } finally {
     await owner.close();
   }
@@ -859,15 +871,10 @@ it('registers inline-attachments policy dynamically and tears down cleanly on Ab
 it('toggles built-in client plugins at the host level while preserving the plugin internal switch', async () => {
   const { WorkspaceClientPlugins: FreshWorkspaceClientPlugins } =
     await import('../src/plugins/client-host-provider');
-  const {
-    builtinClientCatalog,
-    isBuiltinClientPluginEnabled,
-    setBuiltinClientPluginEnabled,
-  } = await import('../src/plugins/builtins/catalog');
-  const {
-    readInlineAttachmentsPreferences,
-    writeInlineAttachmentsPreferences,
-  } = await import('../src/plugins/builtins/inline-attachments');
+  const { builtinClientCatalog, isBuiltinClientPluginEnabled, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { readInlineAttachmentsPreferences, writeInlineAttachmentsPreferences } =
+    await import('../src/plugins/builtins/inline-attachments');
   const { getComposerInlineAttachmentsPolicy } =
     await import('../src/plugins/composer-contributions');
   const { createWorkspacePluginRegistry } =

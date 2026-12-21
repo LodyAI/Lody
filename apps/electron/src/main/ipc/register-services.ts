@@ -59,6 +59,13 @@ function createRegisteredIpcServices() {
 
 export type ElectronIpcServices = MergeIpcService<ReturnType<typeof createRegisteredIpcServices>>
 
+let disposeE2eeLifecycle: (() => void) | undefined
+
+export function disposeIpcServices() {
+  disposeE2eeLifecycle?.()
+  disposeE2eeLifecycle = undefined
+}
+
 export function registerIpcServices(deps: IpcServiceDeps) {
   setIpcServiceDeps(deps)
   installNativeThemeWatch()
@@ -117,6 +124,9 @@ export function registerIpcServices(deps: IpcServiceDeps) {
   const e2eeService = Object.values(services).find(
     (service): service is E2eeIpc => service instanceof E2eeIpc
   )
-  if (e2eeService) installE2eePowerLifecycle(e2eeService)
+  if (e2eeService) {
+    disposeE2eeLifecycle?.()
+    disposeE2eeLifecycle = installE2eePowerLifecycle(e2eeService)
+  }
   return services
 }

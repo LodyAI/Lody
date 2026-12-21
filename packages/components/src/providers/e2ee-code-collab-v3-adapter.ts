@@ -27,8 +27,8 @@ export type E2eeCodeCollabV3ReadAdapterDeps = {
   /**
    * Host-verified ledger member role for this account in this workspace.
    * - `owner`: eligible for `Browse`, `Files` (`machineRead`), `DiffList`, and `Diff` (`sessionRead`).
-   * - `admin` | `member`: eligible for `DiffList` and `Diff` (`sessionRead`) ONLY (`Browse`/`Files` filtered out).
-   * - `guest` | `null` (unknown): E2EE v3 disabled so existing paths remain intact.
+   * - `admin` | `member` | `guest`: eligible for `DiffList` and `Diff` (`sessionRead`) ONLY (`Browse`/`Files` filtered out).
+   * - `null` (unknown): E2EE v3 disabled so existing paths remain intact.
    */
   readonly getMemberRole: () => VerifiedE2eeMemberRole;
   readonly requestEncryptedFeature: (
@@ -63,7 +63,7 @@ function filterSnapshotByVerifiedRole(
   snapshot: E2eeCodeCollabV3ContextSnapshot | null | undefined,
   role: VerifiedE2eeMemberRole
 ): E2eeCodeCollabV3ContextSnapshot | null {
-  if (role !== 'owner' && role !== 'admin' && role !== 'member') {
+  if (role !== 'owner' && role !== 'admin' && role !== 'member' && role !== 'guest') {
     return null;
   }
   const readOnly = restrictCodeCollabV3E2eeReadSnapshot(snapshot);
@@ -189,7 +189,7 @@ export function createE2eeCodeCollabV3ReadAdapter(
     machineId: MachineId
   ): Promise<E2eeCodeCollabV3ContextSnapshot | null> => {
     const role = syncRoleEpoch();
-    if (role !== 'owner' && role !== 'admin' && role !== 'member') {
+    if (role !== 'owner' && role !== 'admin' && role !== 'member' && role !== 'guest') {
       return null;
     }
     const startGlobalEpoch = globalEpoch;
@@ -282,7 +282,12 @@ export function createE2eeCodeCollabV3ReadAdapter(
     },
     async sendRequest({ machineId, method, params, options }): Promise<unknown> {
       const reqRole = syncRoleEpoch();
-      if (reqRole !== 'owner' && reqRole !== 'admin' && reqRole !== 'member') {
+      if (
+        reqRole !== 'owner' &&
+        reqRole !== 'admin' &&
+        reqRole !== 'member' &&
+        reqRole !== 'guest'
+      ) {
         return null;
       }
       if (

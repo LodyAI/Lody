@@ -1,5 +1,5 @@
 import { Fragment, type ReactNode } from 'react';
-import { Check, Plus, Users } from 'lucide-react';
+import { Check, Plus, ScanLine, Users } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 
 import { EncryptedWorkspaceMark } from '@/components/e2ee/encrypted-workspace-mark';
@@ -24,6 +24,7 @@ export type MobileWorkspaceSwitcherSheetLabels = {
   title?: string;
   description?: string;
   workspacesHeading?: string;
+  scanToJoin?: string;
   createWorkspace?: string;
   inviteMembers?: string;
 };
@@ -36,6 +37,9 @@ export type MobileWorkspaceSwitcherSheetProps = {
   userEmail?: string | null;
   workspaces: MobileWorkspaceSwitcherWorkspace[];
   onSelect: (workspaceId: string) => void;
+  /** Optional QR scan-to-join action for encrypted workspaces. When omitted
+     the row is hidden. */
+  onScanToJoin?: () => void;
   /** Optional create-workspace action. When omitted the row is hidden. */
   onCreateWorkspace?: () => void;
   /** Optional invite-members action. When omitted the row is hidden. */
@@ -173,6 +177,7 @@ export function MobileWorkspaceSwitcherSheet({
   userEmail,
   workspaces,
   onSelect,
+  onScanToJoin,
   onCreateWorkspace,
   onInviteMembers,
   labels = {},
@@ -181,6 +186,7 @@ export function MobileWorkspaceSwitcherSheet({
   const title = labels.title ?? '工作空间';
   const description = labels.description;
   const workspacesHeading = labels.workspacesHeading ?? 'Workspaces';
+  const scanToJoinLabel = labels.scanToJoin ?? 'Scan to join';
   const createWorkspaceLabel = labels.createWorkspace ?? 'Create Workspace';
   const inviteMembersLabel = labels.inviteMembers ?? 'Invite members';
 
@@ -224,8 +230,27 @@ export function MobileWorkspaceSwitcherSheet({
               ))}
             </ul>
 
-            {onCreateWorkspace || onInviteMembers ? (
+            {onScanToJoin || onCreateWorkspace || onInviteMembers ? (
               <div {...stylex.props(styles.actions)}>
+                {onScanToJoin ? (
+                  <SheetRow
+                    onClick={() => {
+                      onOpenChange(false);
+                      onScanToJoin();
+                    }}
+                    leading={
+                      <span {...stylex.props(styles.actionGlyph)}>
+                        <ScanLine
+                          {...stylex.props(sheetSurface.glyph16)}
+                          strokeWidth={1.8}
+                          aria-hidden="true"
+                        />
+                      </span>
+                    }
+                  >
+                    <span {...stylex.props(styles.rowLabel)}>{scanToJoinLabel}</span>
+                  </SheetRow>
+                ) : null}
                 {onCreateWorkspace ? (
                   <Fragment>
                     <SheetRow

@@ -45,7 +45,7 @@ service path is registered locally, not rewritten on each version switch. Addons
 are extracted without modifying signed bytes; preparation probes this same digest
 directory in both SEA and ordinary Node. macOS requires the platform's Node floor
 (13.5 for this pin); Linux requires kernel 4.18, glibc 2.28 and GLIBCXX_3.4.25 or
-newer, plus any stricter addon requirement. musl is excluded.
+newer, plus `libatomic.so.1` and any stricter addon requirement. musl is excluded.
 
 `daemon install` also writes a marked `lody` shim (`lib/command-shim.ts`) beside the
 user's local binaries and never replaces or shadows a foreign `lody`. Non-daemon

@@ -2003,6 +2003,16 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         run(
           Effect.gen(function* () {
             const view = yield* admitted();
+            const state = view.inspectState();
+            const own = state.devices.get(deviceIdHex(ledgerSigner.deviceId));
+            const member = own ? state.members.get(toHex(own.membershipId.toBytes())) : undefined;
+            if (
+              (own?.kind !== 'personal' && own?.kind !== 'machine') ||
+              !member ||
+              member.role === 'guest'
+            ) {
+              return yield* fail('unauthorized');
+            }
             const subject = yield* Effect.try({
               try: () => scheduleDeclarationSubject(document, manualRunKey),
               catch: () => fail('invalid-input'),

@@ -33,7 +33,10 @@ import {
   type LocalMachineRpcRequest,
 } from '@lody/shared/local-machine-rpc';
 import { isE2eeFeatureMethod } from '@lody/shared/e2ee-rpc';
-import { encryptedRemoteEditAndResendAvailable } from '../src/lib/encrypted-machine-controls';
+import {
+  encryptedRemoteEditAndResendAvailable,
+  encryptedRemoteSteerAvailable,
+} from '../src/lib/encrypted-machine-controls';
 import {
   createWorkspaceMachineRpcFacade,
   type WorkspaceMachineRpcFacadeDeps,
@@ -59,6 +62,43 @@ afterEach(() => {
 });
 
 describe('createWorkspaceMachineRpcFacade', () => {
+  it('marks missing non-E2EE remote plugin transport as local_only', async () => {
+    const plaintextFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: false,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw Error('plaintext cloud plugin RPC must not be called');
+      },
+    });
+    await expect(
+      plaintextFacade.requestPlugin(remoteMachineId, { method: 'plugin/catalog', params: {} })
+    ).rejects.toMatchObject({ message: 'Plugin transport unavailable', code: 'local_only' });
+
+    const encryptedFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw Error('plaintext cloud plugin RPC must not be called');
+      },
+    });
+    await expect(
+      encryptedFacade.requestPlugin(remoteMachineId, { method: 'plugin/catalog', params: {} })
+    ).rejects.toMatchObject({
+      message: 'Plugin transport unavailable',
+      code: 'transport_unavailable',
+    });
+  });
+
   it('routes plugin control through encrypted transport and rejects oversized UTF-8 invocations', async () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
@@ -1857,6 +1897,77 @@ describe('local MCP discovery routing', () => {
       },
     ]);
   });
+  it('gates the tools policy on Host settings v5', async () => {
+    let version = 4;
+    const requests: Array<{ method: string; params?: unknown }> = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({ sorbetHostSettingsRemote: version }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected plaintext RPC');
+      },
+      requestEncryptedFeature: async (request) => {
+        requests.push(request);
+        if (
+          request.method !== 'sorbet/host-settings-get' &&
+          request.method !== 'sorbet/host-settings-update'
+        ) {
+          throw new Error('Unexpected method');
+        }
+        return {
+          ok: true,
+          result: {
+            type: request.method,
+            settings:
+              version === 5
+                ? { sandboxMode: 'workspace-write', tools: { edit: { mode: 'anchored' } } }
+                : { sandboxMode: 'workspace-write' },
+          },
+        };
+      },
+    });
+    const read = () =>
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-get',
+        params: {},
+      });
+    expect((await read()).settings).toEqual({ sandboxMode: 'workspace-write' });
+    expect(requests.at(-1)?.params).toEqual({
+      includeHarnessFeedback: true,
+      includeLocale: true,
+    });
+    await expect(
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { tools: { edit: { mode: 'anchored' } } } },
+      })
+    ).rejects.toThrow('Tool policy is unsupported');
+
+    version = 5;
+    expect((await read()).settings.tools).toEqual({ edit: { mode: 'anchored' } });
+    expect(requests.at(-1)?.params).toEqual({
+      includeHarnessFeedback: true,
+      includeLocale: true,
+      includeTools: true,
+    });
+    expect(
+      (
+        await facade.requestLocalSorbetHostSettings(remoteMachineId, {
+          method: 'sorbet/host-settings-update',
+          params: { patch: { tools: { edit: { mode: 'anchored' } } } },
+        })
+      ).settings.tools
+    ).toEqual({ edit: { mode: 'anchored' } });
+    expect(requests.at(-1)?.params).toEqual({
+      patch: { tools: { edit: { mode: 'anchored' } } },
+      includeLocale: true,
+      includeTools: true,
+    });
+  });
   it('routes sorbet/plugins-* over E2EE when sorbetPluginsRemote is advertised and refuses older daemons', async () => {
     let caps: Record<string, number> = {};
     const received: unknown[] = [];
@@ -2553,6 +2664,39 @@ describe('encrypted file and preview routing', () => {
       ).requestSessionSteer(remoteMachineId, steer)
     ).toMatchObject({ applied: true });
     expect(sent).toHaveLength(1);
+  });
+
+  it('offers remote encrypted steer whenever encrypted RPC and machine e2eeRemoteControl are available', () => {
+    const machine = {
+      protocolCapabilities: {
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        e2eeRemoteControl: 1,
+      },
+    };
+    const available = (overrides: Partial<Parameters<typeof encryptedRemoteSteerAvailable>[0]>) =>
+      encryptedRemoteSteerAvailable({
+        contentMode: 'e2ee',
+        protectedRpcAvailable: true,
+        machine,
+        ...overrides,
+      });
+    expect(available({})).toBe(true);
+    // Requires encrypted feature RPC on this client runtime.
+    expect(available({ protectedRpcAvailable: false })).toBe(false);
+    expect(available({ protectedRpcAvailable: undefined })).toBe(false);
+    // An older machine without e2eeRemoteControl refuses encrypted steer before signing.
+    const { e2eeRemoteControl: _omitRemoteControl, ...withoutRemoteControl } =
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES;
+    expect(
+      available({
+        machine: {
+          protocolCapabilities: withoutRemoteControl,
+        },
+      })
+    ).toBe(false);
+    expect(available({ machine: undefined })).toBe(false);
+    // Ordinary workspaces keep their existing RPC gate.
+    expect(available({ contentMode: 'plaintext' })).toBe(false);
   });
 
   it('offers remote encrypted edit and resend only to an updated machine owner', () => {

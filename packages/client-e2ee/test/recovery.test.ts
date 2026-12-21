@@ -1034,6 +1034,26 @@ it.each([
   }
 );
 
+it('forwards passkey signalUnknown through makeClientRecovery on pre-write failure', async () => {
+  const f = fixture();
+  const signaled: Array<{ rpId: string; credentialId: string }> = [];
+  const passkey: E2eePasskeyPort = {
+    available: async () => true,
+    register: async () => ({ credentialId: 'AQIDBAUGBwgJCgsMDQ4PEA', prfEnabled: false }),
+    authenticate: async () => {
+      throw new Error('authenticate should not be called');
+    },
+    signalUnknown: async (req) => {
+      signaled.push(req);
+    },
+  };
+  const service = makeClientRecovery({ ...f.options, passkey });
+  await expect(Effect.runPromise(service.createWithPasskey('Test'))).rejects.toThrow(
+    'e2ee_recovery_prf-unavailable'
+  );
+  expect(signaled).toEqual([{ rpId: 'lody.ai', credentialId: 'AQIDBAUGBwgJCgsMDQ4PEA' }]);
+});
+
 it('allows recovery journal writes when IDBTransaction.durability is undefined and rejects downgraded durability', async () => {
   const original = IDBDatabase.prototype.transaction;
   let mode: 'undefined' | 'default' = 'undefined';

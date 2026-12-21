@@ -616,6 +616,15 @@ impl HostEnv {
         })
     }
 
+    /// Whether terminal ANSI colors are permitted by `NO_COLOR` and `TERM`.
+    #[must_use]
+    pub fn terminal_color_allowed(&self) -> bool {
+        if self.inherited_env.contains_key(keys::NO_COLOR) {
+            return false;
+        }
+        self.inherited_env.get(keys::TERM).map(String::as_str) != Some("dumb")
+    }
+
     pub fn automation_command_env(&self) -> BTreeMap<String, String> {
         let mut env = self.inherited_env.clone();
         strip_blocked_child_env(&mut env);
@@ -814,6 +823,48 @@ impl RuntimeTestEnv {
             .filter(|ms| *ms > 0);
         Self {
             permission_timeout_ms,
+        }
+    }
+}
+
+/// Opt-in settings for the connected daemon Meta pressure benchmark.
+pub struct MetaPressureEnv {
+    pub sessions: usize,
+    pub updates: usize,
+    pub daemon_bin: Option<PathBuf>,
+    pub scripted_acp_bin: Option<PathBuf>,
+    pub enforce: bool,
+    pub max_cpu_ms: Option<u64>,
+}
+
+impl MetaPressureEnv {
+    pub fn from_process() -> Self {
+        let number = |key: &str| {
+            std::env::var_os(key).map(|raw| {
+                raw.to_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or_else(|| panic!("invalid {key}"))
+            })
+        };
+        let sessions = number("BENCH_SESSIONS").unwrap_or(4000);
+        let updates = number("BENCH_UPDATES").unwrap_or(12);
+        assert!(
+            (1..=50_000).contains(&sessions),
+            "BENCH_SESSIONS must be in 1..=50000"
+        );
+        assert!(
+            (1..=sessions).contains(&updates),
+            "BENCH_UPDATES must be in 1..=BENCH_SESSIONS"
+        );
+        let enforce = number("BENCH_ENFORCE").unwrap_or(0);
+        assert!(enforce <= 1, "BENCH_ENFORCE must be 0 or 1");
+        Self {
+            sessions: sessions as usize,
+            updates: updates as usize,
+            daemon_bin: std::env::var_os("BENCH_DAEMON_BIN").map(PathBuf::from),
+            scripted_acp_bin: std::env::var_os("BENCH_SCRIPTED_ACP_BIN").map(PathBuf::from),
+            enforce: enforce == 1,
+            max_cpu_ms: number("BENCH_MAX_CPU_MS"),
         }
     }
 }

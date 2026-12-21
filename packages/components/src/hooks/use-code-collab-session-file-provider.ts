@@ -50,6 +50,7 @@ import {
   toSessionFileDisplayPath,
   type SessionFileRootMounts,
 } from '@/lib/session-file-root-mounts';
+import { jsonValueEqual } from '@/lib/json-value-equal';
 import {
   checkMultiRootSessionPaths,
   listMultiRootSessionDir,
@@ -445,10 +446,10 @@ export function useCodeCollabSessionFileProvider(
             a?.id === b?.id &&
             a?.machineId === b?.machineId &&
             a?.parentSessionId === b?.parentSessionId &&
-            a?.project === b?.project &&
+            jsonValueEqual(a?.project, b?.project) &&
             a?.isWorktree === b?.isWorktree &&
             a?.repoFullName === b?.repoFullName &&
-            a?.projectRun === b?.projectRun
+            jsonValueEqual(a?.projectRun, b?.projectRun)
         ),
       [ownerSessionId]
     )
@@ -457,7 +458,16 @@ export function useCodeCollabSessionFileProvider(
   // link) are separate roots; they are shown, searched and opened at their
   // directory name and split back into `rootId` at the transport.
   const ownerProjectRun = ownerMeta?.projectRun;
-  const mounts = useMemo(() => buildSessionFileRootMounts(ownerProjectRun), [ownerProjectRun]);
+  const mountsRef = useRef<{
+    readonly key: string;
+    readonly mounts: SessionFileRootMounts;
+  }>({ key: '', mounts: EMPTY_SESSION_FILE_ROOT_MOUNTS });
+  const nextMounts = useMemo(() => buildSessionFileRootMounts(ownerProjectRun), [ownerProjectRun]);
+  const nextMountsKey = getSessionFileRootMountsKey(nextMounts);
+  if (mountsRef.current.key !== nextMountsKey) {
+    mountsRef.current = { key: nextMountsKey, mounts: nextMounts };
+  }
+  const mounts = mountsRef.current.mounts;
   const desktopPreview = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const workspaceRoot = useSessionWorkspacePath(desktopPreview ? ownerMeta : null);
   const workspaceId = options.workspaceId ?? runtime?.workspaceId ?? null;
@@ -571,7 +581,8 @@ export function useCodeCollabSessionFileProvider(
     runtime.protectedRpcAvailable &&
     (protectedMemberRole === 'owner' ||
       protectedMemberRole === 'admin' ||
-      protectedMemberRole === 'member') &&
+      protectedMemberRole === 'member' ||
+      protectedMemberRole === 'guest') &&
     typeof runtime.requestCodeCollabV3Context === 'function' &&
     typeof runtime.requestCodeCollabV3Query === 'function' &&
     typeof runtime.requestCodeCollabV3Diff === 'function'

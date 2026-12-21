@@ -18,11 +18,11 @@ use lody_app::{
 };
 use lody_kernel::{
     AutoDeliverOptions, DELIVERY_EVENT_SOURCE, DELIVERY_EVENT_TYPE, DecideDeliveryInput,
-    DeliveryGuardNoReason, DeliveryGuardOutcome, DeliveryGuardUnknownReason, DeliveryLastStep,
-    DeliveryProgress, DeliveryStatus, DeliveryStepDecision, PrCheckStatus, PrMergeability,
-    PrProvider, PrStatus, PullRequestMergeQueueFailure, PullRequestSnapshot, StepOutcome,
-    automation_identity, build_delivery_request_prompt, build_delivery_step_event_id,
-    decide_delivery, delivery_checkpoint_id, delivery_step_current, is_session_busy_block_reason,
+    DeliveryGuardNoReason, DeliveryGuardOutcome, DeliveryLastStep, DeliveryProgress,
+    DeliveryStatus, DeliveryStepDecision, PrCheckStatus, PrMergeability, PrProvider, PrStatus,
+    PullRequestMergeQueueFailure, PullRequestSnapshot, StepOutcome, automation_identity,
+    build_delivery_request_prompt, build_delivery_step_event_id, decide_delivery,
+    delivery_checkpoint_id, delivery_step_current, is_session_busy_block_reason,
     is_transient_delivery_block_reason, pull_request_checkpoint_id, reconcile_selected_pr_urls,
 };
 use lody_ports::{
@@ -185,43 +185,34 @@ fn step_outcome_for_event(
     receipt_outcome(&latest)
 }
 
-fn read_workspace_pending_from_raw(raw: Option<&serde_json::Map<String, Value>>) -> bool {
-    raw.is_some_and(|m| {
-        m.get("workspaceDirty").and_then(Value::as_bool) == Some(true)
-            || m.get("workspaceUnpushed").and_then(Value::as_bool) == Some(true)
-    })
-}
-
-fn read_effective_workspace_pending(
-    runtime: &DaemonRuntime,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> bool {
-    let Some(runner) = runtime.loro_runner.as_ref() else {
-        return false;
+fn legacy_workspace_blocked_at(
+    store: &dyn AutomationStorePort,
+    scope: &AutomationWorkspaceScope,
+    event_id: &str,
+    receipt: &AutomationReceiptRecord,
+    progress: Option<&DeliveryProgress>,
+) -> Option<i64> {
+    let mut latest = progress
+        .and_then(|p| p.last_step.as_ref())
+        .and_then(|step| step.workspace_pending_at);
+    let mut consider = |candidate: &AutomationReceiptRecord| {
+        if matches!(
+            candidate.state,
+            AutomationReceiptState::Blocked | AutomationReceiptState::Waiting
+        ) && candidate.reason.as_deref()
+            == Some(lody_kernel::DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON)
+        {
+            latest = Some(latest.map_or(candidate.updated_at, |at| at.max(candidate.updated_at)));
+        }
     };
-    let raw = runner
-        .data_plane
-        .read_session_meta_fields_map(workspace_id, session_id)
-        .ok()
-        .flatten();
-    if read_workspace_pending_from_raw(raw.as_ref()) {
-        return true;
-    }
-    if let Some(parent_id) = raw
-        .as_ref()
-        .and_then(|m| m.get("parentSessionId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    for candidate in store
+        .find_event_receipts(scope, DELIVERY_EVENT_SOURCE, event_id)
+        .unwrap_or_default()
     {
-        let parent_raw = runner
-            .data_plane
-            .read_session_meta_fields_map(workspace_id, parent_id)
-            .ok()
-            .flatten();
-        return read_workspace_pending_from_raw(parent_raw.as_ref());
+        consider(&candidate);
     }
-    false
+    consider(receipt);
+    latest
 }
 
 /// Checks whether a `lody/auto-delivery` receipt is still valid at dispatch time.
@@ -244,7 +235,7 @@ pub(crate) fn check_delivery_step_guard(
         )));
     };
     let store = runtime.deps.automation_store.as_ref();
-    let progress = read_delivery_progress(store, scope, &sid.0);
+    let mut progress = read_delivery_progress(store, scope, &sid.0);
     let settings = store
         .read_session_settings(scope, sid)
         .unwrap_or(Value::Null);
@@ -252,23 +243,36 @@ pub(crate) fn check_delivery_step_guard(
         .get("autoDeliver")
         .filter(|v| v.is_object())
         .and_then(|v| serde_json::from_value::<AutoDeliverOptions>(v.clone()).ok());
+    let legacy_blocked_at =
+        legacy_workspace_blocked_at(store, scope, event_id, receipt, progress.as_ref());
+    if let Some(blocked_at) = legacy_blocked_at
+        && let Some(ref mut current) = progress
+        && let Some(step) = current
+            .last_step
+            .as_mut()
+            .filter(|step| step.event_id == event_id)
+        && step.workspace_pending_at != Some(blocked_at)
+    {
+        step.workspace_pending_at = Some(blocked_at);
+        write_delivery_progress(
+            store,
+            scope,
+            &sid.0,
+            current,
+            runtime.deps.clock.now_epoch_ms().as_i64(),
+        )?;
+    }
     let pr = progress
         .as_ref()
         .and_then(|p| p.last_step.as_ref())
         .and_then(|s| s.pr_url.as_deref())
         .and_then(|url| read_pull_request_snapshot(store, scope, &sid.0, url));
-    let workspace_pending = read_effective_workspace_pending(runtime, &scope.workspace_id, &sid.0);
-    let workspace_blocked_at = (receipt.state == AutomationReceiptState::Blocked
-        && receipt.reason.as_deref()
-            == Some(DeliveryGuardUnknownReason::WorkspaceUnpushed.as_guard_wire_str()))
-    .then_some(receipt.updated_at);
     Ok(Some(delivery_step_current(
         progress.as_ref(),
         options.as_ref(),
         event_id,
         pr.as_ref(),
-        workspace_pending,
-        workspace_blocked_at,
+        legacy_blocked_at,
     )))
 }
 
@@ -406,14 +410,20 @@ pub(crate) async fn advance_workspace_delivery(
                     .as_ref()
                     .and_then(|m| m.get("projectRun"))
                     .is_some_and(|v| !v.is_null());
-                let workspace_pending =
-                    read_effective_workspace_pending(&rt_clone, &ws_clone, sid_str);
 
                 // Cache PR snapshots as we scan candidates so each checkpoint is read at most once.
                 let mut prs = HashMap::new();
                 let mut seen = HashSet::new();
                 let mut all_unfinished = Vec::new();
-                for linked in &meta.linked_pull_requests {
+                let linked_pull_requests = match rt_clone
+                    .deps
+                    .engine
+                    .read_effective_linked_pull_requests(&ws_clone, &sid)
+                {
+                    Ok(Some(links)) => links,
+                    Ok(None) | Err(_) => continue,
+                };
+                for linked in &linked_pull_requests {
                     let key = linked.url.trim().to_ascii_lowercase();
                     if key.is_empty() || !seen.insert(key) {
                         continue;
@@ -462,7 +472,6 @@ pub(crate) async fn advance_workspace_delivery(
                     progress: progress.clone(),
                     candidates: &candidates,
                     prs: &prs,
-                    workspace_pending,
                     last_step: last_step_outcome,
                     now_ms,
                 });

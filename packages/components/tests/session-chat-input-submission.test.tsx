@@ -401,11 +401,63 @@ describe('SessionChatInputArea submission feedback', () => {
     return composerIn(container!);
   }
 
+  it('confirms removal separately from cancelling or saving a queued edit', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    const rows = ['Keep', 'Remove'];
+    const submitted: SessionInputBlock[][] = [];
+    const props = {
+      composerRef,
+      sessionId: 'queue-delete',
+      onSendMessage: async (blocks: SessionInputBlock[]) => {
+        submitted.push(blocks);
+        return true;
+      },
+    };
+    await renderComposer({ ...props, overrides: { initialInputText: 'Draft' } });
+    await act(async () => composerRef.current!.beginQueueEdit('Remove'));
+    const textarea = await renderComposer({
+      ...props,
+      overrides: {
+        queueEdit: {
+          cid: 'second',
+          position: 2,
+          keptBlocks: [],
+          onRemoveKeptBlock: () => undefined,
+        },
+        onQueueEditDelete: async () => {
+          rows.pop();
+          composerRef.current!.finishQueueEdit('restore');
+        },
+      },
+    });
+    const trigger = container!.querySelector<HTMLButtonElement>(
+      '[data-queue-edit-banner] button[aria-haspopup="dialog"]'
+    )!;
+    const answer = (label: string) =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')).find(
+        (button) => button.textContent === label
+      )!;
+    await act(async () => trigger.click());
+    await act(async () => answer('Cancel').click());
+    expect(rows).toEqual(['Keep', 'Remove']);
+    expect(textarea.value).toBe('Remove');
+    await act(async () => trigger.click());
+    await act(async () => answer('Delete').click());
+    expect(rows).toEqual(['Keep']);
+    expect(textarea.value).toBe('Draft');
+    expect(submitted).toEqual([]);
+  });
+
   it('edits a queued message in the composer and hands the stashed draft back', async () => {
     const composerRef = createRef<SessionChatInputAreaHandle>();
     const submitted: SessionInputBlock[][] = [];
     let cancelled = 0;
-    const queueEdit = { position: 2, keptBlocks: [], onRemoveKeptBlock: () => undefined };
+    const queueEdit = {
+      cid: 'second',
+      position: 2,
+      keptBlocks: [],
+      onRemoveKeptBlock: () => undefined,
+    };
     const props = (editing: boolean) => ({
       composerRef,
       onSendMessage: async (blocks: SessionInputBlock[]) => {
@@ -469,7 +521,12 @@ describe('SessionChatInputArea submission feedback', () => {
       onSendMessage: async () => true,
       overrides: {
         initialInputText: '',
-        queueEdit: { position: 1, keptBlocks: [], onRemoveKeptBlock: () => undefined },
+        queueEdit: {
+          cid: 'first',
+          position: 1,
+          keptBlocks: [],
+          onRemoveKeptBlock: () => undefined,
+        },
         onQueueEditCancel: () => {
           cancelled += 1;
         },
@@ -1738,6 +1795,74 @@ describe('SessionChatInputArea submission feedback', () => {
       await act(async () => acceptance.resolve(true));
       expect(submissions).toHaveLength(1);
       expect(submissions[0][2]?.mcpServerIds).toEqual(['files']);
+    });
+
+    it('asks before sending when the execution machine reports a selected server cannot load', async () => {
+      const submissions: Parameters<SessionChatInputAreaProps['onSendMessage']>[] = [];
+      const onSendMessage: SessionChatInputAreaProps['onSendMessage'] = async (...args) => {
+        submissions.push(args);
+        return false; // Keep the draft so each choice is observed on its own.
+      };
+      const openSettings = vi.fn();
+      const mcpAttention = {
+        machineName: 'Tonbo',
+        remote: true,
+        issuesFor: (ids: readonly McpServerId[]) =>
+          ids.includes('search' as McpServerId)
+            ? [{ serverId: 'search', serverName: 'PostHog', state: 'needs_sign_in' as const }]
+            : [],
+        openSettings,
+      };
+      const sessionId = `mcp-attention-${++nextSession}`;
+      await renderComposer({
+        sessionId,
+        onSendMessage,
+        overrides: { mcp: mcp(['files', 'search']), mcpAttention },
+      });
+      const choose = async (label: string) => {
+        const button = [...document.querySelectorAll('button')].find(
+          (candidate) => candidate.textContent === label
+        );
+        if (!button) throw new Error(`Missing ${label}`);
+        await act(async () => button.click());
+      };
+
+      await submit('keyboard');
+      expect(submissions).toEqual([]);
+      expect(document.body.textContent).toContain(
+        'PostHog is selected, but Tonbo is not signed in.'
+      );
+      // Tonbo is another machine: a sign-in on this one would not reach it.
+      expect(document.querySelector('[data-mcp-remote-hint]')?.textContent).toBe(
+        'Sign-in has to happen on Tonbo; signing in on this machine does not make it available there.'
+      );
+      await choose('Cancel');
+      expect(submissions).toEqual([]);
+      expect(composerIn(container!).value).toBe('focus regression draft');
+
+      await submit('keyboard');
+      await choose('Send without them');
+      expect(submissions).toHaveLength(1);
+      expect(submissions[0][2]?.mcpServerIds).toEqual(['files']);
+
+      await submit('keyboard');
+      await choose('Send anyway');
+      expect(submissions).toHaveLength(2);
+      expect(submissions[1][2]?.mcpServerIds).toEqual(['files', 'search']);
+
+      await submit('keyboard');
+      await choose('Open MCP settings');
+      expect(openSettings).toHaveBeenCalledWith('search');
+      expect(submissions).toHaveLength(2);
+
+      // Unknown states never pretend to be failures: a selection without issues sends at once.
+      await renderComposer({
+        sessionId,
+        onSendMessage,
+        overrides: { mcp: mcp(['files']), mcpAttention },
+      });
+      await submit('keyboard');
+      expect(submissions).toHaveLength(3);
     });
   });
 

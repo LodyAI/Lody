@@ -173,13 +173,18 @@ function SecretEditorDialog({ request, close }: { request: SecretRequest; close:
   );
 }
 
+type MachineUnavailableReason = 'machine_offline' | 'local_only' | 'unavailable';
+
 type MachineLookupResult =
   | { readonly status: 'ready'; readonly installation: ClientCatalogInstallation }
   | { readonly status: 'aborted' }
-  | { readonly status: 'unavailable'; readonly reason: 'machine_offline' | 'unavailable' };
+  | { readonly status: 'unavailable'; readonly reason: MachineUnavailableReason };
 
 function lookupErrorCode(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+  return typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string'
     ? error.code
     : undefined;
 }
@@ -204,24 +209,34 @@ export function settingsFields(
       if (code === 'forbidden') throw error;
       return {
         status: 'unavailable',
-        reason: code === 'machine_offline' ? 'machine_offline' : 'unavailable',
+        reason:
+          code === 'machine_offline'
+            ? 'machine_offline'
+            : code === 'local_only'
+              ? 'local_only'
+              : 'unavailable',
       };
     }
   };
 
   const describeUnavailable = (
     t: ReturnType<typeof useTranslation>['t'],
-    reason: 'machine_offline' | 'unavailable'
+    reason: MachineUnavailableReason
   ) =>
     reason === 'machine_offline'
       ? t(
           'settings.plugins.machineOffline',
           'This machine is offline. Connect it to view or edit settings.'
         )
-      : t(
-          'settings.plugins.machineUnavailable',
-          'This extension is not available on the selected machine.'
-        );
+      : reason === 'local_only'
+        ? t(
+            'settings.plugins.machineLocalOnly',
+            'Configure this extension directly on the selected machine.'
+          )
+        : t(
+            'settings.plugins.machineUnavailable',
+            'This extension is not available on the selected machine.'
+          );
 
   /**
    * One declared secret, as a settings row that opens the host's password

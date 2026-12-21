@@ -100,6 +100,7 @@ import {
   type SidebarPinnedSection,
 } from './sidebar-pinned-sections';
 import { SidebarFilterMenu, type SidebarFilterLabels } from './sidebar-filter-menu';
+import type { ArchiveSettled, MarkSectionRead } from './sidebar-section-menu';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -771,6 +772,8 @@ export interface LoroSidebarProps {
   onHideEmptyProjectsChange?: (next: boolean) => void;
   /** Sweep every unread row in the current task scope into a read receipt. */
   onMarkAllRead?: () => void;
+  onMarkSectionRead?: MarkSectionRead;
+  onArchiveSettled?: ArchiveSettled;
   hasUnreadItems?: boolean;
   onOrganizeModeChange?: (mode: LoroSidebarOrganizeMode) => void;
   onChatScopeChange?: (scope: LoroSidebarChatScope) => void;
@@ -1371,6 +1374,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   hideEmptyProjects = true,
   onHideEmptyProjectsChange,
   onMarkAllRead,
+  onMarkSectionRead,
+  onArchiveSettled,
   hasUnreadItems = false,
   onOrganizeModeChange,
   onChatScopeChange,
@@ -1583,6 +1588,7 @@ export const LoroSidebar = memo(function LoroSidebar({
       showProjectContext: organizeMode !== 'workspace' && showUpdatedProjectNames,
       selectedItemId: updatedSelectedItemId ?? null,
       onSelectItem: onSelectUpdatedItem,
+      onMarkSectionRead,
       onArchiveItem: onArchiveUpdatedItem,
       onMarkItemUnread: onMarkUpdatedItemUnread,
       onRenameItem: onRenameUpdatedItem,
@@ -1600,6 +1606,7 @@ export const LoroSidebar = memo(function LoroSidebar({
       showUpdatedProjectNames,
       updatedSelectedItemId,
       onSelectUpdatedItem,
+      onMarkSectionRead,
       onArchiveUpdatedItem,
       onMarkUpdatedItemUnread,
       onRenameUpdatedItem,
@@ -2248,6 +2255,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onToggleBucket={onToggleUpdatedBucket}
                       onShowMore={onShowMoreUpdatedRows}
                       onShowLess={onShowLessUpdatedRows}
+                      onMarkSectionRead={onMarkSectionRead}
+                      onArchiveSettled={onArchiveSettled}
                       onArchiveItem={onArchiveUpdatedItem}
                       onMarkItemUnread={onMarkUpdatedItemUnread}
                       onRenameItem={onRenameUpdatedItem}
@@ -2286,6 +2295,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                   {sessionListProps ? (
                     <SessionList
                       {...sessionListProps}
+                      onMarkSectionRead={onMarkSectionRead}
                       className={sessionListClassName}
                       emptyState={workspaceEmptyState}
                       headerAction={
@@ -2314,6 +2324,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onToggleBucket={onToggleUpdatedBucket}
                       onShowMore={onShowMoreUpdatedRows}
                       onShowLess={onShowLessUpdatedRows}
+                      onMarkSectionRead={onMarkSectionRead}
+                      onArchiveSettled={onArchiveSettled}
                       onArchiveItem={onArchiveUpdatedItem}
                       onMarkItemUnread={onMarkUpdatedItemUnread}
                       onRenameItem={onRenameUpdatedItem}

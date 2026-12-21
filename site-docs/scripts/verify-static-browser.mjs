@@ -627,6 +627,55 @@ const navName = (prefix, mobile) =>
       : 'Primary';
 
 async function navigation() {
+  for (const [prefix, region] of [
+    ['', 'eea'],
+    ['/zh', 'other'],
+  ]) {
+    const context = await newContext({ mobile: Boolean(prefix) });
+    try {
+      await run(`change analytics consent from the homepage footer (${region})`, async () => {
+        await context.addCookies([{ name: 'lody-consent-region', value: region, url: origin }]);
+        const page = await context.newPage();
+        await page.goto(origin + prefix + '/');
+        await settled(page);
+        if (region === 'eea') {
+          await page.getByRole('button', { name: 'Accept analytics cookies' }).click();
+        }
+        const link = page.locator('footer a[href$="#cookie-preferences"]');
+        await clickTo(page, link, prefix + '/privacy');
+        assert.equal(new URL(page.url()).hash, '#cookie-preferences');
+        const controls = page.locator('#cookie-preferences');
+        const granted = controls.locator('input[value="granted"]');
+        const denied = controls.locator('input[value="denied"]');
+        await controls.locator('input:enabled').first().waitFor();
+        assert.equal(await granted.isChecked(), region === 'eea');
+        assert.equal(await denied.isChecked(), false);
+        for (const choice of ['denied', 'granted']) {
+          const radio = choice === 'denied' ? denied : granted;
+          await radio.check();
+          const consent = await page.evaluate(() => {
+            const update = window.dataLayer.findLast(
+              (entry) => entry[0] === 'consent' && entry[1] === 'update'
+            );
+            return update?.[2];
+          });
+          assert.deepEqual(consent, {
+            ad_storage: 'denied',
+            ad_user_data: 'denied',
+            ad_personalization: 'denied',
+            analytics_storage: choice,
+          });
+          await page.reload();
+          await settled(page);
+          await controls.locator('input:enabled').first().waitFor();
+          assert.equal(await radio.isChecked(), true);
+        }
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
   const releaseContext = await newContext({ js: false, mobile: true });
   try {
     await run('All releases remain reachable on a phone without JavaScript', async () => {

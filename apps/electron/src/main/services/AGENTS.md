@@ -13,6 +13,11 @@ After delivery, retain native notifications until click/close/failure.
 IPC success is not dismissal.
 See the [lifetime fix](../../../../../.agents/notes/implemented/bug-fix/2026-09-20-notification-click-lifetime.md).
 
+Read macOS notification permission in the main app with UserNotifications.
+Chromium permission does not establish system authorization. Reading Preferences
+must never prompt. After a denial, direct explicit attempts to enable notifications
+to the current installation's System Settings page.
+
 Window badge reports replace absolute contributions; always apply repeated values,
 including zero. Discard a contribution when its renderer crashes or navigates to a
 new document, as well as when the window closes. Renderer reconciliation must not

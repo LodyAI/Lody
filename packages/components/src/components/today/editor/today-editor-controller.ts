@@ -71,6 +71,7 @@ import {
   serializeTodayFragments,
   todayRichToPlain,
   topLevelSelection,
+  type BlockIntent,
   type TodayMentionText,
 } from './block-selection';
 import { MENTION_KEYS, resolveMentionKey } from './mention-keys';
@@ -277,6 +278,18 @@ const TODAY_EMPTY_TABLE = '|  |  |\n| --- | --- |\n|  |  |';
 /** A table cell by row (0 = header) and column. */
 export type TodayTableCell = { row: number; col: number };
 
+/** Block-selection keys that write the page; a read-only page ignores them. */
+const READ_ONLY_BLOCKED_KEYS: ReadonlySet<BlockIntent['type']> = new Set<BlockIntent['type']>([
+  'undo',
+  'redo',
+  'delete',
+  'cycle-todo',
+  'indent',
+  'outdent',
+  'move-up',
+  'move-down',
+]);
+
 export class TodayEditorController {
   readonly editor: LexicalEditor;
   private active: TodayActiveNode | null = null;
@@ -308,6 +321,19 @@ export class TodayEditorController {
   private touchDragging = false;
   private selectedMention: { kind: string; id: string; start: number } | null = null;
   mobile = false;
+  private _readOnly = false;
+  get readOnly(): boolean {
+    return this._readOnly;
+  }
+  set readOnly(next: boolean) {
+    if (this._readOnly === next) return;
+    this._readOnly = next;
+    this.editor.setEditable(!next);
+    if (next) {
+      this.deactivate(false);
+    }
+    this.notify();
+  }
   onSessionMentionTap:
     | ((sessionId: string, anchor: HTMLElement, mode: 'browse' | 'edit') => void)
     | null = null;
@@ -591,6 +617,7 @@ export class TodayEditorController {
       | 'zoom-in'
       | 'block-select'
   ) {
+    if (this._readOnly) return;
     const active = this.active;
     if (!active) return;
     if (type === 'toggle-fold') {
@@ -603,10 +630,11 @@ export class TodayEditorController {
     this.notify();
   }
   insertNewline() {
-    if (!this.active) return;
+    if (this._readOnly || !this.active) return;
     this.editor.dispatchCommand(INSERT_LINE_BREAK_COMMAND, false);
   }
   triggerMentionPicker() {
+    if (this._readOnly) return;
     const active = this.active;
     const root = this.root;
     if (!active || !root) return;
@@ -644,6 +672,7 @@ export class TodayEditorController {
     if (ids.length > 0) this.selectBlocks(store, ids);
   }
   runSelectionMove(type: 'indent' | 'outdent' | 'move-up' | 'move-down') {
+    if (this._readOnly) return;
     const selection = this.selection;
     if (!selection) return;
     const { store } = selection;
@@ -764,6 +793,7 @@ export class TodayEditorController {
     sessionId?: string,
     source: TodayPageStore = store
   ) {
+    if (this._readOnly) return;
     const moving = new Set<string>(source === store ? (ids ?? []) : []);
     const parentId = (target.parentId ?? this.zoomRoot(store)) as TodayNodeId | null;
     const siblings = store.outline.childIds(parentId).filter((id) => !moving.has(id));
@@ -795,6 +825,7 @@ export class TodayEditorController {
     at: TodayMoveTarget,
     expandParent = false
   ): TodayNodeId[] {
+    if (this._readOnly) return [];
     const keepMultiSelect = this.isMultiSelecting();
     this.clearBlockSelection();
     source.undo.setSelection({ blockSelect: [...ids] });
@@ -822,6 +853,7 @@ export class TodayEditorController {
   }
 
   canMoveToToday(store: TodayPageStore): boolean {
+    if (this._readOnly) return false;
     return this.today !== null && store.date !== this.today;
   }
 
@@ -876,6 +908,7 @@ export class TodayEditorController {
     bullet: HTMLElement,
     start: { clientX: number; clientY: number }
   ) {
+    if (this._readOnly) return;
     const day = bullet.closest('[data-today-date]');
     const view = bullet.ownerDocument.defaultView;
     if (!day || !view) return;
@@ -988,6 +1021,7 @@ export class TodayEditorController {
     rowElement: HTMLElement,
     start: { clientX: number; clientY: number }
   ) {
+    if (this._readOnly) return;
     const day = rowElement.closest('[data-today-date]');
     const view = rowElement.ownerDocument.defaultView;
     if (!day || !view) return;
@@ -1173,6 +1207,7 @@ export class TodayEditorController {
 
   /** Image files dropped on a day: into the row under the pointer, else the page's end. */
   dropImages(files: readonly File[], x: number, y: number) {
+    if (this._readOnly) return;
     const located = this.dayAt(x, y);
     if (!located) return;
     const stack = this.surface?.ownerDocument.elementsFromPoint?.(x, y) ?? [];
@@ -1244,6 +1279,7 @@ export class TodayEditorController {
 
   /** Replace the `@query` with a mention; one undo brings `@query` back. */
   acceptPicker(target: TodayMentionTarget) {
+    if (this._readOnly) return;
     const picker = this.picker;
     if (!picker) return;
     this.picker = null;
@@ -1326,6 +1362,7 @@ export class TodayEditorController {
   }
 
   activate(store: TodayPageStore, nodeId: TodayNodeId, caret: CaretTarget) {
+    if (this._readOnly) return;
     const target = store.outline.getNode(nodeId);
     if (!target) return;
     // A table is shown, not edited as text: the caret selects the whole node.
@@ -1428,6 +1465,11 @@ export class TodayEditorController {
   onBlockKey(event: KeyboardEvent): boolean {
     const intent = resolveBlockKey(event, isMac() ? 'mac' : 'other');
     if (!intent) return false;
+    // A read-only page keeps selection and navigation keys; every block write is swallowed.
+    if (this._readOnly && READ_ONLY_BLOCKED_KEYS.has(intent.type)) {
+      event.preventDefault();
+      return true;
+    }
     // Undo works on the surface whether or not blocks are still selected (a
     // deleted selection leaves none, and an emptied page mounts no editor).
     if (intent.type === 'undo' || intent.type === 'redo') {
@@ -1540,7 +1582,8 @@ export class TodayEditorController {
     const roots = topLevelSelection(this.rowsOf(store), selection.ids);
     event.preventDefault();
     this.writeBlockCopy(event.clipboardData, store, roots, true);
-    if (cut) this.deleteBlocks(store, roots);
+    // Read-only: a cut still copies, but never removes the blocks.
+    if (cut && !this._readOnly) this.deleteBlocks(store, roots);
     return true;
   }
 
@@ -1652,17 +1695,11 @@ export class TodayEditorController {
     }
     const linkByAsset = new Map(images.map(({ node, image }) => [image.assetId, links.get(node)]));
     const labels = this.copyLabels;
-    const plain = serializeTodayFragments(
-      fragments,
-      this.mentionText,
-      0,
-      undefined,
-      (image) => {
-        const label = labels.image(image.alt).replace(/[[\]\\]/g, '\\$&');
-        const href = linkByAsset.get(image.assetId);
-        return href ? `[${label}](${href})` : label;
-      }
-    );
+    const plain = serializeTodayFragments(fragments, this.mentionText, 0, undefined, (image) => {
+      const label = labels.image(image.alt).replace(/[[\]\\]/g, '\\$&');
+      const href = linkByAsset.get(image.assetId);
+      return href ? `[${label}](${href})` : label;
+    });
     const prepared = withImages ? this.copyImages() : null;
     const render = () => {
       let inlined = 0;
@@ -1784,7 +1821,10 @@ export class TodayEditorController {
       }, TODAY_COPY_PROGRESS_DELAY_MS)
     );
     clipboard.write([new Item(items)]).then(
-      () => settled.then((result) => end({ kind: 'copied', images: result.inlined, linked: result.linked })),
+      () =>
+        settled.then((result) =>
+          end({ kind: 'copied', images: result.inlined, linked: result.linked })
+        ),
       () => {
         // The text payload stays on the clipboard; a cancelled upgrade already reported.
         if (live()) end({ kind: 'aborted' });
@@ -1808,7 +1848,14 @@ export class TodayEditorController {
     this.endCopyUpgrade?.(reason);
   }
 
+  /** A node menu's to-do toggle (none → to-do → done → none), as one undo step. */
+  cycleNodeTodo(store: TodayPageStore, nodeId: TodayNodeId) {
+    if (this._readOnly) return;
+    store.undo.structural(() => store.outline.cycleTodo([nodeId]));
+  }
+
   cycleSelectionTodo() {
+    if (this._readOnly) return;
     const selection = this.selection;
     if (!selection) return;
     const { store, ids } = selection;
@@ -1816,6 +1863,7 @@ export class TodayEditorController {
   }
 
   toggleDone(store: TodayPageStore, nodeId: TodayNodeId) {
+    if (this._readOnly) return;
     const state = store.outline.getNode(nodeId)?.todo;
     if (!state) return;
     store.undo.structural(() =>
@@ -1838,7 +1886,12 @@ export class TodayEditorController {
       if (!event.clipboardData) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      images = this.writeBlockCopy(event.clipboardData, store, roots, options.images !== false).images;
+      images = this.writeBlockCopy(
+        event.clipboardData,
+        store,
+        roots,
+        options.images !== false
+      ).images;
       copied = true;
     };
     let copied = false;
@@ -1860,6 +1913,7 @@ export class TodayEditorController {
   }
 
   deleteSelection() {
+    if (this._readOnly) return;
     const selection = this.selection;
     if (!selection) return;
     const { store } = selection;
@@ -1867,6 +1921,7 @@ export class TodayEditorController {
   }
 
   private deleteBlocks(store: TodayPageStore, roots: TodayNodeId[]) {
+    if (this._readOnly) return;
     this.clearBlockSelection();
     this.apply(
       store,
@@ -1878,6 +1933,10 @@ export class TodayEditorController {
 
   /** Paste after the selected blocks. */
   onBlockPaste(event: ClipboardEvent): boolean {
+    if (this._readOnly) {
+      event.preventDefault();
+      return true;
+    }
     const selection = this.selection;
     const images =
       event.clipboardData && todayClipboardJson(event.clipboardData)
@@ -2045,6 +2104,7 @@ export class TodayEditorController {
   }
 
   private onEditorPaste(event: ClipboardEvent | InputEvent | KeyboardEvent | null): boolean {
+    if (this._readOnly) return true;
     const active = this.active;
     if (!active || !event || !('clipboardData' in event) || !event.clipboardData) return false;
     const data = event.clipboardData;
@@ -2255,12 +2315,14 @@ export class TodayEditorController {
 
   /** Empty page placeholder clicked or typed into; with `parentId`, a zoomed node's "+". */
   startPage(store: TodayPageStore, parentId?: TodayNodeId) {
+    if (this._readOnly) return;
     const focus = store.undo.structural(() => store.outline.insertFirst('', parentId));
     this.apply(store, focus);
   }
 
   /** The "+" after a day's last node: a new empty top-level node at the page end, editing. */
   appendNode(store: TodayPageStore) {
+    if (this._readOnly) return;
     const focus = store.undo.structural(() =>
       store.outline.paste({ kind: 'page-end' }, [{ text: '', children: [] }])
     );
@@ -2558,6 +2620,7 @@ export class TodayEditorController {
    * `trailing` characters (triple Enter's blank lines) off its end; one undo step.
    */
   private exitCode(store: TodayPageStore, nodeId: TodayNodeId, trailing = 0) {
+    if (this._readOnly) return;
     this.apply(
       store,
       store.undo.structural(() => {
@@ -2570,6 +2633,7 @@ export class TodayEditorController {
 
   /** A code block's language (`''` = plain text), as one undo step. */
   setCodeLang(store: TodayPageStore, nodeId: TodayNodeId, lang: string) {
+    if (this._readOnly) return;
     store.undo.structural(() =>
       store.outline.setBlock(nodeId, { kind: 'code', lang: normalizeTodayCodeLang(lang) })
     );
@@ -2586,11 +2650,13 @@ export class TodayEditorController {
     nodeId: TodayNodeId | null,
     files: readonly Blob[]
   ): Promise<void> {
+    if (this._readOnly) return Promise.resolve();
     if (!this.imageEnv) return Promise.resolve();
     return this.uploads.start(store, nodeId, files);
   }
 
   private placeImages(store: TodayPageStore, nodeId: TodayNodeId | null, refs: TodayImageRef[]) {
+    if (this._readOnly) return;
     const outline = store.outline;
     const target = nodeId ? outline.getNode(nodeId) : undefined;
     // The page may have closed while uploading; the stored assets stay unreferenced.
@@ -2610,6 +2676,7 @@ export class TodayEditorController {
 
   /** Resize or (with `undefined`) remove a node's image as one undo step. */
   setNodeImageWidth(store: TodayPageStore, nodeId: TodayNodeId, displayWidth: number | undefined) {
+    if (this._readOnly) return;
     const image = store.outline.getNode(nodeId)?.image;
     if (!image) return;
     // Width only, aspect locked: a free height another client wrote goes with it.
@@ -2621,6 +2688,7 @@ export class TodayEditorController {
 
   /** Set (or, when empty, remove) an image's alt text as one undo step; unchanged text writes nothing. */
   setNodeImageAlt(store: TodayPageStore, nodeId: TodayNodeId, alt: string) {
+    if (this._readOnly) return;
     const image = store.outline.getNode(nodeId)?.image;
     if (!image) return;
     const next = alt.trim();
@@ -2637,6 +2705,7 @@ export class TodayEditorController {
    * stays only when the new picture's aspect ratio is within 5 % of the old.
    */
   async replaceNodeImage(store: TodayPageStore, nodeId: TodayNodeId, file: Blob): Promise<void> {
+    if (this._readOnly) return;
     const env = this.imageEnv;
     if (!env) return;
     let next: TodayImageRef;
@@ -2648,8 +2717,8 @@ export class TodayEditorController {
       this.onImageError?.(error);
       return;
     }
-    // The page may have closed, or the image been removed, while uploading.
-    if (this.days.get(store.date) !== store) return;
+    // The page may have closed, turned read-only, or the image been removed, while uploading.
+    if (this._readOnly || this.days.get(store.date) !== store) return;
     const current = store.outline.getNode(nodeId)?.image;
     if (!current) return;
     const ratio = current.width / current.height / (next.width / next.height);
@@ -2664,11 +2733,13 @@ export class TodayEditorController {
   }
 
   removeNodeImage(store: TodayPageStore, nodeId: TodayNodeId) {
+    if (this._readOnly) return;
     store.undo.structural(() => store.outline.setImage(nodeId, undefined));
   }
 
   /** Turn a node into a code block or back into text, keeping its text, as one undo step. */
   setNodeBlockKind(store: TodayPageStore, nodeId: TodayNodeId, kind: 'code' | 'text') {
+    if (this._readOnly) return;
     store.undo.structural(() =>
       store.outline.setBlock(nodeId, kind === 'code' ? { kind: 'code', lang: '' } : undefined)
     );
@@ -2697,6 +2768,7 @@ export class TodayEditorController {
    * into a to-do (block off, then the to-do state).
    */
   turnInto(store: TodayPageStore, nodeId: TodayNodeId, kind: 'text' | 'todo' | 'code' | 'table') {
+    if (this._readOnly) return;
     const node = store.outline.getNode(nodeId);
     if (!node) return;
     const outline = store.outline;
@@ -2725,11 +2797,13 @@ export class TodayEditorController {
 
   /** One structural table change (`TodayOutline.editTable`), one undo step. */
   editTable(store: TodayPageStore, nodeId: TodayNodeId, edit: TodayTableEdit): boolean {
+    if (this._readOnly) return false;
     return store.undo.structural(() => store.outline.editTable(nodeId, edit));
   }
 
   /** A table cell starts editing: the text editor and any block selection step aside. */
   beginTableCell() {
+    if (this._readOnly) return;
     this.deactivate(false);
     this.clearBlockSelection();
     this.notify();
@@ -2747,6 +2821,7 @@ export class TodayEditorController {
     value: string,
     move: 'next' | 'previous' | 'none'
   ): TodayTableCell | null {
+    if (this._readOnly) return null;
     const node = store.outline.getNode(nodeId);
     const table = node?.block?.kind === 'table' ? parseTodayTable(node.text) : null;
     if (!table) return null;
@@ -2775,6 +2850,7 @@ export class TodayEditorController {
     goalX: number,
     end = offset
   ) {
+    if (this._readOnly) return;
     const { store, nodeId } = active;
     const outline = store.outline;
     const keepCaret = () => this.activate(store, nodeId, offset);
@@ -2952,6 +3028,7 @@ export class TodayEditorController {
   }
 
   private history(direction: 'undo' | 'redo'): boolean {
+    if (this._readOnly) return false;
     const store = this.active?.store ?? this.selection?.store ?? this.pinned?.store;
     if (!store) return false;
     queueMicrotask(() => {

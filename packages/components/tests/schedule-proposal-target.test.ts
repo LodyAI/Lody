@@ -462,20 +462,24 @@ describe('schedule-save-blockers', () => {
         ...machine!,
         protocolCapabilities: { schedules: 3 },
       };
+      // The reason names what saves instead, using the menu's own labels, and
+      // never promises an update.
+      const perScheduleMcp =
+        'This machine cannot set MCP servers for a single schedule. Choosing servers or “None (disable external MCP)” both count as a per-schedule choice. To save, pick “Follow default” in the MCP menu, or run the schedule on a machine that supports per-schedule MCP selection.';
       // Inheriting defaults stays compatible with v3 machines.
       expect(
         collectScheduleSaveBlockers(ready({ machine: v3Machine, mcpServerIds: undefined }), t)
       ).toEqual([]);
-      // Explicit empty [] or non-empty selections require v4.
+      // Explicit empty [] ("None") or non-empty selections require v4.
       expect(
         collectScheduleSaveBlockers(ready({ machine: v3Machine, mcpServerIds: [] }), t)
-      ).toContain(en['schedules.mcp.upgrade']);
+      ).toContain(perScheduleMcp);
       expect(
         collectScheduleSaveBlockers(
           ready({ machine: v3Machine, mcpServerIds: ['mcp-github' as never] }),
           t
         )
-      ).toContain(en['schedules.mcp.upgrade']);
+      ).toContain(perScheduleMcp);
       // Current protocol (v4+) allows explicit selections.
       expect(
         collectScheduleSaveBlockers(ready({ mcpServerIds: ['mcp-github' as never] }), t)

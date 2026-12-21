@@ -772,6 +772,103 @@ it('desktop sidebar Mark all as read enables and clears unread local-project, wo
   }
 });
 
+it('applies sidebar section actions to the placed conversations, keeping other groups untouched', async () => {
+  const repo = await LoroRepo.create({});
+  const now = getServerNow();
+  const day = 86_400_000;
+  const machine = { ...buildTourMachine(DEFAULT_TOUR_IDENTITY), ownerUserId: TOUR_USER_ID };
+  const project: SessionMeta = {
+    id: 'project-unread' as SessionId,
+    machineId: TOUR_MACHINE_ID,
+    userId: TOUR_USER_ID,
+    title: 'Local project unread',
+    project: { kind: 'local', localProjectId: TOUR_LOCAL_PROJECT_ID },
+    lastMessageAt: now - 40 * day,
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: new Date(now - 41 * day).toISOString(),
+  };
+  const tab = { ...project, id: 'project-tab' as SessionId, parentSessionId: project.id };
+  const worktree: SessionMeta = {
+    ...project,
+    id: 'worktree' as SessionId,
+    project: { kind: 'github', repoFullName: 'example/api', branch: 'main' },
+  };
+  const chat = { ...project, id: 'chat' as SessionId, project: undefined };
+  const pinned = { ...project, id: 'pinned' as SessionId, isPinned: true };
+  const old = { ...project, id: 'old' as SessionId, settledAt: now - 31 * day };
+  const recent = { ...project, id: 'recent' as SessionId, settledAt: now - day };
+  const metas = [project, tab, worktree, chat, pinned, old, recent];
+  const read = async (session: SessionMeta) =>
+    (await repo.getDocMeta(getSessionRoomId(session.id)))?.meta;
+  const openMenu = async (name: string) => {
+    const section = Array.from(container.querySelectorAll('[data-sidebar-section-header]')).find(
+      (header) => header.textContent?.includes(name)
+    );
+    const trigger = section?.querySelector<HTMLElement>('button[aria-label="Section actions"]');
+    expect(trigger, name).toBeTruthy();
+    await act(async () => {
+      trigger!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      trigger!.click();
+    });
+  };
+  const option = (label: string) =>
+    Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+      (item) => item.textContent === label
+    )!;
+  try {
+    for (const meta of metas) await repo.upsertDocMeta(getSessionRoomId(meta.id), meta);
+    await renderLanding((store) => {
+      store.set(chatScopeAtom, 'my');
+      store.set(sidebarOrganizeModeAtom, 'workspace');
+      store.set(machineMetaCacheAtom, { [getMachineRoomId(TOUR_MACHINE_ID)]: machine });
+      store.set(
+        sessionMetaCacheAtom,
+        Object.fromEntries(metas.map((meta) => [getSessionRoomId(meta.id), meta]))
+      );
+      store.set(runtimeAtom, {
+        ...store.get(runtimeAtom)!,
+        repo,
+        writer: createDirectWorkspaceWriter({ repo } as never),
+        protectedCodeCollabRole: { get: () => 'write', subscribe: () => () => {} },
+        releaseSessionStore: async () => {},
+        readSessionOperationTargets: (target, kind) =>
+          readSessionOperationTargets(repo, target, kind),
+      });
+    }, 'sidebar');
+
+    const readIds = new Set<SessionId>();
+    for (const [section, group] of [
+      [machine.name!, [project, tab]],
+      ['GitHub Worktrees', [worktree]],
+      ['Chats', [chat]],
+    ] as const) {
+      await openMenu(section);
+      await act(async () => option('Mark all as read').click());
+      for (const session of group) readIds.add(session.id);
+      for (const session of metas) {
+        expect((await read(session))?.lastReadAt, session.id).toBe(
+          readIds.has(session.id) ? session.lastMessageAt : undefined
+        );
+      }
+    }
+
+    await openMenu('Settled');
+    await act(async () => {
+      option('Archive').focus();
+      option('Archive').dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })
+      );
+    });
+    await act(async () => option('Archive conversations older than 30 days').click());
+    for (const session of metas) {
+      expect((await read(session))?.isArchived === true, session.id).toBe(session.id === old.id);
+    }
+  } finally {
+    await repo.destroy();
+  }
+});
+
 it('desktop sidebar does not re-render for presence heartbeats, only for a session status change', async () => {
   const { store } = await renderLanding((store) => {
     store.set(machineMetaCacheAtom, {

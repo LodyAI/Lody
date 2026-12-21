@@ -67,7 +67,10 @@ pub use mcp_http::{
     ip_to_proc_net_hexes, parse_mcp_context_headers, start_mcp_http_server,
     start_mcp_http_server_with_registry, timing_safe_token_equal,
 };
-pub use pair_cli::{PairArgs, PairedWorkspace, list_paired_workspaces, resolve_paired_workspace};
+pub use pair_cli::{
+    PairArgs, PairConfirmationView, PairTerminalPrinter, PairedWorkspace, PairingLocationView,
+    list_paired_workspaces, resolve_paired_workspace, should_use_pairing_color,
+};
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
     UpgradeOutcomeKind, UpgradeOutcomeRecord, compute_file_sha256_hex,

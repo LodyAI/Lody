@@ -67,6 +67,13 @@ test('desktop packages keep only the target SQLite binding and runtime client fi
           const fileStat = { isDirectory: () => false }
           assert.ok(!include(path.join(out, 'previous.zip'), fileStat))
           assert.ok(!include(path.join(appDir, 'resources/icon-nightly-win.png'), fileStat))
+          assert.ok(!include(path.join(appDir, 'native/notifications/permission.m'), fileStat))
+          assert.ok(
+            !include(
+              path.join(appDir, 'native/notifications/build/notification_permission.node'),
+              fileStat
+            )
+          )
         }
         const filter = getNodeModuleFileMatcher(
           appDir,
@@ -102,7 +109,13 @@ async function postinstallFixture(directory, { installerExit = 0, sparkleExit = 
   const electron = path.join(directory, 'node_modules/electron')
   const bin = path.join(directory, 'node_modules/.bin')
   await Promise.all([scripts, electron, bin].map((dir) => mkdir(dir, { recursive: true })))
-  await cp(new URL('./postinstall.mjs', import.meta.url), path.join(scripts, 'postinstall.mjs'))
+  for (const source of [
+    'postinstall.mjs',
+    'build-notification-permission.mjs',
+    '../native/notifications/permission.m'
+  ]) {
+    await cp(new URL(source, import.meta.url), path.join(scripts, source))
+  }
   await writeFile(path.join(electron, 'package.json'), JSON.stringify({ main: 'index.js' }))
   await writeFile(path.join(electron, 'index.js'), '')
   await writeFile(
@@ -135,7 +148,7 @@ async function postinstallFixture(directory, { installerExit = 0, sparkleExit = 
     })
 }
 
-test('desktop postinstall prepares Electron and macOS Sparkle without ABI-rebuilding N-API dependencies', async () => {
+test('desktop postinstall prepares Electron, macOS notification permission and Sparkle without rebuilding dependencies', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'lody-native-postinstall-'))
   try {
     const install = await postinstallFixture(directory)
@@ -148,6 +161,11 @@ test('desktop postinstall prepares Electron and macOS Sparkle without ABI-rebuil
     )
     if (process.platform === 'darwin') {
       assert.equal(await readFile(path.join(directory, 'sparkle-installed'), 'utf8'), 'ready')
+      const addon = createRequire(import.meta.url)(
+        path.join(directory, 'native/notifications/build/notification_permission.node')
+      )
+      assert.equal(typeof addon.getPermissionStatus, 'function')
+      assert.equal(typeof addon.requestPermission, 'function')
     }
   } finally {
     await rm(directory, { recursive: true, force: true })
@@ -932,7 +950,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
 test('Sorbet target binary staging swaps connector, sandbox-runtime vendor assets, and win32 koffi per target platform and arch', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-target-'))
   try {
-    const version = '0.1.0-alpha.48'
+    const version = '0.1.0-alpha.49'
     const koffiVersion = '3.3.7'
     const emptySourceRoot = path.join(root, 'empty-source')
     await mkdir(emptySourceRoot, { recursive: true })

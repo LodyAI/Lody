@@ -455,21 +455,23 @@ const recoveryErrorKey = (code: string, method?: RecoveryUnlockMethod) =>
     : (recoveryAvailabilityMessage(code) ??
       (code.includes('e2ee_recovery_disabled')
         ? 'e2ee.recovery.disabled'
-        : code.includes('e2ee_recovery_prf-unavailable')
-          ? 'e2ee.recovery.passkeyUnsupported'
-          : code.includes('e2ee_recovery_last-method')
-            ? 'e2ee.recovery.lastMethod'
-            : code.includes('e2ee_recovery_replacing')
-              ? 'e2ee.recovery.replacingElsewhere'
-              : code.includes('e2ee_recovery_exists')
-                ? 'e2ee.recovery.exists'
-                : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
-                  ? method === 'password'
-                    ? 'e2ee.recovery.wrongPassword'
-                    : method === 'passkey'
-                      ? 'e2ee.recovery.wrongPasskey'
-                      : 'e2ee.recovery.wrongFile'
-                  : 'e2ee.recovery.failed'));
+        : code.includes('e2ee_recovery_mobile-bundle')
+          ? 'e2ee.recovery.mobileBundle'
+          : code.includes('e2ee_recovery_prf-unavailable')
+            ? 'e2ee.recovery.passkeyUnsupported'
+            : code.includes('e2ee_recovery_last-method')
+              ? 'e2ee.recovery.lastMethod'
+              : code.includes('e2ee_recovery_replacing')
+                ? 'e2ee.recovery.replacingElsewhere'
+                : code.includes('e2ee_recovery_exists')
+                  ? 'e2ee.recovery.exists'
+                  : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
+                    ? method === 'password'
+                      ? 'e2ee.recovery.wrongPassword'
+                      : method === 'passkey'
+                        ? 'e2ee.recovery.wrongPasskey'
+                        : 'e2ee.recovery.wrongFile'
+                    : 'e2ee.recovery.failed'));
 
 /**
  * Account recovery vault controls, enabled by default; desktop main independently honors
@@ -2280,9 +2282,6 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
               const action = passwordDialog;
               const chosen = nextPassword;
               const current = currentPassword;
-              setCurrentPassword('');
-              setNextPassword('');
-              setConfirmPassword('');
               if (action === 'create') {
                 if (!createWithPassword) return;
                 const backupTarget = passwordDialogBackupId;
@@ -2405,9 +2404,6 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                   }
                   onClick={() => {
                     const chosen = nextPassword;
-                    setCurrentPassword('');
-                    setNextPassword('');
-                    setConfirmPassword('');
                     void runSetPasswordAction(chosen, 'file').then((ok) => {
                       if (ok) closePasswordDialog();
                     });
@@ -2441,7 +2437,6 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
               if (busy || !validRecoveryPasswordInput(unlockPassword) || !unlockPrompt) return;
               const pendingAction = unlockPrompt;
               const entered = unlockPassword;
-              setUnlockPassword('');
               void run(() => pendingAction.run(entered), 'password', {
                 keepDialogOnError: true,
               }).then((ok) => {
@@ -2614,9 +2609,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
         onClose={closeSwitchAddDialog}
         onSubmit={({ choice, method, password, label }) => {
           if (choice === 'replace') {
-            if (!replacement) return;
+            if (!replacement) return false;
             const compromised = switchAdd?.compromised === true;
-            void run(
+            return run(
               async () => {
                 const replaced = await replacement.replace({
                   method,
@@ -2630,27 +2625,28 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
               { keepDialogOnError: true }
             ).then((ok) => {
               if (ok) closeSwitchAddDialog();
+              return ok;
             });
-            return;
           }
           if (method === 'password') {
-            if (!setPassword || !password) return;
+            if (!setPassword || !password) return false;
             const setUnlock: RecoveryUnlockMethod = preferredUnlock ?? 'file';
-            void runSetPasswordAction(password, setUnlock).then((ok) => {
+            return runSetPasswordAction(password, setUnlock).then((ok) => {
               if (ok) closeSwitchAddDialog();
+              return ok;
             });
-            return;
           }
           closeSwitchAddDialog();
           if (method === 'passkey' && label) {
             triggerWithUnlock((unlockMethod, options) =>
               runAddPasskeyAction(label, unlockMethod, options)
             );
-            return;
+            return true;
           }
           if (method === 'file' && saveFile) {
             triggerWithUnlock(runSaveFileAction);
           }
+          return true;
         }}
       />
     </div>

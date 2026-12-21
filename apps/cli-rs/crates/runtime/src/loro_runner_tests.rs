@@ -1,4 +1,7 @@
 use crate::loro_session_runner::LoroSessionRunner;
+use crate::test_support::{
+    NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
+};
 use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
 use lody_app::{MachineId, WorkspaceId};
 use lody_kernel::{
@@ -6,12 +9,10 @@ use lody_kernel::{
     WarmAgentHandle,
 };
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmittedTurnInput, DataPlaneDelta,
-    DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, EpochKeyMaterial,
-    HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId,
-    LocalProjectRecord, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
-    ProjectStorePort, QueuedDraftItem, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
-    StorageLeaseMode, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
+    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, DataPlaneDelta, DataPlaneRoom,
+    DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, EpochKeyMaterial, LocalProjectId,
+    ManagedArtifactSource, PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionId,
+    SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
     UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
     UnavailableScheduleRepo, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
 };
@@ -231,175 +232,6 @@ impl EnginePort for StubEngine {
     }
 }
 
-struct NoopHistory;
-impl HistoryPort for NoopHistory {
-    fn backend_name(&self) -> &'static str {
-        "noop"
-    }
-    fn upsert_turn_record(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &HistoryTurnRecord,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn read_session_turns(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Vec<HistoryTurnRecord>> {
-        Ok(Vec::new())
-    }
-    fn is_user_turn_durable(&self, _: &WorkspaceId, _: &SessionId, _: &TurnId) -> PortResult<bool> {
-        Ok(true)
-    }
-}
-
-struct NoopInbox;
-impl InboxStorePort for NoopInbox {
-    fn store_name(&self) -> &'static str {
-        "noop"
-    }
-    fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
-        Ok(lody_ports::AdmissionVerdict::Admitted)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: lody_ports::SubmissionStage,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn record_delegated_result(&self, _: &lody_ports::DelegatedResultRecord) -> PortResult<bool> {
-        Ok(true)
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopProjects;
-impl ProjectStorePort for NoopProjects {
-    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-        Ok(LocalProjectRecord {
-            project_id: LocalProjectId("p1".to_string()),
-            name: name.to_string(),
-            root_path: root.to_path_buf(),
-            git_summary: None,
-        })
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-struct NoopDiff;
-impl lody_ports::DiffStorePort for NoopDiff {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &lody_ports::DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
-}
-
-struct NoopArtifacts(ManagedArtifactSource);
-impl lody_ports::ArtifactRegistryPort for NoopArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        _: Vec<lody_ports::McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
-
-struct NoopAcp;
-impl AcpLauncherPort for NoopAcp {
-    fn max_concurrent_starts(&self) -> usize {
-        2
-    }
-    fn launch_session(
-        &self,
-        _: &AcpSpawnSpec,
-        _: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
-
-struct NoopWorktree;
-impl WorktreePort for NoopWorktree {
-    fn supports_git_worktree(&self) -> bool {
-        false
-    }
-    fn acquire_worktree(
-        &self,
-        pid: &LocalProjectId,
-        root: &Path,
-        sid: &SessionId,
-        base_branch: Option<&str>,
-    ) -> PortResult<WorktreeLease> {
-        Ok(WorktreeLease {
-            project_id: pid.clone(),
-            session_id: sid.clone(),
-            worktree_path: root.to_path_buf(),
-            branch_name: format!("branch-{}", sid.0),
-            base_branch: base_branch.map(ToOwned::to_owned),
-        })
-    }
-    fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner() {
     let mid = MachineId("m_unit".to_string());
@@ -412,7 +244,7 @@ async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner(
     ));
     let deps = Arc::new(DaemonDependencies {
         machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: PathBuf::from("."),
         shell_command: ("/bin/sh".to_string(), Vec::new()),
         agent_env_builder: Arc::new(|_| BTreeMap::new()),
@@ -710,7 +542,7 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
     let dp = Arc::new(MetaCaptureDataPlane::default());
     let deps = Arc::new(DaemonDependencies {
         machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: data_dir.clone(),
         shell_command: ("/bin/sh".to_string(), Vec::new()),
         agent_env_builder: Arc::new(|_| BTreeMap::new()),
@@ -2053,4 +1885,639 @@ async fn handoff_stale_foreign_meta_read_preserves_new_rpc_and_drops_pre_loss_rp
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_stale_foreign_meta_read_retains_new_rpc_when_recheck_unavailable() {
     run_stale_foreign_meta_read_case("s_stale_meta_recheck_err", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycle_with_tombstone_cleanup()
+ {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CoalescingWorktree {
+        wt_root: PathBuf,
+        released: Mutex<Vec<String>>,
+        released_tx: tokio::sync::watch::Sender<usize>,
+    }
+
+    impl WorktreePort for CoalescingWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            true
+        }
+        fn resolve_session_worktree_path(
+            &self,
+            repo_key: &str,
+            session_id: &SessionId,
+        ) -> PortResult<PathBuf> {
+            Ok(self.wt_root.join(repo_key).join(&session_id.0))
+        }
+        fn acquire_worktree(
+            &self,
+            pid: &LocalProjectId,
+            root: &Path,
+            sid: &SessionId,
+            base_branch: Option<&str>,
+        ) -> PortResult<WorktreeLease> {
+            Ok(WorktreeLease {
+                project_id: pid.clone(),
+                session_id: sid.clone(),
+                worktree_path: root.to_path_buf(),
+                branch_name: format!("lody/{}", sid.0),
+                base_branch: base_branch.map(ToOwned::to_owned),
+            })
+        }
+        fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {
+            std::fs::remove_dir_all(&lease.worktree_path)
+                .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+            let count = {
+                let mut guard = self.released.lock();
+                guard.push(lease.session_id.0.clone());
+                guard.len()
+            };
+            self.released_tx.send_replace(count);
+            Ok(())
+        }
+    }
+
+    struct CoalescingScanDataPlane {
+        mid: String,
+        scan_calls: AtomicUsize,
+        legacy_list_calls: AtomicUsize,
+        legacy_tombstone_calls: AtomicUsize,
+        include_late_tombstone: AtomicBool,
+        scan_entered_tx: tokio::sync::watch::Sender<usize>,
+        first_scan_gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        scan_done_tx: tokio::sync::watch::Sender<usize>,
+    }
+
+    impl DataPlaneSyncPort for CoalescingScanDataPlane {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn list_machine_sessions_needing_dispatch(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+        ) -> PortResult<Vec<lody_ports::LoroMetaSessionInfo>> {
+            self.legacy_list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn list_workspace_session_meta_fields(
+            &self,
+            _: &WorkspaceId,
+        ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+            self.legacy_tombstone_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn scan_machine_session_lifecycle(
+            &self,
+            _: &WorkspaceId,
+            mid: &str,
+        ) -> PortResult<Option<lody_ports::MachineSessionLifecycleScan>> {
+            let call_num = self.scan_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call_num == 1 {
+                self.scan_entered_tx.send_replace(call_num);
+                let (lock, cvar) = &*self.first_scan_gate;
+                let mut released = lock.lock().expect("gate lock");
+                while !*released {
+                    released = cvar.wait(released).expect("gate wait");
+                }
+            }
+            let mut tombstoned = Vec::new();
+            if call_num >= 2 && self.include_late_tombstone.load(Ordering::SeqCst) {
+                tombstoned.push(lody_ports::LoroMetaSessionInfo {
+                    session_id: "s_tomb_late".to_string(),
+                    machine_id: mid.to_string(),
+                    owner_user_id: Some("u1".to_string()),
+                    agent_config_id: None,
+                    cli_type: "builtin".to_string(),
+                    agent_type: "codex".to_string(),
+                    project_kind: Some("local".to_string()),
+                    local_project_id: Some("proj-1".to_string()),
+                    local_project_path: Some("/tmp/repo-tomb".to_string()),
+                    use_worktree: true,
+                    is_worktree: true,
+                    project_branch: None,
+                    base_branch: None,
+                    branch_name: Some("lody/s_tomb_late".to_string()),
+                    parent_session_id: None,
+                    repo_full_name: None,
+                    acp_session_id: None,
+                    history_backend: None,
+                    message_queue_updated_at: None,
+                    latest_user_msg_id: None,
+                    last_handled_user_msg_id: None,
+                    processing_user_msg_id: None,
+                    last_canceled_turn: None,
+                    is_archived: true,
+                    is_deleted: true,
+                });
+            }
+            self.scan_done_tx.send_replace(call_num);
+            assert_eq!(mid, self.mid);
+            Ok(Some(lody_ports::MachineSessionLifecycleScan {
+                active: Vec::new(),
+                tombstoned,
+            }))
+        }
+        fn roost_read_raw_entries(&self, _: &WorkspaceId, _: &str) -> PortResult<Vec<Value>> {
+            Ok(Vec::new())
+        }
+        fn roost_append_raw_entry(&self, _: &WorkspaceId, _: &str, _: &Value) -> PortResult<()> {
+            Ok(())
+        }
+        fn roost_upsert_raw_entry(&self, _: &WorkspaceId, _: &str, _: &Value) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    let mid = MachineId("m_coal".to_string());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let wt_root = temp.path().join("worktrees");
+    std::fs::create_dir_all(wt_root.join("proj-1").join("s_tomb_late"))
+        .expect("create synthetic tombstone worktree dir");
+    let (released_tx, mut released_rx) = tokio::sync::watch::channel(0usize);
+    let (scan_entered_tx, mut scan_entered_rx) = tokio::sync::watch::channel(0usize);
+    let (scan_done_tx, mut scan_done_rx) = tokio::sync::watch::channel(0usize);
+    let wt = Arc::new(CoalescingWorktree {
+        wt_root,
+        released: Mutex::new(Vec::new()),
+        released_tx,
+    });
+    let dp = Arc::new(CoalescingScanDataPlane {
+        mid: mid.0.clone(),
+        scan_calls: AtomicUsize::new(0),
+        legacy_list_calls: AtomicUsize::new(0),
+        legacy_tombstone_calls: AtomicUsize::new(0),
+        include_late_tombstone: AtomicBool::new(false),
+        scan_entered_tx,
+        first_scan_gate: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        scan_done_tx,
+    });
+    let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
+        mid.0.clone(),
+        temp.path().join("att"),
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemIdGenerator::new()),
+    ));
+    let deps = Arc::new(DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
+        default_cwd: temp.path().to_path_buf(),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::new(StubEngine),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::clone(&wt) as Arc<dyn WorktreePort>,
+        backend: None,
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+    });
+    let runner = LoroSessionRunner::new(
+        deps,
+        Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
+        attachments,
+        Arc::new(RwLock::new(None)),
+        None,
+        Duration::from_millis(50),
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+    );
+    let ws = WorkspaceId("ws_coalesce".to_string());
+
+    // Start first scan and wait until it enters scan_machine_session_lifecycle.
+    runner.notify_room_changed(&ws, &DataPlaneRoom::Meta);
+    scan_entered_rx
+        .wait_for(|&c| c >= 1)
+        .await
+        .expect("scan entered");
+
+    // Burst 20 Meta change notifications while first scan is in flight and introduce late tombstone.
+    dp.include_late_tombstone.store(true, Ordering::SeqCst);
+    for _ in 0..20 {
+        runner.notify_room_changed(&ws, &DataPlaneRoom::Meta);
+    }
+
+    // Release first scan; single-flight coalescing must trigger exactly 1 follow-up scan.
+    {
+        let (lock, cvar) = &*dp.first_scan_gate;
+        *lock.lock().expect("gate lock") = true;
+        cvar.notify_all();
+    }
+    scan_done_rx
+        .wait_for(|&c| c >= 2)
+        .await
+        .expect("second scan done");
+    released_rx
+        .wait_for(|&c| c >= 1)
+        .await
+        .expect("tombstone worktree released");
+    runner.shutdown().await;
+
+    assert_eq!(
+        dp.scan_calls.load(Ordering::SeqCst),
+        2,
+        "20 burst Meta notifications during an active scan must coalesce into 1 follow-up scan"
+    );
+    assert_eq!(dp.legacy_list_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(dp.legacy_tombstone_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(wt.released.lock().as_slice(), &["s_tomb_late".to_string()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_per_session_meta_reads()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingEngine {
+        list_metas_calls: AtomicUsize,
+    }
+    impl EnginePort for CountingEngine {
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn read_workspace_security_mode(
+            &self,
+            _: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            Ok(WorkspaceSecurityMode::Plaintext)
+        }
+        fn read_session_meta(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<SessionMetaSnapshot>> {
+            Ok(None)
+        }
+        fn list_session_metas(&self, _: &WorkspaceId) -> PortResult<Vec<SessionMetaSnapshot>> {
+            self.list_metas_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+            Ok(())
+        }
+        fn promote_next_queued_draft(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<QueuedDraftItem>> {
+            Ok(None)
+        }
+        fn set_message_queue_paused(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn install_workspace_epoch_keys(
+            &self,
+            _: &WorkspaceId,
+            _: &[EpochKeyMaterial],
+        ) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct CountingPrPollDataPlane {
+        pr_scan_calls: AtomicUsize,
+        read_meta_fields_calls: AtomicUsize,
+    }
+    impl DataPlaneSyncPort for CountingPrPollDataPlane {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn read_session_meta_fields_map(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+        ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+            self.read_meta_fields_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn list_machine_pr_poll_sessions(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+        ) -> PortResult<Option<Vec<lody_ports::MachinePrPollSessionMeta>>> {
+            self.pr_scan_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(vec![
+                lody_ports::MachinePrPollSessionMeta {
+                    session_id: SessionId("s-pr-1".to_string()),
+                    owner_user_id: lody_ports::UserId("u1".to_string()),
+                    parent_session_id: None,
+                    linked_pull_requests: vec![lody_ports::SessionPullRequestLink {
+                        url: "https://github.com/LodyAI/Lody/pull/42".to_string(),
+                        status: "open".to_string(),
+                    }],
+                    unlinked_pr_keys: std::collections::BTreeSet::new(),
+                    pr_link_raw_keys: Vec::new(),
+                },
+                lody_ports::MachinePrPollSessionMeta {
+                    session_id: SessionId("s-pr-child".to_string()),
+                    owner_user_id: lody_ports::UserId("u1".to_string()),
+                    parent_session_id: Some("s-pr-1".to_string()),
+                    linked_pull_requests: Vec::new(),
+                    unlinked_pr_keys: std::collections::BTreeSet::new(),
+                    pr_link_raw_keys: Vec::new(),
+                },
+            ]))
+        }
+        fn roost_read_raw_entries(&self, _: &WorkspaceId, _: &str) -> PortResult<Vec<Value>> {
+            Ok(Vec::new())
+        }
+        fn roost_append_raw_entry(&self, _: &WorkspaceId, _: &str, _: &Value) -> PortResult<()> {
+            Ok(())
+        }
+        fn roost_upsert_raw_entry(&self, _: &WorkspaceId, _: &str, _: &Value) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    let mid = MachineId("m_pr".to_string());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(CountingEngine {
+        list_metas_calls: AtomicUsize::new(0),
+    });
+    let dp = Arc::new(CountingPrPollDataPlane {
+        pr_scan_calls: AtomicUsize::new(0),
+        read_meta_fields_calls: AtomicUsize::new(0),
+    });
+    let runtime = crate::DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: temp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(NoopHistory),
+            inbox: Arc::new(NoopInbox),
+            projects: Arc::new(NoopProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(NoopDiff),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(NoopAcp),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(NoopWorktree),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+    let now_mono = runtime.deps.clock.now_monotonic_ms().as_u64();
+    *runtime.gh_token_cache.lock() = Some((now_mono, Some("synthetic-gh-token".to_string())));
+
+    let targets =
+        crate::collect_workspace_pr_poll_targets(&runtime, &WorkspaceId("ws_pr".into())).await;
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].pr_url, "https://github.com/LodyAI/Lody/pull/42");
+    assert_eq!(targets[0].session_id.0, "s-pr-1");
+    assert_eq!(
+        targets[0].checkpoint_session_ids,
+        vec![
+            SessionId("s-pr-1".to_string()),
+            SessionId("s-pr-child".to_string())
+        ]
+    );
+    assert_eq!(dp.pr_scan_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(dp.read_meta_fields_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.list_metas_calls.load(Ordering::SeqCst), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_worktree_cleanup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ErrWorktree {
+        wt_root: PathBuf,
+        released: Mutex<Vec<String>>,
+    }
+    impl WorktreePort for ErrWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            true
+        }
+        fn resolve_session_worktree_path(
+            &self,
+            repo_key: &str,
+            session_id: &SessionId,
+        ) -> PortResult<PathBuf> {
+            Ok(self.wt_root.join(repo_key).join(&session_id.0))
+        }
+        fn acquire_worktree(
+            &self,
+            pid: &LocalProjectId,
+            root: &Path,
+            sid: &SessionId,
+            base_branch: Option<&str>,
+        ) -> PortResult<WorktreeLease> {
+            Ok(WorktreeLease {
+                project_id: pid.clone(),
+                session_id: sid.clone(),
+                worktree_path: root.to_path_buf(),
+                branch_name: format!("lody/{}", sid.0),
+                base_branch: base_branch.map(ToOwned::to_owned),
+            })
+        }
+        fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {
+            self.released.lock().push(lease.session_id.0.clone());
+            Ok(())
+        }
+    }
+
+    struct ErrMetaScanDataPlane {
+        scan_calls: AtomicUsize,
+        scan_attempted_tx: tokio::sync::watch::Sender<usize>,
+    }
+    impl DataPlaneSyncPort for ErrMetaScanDataPlane {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn scan_machine_session_lifecycle(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+        ) -> PortResult<Option<lody_ports::MachineSessionLifecycleScan>> {
+            let call = self.scan_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.scan_attempted_tx.send_replace(call);
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "injected e/m inconsistency",
+            ))
+        }
+        fn roost_read_raw_entries(&self, _: &WorkspaceId, _: &str) -> PortResult<Vec<Value>> {
+            Ok(Vec::new())
+        }
+        fn roost_append_raw_entry(&self, _: &WorkspaceId, _: &str, _: &Value) -> PortResult<()> {
+            Ok(())
+        }
+        fn roost_upsert_raw_entry(&self, _: &WorkspaceId, _: &str, _: &Value) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    let mid = MachineId("m_err".to_string());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let wt_root = temp.path().join("wt");
+    std::fs::create_dir_all(wt_root.join("proj-live").join("s_live")).expect("wt dir");
+    let wt = Arc::new(ErrWorktree {
+        wt_root,
+        released: Mutex::new(Vec::new()),
+    });
+    let (scan_tx, mut scan_rx) = tokio::sync::watch::channel(0usize);
+    let dp = Arc::new(ErrMetaScanDataPlane {
+        scan_calls: AtomicUsize::new(0),
+        scan_attempted_tx: scan_tx,
+    });
+    let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
+        mid.0.clone(),
+        temp.path().join("att"),
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemIdGenerator::new()),
+    ));
+    let deps = Arc::new(DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
+        default_cwd: temp.path().to_path_buf(),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::new(StubEngine),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::clone(&wt) as Arc<dyn WorktreePort>,
+        backend: None,
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+    });
+    let runner = LoroSessionRunner::new(
+        deps,
+        Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
+        attachments,
+        Arc::new(RwLock::new(None)),
+        None,
+        Duration::from_millis(50),
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+    );
+    let ws = WorkspaceId("ws_err".to_string());
+    let actions = runner
+        .handle_kernel_event(
+            &ws,
+            "s_live",
+            KernelEvent::SubmitInput {
+                invocation: FrozenTurnInvocation {
+                    turn_id: "t-live".to_string(),
+                    requester_user_id: "u1".to_string(),
+                    prompt_text: "hello".to_string(),
+                    source: TurnSourceKind::Human,
+                    adapter_id: "codex".to_string(),
+                    mcp_selection_digest: "mcp".to_string(),
+                    signed_intent_verified: true,
+                    from_inbox: false,
+                },
+            },
+        )
+        .await;
+    assert!(!actions.is_empty());
+    assert!(runner.has_session_slot(&ws, "s_live"));
+
+    runner.notify_room_changed(&ws, &DataPlaneRoom::Meta);
+    scan_rx.wait_for(|&c| c >= 1).await.expect("scan called");
+    runner.shutdown().await;
+
+    assert!(
+        runner.has_session_slot(&ws, "s_live"),
+        "Err from scan_machine_session_lifecycle must not evict active slots"
+    );
+    assert!(
+        wt.released.lock().is_empty(),
+        "Err from scan_machine_session_lifecycle must never trigger worktree cleanup"
+    );
 }

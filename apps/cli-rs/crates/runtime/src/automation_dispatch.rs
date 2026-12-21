@@ -2,7 +2,8 @@
 
 use crate::DaemonRuntime;
 use crate::automation_runner::{
-    DISPATCH_RECONCILE_DELAY_MS, SIGNING_RETRY_DELAY_MS, unwrap_source_checkpoint,
+    DISPATCH_RECONCILE_DELAY_MS, SIGNING_RETRY_DELAY_MS, current_workflow_pull_requests,
+    unwrap_source_checkpoint,
 };
 use crate::ignore_unwired;
 use lody_app::{
@@ -694,14 +695,21 @@ fn verify_receipt_evidence(
 
     for entry in entries {
         let entry_sid = SessionId(entry.session_id.clone());
-        if let Ok(Some(meta)) = runtime
+        let links = match runtime
             .deps
             .engine
-            .read_session_meta(&scope.workspace_id, &entry_sid)
-            && !meta
-                .linked_pull_requests
-                .iter()
-                .any(|link| link.url == entry.pr_url)
+            .read_effective_linked_pull_requests(&scope.workspace_id, &entry_sid)
+        {
+            Ok(Some(links)) => links,
+            Ok(None) | Err(_) => {
+                return Ok(EvidenceCheckResult::Retry {
+                    reason: "workflow_evidence_stale",
+                });
+            }
+        };
+        if !current_workflow_pull_requests(&links)
+            .iter()
+            .any(|link| link.url == entry.pr_url)
         {
             return Ok(EvidenceCheckResult::Superseded {
                 reason: "workflow_superseded",

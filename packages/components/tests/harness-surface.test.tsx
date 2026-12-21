@@ -21,6 +21,7 @@ import {
   PermissionsPanel,
   PluginsPanel,
   ProvidersPanel,
+  ToolsPanel,
 } from '../src/components/harness/panels';
 import { Settings } from '../src/components/harness/settings';
 import {
@@ -75,6 +76,7 @@ const mockSorbet = vi.hoisted(() => {
     feedbackSupported: false,
     clearSupported: false,
     localeSupported: false,
+    toolsSupported: false,
     saving: false,
   });
   let sorbetState: SorbetState = initialSorbet();
@@ -111,6 +113,7 @@ const mockSorbet = vi.hoisted(() => {
         feedbackSupported?: boolean;
         clearSupported?: boolean;
         localeSupported?: boolean;
+        toolsSupported?: boolean;
       }
     ) => {
       hostState = {
@@ -121,6 +124,7 @@ const mockSorbet = vi.hoisted(() => {
           options?.feedbackSupported ?? (supported && settings?.harnessFeedback !== undefined),
         clearSupported: options?.clearSupported ?? false,
         localeSupported: options?.localeSupported ?? false,
+        toolsSupported: options?.toolsSupported ?? false,
         saving: false,
       };
       notify();
@@ -1363,5 +1367,73 @@ describe('harness permissions and plugins pages', () => {
         allowedDomains: ['api.github.com', 'registry.npmjs.org'],
       },
     });
+  });
+
+  it('shows the tool execution policy and patches it without dropping other policy fields', async () => {
+    await initI18n('en');
+    machine.hostPatches.length = 0;
+    harness.select('machine-a');
+    mockSorbet.applyHostSettings(
+      {
+        tools: {
+          read: { maxLines: 123 },
+          edit: { mode: 'anchored', tagWidthBits: 24 },
+        },
+      },
+      true,
+      { toolsSupported: true }
+    );
+
+    await act(async () => {
+      root.render(<ToolsPanel />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Reading');
+    expect(text).toContain('Edit mode');
+    expect(text).toContain('Anchored');
+
+    const exact = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Exact text'
+    );
+    expect(exact).toBeDefined();
+    await act(async () => {
+      exact?.click();
+    });
+    expect(machine.hostPatches.at(-1)).toEqual({
+      tools: {
+        read: { maxLines: 123 },
+        edit: { mode: 'exact', tagWidthBits: 24 },
+      },
+    });
+
+    const seenLines = container.querySelector<HTMLButtonElement>(
+      '[role="switch"][aria-label="Seen-lines guard"]'
+    );
+    expect(seenLines).not.toBeNull();
+    await act(async () => {
+      seenLines?.click();
+    });
+    expect(machine.hostPatches.at(-1)).toEqual({
+      tools: {
+        read: { maxLines: 123 },
+        edit: { mode: 'anchored', tagWidthBits: 24, seenLines: { enabled: false } },
+      },
+    });
+  });
+
+  it('marks the tool policy unsupported on machines without Host settings v5', async () => {
+    await initI18n('en');
+    machine.hostPatches.length = 0;
+    harness.select('machine-a');
+    mockSorbet.applyHostSettings({}, true, { toolsSupported: false });
+
+    await act(async () => {
+      root.render(<ToolsPanel />);
+    });
+
+    expect(container.textContent).toContain('Not supported by Lody Agent yet');
+    const editMode = container.querySelector('[role="radiogroup"][aria-label="Edit mode"]');
+    expect(editMode?.getAttribute('aria-disabled')).toBe('true');
   });
 });

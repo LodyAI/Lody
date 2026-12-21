@@ -50,6 +50,7 @@ import {
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   planStatusViewCommand,
+  statusViewTier,
   resolveSessionEffectiveUnreadAt,
   resolveSessionOperationTargetsFromMetas,
   resolveSessionTreeParentId,
@@ -80,8 +81,10 @@ import {
   setDocMetaByRoomIdAtom,
   sessionMetaCacheAtom,
   sessionMetaCountAtom,
+  withBatchedLocalDocMetaEvents,
   type RepoArchiveTreeTargets,
 } from '@/atoms/doc-meta';
+import { createScanYielder } from '@/lib/doc-meta-batch';
 import {
   addRpcDeliveredTurn,
   getRpcDeliveredTurnKey,
@@ -277,6 +280,51 @@ function archiveLifecycle(runtime: WorkspaceRuntime): ArchiveLifecycle {
 
 type SessionMetadataWrite = (sessionId: SessionId, patch: Record<string, unknown>) => Promise<void>;
 
+export const ARCHIVE_BATCH_CHUNK_SIZE = 20;
+
+export type ArchiveBatchOptions = {
+  canArchive?: (sessionId: SessionId) => boolean;
+  onBatchArchived?: (archivedIds: readonly SessionId[]) => void;
+  chunkSize?: number;
+  yieldBatch?: () => Promise<void>;
+};
+
+export type ArchiveBatchResult = {
+  archived: Set<SessionId>;
+  firstError?: unknown;
+};
+
+function yieldToNextPaint(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    // Bound by a short timer so background tabs (where rAF is paused) still make progress.
+    const timer = setTimeout(finish, 16);
+    if (
+      typeof requestAnimationFrame === 'function' &&
+      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+    ) {
+      requestAnimationFrame(() => {
+        clearTimeout(timer);
+        setTimeout(finish, 0);
+      });
+    }
+  });
+}
+
+function closeSessionTerminalBestEffort(sessionId: SessionId): void {
+  if (typeof window === 'undefined') return;
+  try {
+    sendIpc('terminal.closeSession', { sessionId });
+  } catch (error) {
+    log('[session-archive] terminal cleanup failed', { sessionId, error });
+  }
+}
+
 async function writeSessionArchived(write: SessionMetadataWrite, sessionId: SessionId) {
   // The archived state is the whole request: the owning machine observes
   // it, releases the runtime, and reconciles the worktree directory.
@@ -284,14 +332,44 @@ async function writeSessionArchived(write: SessionMetadataWrite, sessionId: Sess
     isArchived: true,
     status: SessionStatusFactory.idle(),
   } as Partial<SessionMeta>);
-  if (typeof window !== 'undefined') {
-    // Cleanup failure cannot undo the accepted archive state.
-    try {
-      sendIpc('terminal.closeSession', { sessionId });
-    } catch (error) {
-      log('[session-archive] terminal cleanup failed', { sessionId, error });
-    }
-  }
+  closeSessionTerminalBestEffort(sessionId);
+}
+
+function flushArchiveInBackground(
+  runtime: WorkspaceRuntime,
+  store: ReturnType<typeof useStore>,
+  flushToastId: string,
+  details: Parameters<typeof recordClientError>[2]
+): void {
+  let showedFlushError = false;
+  const flushArchive = () => {
+    void runtime.repo.flush().then(
+      () => {
+        if (showedFlushError) {
+          showedFlushError = false;
+          toast.dismiss(flushToastId);
+        }
+      },
+      (error: unknown) => {
+        recordClientError('session.archive_flush_failed', error, details, 'warn');
+        if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+        showedFlushError = true;
+        toast.error(i18next.t('archive.saveFailed', 'Could not save archive to disk'), {
+          id: flushToastId,
+          description: error instanceof Error ? error.message : String(error),
+          duration: 10_000,
+          action: {
+            label: i18next.t('common.retry', 'Retry'),
+            onClick: () => {
+              if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+              flushArchive();
+            },
+          },
+        });
+      }
+    );
+  };
+  flushArchive();
 }
 
 /**
@@ -421,6 +499,22 @@ export type SessionActions = {
     sessionId: SessionId,
     options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets }
   ) => Promise<void>;
+  /** Skip a row that has left Settled or been settled again since the user selected it. */
+  archiveSettledSession: (sessionId: SessionId, settledAt: number) => Promise<boolean>;
+  /**
+   * Archive a batch of Settled conversations in small frame-yielding chunks,
+   * reusing one live containment index and batching local projection, cleanup,
+   * and persistence per chunk.
+   */
+  archiveSettledSessions: (
+    targets: readonly { id: SessionId; settledAt: number }[],
+    options?: ArchiveBatchOptions
+  ) => Promise<ArchiveBatchResult>;
+  /** Archive a batch of conversations in small frame-yielding chunks. */
+  archiveSessions: (
+    sessionIds: readonly SessionId[],
+    options?: ArchiveBatchOptions
+  ) => Promise<ArchiveBatchResult>;
   setTreeCollaborationStopped: (sessionId: SessionId, stopped: boolean) => Promise<void>;
   setSessionTabClosed: (sessionId: SessionId, closed: boolean) => Promise<void>;
   restoreSession: (sessionId: SessionId) => Promise<void>;
@@ -1186,10 +1280,11 @@ export function useSessionActions(): SessionActions {
     [runtime, store, assertCanManageSessions, updateSessionMetadata]
   );
 
-  const archiveSession = useCallback(
+  const archive = useCallback(
     async (
       sessionId: SessionId,
-      options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets }
+      options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets },
+      expectedSettledAt?: number
     ) => {
       const includeOpenedSessions = options?.includeOpenedSessions === true;
       log('[session-archive] start', { sessionId, includeOpenedSessions });
@@ -1203,6 +1298,7 @@ export function useSessionActions(): SessionActions {
       const metadataWritten = async () =>
         Boolean((await runtime.repo.getDocMeta(roomId))?.meta?.id);
       if (
+        expectedSettledAt === undefined &&
         runtime.pendingSends?.hasPendingCreation(sessionId) === true &&
         !(await metadataWritten())
       ) {
@@ -1212,7 +1308,7 @@ export function useSessionActions(): SessionActions {
         await runtime.pendingSends.cancelSessions([sessionId]);
         if (!(await metadataWritten())) {
           log('[session-archive] canceled unwritten conversation', { sessionId });
-          return;
+          return true;
         }
       }
       const operation = includeOpenedSessions ? 'archive-tree' : 'archive';
@@ -1224,6 +1320,23 @@ export function useSessionActions(): SessionActions {
         !includeOpenedSessions
           ? resolveSessionOperationTargetsFromMetas(prefetched.targets, sessionId, 'archive')
           : await runtime.readSessionOperationTargets(sessionId, operation);
+      // A long batch must not cancel new work. Reuse the same ready snapshot as
+      // archive, including Tab activity, before any cancellation or write.
+      if (expectedSettledAt !== undefined) {
+        const [row] = buildStatusViewSessionsWithPresence(
+          archiveTargets,
+          store.get(lodyPresenceStatesAtom),
+          store.get(lodyPresenceNowMsAtom)
+        );
+        if (
+          !row ||
+          row.id !== sessionId ||
+          row.isPinned ||
+          row.settledAt !== expectedSettledAt ||
+          statusViewTier(row, getServerNow()) !== 'settled'
+        )
+          return false;
+      }
       await assertCanManageSessions(archiveTargets.map((target) => target.id));
       if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
         throw new Error('Workspace changed before archiving');
@@ -1261,13 +1374,18 @@ export function useSessionActions(): SessionActions {
           return false;
         }
       );
+      let resolveWritesSettled!: () => void;
+      const writesSettled = new Promise<void>((resolve) => {
+        resolveWritesSettled = resolve;
+      });
       for (const id of targetIds) lifecycle.cleanups.set(id, cleanup);
       void cleanup
         .then(async (confirmed) => {
           if (!confirmed) return;
           for (const id of targetIds)
             if (lifecycle.cleanups.get(id) === cleanup) lifecycle.cleanups.delete(id);
-          if (lateTabPossible)
+          if (lateTabPossible) {
+            await writesSettled;
             await archiveLateCreatedTabs(
               runtime,
               archiveTargets,
@@ -1275,6 +1393,7 @@ export function useSessionActions(): SessionActions {
               stillArchived,
               updateSessionMetadata
             );
+          }
         })
         .catch((error: unknown) => {
           recordClientError('session.archive_late_tabs_failed', error, { sessionId }, 'warn');
@@ -1282,46 +1401,383 @@ export function useSessionActions(): SessionActions {
       try {
         for (const id of targetIds) await writeSessionArchived(updateSessionMetadata, id);
       } finally {
+        resolveWritesSettled();
         // Start persistence now rather than after the meta debounce; nothing waits
         // for it, so unrelated dirty documents never delay the archive.
-        const flushToastId = `archive-flush-failed:${sessionId}`;
-        let showedFlushError = false;
-        const flushArchive = () => {
-          void runtime.repo.flush().then(
-            () => {
-              if (showedFlushError) {
-                showedFlushError = false;
-                toast.dismiss(flushToastId);
-              }
-            },
-            (error: unknown) => {
-              recordClientError('session.archive_flush_failed', error, { sessionId }, 'warn');
-              if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
-              showedFlushError = true;
-              toast.error(i18next.t('archive.saveFailed', 'Could not save archive to disk'), {
-                id: flushToastId,
-                description: error instanceof Error ? error.message : String(error),
-                duration: 10_000,
-                action: {
-                  label: i18next.t('common.retry', 'Retry'),
-                  onClick: () => {
-                    if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
-                    flushArchive();
-                  },
-                },
-              });
-            }
-          );
-        };
-        flushArchive();
+        flushArchiveInBackground(runtime, store, `archive-flush-failed:${sessionId}`, {
+          sessionId,
+        });
       }
 
       log('[session-archive] archived', {
         sessionId,
         targetSessionIds: archiveTargets.map((session) => session.id),
       });
+      return true;
     },
     [runtime, store, assertCanManageSessions, updateSessionMetadata]
+  );
+
+  const archiveBatch = useCallback(
+    async (
+      items: readonly { id: SessionId; settledAt?: number }[],
+      options?: ArchiveBatchOptions
+    ): Promise<ArchiveBatchResult> => {
+      const archived = new Set<SessionId>();
+      if (items.length === 0) return { archived };
+      if (!runtime) throw new Error('Runtime not ready');
+
+      const seenIds = new Set<SessionId>();
+      const uniqueItems: Array<{ id: SessionId; settledAt?: number }> = [];
+      for (const item of items) {
+        if (seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        uniqueItems.push(item);
+      }
+
+      const chunkSize = Math.max(1, Math.floor(options?.chunkSize ?? ARCHIVE_BATCH_CHUNK_SIZE));
+      const yieldBatch = options?.yieldBatch ?? yieldToNextPaint;
+      const scanYielder = createScanYielder();
+      const targetIndex = runtime.openSessionArchiveTargetIndex
+        ? await runtime.openSessionArchiveTargetIndex({ yieldSlice: scanYielder.yield })
+        : null;
+      let firstError: unknown;
+      const archivePatch = {
+        isArchived: true,
+        status: SessionStatusFactory.idle(),
+      } as Partial<SessionMeta>;
+
+      try {
+        for (let offset = 0; offset < uniqueItems.length; offset += chunkSize) {
+          if (store.get(activeWorkspaceRuntimeAtom) !== runtime) break;
+          const rawChunk = uniqueItems.slice(offset, offset + chunkSize);
+          const candidateItems = options?.canArchive
+            ? rawChunk.filter((item) => options.canArchive!(item.id))
+            : rawChunk;
+          if (candidateItems.length === 0) {
+            if (offset + chunkSize < uniqueItems.length) await yieldBatch();
+            continue;
+          }
+
+          // Uncommitted pending creations (non-settled bulk archive) keep the single-item
+          // path because cancellation decides whether any metadata was ever written.
+          const repoItems: Array<{ id: SessionId; settledAt?: number }> = [];
+          const chunkArchivedRoots: SessionId[] = [];
+          for (const item of candidateItems) {
+            if (
+              item.settledAt === undefined &&
+              runtime.pendingSends?.hasPendingCreation(item.id) === true
+            ) {
+              try {
+                if (await archive(item.id)) {
+                  archived.add(item.id);
+                  chunkArchivedRoots.push(item.id);
+                }
+              } catch (error) {
+                firstError ??= error;
+              }
+              continue;
+            }
+            repoItems.push(item);
+          }
+
+          if (repoItems.length > 0 && store.get(activeWorkspaceRuntimeAtom) === runtime) {
+            const rootIds = repoItems.map((item) => item.id);
+            let targetsByRoot: Map<SessionId, [SessionMeta, ...SessionMeta[]]>;
+            let errorsByRoot: Map<SessionId, Error>;
+
+            if (targetIndex) {
+              ({ targetsByRoot, errorsByRoot } = await targetIndex.readTargetsForRoots(rootIds));
+            } else {
+              targetsByRoot = new Map();
+              errorsByRoot = new Map();
+              await Promise.all(
+                rootIds.map(async (rootId) => {
+                  try {
+                    targetsByRoot.set(
+                      rootId,
+                      await runtime.readSessionOperationTargets(rootId, 'archive')
+                    );
+                  } catch (error) {
+                    errorsByRoot.set(
+                      rootId,
+                      error instanceof Error ? error : new Error(String(error))
+                    );
+                  }
+                })
+              );
+            }
+
+            for (const error of errorsByRoot.values()) firstError ??= error;
+
+            const presenceStates = store.get(lodyPresenceStatesAtom);
+            const presenceNowMs = store.get(lodyPresenceNowMsAtom);
+            const nowMs = getServerNow();
+            const eligibleGroups: Array<{
+              rootId: SessionId;
+              targets: [SessionMeta, ...SessionMeta[]];
+            }> = [];
+
+            for (const item of repoItems) {
+              const groupTargets = targetsByRoot.get(item.id);
+              if (!groupTargets) continue;
+              if (groupTargets.every((session) => session.isArchived === true)) continue;
+              if (item.settledAt !== undefined) {
+                const [row] = buildStatusViewSessionsWithPresence(
+                  groupTargets,
+                  presenceStates,
+                  presenceNowMs
+                );
+                if (
+                  !row ||
+                  row.id !== item.id ||
+                  row.isPinned ||
+                  row.settledAt !== item.settledAt ||
+                  statusViewTier(row, nowMs) !== 'settled'
+                ) {
+                  continue;
+                }
+              }
+              eligibleGroups.push({ rootId: item.id, targets: groupTargets });
+            }
+
+            if (eligibleGroups.length > 0 && store.get(activeWorkspaceRuntimeAtom) === runtime) {
+              const allTargetIds = [
+                ...new Set(eligibleGroups.flatMap((group) => group.targets.map((s) => s.id))),
+              ];
+              let authorizedGroups = eligibleGroups;
+              try {
+                await assertCanManageSessions(allTargetIds);
+              } catch (batchGuardError) {
+                // One unmanageable session must not block the rest of the chunk.
+                // Check groups concurrently, then re-verify the surviving set in
+                // one batch immediately before writing so no target's authority
+                // can go stale across sequential awaits.
+                const checks = await Promise.allSettled(
+                  eligibleGroups.map((group) =>
+                    assertCanManageSessions(group.targets.map((s) => s.id))
+                  )
+                );
+                authorizedGroups = [];
+                for (let i = 0; i < checks.length; i++) {
+                  const outcome = checks[i]!;
+                  if (outcome.status === 'fulfilled') {
+                    authorizedGroups.push(eligibleGroups[i]!);
+                  } else {
+                    firstError ??= outcome.reason;
+                  }
+                }
+                if (
+                  authorizedGroups.length > 0 &&
+                  store.get(activeWorkspaceRuntimeAtom) === runtime
+                ) {
+                  try {
+                    await assertCanManageSessions([
+                      ...new Set(
+                        authorizedGroups.flatMap((group) => group.targets.map((s) => s.id))
+                      ),
+                    ]);
+                  } catch (recheckError) {
+                    firstError ??= recheckError;
+                    authorizedGroups = [];
+                  }
+                }
+                if (authorizedGroups.length === 0) firstError ??= batchGuardError;
+              }
+
+              if (
+                authorizedGroups.length > 0 &&
+                store.get(activeWorkspaceRuntimeAtom) === runtime
+              ) {
+                const authorizedTargetIds = [
+                  ...new Set(authorizedGroups.flatMap((group) => group.targets.map((s) => s.id))),
+                ];
+                const lifecycle = archiveLifecycle(runtime);
+                const pendingSnapshot = runtime.pendingSends?.getSnapshot() ?? [];
+                const activePendingSessionIds = new Set<SessionId>();
+                const pendingCreationParentIds = new Set<SessionId>();
+                for (const send of pendingSnapshot) {
+                  activePendingSessionIds.add(send.sessionId);
+                  if (send.creation?.parentSessionId) {
+                    activePendingSessionIds.add(send.creation.parentSessionId);
+                    pendingCreationParentIds.add(send.creation.parentSessionId);
+                  }
+                }
+
+                let resolveWritesSettled!: () => void;
+                const writesSettled = new Promise<void>((resolve) => {
+                  resolveWritesSettled = resolve;
+                });
+
+                const startCleanup = (ids: readonly SessionId[]): Promise<boolean> => {
+                  const cleanup = (
+                    runtime.pendingSends?.cancelSessions(ids) ?? Promise.resolve()
+                  ).then(
+                    () => true,
+                    (error: unknown) => {
+                      const teardown =
+                        (error instanceof DOMException && error.name === 'AbortError') ||
+                        store.get(activeWorkspaceRuntimeAtom) !== runtime;
+                      recordClientError(
+                        'session.archive_cleanup_failed',
+                        error,
+                        { sessionCount: ids.length },
+                        teardown ? 'info' : 'error'
+                      );
+                      return false;
+                    }
+                  );
+                  for (const id of ids) lifecycle.cleanups.set(id, cleanup);
+                  void cleanup.then((confirmed) => {
+                    if (!confirmed) return;
+                    for (const id of ids) {
+                      if (lifecycle.cleanups.get(id) === cleanup) lifecycle.cleanups.delete(id);
+                    }
+                  });
+                  return cleanup;
+                };
+
+                // Keep one shared storage cancellation for idle sessions, while isolating
+                // any session with active local/in-flight sends so its slow RPC never
+                // delays restoring an unrelated session from the same chunk.
+                const activeIds: SessionId[] = [];
+                const idleIds: SessionId[] = [];
+                for (const id of authorizedTargetIds) {
+                  if (activePendingSessionIds.has(id)) activeIds.push(id);
+                  else idleIds.push(id);
+                }
+                const cleanupById = new Map<SessionId, Promise<boolean>>();
+                if (idleIds.length > 0) {
+                  const sharedCleanup = startCleanup(idleIds);
+                  for (const id of idleIds) cleanupById.set(id, sharedCleanup);
+                }
+                for (const id of activeIds) {
+                  cleanupById.set(id, startCleanup([id]));
+                }
+
+                for (const group of authorizedGroups) {
+                  const hasLateTab = group.targets.some((session) =>
+                    pendingCreationParentIds.has(session.id)
+                  );
+                  if (!hasLateTab) continue;
+                  const generation = lifecycle.restores.get(group.rootId) ?? 0;
+                  const stillArchived = () =>
+                    store.get(activeWorkspaceRuntimeAtom) === runtime &&
+                    (lifecycle.restores.get(group.rootId) ?? 0) === generation;
+                  const groupCleanups = [
+                    ...new Set(
+                      group.targets.flatMap((session) => {
+                        const c = cleanupById.get(session.id);
+                        return c ? [c] : [];
+                      })
+                    ),
+                  ];
+                  void Promise.all(groupCleanups)
+                    .then(async (outcomes) => {
+                      if (outcomes.includes(false)) return;
+                      await writesSettled;
+                      await archiveLateCreatedTabs(
+                        runtime,
+                        group.targets,
+                        'archive',
+                        stillArchived,
+                        updateSessionMetadata
+                      );
+                    })
+                    .catch((error: unknown) => {
+                      recordClientError(
+                        'session.archive_late_tabs_failed',
+                        error,
+                        { sessionId: group.rootId },
+                        'warn'
+                      );
+                    });
+                }
+
+                const writeResults = new Map<SessionId, boolean>();
+                try {
+                  await withBatchedLocalDocMetaEvents(runtime.repo, async () => {
+                    const settled = await Promise.allSettled(
+                      authorizedTargetIds.map(async (id) => {
+                        await runtime.writer.upsertDocMeta(getSessionRoomId(id), archivePatch);
+                        closeSessionTerminalBestEffort(id);
+                        return id;
+                      })
+                    );
+                    for (let i = 0; i < settled.length; i++) {
+                      const id = authorizedTargetIds[i]!;
+                      const outcome = settled[i]!;
+                      if (outcome.status === 'fulfilled') {
+                        writeResults.set(id, true);
+                      } else {
+                        writeResults.set(id, false);
+                        firstError ??= outcome.reason;
+                      }
+                    }
+                  });
+                } finally {
+                  resolveWritesSettled();
+                  flushArchiveInBackground(runtime, store, 'archive-batch-flush-failed', {
+                    sessionCount: authorizedTargetIds.length,
+                  });
+                }
+
+                for (const group of authorizedGroups) {
+                  if (writeResults.get(group.rootId)) {
+                    archived.add(group.rootId);
+                    chunkArchivedRoots.push(group.rootId);
+                  }
+                }
+              }
+            }
+          }
+
+          if (chunkArchivedRoots.length > 0) {
+            options?.onBatchArchived?.(chunkArchivedRoots);
+          }
+
+          if (
+            offset + chunkSize < uniqueItems.length &&
+            store.get(activeWorkspaceRuntimeAtom) === runtime
+          ) {
+            await yieldBatch();
+          }
+        }
+      } finally {
+        targetIndex?.close();
+        scanYielder.close();
+      }
+
+      log('[session-archive] batch archived', {
+        requestedCount: uniqueItems.length,
+        archivedCount: archived.size,
+      });
+      return { archived, ...(firstError !== undefined ? { firstError } : {}) };
+    },
+    [runtime, store, archive, assertCanManageSessions, updateSessionMetadata]
+  );
+
+  const archiveSession = useCallback<SessionActions['archiveSession']>(
+    async (sessionId, options) => {
+      await archive(sessionId, options);
+    },
+    [archive]
+  );
+  const archiveSettledSession = useCallback(
+    (sessionId: SessionId, settledAt: number) => archive(sessionId, undefined, settledAt),
+    [archive]
+  );
+  const archiveSettledSessions = useCallback<SessionActions['archiveSettledSessions']>(
+    (targets, options) => archiveBatch(targets, options),
+    [archiveBatch]
+  );
+  const archiveSessions = useCallback<SessionActions['archiveSessions']>(
+    (sessionIds, options) =>
+      archiveBatch(
+        sessionIds.map((id) => ({ id })),
+        options
+      ),
+    [archiveBatch]
   );
 
   const restoreSession = useCallback(
@@ -1680,6 +2136,9 @@ export function useSessionActions(): SessionActions {
     setSessionParentConversation,
     deleteSessions,
     archiveSession,
+    archiveSettledSession,
+    archiveSettledSessions,
+    archiveSessions,
     setTreeCollaborationStopped,
     restoreSession,
     deleteArchivedSession,

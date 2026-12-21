@@ -2066,4 +2066,197 @@ describe('failed file preview recovery', () => {
       'unsaved local draft edit'
     );
   });
+
+  it('retains rendered Markdown preview across transient provider re-handshake and withdraws it on error or file switch', async () => {
+    const firstProvider = createFakeSessionFileProvider({
+      files: [{ path: 'README.md', kind: 'text', sourceState: 'live-readonly' }],
+      snapshots: { 'README.md': { kind: 'text', text: '# Stable Heading\n\nOriginal body.' } },
+    });
+    const reopenDeferred = Promise.withResolvers<void>();
+    const secondProvider = createFakeSessionFileProvider({
+      files: [{ path: 'README.md', kind: 'text', sourceState: 'live-readonly' }],
+      snapshots: { 'README.md': { kind: 'text', text: '# Stable Heading\n\nUpdated body.' } },
+    });
+    const baseOpen = secondProvider.openFile.bind(secondProvider);
+    secondProvider.openFile = async (file, options) => {
+      await reopenDeferred.promise;
+      return baseOpen(file, options);
+    };
+
+    const renderMarkdown = (props: {
+      readonly filePath?: string;
+      readonly fileProvider: ReturnType<typeof createFakeSessionFileProvider> | null;
+      readonly fileProviderPending: boolean;
+      readonly fileProviderMessage?: string;
+    }) =>
+      createElement(SessionFileContentView, {
+        sessionId: session.id,
+        session,
+        filePath: props.filePath ?? 'README.md',
+        fileProvider: props.fileProvider,
+        fileProviderPending: props.fileProviderPending,
+        fileProviderMessage: props.fileProviderMessage,
+        active: true,
+      });
+
+    const view = await render(
+      renderMarkdown({ fileProvider: firstProvider, fileProviderPending: false })
+    );
+    await flushMicrotasks();
+
+    const markdownContainer = view.querySelector('[data-text-selectable]');
+    const initialHeading = view.querySelector('h1');
+    expect(markdownContainer).not.toBeNull();
+    expect(initialHeading?.textContent).toBe('Stable Heading');
+    expect(view.textContent).toContain('Original body.');
+    expect(view.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')?.disabled).toBe(
+      false
+    );
+
+    // Transient re-handshake: provider briefly drops to null with fileProviderPending=true.
+    await rerender(renderMarkdown({ fileProvider: null, fileProviderPending: true }));
+    expect(view.textContent).toContain('Original body.');
+    expect(view.textContent).not.toContain('Connecting to code session');
+    expect(view.textContent).not.toContain('Loading file');
+    // Same Markdown DOM container and heading stay mounted (no unmount/remount flicker).
+    expect(view.querySelector('[data-text-selectable]')).toBe(markdownContainer);
+    expect(view.querySelector('h1')).toBe(initialHeading);
+    // Refresh toolbar button remains visible (no toolbar jump) but disabled until provider returns.
+    expect(view.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')?.disabled).toBe(
+      true
+    );
+
+    // Provider returns and begins background openFile: keep showing retained content while opening.
+    await rerender(renderMarkdown({ fileProvider: secondProvider, fileProviderPending: false }));
+    expect(view.textContent).toContain('Original body.');
+    expect(view.textContent).not.toContain('Loading file');
+    expect(view.querySelector('[data-text-selectable]')).toBe(markdownContainer);
+
+    await act(async () => {
+      reopenDeferred.resolve();
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(view.textContent).toContain('Updated body.');
+    expect(view.querySelector('[data-text-selectable]')).toBe(markdownContainer);
+    expect(view.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')?.disabled).toBe(
+      false
+    );
+
+    // Switching to another file during provider-pending must never show the previous file's content.
+    await rerender(
+      renderMarkdown({
+        filePath: 'OTHER.md',
+        fileProvider: null,
+        fileProviderPending: true,
+      })
+    );
+    expect(view.textContent).not.toContain('Updated body.');
+    expect(view.textContent).toContain('Connecting to code session');
+
+    // Return to README.md, load it, then simulate revocation/handshake error (unavailable).
+    await rerender(
+      renderMarkdown({
+        filePath: 'README.md',
+        fileProvider: firstProvider,
+        fileProviderPending: false,
+      })
+    );
+    await flushMicrotasks();
+    expect(view.textContent).toContain('Original body.');
+
+    await rerender(
+      renderMarkdown({
+        filePath: 'README.md',
+        fileProvider: null,
+        fileProviderPending: true,
+      })
+    );
+    expect(view.textContent).toContain('Original body.');
+
+    await rerender(
+      renderMarkdown({
+        filePath: 'README.md',
+        fileProvider: null,
+        fileProviderPending: false,
+        fileProviderMessage: 'permission_denied',
+      })
+    );
+    await flushMicrotasks();
+    expect(view.textContent).not.toContain('Original body.');
+    expect(view.textContent).toContain('permission_denied');
+  });
+
+  it('keeps mounted Monaco editor and dirty draft intact across transient provider-pending re-handshake', async () => {
+    const firstProvider = createEditableProvider();
+    firstProvider.getLspDefinition = vi.fn(async () => ({ status: 'ok', locations: [] }));
+    const secondProvider = createEditableProvider();
+    secondProvider.getLspDefinition = vi.fn(async () => ({ status: 'ok', locations: [] }));
+    const saveText = vi.spyOn(secondProvider, 'saveText');
+
+    const renderEditor = (props: {
+      readonly fileProvider: ReturnType<typeof createFakeSessionFileProvider> | null;
+      readonly fileProviderPending: boolean;
+      readonly fileProviderRole?: 'write' | 'read';
+    }) =>
+      createElement(SessionFileContentView, {
+        sessionId: session.id,
+        session,
+        filePath: 'src/live.ts',
+        fileId: 't:live',
+        fileProvider: props.fileProvider,
+        fileProviderPending: props.fileProviderPending,
+        fileProviderRole: props.fileProviderRole,
+        active: true,
+      });
+
+    const view = await render(
+      renderEditor({
+        fileProvider: firstProvider,
+        fileProviderPending: false,
+        fileProviderRole: 'write',
+      })
+    );
+    await flushMicrotasks();
+    expect(monacoMockState.mountCount).toBe(1);
+    expect(monacoMockState.unmountCount).toBe(0);
+
+    await act(async () => {
+      monacoMockState.onContentChange?.('let value = 42;');
+    });
+    expect(view.textContent).toContain('Unsaved');
+
+    // Transient re-handshake drops provider and role while handshakePending is true.
+    await rerender(
+      renderEditor({
+        fileProvider: null,
+        fileProviderPending: true,
+        fileProviderRole: undefined,
+      })
+    );
+    expect(monacoMockState.mountCount).toBe(1);
+    expect(monacoMockState.unmountCount).toBe(0);
+    expect(view.textContent).toContain('Unsaved');
+    expect(view.textContent).not.toContain('Connecting to code session');
+    expect(view.querySelector<HTMLButtonElement>('button[aria-label="Save"]')?.disabled).toBe(true);
+
+    // Reconnected provider restores Save and persists the untouched draft.
+    await rerender(
+      renderEditor({
+        fileProvider: secondProvider,
+        fileProviderPending: false,
+        fileProviderRole: 'write',
+      })
+    );
+    await flushMicrotasks();
+    expect(monacoMockState.mountCount).toBe(1);
+    expect(monacoMockState.unmountCount).toBe(0);
+    expect(view.querySelector<HTMLButtonElement>('button[aria-label="Save"]')?.disabled).toBe(
+      false
+    );
+
+    await clickSave(view);
+    await flushMicrotasks();
+    expect(saveText).toHaveBeenCalledWith('t:live', 'let value = 42;');
+  });
 });

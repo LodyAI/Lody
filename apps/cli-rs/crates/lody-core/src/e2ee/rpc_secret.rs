@@ -696,7 +696,7 @@ pub const E2EE_LOCAL_ONLY_METHODS: [E2eeLocalOnlyMethod; 12] = [
     E2eeLocalOnlyMethod::CodeCollabV3Save,
 ];
 
-/// Returns `true` iff `method` is in the 10-method local-only remote-denial table.
+/// Returns `true` iff `method` is in the 12-method local-only remote-denial table.
 pub fn is_e2ee_local_only_method(method: &str) -> bool {
     E2EE_LOCAL_ONLY_METHODS.iter().any(|m| m.as_str() == method)
 }
