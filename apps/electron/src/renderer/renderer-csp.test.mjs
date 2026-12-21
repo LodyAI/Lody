@@ -185,7 +185,7 @@ void test('renderer entries do not allow the retired codex-resets.com third-part
   }
 })
 
-void test('the cloud renderer permits only the Tokyo relay that Streams grants can offer', async () => {
+void test('the cloud renderer permits exactly the routes that Streams grants can offer', async () => {
   const { cloudRendererCspHtmlPlugin } = await import('../../renderer-csp.ts')
   const plugin = cloudRendererCspHtmlPlugin({
     env: {
@@ -202,6 +202,7 @@ void test('the cloud renderer permits only the Tokyo relay that Streams grants c
   const sources = getDirectiveSources(html, 'connect-src')
   for (const scheme of ['https', 'wss']) {
     assert.ok(sources.includes(scheme + '://tokyo-streams.lody.ai'))
-    assert.ok(!sources.includes(scheme + '://streams-api.loro.dev'))
+    assert.ok(sources.includes(scheme + '://streams-api.loro.dev'))
+    assert.ok(!sources.some((source) => source.startsWith(scheme + '://*.loro.dev')))
   }
 })

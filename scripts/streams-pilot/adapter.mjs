@@ -51,7 +51,7 @@ export function configureLodyStreamsRoutes(grant) {
   if (applied && issued < applied.issued && Date.now() < applied.expires) return;
   applied = { issued, expires: grant.expiresAtMs };
   const candidates = Array.isArray(grant.routeCandidates) ? grant.routeCandidates : undefined;
-  if (candidates?.includes('tokyo') && !installed) {
+  if ((candidates?.includes('tokyo') || candidates?.includes('gcp')) && !installed) {
     installed = true;
     watchNetwork();
   }

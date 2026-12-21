@@ -33,7 +33,7 @@ diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,833 @@
+@@ -0,0 +1,845 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -135,7 +135,10 @@ new file mode 100644
 +    url.hostname = url.hostname.replace(/^[^.]+/u, 'api');
 +    return url.origin;
 +}
-+const ttl = 60_000;
++// Routine re-race. Network, foreground and online changes still race at once.
++const interval = 10 * 60_000;
++// After a transport failure falls back, measure again sooner.
++const retry = 60_000;
 +const faster = (candidate, current) => candidate + 50 < current * 0.8;
 +// A third race winner is often just noise. Require repeat evidence against
 +// BOTH established routes, except when neither can carry a connection.
@@ -260,10 +263,10 @@ new file mode 100644
 +                this.reset();
 +                return;
 +            }
-+            candidates = ['tokyo'];
++            candidates = ['tokyo', 'gcp'];
 +        }
 +        if (!Array.isArray(candidates) ||
-+            !candidates.includes('tokyo') ||
++            !(candidates.includes('tokyo') || candidates.includes('gcp')) ||
 +            !/^https:\/\/[a-z0-9.-]+\.loro\.dev\/?$/u.test(gateway)) {
 +            this.reset();
 +            return;
@@ -276,9 +279,16 @@ new file mode 100644
 +            this.reset();
 +            return;
 +        }
-+        const three = !!trial && direct === managedGatewayFor(direct);
++        const offersTokyo = candidates.includes('tokyo');
++        // GCP serves only the managed gateway's deployment.
++        const three = candidates.includes('gcp') && direct === managedGatewayFor(direct);
++        if (!offersTokyo && !three) {
++            this.reset();
++            return;
++        }
 +        if (this.state &&
 +            (this.state.direct !== direct ||
++                this.state.tokyo !== offersTokyo ||
 +                this.state.three !== three ||
 +                this.state.expires <= Date.now() ||
 +                expires <= Date.now()))
@@ -294,6 +304,7 @@ new file mode 100644
 +                samples: [],
 +                quality: new StreamsQuality(),
 +                selected: 'direct',
++                tokyo: offersTokyo,
 +                three,
 +                gcpWinUntil: 0,
 +                next: 0,
@@ -440,7 +451,7 @@ new file mode 100644
 +        const coldTrial = state.three && !state.next;
 +        const primary = Promise.all([
 +            score('direct', state.direct),
-+            score('tokyo', tokyo),
++            state.tokyo ? score('tokyo', tokyo) : Infinity,
 +        ]);
 +        const pending = Promise.all([
 +            primary,
@@ -453,7 +464,7 @@ new file mode 100644
 +            const raw = { direct, tokyo: via, gcp: hk };
 +            const at = performance.now();
 +            state.samples = state.samples
-+                .filter((x) => at - x.at < 5 * ttl)
++                .filter((x) => at - x.at < 5 * interval)
 +                .slice(-4);
 +            state.samples.push({ at, scores: raw });
 +            const cost = (route) => rank(state.samples, route) + state.quality.penalty(route, at);
@@ -466,9 +477,10 @@ new file mode 100644
 +                : raw;
 +            const gcpWon = faster(hk, Math.min(direct, via));
 +            const selected = choose(coldTrial ? undefined : state.selected, ranked, gcpWon && now < state.gcpWinUntil);
-+            const interval = this.network?.constrained ? 3 * ttl : ttl;
-+            state.gcpWinUntil = gcpWon ? now + interval + 2 * ttl : 0;
-+            state.next = now + interval;
++            const wait = this.network?.constrained ? 3 * interval : interval;
++            // The streak survives until shortly after the next routine race.
++            state.gcpWinUntil = gcpWon ? now + wait + 2 * retry : 0;
++            state.next = now + wait;
 +            if (state.selected !== selected)
 +                this.state = {
 +                    ...state,
@@ -559,7 +571,7 @@ new file mode 100644
 +            cancel: undefined,
 +            scores,
 +            gcpWinUntil: 0,
-+            next: fresh ? state.next : Date.now() + ttl,
++            next: fresh ? state.next : Date.now() + retry,
 +        };
 +        if (state.three)
 +            this.record(fallback, 'fallback');
@@ -799,7 +811,7 @@ new file mode 100644
 +  if (applied && issued < applied.issued && Date.now() < applied.expires) return;
 +  applied = { issued, expires: grant.expiresAtMs };
 +  const candidates = Array.isArray(grant.routeCandidates) ? grant.routeCandidates : undefined;
-+  if (candidates?.includes('tokyo') && !installed) {
++  if ((candidates?.includes('tokyo') || candidates?.includes('gcp')) && !installed) {
 +    installed = true;
 +    watchNetwork();
 +  }
