@@ -70,7 +70,7 @@ remain deferred.
     human message restores normal unread alerting. Manually clicking **Mark as
     unread** lifts `unreadMessageAt` alongside `lastReadAt` so quiet rows can
     still be flagged.
-- **Bidirectional adjustment and proactive `settle`**:
+- **Bidirectional adjustment and explicit `settle`**:
   - Agents use `lody_session_create` (`standalone`, `parentConversationId` via
     mutually exclusive `SessionCreatePlacement`), `lody_session_manage`
     (`action: "set_parent"` and `action: "settle"`, single or 1–20 batch, with
@@ -87,12 +87,11 @@ remain deferred.
     the workspace-singleton `<ParentConversationPickerHost />`
     (`useOpenParentConversationPicker`, zero-hook-when-closed, deriving live
     root parent and eligible candidates from `allActiveSessionsAtom`).
-- **Owner-approved standing guidance (exception to prompt-without-workflow)**:
-  The product owner (`zxch3n`) explicitly approved one concise sentence per MCP
-  help surface (`SESSION_CREATE_EFFECTS_GUIDANCE` and
-  `SESSION_COLLABORATION_GUIDANCE` in `apps/cli/src/mcp/lody-mcp-server.ts`):
-  prefer native subagents for quick read-only research, and proactively mark
-  finished sub-conversations `settled` via `lody_session_manage`.
+- **Standing guidance**: The owner-approved preference for native subagents
+  for quick read-only research remains in `SESSION_CREATE_EFFECTS_GUIDANCE`.
+  We withdrew the recommendation to settle finished sub-conversations because
+  it could move them out of Focus before users saw the results. Agents can
+  still settle conversations on request.
 - **Folded opener status aggregation**: Manually collapsed opener rows remain
   expanded by default and manual-only, and now roll hidden children's status
   (`sendFailed > waiting > working > sending > failedTurn > unread`) into the

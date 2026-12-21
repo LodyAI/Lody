@@ -131,6 +131,16 @@ minimumReleaseAgeExclude:
   - mcp-hello-world@1.1.2
   - esbuild@0.28.2
   - '@types/cross-spawn@6.0.6'
+  # Typecheck toolchain: tsrs 7.1.0 replaces @typescript/native-preview before the seven-day window.
+  - tsrs@7.1.0
+  - '@tsrs/darwin-arm64@7.1.0'
+  - '@tsrs/darwin-x64@7.1.0'
+  - '@tsrs/linux-arm64-gnu@7.1.0'
+  - '@tsrs/linux-arm64-musl@7.1.0'
+  - '@tsrs/linux-x64-gnu@7.1.0'
+  - '@tsrs/linux-x64-musl@7.1.0'
+  - '@tsrs/win32-arm64@7.1.0'
+  - '@tsrs/win32-x64@7.1.0'
   - typescript@6.0.3 || 7.0.2
   - globals@17.14.0 || 17.15.0
   - eslint-config-prettier@10.1.8 || 10.1.9
