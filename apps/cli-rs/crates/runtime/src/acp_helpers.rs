@@ -582,7 +582,6 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
     let write_context = AcpCapabilityWriteContext {
         launch_inputs_changed: false,
         expected_provider_revision,
-        runtime_overridden: Some(crate::cloud_provider::acp_runtime_overridden(cfg)),
     };
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),

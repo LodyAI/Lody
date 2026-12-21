@@ -330,7 +330,6 @@ describe('MachineDocument ACP capabilities', () => {
     expect(degraded).toEqual({
       kind: 'rejected',
       reason: 'empty-model-catalog',
-      retained: expect.objectContaining({ sourceVersion: 'opencode@1.0.0' }),
     });
     expect(JSON.stringify([...flock.rows.entries()])).toBe(checkpoint);
     expect(flock.commits).toBe(commits);

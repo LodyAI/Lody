@@ -126,6 +126,10 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   persisted capability row, and a same-source empty catalog is rejected against a healthy
   row; the active session's full-snapshot `configOptions` contract (including `[]`)
   stays separate so permission state always follows the agent's latest report.
+  `acp-launch-identity.ts` is the sole launch/fingerprint definition;
+  `AcpCapabilityRefreshCoordinator` owns request order, generations, fingerprints;
+  `SessionManager` owns the immutable pre-Git-env session snapshot. Fingerprints and raw
+  env are never persisted or logged.
 - Capability probes own unique temporary workdirs, never inherited cwd/projects. Remove
   after shutdown even on failure/cancellation; removal errors never replace probe
   outcomes. Keep provider homes unchanged.

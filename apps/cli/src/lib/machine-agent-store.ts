@@ -41,6 +41,7 @@ import {
   type ProviderSetupTask,
   type WorkspaceId,
 } from '@lody/shared';
+import { acpLaunchIdentityChanged } from './acp-launch-identity';
 import { writePrivateCredentialFile } from './private-credential-file';
 
 const MAX_REMEMBERED_OPERATIONS = 256;
@@ -122,34 +123,6 @@ const CAPABILITY_CACHE_FAMILIES = new Set([
   'acpModelConfigOptionsShape',
 ]);
 
-const ACP_LAUNCH_IDENTITY_FIELDS = [
-  'cliType',
-  'agentType',
-  'customAcp',
-  'runtimeOverrides',
-  'magpieGatewayUrl',
-  'env',
-  'codexAuth',
-  'accountProfile',
-  'profileSharedAssets',
-  'sessionDefaults',
-] as const;
-
-const acpLaunchIdentity = (config: AgentConfigMeta | undefined): Record<string, unknown> | null => {
-  if (!config) return null;
-  return Object.fromEntries(ACP_LAUNCH_IDENTITY_FIELDS.map((field) => [field, config[field]]));
-};
-
-const sameAcpLaunchIdentity = (
-  previous: AgentConfigMeta | undefined,
-  next: AgentConfigMeta | undefined
-): boolean => sameJson(acpLaunchIdentity(previous), acpLaunchIdentity(next));
-
-export const acpLaunchIdentityChanged = (
-  previous: AgentConfigMeta | undefined,
-  next: AgentConfigMeta | undefined
-): boolean => !sameAcpLaunchIdentity(previous, next);
-
 const isPlainLocalAgent = (config: AgentConfigMeta, localAgentTypes: readonly string[]) =>
   config.cliType === 'builtin' &&
   localAgentTypes.includes(config.agentType) &&
@@ -175,6 +148,7 @@ export class MachineAgentStore {
   private rows: Map<string, { key: unknown[]; value: unknown }>;
   private staged: Map<string, { key: unknown[]; value: unknown } | null> = new Map();
   private readonly listeners = new Set<() => void>();
+  private readonly clearedCapabilityConfigs = new Set<AgentConfigId>();
 
   constructor(
     private readonly options: {
@@ -240,13 +214,9 @@ export class MachineAgentStore {
     commit: () => this.commit({}),
   };
 
-  /** Private config snapshot for launch-change comparisons before/after a control operation. */
-  getConfigForControl(id: AgentConfigId): AgentConfigMeta | undefined {
-    return this.configs()[id];
-  }
-
   /** Clears capability/model rows in the same private-store transaction as a Provider change. */
   private clearCapabilityRows(id: AgentConfigId, now: number): void {
+    this.clearedCapabilityConfigs.add(id);
     for (const row of [...this.staging.scan()]) {
       if (!CAPABILITY_CACHE_FAMILIES.has(String(row.key[0])) || row.key[1] !== id) continue;
       this.staging.delete(row.key as MachineFlockKey, now);
@@ -293,7 +263,10 @@ export class MachineAgentStore {
     return { ok: true };
   }
 
-  control(operation: AgentConfigControlOperation): AgentConfigControlResult {
+  control(
+    operation: AgentConfigControlOperation,
+    onCapabilityRowsCleared?: (configId: AgentConfigId) => void
+  ): AgentConfigControlResult {
     if (this.damaged)
       return failure(
         'unavailable',
@@ -324,22 +297,27 @@ export class MachineAgentStore {
       };
     const earlier = this.state.operations.find((entry) => entry.id === operation.operationId);
     if (earlier) return earlier.result as AgentConfigControlResult;
+    this.clearedCapabilityConfigs.clear();
     try {
       const result =
         operation.action === 'approve' || operation.action === 'revoke'
           ? this.decide(operation)
           : this.apply(operation);
-      if (result.ok)
+      if (result.ok) {
         this.commit({
           operations: [
             ...this.state.operations.slice(1 - MAX_REMEMBERED_OPERATIONS),
             { id: operation.operationId, result },
           ],
         });
+        for (const id of this.clearedCapabilityConfigs) onCapabilityRowsCleared?.(id);
+      }
       return result;
     } catch {
       this.staged.clear();
       return failure('unavailable', 'The machine could not store this change.');
+    } finally {
+      this.clearedCapabilityConfigs.clear();
     }
   }
 
@@ -473,7 +451,7 @@ export class MachineAgentStore {
       const config = applyAgentConfigDraft(operation.config, current);
       if (!config) return failure('invalid', 'The Agent configuration is not valid.');
       if (!operation.setup || current) {
-        if (!sameAcpLaunchIdentity(current, config)) this.clearCapabilityRows(id, now);
+        if (acpLaunchIdentityChanged(current, config)) this.clearCapabilityRows(id, now);
         writeAgentConfigToFlock(this.staging, config, now);
         if (setup) this.staging.delete(machineFlockKeys.providerSetup(id), now);
         const revision = this.nextRevision(id, current, config);

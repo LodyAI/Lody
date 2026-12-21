@@ -21,7 +21,7 @@ import {
   isBuiltinAgentType,
   isCustomAcpLaunchSpec,
   isManagedBuiltinAgentType,
-  isUsableObservedModelConfigOptions,
+  isUsableStoredModelShape,
   type AcpCapabilityCacheEntry,
   type AgentConfigCliType,
   type AgentType,
@@ -1518,7 +1518,7 @@ export function writeAcpModelConfigOptionsToFlock(
   for (const [modelId, answer] of Object.entries(answers)) {
     // Already-stripped per-model shapes may omit the model selector, but an
     // empty core select is still a degraded probe and must not replace a shape.
-    if (!isUsableObservedModelConfigOptions(answer)) continue;
+    if (!isUsableStoredModelShape(answer)) continue;
     const stored = toAcpModelConfigOptions(answer);
     const structure = getAcpConfigOptionStructureKey(stored);
     const current = pointers.get(modelId);

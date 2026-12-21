@@ -124,7 +124,8 @@ Stopped queue rows retain paused drafts; explicit resends use new input identiti
   Per-model option rows may share a same-source shape across different current values.
   Degraded capability entries (empty core select or empty builtin catalog) are never written
   over healthy rows and read back as `degraded`/stale; an empty same-source observation is
-  rejected unless its launch identity changed. Quota deduplication compares reset jitter with the persisted baseline, never the last notification.
+  rejected unless its launch identity changed. Raw observations require a non-empty model
+  selector; stored shapes may be empty only without an empty core select. Quota deduplication compares reset jitter with the persisted baseline, never the last notification.
 - Quota: share `src/subscription-quota.ts`; key `agentConfigId + limitId`.
   Bound Providers ignore legacy; delete scoped rows.
 

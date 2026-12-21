@@ -843,7 +843,6 @@ fn capability_and_auth_writes_reject_stale_provider_revision() {
     let fresh = AcpCapabilityWriteContext {
         launch_inputs_changed: false,
         expected_provider_revision: Some(1),
-        runtime_overridden: None,
     };
     let entry = json!({
         "cliType": "registry", "agentType": "test-agent", "sourceVersion": "runtime-1",
@@ -895,7 +894,6 @@ fn capability_and_auth_writes_reject_stale_provider_revision() {
     let stale = AcpCapabilityWriteContext {
         launch_inputs_changed: false,
         expected_provider_revision: Some(1),
-        runtime_overridden: None,
     };
     assert!(
         hub.write_acp_capabilities(&workspace, MACHINE, CONFIG, &entry, stale)
@@ -975,7 +973,6 @@ fn pending_provider_setup_edit_increments_revision_and_rejects_stale_writes() {
     let fresh = AcpCapabilityWriteContext {
         launch_inputs_changed: false,
         expected_provider_revision: Some(1),
-        runtime_overridden: None,
     };
     let entry = json!({
         "cliType": "builtin", "agentType": "claude",
@@ -1008,7 +1005,6 @@ fn pending_provider_setup_edit_increments_revision_and_rejects_stale_writes() {
     let stale = AcpCapabilityWriteContext {
         launch_inputs_changed: false,
         expected_provider_revision: Some(1),
-        runtime_overridden: None,
     };
     assert!(
         hub.write_acp_capabilities(&workspace, MACHINE, CONFIG, &entry, stale)

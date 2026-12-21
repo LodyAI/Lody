@@ -1828,7 +1828,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let commit_lock = self.acp_capability_commit_lock(workspace_id, config_id);
         let _commit_guard = commit_lock.lock();
         self.cleanup_pending_capability_cleanup_locked(workspace_id, config_id)?;
-        let trusted_cli_type = self.acp_provider_cli_type(workspace_id, machine_id, config_id);
+        let provider_policy = self.acp_provider_policy(workspace_id, machine_id, config_id);
+        let trusted_cli_type = provider_policy
+            .as_ref()
+            .and_then(|policy| policy.cli_type.as_deref());
+        let runtime_overridden = provider_policy
+            .as_ref()
+            .and_then(|policy| policy.runtime_overridden);
         let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
         self.update_acp_rows(workspace_id, &room, || {
             self.ensure_expected_provider_revision(
@@ -1844,9 +1850,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
             {
-                let cli_type = trusted_cli_type
-                    .as_deref()
-                    .or_else(|| next["cliType"].as_str());
+                let cli_type = trusted_cli_type.or_else(|| next["cliType"].as_str());
                 next["sourceVersion"] =
                     json!(project_acp_source_version_for_shared(&source, cli_type));
             }
@@ -1865,7 +1869,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 &raw_next,
                 &next,
                 context.launch_inputs_changed,
-                context.runtime_overridden,
+                runtime_overridden,
             ) {
                 lody_telemetry::tracing::warn!(
                     config_id = config_id,
@@ -1916,7 +1920,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let commit_lock = self.acp_capability_commit_lock(workspace_id, config_id);
         let _commit_guard = commit_lock.lock();
         self.cleanup_pending_capability_cleanup_locked(workspace_id, config_id)?;
-        let trusted_cli_type = self.acp_provider_cli_type(workspace_id, machine_id, config_id);
+        let trusted_cli_type = self
+            .acp_provider_policy(workspace_id, machine_id, config_id)
+            .and_then(|policy| policy.cli_type);
         let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
         self.update_acp_rows(workspace_id, &room, || {
             self.ensure_expected_provider_revision(
@@ -2027,7 +2033,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.cleanup_pending_capability_cleanup_locked(workspace_id, config_id)?;
         let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
         let trusted_cli_type = self
-            .acp_provider_cli_type(workspace_id, machine_id, config_id)
+            .acp_provider_policy(workspace_id, machine_id, config_id)
+            .and_then(|policy| policy.cli_type)
             .or_else(|| {
                 self.flock_get_optional(workspace_id, &room, &[ACP_CAPABILITY, config_id])
                     .ok()

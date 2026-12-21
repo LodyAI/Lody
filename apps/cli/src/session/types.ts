@@ -103,8 +103,6 @@ export interface SessionConfig {
 
   /** Reports each start step as it begins, so a failure can name where it stopped. */
   onStartStage?: (stage: SessionStartStage) => void;
-  /** Fires once after Provider launch fields are frozen and before session Git env injection. */
-  onProviderLaunchFrozen?: () => void;
 
   /** Parent session ID for child tab sessions. When set, reuse the parent's workspace directory. */
   parentSessionId?: SessionId;
@@ -120,6 +118,7 @@ export interface SessionConfig {
 /** Frozen Provider launch fields captured before session Git env injection. */
 export type SessionProviderLaunchConfig = Pick<
   SessionConfig,
+  | 'agentConfigId'
   | 'agentCliType'
   | 'agentType'
   | 'env'

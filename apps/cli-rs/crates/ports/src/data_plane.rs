@@ -23,8 +23,6 @@ pub struct AcpCapabilityWriteContext {
     pub launch_inputs_changed: bool,
     /// Private-store config revision observed before the probe; writes reject if changed.
     pub expected_provider_revision: Option<u64>,
-    /// Trusted config runtimeOverrides state for builtin catalog degradation checks.
-    pub runtime_overridden: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -113,7 +113,7 @@ import {
   getAcpConfigOptionsModelId,
   getAcpConfigOptionStructureKey,
   assessAcpCapabilityOverwrite,
-  isUsableObservedModelConfigOptions,
+  isUsableRawModelObservation,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
   getMachineFlockProviderSetups,
@@ -233,8 +233,8 @@ import {
   bindMachineAgentStore,
   getBoundMachineAgentStore,
   openMachineAgentRows,
-  sessionProviderLaunchMatchesConfig,
 } from '@/lib/machine-agent-rows';
+import { sessionProviderLaunchMatchesConfig } from '@/lib/acp-launch-identity';
 import type { SessionProviderLaunchConfig } from '@/session/types';
 import type { MachineAgentStore } from '@/lib/machine-agent-store';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
@@ -4862,12 +4862,9 @@ export class LoroDocumentManager {
     options: AcpCapabilityWriteOptions = {}
   ): Promise<AcpCapabilityWriteResult> {
     options.signal?.throwIfAborted();
-    if (!this.machine) {
-      this.machine = this.createMachineDocument(machineId);
-      await this.machine.init();
-    }
+    const machine = await this.machineDocument(machineId);
     options.signal?.throwIfAborted();
-    return await this.machine.updateAcpCapabilities(
+    return await machine.updateAcpCapabilities(
       configId,
       cliType,
       agentType,
@@ -4888,13 +4885,10 @@ export class LoroDocumentManager {
     machineId: MachineId,
     configId: AgentConfigId,
     authMethods: NonNullable<AcpCapabilityCacheEntry['authMethods']>,
-    options?: AcpCapabilityWriteOptions
+    options?: AcpWriteFence
   ): Promise<void> {
-    if (!this.machine) {
-      this.machine = this.createMachineDocument(machineId);
-      await this.machine.init();
-    }
-    await this.machine.updateAcpAuthMethods(configId, authMethods, options);
+    const machine = await this.machineDocument(machineId);
+    await machine.updateAcpAuthMethods(configId, authMethods, options);
   }
 
   async recordObservedAcpModelConfigOptions(
@@ -4904,11 +4898,8 @@ export class LoroDocumentManager {
     configOptions: AcpConfigOptionSummary[],
     options?: { expectedLaunchConfig?: SessionProviderLaunchConfig }
   ): Promise<boolean> {
-    if (!this.machine) {
-      this.machine = this.createMachineDocument(machineId);
-      await this.machine.init();
-    }
-    return await this.machine.recordObservedAcpModelConfigOptions(
+    const machine = await this.machineDocument(machineId);
+    return await machine.recordObservedAcpModelConfigOptions(
       configId,
       sourceVersion,
       configOptions,
@@ -4920,11 +4911,7 @@ export class LoroDocumentManager {
     machineId: MachineId,
     configId: AgentConfigId
   ): Promise<AcpCapabilityCacheEntry | undefined> {
-    if (!this.machine) {
-      this.machine = this.createMachineDocument(machineId);
-      await this.machine.init();
-    }
-    return this.machine.getAcpCapabilities(configId);
+    return await (await this.machineDocument(machineId)).getAcpCapabilities(configId);
   }
 
   /** Publishes one read of a machine's Sorbet store to its Flock; see `writeSorbetStoreMirror`. */
@@ -7275,21 +7262,16 @@ const getAliveDocMeta = async <Meta>(repo: LoroRepo, roomId: string): Promise<Me
 type MachineMetaPatch = Partial<MachineMeta> & Pick<MachineMeta, 'id'>;
 
 export type AcpCapabilityWriteResult =
-  | {
-      kind: 'accepted';
-      entry: AcpCapabilityCacheEntry;
-      changed: boolean;
-    }
-  | {
-      kind: 'rejected';
-      reason: AcpCapabilityOverwriteRejectionReason;
-      retained?: AcpCapabilityCacheEntry;
-    };
+  | { kind: 'accepted'; entry: AcpCapabilityCacheEntry }
+  | { kind: 'rejected'; reason: AcpCapabilityOverwriteRejectionReason };
 
-export type AcpCapabilityWriteOptions = {
+export type AcpWriteFence = {
   signal?: AbortSignal;
   /** Final commit fence; throwing aborts before any row is written. */
   beforeWrite?: () => Promise<void> | void;
+};
+
+export type AcpCapabilityWriteOptions = AcpWriteFence & {
   sessionTitle?: boolean;
   rateLimits?: LodyRateLimitsCapability;
   /** Runtime overrides of the launch that produced this entry, when known. */
@@ -7382,6 +7364,19 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
 
   private openAgentRows() {
     return openMachineAgentRows(this.repo, this.workspaceId, this.machineId);
+  }
+
+  private async persistAcpCapabilityRows(
+    handle: Awaited<ReturnType<MachineDocument['openAgentRows']>>,
+    changed: boolean
+  ): Promise<void> {
+    if (!changed) return;
+    await this.repo.flush();
+    if (this.markMachineFlockDirty) {
+      this.markMachineFlockDirty('acp-capability-update');
+    } else {
+      await handle.syncOnce().catch(() => undefined);
+    }
   }
 
   private enqueueRateLimitsUpdate<T>(operation: () => Promise<T>): Promise<T> {
@@ -7556,7 +7551,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
           retainedFetchedAt: existing?.fetchedAt,
         }
       );
-      return { kind: 'rejected', reason: overwrite.reason, retained: existing };
+      return { kind: 'rejected', reason: overwrite.reason };
     }
     // The per-model row holds no timestamp, so an unchanged declaration is
     // skipped by the row comparison and costs no write or sync.
@@ -7570,7 +7565,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     // models' answers so a later snapshot of another model does not lose it.
     const modelAnswers: Record<string, AcpConfigOptionSummary[]> = {};
     for (const [modelId, answer] of Object.entries(options.modelConfigOptions ?? {})) {
-      if (isUsableObservedModelConfigOptions(answer, { requireModelSelector: true })) {
+      if (isUsableRawModelObservation(answer)) {
         modelAnswers[modelId] = answer;
       }
     }
@@ -7578,7 +7573,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     if (
       snapshotModelId &&
       entry.configOptions &&
-      isUsableObservedModelConfigOptions(entry.configOptions, { requireModelSelector: true })
+      isUsableRawModelObservation(entry.configOptions)
     ) {
       modelAnswers[snapshotModelId] = entry.configOptions;
     }
@@ -7615,18 +7610,10 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
         value: entry,
       });
     const changed = capabilityChanged || modelCapabilitiesChanged || modelAnswersChanged;
-    if (changed) {
-      await this.repo.flush();
-      if (this.markMachineFlockDirty) {
-        this.markMachineFlockDirty('acp-capability-update');
-      } else {
-        await handle.syncOnce().catch(() => undefined);
-      }
-    }
+    await this.persistAcpCapabilityRows(handle, changed);
     return {
       kind: 'accepted',
       entry: (capabilityUnchanged ? existing : undefined) ?? entry,
-      changed,
     };
   }
 
@@ -7639,7 +7626,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
   async updateAcpAuthMethods(
     configId: AgentConfigId,
     authMethods: NonNullable<AcpCapabilityCacheEntry['authMethods']>,
-    options?: AcpCapabilityWriteOptions
+    options?: AcpWriteFence
   ): Promise<void> {
     const handle = await this.openAgentRows();
     await options?.beforeWrite?.();
@@ -7656,13 +7643,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       // Every other field stays the earlier probe's; this call only knows the methods.
       value: { ...existing, authMethods },
     });
-    if (!changed) return;
-    await this.repo.flush();
-    if (this.markMachineFlockDirty) {
-      this.markMachineFlockDirty('acp-capability-update');
-    } else {
-      await handle.syncOnce().catch(() => undefined);
-    }
+    await this.persistAcpCapabilityRows(handle, changed);
   }
 
   /**
@@ -7677,11 +7658,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     options?: { expectedLaunchConfig?: SessionProviderLaunchConfig }
   ): Promise<boolean> {
     const modelId = getAcpConfigOptionsModelId(configOptions);
-    if (
-      !modelId ||
-      !sourceVersion ||
-      !isUsableObservedModelConfigOptions(configOptions, { requireModelSelector: true })
-    ) {
+    if (!modelId || !sourceVersion || !isUsableRawModelObservation(configOptions)) {
       return false;
     }
     const handle = await this.openAgentRows();
@@ -7704,12 +7681,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       [modelId]: configOptions,
     });
     if (!changed) return false;
-    await this.repo.flush();
-    if (this.markMachineFlockDirty) {
-      this.markMachineFlockDirty('acp-capability-update');
-    } else {
-      await handle.syncOnce().catch(() => undefined);
-    }
+    await this.persistAcpCapabilityRows(handle, true);
     return true;
   }
 

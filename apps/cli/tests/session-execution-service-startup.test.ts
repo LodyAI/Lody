@@ -39,6 +39,7 @@ import {
   createDeferred,
   encryptedExecutionFixture,
   runSilentPromptTurn,
+  acceptedCapabilityWrite,
 } from './session-execution-service-helpers';
 
 vi.hoisted(() => {
@@ -873,7 +874,7 @@ describe('SessionExecutionService', () => {
           getDocMeta: vi.fn(async () => undefined),
         },
         getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-        updateAcpCapabilities: vi.fn(async () => {}),
+        updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
       } as unknown as LoroDocumentManager,
       evictForMemoryPressure: vi.fn(async () => ({
         availableMemoryBytes: 64 * 1024 * 1024,
@@ -1016,7 +1017,7 @@ describe('SessionExecutionService', () => {
           getDocMeta: vi.fn(async () => undefined),
         },
         getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-        updateAcpCapabilities: vi.fn(async () => {}),
+        updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
       } as unknown as LoroDocumentManager,
       beginConversationTurn: vi.fn((_sessionId: SessionId, turn?: string) =>
         turn ? `assistant:${turn}` : 'turn-1'
@@ -1125,7 +1126,7 @@ describe('SessionExecutionService', () => {
           getDocMeta: vi.fn(async () => undefined),
         },
         getOrCreateSessionDoc: vi.fn(async () => preparedSessionDoc),
-        updateAcpCapabilities: vi.fn(async () => {}),
+        updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
       } as unknown as LoroDocumentManager,
       beginConversationTurn: vi.fn((_sessionId: SessionId, turn?: string) =>
         turn ? `assistant:${turn}` : 'turn-1'
@@ -1244,7 +1245,7 @@ describe('SessionExecutionService', () => {
           getDocMeta: vi.fn(async () => undefined),
         },
         getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-        updateAcpCapabilities: vi.fn(async () => {}),
+        updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
       } as unknown as LoroDocumentManager,
       startSessionActivePresence: vi.fn(() => {
         events.push('active-start');
@@ -1553,7 +1554,7 @@ describe('SessionExecutionService', () => {
               : null
           ),
           getAcpCapabilities: vi.fn(async () => undefined),
-          updateAcpCapabilities: vi.fn(async () => {}),
+          updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
           persistPendingChanges: vi.fn(async () => {}),
         } as unknown as LoroDocumentManager,
       });
@@ -1742,7 +1743,7 @@ describe('SessionExecutionService', () => {
           getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
           getAgentConfigById: vi.fn(async () => null),
           getAcpCapabilities: vi.fn(async () => undefined),
-          updateAcpCapabilities: vi.fn(async () => {}),
+          updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
           persistPendingChanges: vi.fn(async () => {}),
         } as unknown as LoroDocumentManager,
       });
@@ -1989,7 +1990,7 @@ describe('SessionExecutionService', () => {
               getDocMeta: vi.fn(async () => undefined),
             },
             getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-            updateAcpCapabilities: vi.fn(async () => {}),
+            updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
           } as unknown as LoroDocumentManager,
           turnFinalization: {
             finalizeACPState: vi.fn(async () => {}),
@@ -2208,11 +2209,11 @@ describe('SessionExecutionService', () => {
               FROZEN_PROVIDER_LAUNCH_TOKEN: 'synthetic-provider-token',
             };
             const frozenLaunchConfig = {
+              agentConfigId: capabilityConfigId,
               agentCliType: 'builtin',
               agentType: titleAgentType,
               env: { ...sessionConfig.env },
             };
-            sessionConfig.onProviderLaunchFrozen?.();
             sessionConfig.env = {
               ...sessionConfig.env,
               GIT_CONFIG_COUNT: '1',
@@ -2244,7 +2245,7 @@ describe('SessionExecutionService', () => {
           },
         };
       });
-      const updateAcpCapabilities = vi.fn(async () => {});
+      const updateAcpCapabilities = vi.fn(async () => acceptedCapabilityWrite());
       const deps = createBaseDeps({
         machineId,
         syncSessionBranchName: async () => {
@@ -2426,7 +2427,7 @@ describe('SessionExecutionService', () => {
           getDocMeta: vi.fn(async () => undefined),
         },
         getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-        updateAcpCapabilities: vi.fn(async () => {}),
+        updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
       } as unknown as LoroDocumentManager,
       evictForMemoryPressure: vi.fn(async () => ({
         availableMemoryBytes: 128 * 1024 * 1024,

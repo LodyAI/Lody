@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import {
   getMachineFlockAgentConfigs,
   getMachineFlockDocId,
@@ -9,63 +8,8 @@ import {
   type MachineId,
   type WorkspaceId,
 } from '@lody/shared';
-import type { SessionConfig, SessionProviderLaunchConfig } from '@/session/types';
+import type { SessionConfig } from '@/session/types';
 import type { MachineAgentStore } from './machine-agent-store';
-
-/** Deep copy of the Provider launch fields, before Git credentials enter session env. */
-export const snapshotSessionProviderLaunchConfig = (
-  config: SessionConfig
-): SessionProviderLaunchConfig => ({
-  agentCliType: config.agentCliType,
-  agentType: config.agentType,
-  env: config.env ? { ...config.env } : undefined,
-  customAcp: config.customAcp
-    ? {
-        ...config.customAcp,
-        ...(config.customAcp.args ? { args: [...config.customAcp.args] } : {}),
-      }
-    : undefined,
-  runtimeOverrides: config.runtimeOverrides ? structuredClone(config.runtimeOverrides) : undefined,
-  magpieGatewayUrl: config.magpieGatewayUrl,
-  codexAuth: config.codexAuth ? structuredClone(config.codexAuth) : undefined,
-  accountProfile: config.accountProfile ? structuredClone(config.accountProfile) : undefined,
-  profileSharedAssets: config.profileSharedAssets,
-});
-
-const sessionProviderLaunchIdentity = (config: SessionProviderLaunchConfig) => ({
-  cliType: config.agentCliType,
-  agentType: config.agentType,
-  env: config.env ?? {},
-  customAcp: config.customAcp,
-  runtimeOverrides: config.runtimeOverrides,
-  magpieGatewayUrl: config.magpieGatewayUrl,
-  codexAuth: config.codexAuth,
-  accountProfile: config.accountProfile,
-  profileSharedAssets: config.profileSharedAssets,
-});
-
-const machineProviderLaunchIdentity = (config: AgentConfigMeta) => ({
-  cliType: config.cliType,
-  agentType: config.agentType,
-  env: config.env,
-  customAcp: config.customAcp,
-  runtimeOverrides: config.runtimeOverrides,
-  magpieGatewayUrl: config.magpieGatewayUrl,
-  codexAuth: config.codexAuth,
-  accountProfile: config.accountProfile,
-  profileSharedAssets: config.profileSharedAssets,
-});
-
-/** Whether a frozen session launch still matches the currently stored Provider launch. */
-export const sessionProviderLaunchMatchesConfig = (
-  sessionConfig: SessionProviderLaunchConfig,
-  providerConfig: AgentConfigMeta | undefined
-): boolean =>
-  providerConfig !== undefined &&
-  isDeepStrictEqual(
-    sessionProviderLaunchIdentity(sessionConfig),
-    machineProviderLaunchIdentity(providerConfig)
-  );
 
 const stores = new WeakMap<object, MachineAgentStore>();
 

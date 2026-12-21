@@ -346,7 +346,6 @@ import type {
 import { Logger } from '@/utils/logger';
 import { ProviderSetupManager } from './provider-setup-manager';
 import { getBoundMachineAgentStore, getMachineAgentStore } from './machine-agent-rows';
-import { acpLaunchIdentityChanged } from './machine-agent-store';
 import { mayRunShared, needsOwnerApproval, stdioApprovalItem } from './execution-approval';
 import { isMachineOwnedSharedFamily } from './machine-agent-store';
 import { MachineFlockCommandWatcher } from './loro/machine-flock-command-watcher';
@@ -9306,28 +9305,13 @@ export class MessageHandler {
   }
 
   /** The one place that changes this machine's Agents, whichever route a request took. */
-  private async controlMachineAgents(
-    operation: AgentConfigControlOperation
-  ): Promise<AgentConfigControlResult> {
+  private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
     const store = getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId);
     if (!store) throw new Error('This machine does not own its Agents in this workspace');
-    const targetConfigId: AgentConfigId | undefined =
-      operation.action === 'save'
-        ? (operation.config.id as AgentConfigId)
-        : operation.action === 'delete' || operation.action === 'review'
-          ? (operation.id as AgentConfigId)
-          : undefined;
-    const previousConfig = targetConfigId ? store.getConfigForControl(targetConfigId) : undefined;
-    const outcome = store.control(operation);
-    if (outcome.ok) {
-      if (targetConfigId) {
-        const currentConfig = store.getConfigForControl(targetConfigId);
-        if (acpLaunchIdentityChanged(previousConfig, currentConfig)) {
-          this.executionService?.noteProviderLaunchConfigChanged?.(targetConfigId);
-        }
-      }
-      if (operation.action !== 'list') void this.providerSetupManager.kick();
-    }
+    const outcome = store.control(operation, (configId) =>
+      this.executionService?.noteProviderLaunchConfigChanged?.(configId)
+    );
+    if (outcome.ok && operation.action !== 'list') void this.providerSetupManager.kick();
     return outcome;
   }
 
@@ -10058,7 +10042,7 @@ export class MessageHandler {
         return {
           type: 'machine/agent-config',
           action: 'operation',
-          outcome: await this.controlMachineAgents(request.params),
+          outcome: this.controlMachineAgents(request.params),
         };
       case 'machine/status':
         return this.executionService.getMachineStatus({

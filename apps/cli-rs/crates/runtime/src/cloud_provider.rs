@@ -11,13 +11,19 @@ type AcpProbeCommitLocks =
     Arc<parking_lot::Mutex<HashMap<(WorkspaceId, String), AcpProbeCommitLock>>>;
 type AcpProbeRequestOrders = Arc<parking_lot::Mutex<HashMap<(WorkspaceId, String), u64>>>;
 
+/// In-memory probe fencing for one daemon process: per-config request order,
+/// probe commit locks, and the last accepted launch snapshot (a hash, never
+/// persisted or logged). The engine's revision fence is shared with config edits;
+/// this state only orders probes within the runtime.
 #[derive(Clone, Default)]
-pub(super) struct AcpProbeFence {
+pub(super) struct AcpProbeState {
     request_orders: AcpProbeRequestOrders,
     commit_locks: AcpProbeCommitLocks,
+    launch_snapshots:
+        Arc<parking_lot::Mutex<HashMap<(WorkspaceId, String), AcpProbeLaunchSnapshot>>>,
 }
 
-impl AcpProbeFence {
+impl AcpProbeState {
     fn begin(&self, key: &(WorkspaceId, String)) -> u64 {
         let mut orders = self.request_orders.lock();
         let next = orders.get(key).copied().unwrap_or(0) + 1;
@@ -36,6 +42,14 @@ impl AcpProbeFence {
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(parking_lot::Mutex::new(()))),
         )
+    }
+
+    fn launch_snapshot(&self, key: &(WorkspaceId, String)) -> Option<AcpProbeLaunchSnapshot> {
+        self.launch_snapshots.lock().get(key).copied()
+    }
+
+    fn record_launch_snapshot(&self, key: (WorkspaceId, String), snapshot: AcpProbeLaunchSnapshot) {
+        self.launch_snapshots.lock().insert(key, snapshot);
     }
 }
 
@@ -104,9 +118,6 @@ pub(super) struct AcpProbeLaunchSnapshot {
     provider_revision: Option<u64>,
 }
 
-pub(super) type AcpProbeLaunchSnapshotMap =
-    std::collections::HashMap<(WorkspaceId, String), AcpProbeLaunchSnapshot>;
-
 pub(super) fn acp_runtime_overridden(cfg: &AgentConfigRecord) -> bool {
     cfg.runtime_overrides
         .as_ref()
@@ -165,7 +176,7 @@ impl DaemonRuntime {
         saved_from_provider_config: bool,
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
         let fingerprint_key = (request.workspace_id.clone(), request.config_id.clone());
-        let request_generation = self.acp_probe_fence.begin(&fingerprint_key);
+        let request_generation = self.acp_probe_state.begin(&fingerprint_key);
         let expected_provider_revision = if let Some(dp) = &self.data_plane {
             match dp.read_provider_config_revision(
                 &request.workspace_id,
@@ -192,10 +203,10 @@ impl DaemonRuntime {
         let Some(dp) = &self.data_plane else {
             return Ok(outcome);
         };
-        let commit_lock = self.acp_probe_fence.commit_lock(&fingerprint_key);
+        let commit_lock = self.acp_probe_state.commit_lock(&fingerprint_key);
         let _commit_guard = commit_lock.lock();
         if !self
-            .acp_probe_fence
+            .acp_probe_state
             .is_latest(&fingerprint_key, request_generation)
         {
             return Err(PortError::new(
@@ -228,17 +239,12 @@ impl DaemonRuntime {
         if outcome.success {
             let entry =
                 build_acp_capability_cache_entry(&outcome, self.deps.clock.now_epoch_ms().as_u64());
-            let recorded = self
-                .acp_probe_launch_fingerprints
-                .lock()
-                .get(&fingerprint_key)
-                .copied();
+            let recorded = self.acp_probe_state.launch_snapshot(&fingerprint_key);
             let launch_inputs_changed =
                 acp_launch_inputs_changed(recorded, expected_provider_revision, launch_fingerprint);
             let write_context = lody_ports::AcpCapabilityWriteContext {
                 launch_inputs_changed,
                 expected_provider_revision,
-                runtime_overridden: Some(acp_runtime_overridden(&cfg)),
             };
             let write_result = dp.write_acp_capabilities(
                 &request.workspace_id,
@@ -249,7 +255,7 @@ impl DaemonRuntime {
             );
             match write_result {
                 Ok(lody_ports::AcpCapabilityWriteOutcome::Accepted { .. }) => {
-                    self.acp_probe_launch_fingerprints.lock().insert(
+                    self.acp_probe_state.record_launch_snapshot(
                         fingerprint_key,
                         AcpProbeLaunchSnapshot {
                             fingerprint: launch_fingerprint,
@@ -316,7 +322,6 @@ impl DaemonRuntime {
                 lody_ports::AcpCapabilityWriteContext {
                     launch_inputs_changed: false,
                     expected_provider_revision,
-                    runtime_overridden: Some(acp_runtime_overridden(&cfg)),
                 },
             )
             .log_warn_if_err("runtime.write_acp_auth_methods");
@@ -632,7 +637,6 @@ mod tests {
         let fresh = |revision: u64| AcpCapabilityWriteContext {
             launch_inputs_changed: false,
             expected_provider_revision: Some(revision),
-            runtime_overridden: Some(false),
         };
         let healthy_a = json!({
             "cliType": "registry", "agentType": "test-agent", "sourceVersion": "runtime-1",
@@ -696,7 +700,6 @@ mod tests {
                 AcpCapabilityWriteContext {
                     launch_inputs_changed,
                     expected_provider_revision: Some(rev2),
-                    runtime_overridden: Some(false),
                 },
             )
             .unwrap();

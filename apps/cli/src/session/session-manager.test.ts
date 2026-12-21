@@ -1975,7 +1975,6 @@ describe('SessionManager failed agent creation', () => {
       'freezeProfile'
     ).mockImplementation(async (config) => {
       config.env = { PROVIDER_TOKEN: 'from-provider-launch' };
-      config.onProviderLaunchFrozen?.();
     });
     vi.spyOn(
       manager as unknown as {

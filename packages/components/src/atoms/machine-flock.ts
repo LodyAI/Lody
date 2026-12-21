@@ -43,33 +43,31 @@ export function shouldPreferIncomingAcpCapabilityRow(
   incomingRow: MachineFlockRow
 ): boolean {
   if (!isAcpCapabilityRow(currentRow) || !isAcpCapabilityRow(incomingRow)) return true;
-  const currentDegraded =
-    getAcpCapabilityDegradationReason(currentRow.value) !== undefined;
-  const incomingDegraded =
-    getAcpCapabilityDegradationReason(incomingRow.value) !== undefined;
+  const current = currentRow.value;
+  const incoming = incomingRow.value;
   const sameSource =
-    currentRow.value.cliType === incomingRow.value.cliType &&
-    currentRow.value.agentType === incomingRow.value.agentType &&
-    currentRow.value.sourceVersion === incomingRow.value.sourceVersion;
+    current.cliType === incoming.cliType &&
+    current.agentType === incoming.agentType &&
+    current.sourceVersion === incoming.sourceVersion;
   if (sameSource) {
-    const overwrite = assessAcpCapabilityOverwrite({
-      existing: currentRow.value,
-      incoming: incomingRow.value,
-    });
-    if (!overwrite.accepted) return false;
-    if (!currentDegraded && incomingDegraded) return false;
-    if (currentDegraded && !incomingDegraded) return true;
+    if (
+      !assessAcpCapabilityOverwrite({
+        existing: current,
+        incoming,
+      }).accepted
+    ) {
+      return false;
+    }
+    // A healthy same-source catalog always beats a degraded one regardless of freshness.
+    if (getAcpCapabilityDegradationReason(current) !== undefined) return true;
   }
   const currentFetchedAt = readRowFetchedAt(currentRow);
   const incomingFetchedAt = readRowFetchedAt(incomingRow);
-  if (
+  return !(
     typeof currentFetchedAt === 'number' &&
     typeof incomingFetchedAt === 'number' &&
     currentFetchedAt > incomingFetchedAt
-  ) {
-    return false;
-  }
-  return true;
+  );
 }
 
 /**

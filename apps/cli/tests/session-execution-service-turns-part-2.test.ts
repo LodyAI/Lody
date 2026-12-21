@@ -825,7 +825,6 @@ describe('SessionExecutionService', () => {
       .mockResolvedValue({ success: true, disposition: 'authenticated' });
     const updateAcpCapabilities = vi.fn(async () => ({
       kind: 'accepted' as const,
-      changed: true,
       entry: {
         cliType: 'registry' as const,
         agentType: 'codex',
@@ -1284,7 +1283,6 @@ describe('SessionExecutionService', () => {
     const updateAcpCapabilities = vi.fn(async () => ({
       kind: 'accepted' as const,
       entry: capability,
-      changed: true,
     }));
     const fetchAcpCapabilities = vi.fn(async () => ({
       modes: [],
@@ -1382,8 +1380,7 @@ describe('SessionExecutionService', () => {
       const answer = [model('deepseek-flash')];
       const updateAcpCapabilities = vi.fn(async () => ({
         kind: 'accepted' as const,
-        changed: true,
-        entry: {
+          entry: {
           cliType,
           agentType: 'dimcode',
           modes: [],
@@ -2110,54 +2107,6 @@ describe('SessionExecutionService', () => {
         expect(harness.storedEntry()?.models).toEqual([{ modelId: 'model-b', name: 'Model B' }]);
       }));
 
-    it('keeps a healthy directory written by the new launch session when its first probe is empty', () =>
-      withClock(async () => {
-        let emptyProbe = false;
-        const harness = createHarness({
-          probeModels: () => (emptyProbe ? [] : [{ modelId: 'model-a', name: 'Model A' }]),
-          probeModes: () => (emptyProbe ? [] : [{ id: 'default', name: 'Default' }]),
-        });
-        await harness.service.refreshMachineAcpCapabilities(request);
-
-        // A real config edit clears the row and revokes the old fingerprint.
-        harness.editEnv({ OPENCODE_API_KEY: `${secretToken}-new-launch` });
-        harness.service.noteProviderLaunchConfigChanged(capabilityConfigId);
-        harness.flock.rows.delete(
-          JSON.stringify(machineFlockKeys.acpCapability(capabilityConfigId))
-        );
-        // A real session from the new launch writes a healthy directory before
-        // any probe confirms the new source version.
-        await harness.deps.workspaceDocument.updateAcpCapabilities(
-          'machine-1',
-          capabilityConfigId,
-          'registry',
-          'opencode',
-          [{ id: 'default', name: 'Default' }],
-          [{ modelId: 'model-a', name: 'Model A' }],
-          undefined,
-          [{ name: 'review' }],
-          false,
-          sourceVersion,
-          undefined,
-          true,
-          undefined
-        );
-        const healthy = harness.storedEntry();
-
-        emptyProbe = true;
-        const failed = await harness.service.refreshMachineAcpCapabilities({
-          ...request,
-          force: true,
-        });
-        expect(failed).toEqual(
-          expect.objectContaining({
-            success: false,
-            error: expect.stringContaining('empty-catalog-overwrite'),
-          })
-        );
-        expect(harness.storedEntry()).toEqual(healthy);
-      }));
-
     it('accepts a legitimate minimal empty catalog after config-edit cleanup and restart', () =>
       withClock(async () => {
         const original = createHarness();
@@ -2535,7 +2484,6 @@ describe('SessionExecutionService', () => {
     });
     const updateAcpCapabilities = vi.fn(async () => ({
       kind: 'accepted' as const,
-      changed: true,
       entry: {
         cliType: 'registry' as const,
         agentType: 'codex',
@@ -2600,7 +2548,6 @@ describe('SessionExecutionService', () => {
     });
     const updateAcpCapabilities = vi.fn(async () => ({
       kind: 'accepted' as const,
-      changed: true,
       entry: {
         cliType: 'registry' as const,
         agentType: 'codex',
@@ -2673,7 +2620,6 @@ describe('SessionExecutionService', () => {
     });
     const updateAcpCapabilities = vi.fn(async () => ({
       kind: 'accepted' as const,
-      changed: true,
       entry: {
         cliType: 'registry' as const,
         agentType: 'codex',

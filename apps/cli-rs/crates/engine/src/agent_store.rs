@@ -135,6 +135,11 @@ fn display(config: &Value) -> Value {
     result
 }
 
+pub(crate) struct AcpProviderPolicy {
+    pub cli_type: Option<String>,
+    pub runtime_overridden: Option<bool>,
+}
+
 const ACP_LAUNCH_IDENTITY_FIELDS: [&str; 10] = [
     "cliType",
     "agentType",
@@ -318,14 +323,12 @@ impl AgentStore {
             .collect();
         json!({"ok":true,"configs":configs,"preparing":preparing,"pendingReview":pending})
     }
-    fn clear_capability_rows(&mut self, id: &str) {
+    /// Clear every private capability row and queue the shared-projection cleanup together.
+    fn reset_capability_cache(&mut self, id: &str) {
         self.rows.retain(|r| {
             r["key"][1] != id
                 || !CAPABILITY_CACHE_FAMILIES.contains(&r["key"][0].as_str().unwrap_or_default())
         });
-    }
-
-    fn mark_capability_cleanup(&mut self, id: &str) {
         self.pending_capability_cleanups.insert(id.to_string());
     }
 
@@ -409,8 +412,7 @@ impl AgentStore {
                     return invalid();
                 }
                 let c = self.pending_review.remove(i)["value"].take();
-                self.clear_capability_rows(id);
-                self.mark_capability_cleanup(id);
+                self.reset_capability_cache(id);
                 if op["decision"] == "keep" {
                     return self.publish(id, c, false);
                 }
@@ -471,13 +473,12 @@ impl AgentStore {
                     {
                         self.sequence = self.sequence.saturating_add(1);
                         self.pending_revisions.insert(id.into(), self.sequence);
+                        self.reset_capability_cache(id);
                     }
                     let created = pending
                         .as_ref()
                         .and_then(|x| x["createdAt"].as_u64())
                         .unwrap_or(now);
-                    self.clear_capability_rows(id);
-                    self.mark_capability_cleanup(id);
                     self.put("providerSetup",id,json!({"v":1,"id":id,"machineId":mid,"status":"queued","config":c,"attempt":attempt,"createdAt":created,"updatedAt":now}));
                     return json!({"ok":true,"id":id});
                 }
@@ -486,8 +487,7 @@ impl AgentStore {
                 }
                 let previous = self.get("agentConfig", id).cloned();
                 if acp_launch_identity_changed(previous.as_ref(), Some(&c)) {
-                    self.clear_capability_rows(id);
-                    self.mark_capability_cleanup(id);
+                    self.reset_capability_cache(id);
                 }
                 return self.publish(id, c, false);
             }
@@ -512,7 +512,7 @@ impl AgentStore {
                     )
                 )
         });
-        self.mark_capability_cleanup(id);
+        self.pending_capability_cleanups.insert(id.to_string());
         json!({"ok":true,"id":id})
     }
 }
@@ -566,27 +566,40 @@ impl LoroEngineHub {
         Ok(revision.unwrap_or(ProviderConfigRevision::Unavailable))
     }
 
-    pub(crate) fn acp_provider_cli_type(
+    pub(crate) fn acp_provider_policy(
         &self,
         ws: &WorkspaceId,
         machine_id: &str,
         config_id: &str,
-    ) -> Option<String> {
+    ) -> Option<AcpProviderPolicy> {
         if machine_id != self.machine_id().0 || self.data_dir().is_none() {
             return None;
         }
         self.with_migrated_owner_store(ws, |store| {
-            store
-                .get("agentConfig", config_id)
-                .or_else(|| {
-                    store
-                        .get("providerSetup", config_id)
-                        .map(|setup| &setup["config"])
-                })
-                .and_then(|config| config["cliType"].as_str().map(str::to_owned))
+            let config = store.get("agentConfig", config_id).or_else(|| {
+                store
+                    .get("providerSetup", config_id)
+                    .map(|setup| &setup["config"])
+            });
+            AcpProviderPolicy {
+                cli_type: config
+                    .and_then(|config| config["cliType"].as_str())
+                    .map(str::to_owned),
+                runtime_overridden: config.map(|config| {
+                    config
+                        .get("runtimeOverrides")
+                        .and_then(Value::as_object)
+                        .is_some_and(|overrides| {
+                            overrides.values().any(|value| match value {
+                                Value::Array(values) => !values.is_empty(),
+                                Value::String(text) => !text.trim().is_empty(),
+                                _ => false,
+                            })
+                        })
+                }),
+            }
         })
         .ok()
-        .flatten()
         .flatten()
     }
 
@@ -608,6 +621,8 @@ impl LoroEngineHub {
         }
     }
 
+    /// Caller must hold this config's capability commit lock; re-checks the pending
+    /// marker under that lock before deleting shared rows.
     pub(crate) fn cleanup_pending_capability_cleanup_locked(
         &self,
         ws: &WorkspaceId,

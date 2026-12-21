@@ -655,8 +655,8 @@ export const getAcpCapabilityDegradationReason = (
   context: AcpCapabilityDegradationContext = {}
 ): AcpCapabilityDegradationReason | undefined => {
   if (!entry) return undefined;
-  if (hasEmptyModelSelectOption(entry.configOptions)) return 'empty-model-catalog';
-  if (hasEmptyCoreSelectOption(entry.configOptions)) return 'empty-core-select';
+  const emptyCoreSelect = getEmptyCoreSelectReason(entry.configOptions);
+  if (emptyCoreSelect) return emptyCoreSelect;
   const runtimeOverridden =
     context.runtimeOverrides !== undefined
       ? hasBuiltinRuntimeOverrideValues(context.runtimeOverrides)
@@ -725,23 +725,26 @@ export const assessAcpCapabilityOverwrite = (args: {
 };
 
 /**
- * Whether raw observed options (with a model selector) or an already-stripped
- * per-model shape is safe to persist. Raw observations must identify a model
- * with choices; a stored shape may legitimately be empty when that model has no
- * other controls, but may never contain an empty core select.
+ * Raw observations must identify a model with choices and may not contain an
+ * empty core select. A stored per-model shape has already stripped the model
+ * selector and may legitimately be empty, but never with an empty core select.
  */
-export const isUsableObservedModelConfigOptions = (
-  configOptions: readonly AcpConfigOptionSummary[] | undefined,
-  options: { requireModelSelector?: boolean } = {}
+export const isUsableRawModelObservation = (
+  configOptions: readonly AcpConfigOptionSummary[] | undefined
 ): boolean => {
-  if (options.requireModelSelector) {
-    const modelOption = configOptions?.find(
-      (option) => option.type === 'select' && option.category === 'model'
-    );
-    if (!modelOption || modelOption.options.length === 0) return false;
-  }
-  return !hasEmptyCoreSelectOption(configOptions);
+  const modelOption = configOptions?.find(
+    (option) => option.type === 'select' && option.category === 'model'
+  );
+  return (
+    modelOption !== undefined &&
+    modelOption.options.length > 0 &&
+    getEmptyCoreSelectReason(configOptions) === undefined
+  );
 };
+
+export const isUsableStoredModelShape = (
+  configOptions: readonly AcpConfigOptionSummary[] | undefined
+): boolean => getEmptyCoreSelectReason(configOptions) === undefined;
 
 export const getAcpCapabilityCacheEntryAuthority = (
   entry: AcpCapabilityCacheEntry | undefined,
@@ -777,27 +780,32 @@ export const getAcpCapabilityCacheEntryAuthority = (
  * directly (they do not fall back to `models`), so an entry in this state must
  * never answer a capability refresh or be presented as fully verified.
  */
+const getEmptyCoreSelectReason = (
+  configOptions: readonly AcpConfigOptionSummary[] | undefined
+): 'empty-model-catalog' | 'empty-core-select' | undefined => {
+  let coreEmpty = false;
+  for (const option of configOptions ?? []) {
+    if (option.type !== 'select' || option.options.length > 0) continue;
+    if (option.category === 'model') return 'empty-model-catalog';
+    if (
+      option.id === 'permission_mode' ||
+      option.category === 'mode' ||
+      option.category === '_permission'
+    ) {
+      coreEmpty = true;
+    }
+  }
+  return coreEmpty ? 'empty-core-select' : undefined;
+};
+
 export const hasEmptyModelSelectOption = (
   configOptions: readonly AcpConfigOptionSummary[] | undefined
-): boolean =>
-  (configOptions ?? []).some(
-    (option) =>
-      option.type === 'select' && option.category === 'model' && option.options.length === 0
-  );
+): boolean => getEmptyCoreSelectReason(configOptions) === 'empty-model-catalog';
 
 /** Whether any select option for model, mode or permission has no choices. */
 export const hasEmptyCoreSelectOption = (
   configOptions: readonly AcpConfigOptionSummary[] | undefined
-): boolean =>
-  (configOptions ?? []).some(
-    (option) =>
-      option.type === 'select' &&
-      option.options.length === 0 &&
-      (option.id === 'permission_mode' ||
-        option.category === 'model' ||
-        option.category === 'mode' ||
-        option.category === '_permission')
-  );
+): boolean => getEmptyCoreSelectReason(configOptions) !== undefined;
 
 export type AcpCapabilityCacheStaleReason =
   | 'missing'

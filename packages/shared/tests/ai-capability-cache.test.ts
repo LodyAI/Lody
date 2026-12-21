@@ -11,7 +11,8 @@ import {
   hasEmptyCoreSelectOption,
   hasEmptyModelSelectOption,
   isAcpCapabilityCacheEntryCurrent,
-  isUsableObservedModelConfigOptions,
+  isUsableRawModelObservation,
+  isUsableStoredModelShape,
   type AcpCapabilityCacheEntry,
 } from '../src/ai';
 import {
@@ -453,50 +454,41 @@ describe('ACP capability degradation and overwrite protection', () => {
 
   it('validates raw per-model observations without rejecting an empty stored shape', () => {
     expect(
-      isUsableObservedModelConfigOptions(
-        [
-          {
-            id: 'model',
-            name: 'Model',
-            category: 'model',
-            type: 'select',
-            currentValue: 'model-a',
-            options: [{ value: 'model-a', name: 'Model A' }],
-          },
-        ],
-        { requireModelSelector: true }
-      )
+      isUsableRawModelObservation([
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-a',
+          options: [{ value: 'model-a', name: 'Model A' }],
+        },
+      ])
     ).toBe(true);
     expect(
-      isUsableObservedModelConfigOptions(
-        [
-          {
-            id: 'model',
-            name: 'Model',
-            category: 'model',
-            type: 'select',
-            currentValue: 'model-a',
-            options: [],
-          },
-        ],
-        { requireModelSelector: true }
-      )
+      isUsableRawModelObservation([
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'model-a',
+          options: [],
+        },
+      ])
     ).toBe(false);
-    expect(isUsableObservedModelConfigOptions([], {})).toBe(true);
+    expect(isUsableStoredModelShape([])).toBe(true);
     expect(
-      isUsableObservedModelConfigOptions(
-        [
-          {
-            id: 'permission_mode',
-            name: 'Permissions',
-            category: '_permission',
-            type: 'select',
-            currentValue: 'ask',
-            options: [],
-          },
-        ],
-        {}
-      )
+      isUsableStoredModelShape([
+        {
+          id: 'permission_mode',
+          name: 'Permissions',
+          category: '_permission',
+          type: 'select',
+          currentValue: 'ask',
+          options: [],
+        },
+      ])
     ).toBe(false);
   });
 });

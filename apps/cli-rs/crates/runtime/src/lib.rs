@@ -207,9 +207,7 @@ pub struct DaemonRuntime {
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     pub(crate) mcp_op_locks: mcp_session_orchestration::McpOpLockMap,
     acp_start_semaphore: Arc<Semaphore>,
-    acp_probe_launch_fingerprints:
-        Arc<parking_lot::Mutex<cloud_provider::AcpProbeLaunchSnapshotMap>>,
-    acp_probe_fence: cloud_provider::AcpProbeFence,
+    acp_probe_state: cloud_provider::AcpProbeState,
     root_scope: Arc<parking_lot::Mutex<Option<TaskScope>>>,
     root_cancel: CancellationToken,
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
@@ -333,10 +331,7 @@ impl DaemonRuntime {
             mcp_stdio_mount_builder: None,
             mcp_op_locks: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             acp_start_semaphore: Arc::new(Semaphore::new(max_starts)),
-            acp_probe_launch_fingerprints: Arc::new(parking_lot::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
-            acp_probe_fence: cloud_provider::AcpProbeFence::default(),
+            acp_probe_state: cloud_provider::AcpProbeState::default(),
             root_scope: Arc::new(parking_lot::Mutex::new(Some(root_scope))),
             root_cancel,
             workspaces,

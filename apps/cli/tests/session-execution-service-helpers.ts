@@ -44,6 +44,7 @@ import { createSessionBackend } from '@/session/session-backend';
 import { type TurnOutcomeFact, type TurnResultAudience } from '@lody/shared/notifications';
 import { type ContentBlock } from '@agentclientprotocol/sdk';
 import {
+  ACP_CAPABILITY_CACHE_VERSION,
   E2EE_INTENT_KIND,
   encodeE2eeIntentRecord,
   getSessionRoomId,
@@ -95,6 +96,18 @@ const temporarySpawnFailure = () =>
   Object.assign(new Error('spawnSync /usr/bin/git EAGAIN'), { code: 'EAGAIN' });
 
 const capabilityConfigId = 'config-1' as AgentConfigId;
+
+const acceptedCapabilityWrite = (
+  entry: AcpCapabilityCacheEntry = {
+    cliType: 'registry',
+    agentType: 'codex',
+    cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+    provenance: 'runtime',
+    modes: [],
+    models: [],
+    fetchedAt: 1,
+  }
+) => ({ kind: 'accepted' as const, entry });
 
 /**
  * A minimal synced conversation: enough for `buildReplayPromptFromHistory` to
@@ -258,17 +271,7 @@ const createBaseDeps = (
       })),
     },
     getOrCreateSessionDoc: vi.fn(),
-    updateAcpCapabilities: vi.fn(async () => ({
-      kind: 'accepted' as const,
-      changed: true,
-      entry: {
-        cliType: 'registry' as const,
-        agentType: 'codex',
-        modes: [],
-        models: [],
-        fetchedAt: 1,
-      },
-    })),
+    updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
     persistPendingChanges: vi.fn(async () => {}),
   } as unknown as LoroDocumentManager;
 
@@ -552,7 +555,7 @@ const runSilentPromptTurn = async (options: {
       },
       isSessionDocCleaning: () => false,
       getOrCreateSessionDoc: vi.fn(async () => (docDestroyed ? replacementSessionDoc : sessionDoc)),
-      updateAcpCapabilities: vi.fn(async () => {}),
+      updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
     } as unknown as LoroDocumentManager,
     turnFinalization: {
       ...createBaseDeps({}).turnFinalization,
@@ -1268,7 +1271,7 @@ const createRetryFixture = (createSession: (config: SessionConfig) => Promise<un
         getDocMeta: vi.fn(async () => undefined),
       },
       getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-      updateAcpCapabilities: vi.fn(async () => {}),
+      updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
     } as unknown as LoroDocumentManager,
   });
   const service = new SessionExecutionService(deps);
@@ -1451,7 +1454,7 @@ const createDeadlineHarness = (options: {
       getDocMeta: vi.fn(async () => undefined),
     },
     getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-    updateAcpCapabilities: vi.fn(async () => {}),
+    updateAcpCapabilities: vi.fn(async () => acceptedCapabilityWrite()),
     // The presence sink the controller writes through.
     publishSessionPresence: (sessionId: string, _machineId: MachineId, status: SessionStatus) => {
       presenceEvents.push({ kind: 'publish', sessionId, status });
@@ -1938,6 +1941,7 @@ function registerTestTurnRuntime(
 }
 
 export {
+  acceptedCapabilityWrite,
   cancelCompletions,
   capabilityConfigId,
   createBaseDeps,

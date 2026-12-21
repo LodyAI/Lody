@@ -1,8 +1,6 @@
 import { Effect } from 'effect';
-import {
-  applyMachineAgentLaunch,
-  snapshotSessionProviderLaunchConfig,
-} from '@/lib/machine-agent-rows';
+import { applyMachineAgentLaunch } from '@/lib/machine-agent-rows';
+import { snapshotSessionProviderLaunchConfig } from '@/lib/acp-launch-identity';
 import { WorkspaceGitService } from './workspace-git-service';
 import {
   reconcileProjectMemberLink,
@@ -273,8 +271,7 @@ export interface ISession {
   createAgent(config: CreateAgentConfig): Promise<string>;
   getAcpCapabilities?(): AcpCapabilitiesResult | null;
   getAcpCapabilitySourceVersion?(): string | null;
-  getProviderLaunchConfig?(): import('./types').SessionProviderLaunchConfig | undefined;
-  setProviderLaunchConfig?(config: import('./types').SessionProviderLaunchConfig): void;
+  getProviderLaunchConfig(): import('./types').SessionProviderLaunchConfig | undefined;
   getProviderBinding?(): import('./automation-observations').ProviderBinding | undefined;
   getAgentIdentity?(): {
     agentConfigId?: AgentConfigId;
@@ -1420,7 +1417,6 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       config,
       (id) => this.workspaceDocument.getAgentConfigById(id, this.machineId)
     );
-    config.onProviderLaunchFrozen?.();
   }
 
   /**
@@ -2445,8 +2441,14 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     this.reportStartStage(config, 'sandbox');
     const sandbox = await this.sessionSandboxFactory(config.sessionId!);
     this.logger.debug(`[${config.sessionId}] Session sandbox: ${sandbox.description}`);
-    const session = new Session(config, this.logger, workdir, sandbox, credentials);
-    if (providerLaunchConfig) session.setProviderLaunchConfig(providerLaunchConfig);
+    const session = new Session(
+      config,
+      this.logger,
+      workdir,
+      sandbox,
+      credentials,
+      providerLaunchConfig
+    );
     if (signal?.aborted) {
       await session.terminate(true).catch((terminateError: unknown) => {
         recordIncompleteStartCleanup(signal.reason);
