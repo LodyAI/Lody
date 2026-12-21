@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { resolvePnpmInvocation } from './pnpm-runner.mjs';
 
-export async function runTsgoConfigs(configs, { cwd = process.cwd(), run = runConfig } = {}) {
+export async function runTsrsConfigs(configs, { cwd = process.cwd(), run = runConfig } = {}) {
   const results = await Promise.all(configs.map((config) => run(config, cwd)));
   return results.every(Boolean);
 }
@@ -11,11 +11,15 @@ export async function runTsgoConfigs(configs, { cwd = process.cwd(), run = runCo
 function runConfig(config, cwd) {
   const pnpm = resolvePnpmInvocation();
   return new Promise((resolve) => {
-    const child = spawn(pnpm.command, [...pnpm.args, 'exec', 'tsgo', '--noEmit', '-p', config], {
-      cwd,
-      stdio: 'inherit',
-      shell: pnpm.shell,
-    });
+    const child = spawn(
+      pnpm.command,
+      [...pnpm.args, 'exec', 'tsrs', '--noEmit', '--fast', '-p', config],
+      {
+        cwd,
+        stdio: 'inherit',
+        shell: pnpm.shell,
+      }
+    );
     child.on('error', (error) => {
       console.error(error);
       resolve(false);
@@ -27,8 +31,8 @@ function runConfig(config, cwd) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const configs = process.argv.slice(2);
   if (configs.length === 0) {
-    console.error('Usage: node scripts/run-tsgo-parallel.mjs <tsconfig>...');
+    console.error('Usage: node scripts/run-tsrs-parallel.mjs <tsconfig>...');
     process.exit(1);
   }
-  process.exitCode = (await runTsgoConfigs(configs)) ? 0 : 1;
+  process.exitCode = (await runTsrsConfigs(configs)) ? 0 : 1;
 }
