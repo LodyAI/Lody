@@ -15,9 +15,11 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+  appServerMissingNotice,
   assertPackagedAppServerBinary,
   buildAndStageAppServerForMatrix,
   isAppServerPackaged,
+  isAppServerPackagingRequired,
   resolveBuilderReleaseChannel,
   stageAppServerBinaryForTarget
 } from './app-server-packaging.mjs'
@@ -178,6 +180,74 @@ void test('staging puts lody-app-server beside lody for Nightly and never for St
         repoRoot: root
       }).staged,
       false
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test('a Nightly whose lody-app-server did not build still packages, without the binary, and says so', () => {
+  const root = makeTempDir('lody-app-server-missing-')
+  try {
+    const stageDir = path.join(root, 'stage')
+    const destDir = path.join(root, 'resources-cli')
+    mkdirSync(stageDir, { recursive: true })
+    mkdirSync(destDir, { recursive: true })
+    // CI sets the stage directory for every target; a failed build leaves it empty.
+    const env = { LODY_APP_SERVER_STAGE_DIR: stageDir }
+    assert.equal(isAppServerPackagingRequired(env), false)
+    assert.equal(isAppServerPackagingRequired({ ...env, LODY_REQUIRE_APP_SERVER: '1' }), true)
+
+    const result = stageAppServerBinaryForTarget({
+      platform: 'linux',
+      arch: 'x64',
+      channel: 'nightly',
+      destDir,
+      env,
+      repoRoot: root
+    })
+    assert.equal(result.staged, false)
+    assert.equal(result.missing, true)
+    assert.equal(existsSync(path.join(destDir, 'lody-app-server')), false)
+
+    // Packages that never carry it are not reported as missing it.
+    for (const channel of ['stable', 'staging']) {
+      const other = stageAppServerBinaryForTarget({
+        platform: 'linux',
+        arch: 'x64',
+        channel,
+        destDir,
+        env,
+        repoRoot: root
+      })
+      assert.equal(other.missing ?? false, false, channel)
+    }
+
+    // afterPack accepts the absence where the build was not required to produce it.
+    const resourcesDir = path.join(root, 'Resources')
+    const packedCliDir = path.join(resourcesDir, 'app.asar.unpacked', 'resources', 'cli')
+    mkdirSync(packedCliDir, { recursive: true })
+    const check = assertPackagedAppServerBinary({
+      packedCliDir,
+      resourcesDir,
+      platform: 'linux',
+      arch: 'x64',
+      channel: 'nightly',
+      required: false
+    })
+    assert.equal(check.present, false)
+    assert.equal(check.shipped, true)
+
+    // The omission is visible in the CI run, not just in a log line.
+    const notice = appServerMissingNotice({
+      platform: 'linux',
+      arch: 'x64',
+      env: { GITHUB_ACTIONS: 'true' }
+    })
+    assert.match(notice, /^::warning title=lody-app-server missing::.*linux-x64/u)
+    assert.doesNotMatch(
+      appServerMissingNotice({ platform: 'linux', arch: 'x64', env: {} }),
+      /^::warning/u
     )
   } finally {
     rmSync(root, { recursive: true, force: true })

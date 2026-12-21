@@ -34,8 +34,26 @@ export function isAppServerPackaged({ channel, platform }) {
   )
 }
 
+/**
+ * How a package without the binary is reported: a GitHub annotation in CI so the omission
+ * shows on the run, a plain line elsewhere.
+ */
+export function appServerMissingNotice({ platform, arch, env = process.env }) {
+  const message =
+    `lody-app-server was not built for ${platform}-${arch}; this Nightly package ships ` +
+    'without it and its Lody Rust Engine switch stays hidden'
+  return isTruthyFlag(env.GITHUB_ACTIONS)
+    ? `::warning title=lody-app-server missing::${message}`
+    : `[app-server] WARNING: ${message}`
+}
+
+/**
+ * Only an explicit `LODY_REQUIRE_APP_SERVER` makes a missing binary fatal (local and manual
+ * packs that want the guarantee). CI deliberately leaves it unset: the Rust build must never
+ * block a Nightly desktop release, so a platform whose build failed ships without it.
+ */
 export function isAppServerPackagingRequired(env = process.env) {
-  return isTruthyFlag(env.LODY_REQUIRE_APP_SERVER) || Boolean(env.LODY_APP_SERVER_STAGE_DIR?.trim())
+  return isTruthyFlag(env.LODY_REQUIRE_APP_SERVER)
 }
 
 /**
@@ -148,7 +166,7 @@ export function stageAppServerBinaryForTarget({
           `${resolution.triple ? ` (${resolution.triple})` : ''}. Searched: ${resolution.searched.join(', ')}`
       )
     }
-    return { staged: false, binaryName: binName, sourcePath: null, destPath: null }
+    return { staged: false, missing: true, binaryName: binName, sourcePath: null, destPath: null }
   }
 
   fsImpl.mkdirSync(destDir, { recursive: true })

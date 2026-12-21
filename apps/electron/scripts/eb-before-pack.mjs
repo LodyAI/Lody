@@ -12,6 +12,7 @@ import {
 } from './cli-native-deps.mjs'
 import { withDesktopResourceProtocols } from './desktop-protocols.mjs'
 import {
+  appServerMissingNotice,
   resolveBuilderReleaseChannel,
   stageAppServerBinaryForTarget
 } from './app-server-packaging.mjs'
@@ -84,5 +85,7 @@ export default async function beforePack(context) {
   })
   if (appServerStage.staged) {
     console.log(`[app-server] staged ${appServerStage.binaryName} (${platform}-${archName})`)
+  } else if (appServerStage.missing) {
+    console.warn(appServerMissingNotice({ platform, arch: archName }))
   }
 }

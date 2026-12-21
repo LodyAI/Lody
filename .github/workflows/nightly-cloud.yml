@@ -381,18 +381,35 @@ jobs:
         with:
           bun-version: 1.4.4
         if: steps.cached.outputs.id == '0'
-      # The Lody Rust Engine switch needs lody-app-server in Nightly desktop packages on
-      # macOS and Linux. Stable and Next never build or package it.
+      # The Lody Rust Engine switch needs lody-app-server in Nightly desktop packages on macOS and
+      # Linux; Stable and Next never build or package it. Availability comes first: none of these
+      # steps can fail the job, and a platform whose build failed ships without the binary (so
+      # without the switch) and says so on the run. There is deliberately no Rust cache here: the
+      # loro-dev dependencies are private, and a cache would store their sources where pull-request
+      # runs can restore them.
+      - name: Detect lody-app-server packaging support
+        id: appserver
+        if: steps.cached.outputs.id == '0' && matrix.target != 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # An emergency rollback may check out a candidate older than this support. It packages
+          # exactly as it always did.
+          if [ -f apps/electron/scripts/app-server-packaging.mjs ]; then
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+            echo "LODY_APP_SERVER_STAGE_DIR=${RUNNER_TEMP}/lody-app-server" >> "$GITHUB_ENV"
+          else
+            echo "supported=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=lody-app-server::This candidate predates lody-app-server packaging and is packaged without it."
+          fi
       - name: Check loro-dev App credential availability (lody-app-server)
         id: loro-app-creds
-        if: steps.cached.outputs.id == '0' && matrix.target != 'win'
+        if: steps.appserver.outputs.supported == 'true'
         env:
           APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
           PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
         shell: bash
         run: |
-          echo "LODY_APP_SERVER_STAGE_DIR=${RUNNER_TEMP}/lody-app-server" >> "$GITHUB_ENV"
-          echo "LODY_REQUIRE_APP_SERVER=1" >> "$GITHUB_ENV"
           if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
@@ -400,7 +417,7 @@ jobs:
           fi
       - name: Mint read-only token for loro-dev git dependencies
         id: loro-app-token
-        if: steps.cached.outputs.id == '0' && matrix.target != 'win' && steps.loro-app-creds.outputs.ready == 'true'
+        if: steps.appserver.outputs.supported == 'true' && steps.loro-app-creds.outputs.ready == 'true'
         continue-on-error: true
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -408,18 +425,13 @@ jobs:
           private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
           owner: loro-dev
           permission-contents: read
-      - name: Configure git credentials for loro-dev repositories
-        if: steps.cached.outputs.id == '0' && matrix.target != 'win'
+      - name: Set up the lody-app-server toolchain
+        id: appserver-toolchain
+        if: steps.appserver.outputs.supported == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
         env:
-          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -n "$LORO_GIT_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
-          fi
-      - name: Set up Rust
-        if: steps.cached.outputs.id == '0' && matrix.target != 'win'
+          TARGET: ${{ matrix.target }}
         shell: bash
         run: |
           set -euo pipefail
@@ -427,22 +439,41 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
-      - name: Install glibc 2.28 Linux Rust toolchain
-        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'linux')
+          if [[ "${TARGET}" == linux* ]]; then
+            python3 -m venv "$RUNNER_TEMP/zig-toolchain"
+            "$RUNNER_TEMP/zig-toolchain/bin/pip" install --require-hashes -r apps/electron/scripts/linux-zig-toolchain.txt
+            echo "$RUNNER_TEMP/zig-toolchain/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Fetch lody-app-server Rust dependencies
+        id: appserver-fetch
+        if: steps.appserver-toolchain.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 15
+        # The loro-dev token reaches git config for this step only, so build scripts in the step
+        # after it cannot read it; that build runs offline.
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/zig-toolchain"
-          "$RUNNER_TEMP/zig-toolchain/bin/pip" install --require-hashes -r apps/electron/scripts/linux-zig-toolchain.txt
-          echo "$RUNNER_TEMP/zig-toolchain/bin" >> "$GITHUB_PATH"
-      - name: Cache Rust dependencies
-        if: steps.cached.outputs.id == '0' && matrix.target != 'win'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: apps/cli-rs
-          key: nightly-app-server-${{ matrix.target }}
+          remove_git_credentials() {
+            while IFS= read -r key; do
+              [ -n "$key" ] && git config --global --unset-all "$key" || true
+            done < <(git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' || true)
+          }
+          trap remove_git_credentials EXIT
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+          fi
+          cargo fetch --locked --manifest-path apps/cli-rs/Cargo.toml
       - name: Build and stage lody-app-server (--features connected)
-        if: steps.cached.outputs.id == '0' && matrix.target != 'win'
+        id: appserver-build
+        if: steps.appserver-fetch.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 45
+        env:
+          CARGO_NET_OFFLINE: 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -450,6 +481,22 @@ jobs:
           node apps/electron/scripts/app-server-packaging.mjs build-stage \
             --target "${{ matrix.target }}" \
             --stage-dir "${LODY_APP_SERVER_STAGE_DIR}"
+      - name: Report the lody-app-server build result
+        if: ${{ !cancelled() && steps.appserver.outputs.supported == 'true' }}
+        env:
+          TARGET: ${{ matrix.target }}
+          TOOLCHAIN: ${{ steps.appserver-toolchain.outcome }}
+          FETCH: ${{ steps.appserver-fetch.outcome }}
+          BUILD: ${{ steps.appserver-build.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$(find "${LODY_APP_SERVER_STAGE_DIR}" -type f -name 'lody-app-server*' -size +0 2>/dev/null)" ]; then
+            echo "lody-app-server staged for ${TARGET}"
+          else
+            rm -rf -- "${LODY_APP_SERVER_STAGE_DIR}"
+            echo "::warning title=lody-app-server not built::${TARGET} ships without lody-app-server and its Lody Rust Engine switch (toolchain: ${TOOLCHAIN}, fetch: ${FETCH}, build: ${BUILD})"
+          fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || startsWith(matrix.target, 'mac'))
         with:

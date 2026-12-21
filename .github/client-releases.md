@@ -200,8 +200,13 @@ verified split `nightly-mac.yml` manifests before committing feeds.
 Nightly macOS and Linux desktop jobs also build and stage `lody-app-server`
 (`--features connected`, stripped) with `apps/electron/scripts/app-server-packaging.mjs`
 so the Lody Rust Engine switch works; `beforePack` copies it beside `lody`, and Stable,
-Next and Windows builds neither build nor package it. These jobs need the same read-only
-loro-dev git credentials as the Stable Rust CLI build.
+Next and Windows builds neither build nor package it. The build must never block a
+Nightly release: its steps continue on error, a platform whose build failed ships
+without the binary (the settings switch then stays hidden) and the run shows a
+`::warning::`, and a candidate commit that predates the script is packaged as before.
+The build has no Rust cache, because Actions caches are readable by pull-request runs
+and the loro-dev git dependencies are private. The loro-dev token is written to git
+config only in the `cargo fetch --locked` step; the build then runs offline.
 
 The Nightly desktop jobs use a 6144 MiB Node heap.
 `.github/scripts/observe-macos-build.sh` reports memory and swap snapshots and
