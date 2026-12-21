@@ -40,12 +40,18 @@ import {
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
-(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
-  true;
+(
+  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
 const machineA = 'machine-a' as MachineId;
 const machineB = 'machine-b' as MachineId;
 
-function makeRole(id: string, name: string, machineId: MachineId, selectable = true): SlashHubRoleItem {
+function makeRole(
+  id: string,
+  name: string,
+  machineId: MachineId,
+  selectable = true
+): SlashHubRoleItem {
   return {
     role: {
       id: id as AgentRoleId,
@@ -243,7 +249,12 @@ describe('slash-hub-items view & gating rules', () => {
       surface: 'new-chat',
       currentMachineId: machineA,
       model,
-      roles: { activeRoleId: null, activeRoleName: null, items: [roleCross, roleSame], onSelectRole: vi.fn() },
+      roles: {
+        activeRoleId: null,
+        activeRoleName: null,
+        items: [roleCross, roleSame],
+        onSelectRole: vi.fn(),
+      },
     };
     const newChatIds = resolveView(newChat, '').items.map((i) => i.id);
     expect(newChatIds[0]).toBe('cat:role');
@@ -252,7 +263,12 @@ describe('slash-hub-items view & gating rules', () => {
       surface: 'session',
       currentMachineId: machineA,
       model,
-      roles: { activeRoleId: null, activeRoleName: null, items: [roleCross, roleSame], onSelectRole: vi.fn() },
+      roles: {
+        activeRoleId: null,
+        activeRoleName: null,
+        items: [roleCross, roleSame],
+        onSelectRole: vi.fn(),
+      },
       sessionActions: {
         isArchived: false,
         getStatusGroup: () => 'focus',
@@ -264,7 +280,9 @@ describe('slash-hub-items view & gating rules', () => {
     expect(sessionIds[0]).toBe('cat:model');
     expect(sessionIds).toContain('cat:session-actions');
     expect(sessionIds).not.toContain('action:session-settle');
-    expect(sessionIds.indexOf('cat:role')).toBeGreaterThan(sessionIds.indexOf('cat:session-actions'));
+    expect(sessionIds.indexOf('cat:role')).toBeGreaterThan(
+      sessionIds.indexOf('cat:session-actions')
+    );
 
     const roleScopeItems = resolveView(session, '', { scope: 'role' }).items;
     expect(roleScopeItems.map((i) => ({ id: i.id, disabled: Boolean(i.disabled) }))).toEqual([
@@ -273,9 +291,22 @@ describe('slash-hub-items view & gating rules', () => {
     ]);
 
     const commands = [{ name: 'compact', description: 'Compact' }];
-    expect(resolveView(session, '', { hasBodyText: false, availableCommands: commands }).items.some((i) => i.id === 'cat:commands')).toBe(true);
-    expect(resolveView(session, '', { hasBodyText: true, availableCommands: commands }).items.some((i) => i.id === 'cat:commands')).toBe(false);
-    expect(resolveView(session, 'compact', { hasBodyText: true, availableCommands: commands }).items.some((i) => i.id === 'command:compact')).toBe(false);
+    expect(
+      resolveView(session, '', { hasBodyText: false, availableCommands: commands }).items.some(
+        (i) => i.id === 'cat:commands'
+      )
+    ).toBe(true);
+    expect(
+      resolveView(session, '', { hasBodyText: true, availableCommands: commands }).items.some(
+        (i) => i.id === 'cat:commands'
+      )
+    ).toBe(false);
+    expect(
+      resolveView(session, 'compact', {
+        hasBodyText: true,
+        availableCommands: commands,
+      }).items.some((i) => i.id === 'command:compact')
+    ).toBe(false);
   });
 
   it('gates active vs archived session actions, evaluates live snooze expiry, and supports English/Chinese/Pinyin root search', () => {
@@ -301,24 +332,46 @@ describe('slash-hub-items view & gating rules', () => {
     };
 
     expect(resolveView(session, '', { scope: 'snooze' }).items[0]?.id).toBe('snooze:cancel');
-    expect(resolveView(session, '', { scope: 'session-actions' }).items.some((i) => i.id === 'action:session-focus')).toBe(true);
+    expect(
+      resolveView(session, '', { scope: 'session-actions' }).items.some(
+        (i) => i.id === 'action:session-focus'
+      )
+    ).toBe(true);
 
     liveStatus = 'focus';
-    expect(resolveView(session, '', { scope: 'snooze' }).items.some((i) => i.id === 'snooze:cancel')).toBe(false);
-    expect(resolveView(session, '', { scope: 'session-actions' }).items.some((i) => i.id === 'action:session-focus')).toBe(false);
+    expect(
+      resolveView(session, '', { scope: 'snooze' }).items.some((i) => i.id === 'snooze:cancel')
+    ).toBe(false);
+    expect(
+      resolveView(session, '', { scope: 'session-actions' }).items.some(
+        (i) => i.id === 'action:session-focus'
+      )
+    ).toBe(false);
 
-    expect(resolveView(session, 'detach').items.some((i) => i.id === 'action:session-detach-parent')).toBe(false);
-    expect(resolveView(session, 'ai-rename').items.find((i) => i.id === 'action:session-ai-rename')).toMatchObject({
+    expect(
+      resolveView(session, 'detach').items.some((i) => i.id === 'action:session-detach-parent')
+    ).toBe(false);
+    expect(
+      resolveView(session, 'ai-rename').items.find((i) => i.id === 'action:session-ai-rename')
+    ).toMatchObject({
       disabled: true,
       description: 'Machine is offline.',
     });
-    expect(resolveView(session, 'auto-delivery').items.find((i) => i.id === 'action:session-auto-delivery')).toMatchObject({
+    expect(
+      resolveView(session, 'auto-delivery').items.find(
+        (i) => i.id === 'action:session-auto-delivery'
+      )
+    ).toMatchObject({
       disabled: true,
       description: 'No open PR.',
     });
 
-    expect(resolveView(session, 'settle').items.some((i) => i.id === 'action:session-settle')).toBe(true);
-    expect(resolveView(session, '稍后').items.some((i) => i.id === 'cat:session-snooze')).toBe(true);
+    expect(resolveView(session, 'settle').items.some((i) => i.id === 'action:session-settle')).toBe(
+      true
+    );
+    expect(resolveView(session, '稍后').items.some((i) => i.id === 'cat:session-snooze')).toBe(
+      true
+    );
     expect(resolveView(session, 'fuzhilujing').items.some((i) => i.id === 'copy:path')).toBe(true);
     expect(resolveView(session, 'jietu').items.some((i) => i.id === 'share:image')).toBe(true);
 
@@ -616,6 +669,8 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     testId = 'hub-input',
     onInputElement,
     onInsertAgentRoleMention,
+    promptShortcutSource,
+    onInsertPreparedPrompt,
   }: {
     initialValue: string;
     controller: SlashHubController;
@@ -624,11 +679,19 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     testId?: string;
     onInputElement?: (el: HTMLTextAreaElement | null) => void;
     onInsertAgentRoleMention?: (item: SlashHubRoleItem, start: number, end: number) => boolean;
+    promptShortcutSource?: import('../src/components/mentions/mention-registry').MentionCategorySources['promptShortcut'];
+    onInsertPreparedPrompt?: (
+      prepared: import('../src/ui/mention/index').PreparedMention,
+      start: number,
+      end: number
+    ) => boolean;
   }) {
     const [value, setValue] = useState(initialValue);
     const [el, setEl] = useState<HTMLTextAreaElement | null>(null);
     const [refObj] = useState(() => ({
-      current: null as null | import('../src/components/mentions/desktop-slash-command-hub').DesktopSlashCommandHubHandle,
+      current: null as
+        | null
+        | import('../src/components/mentions/desktop-slash-command-hub').DesktopSlashCommandHubHandle,
     }));
 
     return (
@@ -654,6 +717,8 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
           availableCommands={availableCommands}
           committedMentionRanges={committedMentionRanges}
           onInsertAgentRoleMention={onInsertAgentRoleMention}
+          promptShortcutSource={promptShortcutSource}
+          onInsertPreparedPrompt={onInsertPreparedPrompt}
         />
       </div>
     );
@@ -673,7 +738,10 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
   };
 
   it('routes global / strictly to the host-selected active composer and never lets a mounted side composer or other document hijack it', async () => {
-    const controller: SlashHubNewChatController = { surface: 'new-chat', currentMachineId: machineA };
+    const controller: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+    };
 
     function Host({ enabled }: { enabled: boolean }) {
       const [primaryEl, setPrimaryEl] = useState<HTMLTextAreaElement | null>(null);
@@ -927,7 +995,9 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
         onSelectRole,
       },
       mcp: {
-        servers: [{ id: 's1' as McpServerId, name: 'Linear', type: 'http', url: 'https://linear.app' }],
+        servers: [
+          { id: 's1' as McpServerId, name: 'Linear', type: 'http', url: 'https://linear.app' },
+        ],
         selectedIds: [],
         onSelectedIdsChange,
       },
@@ -1017,6 +1087,58 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     expect(getInput().value).toBe('/status ');
     await dispatchKey('Backspace');
     expect(getInput().value).toBe('/session-actions ');
+  });
+
+  it('inserts a prepared Prompt with its Agent Role range instead of the bare @token text', async () => {
+    const prepared = {
+      text: 'Ask @Reviewer to check this',
+      mentions: [{ start: 4, end: 13, kind: 'agent_role', value: 'role_reviewer' }],
+    };
+    const inserted: Array<{ prepared: typeof prepared; start: number; end: number }> = [];
+    const promptShortcutSource = {
+      enabled: true,
+      status: 'ready' as const,
+      getCandidates: () => [
+        {
+          value: 'prompt-shortcut:review',
+          label: 'review',
+          insertText: '/review',
+          kind: 'prompt_shortcut' as const,
+          icon: 'prompt_shortcut' as const,
+          title: '/review',
+          onPrepare: async () => prepared,
+        },
+      ],
+    };
+    const controller: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+    };
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            initialValue: '/review',
+            controller,
+            promptShortcutSource,
+            onInsertPreparedPrompt: (next, start, end) => {
+              inserted.push({ prepared: next as typeof prepared, start, end });
+              return true;
+            },
+          }),
+          testI18n
+        )
+      );
+    });
+    const first = getHub()!.querySelector('[data-slash-index="0"]');
+    expect(first?.getAttribute('data-slash-item-id')).toBe('prompt:prompt-shortcut:review');
+    await dispatchKey('Enter');
+    await act(async () => {});
+
+    expect(inserted).toEqual([{ prepared, start: 0, end: '/review'.length }]);
+    // The composer owns the write: the hub must not also paint the plain text.
+    expect(getInput().value).toBe('/review');
   });
 
   it('fuzzy-matches, highlights full org/repo labels, selects on Enter, and guards mid-sentence Enter', async () => {
