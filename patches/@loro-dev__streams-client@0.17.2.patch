@@ -34,7 +34,7 @@ diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,931 @@
+@@ -0,0 +1,898 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -234,9 +234,7 @@ new file mode 100644
 +    network;
 +    settleTimer;
 +    reportedHttp = false;
-+    // A kept socket adopts the new selection on a soft reset, so its failures
-+    // and new writes are judged by the offer it now serves.
-+    proxiedSockets = new Map();
++    proxiedSockets = new Set();
 +    measure;
 +    report;
 +    diagnostic = () => { };
@@ -245,9 +243,7 @@ new file mode 100644
 +        this.report = report;
 +    }
 +    flushDiagnostics = () => { };
-+    // `keep` names routes the offer still allows: their healthy sockets survive
-+    // the selector reset; every other proxied socket closes.
-+    reset(keep = () => false) {
++    reset() {
 +        this.flushDiagnostics();
 +        this.state?.cancel?.abort();
 +        this.state = undefined;
@@ -255,12 +251,9 @@ new file mode 100644
 +        this.settleTimer = undefined;
 +        this.reportedHttp = false;
 +        // Never renew credentials on a socket after the offer is withdrawn.
-+        for (const [socket, { route }] of this.proxiedSockets) {
-+            if (keep(route))
-+                continue;
++        for (const socket of this.proxiedSockets)
 +            socket.close(1000);
-+            this.proxiedSockets.delete(socket);
-+        }
++        this.proxiedSockets.clear();
 +    }
 +    configure(gateway, candidates, expires, shardOrigins = new Set(), trial = localTrial) {
 +        if (trial) {
@@ -292,27 +285,20 @@ new file mode 100644
 +            this.reset();
 +            return;
 +        }
-+        let previous;
 +        if (this.state &&
 +            (this.state.direct !== direct ||
++                this.state.tokyo !== offersTokyo ||
++                this.state.three !== three ||
 +                this.state.expires <= Date.now() ||
 +                expires <= Date.now()))
 +            this.reset();
-+        else if (this.state &&
-+            (this.state.tokyo !== offersTokyo || this.state.three !== three)) {
-+            // A changed offer restarts the race but keeps sockets on routes it still
-+            // allows. They keep their scope, so writes sent from now on are still
-+            // observed; receipts of earlier writes stay with the old quality.
-+            previous = this.state;
-+            this.reset((route) => (route === 'gcp' ? three : offersTokyo));
-+        }
 +        if (expires <= Date.now())
 +            return;
 +        if (!this.state) {
 +            this.state = {
 +                direct,
 +                expires,
-+                scope: previous?.scope ?? Symbol(),
++                scope: Symbol(),
 +                origins: new Set(),
 +                samples: [],
 +                quality: new StreamsQuality(),
@@ -322,9 +308,6 @@ new file mode 100644
 +                next: 0,
 +            };
 +        }
-+        if (previous)
-+            for (const { adopt } of this.proxiedSockets.values())
-+                adopt(previous, this.state);
 +        this.state.origins = new Set([direct, ...shardOrigins].filter((origin) => /^https:\/\/[a-z0-9.-]+\.loro\.dev$/u.test(origin)));
 +        this.state.expires = expires;
 +        return this.refresh();
@@ -716,47 +699,31 @@ new file mode 100644
 +        try {
 +            const socket = factory(proxied ? target.href : url, init);
 +            if (state) {
++                if (proxied)
++                    this.proxiedSockets.add(socket);
 +                // The SDK can signal a timeout, then the browser sends error + close.
 +                // Count one transport failure for the entire socket.
 +                let ended = false;
 +                const transport = this.network?.transport;
 +                let owner = state;
-+                if (proxied)
-+                    this.proxiedSockets.set(socket, {
-+                        route,
-+                        // Only a socket of the replaced selection's network moves on; one
-+                        // left from an earlier network stays isolated.
-+                        adopt: (previous, next) => {
-+                            if (owner.scope === previous.scope &&
-+                                owner.quality === previous.quality)
-+                                owner = next;
-+                        },
-+                    });
 +                const end = (signal) => {
 +                    if (ended)
 +                        return;
 +                    ended = true;
-+                    // A race or failure replaces the selection but keeps its scope and
-+                    // quality; a new network or account does not. Judge by the live one.
-+                    const current = this.state;
-+                    const live = current?.scope === owner.scope && current.quality === owner.quality
-+                        ? current
-+                        : owner;
-+                    if (live.three)
-+                        this.observe(live, route, signal);
-+                    else if (live.selected === route)
-+                        this.fail(live);
++                    if (state.three)
++                        this.observe(owner, route, signal);
++                    else if (state.selected === route)
++                        this.fail(state);
 +                };
-+                {
++                if (state.three) {
 +                    const measured = socket;
 +                    measured.lodySyncSample = end;
 +                    // A retained socket may outlive a foreground transition. Capture
 +                    // each write's generation at send, not at open or ACK delivery.
-+                    // Only the three-route mode observes writes.
 +                    measured.lodyWriteObserver = () => {
 +                        const sent = this.state;
 +                        if (ended ||
-+                            !sent?.three ||
++                            !sent ||
 +                            sent.scope !== state.scope ||
 +                            !this.canProbe() ||
 +                            transport !== this.network?.transport ||
