@@ -10,8 +10,8 @@ use lody_app::ApplicationService;
 #[cfg(feature = "connected")]
 use lody_entry::{AuthCredentialSource, resolve_auth_credential_source};
 use lody_entry::{
-    DaemonHostConfig, DispatchPlan, LocalDaemonOptions, McpRequestContext, OneShotAction,
-    execute_offline_oneshot_with_data_dir, format_restore_machine_id_error,
+    DaemonHostConfig, DaemonStart, DispatchPlan, LocalDaemonOptions, McpRequestContext,
+    OneShotAction, execute_offline_oneshot_with_data_dir, format_restore_machine_id_error,
     format_restore_machine_id_output, parse_cli_args, probe_live_daemon,
     run_daemon_runner_foreground, run_mcp_stdio_bridge, serve_local_daemon_with_options,
     start_daemon_detached, stop_running_daemon, try_execute_via_live_daemon,
@@ -25,7 +25,7 @@ use lody_ports::{
 };
 use lody_runtime::{DaemonRuntime, SystemClock, SystemIdGenerator};
 use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -684,6 +684,48 @@ fn compose_runtime(
     Ok(((*runtime).clone(), engine_hub))
 }
 
+/// Starts the background daemon the way `lody daemon start` does: unless the caller supplied a
+/// credential or skipped the check, a stored cloud credential is validated first so a rejected
+/// login surfaces as a start failure instead of a daemon that cannot connect.
+fn start_background_daemon(
+    host_env: &HostEnv,
+    data_dir: &Path,
+    clock: &dyn ClockPort,
+    skip_auth_check: bool,
+    credential_supplied: bool,
+) -> Result<(), String> {
+    #[cfg(feature = "connected")]
+    if !skip_auth_check && !credential_supplied {
+        run_daemon_start_preflight(host_env)?;
+    }
+    #[cfg(not(feature = "connected"))]
+    let _ = (host_env, skip_auth_check, credential_supplied);
+    start_daemon_detached(data_dir, clock)
+}
+
+/// The `lody pair --start` tail: start the daemon for the workspace a pairing just recorded,
+/// exactly as `lody daemon start --paired-workspace <reference>` would.
+fn start_paired_daemon(
+    host_env: &HostEnv,
+    data_dir: &Path,
+    clock: &dyn ClockPort,
+    reference: Option<&str>,
+) -> DaemonStart {
+    let Some(reference) = reference else {
+        return DaemonStart::Failed(
+            "the pairing receipt has no workspace reference; start it with `lody daemon start --paired-workspace <account/workspace>`"
+                .to_string(),
+        );
+    };
+    if let Err(err) = lody_entry::resolve_paired_workspace(data_dir, reference) {
+        return DaemonStart::Failed(err.message);
+    }
+    match start_background_daemon(host_env, data_dir, clock, false, false) {
+        Ok(()) => DaemonStart::Started,
+        Err(message) => DaemonStart::Failed(message),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (cli_log_level, cli_args) = match doctor::extract_global_log_level(&args) {
@@ -924,15 +966,13 @@ fn main() -> ExitCode {
             auth: _auth,
             ..
         } => {
-            #[cfg(feature = "connected")]
-            if !_skip_auth_check
-                && _auth.is_none()
-                && let Err(msg) = run_daemon_start_preflight(&host_env)
-            {
-                eprintln!("{msg}");
-                return ExitCode::FAILURE;
-            }
-            match start_daemon_detached(&effective_data_dir, clock.as_ref()) {
+            match start_background_daemon(
+                &host_env,
+                &effective_data_dir,
+                clock.as_ref(),
+                _skip_auth_check,
+                _auth.is_some(),
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("{err}");
@@ -1340,16 +1380,52 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match execute_offline_oneshot_with_data_dir(&runtime, Some(&effective_data_dir), action)
-            {
-                Ok(out) => {
-                    println!("{out}");
-                    ExitCode::SUCCESS
+            match action {
+                OneShotAction::Pair(args) if args.start_requested() => {
+                    let outcome = args.execute_outcome(&runtime);
+                    // The one-shot runtime holds the storage lease the daemon must take over.
+                    drop(runtime);
+                    match outcome {
+                        Ok(outcome) => {
+                            let daemon = start_paired_daemon(
+                                &host_env,
+                                &effective_data_dir,
+                                clock.as_ref(),
+                                outcome.reference(),
+                            );
+                            println!("{}", outcome.render(&daemon));
+                            match daemon {
+                                DaemonStart::Failed(message) => {
+                                    eprintln!(
+                                        "Pairing succeeded, but the daemon did not start: {message}"
+                                    );
+                                    ExitCode::FAILURE
+                                }
+                                DaemonStart::Started | DaemonStart::NotRequested => {
+                                    ExitCode::SUCCESS
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("{err}");
+                            ExitCode::FAILURE
+                        }
+                    }
                 }
-                Err(err) => {
-                    eprintln!("{err}");
-                    ExitCode::FAILURE
-                }
+                action => match execute_offline_oneshot_with_data_dir(
+                    &runtime,
+                    Some(&effective_data_dir),
+                    action,
+                ) {
+                    Ok(out) => {
+                        println!("{out}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::FAILURE
+                    }
+                },
             }
         }
     }

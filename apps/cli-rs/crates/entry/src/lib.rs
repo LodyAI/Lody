@@ -68,8 +68,9 @@ pub use mcp_http::{
     start_mcp_http_server_with_registry, timing_safe_token_equal,
 };
 pub use pair_cli::{
-    PairArgs, PairConfirmationView, PairTerminalPrinter, PairedWorkspace, PairingLocationView,
-    list_paired_workspaces, resolve_paired_workspace, should_use_pairing_color,
+    DaemonStart, PairArgs, PairConfirmationView, PairOutcome, PairTerminalPrinter, PairedWorkspace,
+    PairingLocationView, list_paired_workspaces, resolve_paired_workspace,
+    should_use_pairing_color,
 };
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
