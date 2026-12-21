@@ -1021,36 +1021,30 @@ impl DataPlaneBroadcaster {
                     res.server_version.clone(),
                 );
                 if let Some(delta) = res.payload {
-                    let mut upd_envelope = Map::new();
-                    upd_envelope.insert("type".to_string(), json!("update"));
-                    upd_envelope.insert(
-                        "protocolVersion".to_string(),
-                        json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                    let upd_envelope = build_data_plane_envelope(
+                        "update",
+                        workspace_id,
+                        &sub.peer_id,
+                        &room_val,
+                        None,
+                        res.server_version.as_deref(),
                     );
-                    upd_envelope.insert("workspaceId".to_string(), json!(workspace_id));
-                    upd_envelope.insert("peerId".to_string(), json!(sub.peer_id));
-                    upd_envelope.insert("room".to_string(), room_val.clone());
-                    if let Some(sv) = &res.server_version {
-                        upd_envelope.insert("serverVersion".to_string(), json!(sv));
-                    }
                     let payload_budget = compute_payload_budget(&self.hub.limits, &upd_envelope);
                     match encode_delta_payloads(&self.hub, delta, payload_budget) {
                         Ok(payloads) => {
                             for (idx, pl) in payloads.into_iter().enumerate() {
-                                let mut upd = Map::new();
-                                upd.insert("type".to_string(), json!("update"));
-                                upd.insert(
-                                    "protocolVersion".to_string(),
-                                    json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                                let mut upd = build_data_plane_envelope(
+                                    "update",
+                                    workspace_id,
+                                    &sub.peer_id,
+                                    &room_val,
+                                    None,
+                                    if idx == 0 {
+                                        res.server_version.as_deref()
+                                    } else {
+                                        None
+                                    },
                                 );
-                                upd.insert("workspaceId".to_string(), json!(workspace_id));
-                                upd.insert("peerId".to_string(), json!(sub.peer_id));
-                                upd.insert("room".to_string(), room_val.clone());
-                                if idx == 0
-                                    && let Some(sv) = &res.server_version
-                                {
-                                    upd.insert("serverVersion".to_string(), json!(sv));
-                                }
                                 upd.insert("payload".to_string(), pl);
                                 match send_json_with_class(
                                     &sub.tx,
@@ -1512,6 +1506,35 @@ pub(crate) fn ensure_local_identity_and_catalog(
 
 const DATA_PLANE_PAYLOAD_WRAPPER_OVERHEAD_BYTES: usize = 256;
 
+fn build_data_plane_envelope(
+    msg_type: &str,
+    workspace_id: &str,
+    peer_id: &str,
+    room_val: &Value,
+    request_id: Option<&str>,
+    server_version: Option<&str>,
+) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("type".to_string(), Value::String(msg_type.to_string()));
+    map.insert(
+        "protocolVersion".to_string(),
+        Value::from(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+    );
+    map.insert(
+        "workspaceId".to_string(),
+        Value::String(workspace_id.to_string()),
+    );
+    map.insert("peerId".to_string(), Value::String(peer_id.to_string()));
+    if let Some(rid) = request_id {
+        map.insert("requestId".to_string(), Value::String(rid.to_string()));
+    }
+    map.insert("room".to_string(), room_val.clone());
+    if let Some(sv) = server_version {
+        map.insert("serverVersion".to_string(), Value::String(sv.to_string()));
+    }
+    map
+}
+
 fn compute_payload_budget(limits: &DataPlaneLimits, envelope: &Map<String, Value>) -> usize {
     let Ok(serialized) = serde_json::to_string(&Value::Object(envelope.clone())) else {
         return 0;
@@ -1550,14 +1573,15 @@ fn chunk_flock_bundle(bundle: &Value, max_bytes: usize) -> Option<Vec<Value>> {
         return Some(vec![bundle.clone()]);
     }
     let obj = bundle.as_object()?;
-    let version = obj.get("version").cloned().unwrap_or_else(|| json!(0));
+    let version = obj
+        .get("version")
+        .cloned()
+        .unwrap_or_else(|| Value::from(0));
     let entries = obj.get("entries")?.as_object()?;
-    let base_bytes = serde_json::to_string(&json!({
-        "version": version,
-        "entries": {},
-    }))
-    .ok()?
-    .len();
+    let mut base_obj = Map::new();
+    base_obj.insert("version".to_string(), version.clone());
+    base_obj.insert("entries".to_string(), Value::Object(Map::new()));
+    let base_bytes = serde_json::to_string(&Value::Object(base_obj)).ok()?.len();
     if base_bytes > max_bytes {
         return None;
     }
@@ -1819,19 +1843,14 @@ async fn handle_client_line(
             match export_res {
                 Ok(Ok(sync_res)) => {
                     let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
-                    let mut joined = Map::new();
-                    joined.insert("type".to_string(), json!("joined"));
-                    joined.insert(
-                        "protocolVersion".to_string(),
-                        json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                    let mut joined = build_data_plane_envelope(
+                        "joined",
+                        workspace_id,
+                        peer_id,
+                        &room_val,
+                        Some(request_id),
+                        sync_res.server_version.as_deref(),
                     );
-                    joined.insert("workspaceId".to_string(), json!(workspace_id));
-                    joined.insert("peerId".to_string(), json!(peer_id));
-                    joined.insert("requestId".to_string(), json!(request_id));
-                    joined.insert("room".to_string(), room_val.clone());
-                    if let Some(sv) = &sync_res.server_version {
-                        joined.insert("serverVersion".to_string(), json!(sv));
-                    }
                     let bare_joined_too_large =
                         serde_json::to_string(&Value::Object(joined.clone()))
                             .map(|s| s.len() + 1 > hub.limits.max_frame_bytes)
@@ -1858,22 +1877,18 @@ async fn handle_client_line(
                         return;
                     }
                     let is_doc_room = matches!(room, DataPlaneRoom::Doc { .. });
-                    let mut upd_envelope = Map::new();
-                    upd_envelope.insert("type".to_string(), json!("update"));
-                    upd_envelope.insert(
-                        "protocolVersion".to_string(),
-                        json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                    let upd_envelope = build_data_plane_envelope(
+                        "update",
+                        workspace_id,
+                        peer_id,
+                        &room_val,
+                        if is_doc_room { None } else { Some(request_id) },
+                        if is_doc_room {
+                            sync_res.server_version.as_deref()
+                        } else {
+                            None
+                        },
                     );
-                    upd_envelope.insert("workspaceId".to_string(), json!(workspace_id));
-                    upd_envelope.insert("peerId".to_string(), json!(peer_id));
-                    upd_envelope.insert("room".to_string(), room_val.clone());
-                    if is_doc_room {
-                        if let Some(sv) = &sync_res.server_version {
-                            upd_envelope.insert("serverVersion".to_string(), json!(sv));
-                        }
-                    } else {
-                        upd_envelope.insert("requestId".to_string(), json!(request_id));
-                    }
                     let joined_payload_budget = compute_payload_budget(&hub.limits, &joined);
                     let update_payload_budget = compute_payload_budget(&hub.limits, &upd_envelope);
                     let payloads = match sync_res.payload {
@@ -1916,7 +1931,7 @@ async fn handle_client_line(
                         joined.insert("payload".to_string(), payloads[0].clone());
                     } else if !payloads.is_empty() {
                         if !is_doc_room {
-                            joined.insert("catchUpChunks".to_string(), json!(payloads.len()));
+                            joined.insert("catchUpChunks".to_string(), Value::from(payloads.len()));
                             let joined_too_large =
                                 serde_json::to_string(&Value::Object(joined.clone()))
                                     .map(|s| s.len() + 1 > hub.limits.max_frame_bytes)
@@ -1961,24 +1976,18 @@ async fn handle_client_line(
                     }
                     let last_extra_idx = extra_updates.len().saturating_sub(1);
                     for (idx, extra) in extra_updates.into_iter().enumerate() {
-                        let mut upd = Map::new();
-                        upd.insert("type".to_string(), json!("update"));
-                        upd.insert(
-                            "protocolVersion".to_string(),
-                            json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                        let mut upd = build_data_plane_envelope(
+                            "update",
+                            workspace_id,
+                            peer_id,
+                            &room_val,
+                            if is_doc_room { None } else { Some(request_id) },
+                            if is_doc_room && idx == last_extra_idx {
+                                sync_res.server_version.as_deref()
+                            } else {
+                                None
+                            },
                         );
-                        upd.insert("workspaceId".to_string(), json!(workspace_id));
-                        upd.insert("peerId".to_string(), json!(peer_id));
-                        upd.insert("room".to_string(), room_val.clone());
-                        if is_doc_room {
-                            if idx == last_extra_idx
-                                && let Some(sv) = &sync_res.server_version
-                            {
-                                upd.insert("serverVersion".to_string(), json!(sv));
-                            }
-                        } else {
-                            upd.insert("requestId".to_string(), json!(request_id));
-                        }
                         upd.insert("payload".to_string(), extra);
                         match send_json_with_class(
                             tx,
@@ -2359,36 +2368,30 @@ async fn handle_client_line(
                         res.server_version.clone(),
                     );
                     if let Some(delta) = res.payload {
-                        let mut upd_envelope = Map::new();
-                        upd_envelope.insert("type".to_string(), json!("update"));
-                        upd_envelope.insert(
-                            "protocolVersion".to_string(),
-                            json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                        let upd_envelope = build_data_plane_envelope(
+                            "update",
+                            workspace_id,
+                            &sub.peer_id,
+                            &room_val,
+                            None,
+                            res.server_version.as_deref(),
                         );
-                        upd_envelope.insert("workspaceId".to_string(), json!(workspace_id));
-                        upd_envelope.insert("peerId".to_string(), json!(sub.peer_id));
-                        upd_envelope.insert("room".to_string(), room_val.clone());
-                        if let Some(sv) = &res.server_version {
-                            upd_envelope.insert("serverVersion".to_string(), json!(sv));
-                        }
                         let payload_budget = compute_payload_budget(&hub.limits, &upd_envelope);
                         match encode_delta_payloads(hub, delta, payload_budget) {
                             Ok(payloads) => {
                                 for (idx, pl) in payloads.into_iter().enumerate() {
-                                    let mut upd = Map::new();
-                                    upd.insert("type".to_string(), json!("update"));
-                                    upd.insert(
-                                        "protocolVersion".to_string(),
-                                        json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                                    let mut upd = build_data_plane_envelope(
+                                        "update",
+                                        workspace_id,
+                                        &sub.peer_id,
+                                        &room_val,
+                                        None,
+                                        if idx == 0 {
+                                            res.server_version.as_deref()
+                                        } else {
+                                            None
+                                        },
                                     );
-                                    upd.insert("workspaceId".to_string(), json!(workspace_id));
-                                    upd.insert("peerId".to_string(), json!(sub.peer_id));
-                                    upd.insert("room".to_string(), room_val.clone());
-                                    if idx == 0
-                                        && let Some(sv) = &res.server_version
-                                    {
-                                        upd.insert("serverVersion".to_string(), json!(sv));
-                                    }
                                     upd.insert("payload".to_string(), pl);
                                     match send_json_with_class(
                                         &sub.tx,
