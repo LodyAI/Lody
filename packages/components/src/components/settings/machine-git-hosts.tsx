@@ -825,18 +825,27 @@ function GitHostEditorDialog({
         // The user left while the machine was waking; tell them how it ended.
         if (res.ok) {
           toast.success(
-            t('settings.gitHosts.savedHost', 'Saved {{host}} on {{machine}}.', {
-              host,
+            t('settings.gitHosts.savedOnMachine', 'Saved on {{machine}}.', {
               machine: machineName,
-            })
+            }),
+            { description: host }
           );
         } else {
           toast.error(
-            t('settings.gitHosts.saveHostFailed', 'Could not save {{host}} on {{machine}}.', {
-              host,
+            t('settings.gitHosts.saveOnMachineFailed', 'Could not save on {{machine}}.', {
               machine: machineName,
             }),
-            { description: res.error }
+            {
+              description: res.error ? (
+                <>
+                  {host}
+                  <br />
+                  {res.error}
+                </>
+              ) : (
+                host
+              ),
+            }
           );
         }
         return;
