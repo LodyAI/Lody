@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import {
+  SorbetCredentialsResultSchema,
   SorbetHostSettingsSchema,
   SorbetProvidersResultSchema,
 } from '@lody/shared/local-machine-rpc';
@@ -190,14 +191,16 @@ describe('daemon Sorbet credentials', () => {
     expect(second.close).toHaveBeenCalledOnce();
   });
 
-  it('lists the persisted custom Providers through Control', async () => {
+  it('lists the persisted custom Providers through Control and strips internal Sorbet metadata', async () => {
     const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
     const document = { getAgentConfigForMachineLaunch: async () => config as never };
     const provider = {
       name: 'Example',
       protocol: 'openai-completions' as const,
       baseUrl: 'https://example.com/v1',
-      models: [],
+      models: [{ id: 'm-1', name: 'Model 1', reasoning: true, contextWindow: 200_000 }],
+      catalogRefs: ['example'],
+      modelsSource: 'configured' as const,
     };
     const list = control({
       providers: {
@@ -211,8 +214,103 @@ describe('daemon Sorbet credentials', () => {
     openSorbetControl.mockResolvedValueOnce(list);
     const handler = createSorbetCredentialsHandler(document, machine);
 
-    expect(await handler.listProviders(id)).toEqual([{ ...provider, id: 'custom' }]);
+    const providers = await handler.listProviders(id);
+    expect(SorbetProvidersResultSchema.parse({ type: 'sorbet/providers-list', providers })).toEqual(
+      {
+        type: 'sorbet/providers-list',
+        providers: [
+          {
+            id: 'custom',
+            name: 'Example',
+            protocol: 'openai-completions',
+            baseUrl: 'https://example.com/v1',
+            models: [{ id: 'm-1', name: 'Model 1' }],
+          },
+        ],
+      }
+    );
     expect(list.providers.listCustom).toHaveBeenCalledWith({ signal: undefined });
+  });
+
+  it('strips unexpected metadata from credentials, auth catalog, models, and host settings', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: async () => config as never };
+    const instance = control({
+      credentials: {
+        list: vi.fn(async () => [{ providerId: 'anthropic', type: 'oauth', extra: 'ignore' }]),
+        logout: vi.fn(async () => {}),
+      },
+      authentication: {
+        methods: vi.fn(async () => [
+          {
+            providerId: 'anthropic',
+            providerName: 'Anthropic',
+            type: 'oauth',
+            name: 'Claude subscription',
+            extraField: true,
+          },
+        ]),
+      },
+      providers: {
+        listCustom: vi.fn(async () => []),
+        availableModels: vi.fn(async () => [
+          {
+            selector: 'anthropic/claude',
+            providerId: 'anthropic',
+            modelId: 'claude',
+            displayName: 'Claude',
+            contextWindow: 200_000,
+          },
+        ]),
+      },
+      hostSettings: {
+        get: vi.fn(async () => ({
+          sandboxMode: 'workspace-write',
+          futureSetting: { enabled: true },
+        })),
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+    const handler = createSorbetCredentialsHandler(document, machine);
+
+    expect(
+      SorbetCredentialsResultSchema.parse({
+        type: 'sorbet/credentials-list',
+        ...(await handler.listWithCatalog(id)),
+      })
+    ).toEqual({
+      type: 'sorbet/credentials-list',
+      credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+      authenticationMethods: [
+        {
+          id: 'sorbet:anthropic:oauth',
+          providerId: 'anthropic',
+          providerName: 'Anthropic',
+          type: 'oauth',
+          name: 'Claude subscription',
+          isCustom: false,
+        },
+      ],
+    });
+    expect(
+      SorbetProvidersResultSchema.parse({
+        type: 'sorbet/models-list',
+        models: await handler.listModels(id),
+      })
+    ).toEqual({
+      type: 'sorbet/models-list',
+      models: [
+        {
+          selector: 'anthropic/claude',
+          providerId: 'anthropic',
+          modelId: 'claude',
+          displayName: 'Claude',
+        },
+      ],
+    });
+    expect(SorbetHostSettingsSchema.parse(await handler.getHostSettings(false))).toEqual({
+      sandboxMode: 'workspace-write',
+    });
   });
 
   it('edits an endpoint over its stored definition, keeping what Sorbet discovered', async () => {
@@ -424,6 +522,7 @@ describe('daemon Sorbet credentials', () => {
       })
     ).toEqual({
       sandboxMode: 'disabled',
+      harnessFeedback: { enabled: false },
       tools: { edit: { mode: 'anchored' } },
     });
   });
@@ -494,12 +593,14 @@ describe('daemon Sorbet credentials', () => {
     ).toEqual({
       locale: 'zh',
       sandboxMode: 'disabled',
+      harnessFeedback: { enabled: false },
     });
 
     expect(
       await handler.updateHostSettings({ locale: null }, undefined, { includeLocale: true })
     ).toEqual({
       sandboxMode: 'disabled',
+      harnessFeedback: { enabled: false },
     });
     expect('locale' in patches[1]).toBe(true);
     expect(patches[1].locale).toBeUndefined();
