@@ -809,6 +809,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
               logger: this.logger,
             });
             let directories: string[] = [];
+            const unavailable: string[] = [];
             await owner.updateProjectRun(ownerId, async (snapshot) => {
               await config.authorizeExecutionInputs?.({ projectRun: snapshot });
               const roots = await resolveProjectFileRoots(
@@ -816,12 +817,16 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
                 snapshot,
                 this.machineId,
                 (id) => this.resolveLocalProjectRootPath(id),
-                undefined,
+                // A resume continues without a directory Member that is no longer available.
+                config.resume
+                  ? (id, error) => unavailable.push(`${id}: ${formatErrorMessage(error)}`)
+                  : undefined,
                 false
               );
               for (const [id, member] of Object.entries(snapshot.members)) {
                 if (member.access !== 'additional' && member.access !== 'link') continue;
-                const target = roots.find((root) => root.id === `member:${id}`)!;
+                const target = roots.find((root) => root.id === `member:${id}`);
+                if (!target) continue;
                 if (member.placement.kind !== 'root') throw new Error('Invalid directory member');
                 // A sibling tab's link stays; the snapshot says what exists.
                 const linked = await reconcileProjectMemberLink(
@@ -836,6 +841,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
               directories = supported ? roots.slice(1).map((root) => root.absolutePath) : [];
               return snapshot;
             });
+            if (unavailable.length)
+              this.emit('onAgentWarning', sessionId, {
+                source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
+                message: `Project group directories are unavailable: ${unavailable.join('; ')}`,
+              });
             return directories;
           }
         : undefined,
@@ -844,6 +854,19 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         : localProjectId
           ? async () => {
               const originProjectPath = await this.resolveLocalProjectRootPath(localProjectId);
+              if (
+                config.resume &&
+                !(
+                  originProjectPath &&
+                  fs.statSync(originProjectPath, { throwIfNoEntry: false })?.isDirectory()
+                )
+              ) {
+                // The optional identity is omitted; the native thread keeps the one it recorded.
+                this.logger.debug(
+                  `[${sessionId}] Resuming without worktree project identity: local project ${localProjectId} is unavailable`
+                );
+                return undefined;
+              }
               if (!originProjectPath) throw new Error(`Local project not found: ${localProjectId}`);
               return { version: 1, originProjectPath };
             }
@@ -2247,12 +2270,16 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     let failure: unknown;
     try {
       const prepared = await this.prepareSessionWorkdirStrict(config, credentials, signal);
-      if (
+      if (!prepared.workdir && config.project?.kind === 'local' && !config.projectRun)
+        failure = new Error(
+          `Local project not found in workspace: ${config.project.localProjectId}`
+        );
+      else if (
         !prepared.workdir ||
         fs.statSync(prepared.workdir, { throwIfNoEntry: false })?.isDirectory()
       )
         return prepared;
-      failure = new Error(`Working directory no longer exists: ${prepared.workdir}`);
+      else failure = new Error(`Working directory no longer exists: ${prepared.workdir}`);
     } catch (error) {
       if (authorizationFailures.has(error) || !this.isDegradableResumeFailure(error, signal))
         throw error;

@@ -578,8 +578,12 @@ agent warning and continues in a directory the conversation verifiably owned: it
 group or worktree directory only while it still resolves to exactly its managed path under
 `<data dir>/repos`, and the user's project folder only for a conversation that worked there
 directly, never for a worktree conversation. Otherwise it uses the Session's default
-directory. Credential preparation tolerates the same unresolved Project group members on a
-resume and enrolls managed credentials. Group observation skips a member directory whose Git
+directory. A local project no longer registered on this machine reaches the same path instead
+of halting the turn. Credential preparation tolerates the same unresolved Project group members
+on a resume and enrolls managed credentials, ACP initialization skips (with the same warning)
+a Project group directory Member that is unavailable, and the optional `worktreeProject`
+identity is omitted when the local project folder is gone, so the native thread keeps the
+identity it recorded. Group observation skips a member directory whose Git
 top level is not that directory, so an unmaterialized member never records its parent's
 branch. Authorization failures, cancellation and temporary OS errors still fail the start,
 and a new Session still fails on any preparation error.

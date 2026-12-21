@@ -826,6 +826,123 @@ describe('SessionManager ACP project identity', () => {
   );
 });
 
+describe('SessionManager resume with unavailable project directories', () => {
+  let tempHome: string;
+
+  beforeEach(() => {
+    tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-resume-acp-'));
+    useTestDataDirectory(tempHome);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  const buildCallbacks = (manager: SessionManager, config: SessionConfig, workdir: string) =>
+    (
+      manager as unknown as {
+        buildCreateAgentConfig(
+          session: Session,
+          config: SessionConfig,
+          launch: { command: string; args: string[] }
+        ): import('./session-manager').CreateAgentConfig;
+      }
+    ).buildCreateAgentConfig(new Session(config, createLogger(), workdir), config, {
+      command: 'agent',
+      args: [],
+    });
+
+  it('omits the project identity of a resumed local project whose folder moved', async () => {
+    const manager = new SessionManager(
+      createLogger(),
+      'test-token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const localProjectId = 'local-project' as LocalProjectId;
+    vi.spyOn(manager, 'resolveLocalProjectRootPath').mockResolvedValue(
+      path.join(tempHome, 'moved-away')
+    );
+    const config = createSessionConfig({
+      sessionId: 'resume-identity' as SessionId,
+      project: { kind: 'local', localProjectId, useWorktree: true },
+      resume: true,
+    });
+
+    expect(await buildCallbacks(manager, config, tempHome).resolveWorktreeProject?.()).toBe(
+      undefined
+    );
+  });
+
+  it('continues without a Project group directory member that moved away', async () => {
+    const projectRun = {
+      id: '12345678-1234-4234-8234-123456789012' as never,
+      name: 'Group',
+      root: 'project-group-12345678-1234-4234-8234-123456789012',
+      members: {
+        ['web' as keyof NonNullable<SessionConfig['projectRun']>['members']]: {
+          o: 0,
+          src: { kind: 'github' as const, repoFullName: 'example/web' },
+          placement: { kind: 'root' as const, dir: 'web' },
+          path: 'web',
+          base: 'main',
+        },
+        ['notes' as keyof NonNullable<SessionConfig['projectRun']>['members']]: {
+          o: 1,
+          access: 'additional' as const,
+          src: {
+            kind: 'local' as const,
+            machineId: 'machine-1' as MachineId,
+            localProjectId: 'notes' as LocalProjectId,
+          },
+          placement: { kind: 'root' as const, dir: 'notes' },
+          path: 'notes',
+          base: 'HEAD',
+        },
+      },
+    } satisfies NonNullable<SessionConfig['projectRun']>;
+    const workspaceDocument = createWorkspaceDocument(new Map());
+    vi.spyOn(workspaceDocument, 'getOrCreateSessionDoc').mockResolvedValue({
+      getMetaState: async () => ({ projectRun }),
+      setProjectRun: async () => {},
+    } as never);
+    const manager = new SessionManager(
+      createLogger(),
+      'test-token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      workspaceDocument,
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    vi.spyOn(manager, 'resolveLocalProjectRootPath').mockResolvedValue(
+      path.join(tempHome, 'notes-moved-away')
+    );
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+    const config = (resume: boolean) =>
+      createSessionConfig({ sessionId: 'resume-directories' as SessionId, projectRun, resume });
+
+    await expect(
+      buildCallbacks(manager, config(false), tempHome).resolveAdditionalDirectories?.(true)
+    ).rejects.toThrow();
+    expect(
+      await buildCallbacks(manager, config(true), tempHome).resolveAdditionalDirectories?.(true)
+    ).toEqual([]);
+    expect(warnings).toEqual([
+      expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+  });
+});
+
 describe('SessionManager Codex provider binding', () => {
   it('requires the live provider before restoring a ready managed profile', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'lody-codex-launch-binding-'));
@@ -1693,6 +1810,41 @@ describe('SessionManager worktree setup', () => {
 
     expect(warnings).toEqual([
       expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+    expect(resumed.getWorkdir()).toBe(getDefaultSessionWorkdir(sessionId));
+  });
+
+  it('resumes with a warning when its local project is no longer registered', async () => {
+    const sessionId = 'resume-unregistered' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
+    // The execution service found no registration, so no project directory is given.
+    const resumed = await createSessionInner(
+      manager,
+      createSessionConfig({
+        sessionId,
+        resume: true,
+        project: { kind: 'local', localProjectId: 'removed-project' as LocalProjectId },
+      })
+    );
+
+    expect(warnings).toEqual([
+      {
+        source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
+        message: 'Local project not found in workspace: removed-project',
+      },
     ]);
     expect(resumed.getWorkdir()).toBe(getDefaultSessionWorkdir(sessionId));
   });
