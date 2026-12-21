@@ -951,14 +951,26 @@ describe('MessageHandler ACP batching', () => {
 
   const wireIntermediateConfigSwitch = (h: Awaited<ReturnType<typeof createRecoveryHarness>>) => {
     const observed = vi.fn(
-      async (_machine: string, _agent: string, _version: string, _options: unknown) => true
+      async (
+        _machine: string,
+        _agent: string,
+        _version: string,
+        _options: unknown,
+        _guard?: unknown
+      ) => true
     );
+    const frozenLaunch = {
+      agentCliType: 'builtin' as const,
+      agentType: 'antigravity',
+      env: { FROZEN_PROVIDER_LAUNCH: 'first' },
+    };
     Object.assign(h.workspaceDocument, {
       getAcpCapabilities: async () => ({ sourceVersion: 'v-test' }),
       recordObservedAcpModelConfigOptions: observed,
     });
     Object.assign(h.originalSession, {
       getAgentIdentity: () => ({ agentConfigId: 'agent-cfg-1' }),
+      getProviderLaunchConfig: () => frozenLaunch,
     });
 
     let liveOptions = buildConfigOptions('default', 'high');
@@ -999,7 +1011,8 @@ describe('MessageHandler ACP batching', () => {
             id,
             ...(id === 'thought_level' ? { currentValue: level } : {}),
           })
-        )
+        ),
+        { expectedLaunchConfig: frozenLaunch }
       );
   };
 

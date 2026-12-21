@@ -452,6 +452,9 @@ pub struct AcpSpawnSpec {
     pub resume_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_config: Option<AcpSessionStartupConfig>,
+    /// Canonical launch source version; protocol negotiation keeps its own hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_version: Option<String>,
 }
 
 impl std::fmt::Debug for McpHttpHeader {

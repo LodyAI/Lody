@@ -60,7 +60,10 @@ fn has_catalog(entry: &Value) -> bool {
     })
 }
 
-pub(crate) fn get_acp_capability_degradation_reason(entry: &Value) -> Option<&'static str> {
+fn get_acp_capability_degradation_reason_with_context(
+    entry: &Value,
+    runtime_overridden: Option<bool>,
+) -> Option<&'static str> {
     let config_options = entry.get("configOptions");
     if has_empty_model_select_option_json(config_options) {
         return Some(EMPTY_MODEL_CATALOG);
@@ -74,9 +77,10 @@ pub(crate) fn get_acp_capability_degradation_reason(entry: &Value) -> Option<&'s
         .get("sourceVersion")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let overridden = runtime_overridden.unwrap_or_else(|| source.contains("+override:"));
     if cli == "builtin"
         && STATIC_BUILTIN_AGENTS.contains(&agent)
-        && !source.contains("+override:")
+        && !overridden
         && !has_catalog(entry)
     {
         return Some(EMPTY_BUILTIN_CATALOG);
@@ -84,10 +88,18 @@ pub(crate) fn get_acp_capability_degradation_reason(entry: &Value) -> Option<&'s
     None
 }
 
+#[cfg(test)]
+pub(crate) fn get_acp_capability_degradation_reason(entry: &Value) -> Option<&'static str> {
+    get_acp_capability_degradation_reason_with_context(entry, None)
+}
+
 /// Shared Machine Flock rows project custom commands and runtime override paths
 /// out of sourceVersion, matching TS `publishedSourceVersion`.
-pub(crate) fn project_acp_source_version_for_shared(source_version: &str) -> String {
-    if source_version.starts_with("custom:") {
+pub(crate) fn project_acp_source_version_for_shared(
+    source_version: &str,
+    cli_type: Option<&str>,
+) -> String {
+    if cli_type == Some("custom") || source_version.starts_with("custom:") {
         return "custom:".to_string();
     }
     source_version
@@ -123,8 +135,11 @@ pub(crate) fn assess_acp_capability_overwrite(
     existing: Option<&Value>,
     incoming: &Value,
     launch_inputs_changed: bool,
+    runtime_overridden: Option<bool>,
 ) -> Result<(), &'static str> {
-    if let Some(reason) = get_acp_capability_degradation_reason(incoming) {
+    if let Some(reason) =
+        get_acp_capability_degradation_reason_with_context(incoming, runtime_overridden)
+    {
         return Err(reason);
     }
     let Some(existing) = existing else {
@@ -142,7 +157,7 @@ pub(crate) fn assess_acp_capability_overwrite(
     if !same_source {
         return Ok(());
     }
-    if get_acp_capability_degradation_reason(existing).is_some()
+    if get_acp_capability_degradation_reason_with_context(existing, runtime_overridden).is_some()
         || !has_catalog(existing)
         || has_catalog(incoming)
     {
@@ -252,6 +267,20 @@ mod tests {
             "models": []
         });
         assert_eq!(get_acp_capability_degradation_reason(&minimal_custom), None);
+        let projected_override = json!({
+            "cliType": "builtin",
+            "agentType": "claude",
+            "sourceVersion": "claude-1",
+            "modes": [],
+            "models": []
+        });
+        assert!(
+            assess_acp_capability_overwrite(None, &projected_override, false, Some(true)).is_ok()
+        );
+        assert_eq!(
+            assess_acp_capability_overwrite(None, &projected_override, false, Some(false)),
+            Err(EMPTY_BUILTIN_CATALOG)
+        );
         let boolean_only = json!({
             "cliType": "custom",
             "agentType": "custom",
@@ -283,11 +312,11 @@ mod tests {
             "models": []
         });
         assert_eq!(
-            assess_acp_capability_overwrite(Some(&healthy), &empty_same_source, false),
+            assess_acp_capability_overwrite(Some(&healthy), &empty_same_source, false, None),
             Err(EMPTY_CATALOG_OVERWRITE)
         );
         assert_eq!(
-            assess_acp_capability_overwrite(Some(&healthy), &empty_same_source, true),
+            assess_acp_capability_overwrite(Some(&healthy), &empty_same_source, true, None),
             Ok(())
         );
         let new_source = json!({
@@ -298,7 +327,7 @@ mod tests {
             "models": []
         });
         assert_eq!(
-            assess_acp_capability_overwrite(Some(&healthy), &new_source, false),
+            assess_acp_capability_overwrite(Some(&healthy), &new_source, false, None),
             Ok(())
         );
         let reduced = json!({
@@ -309,11 +338,11 @@ mod tests {
             "models": []
         });
         assert_eq!(
-            assess_acp_capability_overwrite(Some(&healthy), &reduced, false),
+            assess_acp_capability_overwrite(Some(&healthy), &reduced, false, None),
             Ok(())
         );
         assert_eq!(
-            assess_acp_capability_overwrite(None, &empty_same_source, false),
+            assess_acp_capability_overwrite(None, &empty_same_source, false, None),
             Ok(())
         );
     }

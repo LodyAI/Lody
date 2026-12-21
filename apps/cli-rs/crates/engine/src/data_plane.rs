@@ -1827,7 +1827,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
         }
         let commit_lock = self.acp_capability_commit_lock(workspace_id, config_id);
         let _commit_guard = commit_lock.lock();
-        self.flush_pending_capability_cleanups(workspace_id)?;
+        self.cleanup_pending_capability_cleanup_locked(workspace_id, config_id)?;
+        let trusted_cli_type = self.acp_provider_cli_type(workspace_id, machine_id, config_id);
         let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
         self.update_acp_rows(workspace_id, &room, || {
             self.ensure_expected_provider_revision(
@@ -1837,23 +1838,11 @@ impl DataPlaneSyncPort for LoroEngineHub {
             )?;
             let (tx, previous) = self.read_acp_capability_row(workspace_id, &room, config_id)?;
             let mut next = entry.clone();
-            if let Some(source) = next.get("sourceVersion").and_then(Value::as_str) {
-                next["sourceVersion"] = json!(project_acp_source_version_for_shared(source));
-            }
-            if let Some(previous) = previous.as_ref()
-                && next.get("authMethods").is_none()
-                && previous.get("sourceVersion") == next.get("sourceVersion")
-                && let Some(methods) = previous.get("authMethods").filter(|value| value.is_array())
-            {
-                next["authMethods"] = methods.clone();
-            }
-            if let Some(methods) = next.get("authMethods").cloned() {
-                next["authMethods"] = project_auth_methods_for_shared(&methods);
-            }
             if let Err(reason) = assess_acp_capability_overwrite(
                 previous.as_ref(),
                 &next,
                 context.launch_inputs_changed,
+                context.runtime_overridden,
             ) {
                 lody_telemetry::tracing::warn!(
                     config_id = config_id,
@@ -1867,6 +1856,27 @@ impl DataPlaneSyncPort for LoroEngineHub {
                         reason: reason.to_string(),
                     },
                 ));
+            }
+            if let Some(source) = next
+                .get("sourceVersion")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                let cli_type = trusted_cli_type
+                    .as_deref()
+                    .or_else(|| next["cliType"].as_str());
+                next["sourceVersion"] =
+                    json!(project_acp_source_version_for_shared(&source, cli_type));
+            }
+            if let Some(previous) = previous.as_ref()
+                && next.get("authMethods").is_none()
+                && previous.get("sourceVersion") == next.get("sourceVersion")
+                && let Some(methods) = previous.get("authMethods").filter(|value| value.is_array())
+            {
+                next["authMethods"] = methods.clone();
+            }
+            if let Some(methods) = next.get("authMethods").cloned() {
+                next["authMethods"] = project_auth_methods_for_shared(&methods);
             }
             if previous.as_ref() == Some(&next) {
                 return Ok((
@@ -1903,7 +1913,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
         }
         let commit_lock = self.acp_capability_commit_lock(workspace_id, config_id);
         let _commit_guard = commit_lock.lock();
-        self.flush_pending_capability_cleanups(workspace_id)?;
+        self.cleanup_pending_capability_cleanup_locked(workspace_id, config_id)?;
+        let trusted_cli_type = self.acp_provider_cli_type(workspace_id, machine_id, config_id);
         let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
         self.update_acp_rows(workspace_id, &room, || {
             self.ensure_expected_provider_revision(
@@ -1916,21 +1927,23 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 .filter(Value::is_object)
                 .unwrap_or_else(|| json!({}));
             if !is_acp_identity(&next["cliType"], &next["agentType"]) {
-                let config = match self
-                    .read_agent_config(workspace_id, machine_id, config_id)?
+                let config = self
+                    .owner_read(workspace_id, config_id, true)
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .or(self.flock_get_optional(
+                        workspace_id,
+                        &room,
+                        &["agentConfig", config_id],
+                    )?)
                     .filter(|config| is_acp_identity(&config["cliType"], &config["agentType"]))
-                {
-                    Some(config) => config,
-                    None => self
-                        .read_provider_config(workspace_id, machine_id, config_id)?
-                        .filter(|config| is_acp_identity(&config["cliType"], &config["agentType"]))
-                        .ok_or_else(|| {
-                            PortError::new(
-                                PortErrorKind::InvalidInput,
-                                "ACP auth methods require an agent config with cliType and agentType",
-                            )
-                        })?,
-                };
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "ACP auth methods require an agent config with cliType and agentType",
+                        )
+                    })?;
                 next["cliType"] = config["cliType"].clone();
                 next["agentType"] = config["agentType"].clone();
             }
@@ -1944,8 +1957,16 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 // readable as sign-in metadata without implying a fresh full probe.
                 next["fetchedAt"] = json!(0);
             }
-            if let Some(source) = next.get("sourceVersion").and_then(Value::as_str) {
-                next["sourceVersion"] = json!(project_acp_source_version_for_shared(source));
+            if let Some(source) = next
+                .get("sourceVersion")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                let cli_type = trusted_cli_type
+                    .as_deref()
+                    .or_else(|| next["cliType"].as_str());
+                next["sourceVersion"] =
+                    json!(project_acp_source_version_for_shared(&source, cli_type));
             }
             next["authMethods"] = project_auth_methods_for_shared(auth_methods);
             let op = acp_flock_put(&[ACP_CAPABILITY, config_id], &next)?;
@@ -1962,7 +1983,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
         per_model: &BTreeMap<String, Value>,
         context: AcpCapabilityWriteContext,
     ) -> PortResult<()> {
-        let source_version = project_acp_source_version_for_shared(source_version);
+        let raw_source_version = source_version;
         let per_model = per_model
             .iter()
             .filter(|(id, _)| !id.trim().is_empty())
@@ -2001,8 +2022,18 @@ impl DataPlaneSyncPort for LoroEngineHub {
         }
         let commit_lock = self.acp_capability_commit_lock(workspace_id, config_id);
         let _commit_guard = commit_lock.lock();
-        self.flush_pending_capability_cleanups(workspace_id)?;
+        self.cleanup_pending_capability_cleanup_locked(workspace_id, config_id)?;
         let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
+        let trusted_cli_type = self
+            .acp_provider_cli_type(workspace_id, machine_id, config_id)
+            .or_else(|| {
+                self.flock_get_optional(workspace_id, &room, &[ACP_CAPABILITY, config_id])
+                    .ok()
+                    .flatten()
+                    .and_then(|row| row["cliType"].as_str().map(str::to_owned))
+            });
+        let source_version =
+            project_acp_source_version_for_shared(raw_source_version, trusted_cli_type.as_deref());
         self.update_acp_rows(workspace_id, &room, || {
             self.ensure_expected_provider_revision(
                 workspace_id,

@@ -75,6 +75,40 @@ impl AcpEventSink for ChannelSink {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn observed_session_capabilities_use_canonical_source_version_not_command_args() {
+    let launcher = StdioAcpLauncher::default();
+    let bin = scripted_acp_binary();
+    let temp = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let canonical = "custom:/resolved/agent:--api-key=handshake-secret";
+    let spec = AcpSpawnSpec {
+        adapter_id: "custom".to_string(),
+        command: bin,
+        args: Vec::new(),
+        cwd: temp.path().to_path_buf(),
+        env: BTreeMap::new(),
+        mcp_mounts: Vec::new(),
+        resume_session_id: None,
+        session_config: None,
+        source_version: Some(canonical.to_string()),
+    };
+    let session = launcher
+        .launch_session(&spec, Arc::new(ChannelSink(tx)))
+        .expect("launch scripted session");
+    let observed = session
+        .observed_capabilities()
+        .expect("handshake observations");
+    assert_eq!(observed.source_version, canonical);
+    assert!(observed.source_version.starts_with("custom:"));
+    assert_ne!(
+        observed.source_version,
+        format!("{}:{}", spec.command.display(), spec.args.join(" "))
+    );
+    session.terminate().expect("terminate session");
+}
+
 #[test]
 fn explicit_termination_suppresses_spurious_crash_while_unexpected_exit_surfaces_in_flight_crash() {
     let launcher = StdioAcpLauncher::default();
@@ -91,6 +125,8 @@ fn explicit_termination_suppresses_spurious_crash_while_unexpected_exit_surfaces
         mcp_mounts: Vec::new(),
         resume_session_id: None,
         session_config: None,
+
+        source_version: None,
     };
     let session1 = launcher
         .launch_session(&spec, Arc::new(ChannelSink(tx1)))
@@ -204,6 +240,8 @@ fn acknowledged_steer_enforces_three_state_verdict_boundary() {
         mcp_mounts: Vec::new(),
         resume_session_id: None,
         session_config: None,
+
+        source_version: None,
     };
     let session = launcher
         .launch_session(&spec, Arc::new(ChannelSink(tx)))
@@ -516,6 +554,8 @@ rl.on('line', (line) => {
                 }],
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChannelSink(ev_tx)),
         )
@@ -843,6 +883,8 @@ rl.on('line', (line) => {
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChanSink(tx)),
         )
@@ -1033,6 +1075,8 @@ rl.on("line", (line) => {
                 }],
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChanSink(tx)),
         )
@@ -1158,6 +1202,8 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             mcp_mounts: Vec::new(),
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         };
         let (tx1, _rx1) = mpsc::channel();
         let s1 = launcher
@@ -1191,6 +1237,8 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             mcp_mounts: Vec::new(),
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         };
         let (tx, _rx) = mpsc::channel();
         let started = Instant::now();
@@ -1241,6 +1289,8 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             }],
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         };
         let (tx, rx) = mpsc::channel();
         let session = launcher
@@ -1284,6 +1334,8 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             mcp_mounts: Vec::new(),
             resume_session_id: Some("prev-load-sess".to_string()),
             session_config: None,
+
+            source_version: None,
         };
         let (tx, _rx) = mpsc::channel();
         let session = launcher
@@ -1321,6 +1373,8 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             mcp_mounts: Vec::new(),
             resume_session_id: Some("auth-sess-1".to_string()),
             session_config: None,
+
+            source_version: None,
         };
         let (tx, _rx) = mpsc::channel();
         let err = match launcher.launch_session(&spec, Arc::new(ChannelSink(tx))) {
@@ -1358,6 +1412,8 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             mcp_mounts: Vec::new(),
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         };
         let (tx, rx) = mpsc::channel();
         let session = launcher
@@ -1573,6 +1629,8 @@ rl.on("line", (line) => {
                     ],
                     resume_session_id: None,
                     session_config: None,
+
+                    source_version: None,
                 },
                 Arc::new(ChannelSink(tx)),
             )
@@ -1605,6 +1663,8 @@ rl.on("line", (line) => {
                     mcp_mounts: Vec::new(),
                     resume_session_id: Some("v2-res-1".to_string()),
                     session_config: None,
+
+                    source_version: None,
                 },
                 Arc::new(ChannelSink(tx_r)),
             )
@@ -1629,6 +1689,8 @@ rl.on("line", (line) => {
                     mcp_mounts: Vec::new(),
                     resume_session_id: Some("kimi-res-1".to_string()),
                     session_config: None,
+
+                    source_version: None,
                 },
                 Arc::new(ChannelSink(tx)),
             )
@@ -1653,6 +1715,8 @@ rl.on("line", (line) => {
                     mcp_mounts: Vec::new(),
                     resume_session_id: None,
                     session_config: None,
+
+                    source_version: None,
                 },
                 Arc::new(ChannelSink(tx)),
             )
@@ -1852,6 +1916,8 @@ rl.on('line', (line) => {{
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChannelSink(tx)),
         )
@@ -1985,6 +2051,8 @@ rl.on('line', (line) => {{
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(NoopSink(v2_tx)),
         )
@@ -2076,6 +2144,8 @@ rl.on('line', (line) => {{
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(NoopSink(v1_tx)),
         )
@@ -2258,6 +2328,8 @@ rl.on('line', async (line) => {
                     mcp_mounts: Vec::new(),
                     resume_session_id: None,
                     session_config: None,
+
+                    source_version: None,
                 },
                 Arc::new(ChannelSink(tx)),
             )
@@ -2473,6 +2545,8 @@ rl.on('line', async (line) => {
             mcp_mounts: Vec::new(),
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         },
         Arc::new(ChannelSink(tx)),
         Duration::from_secs(10),
@@ -2518,6 +2592,8 @@ rl.on('line', async (line) => {
             mcp_mounts: Vec::new(),
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         },
         Arc::new(ChannelSink(tx2)),
         Duration::from_secs(10),
@@ -2563,6 +2639,8 @@ rl.on('line', async (line) => {
             mcp_mounts: Vec::new(),
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         },
         Arc::new(ChannelSink(tx3)),
         Duration::from_secs(10),
@@ -2679,6 +2757,8 @@ rl.on('line', async (line) => {
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             "arch-1",
             true,
@@ -2861,6 +2941,8 @@ rl.on('line', async (line) => {
             mcp_mounts: Vec::new(),
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         },
         Arc::new(ChannelSink(tx)),
         Duration::from_secs(10),

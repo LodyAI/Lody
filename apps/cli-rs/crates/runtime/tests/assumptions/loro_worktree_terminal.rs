@@ -39,6 +39,8 @@ impl ArtifactRegistryPort for TestWorkdirArtifacts {
             mcp_mounts,
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         })
     }
 }
@@ -1140,6 +1142,8 @@ async fn loro_worktree_stdio_acp_sends_worktree_in_session_new_cwd_and_subproces
                 mcp_mounts,
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             })
         }
     }

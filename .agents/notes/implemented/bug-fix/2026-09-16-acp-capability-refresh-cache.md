@@ -164,13 +164,25 @@ A second review round found seven edge paths around the first write gate:
   while leaving the old catalog, per-model rows and `fetchedAt` unchanged, and still reports
   directory degradation separately from `authRequired`. Rust shared-row writes drop auth-method
   `args` uniformly and project custom or override-bearing `sourceVersion` values (main row and
-  per-model pointers) to their non-sensitive TS forms. Rust probes are serialized per
-  workspace/config with a generation fence, final identity re-read, and a commit lock shared with
-  config edits; main, auth-method and per-model writes validate the expected private-store
-  Provider revision inside the actual transaction, including CAS retries. Launch-changing Rust
-  edits record a durable pending-cleanup marker, delete complete capability/per-model keys, and
-  compensate on replay, reads, or restart if shared cleanup fails. Stale-session writeback skips
-  when config reading fails or the config is gone.
+  per-model pointers) to their non-sensitive TS forms based on trusted config `cliType`, including
+  raw handshake observations; real sessions carry the launcher's canonical `source_version`
+  separately from the protocol `ver_hint`. Degradation assessment uses the trusted runtime-override
+  context before source projection so a legitimate minimal builtin override is not rejected.
+- Rust probe fingerprints are bound to the private-store Provider revision they were recorded at,
+  and pending Provider setup configs allocate persistent revisions that increment when their launch
+  identity changes, so an old-revision fingerprint cannot authorize an empty overwrite over a
+  healthy row written by a new-launch session. Rust probes are serialized per workspace/config with
+  a generation fence, final identity re-read, and a commit lock shared with config edits; main,
+  auth-method and per-model writes validate the expected including pending-setup revision inside
+  the actual transaction, including CAS retries. Launch-changing Rust edits record a durable
+  pending-cleanup marker, delete complete capability/per-model keys, and compensate on replay,
+  reads, or restart if shared cleanup fails; each cleanup acquires the target config's commit lock
+  and re-checks its marker before deleting so concurrent cleaners cannot remove a newly written
+  healthy row. Stale-session writeback skips when config reading fails or the config is gone.
+- `SessionManager` owns the unified frozen Provider launch snapshot after private Agent launch
+  freezing and before Git credential env injection, covering create, resume, fork, fallback,
+  replacement and restore paths; passive per-model writes validate it at the final write boundary
+  and skip when a machine-private Provider has no verifiable snapshot.
 
 Resolving "the version a probe would stamp" is the non-obvious part. The stored version is the one
 the *launcher* produced, and for managed builtins that includes the installed runtime version

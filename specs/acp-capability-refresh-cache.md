@@ -58,9 +58,11 @@ order is allocated before the cache read; deduplication keys the full launch ide
 superseded in-flight probe is never revived by a newer matching request; and every main-row,
 `authMethods`, and fingerprint write is serialized per config and re-checks the latest generation
 and current launch identity at the final write boundary. Session-created capability and passive
-per-model writes validate a launch snapshot captured after the private Agent launch is frozen and
-before Git credentials are injected; the per-model path re-checks the persisted config at write
-time. Rejected-write and cache-hit logs never include raw command-bearing source versions.
+per-model writes validate a launch snapshot captured by `SessionManager` after the private Agent
+launch is frozen and before Git credentials are injected, covering create, resume, fork, fallback,
+replacement, and restore paths uniformly; the per-model path re-checks the persisted config at
+write time and skips when the session has no verifiable launch snapshot. Rejected-write and
+cache-hit logs never include raw command-bearing source versions.
 
 Older daemons that still answer `success: true` with a degraded catalog are rejected by the
 client's full degradation predicate in onboarding, the config dialog, provider refresh hooks and
@@ -70,15 +72,22 @@ replace an old source; projected `custom:` source versions never prove a custom 
 verification requires an exact command match or a fresh test. Rust per-model probing validates the
 raw model selector, its choices and the switched model id before stripping the selector; shared
 Rust rows project advertised sign-in methods without login command arguments and project custom
-or override-bearing source versions to non-sensitive forms; and a rejected degraded probe
+or override-bearing source versions to non-sensitive forms based on the trusted Provider
+`cliType` (including raw handshake observations), while real sessions carry the canonical launcher
+`source_version` separately from the protocol-negotiation `ver_hint`. A rejected degraded probe
 persists those projected methods independently while leaving the old catalog, per-model rows and
-`fetchedAt` untouched. Rust probes are serialized per workspace/config with a generation fence,
+`fetchedAt` untouched; degradation assessment uses the trusted runtime-override context before
+shared source projection. Rust probes are serialized per workspace/config with a generation fence,
 final config re-read, and a commit lock shared with config edits; main, auth-method, and
-per-model writes validate the expected Provider revision inside the actual write transaction,
-retrying CAS attempts safely. Launch-changing Rust edits persist a private-store pending-cleanup
-marker, delete full capability/per-model keys, and compensate on replay, reads, or restart if the
-shared cleanup fails. Stale-session writeback skips when config reading fails or the config
-disappeared.
+per-model writes validate the expected Provider or pending-setup revision inside the actual write
+transaction, retrying CAS attempts safely. Runtime probe fingerprints are bound to the Provider
+revision they were recorded at, so an old revision's fingerprint cannot authorize an empty
+overwrite over a healthy row written by a new-launch session. Launch-changing Rust edits persist
+a private-store pending-cleanup marker, delete full capability/per-model keys, and compensate on
+replay, reads, or restart if the shared cleanup fails; each cleanup acquires the target config's
+commit lock and re-checks the marker before deleting, preventing concurrent cleaners from
+deleting a newly written healthy row. Stale-session writeback skips when config reading fails or
+the config disappeared.
 
 An entry the machine cannot key on is never reused. If the expected version depends on work the
 machine refuses to do without being asked — a managed runtime that is not installed yet — the
@@ -158,8 +167,13 @@ deletion still wins), `packages/components/tests/startup-network-behavior.test.t
 `packages/components/tests/acp-selector-options.test.ts` (provisional static fallback) and
 `packages/components/tests/startup-acp-capabilities-refresh.test.ts` (an aborted pass does not
 re-probe what already answered). Rust coverage: `lody-agent` capabilities probe tests (raw
-switched-model degradation is not persisted), engine data-plane tests (rejected writes,
-per-model filtering, shared source/auth projection, revision-fenced writes and config-edit
-cleanup across restart), and runtime `acp_helpers` tests. Measured behavior before the change is recorded in
+switched-model degradation is not persisted) and handshake assumptions (observed capabilities use
+the canonical launcher source version, not the protocol `ver_hint`), engine data-plane tests
+(rejected writes, per-model filtering, shared source/auth projection, trusted override
+assessment, pending-setup revision bump, revision-fenced writes and config-edit cleanup across
+restart), runtime `cloud_provider` four-step regression (old-revision fingerprint cannot authorize
+a new session's healthy row overwrite) and `acp_helpers` tests; TS `SessionManager` tests bind the
+frozen launch snapshot before Git env injection and passive per-model writes reject a changed
+launch or missing snapshot. Measured behavior before the change is recorded in
 `.agents/notes/implemented/bug-fix/2026-09-16-acp-capability-refresh-cache.md`. Draft for human
 review; tests do not grant approval.

@@ -44,20 +44,26 @@ Translation: current
 在途探测，使旧指纹之后不能放行空目录覆盖新启动会话写入的健康行。请求顺序在读取缓存前分配；
 去重键覆盖完整启动身份；已被取代的在途探测不会被更新的同输入请求复活；主行、`authMethods` 与
 启动指纹写入按 config 串行，并在最终写入边界同时复核最新代次与当前启动身份。新建会话的能力回写
-与被动每模型写入都校验在私有 Agent 启动字段冻结之后、Git 凭据注入之前捕获的启动快照；每模型路径
-在写入前重新核对持久化配置。拒绝写入与缓存命中日志都不含带命令行的原始 sourceVersion。
+与被动每模型写入都校验由 `SessionManager` 在私有 Agent 启动字段冻结之后、Git 凭据注入之前统一捕获
+的启动快照，覆盖 create、resume、fork、fallback、replacement 与 restore 路径；每模型路径在写入前
+重新核对持久化配置，缺少可验证启动快照时跳过被动回写。拒绝写入与缓存命中日志都不含带命令行的原始
+sourceVersion。
 
 仍返回退化目录但 `success: true` 的旧 daemon 会由客户端在 onboarding、配置弹窗、Provider 刷新
 hook 与启动刷新中用完整退化谓词拒绝（启动刷新保持可重试）。UI 快照、overlay 与增量行执行同一
 同源相对空目录保护，同时允许更新的跨来源行替换旧来源；公开投影后的 `custom:` 来源不能证明
 custom 启动，编辑校验要求精确命令匹配或重新测试。Rust 的每模型探测会先在原始结果上校验 model
 选择器、有效 choices 与切换后的 modelId 再剥离选择器；Rust 共享行投影登录方式时去掉登录命令
-参数，并把含 custom 命令或 override 路径的 sourceVersion 投影为非敏感形式；拒绝退化探测时独立
-持久化该投影后的登录方式，保持旧目录、每模型行与 `fetchedAt` 不变。Rust 探测按 workspace/config
-串行提交并带代次围栏、最终配置复核及与配置编辑共享的提交锁；主行、鉴权方式与每模型写入都在真实
-写入事务内验证预期 Provider 修订号并安全覆盖 CAS 重试。启动身份变化的 Rust 编辑会持久化私有存储
-待清理标记，按完整键删除能力/每模型行，并在重放、读取或重启时补偿失败的共享清理。配置读取失败
-或已删除时跳过旧会话回写。
+参数，并按可信 Provider `cliType` 把含 custom 命令或 override 路径的 sourceVersion（含原始握手
+观测）投影为非敏感形式；真实会话把启动解析器生成的规范 `source_version` 与协议协商的 `ver_hint`
+隔离。拒绝退化探测时独立持久化该投影后的登录方式，保持旧目录、每模型行与 `fetchedAt` 不变；
+退化判定在共享来源投影前使用可信 runtime override 上下文。Rust 探测按 workspace/config 串行提交
+并带代次围栏、最终配置复核及与配置编辑共享的提交锁；主行、鉴权方式与每模型写入都在真实写入事务
+内验证预期 Provider 或待设置配置修订号并安全覆盖 CAS 重试。Runtime 探测指纹与记录时的 Provider
+修订号绑定，旧修订的指纹不能放行空目录覆盖新启动会话写入的健康行。启动身份变化的 Rust 编辑会
+持久化私有存储待清理标记，按完整键删除能力/每模型行，并在重放、读取或重启时补偿失败的共享清理；
+每次清理先获取目标配置的提交锁并重新确认标记，避免并发清理者删除刚写入的健康行。配置读取失败或
+已删除时跳过旧会话回写。
 
 机器无法为之算出键的条目永不复用。若期望版本取决于机器在未被要求时拒绝做的工作——比如某个
 managed runtime 尚未安装——机器会去探测，而不是猜一个它将会安装的版本。超过有限寿命的条目会被
@@ -123,8 +129,11 @@ authMethods 记录与历史行自愈）、`apps/cli/src/lib/machine-agent-store.
 已结算）、`packages/components/tests/agent-config-dialog.test.tsx`（投影后的 `custom:` 来源
 不能证明验证）、`packages/components/tests/acp-selector-options.test.ts`（provisional 静态回退）
 与 `packages/components/tests/startup-acp-capabilities-refresh.test.ts`（被打断的一遍不会重复
-探测已回答的 config）。Rust 覆盖：`lody-agent` 能力探测测试（原始切换结果退化时不持久化）、
-engine 数据面测试（拒绝写入、每模型过滤、共享来源/鉴权投影、修订号围栏写入与跨重启配置编辑
-清理）以及 runtime `acp_helpers` 测试。改动前的实测行为记录在
+探测已回答的 config）。Rust 覆盖：`lody-agent` 能力探测测试（原始切换结果退化时不持久化）与握手假设测试（观测能力
+使用启动解析器规范 source version 而非协议 `ver_hint`）、engine 数据面测试（拒绝写入、每模型过滤、
+共享来源/鉴权投影、可信 override 判定、待设置配置修订号递增、修订号围栏写入与跨重启配置编辑清理）、
+runtime `cloud_provider` 四步回归（旧修订指纹不能放行新会话健康行被空目录覆盖）以及 `acp_helpers`
+测试；TS `SessionManager` 测试验证 Git env 注入前绑定冻结启动快照，被动每模型写入拒绝变更后的启动
+身份或缺失快照。改动前的实测行为记录在
 `.agents/notes/implemented/bug-fix/2026-09-16-acp-capability-refresh-cache.md`。
 Draft 待人工评审；测试不构成批准。

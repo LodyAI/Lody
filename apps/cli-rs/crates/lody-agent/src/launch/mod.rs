@@ -614,6 +614,8 @@ mod tests {
                         mcp_mounts: vec![],
                         resume_session_id: None,
                         session_config: None,
+
+                        source_version: None,
                     };
                     assert_eq!(
                         crate::StdioAcpLauncher::default().effective_handshake_timeout(&spawn),

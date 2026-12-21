@@ -31,6 +31,8 @@ pub(crate) struct AgentStore {
     revisions: BTreeMap<String, u64>,
     #[serde(default)]
     setup_revisions: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_revisions: BTreeMap<String, u64>,
     deleted: BTreeSet<String>,
     pending_review: Vec<Value>,
     #[serde(default)]
@@ -330,6 +332,7 @@ impl AgentStore {
     fn publish(&mut self, id: &str, c: Value, setup: bool) -> Value {
         self.sequence += 1;
         self.revisions.insert(id.into(), self.sequence);
+        self.pending_revisions.remove(id);
         self.remove("providerSetup", id);
         self.put("agentConfig", id, c);
         if setup {
@@ -462,6 +465,13 @@ impl AgentStore {
                     {
                         return invalid();
                     }
+                    let previous_setup = pending.as_ref().map(|v| &v["config"]);
+                    if previous_setup.is_none()
+                        || acp_launch_identity_changed(previous_setup, Some(&c))
+                    {
+                        self.sequence = self.sequence.saturating_add(1);
+                        self.pending_revisions.insert(id.into(), self.sequence);
+                    }
                     let created = pending
                         .as_ref()
                         .and_then(|x| x["createdAt"].as_u64())
@@ -485,6 +495,7 @@ impl AgentStore {
         }
         self.revisions.remove(id);
         self.setup_revisions.remove(id);
+        self.pending_revisions.remove(id);
         self.deleted.insert(id.into());
         self.rows.retain(|r| {
             r["key"][1] != id
@@ -539,6 +550,7 @@ impl LoroEngineHub {
             store
                 .revisions
                 .get(config_id)
+                .or_else(|| store.pending_revisions.get(config_id))
                 .copied()
                 .map(ProviderConfigRevision::Revision)
                 .unwrap_or_else(|| {
@@ -552,6 +564,30 @@ impl LoroEngineHub {
                 })
         })?;
         Ok(revision.unwrap_or(ProviderConfigRevision::Unavailable))
+    }
+
+    pub(crate) fn acp_provider_cli_type(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+    ) -> Option<String> {
+        if machine_id != self.machine_id().0 || self.data_dir().is_none() {
+            return None;
+        }
+        self.with_migrated_owner_store(ws, |store| {
+            store
+                .get("agentConfig", config_id)
+                .or_else(|| {
+                    store
+                        .get("providerSetup", config_id)
+                        .map(|setup| &setup["config"])
+                })
+                .and_then(|config| config["cliType"].as_str().map(str::to_owned))
+        })
+        .ok()
+        .flatten()
+        .flatten()
     }
 
     pub(crate) fn ensure_expected_provider_revision(
@@ -572,6 +608,47 @@ impl LoroEngineHub {
         }
     }
 
+    pub(crate) fn cleanup_pending_capability_cleanup_locked(
+        &self,
+        ws: &WorkspaceId,
+        config_id: &str,
+    ) -> PortResult<()> {
+        if self.data_dir().is_none() || !self.is_ordinary_workspace(ws) {
+            return Ok(());
+        }
+        let Some(has_pending) = self.with_migrated_owner_store(ws, |store| {
+            store.pending_capability_cleanups.contains(config_id)
+        })?
+        else {
+            return Ok(());
+        };
+        if !has_pending {
+            return Ok(());
+        }
+        let room = RoomKey::flock(format!("{}:mf:{}", ws.0, self.machine_id().0));
+        let mut keys = Vec::new();
+        for family in CAPABILITY_CACHE_FAMILIES {
+            for (key, _) in self.flock_scan_prefix(ws, &room, &[family, config_id])? {
+                keys.push(key);
+            }
+        }
+        for key in keys {
+            let key_refs: Vec<&str> = key.iter().map(String::as_str).collect();
+            self.flock_delete(ws, &room, &key_refs)?;
+        }
+        let file = self.owner_path(ws)?;
+        let mut stores = self.agents.lock();
+        if let Some(store) = stores.get_mut(ws)
+            && store.pending_capability_cleanups.contains(config_id)
+        {
+            let mut next = store.clone();
+            next.pending_capability_cleanups.remove(config_id);
+            next.persist(&file)?;
+            *store = next;
+        }
+        Ok(())
+    }
+
     pub(crate) fn flush_pending_capability_cleanups(&self, ws: &WorkspaceId) -> PortResult<()> {
         if self.data_dir().is_none() || !self.is_ordinary_workspace(ws) {
             return Ok(());
@@ -586,31 +663,10 @@ impl LoroEngineHub {
         else {
             return Ok(());
         };
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let room = RoomKey::flock(format!("{}:mf:{}", ws.0, self.machine_id().0));
-        for config_id in &pending {
-            let mut keys = Vec::new();
-            for family in CAPABILITY_CACHE_FAMILIES {
-                for (key, _) in self.flock_scan_prefix(ws, &room, &[family, config_id])? {
-                    keys.push(key);
-                }
-            }
-            for key in keys {
-                let key_refs: Vec<&str> = key.iter().map(String::as_str).collect();
-                self.flock_delete(ws, &room, &key_refs)?;
-            }
-        }
-        let file = self.owner_path(ws)?;
-        let mut stores = self.agents.lock();
-        if let Some(store) = stores.get_mut(ws) {
-            let mut next = store.clone();
-            for config_id in pending {
-                next.pending_capability_cleanups.remove(&config_id);
-            }
-            next.persist(&file)?;
-            *store = next;
+        for config_id in pending {
+            let commit_lock = self.acp_capability_commit_lock(ws, &config_id);
+            let _commit_guard = commit_lock.lock();
+            self.cleanup_pending_capability_cleanup_locked(ws, &config_id)?;
         }
         Ok(())
     }
@@ -834,7 +890,9 @@ impl LoroEngineHub {
         }
         let lock_target = match op["action"].as_str() {
             Some("save") => op["config"]["id"].as_str(),
-            Some("delete" | "review" | "setup-retry" | "setup-cancel") => op["id"].as_str(),
+            Some("delete" | "review" | "setup-retry" | "setup-cancel" | "_settle") => {
+                op["id"].as_str()
+            }
             _ => None,
         }
         .map(str::to_owned);
@@ -881,6 +939,10 @@ impl LoroEngineHub {
                     {
                         continue;
                     }
+                    initial.sequence = initial.sequence.saturating_add(1);
+                    initial
+                        .pending_revisions
+                        .insert(id.to_string(), initial.sequence);
                     initial.put("providerSetup", id, row);
                 }
                 initial.migrated = true;
@@ -1024,6 +1086,11 @@ impl LoroEngineHub {
             }
         }
         drop(stores);
+        if let Some(id) = lock_target.as_deref() {
+            self.cleanup_pending_capability_cleanup_locked(ws, id)?;
+        }
+        drop(_commit_guard);
+        drop(commit_lock);
         self.flush_pending_capability_cleanups(ws)?;
         if !published_capabilities.is_empty() {
             self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;

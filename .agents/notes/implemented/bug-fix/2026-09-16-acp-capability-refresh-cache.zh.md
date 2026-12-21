@@ -155,11 +155,20 @@ builtin 目录）以及同 source 的空覆盖，因此只有历史行会进入�
   空 stripped shape。
 - Rust 拒绝退化目录时现在独立持久化投影后的登录方式（不含命令参数），保持旧目录、每模型行与
   `fetchedAt` 不变，并继续把目录退化与真实 `authRequired` 分开；Rust 共享行写入统一去掉登录参数，
-  并把含 custom 命令或 override 路径的 `sourceVersion`（主行与每模型指针）投影成 TS 的非敏感形式。
-  Rust 探测按 workspace/config 串行提交并带代次围栏、最终身份复核及与配置编辑共享的提交锁；主行、
-  鉴权方式与每模型写入都在真实事务内验证预期私有存储 Provider 修订号，覆盖 CAS 重试。启动身份变化
-  的 Rust 编辑记录持久化的待清理标记，按完整键删除能力/每模型行，并在重放、读取或重启时补偿失败的
-  共享清理；配置读取失败或已删除时跳过旧会话回写。
+  并按可信配置 `cliType` 把含 custom 命令或 override 路径的 `sourceVersion`（主行与每模型指针，
+  含原始握手观测）投影成 TS 的非敏感形式；真实会话把启动解析器规范 `source_version` 与协议
+  `ver_hint` 隔离。退化判定在来源投影前使用可信 runtime override 上下文，避免误拒合法极简 builtin
+  override。
+- Rust 探测指纹与记录时的私有存储 Provider 修订号绑定，待设置 Provider 配置也会分配持久化修订号
+  并在启动身份变化时递增，使旧修订的指纹不能放行空目录覆盖新启动会话写入的健康行。Rust 探测按
+  workspace/config 串行提交并带代次围栏、最终身份复核及与配置编辑共享的提交锁；主行、鉴权方式与
+  每模型写入都在真实事务内验证预期（含待设置配置）修订号，覆盖 CAS 重试。启动身份变化的 Rust 编辑
+  记录持久化的待清理标记，按完整键删除能力/每模型行，并在重放、读取或重启时补偿失败的共享清理；
+  每次清理先获取目标配置的提交锁并重新确认标记，避免并发清理者删除刚写入的健康行。配置读取失败或
+  已删除时跳过旧会话回写。
+- `SessionManager` 在私有 Agent 启动字段冻结之后、Git 凭据 env 注入之前统一捕获并绑定冻结的
+  Provider 启动快照，覆盖 create、resume、fork、fallback、replacement 与 restore 路径；被动每模型
+  写入在最终写边界校验该快照，机器私有 Provider 缺少可验证快照时跳过回写。
 
 不显然的一点是如何算出"一次探测会打上的版本"。存下的版本是*启动器*产生的，对 managed builtin
 还包含已安装的 runtime 版本（`builtin-kimi:0.36.0`），单靠

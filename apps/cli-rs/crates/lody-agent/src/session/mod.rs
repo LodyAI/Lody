@@ -1041,6 +1041,10 @@ impl StdioAcpSession {
         ));
 
         let ver_hint = source_version_hint(spec);
+        let source_version = spec
+            .source_version
+            .clone()
+            .unwrap_or_else(|| spec.adapter_id.clone());
         let cache_tuple =
             version_cache.map(|c| (c, spec.adapter_id.as_str(), Some(ver_hint.as_str())));
 
@@ -1079,7 +1083,7 @@ impl StdioAcpSession {
                         &negotiated,
                         &session_resp,
                         &router_obs_cmds,
-                        ver_hint,
+                        source_version,
                     );
                 lody_telemetry::tracing::debug!(
                     adapter_id = %rpc.supervisor.adapter_id(),
@@ -2252,6 +2256,8 @@ rl.on("line", (line) => {
                 }],
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChanSink(tx)),
             Duration::from_secs(10),
@@ -2346,6 +2352,8 @@ rl.on("line", (line) => {{
                     mode_id: Some("auto".to_string()),
                     config_option_values: startup_extra,
                 }),
+
+                source_version: None,
             },
             Arc::new(ChanSink(tx)),
             Duration::from_secs(10),
@@ -2495,6 +2503,8 @@ rl.on("line", (line) => {
                 mcp_mounts: vec![],
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChanSink(tx)),
             Duration::from_secs(10),

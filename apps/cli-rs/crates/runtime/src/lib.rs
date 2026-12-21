@@ -208,7 +208,7 @@ pub struct DaemonRuntime {
     pub(crate) mcp_op_locks: mcp_session_orchestration::McpOpLockMap,
     acp_start_semaphore: Arc<Semaphore>,
     acp_probe_launch_fingerprints:
-        Arc<parking_lot::Mutex<std::collections::HashMap<(WorkspaceId, String), u64>>>,
+        Arc<parking_lot::Mutex<cloud_provider::AcpProbeLaunchSnapshotMap>>,
     acp_probe_fence: cloud_provider::AcpProbeFence,
     root_scope: Arc<parking_lot::Mutex<Option<TaskScope>>>,
     root_cancel: CancellationToken,

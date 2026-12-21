@@ -637,6 +637,117 @@ fn shared_rows_project_command_and_override_source_versions() {
         .unwrap();
     assert_eq!(stored["sourceVersion"], "builtin-claude-acp:1.0");
     assert!(!stored.to_string().contains("/private/path"));
+
+    let handshake_source = "/bin/custom-agent:--api-key=handshake-secret";
+    let handshake_entry = json!({
+        "cliType": "custom", "agentType": "custom-agent",
+        "sourceVersion": handshake_source,
+        "models": [{"modelId": "alpha", "name": "Alpha"}], "modes": [], "fetchedAt": 44
+    });
+    hub.write_acp_capabilities(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        &handshake_entry,
+        AcpCapabilityWriteContext::default(),
+    )
+    .unwrap();
+    let stored = hub
+        .flock_get_optional(&workspace, &room, &["acpCapability", CONFIG])
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored["sourceVersion"], "custom:");
+    assert!(!stored.to_string().contains("handshake-secret"));
+    hub.write_acp_model_config_options(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        handshake_source,
+        &per_model,
+        AcpCapabilityWriteContext::default(),
+    )
+    .unwrap();
+    let pointer = hub
+        .flock_get_optional(
+            &workspace,
+            &room,
+            &["acpModelConfigOptions", CONFIG, "alpha"],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(pointer["sourceVersion"], "custom:");
+    assert!(!pointer.to_string().contains("handshake-secret"));
+}
+
+#[test]
+fn shared_projection_uses_trusted_provider_cli_type() {
+    let temp = tempfile::tempdir().unwrap();
+    let hub = LoroEngineHub::open_dir(temp.path(), MachineId(MACHINE.into())).unwrap();
+    let (workspace, room) = machine_flock();
+    let saved = hub
+        .control_machine_agents(
+            &workspace,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000051",
+                "expectedRevision": Value::Null,
+                "config": {
+                    "id": CONFIG, "machineId": MACHINE, "name": "Custom",
+                    "cliType": "custom", "agentType": "custom-agent",
+                    "customAcp": {"command": "/opt/secret-agent", "args": ["--token=config-secret"]},
+                    "env": {}
+                },
+                "_now": 10,
+            }),
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], true);
+    let raw_source = "/bin/handshake-agent:--api-key=handshake-secret";
+    let entry = json!({
+        "cliType": "builtin", "agentType": "claude",
+        "sourceVersion": raw_source,
+        "models": [{"modelId": "alpha", "name": "Alpha"}], "modes": [], "fetchedAt": 42
+    });
+    hub.write_acp_capabilities(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        &entry,
+        AcpCapabilityWriteContext::default(),
+    )
+    .unwrap();
+    let stored = hub
+        .flock_get_optional(&workspace, &room, &["acpCapability", CONFIG])
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored["sourceVersion"], "custom:");
+    assert!(!stored.to_string().contains("handshake-secret"));
+    hub.write_acp_model_config_options(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        raw_source,
+        &BTreeMap::from([(
+            "alpha".to_string(),
+            json!([{
+                "id": "effort", "name": "Effort", "category": "thought_level",
+                "type": "select", "currentValue": "high",
+                "options": [{"value": "high", "name": "High"}]
+            }]),
+        )]),
+        AcpCapabilityWriteContext::default(),
+    )
+    .unwrap();
+    let pointer = hub
+        .flock_get_optional(
+            &workspace,
+            &room,
+            &["acpModelConfigOptions", CONFIG, "alpha"],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(pointer["sourceVersion"], "custom:");
+    assert!(!pointer.to_string().contains("handshake-secret"));
 }
 
 #[test]
@@ -679,6 +790,7 @@ fn capability_and_auth_writes_reject_stale_provider_revision() {
     let fresh = AcpCapabilityWriteContext {
         launch_inputs_changed: false,
         expected_provider_revision: Some(1),
+        runtime_overridden: None,
     };
     let entry = json!({
         "cliType": "registry", "agentType": "test-agent", "sourceVersion": "runtime-1",
@@ -730,6 +842,7 @@ fn capability_and_auth_writes_reject_stale_provider_revision() {
     let stale = AcpCapabilityWriteContext {
         launch_inputs_changed: false,
         expected_provider_revision: Some(1),
+        runtime_overridden: None,
     };
     assert!(
         hub.write_acp_capabilities(&workspace, MACHINE, CONFIG, &entry, stale)
@@ -763,6 +876,121 @@ fn capability_and_auth_writes_reject_stale_provider_revision() {
     );
     assert!(
         hub.flock_scan_prefix(&workspace, &room, &["acpModelConfigOptions", CONFIG])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn pending_provider_setup_edit_increments_revision_and_rejects_stale_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let hub = LoroEngineHub::open_dir(temp.path(), MachineId(MACHINE.into())).unwrap();
+    let (workspace, room) = machine_flock();
+    let save = |operation_id: &str, env: Value| {
+        json!({
+            "action": "save",
+            "setup": true,
+            "operationId": operation_id,
+            "expectedRevision": Value::Null,
+            "config": {
+                "id": CONFIG,
+                "machineId": MACHINE,
+                "name": "Provider",
+                "cliType": "builtin",
+                "agentType": "claude",
+                "env": env,
+            },
+            "_now": 10,
+        })
+    };
+    assert_eq!(
+        hub.control_machine_agents(
+            &workspace,
+            save(
+                "00000000-0000-4000-8000-000000000031",
+                json!({"ANTHROPIC_API_KEY": "first"}),
+            ),
+        )
+        .unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        hub.read_provider_config_revision(&workspace, MACHINE, CONFIG)
+            .unwrap(),
+        ProviderConfigRevision::Revision(1)
+    );
+    let fresh = AcpCapabilityWriteContext {
+        launch_inputs_changed: false,
+        expected_provider_revision: Some(1),
+        runtime_overridden: None,
+    };
+    let entry = json!({
+        "cliType": "builtin", "agentType": "claude",
+        "sourceVersion": "claude-1", "modes": [{"id": "default", "name": "Default"}],
+        "models": [{"modelId": "alpha", "name": "Alpha"}], "fetchedAt": 42
+    });
+    hub.write_acp_capabilities(&workspace, MACHINE, CONFIG, &entry, fresh)
+        .unwrap();
+
+    let edited = hub
+        .control_machine_agents(
+            &workspace,
+            save(
+                "00000000-0000-4000-8000-000000000032",
+                json!({"ANTHROPIC_API_KEY": "second"}),
+            ),
+        )
+        .unwrap();
+    assert_eq!(edited["ok"], true);
+    assert_eq!(
+        hub.read_provider_config_revision(&workspace, MACHINE, CONFIG)
+            .unwrap(),
+        ProviderConfigRevision::Revision(2)
+    );
+    assert!(
+        hub.flock_scan_prefix(&workspace, &room, &["acpCapability", CONFIG])
+            .unwrap()
+            .is_empty()
+    );
+    let stale = AcpCapabilityWriteContext {
+        launch_inputs_changed: false,
+        expected_provider_revision: Some(1),
+        runtime_overridden: None,
+    };
+    assert!(
+        hub.write_acp_capabilities(&workspace, MACHINE, CONFIG, &entry, stale)
+            .is_err()
+    );
+    assert!(
+        hub.write_acp_auth_methods(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &json!([{"type": "agent", "id": "old", "name": "Old"}]),
+            stale,
+        )
+        .is_err()
+    );
+    assert!(
+        hub.write_acp_model_config_options(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            "claude-1",
+            &BTreeMap::from([(
+                "alpha".to_string(),
+                json!([{
+                    "id": "effort", "name": "Effort", "category": "thought_level",
+                    "type": "select", "currentValue": "high",
+                    "options": [{"value": "high", "name": "High"}]
+                }]),
+            )]),
+            stale,
+        )
+        .is_err()
+    );
+    assert!(
+        hub.flock_scan_prefix(&workspace, &room, &["acpCapability", CONFIG])
             .unwrap()
             .is_empty()
     );

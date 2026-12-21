@@ -435,7 +435,7 @@ fn has_empty_core_select_option_json(config_options: Option<&Value>) -> bool {
         })
 }
 
-fn is_degraded_acp_capability_json(entry: &Value) -> bool {
+fn is_degraded_acp_capability_json(entry: &Value, runtime_overridden: Option<bool>) -> bool {
     if has_empty_model_select_option_json(entry.get("configOptions"))
         || has_empty_core_select_option_json(entry.get("configOptions"))
     {
@@ -447,9 +447,10 @@ fn is_degraded_acp_capability_json(entry: &Value) -> bool {
         .get("sourceVersion")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let overridden = runtime_overridden.unwrap_or_else(|| source.contains("+override:"));
     if cli == "builtin"
         && matches!(agent, "claude" | "codex" | "kimi" | "grok" | "deepseek")
-        && !source.contains("+override:")
+        && !overridden
     {
         return !["modes", "models", "configOptions"].iter().any(|field| {
             entry
@@ -488,14 +489,20 @@ pub(crate) fn acp_capability_cache_entry_needs_refresh_for_source(
     if !obj.get("acknowledgedSteer").is_some_and(Value::is_boolean) {
         return true;
     }
-    if is_degraded_acp_capability_json(existing.unwrap_or(&Value::Null)) {
+    if is_degraded_acp_capability_json(
+        existing.unwrap_or(&Value::Null),
+        Some(crate::cloud_provider::acp_runtime_overridden(cfg)),
+    ) {
         return true;
     }
     if let Some(expected) = expected_source_version
         .map(str::trim)
         .filter(|s| !s.is_empty())
         && obj.get("sourceVersion").and_then(Value::as_str)
-            != Some(project_shared_source_version(expected))
+            != Some(project_shared_source_version_for_cli_type(
+                &cfg.cli_type,
+                expected,
+            ))
     {
         return true;
     }
@@ -511,6 +518,16 @@ fn project_shared_source_version(source_version: &str) -> &str {
     source_version
         .split_once("+override:")
         .map_or(source_version, |(base, _)| base)
+}
+
+fn project_shared_source_version_for_cli_type<'a>(
+    cli_type: &str,
+    source_version: &'a str,
+) -> &'a str {
+    if cli_type == "custom" {
+        return "custom:";
+    }
+    project_shared_source_version(source_version)
 }
 
 fn preserve_non_empty_array_field(
@@ -565,6 +582,7 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
     let write_context = AcpCapabilityWriteContext {
         launch_inputs_changed: false,
         expected_provider_revision,
+        runtime_overridden: Some(crate::cloud_provider::acp_runtime_overridden(cfg)),
     };
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
@@ -590,7 +608,12 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
         let same_source = existing_obj
             .get("sourceVersion")
             .and_then(Value::as_str)
-            .is_some_and(|v| v == project_shared_source_version(&outcome.source_version));
+            .is_some_and(|v| {
+                v == project_shared_source_version_for_cli_type(
+                    &cfg.cli_type,
+                    &outcome.source_version,
+                )
+            });
         if same_source {
             // Sessions own actual commands; only probes replace the Provider preview.
             preserve_non_empty_array_field(entry_obj, existing_obj, "availableCommands");

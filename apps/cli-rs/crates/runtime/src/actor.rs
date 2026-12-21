@@ -2062,6 +2062,13 @@ impl SessionActor {
                     &cwd,
                     external_mounts,
                 );
+                let source_version = self.opts.custom_acp.as_ref().map(|custom| {
+                    format!(
+                        "custom:{}:{}",
+                        custom.command.display(),
+                        custom.args.join(" ")
+                    )
+                });
                 let spec = AcpSpawnSpec {
                     adapter_id: adapter_id.clone(),
                     command,
@@ -2071,6 +2078,7 @@ impl SessionActor {
                     mcp_mounts,
                     resume_session_id: None,
                     session_config: None,
+                    source_version,
                 };
                 let spec_for_launch = spec.clone();
                 let data_plane = self.data_plane.clone();

@@ -33,6 +33,7 @@ import {
   type WorktreeManagerSource,
 } from './worktree/worktree-manager';
 import { createLocalCloudPort } from '@lody/platform';
+import { nativeSessionCredentials } from './session-credentials';
 import * as codexProfiles from '../agent/codex-profile-store';
 import * as agentProfiles from '../agent/agent-profile-store';
 import * as agentSetting from '../agent/setting';
@@ -1953,6 +1954,69 @@ describe('SessionManager failed agent creation', () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  it('binds the frozen Provider launch config before Git env injection on resumed sessions', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const sessionId = 'resume-frozen-launch' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    vi.spyOn(
+      manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> },
+      'freezeProfile'
+    ).mockImplementation(async (config) => {
+      config.env = { PROVIDER_TOKEN: 'from-provider-launch' };
+      config.onProviderLaunchFrozen?.();
+    });
+    vi.spyOn(
+      manager as unknown as {
+        prepareGitHubRepoSessionConfig(
+          config: SessionConfig
+        ): Promise<typeof nativeSessionCredentials>;
+      },
+      'prepareGitHubRepoSessionConfig'
+    ).mockImplementation(async (config) => {
+      config.env = {
+        ...config.env,
+        GIT_CONFIG_COUNT: '1',
+        LODY_GIT_CRED_BROKER_STATE_FILE: 'synthetic-session-git-env',
+      };
+      return nativeSessionCredentials;
+    });
+    vi.spyOn(Session.prototype, 'createAgent').mockResolvedValue('acp-resumed');
+    const config = createSessionConfig({
+      sessionId,
+      agentCliType: 'custom',
+      agentType: 'synthetic',
+      customAcp: { command: 'never-started', args: [] },
+      workdir: sourceDir,
+    });
+    const session = await manager.createSession(config, {
+      resumeSessionId: 'acp-resumed' as ACPSessionId,
+      deferAcpSessionIdPersistence: true,
+    });
+    expect(session.getProviderLaunchConfig()).toEqual({
+      agentCliType: 'custom',
+      agentType: 'synthetic',
+      env: { PROVIDER_TOKEN: 'from-provider-launch' },
+      customAcp: { command: 'never-started', args: [] },
+      runtimeOverrides: undefined,
+      magpieGatewayUrl: undefined,
+      codexAuth: undefined,
+      accountProfile: undefined,
+      profileSharedAssets: undefined,
+    });
+    expect(session.getProviderLaunchConfig()?.env).not.toHaveProperty('GIT_CONFIG_COUNT');
+    await manager.terminateSession(sessionId, true);
   });
 
   it('delivers startup usage in order only after a successful session creation', async () => {

@@ -378,6 +378,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
         );
         launch_req.cwd = Some(cwd);
         let launch = launch::resolve(&launch_req).map_err(PortError::from)?;
+        let source_version = launch.source_version;
         Ok(AcpSpawnSpec {
             adapter_id: format!("{}:{}", config.cli_type, config.agent_type),
             command: launch.command,
@@ -387,6 +388,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             mcp_mounts,
             resume_session_id: None,
             session_config: None,
+            source_version: Some(source_version),
         })
     }
 }
@@ -791,6 +793,8 @@ rl.on("line", line => {
                 ],
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(NoopAcpEventSink),
             Duration::from_secs(5),
@@ -878,6 +882,8 @@ rl.on("line", (line) => {
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(NoopAcpEventSink),
             Duration::from_secs(10),
@@ -938,6 +944,8 @@ rl.on("line", (line) => {
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(NoopAcpEventSink),
             Duration::from_secs(10),
@@ -1054,6 +1062,8 @@ rl.on("line", (line) => {
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChannelEventSink(tx)),
             Duration::from_secs(10),
@@ -1148,6 +1158,8 @@ rl.on("line", (line) => {{
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChannelEventSink(tx)),
             Duration::from_secs(10),
@@ -1265,6 +1277,8 @@ rl.on("line", (line) => {{
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChannelEventSink(tx)),
             Duration::from_secs(10),
@@ -1359,6 +1373,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
                 mcp_mounts: Vec::new(),
                 resume_session_id: Some("saved".into()),
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChannelEventSink(tx)),
             Duration::from_secs(10),
@@ -1446,6 +1462,8 @@ rl.on("line", (line) => {{
                 mcp_mounts: Vec::new(),
                 resume_session_id: Some("orig-native-sid".to_string()),
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChannelEventSink(tx)),
             Duration::from_secs(10),
@@ -1478,6 +1496,8 @@ rl.on("line", (line) => {{
                 mcp_mounts: Vec::new(),
                 resume_session_id: Some("missing-sid".to_string()),
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChannelEventSink(tx2)),
             Duration::from_secs(10),
@@ -1502,6 +1522,8 @@ rl.on("line", (line) => {{
                 mcp_mounts: Vec::new(),
                 resume_session_id: Some("missing-sid".to_string()),
                 session_config: None,
+
+                source_version: None,
             },
             Arc::new(ChannelEventSink(tx3)),
         ) {
@@ -1585,6 +1607,8 @@ rl.on("line", (line) => {{
                     mcp_mounts: Vec::new(),
                     resume_session_id: None,
                     session_config: None,
+
+                    source_version: None,
                 },
                 Arc::new(ChannelEventSink(tx)),
                 Duration::from_secs(10),

@@ -1299,6 +1299,8 @@ mod tests {
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
                 session_config: None,
+
+                source_version: None,
             })
         }
         fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {

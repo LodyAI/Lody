@@ -1,5 +1,8 @@
 import { Effect } from 'effect';
-import { applyMachineAgentLaunch } from '@/lib/machine-agent-rows';
+import {
+  applyMachineAgentLaunch,
+  snapshotSessionProviderLaunchConfig,
+} from '@/lib/machine-agent-rows';
 import { WorkspaceGitService } from './workspace-git-service';
 import {
   reconcileProjectMemberLink,
@@ -1054,6 +1057,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     signal?.throwIfAborted();
     this.reportStartStage(config, 'credentials');
     await this.freezeProfile(config);
+    const providerLaunchConfig = snapshotSessionProviderLaunchConfig(config);
     signal?.throwIfAborted();
     if (config.sessionId && agentStart?.resumeSessionId && !agentStart.forkSessionId) {
       await this.archiveObservations.get(config.sessionId)?.done;
@@ -1139,7 +1143,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       await this.workspaceDocument.getOrCreateSessionDoc(config.sessionId!);
       this.logger.debug(`[${config.sessionId}] Session will enter create inner`);
       session = await withSlowOperationWarning(
-        this.createSessionInner(config, credentials, signal),
+        this.createSessionInner(config, credentials, signal, providerLaunchConfig),
         this.logger,
         'session.createSessionInner',
         config.sessionId!
@@ -2434,13 +2438,15 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private async createSessionInner(
     config: SessionConfig,
     credentials: SessionCredentials = nativeSessionCredentials,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    providerLaunchConfig?: ReturnType<typeof snapshotSessionProviderLaunchConfig>
   ): Promise<Session> {
     const { workdir } = await this.prepareSessionWorkdir(config, credentials, signal);
     this.reportStartStage(config, 'sandbox');
     const sandbox = await this.sessionSandboxFactory(config.sessionId!);
     this.logger.debug(`[${config.sessionId}] Session sandbox: ${sandbox.description}`);
     const session = new Session(config, this.logger, workdir, sandbox, credentials);
+    if (providerLaunchConfig) session.setProviderLaunchConfig(providerLaunchConfig);
     if (signal?.aborted) {
       await session.terminate(true).catch((terminateError: unknown) => {
         recordIncompleteStartCleanup(signal.reason);

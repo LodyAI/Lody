@@ -180,6 +180,8 @@ impl ArtifactRegistryPort for TestArtifacts {
             mcp_mounts: Vec::new(),
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         })
     }
 

@@ -94,6 +94,8 @@ impl ArtifactRegistryPort for StubArtifacts {
             mcp_mounts,
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         })
     }
 }

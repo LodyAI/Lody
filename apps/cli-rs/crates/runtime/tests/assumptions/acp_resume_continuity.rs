@@ -150,6 +150,8 @@ impl ArtifactRegistryPort for ScriptedArtifacts {
             mcp_mounts,
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         })
     }
 
@@ -1132,6 +1134,8 @@ impl ArtifactRegistryPort for DummyArtifacts {
             mcp_mounts,
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         })
     }
     fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {

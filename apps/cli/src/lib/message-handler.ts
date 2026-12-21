@@ -2232,22 +2232,14 @@ export class MessageHandler {
           ?.sourceVersion;
       if (!sourceVersion) return;
       const expectedLaunchConfig = liveSession?.getProviderLaunchConfig?.();
-      if (expectedLaunchConfig) {
-        await this.workspaceDocument.recordObservedAcpModelConfigOptions(
-          this.machineId,
-          agentConfigId,
-          sourceVersion,
-          configOptions,
-          { expectedLaunchConfig }
-        );
-      } else {
-        await this.workspaceDocument.recordObservedAcpModelConfigOptions(
-          this.machineId,
-          agentConfigId,
-          sourceVersion,
-          configOptions
-        );
-      }
+      if (!expectedLaunchConfig) return;
+      await this.workspaceDocument.recordObservedAcpModelConfigOptions(
+        this.machineId,
+        agentConfigId,
+        sourceVersion,
+        configOptions,
+        { expectedLaunchConfig }
+      );
     })().catch((error: unknown) => {
       this.logger.debug(
         `[${sessionId}] Failed to record observed model config options: ${formatErrorMessage(error)}`

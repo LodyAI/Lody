@@ -273,6 +273,7 @@ import {
   type TurnRegistry,
 } from './turn-control';
 import { readLodyDataDiskInfo } from '@/lib/machine-disk';
+import { snapshotSessionProviderLaunchConfig } from '@/lib/machine-agent-rows';
 import type { SessionConfig, SessionProviderLaunchConfig } from './types';
 import { isAllocatedSessionBranchName } from './worktree/branch-name-allocation';
 import {
@@ -1031,20 +1032,7 @@ type AcpCapabilityLaunchConfig = SessionProviderLaunchConfig & {
 
 const snapshotAcpCapabilityLaunchConfig = (config: SessionConfig): AcpCapabilityLaunchConfig => ({
   agentConfigId: config.agentConfigId,
-  agentCliType: config.agentCliType,
-  agentType: config.agentType,
-  env: config.env ? { ...config.env } : undefined,
-  customAcp: config.customAcp
-    ? {
-        ...config.customAcp,
-        ...(config.customAcp.args ? { args: [...config.customAcp.args] } : {}),
-      }
-    : undefined,
-  runtimeOverrides: config.runtimeOverrides ? structuredClone(config.runtimeOverrides) : undefined,
-  magpieGatewayUrl: config.magpieGatewayUrl,
-  codexAuth: config.codexAuth ? structuredClone(config.codexAuth) : undefined,
-  accountProfile: config.accountProfile ? structuredClone(config.accountProfile) : undefined,
-  profileSharedAssets: config.profileSharedAssets,
+  ...snapshotSessionProviderLaunchConfig(config),
 });
 
 type AcpRefreshGeneration = { value: number };

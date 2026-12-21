@@ -429,6 +429,8 @@ mod tests {
             mcp_mounts: Vec::new(),
             resume_session_id: None,
             session_config: None,
+
+            source_version: None,
         };
         let err = match runtime.launch_session(&spec, Arc::new(NoopSink)) {
             Ok(_) => panic!("expected unavailable error"),

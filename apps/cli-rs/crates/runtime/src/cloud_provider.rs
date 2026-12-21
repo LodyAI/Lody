@@ -98,6 +98,45 @@ fn required<'a>(p: &'a Value, k: &str) -> PortResult<&'a str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= 1024 && !s.contains('\0'))
         .ok_or_else(invalid)
 }
+#[derive(Clone, Copy)]
+pub(super) struct AcpProbeLaunchSnapshot {
+    fingerprint: u64,
+    provider_revision: Option<u64>,
+}
+
+pub(super) type AcpProbeLaunchSnapshotMap =
+    std::collections::HashMap<(WorkspaceId, String), AcpProbeLaunchSnapshot>;
+
+pub(super) fn acp_runtime_overridden(cfg: &AgentConfigRecord) -> bool {
+    cfg.runtime_overrides
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|overrides| {
+            overrides.values().any(|value| match value {
+                Value::Array(values) => !values.is_empty(),
+                Value::String(text) => !text.trim().is_empty(),
+                _ => false,
+            })
+        })
+}
+
+fn acp_launch_inputs_changed(
+    previous: Option<AcpProbeLaunchSnapshot>,
+    expected_revision: Option<u64>,
+    launch_fingerprint: u64,
+) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    if let (Some(previous_revision), Some(current_revision)) =
+        (previous.provider_revision, expected_revision)
+        && previous_revision != current_revision
+    {
+        return false;
+    }
+    previous.fingerprint != launch_fingerprint
+}
+
 fn acp_launch_input_fingerprint(cfg: &AgentConfigRecord) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -195,10 +234,11 @@ impl DaemonRuntime {
                 .get(&fingerprint_key)
                 .copied();
             let launch_inputs_changed =
-                recorded.is_some_and(|previous| previous != launch_fingerprint);
+                acp_launch_inputs_changed(recorded, expected_provider_revision, launch_fingerprint);
             let write_context = lody_ports::AcpCapabilityWriteContext {
                 launch_inputs_changed,
                 expected_provider_revision,
+                runtime_overridden: Some(acp_runtime_overridden(&cfg)),
             };
             let write_result = dp.write_acp_capabilities(
                 &request.workspace_id,
@@ -209,9 +249,13 @@ impl DaemonRuntime {
             );
             match write_result {
                 Ok(lody_ports::AcpCapabilityWriteOutcome::Accepted { .. }) => {
-                    self.acp_probe_launch_fingerprints
-                        .lock()
-                        .insert(fingerprint_key, launch_fingerprint);
+                    self.acp_probe_launch_fingerprints.lock().insert(
+                        fingerprint_key,
+                        AcpProbeLaunchSnapshot {
+                            fingerprint: launch_fingerprint,
+                            provider_revision: expected_provider_revision,
+                        },
+                    );
                     if !outcome.observed_model_config_options.is_empty() {
                         let per_model: BTreeMap<String, Value> = outcome
                             .observed_model_config_options
@@ -272,6 +316,7 @@ impl DaemonRuntime {
                 lody_ports::AcpCapabilityWriteContext {
                     launch_inputs_changed: false,
                     expected_provider_revision,
+                    runtime_overridden: Some(acp_runtime_overridden(&cfg)),
                 },
             )
             .log_warn_if_err("runtime.write_acp_auth_methods");
@@ -532,5 +577,142 @@ impl DaemonRuntime {
             }
             _ => Err(invalid()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_revision_fingerprint_does_not_bypass_new_session_catalog_protection() {
+        use lody_ports::{
+            AcpCapabilityWriteContext, AcpCapabilityWriteOutcome, DataPlaneRoom, DataPlaneSyncPort,
+            MachineId, WorkspaceId,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let mid = MachineId("fingerprint-machine".to_string());
+        let ws = WorkspaceId("fingerprint-workspace".to_string());
+        let config_id = "provider";
+        let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+        let save = |operation_id: &str, token: &str, revision: Value| {
+            json!({
+                "action": "save",
+                "operationId": operation_id,
+                "expectedRevision": revision,
+                "config": {
+                    "id": config_id,
+                    "machineId": mid.0,
+                    "name": "Provider",
+                    "cliType": "registry",
+                    "agentType": "test-agent",
+                    "env": {"TOKEN": token},
+                },
+                "_now": 10,
+            })
+        };
+        let saved = hub
+            .control_machine_agents(
+                &ws,
+                save("00000000-0000-4000-8000-000000000041", "first", Value::Null),
+            )
+            .unwrap();
+        assert_eq!(saved["ok"], true);
+        let rev1 = match hub
+            .read_provider_config_revision(&ws, &mid.0, config_id)
+            .unwrap()
+        {
+            ProviderConfigRevision::Revision(revision) => revision,
+            other => panic!("expected revision, got {other:?}"),
+        };
+        let record_a = Some(AcpProbeLaunchSnapshot {
+            fingerprint: 1,
+            provider_revision: Some(rev1),
+        });
+        let fresh = |revision: u64| AcpCapabilityWriteContext {
+            launch_inputs_changed: false,
+            expected_provider_revision: Some(revision),
+            runtime_overridden: Some(false),
+        };
+        let healthy_a = json!({
+            "cliType": "registry", "agentType": "test-agent", "sourceVersion": "runtime-1",
+            "models": [{"modelId": "alpha", "name": "Alpha"}], "modes": [], "fetchedAt": 42
+        });
+        assert_eq!(
+            hub.write_acp_capabilities(&ws, &mid.0, config_id, &healthy_a, fresh(rev1))
+                .unwrap(),
+            AcpCapabilityWriteOutcome::Accepted { changed: true }
+        );
+
+        let edited = hub
+            .control_machine_agents(
+                &ws,
+                save(
+                    "00000000-0000-4000-8000-000000000042",
+                    "second",
+                    json!(rev1),
+                ),
+            )
+            .unwrap();
+        assert_eq!(edited["ok"], true);
+        let rev2 = match hub
+            .read_provider_config_revision(&ws, &mid.0, config_id)
+            .unwrap()
+        {
+            ProviderConfigRevision::Revision(revision) => revision,
+            other => panic!("expected revision, got {other:?}"),
+        };
+        assert_ne!(rev1, rev2);
+
+        let healthy_b = json!({
+            "cliType": "registry", "agentType": "test-agent", "sourceVersion": "runtime-1",
+            "models": [{"modelId": "beta", "name": "Beta"}], "modes": [], "fetchedAt": 43
+        });
+        assert_eq!(
+            hub.write_acp_capabilities(&ws, &mid.0, config_id, &healthy_b, fresh(rev2))
+                .unwrap(),
+            AcpCapabilityWriteOutcome::Accepted { changed: true }
+        );
+        let room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        };
+        let row_b = hub
+            .flock_get_value(&ws, &room, &["acpCapability", config_id])
+            .unwrap();
+        assert_eq!(row_b, Some(healthy_b));
+
+        let launch_inputs_changed = acp_launch_inputs_changed(record_a, Some(rev2), 2);
+        assert!(!launch_inputs_changed);
+        let empty = json!({
+            "cliType": "registry", "agentType": "test-agent", "sourceVersion": "runtime-1",
+            "models": [], "modes": [], "fetchedAt": 44
+        });
+        let rejected = hub
+            .write_acp_capabilities(
+                &ws,
+                &mid.0,
+                config_id,
+                &empty,
+                AcpCapabilityWriteContext {
+                    launch_inputs_changed,
+                    expected_provider_revision: Some(rev2),
+                    runtime_overridden: Some(false),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rejected,
+            AcpCapabilityWriteOutcome::Rejected {
+                reason: "empty-catalog-overwrite".to_string()
+            }
+        );
+        assert_eq!(
+            hub.flock_get_value(&ws, &room, &["acpCapability", config_id])
+                .unwrap(),
+            row_b
+        );
+        // Same revision, genuinely different launch fingerprint still counts.
+        assert!(acp_launch_inputs_changed(record_a, Some(rev1), 2));
+        assert!(!acp_launch_inputs_changed(None, Some(rev1), 2));
     }
 }
