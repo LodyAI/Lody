@@ -34,7 +34,7 @@ diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,925 @@
+@@ -0,0 +1,931 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -292,7 +292,7 @@ new file mode 100644
 +            this.reset();
 +            return;
 +        }
-+        let scope;
++        let previous;
 +        if (this.state &&
 +            (this.state.direct !== direct ||
 +                this.state.expires <= Date.now() ||
@@ -303,7 +303,7 @@ new file mode 100644
 +            // A changed offer restarts the race but keeps sockets on routes it still
 +            // allows. They keep their scope, so writes sent from now on are still
 +            // observed; receipts of earlier writes stay with the old quality.
-+            scope = this.state.scope;
++            previous = this.state;
 +            this.reset((route) => (route === 'gcp' ? three : offersTokyo));
 +        }
 +        if (expires <= Date.now())
@@ -312,7 +312,7 @@ new file mode 100644
 +            this.state = {
 +                direct,
 +                expires,
-+                scope: scope ?? Symbol(),
++                scope: previous?.scope ?? Symbol(),
 +                origins: new Set(),
 +                samples: [],
 +                quality: new StreamsQuality(),
@@ -322,9 +322,9 @@ new file mode 100644
 +                next: 0,
 +            };
 +        }
-+        if (scope)
++        if (previous)
 +            for (const { adopt } of this.proxiedSockets.values())
-+                adopt(this.state);
++                adopt(previous, this.state);
 +        this.state.origins = new Set([direct, ...shardOrigins].filter((origin) => /^https:\/\/[a-z0-9.-]+\.loro\.dev$/u.test(origin)));
 +        this.state.expires = expires;
 +        return this.refresh();
@@ -724,7 +724,13 @@ new file mode 100644
 +                if (proxied)
 +                    this.proxiedSockets.set(socket, {
 +                        route,
-+                        adopt: (next) => (owner = next),
++                        // Only a socket of the replaced selection's network moves on; one
++                        // left from an earlier network stays isolated.
++                        adopt: (previous, next) => {
++                            if (owner.scope === previous.scope &&
++                                owner.quality === previous.quality)
++                                owner = next;
++                        },
 +                    });
 +                const end = (signal) => {
 +                    if (ended)
