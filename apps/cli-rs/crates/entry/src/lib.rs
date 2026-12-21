@@ -733,7 +733,14 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
     Err("timed out waiting for background lody daemon readiness".to_string())
 }
 
-pub fn stop_running_daemon(data_dir: &Path, clock: &dyn ClockPort) -> Result<(), String> {
+/// Stops the daemon `data_dir` records. A record whose process is gone and whose locks (in
+/// `data_dir` and `locks_dir`) are free is what a crash leaves behind: it counts as stopped and
+/// is removed. A daemon that is still alive and does not stop is an error.
+pub fn stop_running_daemon(
+    data_dir: &Path,
+    locks_dir: &Path,
+    clock: &dyn ClockPort,
+) -> Result<(), String> {
     let Some(meta) = DaemonRunMetadata::read(data_dir) else {
         return Ok(());
     };
@@ -752,6 +759,9 @@ pub fn stop_running_daemon(data_dir: &Path, clock: &dyn ClockPort) -> Result<(),
         if !DaemonRunMetadata::file_path(data_dir).exists() && probe_live_daemon(data_dir).is_none()
         {
             return Ok(());
+        }
+        if daemon_lifecycle::recorded_daemon_is_gone(&meta, data_dir, locks_dir) {
+            return daemon_lifecycle::remove_stale_run_record(data_dir, &meta);
         }
         std::thread::sleep(Duration::from_millis(25));
     }
