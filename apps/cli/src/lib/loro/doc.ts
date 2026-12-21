@@ -111,6 +111,8 @@ import {
   LEGACY_SESSION_HISTORY_BACKEND,
   getMachineFlockAcpCapabilities,
   getAcpConfigOptionsModelId,
+  hasEmptyModelSelectOption,
+  isEmptyAcpCapabilityCatalog,
   getAcpConfigOptionStructureKey,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
@@ -7488,6 +7490,15 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[capabilityKey];
+    // An empty catalog from the same launch is a failed read (network blip, auth lag),
+    // not the agent's real catalog. Keep the usable entry and write nothing.
+    if (
+      existing?.sourceVersion === sourceVersion &&
+      isEmptyAcpCapabilityCatalog(entry) &&
+      !isEmptyAcpCapabilityCatalog(existing)
+    ) {
+      return existing;
+    }
     // A caller that did not ask the agent — session-created capability updates —
     // must not erase methods an earlier probe recorded for the same launch.
     if (
@@ -7603,7 +7614,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     configOptions: AcpConfigOptionSummary[]
   ): Promise<boolean> {
     const modelId = getAcpConfigOptionsModelId(configOptions);
-    if (!modelId || !sourceVersion || configOptions.length === 0) return false;
+    if (!modelId || !sourceVersion || hasEmptyModelSelectOption(configOptions)) return false;
     const handle = await this.openAgentRows();
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })

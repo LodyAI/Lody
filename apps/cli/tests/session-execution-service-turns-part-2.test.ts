@@ -1849,7 +1849,7 @@ describe('SessionExecutionService', () => {
     });
     const fetchAcpCapabilities = vi.fn(async () => {
       await fetched;
-      return { modes: [], models: [] };
+      return { modes: [], models: [{ modelId: 'model-a', name: 'Model A' }] };
     });
     const updateAcpCapabilities = vi.fn(async () => {});
 
@@ -1904,7 +1904,7 @@ describe('SessionExecutionService', () => {
       sharedSignal = options.signal;
       markFetchStarted();
       await fetched;
-      return { modes: [], models: [] };
+      return { modes: [], models: [{ modelId: 'model-a', name: 'Model A' }] };
     });
     const updateAcpCapabilities = vi.fn(async () => {});
     const service = new SessionExecutionService(
@@ -2024,7 +2024,7 @@ describe('SessionExecutionService', () => {
       const options = args[5] as { signal: AbortSignal };
       callCount += 1;
       if (callCount === 2) {
-        return { modes: [], models: [] };
+        return { modes: [], models: [{ modelId: 'model-a', name: 'Model A' }] };
       }
       markFirstStarted();
       await new Promise<void>((resolve) => {
@@ -2163,7 +2163,7 @@ describe('SessionExecutionService', () => {
       if (fail) {
         throw new Error('probe failed');
       }
-      return { modes: [], models: [] };
+      return { modes: [], models: [{ modelId: 'model-a', name: 'Model A' }] };
     });
     const deps = createBaseDeps({ fetchAcpCapabilities });
     const service = new SessionExecutionService(deps);
@@ -2181,6 +2181,40 @@ describe('SessionExecutionService', () => {
     const second = await service.refreshMachineAcpCapabilities(request);
     expect(second).toEqual(expect.objectContaining({ success: true }));
     expect(fetchAcpCapabilities).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports an empty probe as failed when the usable stored catalog was kept', async () => {
+    const kept = {
+      cliType: 'builtin',
+      agentType: 'claude',
+      modes: [],
+      models: [{ modelId: 'model-a', name: 'Model A' }],
+      sessionFork: false,
+      fetchedAt: 1,
+    };
+    const deps = createBaseDeps({
+      fetchAcpCapabilities: vi.fn(async () => ({ modes: [], models: [] })),
+      workspaceDocument: {
+        repo: { upsertDocMeta: vi.fn(async () => {}), getDocMeta: vi.fn(async () => undefined) },
+        getOrCreateSessionDoc: vi.fn(),
+        updateAcpCapabilities: vi.fn(async () => kept),
+      } as unknown as LoroDocumentManager,
+    });
+    const service = new SessionExecutionService(deps);
+
+    const response = await service.refreshMachineAcpCapabilities({
+      type: 'machine/acp-capabilities-refresh' as const,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      configId: capabilityConfigId,
+    });
+
+    expect(response).toEqual(
+      expect.objectContaining({
+        success: false,
+        error: 'The agent reported no models, modes or options; kept the last known ones.',
+      })
+    );
   });
 });
 

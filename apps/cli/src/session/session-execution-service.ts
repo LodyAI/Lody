@@ -140,6 +140,7 @@ import {
   getSessionRoomId,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
+  isEmptyAcpCapabilityCatalog,
   hasManagedAccountProfile,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
@@ -10967,6 +10968,17 @@ export class SessionExecutionService {
           modelConfigOptions,
         }
       );
+      if (
+        isEmptyAcpCapabilityCatalog({ modes, models, configOptions }) &&
+        !isEmptyAcpCapabilityCatalog(capability)
+      ) {
+        // The write kept the earlier usable entry. Report this probe as failed, and leave
+        // the launch fingerprint unset, so the next refresh asks the agent again.
+        return await this.buildFailedAcpRefreshResponse(
+          message,
+          new Error('The agent reported no models, modes or options; kept the last known ones.')
+        );
+      }
       this.acpCapabilityLaunchInputFingerprints.set(
         message.configId,
         fingerprintAcpLaunchInputs(message)
