@@ -297,7 +297,17 @@ export async function revokeDesktopDaemonCredential(options: HostOptions): Promi
   } else if (store) {
     store.signOutEpoch += 1
   }
-  const sessionToken = await source.getSessionToken().catch(() => null)
+  let sessionToken: string | null = null
+  if (source.getBootstrapSession) {
+    const bootstrap = await source.getBootstrapSession().catch(() => null)
+    const after = source.getCachedSessionIdentity()
+    const userId = after.userId ?? before.userId
+    if (bootstrap?.token && bootstrap.userId && bootstrap.userId === userId) {
+      sessionToken = bootstrap.token
+    }
+  } else {
+    sessionToken = await source.getSessionToken().catch(() => null)
+  }
   const after = source.getCachedSessionIdentity()
   const userId = after.userId ?? before.userId
   if (!userId) return
@@ -527,7 +537,11 @@ export function createHostRequestHandlers(
     'host/auth-token': guarded(async (params) => {
       const p = auth.safeParse(params).data ?? invalid()
       const source = options.authService
-      if (!source?.getSessionToken || p.serverId !== expectedServerId) return {}
+      if (
+        (!source?.getBootstrapSession && !source?.getSessionToken) ||
+        p.serverId !== expectedServerId
+      )
+        return {}
 
       const credentialKind = p.credentialKind ?? 'session'
       if (credentialKind === 'cli_api_key') {
@@ -559,22 +573,30 @@ export function createHostRequestHandlers(
       ) {
         return {}
       }
-      const token = await source.getSessionToken()
+      let token: string | null = null
+      let verifiedUserId: string | null = null
+      if (source.getBootstrapSession) {
+        const bootstrap = await source.getBootstrapSession()
+        token = bootstrap?.token ?? null
+        verifiedUserId = bootstrap?.userId ?? null
+      } else if (source.getSessionToken) {
+        token = await source.getSessionToken()
+        verifiedUserId = source.getCachedSessionIdentity().userId
+      }
       const after = source.getCachedSessionIdentity()
-      if (
-        !token ||
-        !after.userId ||
-        before.generation !== after.generation ||
-        (before.userId && before.userId !== after.userId)
-      )
-        return {}
+      if (!token || before.generation !== after.generation) return {}
+      if (verifiedUserId && before.userId && before.userId !== verifiedUserId) return {}
 
       if (credentialKind !== 'cli_api_key') {
-        return { token, userId: after.userId }
+        // Never attach a separately-read cached userId to an unverified fallback token.
+        return verifiedUserId ? { token, userId: verifiedUserId } : { token }
       }
 
+      // Never mint or seal a CLI API key when the token's owner could not be verified.
+      if (!verifiedUserId) return {}
+
       const authSiteOrigin = expectedAuthSiteOrigin!
-      const userId = after.userId
+      const userId = verifiedUserId
       if (store.isBlocked(userId, after.generation)) {
         return {}
       }

@@ -104,8 +104,12 @@ export interface HostControlLike {
 
 export interface AuthIdentitySource {
   getCachedSessionIdentity(): { userId: string | null; generation: number }
+  getVerifiedSessionAccountId?(): string | null
   subscribeCachedSessionIdentity?(listener: () => void): () => void
   getSessionToken?(options?: unknown, signal?: AbortSignal): Promise<string | null>
+  getBootstrapSession?(
+    signal?: AbortSignal
+  ): Promise<{ token: string; userId: string | null } | null>
 }
 
 export interface AppServerRuntimeOptions {
@@ -492,6 +496,8 @@ export class AppServerRuntime {
           cli.getCliAutoStartEnabled
             ? cli.getCliAutoStartEnabled()
             : this.getLocalAgentAutoStartEnabled()
+        // Never preempt a queued user disable when auto-start is already off.
+        if (!readAutoStart()) return
         const opGen = ++this.agentControlGeneration
         await this.enqueueAgentControl(async () => {
           if (
@@ -501,7 +507,12 @@ export class AppServerRuntime {
           ) {
             return
           }
-          if (!readAutoStart()) return
+          if (!readAutoStart()) {
+            await this.runAgentSubsystemToggle(false, undefined, opGen).catch((error) => {
+              this.logWarn('[app-server-runtime] failed to stop embedded agent on auth', error)
+            })
+            return
+          }
           if (this.agentSubsystemPhase === 'running' || this.agentSubsystemPhase === 'starting') {
             await this.runAgentSubsystemToggle(false, undefined, opGen).catch((error) => {
               this.logWarn('[app-server-runtime] failed to stop embedded agent on auth', error)
@@ -510,9 +521,14 @@ export class AppServerRuntime {
           if (
             opGen !== this.agentControlGeneration ||
             generation !== this.startGeneration ||
-            !this.isHostControlActive ||
-            !readAutoStart()
+            !this.isHostControlActive
           ) {
+            return
+          }
+          if (!readAutoStart()) {
+            await this.runAgentSubsystemToggle(false, undefined, opGen).catch((error) => {
+              this.logWarn('[app-server-runtime] failed to stop embedded agent on auth', error)
+            })
             return
           }
           await this.runAgentSubsystemToggle(true, undefined, opGen).catch((error) => {
@@ -1174,11 +1190,17 @@ export class AppServerRuntime {
     this.agentSubsystemMessage = undefined
     this.agentSubsystemUpdatedAtMs = Date.now()
     this.onAgentSubsystemStateChanged?.()
-    const effectiveOptions =
+    const verifiedAccountId =
       enabled && !this.checkLocalPlatform() && this.authService && options?.accountId === undefined
+        ? this.authService.getVerifiedSessionAccountId
+          ? this.authService.getVerifiedSessionAccountId()
+          : this.authService.getCachedSessionIdentity().userId
+        : undefined
+    const effectiveOptions =
+      typeof verifiedAccountId === 'string' && verifiedAccountId.trim().length > 0
         ? {
             ...options,
-            accountId: this.authService.getCachedSessionIdentity().userId ?? ''
+            accountId: verifiedAccountId
           }
         : options
     try {

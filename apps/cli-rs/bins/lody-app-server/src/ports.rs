@@ -315,8 +315,6 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
         server_id: &ServerId,
         target_origin: Option<&str>,
     ) -> PortResult<Option<String>> {
-        use sha2::{Digest, Sha256};
-
         let resolved_origin = target_origin
             .map(str::to_string)
             .or_else(|| self.default_target_origin.read().clone());
@@ -328,20 +326,14 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
                 credential_kind: None,
             })
             .await?;
+        // Only reuse the client when DesktopHost confirms a verified userId;
+        // an unverified fallback token (no userId) must fail closed.
         if let Some(uid) = res
             .user_id
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty())
         {
             return Ok(Some(format!("user:{uid}")));
-        }
-        if let Some(tok) = res
-            .token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-        {
-            let digest = hex::encode(Sha256::digest(tok.as_bytes()));
-            return Ok(Some(format!("tok:{digest}")));
         }
         Ok(None)
     }

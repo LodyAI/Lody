@@ -2824,8 +2824,10 @@ async fn remote_desktop_host_bridge_keys_reuse_on_verified_user_id_across_token_
             .coordinator
             .activate_host(1, "desktop-host-r6".to_string(), Arc::clone(&queue));
 
-    let reply_state: Arc<Mutex<(String, String)>> =
-        Arc::new(Mutex::new(("sess-a-v1".to_string(), "user-a".to_string())));
+    let reply_state: Arc<Mutex<(String, Option<String>)>> = Arc::new(Mutex::new((
+        "sess-a-v1".to_string(),
+        Some("user-a".to_string()),
+    )));
     let reply_state_clone = Arc::clone(&reply_state);
     let coordinator_clone = Arc::clone(&state.coordinator);
     let responder = tokio::spawn(async move {
@@ -2839,10 +2841,11 @@ async fn remote_desktop_host_bridge_keys_reuse_on_verified_user_id_across_token_
                 })
             {
                 let (tok, uid) = reply_state_clone.lock().clone();
-                let resp = lody_app_protocol::JsonRpcResponse::ok(
-                    req_id,
-                    serde_json::json!({ "token": tok, "userId": uid }),
-                );
+                let body = match uid {
+                    Some(u) => serde_json::json!({ "token": tok, "userId": u }),
+                    None => serde_json::json!({ "token": tok }),
+                };
+                let resp = lody_app_protocol::JsonRpcResponse::ok(req_id, body);
                 let _ = coordinator_clone.resolve_reverse_response(1, resp);
             }
         }
@@ -2889,7 +2892,7 @@ async fn remote_desktop_host_bridge_keys_reuse_on_verified_user_id_across_token_
 
     // 2. Rotate session token for SAME user-a (`sess-a-v1` -> `sess-a-v2`, `userId: "user-a"`).
     //    Default start_daemon MUST reuse client and keep open doc subscription alive!
-    *reply_state.lock() = ("sess-a-v2".to_string(), "user-a".to_string());
+    *reply_state.lock() = ("sess-a-v2".to_string(), Some("user-a".to_string()));
     state
         .ports
         .host_control
@@ -2905,7 +2908,7 @@ async fn remote_desktop_host_bridge_keys_reuse_on_verified_user_id_across_token_
     );
 
     // 3. Switch to user-b -> MUST restart client, clear workspace, and close A's doc subscription!
-    *reply_state.lock() = ("sess-b-v1".to_string(), "user-b".to_string());
+    *reply_state.lock() = ("sess-b-v1".to_string(), Some("user-b".to_string()));
     let b_status = state
         .ports
         .host_control
@@ -2924,6 +2927,33 @@ async fn remote_desktop_host_bridge_keys_reuse_on_verified_user_id_across_token_
     .await
     .expect("A's doc subscription must close on A->B switch");
     assert!(closed_res);
+
+    // 4. Unverified fallback token (NO userId) MUST fail closed and never reuse the client,
+    //    even across two consecutive starts with the same fallback token.
+    *reply_state.lock() = ("cookie-b-unverified".to_string(), None);
+    state
+        .ports
+        .host_control
+        .start_daemon(
+            lody_app_protocol::DaemonStartParams {
+                workspace_id: Some(WorkspaceId("ws-r6".to_string())),
+                read_only_offline: false,
+                account_id: None,
+            },
+            4,
+        )
+        .await
+        .expect("unverified fallback start 1");
+    let unverified_second = state
+        .ports
+        .host_control
+        .start_daemon(lody_app_protocol::DaemonStartParams::default(), 5)
+        .await
+        .expect("unverified fallback start 2");
+    assert_eq!(
+        unverified_second.active_workspace_id, None,
+        "unverified fallback token without userId must fail closed and never reuse active workspace"
+    );
 
     responder.abort();
     state.agent_subsystem.shutdown().await;

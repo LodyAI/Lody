@@ -2687,3 +2687,481 @@ void test('Round 6 P1-2: account change racing in-flight enable stops cleanly, r
 
   await rt.shutdown('test_done')
 })
+
+void test('Round 7 P0: unverified fallback cookie is never paired with cached userId, never mints/seals a CLI key under A, omits accountId on daemon/start, and keeps local agent running', async (t) => {
+  const net = await import('node:net')
+  const { readdir } = await import('node:fs/promises')
+  const { makeOfflineAuthIdentityCache } = await import('../auth-storage.ts')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r7-p0-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+
+  // Load real AuthService with mocked offline identity cache + cookie B + 503 getSession.
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  const authSource = await readFile(new URL('./auth-service.ts', import.meta.url), 'utf8')
+  let persistedCookie = 'better-auth.session_token=cookie-b'
+  const { AuthService } = transpileIntoRealm(
+    authSource.replaceAll('import.meta.env', '({})'),
+    {
+      electron: { app: { isPackaged: false }, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => persistedCookie,
+          getSession: async () => {
+            const err = new Error('HTTP 503 Service Unavailable')
+            err.status = 503
+            throw err
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+          getState() {
+            return { phase: 'idle' }
+          }
+        }
+      },
+      '../platform': {
+        desktopInstallationProfile: { releaseChannel: 'stable' },
+        isLocalPlatform: () => false
+      },
+      '@lody/shared/electron-ipc': {}
+    },
+    { console: { ...console, warn: () => {} } }
+  )
+
+  // Step 1: Renderer bearer is A (in offline identity cache), persisted cookie is B (not in cache).
+  offlineAuthIdentity.remember('token-a', 'user-a')
+  const authService = new AuthService()
+  assert.equal(
+    authService.getCachedSessionIdentity({
+      fetchOptions: { headers: { Authorization: 'Bearer token-a' } }
+    }).userId,
+    'user-a'
+  )
+  // Step 2: Cached identity is still A, while getBootstrapSession falls back to unverified cookie-b.
+  assert.equal(authService.getCachedSessionIdentity().userId, 'user-a')
+  const bootstrap = await authService.getBootstrapSession()
+  assert.equal(bootstrap?.token, 'cookie-b')
+  assert.equal(bootstrap?.userId, null)
+
+  // Step 3 & 4: host/auth-token MUST NOT return { token: 'cookie-b', userId: 'user-a' }
+  // and MUST NOT mint or seal a CLI key under user-a's slot!
+  let mintCalls = 0
+  const handlers = createHostRequestHandlers({
+    dataDir: dir,
+    packaged: false,
+    devCustody: true,
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      isAsyncEncryptionAvailable: async () => true,
+      encryptString: (s) => Buffer.from(s, 'utf8'),
+      decryptString: (b) => b.toString('utf8')
+    },
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    authService,
+    fetchFn: async (url) => {
+      if (String(url).endsWith('/api/cli/api-key/create')) {
+        mintCalls += 1
+        return new Response(
+          JSON.stringify({ apiKey: 'lody_cli_from_cookie_b', apiKeyId: 'kid-b' }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      return new Response('not found', { status: 404 })
+    }
+  })
+
+  const sessionReply = await handlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example'
+  })
+  assert.equal(
+    sessionReply.userId,
+    undefined,
+    `unverified fallback cookie must never be paired with cached userId, got ${JSON.stringify(sessionReply)}`
+  )
+  assert.equal(sessionReply.token, 'cookie-b')
+
+  const cliKeyReply = await handlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(
+    cliKeyReply,
+    {},
+    `must not mint/return CLI key from unverified fallback cookie, got ${JSON.stringify(cliKeyReply)}`
+  )
+  assert.equal(
+    mintCalls,
+    0,
+    'must not call /api/cli/api-key/create with unverified fallback cookie'
+  )
+  const sealedFiles = (await readdir(dir, { recursive: true })).filter((f) =>
+    String(f).endsWith('.daemon-cred')
+  )
+  assert.deepEqual(sealedFiles, [], `must not seal any CLI key under A's slot: ${sealedFiles}`)
+
+  // Step 5: Main's daemon/start MUST omit accountId when no verified pair exists,
+  // and local agent MUST still start and become running!
+  const daemonStartParams = []
+  let nextSeq = 1
+  const sockets = new Set()
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result) => {
+      const body = encodeWireText(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }))
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-r7-p0',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r7-p0',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r7-p0', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          daemonStartParams.push(req.params)
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9070 })
+        } else if (req.method === 'agentSubsystem/enable') {
+          reply(req.id, { enabled: true, state: 'running', cloudSyncActive: false })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r7-p0',
+      uiToken: 'ui-r7-p0',
+      metadata: { version: '0.1.0', pid: 9070 }
+    }),
+    isLocalPlatform: () => false,
+    authService,
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+  await rt.setAgentSubsystemEnabled(true)
+  assert.equal(daemonStartParams.length, 1)
+  assert.equal(
+    daemonStartParams[0]?.accountId,
+    undefined,
+    `daemon/start must omit accountId when owner is unverified, got ${JSON.stringify(daemonStartParams[0])}`
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'running'
+  )
+  await rt.shutdown('test_done')
+})
+
+void test('Round 7 P1: onAuthenticated never swallows a queued manual disable in same-account or account-switch flows', async (t) => {
+  const net = await import('node:net')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_DAEMON_STOP,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r7-p1-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+
+  let holdNextDaemonStart = false
+  let releaseHeldDaemonStart = null
+  let heldDaemonStartSeen = null
+  let agentEnabledOnServer = false
+  let nextSeq = 1
+  const sockets = new Set()
+
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result) => {
+      const body = encodeWireText(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }))
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-r7-p1',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r7-p1',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r7-p1', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          if (holdNextDaemonStart) {
+            holdNextDaemonStart = false
+            releaseHeldDaemonStart = () =>
+              reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9071 })
+            heldDaemonStartSeen?.()
+          } else {
+            reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9071 })
+          }
+        } else if (req.method === METHOD_DAEMON_STOP) {
+          agentEnabledOnServer = false
+          reply(req.id, { stopped: true, message: 'stopped' })
+        } else if (req.method === 'agentSubsystem/enable') {
+          agentEnabledOnServer = true
+          reply(req.id, { enabled: true, state: 'running', cloudSyncActive: true })
+        } else if (req.method === 'agentSubsystem/disable') {
+          agentEnabledOnServer = false
+          reply(req.id, { enabled: false, state: 'stopped' })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  let currentIdentity = { userId: 'user-a', generation: 1 }
+  let autoStartEnabled = true
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => currentIdentity,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    },
+    getSessionToken: async () => (currentIdentity.userId ? `tok-${currentIdentity.userId}` : null)
+  }
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r7-p1',
+      uiToken: 'ui-r7-p1',
+      metadata: { version: '0.1.0', pid: 9071 }
+    }),
+    isLocalPlatform: () => false,
+    getLocalAgentAutoStartEnabled: () => autoStartEnabled,
+    authService,
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+
+  // Sequence 1: starting -> manual off -> same-account login completes
+  holdNextDaemonStart = true
+  let seen1 = new Promise((r) => {
+    heldDaemonStartSeen = r
+  })
+  const enable1 = rt.setAgentSubsystemEnabled(true)
+  await seen1
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'starting'
+  )
+
+  autoStartEnabled = false
+  const disable1 = rt.setAgentSubsystemEnabled(false)
+  const auth1 = rt.onAuthenticated({
+    restartAutoStart: async () => {},
+    getCliAutoStartEnabled: () => autoStartEnabled
+  })
+  releaseHeldDaemonStart()
+  await Promise.all([enable1, disable1, auth1])
+
+  assert.equal(
+    agentEnabledOnServer,
+    false,
+    'Sequence 1: server-side agent must be disabled after queued manual off + onAuthenticated'
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: true }).phase,
+    'stopped',
+    'Sequence 1: UI phase must converge to stopped, not remain stuck at starting'
+  )
+
+  // Sequence 2: starting -> account switch -> manual off -> login completes
+  autoStartEnabled = true
+  holdNextDaemonStart = true
+  let seen2 = new Promise((r) => {
+    heldDaemonStartSeen = r
+  })
+  const enable2 = rt.setAgentSubsystemEnabled(true)
+  await seen2
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'starting'
+  )
+
+  currentIdentity = { userId: 'user-b', generation: 2 }
+  for (const fn of identityListeners) fn()
+  autoStartEnabled = false
+  const disable2 = rt.setAgentSubsystemEnabled(false)
+  const auth2 = rt.onAuthenticated({
+    restartAutoStart: async () => {},
+    getCliAutoStartEnabled: () => autoStartEnabled
+  })
+  releaseHeldDaemonStart()
+  await Promise.all([enable2, disable2, auth2])
+
+  assert.equal(
+    agentEnabledOnServer,
+    false,
+    'Sequence 2: server-side agent must be disabled after account switch + manual off + onAuthenticated'
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: true }).phase,
+    'stopped',
+    'Sequence 2: UI phase must converge to stopped, not remain stuck at starting'
+  )
+
+  // Sequence 3: starting -> onAuthenticated claims gen while autoStart=true -> autoStart flips false before run
+  autoStartEnabled = true
+  holdNextDaemonStart = true
+  let seen3 = new Promise((r) => {
+    heldDaemonStartSeen = r
+  })
+  const enable3 = rt.setAgentSubsystemEnabled(true)
+  await seen3
+  const auth3 = rt.onAuthenticated({
+    restartAutoStart: async () => {},
+    getCliAutoStartEnabled: () => autoStartEnabled
+  })
+  autoStartEnabled = false
+  releaseHeldDaemonStart()
+  await Promise.all([enable3, auth3])
+
+  assert.equal(
+    agentEnabledOnServer,
+    false,
+    'Sequence 3: when onAuthenticated claims gen and autoStart flips false, server agent must converge to disabled'
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: true }).phase,
+    'stopped',
+    'Sequence 3: UI phase must converge to stopped'
+  )
+
+  await rt.shutdown('test_done')
+})
