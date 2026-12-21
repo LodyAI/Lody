@@ -2087,6 +2087,28 @@ describe('useSessionActions', () => {
     expect(tree.metaRepo.getSession(root.id)?.lastReadAt).toBeGreaterThanOrEqual(wokeAt);
   });
 
+  it('reading a Tab that finished after the wake-up clears the woken mark', async () => {
+    const tree = createOpenedSubTree('read-tab-after-wake');
+    const base = Date.now() - 60 * 60_000;
+    const root = {
+      ...tree.rootSession,
+      lastMessageAt: base + 2_500,
+      unreadMessageAt: base + 1_000,
+      lastReadAt: base + 1_000,
+      snoozedUntil: base + 2_000,
+    };
+    const tab = { ...tree.tabSession, lastMessageAt: base + 2_500, unreadMessageAt: base + 2_500 };
+    tree.metaRepo.setMeta(getSessionRoomId(root.id), root);
+    tree.metaRepo.setMeta(getSessionRoomId(tab.id), tab);
+    const actions = await renderActions(createRuntime({ repo: tree.metaRepo.repo }), {
+      sessionMetaCache: { [getSessionRoomId(root.id)]: root, [getSessionRoomId(tab.id)]: tab },
+    });
+
+    await actions.markSessionRead(tab.id, tab.lastMessageAt);
+
+    expect(sessionHasUnreadMessages(tree.metaRepo.getSession(root.id)!)).toBe(false);
+  });
+
   it("reading a contained Tab keeps the main tab's own unread output", async () => {
     const tree = createOpenedSubTree('read-tab-keeps-main');
     const base = Date.now() - 60 * 60_000;

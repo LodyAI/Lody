@@ -1079,11 +1079,14 @@ export function useSessionActions(): SessionActions {
         ? (store.get(sessionMetaCacheAtom)[getSessionRoomId(rootId)] as SessionMeta | undefined)
         : undefined;
       const rootSnoozedUntil = getFiniteTimestamp(rootMeta?.snoozedUntil);
+      const rootLastReadAt = getFiniteTimestamp(rootMeta?.lastReadAt);
+      // Reading a Tab acknowledges its conversation's wake-up, never the main
+      // tab's own output: compare against the root's own receipt.
       if (
         rootId &&
         rootSnoozedUntil !== null &&
         rootSnoozedUntil <= now &&
-        rootSnoozedUntil > readAt
+        (rootLastReadAt === null || rootSnoozedUntil > rootLastReadAt)
       ) {
         await touchSessionActivityMeta(
           runtime,
