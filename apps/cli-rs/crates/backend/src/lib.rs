@@ -61,7 +61,8 @@ pub use e2ee_machine_backend::{
 pub use e2ee_machine_controller::{
     ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
     E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeWipeFencePort,
-    LocalFsE2eeWipeFence, NoopE2eeKeyringBridge, VerifiedWorkspaceLedgerSnapshot,
+    LocalFsE2eeWipeFence, NoopE2eeKeyringBridge, PairingConfirmation, PairingEvent,
+    VerifiedWorkspaceLedgerSnapshot,
 };
 pub use e2ee_mount_fsm::{
     E2eeMountEffect, E2eeMountEvent, E2eeWorkspaceMountState, transition as transition_e2ee_mount,

@@ -1458,6 +1458,46 @@ export function createCloudRemoteMachinePairingClaim(options: {
   };
 }
 
+/**
+ * Best-effort pre-claim lookup of workspace name and account email for terminal display.
+ * Returns `null` on any transport, HTTP, or schema failure so older relays never block pairing.
+ */
+export function createCloudRemoteMachinePairingDescribe(options: {
+  ingressUrl: string;
+  logger: Logger;
+}) {
+  if (getCliPlatformKind() !== 'cloud') throw new Error('e2ee_unavailable');
+  const endpoint = new URL('/api/e2ee/machine-pairing/describe', options.ingressUrl);
+  const transport = getCliHttpFetch({ logger: options.logger });
+  return async (
+    body: string,
+    signal: AbortSignal
+  ): Promise<{
+    pairingSessionId: string;
+    accountEmail: string | null;
+    workspaceName: string | null;
+  } | null> => {
+    try {
+      const response = await transport(endpoint, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+      });
+      if (!response.ok) return null;
+      const parsed = await response.json().catch(() => null);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const { RemoteMachineDescribeResponseSchema } =
+        await import('@lody/shared/e2ee-remote-pairing');
+      const checked = RemoteMachineDescribeResponseSchema.safeParse(parsed);
+      return checked.success ? checked.data : null;
+    } catch {
+      return null;
+    }
+  };
+}
+
 /** Ordinary source-daemon preflight; metadata is routing evidence under the UI trust model. */
 export async function canReadSessionForCliRequester(input: {
   token: string;

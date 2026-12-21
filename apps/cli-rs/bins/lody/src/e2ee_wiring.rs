@@ -1149,24 +1149,76 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
     }
 
     fn pair_remote_machine_offer(&self, offer_token: &str, json_output: bool) -> PortResult<Value> {
+        use std::io::IsTerminal as _;
         let workspace_id =
             lody_core::e2ee::machine_pairing::RemoteMachineCommandV2::decode_payload(offer_token)?
                 .offer
                 .workspace_id;
         let _pairing = self.begin_pairing(workspace_id);
-        block_on_controller_fut(self.controller.pair_remote_offer_with_progress(
+        let interactive = !json_output && std::io::stderr().is_terminal();
+        let color = lody_entry::should_use_pairing_color(interactive);
+        let mut printer = lody_entry::PairTerminalPrinter::new(
+            std::io::stderr(),
+            json_output,
+            interactive,
+            color,
+        );
+        let result = block_on_controller_fut(self.controller.pair_remote_offer_with_events(
             offer_token,
-            |progress| {
-                lody_entry::PairArgs::write_confirmation(
-                    std::io::stderr().lock(),
-                    json_output,
-                    progress.workspace_id,
-                    progress.machine_id,
-                    progress.protection,
-                    progress.confirmation_summary,
-                )
+            |event| match event {
+                lody_backend::PairingEvent::Connecting => printer.on_connecting(),
+                lody_backend::PairingEvent::Prepared(c) => {
+                    printer.on_prepared(&lody_entry::PairConfirmationView {
+                        workspace_id: c.workspace_id,
+                        workspace_name: c.workspace_name,
+                        account_email: c.account_email,
+                        machine_id: c.machine_id,
+                        protection: c.protection,
+                        confirmation_summary: c.confirmation_summary,
+                        location: None,
+                        expires_at: Some(c.expires_at),
+                        now_ms: None,
+                    })
+                }
+                lody_backend::PairingEvent::Retrying(c) => {
+                    printer.on_retrying(&lody_entry::PairConfirmationView {
+                        workspace_id: c.workspace_id,
+                        workspace_name: c.workspace_name,
+                        account_email: c.account_email,
+                        machine_id: c.machine_id,
+                        protection: c.protection,
+                        confirmation_summary: c.confirmation_summary,
+                        location: None,
+                        expires_at: Some(c.expires_at),
+                        now_ms: None,
+                    })
+                }
+                lody_backend::PairingEvent::Claimed {
+                    confirmation: c,
+                    location,
+                    expires_at,
+                    now_ms,
+                } => printer.on_claimed(&lody_entry::PairConfirmationView {
+                    workspace_id: c.workspace_id,
+                    workspace_name: c.workspace_name,
+                    account_email: c.account_email,
+                    machine_id: c.machine_id,
+                    protection: c.protection,
+                    confirmation_summary: c.confirmation_summary,
+                    location: location.map(|loc| lody_entry::PairingLocationView {
+                        city: loc.city.as_deref(),
+                        region: loc.region.as_deref(),
+                        country: loc.country.as_deref(),
+                    }),
+                    expires_at: Some(expires_at),
+                    now_ms: Some(now_ms),
+                }),
+                lody_backend::PairingEvent::Admitting => printer.on_admitting(),
+                lody_backend::PairingEvent::Admitted => printer.on_admitted(),
             },
-        ))
+        ));
+        let _ = printer.finish();
+        result
     }
 
     fn e2ee_doctor_summary(&self) -> Value {

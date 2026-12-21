@@ -311,12 +311,13 @@ fn parse(args: &[&str]) -> PortResult<DispatchPlan> {
 fn e2ee_pair_confirmation_preserves_all_groups_and_escapes_machine_controls() {
     let summary = "bd2d520c d651d76b 90c30c3e 98930a2d 64109b44 e7ba7c87 d751b076 057eafce";
     let machine = "machine\n\x1b[2J";
+    let workspace = "workspace\n\x1b[2J";
     let render = |json| {
         let mut output = Vec::new();
         lody_entry::PairArgs::write_confirmation(
             &mut output,
             json,
-            "workspace",
+            workspace,
             machine,
             "os-keystore",
             summary,
@@ -325,18 +326,19 @@ fn e2ee_pair_confirmation_preserves_all_groups_and_escapes_machine_controls() {
         String::from_utf8(output).unwrap()
     };
     let human = render(false);
-    assert!(human.contains("Waiting for approval"));
-    assert!(human.contains("Workspace: workspace"));
-    assert!(human.contains("Protection: os-keystore"));
+    assert!(human.contains("[ NOT CONNECTED ]  Waiting for approval in Lody"));
+    assert!(human.contains("Verification Code"));
+    assert!(human.contains("workspace\\n\\x1b[2J"));
+    assert!(human.contains("os-keystore"));
     assert!(!human.contains('\x1b'));
-    assert!(human.contains("machine\\n"));
-    assert_eq!(human.lines().last(), Some(summary));
+    assert!(human.contains("bd2d520c   d651d76b   90c30c3e   98930a2d"));
+    assert!(human.contains("64109b44   e7ba7c87   d751b076   057eafce"));
     let progress = render(true);
     assert_eq!(progress.lines().count(), 1);
     assert_eq!(
         serde_json::from_str::<Value>(&progress).unwrap(),
         json!({
-            "status": "waitingForApproval", "machineId": machine, "workspaceId": "workspace",
+            "status": "waitingForApproval", "machineId": machine, "workspaceId": workspace,
             "protection": "os-keystore", "confirmationSummary": summary,
         })
     );

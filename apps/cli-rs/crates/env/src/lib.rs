@@ -616,6 +616,15 @@ impl HostEnv {
         })
     }
 
+    /// Whether terminal ANSI colors are permitted by `NO_COLOR` and `TERM`.
+    #[must_use]
+    pub fn terminal_color_allowed(&self) -> bool {
+        if self.inherited_env.contains_key(keys::NO_COLOR) {
+            return false;
+        }
+        self.inherited_env.get(keys::TERM).map(String::as_str) != Some("dumb")
+    }
+
     pub fn automation_command_env(&self) -> BTreeMap<String, String> {
         let mut env = self.inherited_env.clone();
         strip_blocked_child_env(&mut env);
