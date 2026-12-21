@@ -349,9 +349,7 @@ function buildMenuTemplate(
         },
         {
           label: t(locale, 'menu.feedback'),
-          click: () => {
-            void shell.openExternal('https://feedback.lody.ai')
-          }
+          click: () => sendMenuAction('feedback')
         }
       ]
     }
