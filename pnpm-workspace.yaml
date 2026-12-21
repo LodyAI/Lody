@@ -80,11 +80,11 @@ minimumReleaseAge: 10080
 
 minimumReleaseAgeExclude:
   # Explicit GA delivery: only the selected ACP release bypasses the seven-day window.
-  - '@sorbetai/acp@0.1.0-alpha.48'
-  - '@sorbetai/acp-darwin-arm64@0.1.0-alpha.48'
-  - '@sorbetai/acp-darwin-x64@0.1.0-alpha.48'
-  - '@sorbetai/acp-linux-arm64@0.1.0-alpha.48'
-  - '@sorbetai/acp-linux-x64@0.1.0-alpha.48'
+  - '@sorbetai/acp@0.1.0-alpha.49'
+  - '@sorbetai/acp-darwin-arm64@0.1.0-alpha.49'
+  - '@sorbetai/acp-darwin-x64@0.1.0-alpha.49'
+  - '@sorbetai/acp-linux-arm64@0.1.0-alpha.49'
+  - '@sorbetai/acp-linux-x64@0.1.0-alpha.49'
   - '@loro-dev/sqlite-riverrun@0.5.0'
   - '@loro-dev/sqlite-riverrun-darwin-arm64@0.5.0'
   - '@loro-dev/sqlite-riverrun-darwin-x64@0.5.0'
@@ -99,6 +99,11 @@ minimumReleaseAgeExclude:
   - '@sorbetai/runtime'
   - '@sorbetai/schema'
   - '@sorbetai/providers'
+  # Control alpha.49 pins @babel/parser 7.29.20 for Pi plugin AST preflight.
+  - '@babel/parser@7.29.20'
+  - '@babel/types@7.29.20'
+  - '@babel/helper-string-parser@7.29.20'
+  - '@babel/helper-validator-identifier@7.29.20'
   - 'effect@4.1.0'
   - 'acorn@8.19.0'
   - 'openai@7.59.0'
