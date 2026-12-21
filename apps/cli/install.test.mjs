@@ -36,6 +36,14 @@ function fixture() {
     { mode: 0o700 }
   );
   fs.writeFileSync(
+    path.join(bin, 'ldconfig'),
+    `#!/bin/sh
+printf '\\tlibatomic.so.1 (libc6,x86-64) => /lib/x86_64-linux-gnu/libatomic.so.1\\n'
+printf '\\tlibstdc++.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libstdc++.so.6\\n'
+`,
+    { mode: 0o700 }
+  );
+  fs.writeFileSync(
     path.join(bin, 'curl'),
     `#!/bin/sh
 while [ "$#" -gt 0 ]; do
@@ -67,13 +75,14 @@ if [ "$1" = __sea-install-node ]; then test -f "$2" || exit 1; else printf '%s\\
   ];
   const save = () => fs.writeFileSync(path.join(root, 'meta'), lines.join('\n') + '\n');
   save();
-  const run = (args = [], source = installer) =>
+  const run = (args = [], source = installer, extraEnv = {}) =>
     spawnSync('/bin/sh', [source, ...args], {
       env: {
         PATH: bin,
         HOME: path.join(root, 'home'),
         LODY_INSTALL_BASE_URL: 'http://127.0.0.1:12345',
         LODY_INSTALL_FIXTURE: root,
+        ...extraEnv,
       },
       encoding: 'utf8',
     });
@@ -228,6 +237,122 @@ test(
       }
     } finally {
       fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+);
+test(
+  'missing Linux shared libraries fail before download with a copy-pasteable install command matching root, sudo, or no-sudo environments',
+  { skip: process.platform === 'win32' },
+  () => {
+    const cases = [
+      {
+        name: 'root with apt-get omits sudo',
+        uid: '0',
+        tools: ['apt-get'],
+        expected: '  apt-get update && apt-get install -y libatomic1',
+        forbidden: 'sudo',
+      },
+      {
+        name: 'non-root with sudo and apt-get uses sudo',
+        uid: '1000',
+        tools: ['apt-get', 'sudo'],
+        expected: '  sudo apt-get update && sudo apt-get install -y libatomic1',
+      },
+      {
+        name: 'non-root without sudo uses su -c and suggests npm fallback',
+        uid: '1000',
+        tools: ['apt-get', 'su'],
+        expected: "  su -c 'apt-get update && apt-get install -y libatomic1'",
+        alsoExpected: '  npm install -g lody',
+        forbidden: 'sudo ',
+      },
+      {
+        name: 'non-root without sudo or su prints raw dnf command and npm fallback',
+        uid: '1000',
+        tools: ['dnf'],
+        expected: '  dnf install -y libatomic',
+        alsoExpected: '  npm install -g lody',
+        forbidden: 'sudo ',
+      },
+    ];
+    for (const c of cases) {
+      const f = fixture();
+      try {
+        fs.writeFileSync(
+          path.join(f.bin, 'ldconfig'),
+          "#!/bin/sh\nprintf '\\tlibstdc++.so.6 (libc6,AArch64) => /lib/aarch64-linux-gnu/libstdc++.so.6\\n'\n",
+          { mode: 0o700 }
+        );
+        fs.writeFileSync(path.join(f.bin, 'id'), `#!/bin/sh\necho ${c.uid}\n`, { mode: 0o700 });
+        for (const tool of c.tools) {
+          fs.writeFileSync(path.join(f.bin, tool), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+        }
+        const result = f.run(['--no-start']);
+        assert.notEqual(result.status, 0, c.name);
+        assert.match(result.stderr, /Missing required system library: libatomic\.so\.1/, c.name);
+        assert.equal(result.stderr.includes(c.expected), true, `${c.name}:\n${result.stderr}`);
+        if (c.alsoExpected) {
+          assert.equal(
+            result.stderr.includes(c.alsoExpected),
+            true,
+            `${c.name}:\n${result.stderr}`
+          );
+        }
+        if (c.forbidden) {
+          assert.equal(result.stderr.includes(c.forbidden), false, `${c.name}:\n${result.stderr}`);
+        }
+        assert.equal(fs.existsSync(path.join(f.root, 'requests')), false, c.name);
+      } finally {
+        fs.rmSync(f.root, { recursive: true, force: true });
+      }
+    }
+  }
+);
+test(
+  'musl Linux fails before download and runtime shared-library errors still print the one-line fix command',
+  { skip: process.platform === 'win32' },
+  () => {
+    const musl = fixture();
+    try {
+      fs.writeFileSync(
+        path.join(musl.bin, 'ldd'),
+        '#!/bin/sh\necho "musl libc (aarch64)" >&2\nexit 1\n',
+        { mode: 0o700 }
+      );
+      const res = musl.run(['--no-start']);
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, /musl detected/);
+      assert.match(res.stderr, /npm install -g lody/);
+      assert.equal(fs.existsSync(path.join(musl.root, 'requests')), false);
+    } finally {
+      fs.rmSync(musl.root, { recursive: true, force: true });
+    }
+
+    // When preflight is bypassed (e.g. custom LD_LIBRARY_PATH), execution failure still prints the fix command.
+    const runtime = fixture();
+    try {
+      const brokenCapsule = Buffer.from(
+        '#!/bin/sh\necho "$0: error while loading shared libraries: libatomic.so.1: cannot open shared object file: No such file or directory" >&2\nexit 127\n'
+      );
+      const compressed = gzipSync(brokenCapsule);
+      fs.writeFileSync(path.join(runtime.root, 'daemon.gz'), compressed);
+      runtime.lines[7] = sha(compressed);
+      runtime.lines[8] = String(compressed.length);
+      runtime.lines[9] = sha(brokenCapsule);
+      runtime.lines[10] = String(brokenCapsule.length);
+      runtime.save();
+      fs.writeFileSync(path.join(runtime.bin, 'id'), '#!/bin/sh\necho 0\n', { mode: 0o700 });
+      fs.writeFileSync(path.join(runtime.bin, 'apt-get'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      const res = runtime.run(['--no-start'], installer, { LD_LIBRARY_PATH: '/custom/lib' });
+      assert.equal(res.status, 127);
+      assert.match(res.stderr, /libatomic\.so\.1: cannot open shared object file/);
+      assert.equal(
+        res.stderr.includes('  apt-get update && apt-get install -y libatomic1'),
+        true,
+        res.stderr
+      );
+    } finally {
+      fs.rmSync(runtime.root, { recursive: true, force: true });
     }
   }
 );
