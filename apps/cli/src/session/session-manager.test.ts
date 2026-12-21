@@ -2,7 +2,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   encodeProjectPreparationProgress,
@@ -1611,6 +1622,174 @@ describe('SessionManager worktree setup', () => {
     await expect(
       createSessionInner(manager, { ...config, sessionId: 'fresh-broken' as SessionId })
     ).rejects.toThrow();
+  });
+
+  it('never degrades a worktree resume into the original project directory', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const sessionId = 'resume-worktree-gone' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
+    // Archived: the worktree and its session branch are gone, the user's checkout remains.
+    const resumed = await createSessionInner(
+      manager,
+      createSessionConfig({
+        sessionId,
+        branch: 'main',
+        restoreBranchName: 'session/archived-and-gone',
+        workdir: sourceDir,
+        resume: true,
+        project: {
+          kind: 'local',
+          localProjectId: 'local-project-1' as LocalProjectId,
+          branch: 'main',
+          useWorktree: true,
+        },
+      })
+    );
+
+    expect(warnings).toEqual([
+      expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+    expect(resumed.getWorkdir()).toBe(getDefaultSessionWorkdir(sessionId));
+  });
+
+  it('resumes a direct folder conversation with a warning after the folder moved', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const sessionId = 'resume-direct-moved' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const config = createSessionConfig({
+      sessionId,
+      workdir: sourceDir,
+      project: { kind: 'local', localProjectId: 'local-project-1' as LocalProjectId },
+    });
+    expect((await createSessionInner(manager, config)).getWorkdir()).toBe(sourceDir);
+    renameSync(sourceDir, `${sourceDir}-moved`);
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
+    const resumed = await createSessionInner(manager, { ...config, resume: true });
+
+    expect(warnings).toEqual([
+      expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+    expect(resumed.getWorkdir()).toBe(getDefaultSessionWorkdir(sessionId));
+  });
+
+  it.each([
+    ['its own Project group directory', false],
+    ['the default directory when that directory escapes storage', true],
+  ])('resumes a Project group whose local member is gone in %s', async (_label, escaped) => {
+    const sessionId = 'resume-group-member-gone' as SessionId;
+    const projectRun = {
+      id: '12345678-1234-4234-8234-123456789012' as never,
+      name: 'Group',
+      root: 'project-group-12345678-1234-4234-8234-123456789012',
+      members: {
+        ['docs' as keyof NonNullable<SessionConfig['projectRun']>['members']]: {
+          o: 0,
+          src: {
+            kind: 'local' as const,
+            machineId: 'machine-1' as MachineId,
+            localProjectId: 'docs' as LocalProjectId,
+          },
+          placement: { kind: 'root' as const, dir: 'docs' },
+          path: 'docs',
+          base: 'HEAD',
+          branch: 'session/resume-g',
+        },
+        ['web' as keyof NonNullable<SessionConfig['projectRun']>['members']]: {
+          o: 1,
+          src: {
+            kind: 'local' as const,
+            machineId: 'machine-1' as MachineId,
+            localProjectId: 'web' as LocalProjectId,
+          },
+          placement: { kind: 'root' as const, dir: 'web' },
+          path: 'web',
+          base: 'HEAD',
+          branch: 'session/resume-g',
+        },
+      },
+    } satisfies NonNullable<SessionConfig['projectRun']>;
+    const groupWorkdir = path.join(
+      getLodyDataDir(),
+      'repos',
+      projectRun.root,
+      'worktrees',
+      sessionId
+    );
+    if (escaped) {
+      const outside = path.join(tempHome, 'outside');
+      mkdirSync(outside, { recursive: true });
+      mkdirSync(path.dirname(groupWorkdir), { recursive: true });
+      symlinkSync(outside, groupWorkdir);
+    } else mkdirSync(groupWorkdir, { recursive: true });
+    const workspaceDocument = createWorkspaceDocument(new Map());
+    vi.spyOn(workspaceDocument, 'getOrCreateSessionDoc').mockResolvedValue({
+      getMetaState: async () => ({ projectRun }),
+      setProjectRun: async () => {},
+    } as never);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      workspaceDocument,
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    // The member's local project was removed from this machine.
+    vi.spyOn(manager, 'resolveLocalProjectRootPath').mockResolvedValue(null);
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+    const prepareCredentials = (config: SessionConfig) =>
+      (
+        manager as unknown as {
+          prepareGitHubRepoSessionConfig(
+            config: SessionConfig
+          ): Promise<import('./session-credentials').SessionCredentials>;
+        }
+      ).prepareGitHubRepoSessionConfig(config);
+    // Credential preparation resolves the same members; only a fresh start fails on them.
+    await expect(
+      prepareCredentials(createSessionConfig({ sessionId, projectRun }))
+    ).rejects.toThrow('Project group member is unavailable');
+    const config = createSessionConfig({ sessionId, projectRun, resume: true });
+    const credentials = await prepareCredentials(config);
+
+    const resumed = await createSessionInner(manager, config);
+    await credentials.release();
+
+    expect(warnings).toEqual([
+      expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+    expect(resumed.getWorkdir()).toBe(
+      escaped ? getDefaultSessionWorkdir(sessionId) : realpathSync(groupWorkdir)
+    );
   });
 
   it('still refuses a resume whose execution inputs are not authorized', async () => {

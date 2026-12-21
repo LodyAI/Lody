@@ -1,11 +1,13 @@
 import { Effect } from 'effect';
 import { applyMachineAgentLaunch } from '@/lib/machine-agent-rows';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { WorkspaceGitService } from './workspace-git-service';
 import {
   reconcileProjectMemberLink,
   resolveProjectFileRoots,
 } from './worktree/project-member-access';
 import {
+  containedProjectGroupWorkdir,
   materializeProjectGroup,
   projectGroupDirectory,
   resolveProjectGroupRepositories,
@@ -1069,7 +1071,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (requestedResumeSessionId && requestedForkSessionId) {
       throw new Error('ACP resume and fork startup hints are mutually exclusive');
     }
-    const credentials = await this.prepareGitHubRepoSessionConfig(config);
+    const credentials = await this.prepareGitHubRepoSessionConfig(config, signal);
     let session: Session | undefined;
     let usageState: 'starting' | 'active' | 'failed' = 'starting';
     const pendingUsage: Parameters<CreateAgentConfig['onUsageUpdate']>[] = [];
@@ -1525,7 +1527,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return cached?.profile;
   }
 
-  private async prepareGitHubRepoSessionConfig(config: SessionConfig): Promise<SessionCredentials> {
+  private async prepareGitHubRepoSessionConfig(
+    config: SessionConfig,
+    signal?: AbortSignal
+  ): Promise<SessionCredentials> {
     let parentProject: ProjectRef | undefined;
     if (config.parentSessionId && !config.projectRun) {
       const ownerDoc = await this.workspaceDocument.getOrCreateSessionDoc(
@@ -1549,19 +1554,32 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       });
       await owner.updateProjectRun(config.parentSessionId ?? config.sessionId!, async (run) => {
         await config.authorizeExecutionInputs?.({ projectRun: run });
-        const resolved = await resolveProjectGroupRepositories(run, {
-          machineId: this.machineId,
-          resolveLocalRoot: (id) => this.resolveLocalProjectRootPath(id),
-          listLocalProjects: async () =>
-            Object.values(
-              await readMachineLocalProjects(
-                this.workspaceDocument.repo,
-                this.workspaceId,
-                this.machineId
-              )
-            ),
-          allowManagedClone: this.cloudPort.githubTokens !== null,
-        });
+        let resolved: Awaited<ReturnType<typeof resolveProjectGroupRepositories>>;
+        try {
+          resolved = await resolveProjectGroupRepositories(run, {
+            machineId: this.machineId,
+            resolveLocalRoot: (id) => this.resolveLocalProjectRootPath(id),
+            listLocalProjects: async () =>
+              Object.values(
+                await readMachineLocalProjects(
+                  this.workspaceDocument.repo,
+                  this.workspaceId,
+                  this.machineId
+                )
+              ),
+            allowManagedClone: this.cloudPort.githubTokens !== null,
+          });
+        } catch (error) {
+          if (!config.resume || !this.isDegradableResumeFailure(error, signal)) throw error;
+          // A resume keeps the recorded receipts and still isolates credentials through the
+          // managed broker; workspace preparation reports the unavailable member and degrades.
+          this.logger.debug(
+            `[${config.sessionId}] Project group repositories unresolved for credentials: ${formatErrorMessage(error)}`
+          );
+          hasManagedMember = true;
+          config.projectRun = run;
+          return run;
+        }
         for (const [id, target] of resolved) {
           const member = run.members[id as keyof typeof run.members];
           if (!member) throw new Error('Missing resolved project member');
@@ -2204,9 +2222,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
   /**
    * Resuming an existing conversation never stops on its repositories: a failed checkout,
-   * branch restore, submodule or setup script becomes a warning, and the agent continues in
-   * the directory it last used (or its own default directory when that is gone).
-   * Authorization, cancellation and temporary OS exhaustion still fail the start.
+   * branch restore, submodule or setup script, or a last directory that no longer exists,
+   * becomes a warning, and the agent continues in a directory this conversation verifiably
+   * owned (or its own default directory). Authorization, cancellation and temporary OS
+   * exhaustion still fail the start.
    */
   private async prepareSessionWorkdir(
     config: SessionConfig,
@@ -2225,55 +2244,82 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           throw error;
         }
       };
+    let failure: unknown;
     try {
-      return await this.prepareSessionWorkdirStrict(config, credentials, signal);
-    } catch (error) {
-      // Temporary OS exhaustion keeps its own bounded start retry.
+      const prepared = await this.prepareSessionWorkdirStrict(config, credentials, signal);
       if (
-        authorizationFailures.has(error) ||
-        signal?.aborted ||
-        isTransientSessionStartError(error)
+        !prepared.workdir ||
+        fs.statSync(prepared.workdir, { throwIfNoEntry: false })?.isDirectory()
       )
+        return prepared;
+      failure = new Error(`Working directory no longer exists: ${prepared.workdir}`);
+    } catch (error) {
+      if (authorizationFailures.has(error) || !this.isDegradableResumeFailure(error, signal))
         throw error;
-      const workdir = this.findResumeFallbackWorkdir(config);
-      this.logger.warn(
-        `[${config.sessionId}] Resuming without completing workspace preparation (workdir=${workdir ?? 'default'}): ${formatErrorWithCauses(error)}`
-      );
-      this.emit('onAgentWarning', config.sessionId!, {
-        source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
-        message: formatErrorMessage(error),
-      });
-      return { workdir };
+      failure = error;
     } finally {
       if (authorize) config.authorizeExecutionInputs = authorize;
     }
+    const workdir = await this.findResumeFallbackWorkdir(config);
+    this.logger.warn(
+      `[${config.sessionId}] Resuming without completing workspace preparation (workdir=${workdir ?? 'default'}): ${formatErrorWithCauses(failure)}`
+    );
+    this.emit('onAgentWarning', config.sessionId!, {
+      source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
+      message: formatErrorMessage(failure),
+    });
+    return { workdir };
   }
 
-  /** The directory this conversation last worked in, if it is still a directory. */
-  private findResumeFallbackWorkdir(config: SessionConfig): string | undefined {
-    const candidates: Array<() => string | undefined> = [
-      () =>
-        config.projectRun
-          ? path.join(
-              projectGroupDirectory(config.projectRun),
-              'worktrees',
-              config.parentSessionId ?? config.sessionId!
-            )
-          : undefined,
-      () =>
-        this.resolveSessionWorktreeTarget(config)?.manager.getWorktreeHostPath(config.sessionId!),
-      () => config.workdir,
-    ];
-    for (const candidate of candidates) {
-      try {
-        const directory = candidate();
-        if (directory && fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory())
-          return directory;
-      } catch {
-        // An unresolvable candidate only removes that fallback.
+  /** Temporary OS exhaustion keeps its own bounded start retry; cancellation stays fatal. */
+  private isDegradableResumeFailure(error: unknown, signal: AbortSignal | undefined): boolean {
+    return !signal?.aborted && !isTransientSessionStartError(error);
+  }
+
+  /**
+   * A directory this conversation verifiably worked in. Lody-managed directories must
+   * still resolve inside their storage root; the user's own project directory is used only
+   * by a conversation that worked there directly, never by a worktree conversation.
+   */
+  private async findResumeFallbackWorkdir(config: SessionConfig): Promise<string | undefined> {
+    const ownerId = config.parentSessionId ?? config.sessionId!;
+    const isDirectory = (directory: string | null | undefined) =>
+      Boolean(directory && fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory());
+    try {
+      if (config.projectRun) {
+        const root = await containedProjectGroupWorkdir(config.projectRun, ownerId);
+        return root && isDirectory(root) ? root : undefined;
       }
+      const ownerMeta = await (
+        await this.workspaceDocument.getOrCreateSessionDoc(ownerId)
+      ).getMetaState();
+      const worktreeSession =
+        ownerMeta?.isWorktree === true ||
+        config.project?.kind !== 'local' ||
+        config.project.useWorktree === true;
+      if (!worktreeSession) return isDirectory(config.workdir) ? config.workdir : undefined;
+      const manager = this.resolveSessionWorktreeTarget({
+        ...config,
+        parentSessionId: undefined,
+      })?.manager;
+      if (!manager) return undefined;
+      // Like Project groups, the worktree must resolve to exactly its own managed path.
+      const expected = manager.getWorktreeHostPath(ownerId);
+      const worktree = await fs.promises.realpath(expected).catch(() => null);
+      const reposRoot = await fs.promises.realpath(path.join(getLodyDataDir(), 'repos'));
+      const relative = path.relative(reposRoot, expected);
+      return worktree &&
+        isDirectory(worktree) &&
+        !relative.startsWith('..') &&
+        path.relative(reposRoot, worktree) === relative
+        ? worktree
+        : undefined;
+    } catch (error) {
+      this.logger.debug(
+        `[${config.sessionId}] No verified directory to resume in: ${formatErrorMessage(error)}`
+      );
+      return undefined;
     }
-    return undefined;
   }
 
   private async prepareSessionWorkdirStrict(
