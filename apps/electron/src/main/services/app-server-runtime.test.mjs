@@ -27,6 +27,9 @@ function transpileIntoRealm(source, deps, extraGlobals = {}) {
       process,
       Buffer,
       URL,
+      AbortController,
+      AbortSignal,
+      DOMException,
       console,
       setTimeout: (...args) => globalThis.setTimeout(...args),
       clearTimeout: (id) => globalThis.clearTimeout(id),
@@ -2721,6 +2724,7 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
   })
   const authSource = await readFile(new URL('./auth-service.ts', import.meta.url), 'utf8')
   let persistedCookie = 'better-auth.session_token=cookie-b'
+  let getSessionCalls = 0
   const { AuthService } = transpileIntoRealm(
     authSource.replaceAll('import.meta.env', '({})'),
     {
@@ -2730,9 +2734,15 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
         authClient: {
           getCookie: () => persistedCookie,
           getSession: async () => {
-            const err = new Error('HTTP 503 Service Unavailable')
-            err.status = 503
-            throw err
+            getSessionCalls += 1
+            return {
+              data: null,
+              error: {
+                status: 503,
+                statusText: 'Service Unavailable',
+                message: 'Service Unavailable'
+              }
+            }
           },
           signOut: async () => {}
         }
@@ -2764,9 +2774,13 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
     }).userId,
     'user-a'
   )
-  // Step 2: Cached identity is still A, while getBootstrapSession falls back to unverified cookie-b.
+  // Step 2: Cached identity is still A, while getBootstrapSession hits the mocked 503 and falls back to unverified cookie-b.
   assert.equal(authService.getCachedSessionIdentity().userId, 'user-a')
   const bootstrap = await authService.getBootstrapSession()
+  assert.ok(
+    getSessionCalls >= 1,
+    'getBootstrapSession must actually invoke mocked authClient.getSession'
+  )
   assert.equal(bootstrap?.token, 'cookie-b')
   assert.equal(bootstrap?.userId, null)
 
@@ -3164,4 +3178,167 @@ void test('Round 7 P1: onAuthenticated never swallows a queued manual disable in
   )
 
   await rt.shutdown('test_done')
+})
+
+void test('Round 8 P1: same-account cookie with persisted binding reuses existing CLI key under 503/network error on logged-in and cold start without loosening new mints', async (t) => {
+  const { makeOfflineAuthIdentityCache } = await import('../auth-storage.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r8-p1-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const emptyDir = await mkdtemp(join(tmpdir(), 'lody-r8-p1-empty-'))
+  t.after(() => rm(emptyDir, { recursive: true, force: true }))
+
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  const authSource = await readFile(new URL('./auth-service.ts', import.meta.url), 'utf8')
+  const persistedCookie = 'better-auth.session_token=cookie-a.sig'
+  let sessionMode = 'online'
+  let getSessionCalls = 0
+  const { AuthService } = transpileIntoRealm(
+    authSource.replaceAll('import.meta.env', '({})'),
+    {
+      electron: { app: { isPackaged: false }, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => persistedCookie,
+          getSession: async () => {
+            getSessionCalls += 1
+            if (sessionMode === 'online') {
+              return {
+                data: { user: { id: 'user-a' }, session: { token: 'cookie-a' } },
+                error: null
+              }
+            }
+            if (sessionMode === 'http_503') {
+              return {
+                data: null,
+                error: {
+                  status: 503,
+                  statusText: 'Service Unavailable',
+                  message: 'Service Unavailable'
+                }
+              }
+            }
+            throw new TypeError('fetch failed')
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+          getState() {
+            return { phase: 'idle' }
+          }
+        }
+      },
+      '../platform': {
+        desktopInstallationProfile: { releaseChannel: 'stable' },
+        isLocalPlatform: () => false
+      },
+      '@lody/shared/electron-ipc': {}
+    },
+    { console: { ...console, warn: () => {} } }
+  )
+
+  let mintCalls = 0
+  const makeHandlers = (authService, targetDir = dir) =>
+    createHostRequestHandlers({
+      dataDir: targetDir,
+      packaged: false,
+      devCustody: true,
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        isAsyncEncryptionAvailable: async () => true,
+        encryptString: (s) => Buffer.from(s, 'utf8'),
+        decryptString: (b) => b.toString('utf8')
+      },
+      authSiteOrigin: 'https://auth.lody.example',
+      controlApiOrigin: 'https://convex.lody.example',
+      authService,
+      fetchFn: async (url) => {
+        if (String(url).endsWith('/api/cli/api-key/create')) {
+          mintCalls += 1
+          return new Response(
+            JSON.stringify({
+              apiKey: `lody_cli_user_a_${mintCalls}`,
+              apiKeyId: `kid-a-${mintCalls}`
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+        }
+        return new Response('not found', { status: 404 })
+      }
+    })
+
+  // 1. Online sign-in seeds offline identity binding + seals user-a's CLI key on disk.
+  const loggedInAuth = new AuthService()
+  await loggedInAuth.getSession()
+  assert.equal(loggedInAuth.getCachedSessionIdentity().userId, 'user-a')
+  const onlineHandlers = makeHandlers(loggedInAuth)
+  const seeded = await onlineHandlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(seeded, { token: 'lody_cli_user_a_1', userId: 'user-a' })
+  assert.equal(mintCalls, 1)
+
+  // 2. Cover all 4 combinations: (logged_in | cold_start) x (http_503 | network_error).
+  for (const startKind of ['logged_in', 'cold_start']) {
+    for (const failureMode of ['http_503', 'network_error']) {
+      sessionMode = failureMode
+      const auth = startKind === 'logged_in' ? loggedInAuth : new AuthService()
+      const handlers = makeHandlers(auth)
+      const callsBefore = getSessionCalls
+
+      const sessionReply = await handlers['host/auth-token']({
+        serverId: 'lody-cloud',
+        targetOrigin: 'https://auth.lody.example'
+      })
+      assert.ok(
+        getSessionCalls > callsBefore,
+        `${startKind}/${failureMode}: must actually call mocked authClient.getSession`
+      )
+      assert.equal(
+        sessionReply.userId,
+        'user-a',
+        `${startKind}/${failureMode}: bound cookie must return userId='user-a', got ${JSON.stringify(sessionReply)}`
+      )
+      assert.ok(sessionReply.token, `${startKind}/${failureMode}: must return token`)
+
+      const cliReply = await handlers['host/auth-token']({
+        serverId: 'lody-cloud',
+        targetOrigin: 'https://auth.lody.example',
+        credentialKind: 'cli_api_key'
+      })
+      assert.deepEqual(
+        cliReply,
+        { token: 'lody_cli_user_a_1', userId: 'user-a' },
+        `${startKind}/${failureMode}: must reuse existing sealed CLI key for user-a, got ${JSON.stringify(cliReply)}`
+      )
+      assert.equal(mintCalls, 1, `${startKind}/${failureMode}: must not mint a new CLI key`)
+    }
+  }
+
+  // 3. Minting a NEW key still requires online verification (cold_start + 503 with no existing key refuses mint).
+  sessionMode = 'http_503'
+  const coldNoKeyHandlers = makeHandlers(new AuthService(), emptyDir)
+  const noMintReply = await coldNoKeyHandlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(
+    noMintReply,
+    {},
+    `offline cookie fallback must not mint a brand-new CLI key, got ${JSON.stringify(noMintReply)}`
+  )
+  assert.equal(mintCalls, 1, 'must not call /api/cli/api-key/create without online verification')
 })

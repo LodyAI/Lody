@@ -644,6 +644,18 @@ export class AuthService {
     return null
   }
 
+  /**
+   * Returns the persisted offline account id bound directly to `token`, if any.
+   * Checks only the supplied token and never borrows another bearer's identity.
+   */
+  readOfflineIdentityForToken(token: string): string | null {
+    try {
+      return offlineAuthIdentity.read(token)
+    } catch {
+      return null
+    }
+  }
+
   private retainOfflineIdentity(token: string | null, userId: string | null): void {
     if (!token || !userId) return
     try {

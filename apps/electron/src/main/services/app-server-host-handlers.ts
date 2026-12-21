@@ -575,10 +575,21 @@ export function createHostRequestHandlers(
       }
       let token: string | null = null
       let verifiedUserId: string | null = null
+      let canMintNewCliKey = true
       if (source.getBootstrapSession) {
         const bootstrap = await source.getBootstrapSession()
         token = bootstrap?.token ?? null
-        verifiedUserId = bootstrap?.userId ?? null
+        const onlineVerifiedUserId = bootstrap?.userId ?? null
+        // When online verification is unavailable (503 / offline cold start), accept
+        // the returned cookie only if it directly matches its own persisted account
+        // binding. Existing sealed/in-memory keys can be reused; minting still requires
+        // online verification.
+        const offlineCookieUserId =
+          !onlineVerifiedUserId && token && source.readOfflineIdentityForToken
+            ? source.readOfflineIdentityForToken(token)
+            : null
+        verifiedUserId = onlineVerifiedUserId ?? offlineCookieUserId
+        canMintNewCliKey = Boolean(onlineVerifiedUserId)
       } else if (source.getSessionToken) {
         token = await source.getSessionToken()
         verifiedUserId = source.getCachedSessionIdentity().userId
@@ -660,6 +671,7 @@ export function createHostRequestHandlers(
           }
         }
 
+        if (!canMintNewCliKey) return {}
         if (hasSignOutRaced()) return {}
         const fetchImpl = await resolveDefaultFetch(options)
         if (p.forceRefresh && canSeal && cached?.apiKeyId) {
