@@ -6688,7 +6688,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       return meta?.parentSessionId;
     });
     if (parentSessionId && parentSessionId !== this.sessionId) {
-      await this.setParentLastMessageAt(parentSessionId, next, { alertUser });
+      await this.setParentLastMessageAt(parentSessionId, next);
     }
   }
 
@@ -6712,18 +6712,19 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     await this.repo.upsertDocMeta(this.roomId, { awaitingUserSince: undefined });
   }
 
-  private async setParentLastMessageAt(
-    parentSessionId: SessionId,
-    timestamp: number,
-    options?: { alertUser?: boolean }
-  ) {
-    const alertUser = options?.alertUser !== false;
+  /**
+   * Rolls a child tab's activity onto its workspace's main session so the
+   * workspace sorts, stays unsettled and keeps its shared worktree while any tab
+   * works. Unread stays per tab: the child carries its own `unreadMessageAt`, and
+   * every surface showing a whole workspace aggregates its tabs.
+   */
+  private async setParentLastMessageAt(parentSessionId: SessionId, timestamp: number) {
     const parentRoomId = getSessionRoomId(parentSessionId);
     return this.activityWrites.enqueue(parentRoomId, async () => {
       const parent = await this.repo.getDocMeta(parentRoomId);
       if (isLoroRepoDocDeleted(parent)) return;
       const parentMeta = parent?.meta as SessionMeta | undefined;
-      const patch = computeActivityWatermarkPatch(parentMeta, timestamp, { alertUser });
+      const patch = computeActivityWatermarkPatch(parentMeta, timestamp, { alertUser: false });
       if (Object.keys(patch).length > 0) {
         await this.repo.upsertDocMeta(parentRoomId, patch);
       }

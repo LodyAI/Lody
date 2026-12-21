@@ -70,6 +70,11 @@ remain deferred.
     human message restores normal unread alerting. Manually clicking **Mark as
     unread** lifts `unreadMessageAt` alongside `lastReadAt` so quiet rows can
     still be flagged.
+  - Unread is per tab. A child Tab's activity still advances its workspace
+    main session's `lastMessageAt` (sorting, settling, worktree cleanup and PR
+    polling treat the workspace as one), but never its `unreadMessageAt`;
+    otherwise every child message lit the main tab. Surfaces showing a whole
+    workspace OR the unread state of its Tabs.
 - **Bidirectional adjustment and explicit `settle`**:
   - Agents use `lody_session_create` (`standalone`, `parentConversationId` via
     mutually exclusive `SessionCreatePlacement`), `lody_session_manage`

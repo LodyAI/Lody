@@ -27,6 +27,7 @@ Translation: current
 - **回执对称性与 `unreadMessageAt` 水位**：
   - `lody_session_create({ standalone: true })` 持久化 `parentConversationId: null` 与 `_lodyStandaloneCreate: true`，跳过 Role 同机自动开 Tab，输入落盘后立即完成 Operation 且不向发起方 Inbox 派发回执/唤醒，并在正常完成时点亮人类未读。
   - 默认子任务与 `lody_session_chat` 存在 Agent 回执消费方：正常完成照常推进 `lastMessageAt`（保留排序、PR 轮询与 7 天自动沉降），但保持 `unreadMessageAt` 静默（如此前已有人类未读则保留水位、绝不抹除）。等待授权/提问（`Waiting`）与未查看失败回合（红色感叹号 `hasFailedTurn`）仍会展示；人类发消息后恢复正常未读提醒。手动点击「标记为未读」会同步抬升 `unreadMessageAt`，保证静默子对话也可手动标未读。
+  - 未读按 Tab 各自计算。子 Tab 的活动仍会推进所在工作区主会话的 `lastMessageAt`（排序、沉降、worktree 清理与 PR 轮询把整个工作区视为一体），但不推进它的 `unreadMessageAt`，否则每条子 Tab 消息都会点亮主 Tab。展示整个工作区的界面对各 Tab 的未读取并集。
 - **双向调整与显式 `settle`**：
   - Agent 侧通过 `lody_session_create`（互斥联合类型 `SessionCreatePlacement` 承载 `standalone`、`parentConversationId` 与 `useCurrentSessionAsParent`）、`lody_session_manage`（`set_parent`、`settle`，支持单条与 1–20 批量；目标运行中回合由 `TurnHandle.settleOnCompletion` 绑定到当前 `turnId`，并在完成写入通过共享单调 `computeActivityWatermarkPatch` 原子补写 `settledAt`，不回退水位也不覆盖更新的 snooze）和 `lody_session_list`（`parentConversation` 过滤及 `parentConversationId` / `settledAt` 字段）操作。因果发送方（`turnNotificationAudience`）与提醒对象（`resolveEffectiveTurnAudience`）严格分离；`standalone` 创建 Operation 在 `OperationStore.finish` 中原子持久化终态 `items_json`，并将 `operation_progress` 卡片稳定在 `'created'`。
   - 人类侧在侧栏行菜单、`SessionHeaderMenu`、移动端 WebView 菜单与 `SessionRelationsChip` 中提供入口，统一唤起工作区单例 `<ParentConversationPickerHost />`（关闭零 Hook 订阅，从实时 `allActiveSessionsAtom` 推导当前根父节点与合法候选）。
