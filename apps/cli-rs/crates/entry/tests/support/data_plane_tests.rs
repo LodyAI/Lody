@@ -133,6 +133,7 @@ fn remote_refresh_merges_plain_rows_without_erasing_sessions_or_e2ee_state() {
 struct StubDataPlaneSync {
     imports: Mutex<Vec<DataPlaneDelta>>,
     next_export: Mutex<Option<String>>,
+    next_custom_export: Mutex<Option<lody_app::DataPlaneSyncResult>>,
     export_seq: AtomicU64,
 }
 
@@ -141,6 +142,7 @@ impl StubDataPlaneSync {
         Self {
             imports: Mutex::new(Vec::new()),
             next_export: Mutex::new(None),
+            next_custom_export: Mutex::new(None),
             export_seq: AtomicU64::new(1),
         }
     }
@@ -153,6 +155,9 @@ impl DataPlaneSyncPort for StubDataPlaneSync {
         _room: &DataPlaneRoom,
         _have_version: Option<&str>,
     ) -> PortResult<lody_app::DataPlaneSyncResult> {
+        if let Some(custom) = self.next_custom_export.lock().clone() {
+            return Ok(custom);
+        }
         let payload = self
             .next_export
             .lock()
@@ -556,6 +561,126 @@ async fn ephemeral_monitor_burst_is_bounded_and_preserves_ordered_room_sync() {
         saw_ordered_update,
         "ordered room update must be delivered despite ephemeral burst"
     );
+
+    shutdown.cancel();
+    server_task.await.expect("dp server join");
+}
+
+#[tokio::test]
+async fn flock_join_with_large_server_version_stays_within_max_frame_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sync_port = Arc::new(StubDataPlaneSync::new());
+
+    let mut entries = Map::new();
+    let mut version_map = Map::new();
+    for idx in 0..40 {
+        let peer_id = format!("ephemeral-peer-{idx:04}");
+        version_map.insert(
+            peer_id.clone(),
+            json!({ "physicalTime": 1_700_000_000_000u64 + idx as u64, "logicalCounter": 1 }),
+        );
+        entries.insert(
+            format!("[\"m\",\"session-{idx}\",\"title\"]"),
+            json!({
+                "c": format!("{},1,{peer_id}", 1_700_000_000_000u64 + idx as u64),
+                "d": format!("工作区同步-{}-{}", "字".repeat(20), idx),
+            }),
+        );
+    }
+    let server_version = serde_json::to_string(&Value::Object(version_map)).expect("sv json");
+    *sync_port.next_custom_export.lock() = Some(lody_app::DataPlaneSyncResult {
+        payload: Some(DataPlaneDelta::FlockJson {
+            bundle: json!({ "version": 0, "entries": entries }),
+        }),
+        server_version: Some(server_version.clone()),
+    });
+
+    let max_frame_bytes = 4096usize;
+    let limits = DataPlaneLimits {
+        max_frame_bytes,
+        max_payload_bytes: max_frame_bytes - 256,
+        max_assembled_bytes: 64 * 1024,
+        max_chunk_count: 64,
+        max_chunk_assemblies_per_conn: 4,
+        max_queued_frames: 64,
+        max_queued_bytes: 128 * 1024,
+        max_ephemeral_frames: 16,
+        max_ephemeral_bytes: 16 * 1024,
+    };
+    let shutdown = CancellationToken::new();
+    let (sock_path, _broadcaster, server_task) = start_local_loro_data_plane_server_with_limits(
+        dir.path(),
+        "test-large-sv",
+        "tok-dp-large-sv".to_string(),
+        Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+        None,
+        limits,
+        shutdown.clone(),
+    )
+    .await
+    .expect("start dp");
+
+    let (mut reader, mut writer) = connect_and_auth_dp(&sock_path, "tok-dp-large-sv").await;
+    let join = json!({
+        "type": "join",
+        "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        "workspaceId": "ws-large-sv",
+        "peerId": "peer-large-sv",
+        "requestId": "req-large-sv",
+        "room": { "scope": "meta" },
+    });
+    writer
+        .write_all(format!("{join}\n").as_bytes())
+        .await
+        .expect("write join");
+
+    let ping = format!(
+        "{}\n",
+        json!({ "type": "ping", "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION })
+    );
+    writer.write_all(ping.as_bytes()).await.expect("write ping");
+
+    let mut saw_joined = false;
+    let mut collected_entries = Map::new();
+    loop {
+        let mut raw_line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut raw_line))
+            .await
+            .expect("read timeout")
+            .expect("read ok");
+        assert!(n > 0, "unexpected EOF");
+        assert!(
+            raw_line.len() <= max_frame_bytes,
+            "outbound frame {} bytes exceeded max_frame_bytes {}",
+            raw_line.len(),
+            max_frame_bytes
+        );
+        let msg: Value = serde_json::from_str(raw_line.trim()).expect("valid json");
+        match msg["type"].as_str() {
+            Some("joined") => {
+                saw_joined = true;
+                assert_eq!(msg["serverVersion"], server_version);
+                assert!(msg.get("payload").is_none());
+            }
+            Some("update") => {
+                assert!(
+                    msg.get("serverVersion").is_none(),
+                    "chunked join updates should not repeat serverVersion"
+                );
+                if let Some(map) = msg["payload"]["bundle"]["entries"].as_object() {
+                    for (k, v) in map {
+                        collected_entries.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Some("pong") => break,
+            Some("room-status") => {}
+            other => panic!("unexpected data-plane message: {other:?} -> {msg}"),
+        }
+    }
+
+    assert!(saw_joined, "client must receive joined reply");
+    assert_eq!(collected_entries.len(), 40);
 
     shutdown.cancel();
     server_task.await.expect("dp server join");

@@ -18,6 +18,7 @@ import {
 } from '../src/local-loro-data-plane-server';
 import {
   base64ToBytes,
+  createJsonLineSplitter,
   LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
   type LocalLoroDataPlaneClientMessage,
   type LocalLoroDataPlaneServerMessage,
@@ -978,6 +979,99 @@ describe('LocalLoroTransportAdapter workspace subscribe retry', () => {
 
       expect(serverFlock.get(['z', 'first'])).toBe('x'.repeat(60));
       expect(serverFlock.get(['a', 'second'])).toBe('y'.repeat(60));
+    } finally {
+      await adapter.close();
+      await server.disposeLegacy();
+    }
+  });
+
+  it('bounds client-to-server flock uploads within maxFrameBytes when haveVersion is large', async () => {
+    const serverFlock = new MemoryFlock('server');
+    const clientFlock = new MemoryFlock('client-main');
+    for (let index = 0; index < 50; index += 1) {
+      const peer = new MemoryFlock(`client-ephemeral-peer-${String(index).padStart(4, '0')}`);
+      peer.set(`["m","offline-${index}","title"]`, `离线写入-${'汉'.repeat(25)}-${index}`);
+      clientFlock.importJson(peer.exportJson({}));
+    }
+
+    const maxFrameBytes = 8_192;
+    const maxPayloadBytes = maxFrameBytes - 512;
+    const server = new LocalLoroDataPlaneServerLegacy({
+      writerLegacy,
+      workspaceId: 'ws-upload-budget',
+      resolveDoc: async () => new LoroDoc(),
+      resolveMetaFlock: async () => serverFlock,
+      resolveFlockDoc: async () => {
+        throw new Error('unused');
+      },
+      maxFrameBytes,
+      maxPayloadBytes,
+    });
+
+    const clientListeners = new Set<(message: LocalLoroDataPlaneServerMessage) => void>();
+    const serverConn: LocalLoroDataPlaneServerConnection = {
+      id: 'dp:upload-budget',
+      send: (message) => {
+        queueMicrotask(() => {
+          for (const listener of clientListeners) listener(message);
+        });
+      },
+    };
+
+    let clientOverflowCount = 0;
+    const splitClientLines = createJsonLineSplitter({
+      maxBufferBytes: maxFrameBytes,
+      onOverflow: () => {
+        clientOverflowCount += 1;
+      },
+      onLine: (line) => {
+        const parsed = JSON.parse(line) as LocalLoroDataPlaneClientMessage;
+        if (parsed.type !== 'ping') {
+          void server.handleMessage(serverConn, parsed);
+        }
+      },
+    });
+
+    const adapter = new LocalLoroTransportAdapter({
+      workspaceId: 'ws-upload-budget',
+      peerId: 'renderer:upload-budget',
+      maxFrameBytes,
+      maxPayloadBytes,
+      connection: {
+        send: (message) => {
+          const serialized = `${JSON.stringify(message)}\n`;
+          expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(maxFrameBytes);
+          splitClientLines(Buffer.from(serialized, 'utf8'));
+        },
+        onMessage: (listener) => {
+          clientListeners.add(listener);
+          return () => clientListeners.delete(listener);
+        },
+        onStatusChange: () => () => {},
+        isConnected: () => true,
+      },
+    });
+
+    const settleAll = async () => {
+      for (let i = 0; i < 20; i += 1) {
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.resolve();
+      }
+    };
+
+    try {
+      const sub = adapter.joinMetaRoom(clientFlock);
+      await settleAll();
+      await sub.firstSyncedWithRemote;
+      await settleAll();
+
+      expect(clientOverflowCount).toBe(0);
+      expect(sub.status).toBe('joined');
+      for (let index = 0; index < 50; index += 1) {
+        expect(serverFlock.get(`["m","offline-${index}","title"]`)).toBe(
+          `离线写入-${'汉'.repeat(25)}-${index}`
+        );
+      }
     } finally {
       await adapter.close();
       await server.disposeLegacy();

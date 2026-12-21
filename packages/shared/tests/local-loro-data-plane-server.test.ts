@@ -197,6 +197,95 @@ describe('LocalLoroDataPlaneServerLegacy incremental flock sync', () => {
     expect(Object.keys(entries)).toHaveLength(40);
     expect(entries['key-39']).toBe('value-39');
   });
+
+  it('bounds flock join catch-up frames within maxFrameBytes even when serverVersion exceeds fixed headroom', async () => {
+    const serverFlock = new MemoryFlock('server-main');
+    // Populate entries from many distinct peers so `serverVersion` itself is
+    // ~4 KiB — far larger than the 512 B fixed gap between maxPayloadBytes and
+    // maxFrameBytes — and include multi-byte UTF-8 values.
+    for (let index = 0; index < 60; index += 1) {
+      const peer = new MemoryFlock(`ephemeral-peer-${String(index).padStart(4, '0')}`);
+      peer.set(`["m","session-${index}","title"]`, `工作区同步验证-${'字'.repeat(30)}-${index}`);
+      serverFlock.importJson(peer.exportJson({}));
+    }
+
+    const maxFrameBytes = 8_192;
+    const maxPayloadBytes = maxFrameBytes - 512;
+    const server = new LocalLoroDataPlaneServerLegacy({
+      writerLegacy,
+      workspaceId: WORKSPACE_ID,
+      resolveDoc: async () => {
+        throw new Error('unused');
+      },
+      resolveMetaFlock: async () => serverFlock,
+      resolveFlockDoc: async () => {
+        throw new Error('unused');
+      },
+      maxFrameBytes,
+      maxPayloadBytes,
+    });
+
+    const deliveredLines: string[] = [];
+    let overflowCount = 0;
+    const splitLines = createJsonLineSplitter({
+      maxBufferBytes: maxFrameBytes,
+      onOverflow: () => {
+        overflowCount += 1;
+      },
+      onLine: (line) => deliveredLines.push(line),
+    });
+
+    const connection: LocalLoroDataPlaneServerConnection = {
+      id: 'conn-large-version',
+      send: (message) => {
+        const serialized = `${JSON.stringify(message)}\n`;
+        expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(maxFrameBytes);
+        splitLines(Buffer.from(serialized, 'utf8'));
+      },
+    };
+
+    try {
+      await server.handleMessage(connection, {
+        type: 'join',
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        requestId: 'join-large-version',
+        workspaceId: WORKSPACE_ID,
+        peerId: 'peer-large-version',
+        room: { scope: 'meta' },
+      });
+      await settle();
+      await settle();
+
+      const frames = deliveredLines.map((line) => JSON.parse(line) as LocalLoroDataPlaneServerMessage);
+      expect(overflowCount).toBe(0);
+      expect(frames.some((m) => m.type === 'error')).toBe(false);
+
+      const joinedFrames = frames.filter((m) => m.type === 'joined');
+      expect(joinedFrames).toHaveLength(1);
+      expect(joinedFrames[0]?.type === 'joined' ? joinedFrames[0].payload : 'unexpected').toBeUndefined();
+      expect(joinedFrames[0]?.type === 'joined' ? joinedFrames[0].serverVersion : undefined).toBeTruthy();
+
+      const updateFrames = frames.filter((m) => m.type === 'update');
+      expect(updateFrames.length).toBeGreaterThan(1);
+      for (const frame of updateFrames) {
+        expect(frame.type === 'update' ? frame.serverVersion : 'unexpected').toBeUndefined();
+      }
+
+      const clientFlock = new MemoryFlock('client');
+      for (const frame of updateFrames) {
+        if (frame.type === 'update' && frame.payload.kind === 'flock-json') {
+          clientFlock.importJson(frame.payload.bundle);
+        }
+      }
+      for (let index = 0; index < 60; index += 1) {
+        expect(clientFlock.get(`["m","session-${index}","title"]`)).toBe(
+          `工作区同步验证-${'字'.repeat(30)}-${index}`
+        );
+      }
+    } finally {
+      await server.disposeLegacy();
+    }
+  });
 });
 
 describe('LocalLoroDataPlaneServerLegacy backpressure (drain-aware writer)', () => {

@@ -13,6 +13,7 @@ import {
   buildFlockDirtyKeyBundle,
   bytesToBase64,
   chunkFlockBundle,
+  computeDataPlanePayloadBudget,
   createDocUpdateTransferId,
   decodeFlockVersion,
   DocUpdateChunkAssembler,
@@ -20,6 +21,7 @@ import {
   encodeFlockVersion,
   extractFlockBundleVersion,
   isEmptyFlockBundle,
+  LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES,
   LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES,
   LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
   LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
@@ -143,6 +145,7 @@ export type LocalLoroTransportAdapterOptions = {
   peerId?: string;
   connection: LocalLoroDataPlaneConnection;
   maxPayloadBytes?: number;
+  maxFrameBytes?: number;
   /** Bounded lifetime for one connected join attempt (defaults to 120 seconds). */
   joinAttemptTimeoutMs?: number;
   /** Injectable scheduling seam for deterministic lifecycle tests. */
@@ -158,6 +161,7 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
   private readonly peerId: string;
   private readonly connection: LocalLoroDataPlaneConnection;
   private readonly maxPayloadBytes: number;
+  private readonly maxFrameBytes: number;
   private readonly joinAttemptTimeoutMs: number;
   private readonly scheduleTimeout: (callback: () => void, delayMs: number) => unknown;
   private readonly cancelTimeout: (handle: unknown) => void;
@@ -174,6 +178,7 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     this.peerId = options.peerId ?? createPeerId();
     this.connection = options.connection;
     this.maxPayloadBytes = options.maxPayloadBytes ?? LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES;
+    this.maxFrameBytes = options.maxFrameBytes ?? LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES;
     this.joinAttemptTimeoutMs = options.joinAttemptTimeoutMs ?? 120_000;
     if (!Number.isFinite(this.joinAttemptTimeoutMs) || this.joinAttemptTimeoutMs <= 0) {
       throw new RangeError('joinAttemptTimeoutMs_must_be_a_positive_finite_number');
@@ -603,7 +608,24 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
         }
         const dataBase64 = bytesToBase64(delta);
         const haveVersion = bytesToBase64(doc.oplogVersion().encode());
-        if (dataBase64.length > this.maxPayloadBytes) {
+        const updateEnvelope = {
+          type: 'update' as const,
+          protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
+          workspaceId: this.workspaceId,
+          peerId: this.peerId,
+          room: state.room,
+          haveVersion,
+        };
+        const payloadBudget = computeDataPlanePayloadBudget({
+          maxPayloadBytes: this.maxPayloadBytes,
+          maxFrameBytes: this.maxFrameBytes,
+          envelope: updateEnvelope,
+        });
+        if (payloadBudget <= 0) {
+          this.markTerminal(state, LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
+          return;
+        }
+        if (dataBase64.length > payloadBudget) {
           // Sender-side frame discipline: never write one oversized frame.
           // Slice into `doc-update-chunk` frames the server reassembles before
           // one import (realistic when a long offline run reconciles at join).
@@ -611,27 +633,17 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
           // starts a fresh transferId, which supersedes the server's partial.
           for (const payload of buildDocUpdateChunkPayloads(
             dataBase64,
-            this.maxPayloadBytes,
+            payloadBudget,
             createDocUpdateTransferId()
           )) {
             this.connection.send({
-              type: 'update',
-              protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-              workspaceId: this.workspaceId,
-              peerId: this.peerId,
-              room: state.room,
-              haveVersion,
+              ...updateEnvelope,
               payload,
             });
           }
         } else {
           this.connection.send({
-            type: 'update',
-            protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-            workspaceId: this.workspaceId,
-            peerId: this.peerId,
-            room: state.room,
-            haveVersion,
+            ...updateEnvelope,
             payload: { kind: 'doc-update', dataBase64 },
           });
         }
@@ -721,18 +733,26 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
         this.markFlockFlushIdleIfSettled(state);
         return;
       }
-      const chunks = chunkFlockBundle(bundle, this.maxPayloadBytes);
+      const updateEnvelope = {
+        type: 'update' as const,
+        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
+        workspaceId: this.workspaceId,
+        peerId: this.peerId,
+        room: state.room,
+      };
+      const payloadBudget = computeDataPlanePayloadBudget({
+        maxPayloadBytes: this.maxPayloadBytes,
+        maxFrameBytes: this.maxFrameBytes,
+        envelope: updateEnvelope,
+      });
+      const chunks = chunkFlockBundle(bundle, payloadBudget);
       if (!chunks) {
         this.markTerminal(state, LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
         return;
       }
       for (const chunk of chunks) {
         this.connection.send({
-          type: 'update',
-          protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-          workspaceId: this.workspaceId,
-          peerId: this.peerId,
-          room: state.room,
+          ...updateEnvelope,
           payload: { kind: 'flock-json', bundle: chunk },
         });
       }
@@ -757,20 +777,28 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     }
     const bundleVersion = extractFlockBundleVersion(bundle);
     const have = bundleVersion !== null ? mergeFlockVersions(from, bundleVersion) : flock.version();
-    const chunks = chunkFlockBundle(bundle, this.maxPayloadBytes);
+    const haveVersion = encodeFlockVersion(have);
+    const updateEnvelope = {
+      type: 'update' as const,
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
+      workspaceId: this.workspaceId,
+      peerId: this.peerId,
+      room: state.room,
+      haveVersion,
+    };
+    const payloadBudget = computeDataPlanePayloadBudget({
+      maxPayloadBytes: this.maxPayloadBytes,
+      maxFrameBytes: this.maxFrameBytes,
+      envelope: updateEnvelope,
+    });
+    const chunks = chunkFlockBundle(bundle, payloadBudget);
     if (!chunks) {
       this.markTerminal(state, LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
       return;
     }
-    const haveVersion = encodeFlockVersion(have);
     for (const chunk of chunks) {
       this.connection.send({
-        type: 'update',
-        protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-        workspaceId: this.workspaceId,
-        peerId: this.peerId,
-        room: state.room,
-        haveVersion,
+        ...updateEnvelope,
         payload: { kind: 'flock-json', bundle: chunk },
       });
     }
