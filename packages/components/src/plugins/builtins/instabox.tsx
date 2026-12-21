@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import i18next from 'i18next';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import {
@@ -1094,7 +1095,7 @@ export default defineClientPlugin((lody) => {
   });
   lody.settings.pages.add({
     id: 'instabox',
-    title: 'InstaBox sandbox',
+    title: i18next.t('extensions.instabox.settingsTitle', 'InstaBox sandbox'),
     binding: 'workspace',
     Component: InstaboxSettingsPage,
   });

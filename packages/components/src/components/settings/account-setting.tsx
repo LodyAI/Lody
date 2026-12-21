@@ -785,7 +785,9 @@ function CloudAccountSettings({
   if (!activeOrganization) {
     return (
       <>
-        <p {...stylex.props(styles.empty)}>No organization</p>
+        <p {...stylex.props(styles.empty)}>
+          {t('settings.account.noOrganization', 'No organization')}
+        </p>
         {surface === 'account' && billingUiAvailable ? <DeletedWorkspaceBilling /> : null}
       </>
     );

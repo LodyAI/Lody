@@ -2650,7 +2650,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
             <button
               type="button"
               {...stylex.props(rowStyles.groupNewButton, rowStyles.groupControlReveal)}
-              aria-label="New session"
+              aria-label={t('sessions.sidebar.newSessionInGroup', 'New session')}
               onClick={() => onNew?.(group.repoFullName ?? undefined)}
             >
               <Plus {...stylex.props(rowStyles.smallGlyph)} />
@@ -2845,6 +2845,7 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
   group: SessionRowGroup & { kind: 'repo'; repoFullName: string };
   canReorderRepos: boolean;
 }) {
+  const { t } = useTranslation();
   const {
     attributes,
     listeners,
@@ -2874,7 +2875,7 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
       type="button"
       ref={setActivatorNodeRef}
       {...stylex.props(rowStyles.dragHandle, rowStyles.groupControlReveal)}
-      aria-label="Reorder repo"
+      aria-label={t('sessions.sidebar.reorderRepo', 'Reorder repo')}
       {...attributes}
       {...listeners}
     >

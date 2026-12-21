@@ -1,4 +1,5 @@
 import { Fragment, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Check, Plus, ScanLine, Users } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 
@@ -182,13 +183,17 @@ export function MobileWorkspaceSwitcherSheet({
   onInviteMembers,
   labels = {},
 }: MobileWorkspaceSwitcherSheetProps) {
+  const { t } = useTranslation();
   const maxHeight = useFoldAwareSheetHeight(80);
-  const title = labels.title ?? '工作空间';
+  const title = labels.title ?? t('organization.switchWorkspace', 'Switch workspace');
   const description = labels.description;
-  const workspacesHeading = labels.workspacesHeading ?? 'Workspaces';
-  const scanToJoinLabel = labels.scanToJoin ?? 'Scan to join';
-  const createWorkspaceLabel = labels.createWorkspace ?? 'Create Workspace';
-  const inviteMembersLabel = labels.inviteMembers ?? 'Invite members';
+  const workspacesHeading = labels.workspacesHeading ?? t('organization.workspaces', 'Workspaces');
+  const scanToJoinLabel =
+    labels.scanToJoin ?? t('e2ee.scanJoin.action', 'Scan the code on your computer');
+  const createWorkspaceLabel =
+    labels.createWorkspace ?? t('organization.createNew', 'Create Workspace');
+  const inviteMembersLabel =
+    labels.inviteMembers ?? t('organization.inviteMembers', 'Invite members');
 
   return (
     <Drawer open={open} onOpenChange={onOpenChange} repositionInputs={false}>
@@ -297,7 +302,9 @@ export function MobileWorkspaceSwitcherSheet({
 
           {/* Trap a hidden close target for keyboard / accessibility — the
              sheet's primary dismissal is the backdrop tap on vaul. */}
-          <DrawerClose {...stylex.props(sheetSurface.srOnly)}>Close</DrawerClose>
+          <DrawerClose {...stylex.props(sheetSurface.srOnly)}>
+            {t('common.close', 'Close')}
+          </DrawerClose>
         </div>
       </DrawerContent>
     </Drawer>

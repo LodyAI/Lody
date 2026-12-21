@@ -3,6 +3,7 @@ import { displayRevision, type MessageContent } from '@lody/shared';
 import type { SessionRef, ObservedToolCall } from '@lody/plugin-sdk';
 import { clientDiagnostics } from './client-diagnostics';
 import { Fragment, useEffect, useSyncExternalStore, useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   ClientHostProvider,
   type ClientHostBindings,
@@ -113,11 +114,12 @@ export function TranscriptSurface({
   label: string;
   children: ReactNode;
 }) {
+  const { t } = useTranslation();
   const [show, set] = useState(false);
   return (
     <>
       <button type="button" onClick={() => set(!show)}>
-        {show ? 'View rendered' : label}
+        {show ? t('plugins.transcript.viewRendered', 'View rendered') : label}
       </button>
       {show ? (
         raw
@@ -211,6 +213,7 @@ export function TranscriptMarkdown({
   streaming: boolean;
   render: (text: string, prose: boolean) => ReactNode;
 }) {
+  const { t } = useTranslation();
   const available = useTranscriptSlots().filter(
     (s) => s.kind === 'block' && s.entry.workspaceId === target?.session.workspaceId
   );
@@ -237,7 +240,7 @@ export function TranscriptMarkdown({
         ])}
         slot={slot}
         raw={<pre>{text.slice(f.start, f.end)}</pre>}
-        label="View Raw Markdown"
+        label={t('plugins.transcript.viewRawMarkdown', 'View Raw Markdown')}
       >
         <BlockContent
           slot={slot}
@@ -295,6 +298,7 @@ export function TranscriptTool({
   call: ObservedToolCall;
   raw: ReactNode;
 }) {
+  const { t } = useTranslation();
   const slots = useTranscriptSlots();
   const [rawKey, setRaw] = useState('');
   const matches = slots.filter((s) => {
@@ -334,7 +338,7 @@ export function TranscriptTool({
   }, [replacements, slot]);
   if (!target || !matches.length) return raw;
   const key = JSON.stringify([target.session.workspaceId, target.session.sessionId, call.toolCallId]);
-  if (rawKey === key) return <><button onClick={() => setRaw('')}>View rendered</button>{raw}</>;
+  if (rawKey === key) return <><button onClick={() => setRaw('')}>{t('plugins.transcript.viewRendered', 'View rendered')}</button>{raw}</>;
   const content = (item: Slot, fallback: ReactNode) => (
     <SurfaceErrorBoundary
       key={JSON.stringify([key, item.entry.sourceKey, item.entry.pluginId, item.id, item.entry.digest])}
@@ -348,7 +352,7 @@ export function TranscriptTool({
   );
   return (
     <>
-      <button onClick={() => setRaw(key)}>View Raw Output</button>
+      <button onClick={() => setRaw(key)}>{t('plugins.transcript.viewRawOutput', 'View Raw Output')}</button>
       {slot ? content(slot, raw) : raw}
       {enhancements.map(item => content(item, null))}
     </>
