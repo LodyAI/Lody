@@ -218,7 +218,7 @@ async function loadCliServiceModule({
       })
     },
     './desktop-execution-host': {
-      DESKTOP_HOST_ACCESS_DENIED_MESSAGE: 'access denied'
+      desktopHostAccessDeniedMessage: () => 'access denied'
     },
     './shell-env': {
       getUserShellEnvCachedLegacy: async () => ({}),

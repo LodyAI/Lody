@@ -148,7 +148,7 @@ mod moved_tests {
             )),
             data_plane: None,
             machine_id: "m-local".to_string(),
-            local_user_id: "u-local".to_string(),
+            local_user_id: Arc::new(parking_lot::RwLock::new("u-local".to_string())),
             data_dir: dir.path().to_path_buf(),
             home_dir: dir.path().to_string_lossy().into_owned(),
             version: "0.1.0".to_string(),
@@ -435,6 +435,13 @@ mod moved_tests {
                 Some(bridge_for_server),
                 my_pid,
                 Duration::from_secs(1),
+                false,
+                None,
+                false,
+                None,
+                None,
+                None,
+                None,
                 &entry_scope,
                 &mut cleanup,
             )
@@ -602,7 +609,7 @@ mod moved_tests {
             )),
             data_plane: None,
             machine_id: "m-local".to_string(),
-            local_user_id: "u-local".to_string(),
+            local_user_id: Arc::new(parking_lot::RwLock::new("u-local".to_string())),
             data_dir: dir.path().to_path_buf(),
             home_dir: dir.path().to_string_lossy().into_owned(),
             version: "0.1.0".to_string(),
@@ -920,7 +927,7 @@ mod moved_tests {
             )),
             data_plane: None,
             machine_id: "m-local".to_string(),
-            local_user_id: "u-local".to_string(),
+            local_user_id: Arc::new(parking_lot::RwLock::new("u-local".to_string())),
             data_dir: dir.path().to_path_buf(),
             home_dir: dir.path().to_string_lossy().into_owned(),
             version: "0.1.0".to_string(),
@@ -1218,7 +1225,7 @@ mod moved_tests {
             data_plane: None,
             machine_id: "m-switch".to_string(),
             // Simulate stale registration.owner_user_id on ServerState.
-            local_user_id: "user-A-old-owner".to_string(),
+            local_user_id: Arc::new(parking_lot::RwLock::new("user-A-old-owner".to_string())),
             data_dir: dir.path().to_path_buf(),
             home_dir: dir.path().to_string_lossy().into_owned(),
             version: "0.1.0".to_string(),
@@ -1438,7 +1445,7 @@ mod moved_tests {
             )),
             data_plane: None,
             machine_id: "m-sched-http".to_string(),
-            local_user_id: "u-local".to_string(),
+            local_user_id: Arc::new(parking_lot::RwLock::new("u-local".to_string())),
             data_dir: dir.path().to_path_buf(),
             home_dir: dir.path().to_string_lossy().into_owned(),
             version: "0.1.0".to_string(),
@@ -1625,6 +1632,7 @@ mod moved_tests {
                     exit_on_stdin_eof: false,
                     shutdown_budget: Some(Duration::from_millis(300)),
                     external_shutdown: Some(ext_srv),
+                    ..Default::default()
                 },
             )
             .await
@@ -1773,6 +1781,7 @@ mod moved_tests {
                     exit_on_stdin_eof: false,
                     shutdown_budget: Some(Duration::from_secs(2)),
                     external_shutdown: Some(ext_srv),
+                    ..Default::default()
                 },
             )
             .await
@@ -1899,7 +1908,7 @@ mod moved_tests {
                 data_plane: None,
                 supervisor: None,
                 machine_id: "m-local".to_string(),
-                local_user_id: "u-local".to_string(),
+                local_user_id: Arc::new(parking_lot::RwLock::new("u-local".to_string())),
                 data_dir: dir.path().to_path_buf(),
                 home_dir: dir.path().to_string_lossy().into_owned(),
                 version: "0.1.0".to_string(),
@@ -1965,5 +1974,242 @@ mod moved_tests {
         )
         .await;
         assert_eq!(bad_status, 400, "invalid fork params are rejected");
+    }
+
+    #[tokio::test]
+    async fn disable_racing_deferred_cloud_bridge_start_shuts_down_handle_and_releases_lock() {
+        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct BarrierAppService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+        }
+        impl ApplicationService for BarrierAppService {
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                Ok(AppResponse::TerminalAck)
+            }
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                match query {
+                    AppQuery::MachineIdentity => Ok(AppResponse::MachineIdentity {
+                        machine_id: lody_ports::MachineId("m-barrier-test".to_string()),
+                    }),
+                    _ => Ok(AppResponse::TerminalAck),
+                }
+            }
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+        }
+
+        struct NoopSyncPort;
+        impl lody_app::DataPlaneSyncPort for NoopSyncPort {
+            fn export_room_delta(
+                &self,
+                _ws: &WorkspaceId,
+                _room: &DataPlaneRoom,
+                _have_version: Option<&str>,
+            ) -> PortResult<lody_app::DataPlaneSyncResult> {
+                Ok(lody_app::DataPlaneSyncResult {
+                    payload: None,
+                    server_version: None,
+                })
+            }
+            fn import_room_delta(
+                &self,
+                _ws: &WorkspaceId,
+                _room: &DataPlaneRoom,
+                _delta: lody_app::DataPlaneDelta,
+            ) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        struct BarrierHandle {
+            shutdown_called: Arc<AtomicBool>,
+            cancel: CancellationToken,
+            _ctx: lody_app::RemoteSyncContext,
+        }
+        impl lody_app::DataPlanePushSink for BarrierHandle {
+            fn notify_room_updated(&self, _ws: &str, _room: DataPlaneRoom) {}
+            fn push_session_presence(&self, _ws: &str, _sid: &str, _st: Option<Value>) {}
+        }
+        impl lody_app::RemoteSyncHandle for BarrierHandle {
+            fn shutdown(&self) {
+                self.shutdown_called.store(true, Ordering::SeqCst);
+                self.cancel.cancel();
+            }
+        }
+
+        struct BarrierBridge {
+            start_entered_tx: parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            start_release_rx: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            shutdown_called: Arc<AtomicBool>,
+            catalog_polls: Arc<AtomicUsize>,
+        }
+        impl lody_app::RemoteSyncBridge for BarrierBridge {
+            fn bootstrap_catalog(
+                &self,
+                _data_dir: &Path,
+                _machine_id: &str,
+            ) -> PortResult<Option<lody_app::RemoteCatalogBootstrap>> {
+                Ok(Some(lody_app::RemoteCatalogBootstrap {
+                    user_id: "user-barrier".to_string(),
+                    machine_name: Some("barrier-host".to_string()),
+                    workspaces: Vec::new(),
+                }))
+            }
+            fn start(
+                &self,
+                ctx: lody_app::RemoteSyncContext,
+            ) -> PortResult<Arc<dyn lody_app::RemoteSyncHandle>> {
+                if let Some(tx) = self.start_entered_tx.lock().take() {
+                    tx.send(()).expect("notify bridge.start entered");
+                }
+                if let Some(rx) = self.start_release_rx.lock().take() {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("release bridge.start barrier");
+                }
+                let cancel = CancellationToken::new();
+                let cancel_loop = cancel.clone();
+                let polls = Arc::clone(&self.catalog_polls);
+                tokio::spawn(async move {
+                    while !cancel_loop.is_cancelled() {
+                        polls.fetch_add(1, Ordering::SeqCst);
+                        tokio::select! {
+                            _ = cancel_loop.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+                        }
+                    }
+                });
+                Ok(Arc::new(BarrierHandle {
+                    shutdown_called: Arc::clone(&self.shutdown_called),
+                    cancel,
+                    _ctx: ctx,
+                }))
+            }
+        }
+
+        struct BarrierResolver {
+            bridge: Arc<dyn lody_app::RemoteSyncBridge>,
+        }
+        impl DeferredRemoteSyncResolver for BarrierResolver {
+            fn resolve(
+                &self,
+                _machine_id: String,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Option<(Arc<dyn lody_app::RemoteSyncBridge>, Option<String>)>,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                let b = Arc::clone(&self.bridge);
+                Box::pin(async move { Some((b, Some("user-barrier".to_string()))) })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let home_dir = dir.path().join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let catalog_polls = Arc::new(AtomicUsize::new(0));
+        let bridge: Arc<dyn lody_app::RemoteSyncBridge> = Arc::new(BarrierBridge {
+            start_entered_tx: parking_lot::Mutex::new(Some(entered_tx)),
+            start_release_rx: parking_lot::Mutex::new(Some(release_rx)),
+            shutdown_called: Arc::clone(&shutdown_called),
+            catalog_polls: Arc::clone(&catalog_polls),
+        });
+        let resolver: Arc<dyn DeferredRemoteSyncResolver> = Arc::new(BarrierResolver { bridge });
+        let sync_port: Arc<dyn lody_app::DataPlaneSyncPort> = Arc::new(NoopSyncPort);
+        let sync_port_weak = Arc::downgrade(&sync_port);
+
+        let external_shutdown = CancellationToken::new();
+        let ext_srv = external_shutdown.clone();
+        let dd_srv = data_dir.clone();
+        let hd_srv = home_dir.clone();
+        let svc: Arc<dyn ApplicationService> = Arc::new(BarrierAppService {
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+        });
+        let serve_task = tokio::spawn(async move {
+            serve_local_daemon_with_options(
+                &dd_srv,
+                &hd_srv,
+                "lody-oss",
+                "0.1.0",
+                false,
+                svc,
+                Some(sync_port),
+                None,
+                LocalDaemonOptions {
+                    exit_on_stdin_eof: false,
+                    shutdown_budget: Some(Duration::from_secs(2)),
+                    external_shutdown: Some(ext_srv),
+                    skip_signal_handlers: true,
+                    desktop_host_managed: true,
+                    deferred_remote_sync: Some(resolver),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+
+        // Wait until bridge.start() is actively executing on spawn_blocking
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("bridge.start entered");
+
+        // Trigger disable/shutdown WHILE bridge.start() is still in progress.
+        // Pause briefly before releasing the barrier so `tokio::select!` observes cancellation
+        // while `bridge.start()` is still blocked on spawn_blocking.
+        external_shutdown.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release_tx.send(()).expect("send bridge.start release");
+
+        tokio::time::timeout(Duration::from_secs(4), serve_task)
+            .await
+            .expect("serve shutdown join")
+            .expect("join ok")
+            .expect("serve ok");
+
+        assert!(
+            shutdown_called.load(Ordering::SeqCst),
+            "bridge handle returned during cancellation MUST be shut down before disable finishes"
+        );
+        // Re-acquiring the data dir lock (online-host.lock) must succeed with zero Conflict
+        let _relock = DaemonDataDirLock::acquire(&data_dir)
+            .expect("online-host.lock must be released after shutdown");
+        // SyncPort (EngineHub) held by RemoteSyncContext must be released
+        assert!(
+            sync_port_weak.upgrade().is_none(),
+            "sync_port (EngineHub) must be dropped after shutdown"
+        );
+        // Zero catalog polls after shutdown completes
+        let polls_at_shutdown = catalog_polls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            catalog_polls.load(Ordering::SeqCst),
+            polls_at_shutdown,
+            "no background catalog polls may run after shutdown"
+        );
     }
 }

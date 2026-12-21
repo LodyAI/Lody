@@ -97,10 +97,7 @@ import { appServerCutoverChildEnv } from '../app-server-cutover-switch'
 import { nativeEngineDaemonEnv } from '../native-engine-switch'
 import { desktopIrohConfig } from './e2ee-iroh-config'
 import { createCliProbeTrace } from '../desktop-log-core'
-import {
-  DESKTOP_HOST_ACCESS_DENIED_MESSAGE,
-  type DesktopExecutionHost
-} from './desktop-execution-host'
+import { desktopHostAccessDeniedMessage, type DesktopExecutionHost } from './desktop-execution-host'
 import { getUserShellEnvCachedLegacy, shouldUseWindowsShell } from './shell-env'
 import { applyProxyEnvFallback, hasProxyEnv, resolveSystemProxyEnvCached } from './system-proxy-env'
 import type { CliOutputEvent, CliRunResult } from '../types'
@@ -1369,6 +1366,12 @@ export class CliService {
   private lastLoggedGuardFallbackReason: string | null = null
   private latestProbedRuntime: CliRuntimeState | null = null
   private bindingConflictWorkspaces?: Map<string, IncompatibleE2eeWorkspace>
+  private externalCliStateProvider:
+    | ((options: {
+        readonly localAgentEnabled: boolean
+        readonly preventSleepEnabled: boolean
+      }) => ElectronCliState | null)
+    | null = null
   private readonly cliProbeTrace = createCliProbeTrace({
     getLog: getDesktopLog,
     getChildPid: () => this.supervisor?.getActiveChild()?.pid
@@ -1451,7 +1454,7 @@ export class CliService {
           if (this.hostAccessDenied) {
             return {
               status: 'inaccessible' as const,
-              description: DESKTOP_HOST_ACCESS_DENIED_MESSAGE
+              description: desktopHostAccessDeniedMessage()
             }
           }
           if (result.status === 'occupied') {
@@ -1627,8 +1630,29 @@ export class CliService {
     }
   }
 
+  setExternalCliStateProvider(
+    provider:
+      | ((options: {
+          readonly localAgentEnabled: boolean
+          readonly preventSleepEnabled: boolean
+        }) => ElectronCliState | null)
+      | null
+  ): void {
+    this.externalCliStateProvider = provider
+    this.publishCliState()
+  }
+
+  syncExternalCliState(): void {
+    this.publishCliState()
+  }
+
   getCliState(): ElectronCliState {
-    return this.cliState
+    return (
+      this.externalCliStateProvider?.({
+        localAgentEnabled: this.cliAutoStartEnabled,
+        preventSleepEnabled: this.preventSleepEnabled
+      }) ?? this.cliState
+    )
   }
 
   getActiveLaunchTarget(): BundledCliLaunchTarget | null {
@@ -1659,7 +1683,7 @@ export class CliService {
       }
     }
 
-    this.deliverCliState(sender, this.cliState)
+    this.deliverCliState(sender, this.getCliState())
   }
 
   private detachCliStateSender(sender: WebContents): void {
@@ -2662,6 +2686,13 @@ export class CliService {
   }
 
   private buildCliState(): ElectronCliState {
+    const external = this.externalCliStateProvider?.({
+      localAgentEnabled: this.cliAutoStartEnabled,
+      preventSleepEnabled: this.preventSleepEnabled
+    })
+    if (external) {
+      return external
+    }
     if (!this.supervisor) {
       const runtime = this.attachBindingConflicts(this.latestProbedRuntime ?? undefined)
       return {

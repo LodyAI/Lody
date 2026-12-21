@@ -625,6 +625,37 @@ export class AuthService {
     }
   }
 
+  /**
+   * Returns a verified account id only when paired with the currently verified
+   * session or directly bound to the persisted auth cookie. Never borrows a
+   * cached renderer bearer's identity when an unrecognized cookie is present.
+   */
+  getVerifiedSessionAccountId(): string | null {
+    const resolved = readSessionFromResponse(this.lastResolvedSessionResponse)
+    if (resolved.token && resolved.userId) return resolved.userId
+    try {
+      const cookie = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
+      if (cookie) {
+        return offlineAuthIdentity.read(cookie)
+      }
+    } catch {
+      console.warn('[Auth] e2ee_identity_cookie_unavailable')
+    }
+    return null
+  }
+
+  /**
+   * Returns the persisted offline account id bound directly to `token`, if any.
+   * Checks only the supplied token and never borrows another bearer's identity.
+   */
+  readOfflineIdentityForToken(token: string): string | null {
+    try {
+      return offlineAuthIdentity.read(token)
+    } catch {
+      return null
+    }
+  }
+
   private retainOfflineIdentity(token: string | null, userId: string | null): void {
     if (!token || !userId) return
     try {

@@ -569,7 +569,8 @@ export function sortTasksByLatestMessage(tasks: TaskListTask[]): TaskListTask[] 
 export function buildGroups(
   tasks: TaskListTask[],
   repos: TaskListRepoState[],
-  chatsCollapsed: boolean
+  chatsCollapsed: boolean,
+  chatsLabel = 'Chats'
 ): TaskGroup[] {
   const tasksByRepo = new Map<string, TaskListTask[]>();
   const onlyChats: TaskListTask[] = [];
@@ -590,7 +591,7 @@ export function buildGroups(
   if (onlyChats.length) {
     ordered.push({
       key: ONLY_CHATS_KEY,
-      label: 'Chats',
+      label: chatsLabel,
       kind: 'chat',
       repoFullName: null,
       collapsed: chatsCollapsed,
@@ -942,7 +943,7 @@ const TaskGroupSection = memo(function TaskGroupSection({
           <button
             type="button"
             className={stylex.props(taskStyles.groupNewButton, taskStyles.groupReveal).className}
-            aria-label="New task"
+            aria-label={t('sessions.sidebar.newTaskInGroup', 'New task')}
             onClick={() => onNew?.(group.repoFullName ?? undefined)}
           >
             <Plus {...stylex.props(taskStyles.smallGlyph)} />
@@ -1457,6 +1458,7 @@ function SortableRepoGroupSection({
   group: TaskGroup & { kind: 'repo'; repoFullName: string };
   canReorderRepos: boolean;
 }) {
+  const { t } = useTranslation();
   const {
     attributes,
     listeners,
@@ -1486,7 +1488,7 @@ function SortableRepoGroupSection({
       type="button"
       ref={setActivatorNodeRef}
       className={stylex.props(taskStyles.dragHandle, taskStyles.groupReveal).className}
-      aria-label="Reorder repo"
+      aria-label={t('sessions.sidebar.reorderRepo', 'Reorder repo')}
       {...attributes}
       {...listeners}
     >
@@ -1561,9 +1563,10 @@ export const TaskList = memo(function TaskList({
     [t]
   );
   const isMobile = useIsMobile();
+  const chatsLabel = t('sessions.chats', 'Chats');
   const groups = useMemo(
-    () => buildGroups(tasks, repos, chatsCollapsed),
-    [tasks, repos, chatsCollapsed]
+    () => buildGroups(tasks, repos, chatsCollapsed, chatsLabel),
+    [tasks, repos, chatsCollapsed, chatsLabel]
   );
   const now = useStableNow();
   const [revealedRowsByGroup, setRevealedRowsByGroup] = useAtom(sidebarRevealedRowsAtom);

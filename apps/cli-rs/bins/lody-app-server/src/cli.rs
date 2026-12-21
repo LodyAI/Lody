@@ -29,6 +29,10 @@ pub enum AppServerCommand {
         /// Read `host_secret` from the first line of stdin (never stored in daemon.json).
         #[arg(long)]
         host_secret_stdin: bool,
+        /// Defer enabling the embedded agent subsystem until DesktopHost explicitly calls
+        /// `agentSubsystem/enable` (Electron-managed mode; keeps standalone startup unchanged).
+        #[arg(long)]
+        defer_agent_subsystem: bool,
         /// Optional initial `runner_token` for headless AgentRunner connections.
         #[arg(long)]
         runner_token: Option<String>,

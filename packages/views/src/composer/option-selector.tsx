@@ -10,6 +10,7 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { ChevronDown, Check } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { useTranslation } from 'react-i18next';
 import { Command as CommandPrimitive } from 'cmdk';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Popover } from '@lody/ui/popover';
@@ -159,6 +160,7 @@ export function OptionSelector<TValue extends string | number = string>({
   footer,
   onRestoreFocusAfterClose,
 }: OptionSelectorProps<TValue>) {
+  const { t } = useTranslation();
   const [internalOpen, setInternalOpen] = useState(false);
   const isControlled = open !== undefined;
   const isOpen = isControlled ? open : internalOpen;
@@ -415,7 +417,7 @@ export function OptionSelector<TValue extends string | number = string>({
         >
           {searchable && (
             <CommandPrimitive.Input
-              placeholder={searchPlaceholder ?? 'Search...'}
+              placeholder={searchPlaceholder ?? t('composer.optionSelector.search', 'Search...')}
               value={query}
               onValueChange={(nextQuery: string) => {
                 setQuery(nextQuery);
@@ -445,7 +447,7 @@ export function OptionSelector<TValue extends string | number = string>({
             {...stylex.props(surface.popupScroll, styles.scroll)}
           >
             <CommandPrimitive.Empty {...stylex.props(surface.empty)}>
-              {emptyText ?? 'No results found'}
+              {emptyText ?? t('composer.optionSelector.empty', 'No results found')}
             </CommandPrimitive.Empty>
             {virtualize ? (
               <div

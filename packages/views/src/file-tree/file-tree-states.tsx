@@ -1,5 +1,6 @@
 import type { ComponentType, ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { useTranslation } from 'react-i18next';
 import { cn } from '../lib/cn';
 import { themeColors } from '../tokens/theme-colors.stylex';
 import { themeFontWeight, themeRadius, themeSpace } from '../tokens/theme-scale.stylex';
@@ -96,6 +97,7 @@ const styles = stylex.create({
 });
 
 export function FileTreeSkeleton({ className }: { className?: string }) {
+  const { t } = useTranslation();
   const rootProps = stylex.props(styles.skeletonRoot);
   return (
     <div
@@ -105,7 +107,9 @@ export function FileTreeSkeleton({ className }: { className?: string }) {
       {...rootProps}
       className={cn(rootProps.className, className)}
     >
-      <span {...stylex.props(styles.visuallyHidden)}>Loading files…</span>
+      <span {...stylex.props(styles.visuallyHidden)}>
+        {t('sessions.codeSession.files.loading', 'Loading files…')}
+      </span>
       {SKELETON_ROWS.map((row, index) => (
         <div
           key={index}

@@ -1648,6 +1648,9 @@ export type AgentWarningMeta = {
   branch?: string;
 };
 
+/** `agent_warning` source: a resumed conversation continued although its workspace could not be fully prepared. */
+export const SESSION_WORKSPACE_RESUME_WARNING_SOURCE = 'sessionWorkspaceResumeDegraded';
+
 /** `agent_warning` sources for a fresh local worktree whose base differs from its remote. */
 export const LOCAL_WORKTREE_BASE_WARNING_SOURCES = {
   remoteAhead: 'localWorktreeBaseFromRemote',

@@ -748,6 +748,7 @@ async fn spawn_test_ipc_daemon(
         exit_on_stdin_eof: false,
         shutdown_budget: None,
         external_shutdown: Some(cancel.clone()),
+        ..Default::default()
     };
     let dd_bg = data_dir.clone();
     let hd_bg = home_dir.clone();

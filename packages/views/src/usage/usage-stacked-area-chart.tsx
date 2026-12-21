@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { useTranslation } from 'react-i18next';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import {
   Area,
@@ -273,7 +274,11 @@ type PreparedChart = {
   data: Array<Record<string, number | string>>;
 };
 
-function prepareChart(buckets: StackedAreaBucket[], maxSeries: number): PreparedChart | null {
+function prepareChart(
+  buckets: StackedAreaBucket[],
+  maxSeries: number,
+  otherLabel: string
+): PreparedChart | null {
   if (buckets.length === 0) {
     return null;
   }
@@ -308,7 +313,7 @@ function prepareChart(buckets: StackedAreaBucket[], maxSeries: number): Prepared
   if (hiddenSeries.length > 0) {
     series.push({
       id: OTHER_ID,
-      label: 'Other',
+      label: otherLabel,
       color: OTHER_COLOR,
       total: hiddenSeries.reduce((sum, entry) => sum + entry.total, 0),
     });
@@ -484,7 +489,12 @@ export function UsageStackedAreaChart({
   const isMobile = useIsMobileChart();
   const chartHeight = isMobile ? CHART_HEIGHT_MOBILE : CHART_HEIGHT_DESKTOP;
 
-  const prepared = useMemo(() => prepareChart(buckets, maxSeries), [buckets, maxSeries]);
+  const { t } = useTranslation();
+  const otherLabel = t('workspace.usage.skyline.other', 'Other');
+  const prepared = useMemo(
+    () => prepareChart(buckets, maxSeries, otherLabel),
+    [buckets, maxSeries, otherLabel]
+  );
 
   if (loading && !prepared) {
     return (

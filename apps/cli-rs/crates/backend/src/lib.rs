@@ -31,10 +31,12 @@ pub use cloud_auth::{
     is_machine_pairing_credential, login_with_credential_blocking, resolve_cloud_auth_endpoints,
     validate_cli_token_blocking, write_credentials_v3,
 };
-pub use cloud_bridge::CloudSyncBridge;
+pub use cloud_bridge::{CloudSyncBridge, InMemoryCredentialReloader};
 pub use cloud_config::{
-    CloudEnvConfig, ElectronSessionBootstrap, bootstrap_credentials_from_electron_session_blocking,
-    read_cloud_credentials,
+    CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
+    bootstrap_credentials_from_electron_session_blocking, canonical_http_origin,
+    mint_in_memory_credentials_from_electron_session_blocking, read_cloud_credentials,
+    validate_in_memory_cli_api_key_blocking,
 };
 pub use cloud_link::{
     AuthCell, AuthState, E2eeWorkspaceAccessProvider, SecretString, StreamBackoff, TokenSnapshot,

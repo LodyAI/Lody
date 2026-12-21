@@ -4,6 +4,7 @@ import inlineAttachments from './inline-attachments';
 import pulse from './pulse';
 import { aquaManifest } from './aqua';
 import type { ClientCatalogInstallation } from '../client-host-provider';
+import { builtinDigest } from './manifest-text';
 
 export const BUILTIN_CLIENT_PLUGINS_ENABLEMENT_STORAGE_KEY =
   'lody:plugin-host:builtin-enablement:v1';
@@ -137,7 +138,7 @@ export function builtinClientCatalog(
       machineId,
       sourceKey: 'workspace',
       pluginId: manifest.id,
-      digest: `builtin:${manifest.id}:1`,
+      digest: builtinDigest(manifest.id),
       enabled: isBuiltinClientPluginEnabled(workspaceId, manifest.id),
       dev: { workspaceId, machineId, manifest, owner: false },
       readProject: () => ({}),

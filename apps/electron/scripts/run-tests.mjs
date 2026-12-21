@@ -36,6 +36,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/auth-fetch.test.mjs',
       'src/main/auth-storage.test.mjs',
       'src/main/renderer-process-gone.test.mjs',
+      'src/main/app-language-core.test.mjs',
       'src/main/desktop-log-core.test.mjs',
       'src/main/renderer-hang-watchdog.test.mjs',
       'src/main/close-focused-tab-or-window.test.mjs',

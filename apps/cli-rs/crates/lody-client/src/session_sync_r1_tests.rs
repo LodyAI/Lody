@@ -57,6 +57,7 @@ async fn halt_for_logout_preserves_workspace_cancel_and_recovery_waiter_never_dr
                             pushed_frames: 0,
                             pulled_frames: 0,
                             blocked_rooms: 0,
+                            receiving_held: false,
                         },
                     }
                 }
@@ -101,6 +102,7 @@ async fn halt_for_logout_preserves_workspace_cancel_and_recovery_waiter_never_dr
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -223,6 +225,7 @@ async fn sticky_receive_halted_not_cleared_on_local_fallback_or_blocked_rooms_an
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: if mode == 2 { 1 } else { 0 },
+                        receiving_held: false,
                     },
                 },
                 ClientRequest::GetRemoteStatus { .. } => {
@@ -299,6 +302,7 @@ async fn sticky_receive_halted_not_cleared_on_local_fallback_or_blocked_rooms_an
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -570,6 +574,7 @@ async fn post_e2ee_refresh_paused_remote_stays_retrying_and_does_not_clear_custo
                             pulled_frames: 0,
                             // First attempt blocked (triggers e2eeRefresh retry); 2nd returns 0 while Paused!
                             blocked_rooms: if n == 0 { 1 } else { 0 },
+                            receiving_held: false,
                         },
                     }
                 }
@@ -644,6 +649,7 @@ async fn post_e2ee_refresh_paused_remote_stays_retrying_and_does_not_clear_custo
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -807,6 +813,7 @@ async fn pull_session_rooms_with_catchup_classifies_http_403_protocol_err_as_ter
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -886,6 +893,7 @@ async fn local_refresh_preserves_remote_sync_health_and_does_not_steal_dirty_pul
                             pushed_frames: 0,
                             pulled_frames: 1,
                             blocked_rooms: 0,
+                            receiving_held: false,
                         },
                     }
                 }
@@ -930,6 +938,7 @@ async fn local_refresh_preserves_remote_sync_health_and_does_not_steal_dirty_pul
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1170,6 +1179,7 @@ async fn p1_1_unsynced_syncing_local_refresh_never_promotes_and_forbidden_sets_r
                             pushed_frames: 0,
                             pulled_frames: 0,
                             blocked_rooms: 0,
+                            receiving_held: false,
                         },
                     }
                 }
@@ -1232,6 +1242,7 @@ async fn p1_1_unsynced_syncing_local_refresh_never_promotes_and_forbidden_sets_r
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1457,6 +1468,7 @@ async fn p1_2_multi_session_sticky_halt_gates_sibling_local_offline_refresh_and_
                             pushed_frames: 0,
                             pulled_frames: 0,
                             blocked_rooms: 0,
+                            receiving_held: false,
                         },
                     }
                 }
@@ -1501,6 +1513,7 @@ async fn p1_2_multi_session_sticky_halt_gates_sibling_local_offline_refresh_and_
                     data: RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 },
             };
@@ -1821,6 +1834,7 @@ async fn p1_2_open_and_ensure_session_verify_custody_before_observers_and_alread
                         data: RpcResult::Ack {
                             tx_id: TxId(1),
                             room_tx_id: TxId(1),
+                            receiving_held: false,
                         },
                     },
                 };
@@ -1962,6 +1976,7 @@ async fn p1_2_open_and_ensure_session_verify_custody_before_observers_and_alread
                 data: RpcResult::Ack {
                     tx_id: TxId(1),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             if let Ok(frame) = encode_length_prefixed(&msg) {

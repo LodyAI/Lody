@@ -450,8 +450,7 @@ const formatModelSelectOptions = (
     if (desc && opt.name.includes('/')) {
       const displayName = stripRecommended(desc);
       const duplicate = (displayNameCounts.get(displayName) ?? 0) > 1;
-      const providerLabel =
-        opt.group?.trim() || formatSorbetProviderBrand(opt.name.split('/')[0]);
+      const providerLabel = opt.group?.trim() || formatSorbetProviderBrand(opt.name.split('/')[0]);
       return {
         value: opt.value,
         label: duplicate && providerLabel ? `${displayName} (${providerLabel})` : displayName,
@@ -869,9 +868,11 @@ const resolveDefaultModeId = (
 };
 
 /**
- * Builds ACP selector options without i18n translation.
- * Use this for non-React contexts or when you need raw config values.
- * For React components, prefer useAcpSelectorOptions hook instead.
+ * Builds ACP selector options without i18n translation: labels are the
+ * agent's text or Lody's English defaults. Use this for non-React contexts or
+ * when you need raw config values. Anything displayed goes through
+ * `localizeAcpSelectorOptions` (`lib/acp-selector-i18n.ts`), which the
+ * useAcpSelectorOptions hook applies.
  */
 export const buildAcpSelectorOptions = (target?: AcpSelectorTarget): AcpSelectorOptions => {
   const resolved = resolveConfigOptionsForSelectedModel(target);

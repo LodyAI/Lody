@@ -1155,13 +1155,16 @@ export class WorktreeManager {
     return !!trimmed && !this.isCommonBaseBranchName(trimmed);
   }
 
-  private async hasLocalBranch(branchName: string): Promise<boolean> {
+  private async hasLocalBranch(
+    branchName: string,
+    cwd: string = this.getGitAdminCwd()
+  ): Promise<boolean> {
     const sanitized = branchName.trim();
     if (!sanitized) {
       return false;
     }
     try {
-      await this.runGit(['show-ref', '--verify', `refs/heads/${sanitized}`], this.getGitAdminCwd());
+      await this.runGit(['show-ref', '--verify', `refs/heads/${sanitized}`], cwd);
       return true;
     } catch (error) {
       rethrowWorktreeGitInfrastructureFailure(error);
@@ -1708,7 +1711,15 @@ export class WorktreeManager {
         const actualRoot = await this.runGit(['rev-parse', '--show-toplevel'], memberPath);
         if (realpathIfExists(actualRoot) !== realpathIfExists(memberPath))
           throw new Error('Invalid project group submodule checkout');
-        const branch = await this.runGit(['branch', '--show-current'], memberPath);
+        const current = await this.runGit(['branch', '--show-current'], memberPath);
+        // The session branch only enters the repository store on archive. A live checkout
+        // that already owns it but sits on a detached HEAD (a parent merge re-pinning the
+        // gitlink) finished materializing; resume it as the agent left it.
+        const branch =
+          current ||
+          (input.restoreBranch && (await this.hasLocalBranch(input.restoreBranch, memberPath))
+            ? input.restoreBranch
+            : '');
         if (
           branch &&
           (input.restoreBranch || isAllocatedSessionBranchName(branch, input.sessionId))

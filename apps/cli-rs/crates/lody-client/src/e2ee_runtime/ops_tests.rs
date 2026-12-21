@@ -268,6 +268,7 @@ fn spawn_dummy_wire() -> (Arc<RepoClient>, tokio::task::JoinHandle<()>) {
                         data: RpcResult::Ack {
                             tx_id: TxId(0),
                             room_tx_id: TxId(0),
+                            receiving_held: false,
                         },
                     };
                     if let Ok(frame) = encode_length_prefixed(&reply)
@@ -289,6 +290,7 @@ fn spawn_dummy_wire() -> (Arc<RepoClient>, tokio::task::JoinHandle<()>) {
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     }
                 }
                 ClientRequest::FlockScan { .. } | ClientRequest::FlockReadMany { .. } => {
@@ -312,6 +314,7 @@ fn spawn_dummy_wire() -> (Arc<RepoClient>, tokio::task::JoinHandle<()>) {
                 _ => RpcResult::Ack {
                     tx_id: TxId(0),
                     room_tx_id: TxId(0),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
