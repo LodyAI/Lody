@@ -1046,10 +1046,10 @@ impl DataPlaneBroadcaster {
                                 upd.insert("workspaceId".to_string(), json!(workspace_id));
                                 upd.insert("peerId".to_string(), json!(sub.peer_id));
                                 upd.insert("room".to_string(), room_val.clone());
-                                if idx == 0 {
-                                    if let Some(sv) = &res.server_version {
-                                        upd.insert("serverVersion".to_string(), json!(sv));
-                                    }
+                                if idx == 0
+                                    && let Some(sv) = &res.server_version
+                                {
+                                    upd.insert("serverVersion".to_string(), json!(sv));
                                 }
                                 upd.insert("payload".to_string(), pl);
                                 match send_json_with_class(
@@ -1565,7 +1565,7 @@ fn chunk_flock_bundle(bundle: &Value, max_bytes: usize) -> Option<Vec<Value>> {
     // `chunkFlockBundle`: if a connection drops mid-catch-up after chunk 0 is
     // imported, the client's version vector stays strictly behind every entry
     // in later chunks so reconnect re-exports them without data loss.
-    let mut ordered_entries: Vec<(&String, &Value, Option<(u64, u64, &str)>)> = entries
+    let mut ordered_entries: Vec<_> = entries
         .iter()
         .map(|(k, v)| (k, v, parse_flock_record_clock(v)))
         .collect();
@@ -1971,10 +1971,10 @@ async fn handle_client_line(
                         upd.insert("peerId".to_string(), json!(peer_id));
                         upd.insert("room".to_string(), room_val.clone());
                         if is_doc_room {
-                            if idx == last_extra_idx {
-                                if let Some(sv) = &sync_res.server_version {
-                                    upd.insert("serverVersion".to_string(), json!(sv));
-                                }
+                            if idx == last_extra_idx
+                                && let Some(sv) = &sync_res.server_version
+                            {
+                                upd.insert("serverVersion".to_string(), json!(sv));
                             }
                         } else {
                             upd.insert("requestId".to_string(), json!(request_id));
@@ -2384,10 +2384,10 @@ async fn handle_client_line(
                                     upd.insert("workspaceId".to_string(), json!(workspace_id));
                                     upd.insert("peerId".to_string(), json!(sub.peer_id));
                                     upd.insert("room".to_string(), room_val.clone());
-                                    if idx == 0 {
-                                        if let Some(sv) = &res.server_version {
-                                            upd.insert("serverVersion".to_string(), json!(sv));
-                                        }
+                                    if idx == 0
+                                        && let Some(sv) = &res.server_version
+                                    {
+                                        upd.insert("serverVersion".to_string(), json!(sv));
                                     }
                                     upd.insert("payload".to_string(), pl);
                                     match send_json_with_class(
