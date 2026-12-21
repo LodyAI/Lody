@@ -385,6 +385,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     const syncLogsDir = join(fixtureDir, 'sync-logs')
     await mkdir(syncLogsDir, { recursive: true })
     const syncLogExports = await load('./services/sync-logs-ipc.ts', {
+      '../../app-language': { translateAppText: (key) => key },
       electron: {
         ...electron,
         dialog: {

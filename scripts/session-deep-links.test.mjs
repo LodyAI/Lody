@@ -133,6 +133,7 @@ test('native handoff opens only the private alias and reports unavailable handle
       },
       './window': {},
       './auth-debug': { logAuthDebug: () => {}, describeDeepLinkForAuthDebug: () => ({}) },
+      './app-language': { prepareAppLanguage: async () => {}, translateAppText: (key) => key },
     });
     receiver.handleDeepLink('lody://auth/callback#token=synthetic-secret');
     await Promise.all(jobs);

@@ -33,6 +33,7 @@
     "./gallery": "./src/gallery/gallery.tsx",
     "./input": "./src/field/input.tsx",
     "./kbd": "./src/kbd/kbd.tsx",
+    "./labels": "./src/labels/labels.tsx",
     "./menu": "./src/menu/menu.tsx",
     "./menubar": "./src/menu/menubar.tsx",
     "./number-field": "./src/field/number-field.tsx",
