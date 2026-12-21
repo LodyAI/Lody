@@ -229,6 +229,29 @@ impl MobileConvexControlBackend {
         guard.remove(&workspace_id.0);
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn seed_cached_attachment_token_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        token: String,
+    ) {
+        let future_ms = self
+            .inner
+            .clock
+            .now_epoch_ms()
+            .as_u64()
+            .saturating_add(600_000);
+        if let Ok(mut guard) = self.inner.attachment_tokens.write() {
+            guard.insert(
+                workspace_id.0.clone(),
+                CachedAttachmentToken {
+                    token,
+                    refresh_after_ms: future_ms,
+                },
+            );
+        }
+    }
 }
 
 impl LodyControlBackend for MobileConvexControlBackend {

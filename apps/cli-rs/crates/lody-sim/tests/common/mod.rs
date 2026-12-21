@@ -450,6 +450,7 @@ impl SharedBlindRepo {
                                     data: RpcResult::Ack {
                                         tx_id: tx,
                                         room_tx_id: tx,
+                                        receiving_held: false,
                                     },
                                 }
                             }
@@ -603,6 +604,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::KeyringAdmitDevices { namespace, devices } => {
@@ -629,6 +631,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::KeyringSetSealEpoch { namespace, epoch } => {
@@ -640,6 +643,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::KeyringHoldSealing { namespace, writer } => {
@@ -650,6 +654,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::KeyringReleaseSealing { namespace, writer } => {
@@ -660,6 +665,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::KeyringHoldReceiving { namespace, .. } => {
@@ -668,6 +674,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::KeyringReleaseReceiving { namespace, .. } => {
@@ -676,6 +683,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::KeyringRemoveSigner { namespace, writer } => {
@@ -686,6 +694,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::KeyringClear { namespace } => {
@@ -699,6 +708,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::DropNamespace { namespace } => {
@@ -708,6 +718,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::LoroImportRaw {
@@ -754,6 +765,7 @@ fn handle_client_request(
             Ok(RpcResult::Ack {
                 tx_id: tx,
                 room_tx_id: tx,
+                receiving_held: false,
             })
         }
         ClientRequest::LoroExportRaw { namespace, room } => {
@@ -810,6 +822,7 @@ fn handle_client_request(
         _ => Ok(RpcResult::Ack {
             tx_id: tx,
             room_tx_id: tx,
+            receiving_held: false,
         }),
     }
 }

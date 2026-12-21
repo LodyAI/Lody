@@ -1627,11 +1627,13 @@ mod tests {
                         _ => RpcResult::Ack {
                             tx_id: TxId(1),
                             room_tx_id: TxId(1),
+                            receiving_held: false,
                         },
                     },
                     _ => RpcResult::Ack {
                         tx_id: TxId(1),
                         room_tx_id: TxId(1),
+                        receiving_held: false,
                     },
                 };
                 let msg = ServerMessage::Ok {

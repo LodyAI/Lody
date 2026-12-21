@@ -982,6 +982,7 @@ impl LoroEngineHub {
                 if let RpcResult::Ack {
                     tx_id: ns_tx_after,
                     room_tx_id: room_tx_after,
+                    ..
                 } = res
                 {
                     self.flock_sync_cache.record_import(
@@ -1129,6 +1130,7 @@ impl LoroEngineHub {
                     && let RpcResult::Ack {
                         tx_id: ns_tx_after,
                         room_tx_id: room_tx_after,
+                        ..
                     } = res
                 {
                     self.flock_sync_cache.record_import(
