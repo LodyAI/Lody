@@ -488,11 +488,13 @@ export function useHasPluginInstallationSettings(
 
 export function PluginInstallationSettings({
   workspacePages = true,
+  hideSingleTitle = false,
   page,
   entry,
 }: {
   page?: string;
   workspacePages?: boolean;
+  hideSingleTitle?: boolean;
   entry: import('./client-host-provider').ClientCatalogInstallation;
 }) {
   const { t } = useTranslation();
@@ -504,9 +506,12 @@ export function PluginInstallationSettings({
       </Alert.Description>
     </Alert.Root>
   );
-  return installationSettingsSlots(entry, { workspacePages, page }).map((s) => (
+  const slots = installationSettingsSlots(entry, { workspacePages, page });
+  return slots.map((s) => (
     <section key={s.key}>
-      {s.title ? <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3> : null}
+      {s.title && !(hideSingleTitle && slots.length === 1) ? (
+        <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3>
+      ) : null}
       <div {...stylex.props(pluginPageStyles.body)}>
         {s.render(
           {
