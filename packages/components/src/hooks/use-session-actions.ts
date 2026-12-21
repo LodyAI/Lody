@@ -47,6 +47,7 @@ import {
   isLoroRepoDocDeleted,
   readMachineFlockRowsFromFlock,
   sanitizeMessageTextSpans,
+  computeActivityWatermarkPatch,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   planStatusViewCommand,
@@ -640,13 +641,36 @@ async function upsertSessionActivityPatch(
   return meta;
 }
 
+/**
+ * Rolls a Tab's activity onto its workspace's main session as activity only,
+ * like the CLI: unread and read receipts stay per Tab, so reading a Tab never
+ * clears the main tab's own output and a send never marks the main tab unread.
+ */
+async function rollActivityUpToParent(
+  runtime: WorkspaceRuntime,
+  parentSessionId: SessionId,
+  lastMessageAt: number,
+  assertCanManage?: (ids: readonly SessionId[]) => Promise<void>
+): Promise<void> {
+  const roomId = getSessionRoomId(parentSessionId);
+  const existing = await runtime.repo.getDocMeta(roomId);
+  if (isLoroRepoDocDeleted(existing)) return;
+  const meta = existing?.meta as SessionMeta | undefined;
+  if (!meta?.id && runtime.pendingSends?.hasPendingCreation(parentSessionId)) return;
+  const patch = computeActivityWatermarkPatch(meta, lastMessageAt, { alertUser: false });
+  if (Object.keys(patch).length > 0) {
+    await assertCanManage?.([parentSessionId]);
+    await runtime.writer.upsertDocMeta(roomId, patch as RepoDocMetaPatch);
+  }
+}
+
 export async function touchSessionActivityMeta(
   runtime: WorkspaceRuntime,
   sessionId: SessionId,
   proposal: SessionActivityProposal,
   assertCanManage?: (ids: readonly SessionId[]) => Promise<void>
 ): Promise<void> {
-  const rollsUpToParent = proposal.lastMessageAt !== undefined || proposal.lastReadAt !== undefined;
+  const rollsUpToParent = proposal.lastMessageAt !== undefined;
   if (assertCanManage) {
     const target = (await runtime.repo.getDocMeta(getSessionRoomId(sessionId)))?.meta as
       | SessionMeta
@@ -657,16 +681,8 @@ export async function touchSessionActivityMeta(
   }
   const meta = await upsertSessionActivityPatch(runtime, sessionId, proposal, assertCanManage);
   const parentSessionId = meta?.parentSessionId;
-  if (rollsUpToParent && parentSessionId && parentSessionId !== sessionId) {
-    await upsertSessionActivityPatch(
-      runtime,
-      parentSessionId,
-      {
-        ...(proposal.lastMessageAt !== undefined ? { lastMessageAt: proposal.lastMessageAt } : {}),
-        ...(proposal.lastReadAt !== undefined ? { lastReadAt: proposal.lastReadAt } : {}),
-      },
-      assertCanManage
-    );
+  if (proposal.lastMessageAt !== undefined && parentSessionId && parentSessionId !== sessionId) {
+    await rollActivityUpToParent(runtime, parentSessionId, proposal.lastMessageAt, assertCanManage);
   }
 }
 

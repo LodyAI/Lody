@@ -72,9 +72,11 @@ remain deferred.
     still be flagged.
   - Unread is per tab. A child Tab's activity still advances its workspace
     main session's `lastMessageAt` (sorting, settling, worktree cleanup and PR
-    polling treat the workspace as one), but never its `unreadMessageAt`;
-    otherwise every child message lit the main tab. Surfaces showing a whole
-    workspace OR the unread state of its Tabs.
+    polling treat the workspace as one), but never its `unreadMessageAt` or
+    `lastReadAt`: the first made every child message light the main tab, the
+    second let reading a child clear the main tab's own output. CLI and
+    renderer rollups both write it as a quiet activity patch. Surfaces showing a
+    whole workspace OR the unread state of its Tabs.
 - **Bidirectional adjustment and explicit `settle`**:
   - Agents use `lody_session_create` (`standalone`, `parentConversationId` via
     mutually exclusive `SessionCreatePlacement`), `lody_session_manage`
