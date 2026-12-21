@@ -1281,12 +1281,12 @@ async fn desktop_host_managed_mode_ignores_disk_credentials_and_uses_target_boun
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
-    // Seed an on-disk credentials.json belonging to ANOTHER account.
+    // Seed an on-disk credentials.json belonging to ANOTHER account using the real V3 `token` field.
     std::fs::write(
         data_dir.join("credentials.json"),
         serde_json::json!({
             "version": 3,
-            "accessToken": "lody_cli_foreign_disk_key",
+            "token": "lody_cli_foreign_disk_key",
             "user": { "id": "user-foreign-on-disk", "email": "foreign@test.local" },
             "machine": { "machineId": "m-foreign", "machineName": "foreign" }
         })
@@ -1346,7 +1346,8 @@ async fn desktop_host_managed_mode_ignores_disk_credentials_and_uses_target_boun
     assert!(!data_dir.join("run").join("daemon.json").exists());
 
     // 2. DesktopHost denies token (e.g. target mismatch or signed out):
-    //    MUST NOT load foreign credentials.json from disk; cloud_sync_active=false, local IPC still works.
+    //    MUST NOT load foreign credentials.json from disk; cloud_sync_active=false, local IPC still works,
+    //    and workspace-catalog.json / local_user_id must NEVER inherit user-foreign-on-disk!
     let local_only = state
         .agent_subsystem
         .enable(AgentSubsystemEnableParams::default(), 1)
@@ -1355,6 +1356,12 @@ async fn desktop_host_managed_mode_ignores_disk_credentials_and_uses_target_boun
     assert!(local_only.enabled);
     assert!(!local_only.cloud_sync_active);
     assert!(data_dir.join("run").join("daemon.json").exists());
+    let local_catalog =
+        std::fs::read_to_string(data_dir.join("workspace-catalog.json")).unwrap_or_default();
+    assert!(
+        !local_catalog.contains("user-foreign-on-disk"),
+        "local-only DesktopHost catalog must not inherit foreign disk credential user: {local_catalog}"
+    );
     assert_eq!(
         recording_host.requests.lock().as_slice(),
         &[("lody-cloud".to_string(), base_url.clone(), false)]
@@ -1385,6 +1392,261 @@ async fn desktop_host_managed_mode_ignores_disk_credentials_and_uses_target_boun
     drop(data_dir_lock);
     server_cancel.cancel();
     let _ = server_task.await;
+}
+
+#[cfg(all(unix, feature = "connected"))]
+#[tokio::test]
+async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and_auth_urls_and_handles_offline_catalog()
+ {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let foreign_hits = Arc::new(AtomicUsize::new(0));
+    let foreign_hits_clone = Arc::clone(&foreign_hits);
+    let foreign_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let foreign_url = format!("http://{}", foreign_listener.local_addr().unwrap());
+
+    let catalog_fail_503 = Arc::new(AtomicBool::new(false));
+    let catalog_fail_clone = Arc::clone(&catalog_fail_503);
+    let trusted_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trusted_url = format!("http://{}", trusted_listener.local_addr().unwrap());
+
+    let server_cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_f = server_cancel.clone();
+    let foreign_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_f.cancelled() => break,
+                accepted = foreign_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    let hits = Arc::clone(&foreign_hits_clone);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let cancel_t = server_cancel.clone();
+    let trusted_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_t.cancelled() => break,
+                accepted = trusted_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    let fail_503 = Arc::clone(&catalog_fail_clone);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let (status, body) = if req.contains("validateCliToken") {
+                            ("200 OK", r#"{"status":"success","value":{"valid":true,"userId":"user-desktop-trusted","user":{"id":"user-desktop-trusted","email":"trusted@test.local","name":"Trusted"}}}"#)
+                        } else if (req.contains("listWorkspaces") || req.contains("listForCli"))
+                            && fail_503.load(Ordering::SeqCst)
+                        {
+                            ("503 Service Unavailable", r#"{"error":"temporary outage"}"#)
+                        } else if req.contains("listWorkspaces") || req.contains("listForCli") {
+                            ("200 OK", r#"{"status":"success","value":{"valid":true,"userId":"user-desktop-trusted","workspaces":[]}}"#)
+                        } else {
+                            ("200 OK", r#"{"status":"success","value":{"valid":true,"ok":true,"workspaces":[]}}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        }
+    });
+
+    struct TrustedHostBridge {
+        cli_key: String,
+        user_id: String,
+    }
+
+    #[async_trait::async_trait]
+    impl ClientHostBridge for TrustedHostBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(Some("sess-trusted".to_string()))
+        }
+
+        async fn current_daemon_cli_credential(
+            &self,
+            _server_id: &ServerId,
+            _target_origin: &str,
+            _force_refresh: bool,
+        ) -> PortResult<Option<(String, Option<String>)>> {
+            Ok(Some((self.cli_key.clone(), Some(self.user_id.clone()))))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // 1. Seed a poisoned persisted server-profile.json with matching siteOrigin but FOREIGN
+    //    controlApiUrl / authIssuerUrl / streamsSyncUrl.
+    let poisoned_profile = serde_json::json!({
+        "serverId": "lody-cloud",
+        "serverOrigin": "https://lody.ai",
+        "discovery": {
+            "schemaVersion": 1,
+            "instanceId": "poisoned",
+            "controlApiUrl": foreign_url,
+            "authIssuerUrl": foreign_url,
+            "siteOrigin": trusted_url,
+            "streamsSyncUrl": foreign_url,
+            "authMethods": [{ "kind": "personal_access_token" }],
+            "capabilities": {
+                "features": { "capabilities": ["cloudSync", "cloudAccount"] },
+                "rpcSecretV2": false
+            }
+        },
+        "network": { "no_proxy": [] }
+    });
+    std::fs::write(
+        data_dir.join("server-profile.json"),
+        serde_json::to_string(&poisoned_profile).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Also seed a real V3 credentials.json on disk for another account.
+    std::fs::write(
+        data_dir.join("credentials.json"),
+        serde_json::json!({
+            "version": 3,
+            "token": "lody_cli_foreign_v3",
+            "user": { "id": "user-foreign-v3", "email": "foreign@test.local" },
+            "machine": { "machineId": "m-foreign", "machineName": "foreign" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let locks_dir = data_dir.join("locks");
+    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+        &data_dir,
+        &locks_dir,
+        crate::APP_SERVER_VERSION,
+        lody_app_protocol::APP_PROTOCOL_VERSION,
+    )
+    .expect("app-server lock");
+
+    let host_env = lody_env::HostEnv::from_lookup(|key| match key {
+        "LODY_DATA_DIR" => Some(data_dir.to_string_lossy().into_owned()),
+        "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
+        "LODY_PLATFORM" => Some("cloud".to_string()),
+        "LODY_MCP_HTTP_DISABLED" => Some("1".to_string()),
+        "LODY_AUTH_URL" => Some(trusted_url.clone()),
+        "LODY_AUTH_SITE_URL" => Some(trusted_url.clone()),
+        "LODY_SERVER_URL" => Some(trusted_url.clone()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let host_bridge = Arc::new(TrustedHostBridge {
+        cli_key: "lody_cli_trusted_key".to_string(),
+        user_id: "user-desktop-trusted".to_string(),
+    });
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-endpoint-trust-test".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.desktop_host_managed = true;
+    cfg.daemon_config.desktop_host_managed = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+    cfg.daemon_config.host_bridge = Some(host_bridge);
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state");
+
+    // Case A: Normal startup -> MUST talk only to trusted_url, NEVER foreign_url!
+    let enabled = state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 1)
+        .await
+        .expect("enable");
+    assert!(enabled.enabled);
+    assert!(enabled.cloud_sync_active);
+    assert_eq!(
+        foreign_hits.load(Ordering::SeqCst),
+        0,
+        "DesktopHost mode must never send requests to foreign controlApiUrl/authIssuerUrl from persisted server-profile.json"
+    );
+
+    // Case B: Cloud catalog temporarily unavailable (503) at startup -> MUST use DesktopHost's
+    // confirmed user_id (`user-desktop-trusted`), NOT disk `user-foreign-v3`!
+    state
+        .agent_subsystem
+        .disable(AgentSubsystemDisableParams::default(), 2)
+        .await
+        .expect("disable");
+    let _ = std::fs::remove_file(data_dir.join("workspace-catalog.json"));
+    catalog_fail_503.store(true, Ordering::SeqCst);
+    let offline_catalog = state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 3)
+        .await
+        .expect("enable with 503 catalog");
+    assert!(offline_catalog.enabled);
+    assert!(offline_catalog.cloud_sync_active);
+    assert_eq!(foreign_hits.load(Ordering::SeqCst), 0);
+
+    // Inspect local daemon /healthz or data_plane owner to verify user-foreign-v3 was NOT used.
+    let run_file = data_dir.join("run").join("daemon.json");
+    let raw_meta = std::fs::read_to_string(&run_file).expect("read daemon.json");
+    let meta: serde_json::Value = serde_json::from_str(&raw_meta).expect("parse daemon.json");
+    let token = meta["token"].as_str().expect("token");
+    let probe_sock = meta["socketPath"].as_str().expect("socketPath");
+    let mut probe = tokio::net::UnixStream::connect(probe_sock)
+        .await
+        .expect("connect probe");
+    let probe_req = format!(
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: 1\r\n{}: {token}\r\n\r\n",
+        lody_entry::ipc::LOCAL_CONTROL_HEADER,
+        lody_entry::ipc::IPC_TOKEN_HEADER
+    );
+    probe.write_all(probe_req.as_bytes()).await.unwrap();
+    let mut probe_resp = String::new();
+    probe.read_to_string(&mut probe_resp).await.unwrap();
+    assert!(
+        !probe_resp.contains("user-foreign-v3"),
+        "offline catalog startup must never leak foreign disk user into daemon: {probe_resp}"
+    );
+    // Also check no cached catalog was written with user-foreign-v3.
+    let catalog_raw =
+        std::fs::read_to_string(data_dir.join("workspace-catalog.json")).unwrap_or_default();
+    assert!(
+        !catalog_raw.contains("user-foreign-v3"),
+        "offline catalog must not contain user-foreign-v3: {catalog_raw}"
+    );
+
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+    drop(state);
+    drop(data_dir_lock);
+    server_cancel.cancel();
+    let _ = foreign_task.await;
+    let _ = trusted_task.await;
 }
 
 #[test]

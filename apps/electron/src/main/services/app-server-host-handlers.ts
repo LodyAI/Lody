@@ -8,6 +8,36 @@ import type { DesktopSafeStorage } from '../e2ee-custody.mjs'
 import type { HostControlRequestHandler } from './app-server-host-control'
 import type { AuthIdentitySource } from './app-server-runtime'
 
+export interface DesktopDaemonCredentialStore {
+  readonly inMemory: Map<string, SealedDaemonCredentialRecord>
+  readonly inFlight: Map<string, Promise<Record<string, unknown>>>
+  readonly blockedAuthGenerations: Map<string, number>
+  signOutEpoch: number
+  isBlocked(userId: string, generation: number): boolean
+  markSigningOut(userId: string, generation: number): void
+}
+
+export function createDesktopDaemonCredentialStore(): DesktopDaemonCredentialStore {
+  const store: DesktopDaemonCredentialStore = {
+    inMemory: new Map(),
+    inFlight: new Map(),
+    blockedAuthGenerations: new Map(),
+    signOutEpoch: 0,
+    isBlocked(userId: string, generation: number): boolean {
+      const blockedGen = this.blockedAuthGenerations.get(userId)
+      return blockedGen !== undefined && generation <= blockedGen
+    },
+    markSigningOut(userId: string, generation: number): void {
+      this.signOutEpoch += 1
+      const prev = this.blockedAuthGenerations.get(userId)
+      if (prev === undefined || generation > prev) {
+        this.blockedAuthGenerations.set(userId, generation)
+      }
+    }
+  }
+  return store
+}
+
 interface HostOptions {
   dataDir: string
   safeStorage: DesktopSafeStorage
@@ -18,6 +48,7 @@ interface HostOptions {
   authSiteOrigin?: string
   controlApiOrigin?: string
   fetchFn?: typeof fetch
+  credentialStore?: DesktopDaemonCredentialStore
 }
 
 const scope = { namespace: z.string().min(1), keyId: z.string().min(1) }
@@ -229,38 +260,91 @@ async function mintCliApiKey(
   }
 }
 
+async function isDaemonCredentialSealingAvailable(options: HostOptions): Promise<boolean> {
+  if (!options.packaged && options.devCustody) return true
+  try {
+    const storage = options.safeStorage
+    if (!storage.isEncryptionAvailable() || !(await storage.isAsyncEncryptionAvailable())) {
+      return false
+    }
+    if (
+      process.platform === 'linux' &&
+      !['gnome_libsecret', 'kwallet', 'kwallet5', 'kwallet6'].includes(
+        storage.getSelectedStorageBackend?.() ?? ''
+      )
+    ) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function revokeDesktopDaemonCredential(options: HostOptions): Promise<void> {
   const source = options.authService
+  const store = options.credentialStore
   const expectedAuthSiteOrigin =
     normalizeOrigin(options.authSiteOrigin) ?? normalizeOrigin(options.selfhostOrigin)
   if (!source?.getSessionToken || !expectedAuthSiteOrigin) return
   const expectedServerId = serverId(options.selfhostOrigin)
   const dir = hostStorageDir(options)
   const before = source.getCachedSessionIdentity()
+  // Immediately block further minting for this account and invalidate any in-flight mint
+  // BEFORE awaiting async session lookup so a racing mint cannot seal or publish.
+  if (before.userId) {
+    store?.markSigningOut(before.userId, before.generation)
+  } else if (store) {
+    store.signOutEpoch += 1
+  }
   const sessionToken = await source.getSessionToken().catch(() => null)
   const after = source.getCachedSessionIdentity()
   const userId = after.userId ?? before.userId
   if (!userId) return
+  store?.markSigningOut(userId, after.generation)
+  const slotKey = `${expectedServerId}\0${expectedAuthSiteOrigin}\0${userId}`
+  const memCached = store?.inMemory.get(slotKey) ?? null
+  store?.inMemory.delete(slotKey)
   const aad = daemonCredentialBinding(expectedServerId, expectedAuthSiteOrigin, userId)
   const path = daemonCredentialPath(dir, aad)
-  let cached: SealedDaemonCredentialRecord | null = null
-  try {
-    cached = await readSealedDaemonCredential(dir, options, aad)
-  } catch {
-    cached = null
+  let sealedCached: SealedDaemonCredentialRecord | null = null
+  if (await isDaemonCredentialSealingAvailable(options)) {
+    try {
+      sealedCached = await readSealedDaemonCredential(dir, options, aad)
+    } catch {
+      sealedCached = null
+    }
   }
+  const keyIds = new Set<string>()
+  if (memCached?.apiKeyId) keyIds.add(memCached.apiKeyId)
+  if (sealedCached?.apiKeyId) keyIds.add(sealedCached.apiKeyId)
   try {
-    if (cached?.apiKeyId && sessionToken) {
+    if (keyIds.size > 0 && sessionToken) {
       const fetchImpl = await resolveDefaultFetch(options)
-      await revokeCliApiKeyBestEffort(
-        fetchImpl,
-        expectedAuthSiteOrigin,
-        sessionToken,
-        cached.apiKeyId
-      )
+      for (const keyId of keyIds) {
+        await revokeCliApiKeyBestEffort(fetchImpl, expectedAuthSiteOrigin, sessionToken, keyId)
+      }
     }
   } finally {
     await unlink(path).catch(() => {})
+  }
+}
+
+/**
+ * Best-effort revokes any in-memory-only daemon CLI keys that could not be sealed
+ * via `safeStorage` during this app run (called on app quit).
+ */
+export async function revokeEphemeralDesktopDaemonCredentials(options: HostOptions): Promise<void> {
+  const store = options.credentialStore
+  if (!store || store.inMemory.size === 0) return
+  const entries = [...store.inMemory.values()]
+  store.inMemory.clear()
+  const sessionToken = await options.authService?.getSessionToken?.().catch(() => null)
+  if (!sessionToken) return
+  const fetchImpl = await resolveDefaultFetch(options)
+  for (const entry of entries) {
+    if (!entry.apiKeyId) continue
+    await revokeCliApiKeyBestEffort(fetchImpl, entry.authSiteOrigin, sessionToken, entry.apiKeyId)
   }
 }
 
@@ -376,7 +460,7 @@ export function createHostRequestHandlers(
   const expectedAuthSiteOrigin =
     normalizeOrigin(options.authSiteOrigin) ?? normalizeOrigin(options.selfhostOrigin)
   const expectedControlOrigin = normalizeOrigin(options.controlApiOrigin) ?? expectedAuthSiteOrigin
-  const inFlightDaemonCreds = new Map<string, Promise<Record<string, unknown>>>()
+  const store = options.credentialStore ?? createDesktopDaemonCredentialStore()
   const binding = (p: { namespace: string; keyId: string }) =>
     Buffer.from(JSON.stringify(['lody/desktop-host/kek/v1', p.namespace, p.keyId]))
   const slot = (aad: Buffer) =>
@@ -468,6 +552,13 @@ export function createHostRequestHandlers(
       }
 
       const before = source.getCachedSessionIdentity()
+      if (
+        credentialKind === 'cli_api_key' &&
+        before.userId &&
+        store.isBlocked(before.userId, before.generation)
+      ) {
+        return {}
+      }
       const token = await source.getSessionToken()
       const after = source.getCachedSessionIdentity()
       if (
@@ -484,51 +575,122 @@ export function createHostRequestHandlers(
 
       const authSiteOrigin = expectedAuthSiteOrigin!
       const userId = after.userId
+      if (store.isBlocked(userId, after.generation)) {
+        return {}
+      }
+      const slotKey = `${expectedServerId}\0${authSiteOrigin}\0${userId}`
+      // If sealing was unavailable or failed earlier in this run, keep reusing the single
+      // in-memory key for this run and never mint a second permanent key.
+      const existingMem = store.inMemory.get(slotKey)
+      if (
+        existingMem &&
+        existingMem.userId === userId &&
+        existingMem.serverId === expectedServerId &&
+        existingMem.authSiteOrigin === authSiteOrigin
+      ) {
+        return { token: existingMem.apiKey, userId }
+      }
+
       const aad = daemonCredentialBinding(expectedServerId, authSiteOrigin, userId)
-      const dedupeKey = `${expectedServerId}\0${authSiteOrigin}\0${userId}\0${p.forceRefresh ? 'refresh' : 'cached'}`
-      const existingInFlight = inFlightDaemonCreds.get(dedupeKey)
+      const existingInFlight = store.inFlight.get(slotKey)
       if (existingInFlight) return await existingInFlight
 
       const work = (async (): Promise<Record<string, unknown>> => {
-        const cached = await readSealedDaemonCredential(dir, options, aad)
+        if (store.isBlocked(userId, before.generation)) return {}
+        const memRecheck = store.inMemory.get(slotKey)
         if (
-          !p.forceRefresh &&
-          cached &&
-          cached.userId === userId &&
-          cached.serverId === expectedServerId &&
-          cached.authSiteOrigin === authSiteOrigin
+          memRecheck &&
+          memRecheck.userId === userId &&
+          memRecheck.serverId === expectedServerId &&
+          memRecheck.authSiteOrigin === authSiteOrigin
         ) {
-          return { token: cached.apiKey, userId }
+          return { token: memRecheck.apiKey, userId }
         }
+
+        // Check safeStorage availability BEFORE minting so we know whether we are on the
+        // sealed-persistence path or the single-key-per-run in-memory path.
+        const canSeal = await isDaemonCredentialSealingAvailable(options)
+        let cached: SealedDaemonCredentialRecord | null = null
+        if (canSeal) {
+          try {
+            cached = await readSealedDaemonCredential(dir, options, aad)
+          } catch {
+            cached = null
+          }
+          if (
+            !p.forceRefresh &&
+            cached &&
+            cached.userId === userId &&
+            cached.serverId === expectedServerId &&
+            cached.authSiteOrigin === authSiteOrigin
+          ) {
+            return { token: cached.apiKey, userId }
+          }
+        }
+
+        const signOutEpochBefore = store.signOutEpoch
+        if (store.isBlocked(userId, before.generation)) return {}
         const fetchImpl = await resolveDefaultFetch(options)
-        if (p.forceRefresh && cached?.apiKeyId) {
+        if (p.forceRefresh && canSeal && cached?.apiKeyId) {
           await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, cached.apiKeyId)
         }
         const minted = await mintCliApiKey(fetchImpl, authSiteOrigin, token)
         if (!minted || !minted.apiKey) return {}
+
         const postMint = source.getCachedSessionIdentity()
-        if (postMint.generation !== before.generation || postMint.userId !== userId) {
+        const signOutRaced =
+          store.signOutEpoch !== signOutEpochBefore ||
+          store.isBlocked(userId, before.generation) ||
+          postMint.generation !== before.generation ||
+          postMint.userId !== userId
+        if (signOutRaced) {
           if (minted.apiKeyId) {
             await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, minted.apiKeyId)
           }
           return {}
         }
-        await writeSealedDaemonCredential(dir, options, aad, {
+
+        const record: SealedDaemonCredentialRecord = {
           userId,
           serverId: expectedServerId,
           authSiteOrigin,
           apiKey: minted.apiKey,
           ...(minted.apiKeyId ? { apiKeyId: minted.apiKeyId } : {})
-        })
+        }
+
+        if (canSeal) {
+          try {
+            await writeSealedDaemonCredential(dir, options, aad, record)
+            const afterWrite = source.getCachedSessionIdentity()
+            if (
+              store.signOutEpoch !== signOutEpochBefore ||
+              store.isBlocked(userId, before.generation) ||
+              afterWrite.generation !== before.generation ||
+              afterWrite.userId !== userId
+            ) {
+              await unlink(daemonCredentialPath(dir, aad)).catch(() => {})
+              if (record.apiKeyId) {
+                await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
+              }
+              return {}
+            }
+          } catch {
+            // Sealing failed after mint: retain this single key in memory for the run so
+            // restarts never mint additional permanent keys, and revoke it on sign-out/quit.
+            store.inMemory.set(slotKey, record)
+          }
+        } else {
+          store.inMemory.set(slotKey, record)
+        }
         return { token: minted.apiKey, userId }
       })()
 
-      inFlightDaemonCreds.set(dedupeKey, work)
+      store.inFlight.set(slotKey, work)
       try {
         return await work
       } finally {
-        if (inFlightDaemonCreds.get(dedupeKey) === work) {
-          inFlightDaemonCreds.delete(dedupeKey)
+        if (store.inFlight.get(slotKey) === work) {
+          store.inFlight.delete(slotKey)
         }
       }
     })

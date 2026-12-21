@@ -239,29 +239,151 @@ impl DaemonSubsystemConfig {
 }
 
 #[cfg(feature = "connected")]
+fn ca_bundle_from_host_env(host_env: &HostEnv) -> Option<PathBuf> {
+    host_env.custom_ca_bundle_path.clone()
+}
+
+/// Builds a [`ServerProfile`] strictly from Electron's trusted `HostEnv` overrides so
+/// DesktopHost-managed mode never trusts endpoints from a persisted `server-profile.json`.
+#[cfg(feature = "connected")]
+fn build_desktop_host_profile_from_env(host_env: &HostEnv) -> Option<ServerProfile> {
+    if host_env.platform != lody_env::InstallationPlatform::Cloud {
+        return None;
+    }
+    let trim_opt = |opt: &Option<String>| {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
+    };
+    let auth_url = trim_opt(&host_env.auth_url);
+    let auth_site_url = trim_opt(&host_env.auth_site_url);
+    let server_url = trim_opt(&host_env.server_url);
+    let streams_env_url = trim_opt(&host_env.loro_streams_base_url);
+    let desktop_selfhost_origin = trim_opt(&host_env.desktop_selfhost_origin);
+
+    let control_api_url = auth_url
+        .clone()
+        .or_else(|| server_url.clone())
+        .or_else(|| auth_site_url.clone())?;
+    let site_origin = auth_site_url
+        .clone()
+        .unwrap_or_else(|| control_api_url.clone());
+    let auth_issuer_url = site_origin.clone();
+    let streams_sync_url = streams_env_url
+        .or_else(|| server_url.clone())
+        .unwrap_or_else(|| control_api_url.clone());
+    let blob_service_url = server_url
+        .clone()
+        .unwrap_or_else(|| streams_sync_url.clone());
+
+    // Match Electron's `serverId(selfhostOrigin)` rule: explicit selfhost origin derives a
+    // selfhost ServerId, while standard cloud builds (no selfhost override) use `lody-cloud`.
+    let server_origin = desktop_selfhost_origin.unwrap_or_else(|| "https://lody.ai".to_string());
+
+    let discovery_json = serde_json::json!({
+        "schemaVersion": 1,
+        "instanceId": "desktop-host-env",
+        "controlApiUrl": control_api_url,
+        "authIssuerUrl": auth_issuer_url,
+        "siteOrigin": site_origin,
+        "authMethods": [
+            { "kind": "personal_access_token" },
+            { "kind": "browser_token_exchange" }
+        ],
+        "streamsSyncUrl": streams_sync_url,
+        "blobServiceUrl": blob_service_url,
+        "capabilities": {
+            "features": {
+                "capabilities": [
+                    "cloudSync",
+                    "cloudAccount",
+                    "multiWorkspace",
+                    "teamSharing",
+                    "scmIntegration",
+                    "notifications"
+                ]
+            },
+            "rpcSecretV2": false
+        }
+    });
+    let network = BackendNetworkPolicy {
+        custom_ca_bundle_path: ca_bundle_from_host_env(host_env),
+        https_proxy: host_env.https_proxy.clone(),
+        no_proxy: host_env.no_proxy.clone(),
+        connect_timeout_ms: Some(10_000),
+    };
+    match ServerProfile::from_discovery_json(&server_origin, &discovery_json.to_string(), network) {
+        Ok(profile) => Some(profile),
+        Err(err) => {
+            lody_telemetry::tracing::warn!(
+                error = %err.message,
+                "failed to synthesize DesktopHost ServerProfile from trusted env overrides"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(feature = "connected")]
+struct DesktopHostCredentialReloader {
+    host_bridge: Arc<dyn ClientHostBridge>,
+    server_id: ServerId,
+    site_origin: String,
+    endpoints: lody_backend::CloudAuthEndpoints,
+    machine_id: String,
+    machine_name: String,
+}
+
+#[cfg(feature = "connected")]
+#[async_trait]
+impl lody_backend::InMemoryCredentialReloader for DesktopHostCredentialReloader {
+    async fn reload_credentials(
+        &self,
+        force_refresh: bool,
+    ) -> PortResult<Option<lody_backend::CloudCredentials>> {
+        let Some((api_key, expected_user_id)) = self
+            .host_bridge
+            .current_daemon_cli_credential(&self.server_id, &self.site_origin, force_refresh)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let ep = self.endpoints.clone();
+        let mid = self.machine_id.clone();
+        let mname = self.machine_name.clone();
+        tokio::task::spawn_blocking(move || {
+            lody_backend::validate_in_memory_cli_api_key_blocking(
+                &ep,
+                &api_key,
+                expected_user_id.as_deref(),
+                &mid,
+                &mname,
+            )
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        .map(Some)
+    }
+}
+
+#[cfg(feature = "connected")]
 async fn resolve_embedded_remote_sync(
     config: &DaemonSubsystemConfig,
     machine_id: &str,
-) -> Option<Arc<dyn lody_ports::RemoteSyncBridge>> {
+) -> Option<(Arc<dyn lody_ports::RemoteSyncBridge>, Option<String>)> {
     let host_env = config.host_env.as_ref();
-    let ca_from_env = host_env.and_then(|env| {
-        let map = env.automation_command_env();
-        [
-            "LODY_CA_BUNDLE",
-            "NODE_EXTRA_CA_CERTS",
-            "SSL_CERT_FILE",
-            "LODY_E2E_CA_CERT",
-        ]
-        .iter()
-        .find_map(|key| {
-            map.get(*key)
-                .map(|raw| raw.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        })
-    });
+    let ca_from_env = host_env.and_then(ca_bundle_from_host_env);
 
-    let profile_with_ca = config.server_profile.clone().map(|mut profile| {
+    // In DesktopHost-managed mode, derive profile strictly from Electron's trusted HostEnv
+    // overrides and never trust endpoints from a persisted ServerProfile.
+    let raw_profile = if config.desktop_host_managed {
+        host_env.and_then(build_desktop_host_profile_from_env)
+    } else {
+        config.server_profile.clone()
+    };
+
+    let profile_with_ca = raw_profile.map(|mut profile| {
         if profile
             .network
             .custom_ca_bundle_path
@@ -320,14 +442,14 @@ async fn resolve_embedded_remote_sync(
                 &cloud_env,
                 &config.data_dir,
             ) {
-                return Some(bridge as Arc<dyn lody_ports::RemoteSyncBridge>);
+                return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
             }
         } else if let Some(bridge) = lody_backend::CloudSyncBridge::from_env_with_ca(
             cloud_env.clone(),
             &config.data_dir,
             ca_from_env.clone(),
         ) {
-            return Some(bridge as Arc<dyn lody_ports::RemoteSyncBridge>);
+            return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
         }
     }
 
@@ -387,6 +509,7 @@ async fn resolve_embedded_remote_sync(
     };
 
     let site_origin = lody_backend::canonical_http_origin(&endpoints.site_url)?;
+    let machine_name = lody_entry::resolve_local_machine_name(machine_id);
 
     let mut force_refresh = false;
     let creds = loop {
@@ -409,14 +532,14 @@ async fn resolve_embedded_remote_sync(
 
         let ep = endpoints.clone();
         let mid = machine_id.to_string();
-        let machine_name = lody_entry::resolve_local_machine_name(&mid);
+        let mname = machine_name.clone();
         match tokio::task::spawn_blocking(move || {
             lody_backend::validate_in_memory_cli_api_key_blocking(
                 &ep,
                 &api_key,
                 expected_user_id.as_deref(),
                 &mid,
-                &machine_name,
+                &mname,
             )
         })
         .await
@@ -446,6 +569,7 @@ async fn resolve_embedded_remote_sync(
         }
     };
 
+    let confirmed_user_id = creds.user_id.clone();
     let session_cfg = if let Some(ref profile) = profile_with_ca {
         match lody_backend::CloudSessionConfig::from_profile_and_credentials(
             profile, &cloud_env, creds,
@@ -463,13 +587,27 @@ async fn resolve_embedded_remote_sync(
         lody_backend::CloudSessionConfig::from_env_and_credentials(&cloud_env, creds, ca_from_env)?
     };
 
-    match lody_backend::CloudSyncBridge::from_in_memory_session(
+    let reloader: Arc<dyn lody_backend::InMemoryCredentialReloader> =
+        Arc::new(DesktopHostCredentialReloader {
+            host_bridge: Arc::clone(host_bridge),
+            server_id,
+            site_origin,
+            endpoints,
+            machine_id: machine_id.to_string(),
+            machine_name,
+        });
+
+    match lody_backend::CloudSyncBridge::from_in_memory_session_with_reloader(
         cloud_env,
         session_cfg,
         profile_with_ca,
         &config.data_dir,
+        Some(reloader),
     ) {
-        Ok(bridge) => Some(bridge as Arc<dyn lody_ports::RemoteSyncBridge>),
+        Ok(bridge) => Some((
+            bridge as Arc<dyn lody_ports::RemoteSyncBridge>,
+            confirmed_user_id,
+        )),
         Err(err) => {
             lody_telemetry::tracing::warn!(
                 error = %err.message,
@@ -484,7 +622,7 @@ async fn resolve_embedded_remote_sync(
 async fn resolve_embedded_remote_sync(
     _config: &DaemonSubsystemConfig,
     _machine_id: &str,
-) -> Option<Arc<dyn lody_ports::RemoteSyncBridge>> {
+) -> Option<(Arc<dyn lody_ports::RemoteSyncBridge>, Option<String>)> {
     None
 }
 
@@ -563,9 +701,12 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 .is_none_or(|env| !env.mcp_http_disabled);
             let service = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
             let data_plane = Some(Arc::clone(&engine_hub) as Arc<dyn lody_app::DataPlaneSyncPort>);
-            let remote_sync = match self.config.remote_sync.clone() {
-                Some(bridge) => Some(bridge),
-                None => resolve_embedded_remote_sync(&self.config, &machine_id).await,
+            let (remote_sync, authenticated_user_id) = match self.config.remote_sync.clone() {
+                Some(bridge) => (Some(bridge), None),
+                None => match resolve_embedded_remote_sync(&self.config, &machine_id).await {
+                    Some((bridge, uid)) => (Some(bridge), uid),
+                    None => (None, None),
+                },
             };
             let cloud_sync_active = remote_sync.is_some();
             let ipc_shutdown = tokio_util::sync::CancellationToken::new();
@@ -577,6 +718,8 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 skip_data_dir_lock: true,
                 skip_signal_handlers: true,
                 ready_tx: Some(ready_tx),
+                desktop_host_managed: self.config.desktop_host_managed,
+                authenticated_user_id,
             };
             runtime.tonbo_hold().mark_activity("daemon-start");
             let mut task = tokio::spawn(async move {
@@ -2319,14 +2462,33 @@ pub async fn build_assembled_server_state(
     })?;
 
     let mut daemon_config = config.daemon_config;
-    let saved_profile = if config.server_profile.is_none() {
-        lody_core::profile::load_server_profile(&config.data_dir)
-            .ok()
-            .flatten()
+    // In DesktopHost-managed mode, completely ignore any persisted `server-profile.json` on disk
+    // and derive every endpoint (site, auth issuer/JWT exchange, control API, streams) strictly
+    // from Electron's trusted HostEnv overrides.
+    let resolved_profile = if config.desktop_host_managed {
+        #[cfg(feature = "connected")]
+        {
+            config.server_profile.clone().or_else(|| {
+                daemon_config
+                    .host_env
+                    .as_ref()
+                    .and_then(build_desktop_host_profile_from_env)
+            })
+        }
+        #[cfg(not(feature = "connected"))]
+        {
+            config.server_profile.clone()
+        }
     } else {
-        None
+        let saved_profile = if config.server_profile.is_none() {
+            lody_core::profile::load_server_profile(&config.data_dir)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        config.server_profile.clone().or(saved_profile)
     };
-    let resolved_profile = config.server_profile.clone().or(saved_profile);
     let has_backend_profile = config.control_backend.is_some() || resolved_profile.is_some();
     if let Some(ref profile) = resolved_profile {
         daemon_config.has_isolated_backend_profile = !profile.server_id.is_official_cloud();

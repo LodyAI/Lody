@@ -2007,6 +2007,8 @@ pub async fn serve_local_daemon_with_options(
         http_grace,
         options.skip_signal_handlers,
         options.ready_tx,
+        options.desktop_host_managed,
+        options.authenticated_user_id,
         &entry_scope,
         &mut cleanup,
     )
@@ -2031,6 +2033,8 @@ async fn serve_local_daemon_inner(
     http_grace: Duration,
     skip_signal_handlers: bool,
     ready_tx: Option<tokio::sync::watch::Sender<bool>>,
+    desktop_host_managed: bool,
+    authenticated_user_id: Option<String>,
     entry_scope: &EntryTaskScope,
     cleanup: &mut DaemonCleanupState,
 ) -> PortResult<()> {
@@ -2199,6 +2203,13 @@ async fn serve_local_daemon_inner(
     } else {
         None
     };
+    let effective_credential_user_id = |dir: &Path| -> Option<String> {
+        if desktop_host_managed {
+            authenticated_user_id.clone()
+        } else {
+            credential_user_id(dir)
+        }
+    };
     let mut bootstrap_failed_offline = false;
     let remote_bootstrap = match remote_bootstrap_result {
         Some(Ok(bootstrap)) => bootstrap,
@@ -2210,13 +2221,15 @@ async fn serve_local_daemon_inner(
                 "cloud catalog unavailable at startup; continuing with the local catalog cache"
             );
             let cached = crate::data_plane::read_cached_remote_workspace_catalog(&catalog_path);
-            match (cached, credential_user_id(data_dir)) {
+            match (cached, effective_credential_user_id(data_dir)) {
                 (Some(mut boot), Some(cred_uid)) if boot.user_id != cred_uid => {
                     boot.user_id = cred_uid;
                     boot.workspaces.clear();
                     Some(boot)
                 }
-                (Some(boot), _) => Some(boot),
+                (Some(boot), Some(_)) => Some(boot),
+                (Some(boot), None) if !desktop_host_managed => Some(boot),
+                (Some(_), None) => None,
                 (None, Some(cred_uid)) => Some(lody_app::RemoteCatalogBootstrap {
                     user_id: cred_uid,
                     machine_name: None,
@@ -2272,7 +2285,7 @@ async fn serve_local_daemon_inner(
     );
     let local_user_id = if let Some(ref boot) = remote_bootstrap {
         boot.user_id.clone()
-    } else if let Some(cred_uid) = credential_user_id(data_dir) {
+    } else if let Some(cred_uid) = effective_credential_user_id(data_dir) {
         cred_uid
     } else if let Some(paired) = crate::pair_cli::list_paired_workspaces(data_dir)
         .into_iter()
@@ -2315,9 +2328,13 @@ async fn serve_local_daemon_inner(
 
         let remote_start_bootstrap = remote_bootstrap.clone().or_else(|| {
             (bootstrap_failed_offline && remote_sync.is_some()).then(|| {
+                let fallback_uid = if desktop_host_managed {
+                    authenticated_user_id.clone()
+                } else {
+                    cached_or_credential_user_id(data_dir)
+                };
                 lody_app::RemoteCatalogBootstrap {
-                    user_id: cached_or_credential_user_id(data_dir)
-                        .unwrap_or_else(|| default_user_id.clone()),
+                    user_id: fallback_uid.unwrap_or_else(|| default_user_id.clone()),
                     machine_name: None,
                     workspaces: Vec::new(),
                 }

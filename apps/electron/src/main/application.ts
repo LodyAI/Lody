@@ -334,6 +334,12 @@ export function startApplication(
             ...(trustedAuthUrl ? { LODY_AUTH_URL: trustedAuthUrl } : {}),
             ...(trustedAuthSiteUrl ? { LODY_AUTH_SITE_URL: trustedAuthSiteUrl } : {}),
             ...(trustedServerUrl ? { LODY_SERVER_URL: trustedServerUrl } : {}),
+            ...(selfhost?.VITE_CONVEX_DEPLOY_URL
+              ? { LODY_DESKTOP_SELFHOST_ORIGIN: selfhost.VITE_CONVEX_DEPLOY_URL }
+              : {}),
+            ...(import.meta.env.VITE_LORO_STREAMS_BASE_URL
+              ? { LODY_LORO_STREAMS_BASE_URL: import.meta.env.VITE_LORO_STREAMS_BASE_URL }
+              : {}),
             LODY_LORO_STREAMS_WS_ENABLED: import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
           },
       getCutoverSwitch: () => appServerCutover,

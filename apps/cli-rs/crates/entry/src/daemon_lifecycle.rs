@@ -32,6 +32,11 @@ pub struct LocalDaemonOptions {
     pub skip_signal_handlers: bool,
     /// Optional watch channel updated to `true` once sockets are bound and `run/daemon.json` is written.
     pub ready_tx: Option<tokio::sync::watch::Sender<bool>>,
+    /// When true (DesktopHost-managed mode), never fall back to standalone CLI `credentials.json` on disk.
+    pub desktop_host_managed: bool,
+    /// Confirmed DesktopHost user id for `desktop_host_managed` mode (used when cloud catalog is
+    /// temporarily unavailable at startup so local identity never falls back to disk `credentials.json`).
+    pub authenticated_user_id: Option<String>,
 }
 
 pub(crate) struct EntryTaskScope {

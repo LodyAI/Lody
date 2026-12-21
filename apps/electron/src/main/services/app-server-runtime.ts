@@ -36,8 +36,10 @@ import {
   type ServerShutdownResult
 } from './app-server-host-control'
 import {
+  createDesktopDaemonCredentialStore,
   createHostRequestHandlers,
-  revokeDesktopDaemonCredential
+  revokeDesktopDaemonCredential,
+  revokeEphemeralDesktopDaemonCredentials
 } from './app-server-host-handlers'
 import { onNativeBridgeEpochEvent } from './native-encrypted-workspaces'
 
@@ -296,6 +298,7 @@ export class AppServerRuntime {
   private agentSubsystemUpdatedAtMs = Date.now()
   private agentControlGeneration = 0
   private agentControlQueue: Promise<void> = Promise.resolve()
+  private readonly daemonCredentialStore = createDesktopDaemonCredentialStore()
   private activeDataDir: string | null = null
   private activeAgentTurns: number | null = null
   private runningServerVersion: string | null = null
@@ -320,7 +323,8 @@ export class AppServerRuntime {
           'LODY_AUTH_SITE_URL',
           'LODY_SERVER_URL',
           'SITE_URL',
-          'LODY_LORO_STREAMS_BASE_URL'
+          'LODY_LORO_STREAMS_BASE_URL',
+          'LODY_DESKTOP_SELFHOST_ORIGIN'
         ]) {
           delete spawnEnv[key]
         }
@@ -532,6 +536,7 @@ export class AppServerRuntime {
         selfhostOrigin: this.selfhostOrigin,
         authSiteOrigin: this.authSiteOrigin,
         controlApiOrigin: this.controlApiOrigin,
+        credentialStore: this.daemonCredentialStore,
         ...(this.fetchFn ? { fetchFn: this.fetchFn } : {})
       }).catch((error) => {
         this.logWarn('[app-server-runtime] failed to revoke daemon credential on sign-out', error)
@@ -577,6 +582,7 @@ export class AppServerRuntime {
       selfhostOrigin: this.selfhostOrigin,
       authSiteOrigin: this.authSiteOrigin,
       controlApiOrigin: this.controlApiOrigin,
+      credentialStore: this.daemonCredentialStore,
       ...(this.fetchFn ? { fetchFn: this.fetchFn } : {})
     }
     let createdHost: HostControlLike | null = null
@@ -1091,6 +1097,33 @@ export class AppServerRuntime {
         this.unregisterBroker()
       } catch {}
       this.unregisterBroker = null
+    }
+
+    const dataDirForQuit = this.activeDataDir ?? this.discoverEndpoint().dataDir
+    if (
+      reason === 'app_quit' &&
+      dataDirForQuit &&
+      !this.checkLocalPlatform() &&
+      this.authService &&
+      this.daemonCredentialStore.inMemory.size > 0
+    ) {
+      await revokeEphemeralDesktopDaemonCredentials({
+        dataDir: dataDirForQuit,
+        packaged: app.isPackaged,
+        devCustody: process.env.LODY_E2E === '1' && process.env.LODY_E2EE_DEV_CUSTODY === '1',
+        safeStorage,
+        authService: this.authService,
+        selfhostOrigin: this.selfhostOrigin,
+        authSiteOrigin: this.authSiteOrigin,
+        controlApiOrigin: this.controlApiOrigin,
+        credentialStore: this.daemonCredentialStore,
+        ...(this.fetchFn ? { fetchFn: this.fetchFn } : {})
+      }).catch((error) => {
+        this.logWarn(
+          '[app-server-runtime] failed to revoke ephemeral daemon credentials on quit',
+          error
+        )
+      })
     }
 
     if (!wasActive) return

@@ -1527,3 +1527,185 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
     else process.env.LODY_PLATFORM = prevPlatform
   }
 })
+
+void test('Round 2 #2: when safeStorage is unavailable, three restarts within one run mint at most one key and revoke on quit', async (t) => {
+  const handlersMod = await import('./app-server-host-handlers.ts')
+  const {
+    createHostRequestHandlers,
+    createDesktopDaemonCredentialStore,
+    revokeEphemeralDesktopDaemonCredentials
+  } = handlersMod
+  assert.equal(typeof createDesktopDaemonCredentialStore, 'function')
+  assert.equal(typeof revokeEphemeralDesktopDaemonCredentials, 'function')
+
+  const dataDir = await mkdtemp(join(tmpdir(), 'lody-no-safestorage-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const calls = []
+  let nextKeyNum = 1
+  const fakeFetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    calls.push({ url: String(url), body })
+    if (String(url).endsWith('/api/cli/api-key/create')) {
+      const n = nextKeyNum++
+      return new Response(
+        JSON.stringify({ apiKey: `lody_cli_mem_${n}`, apiKeyId: `mem-key-${n}` }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    if (String(url).endsWith('/api/cli/api-key/revoke')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  const credentialStore = createDesktopDaemonCredentialStore()
+  const baseOptions = {
+    dataDir,
+    packaged: true,
+    devCustody: false,
+    safeStorage: {
+      isEncryptionAvailable: () => false,
+      isAsyncEncryptionAvailable: async () => false,
+      encryptStringAsync: async () => {
+        throw new Error('keychain unavailable')
+      },
+      decryptStringAsync: async () => {
+        throw new Error('keychain unavailable')
+      }
+    },
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    credentialStore,
+    authService: {
+      getCachedSessionIdentity: () => ({ userId: 'user-linux', generation: 1 }),
+      getSessionToken: async () => 'sess-linux'
+    }
+  }
+
+  // Simulate three subsystem restarts in one app run (recreating handlers each time)
+  for (let i = 0; i < 3; i += 1) {
+    const h = createHostRequestHandlers(baseOptions)['host/auth-token']
+    const res = await h({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example',
+      credentialKind: 'cli_api_key',
+      forceRefresh: i === 2
+    })
+    assert.deepEqual(res, { token: 'lody_cli_mem_1', userId: 'user-linux' })
+  }
+  assert.equal(
+    calls.filter((c) => c.url.endsWith('/api/cli/api-key/create')).length,
+    1,
+    `expected exactly 1 mint across 3 restarts without safeStorage, got ${JSON.stringify(calls)}`
+  )
+
+  // App quit revokes the in-memory key best-effort
+  await revokeEphemeralDesktopDaemonCredentials(baseOptions)
+  assert.deepEqual(
+    calls.filter((c) => c.url.endsWith('/api/cli/api-key/revoke')).map((c) => c.body),
+    [{ keyId: 'mem-key-1' }]
+  )
+})
+
+void test('Round 2 #3: sign-out blocks further minting and revokes an in-flight mint without sealing or publishing', async (t) => {
+  const {
+    createHostRequestHandlers,
+    createDesktopDaemonCredentialStore,
+    revokeDesktopDaemonCredential
+  } = await import('./app-server-host-handlers.ts')
+  assert.equal(typeof createDesktopDaemonCredentialStore, 'function')
+
+  const base = await profile(t)
+  const calls = []
+  let resolvePendingMint
+  const mintStarted = new Promise((resolve) => {
+    resolvePendingMint = null
+    t.after(() => {})
+    // wired below
+    resolve(undefined)
+  })
+  let notifyMintStarted
+  const mintInFlight = new Promise((resolve) => {
+    notifyMintStarted = resolve
+  })
+  const pendingMintBody = new Promise((resolve) => {
+    resolvePendingMint = resolve
+  })
+  await mintStarted
+
+  const fakeFetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    calls.push({ url: String(url), body })
+    if (String(url).endsWith('/api/cli/api-key/create')) {
+      notifyMintStarted()
+      const payload = await pendingMintBody
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    if (String(url).endsWith('/api/cli/api-key/revoke')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  const credentialStore = createDesktopDaemonCredentialStore()
+  const identity = { userId: 'user-race', generation: 1 }
+  const options = {
+    ...base,
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    credentialStore,
+    authService: {
+      getCachedSessionIdentity: () => identity,
+      getSessionToken: async () => 'sess-race'
+    }
+  }
+  const authToken = createHostRequestHandlers(options)['host/auth-token']
+
+  // 1. Mint is pending
+  const inFlightReq = authToken({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  await mintInFlight
+
+  // 2. Sign-out starts while mint is still pending (generation not yet incremented by authService.signOut)
+  await revokeDesktopDaemonCredential(options)
+
+  // Further minting for that account is blocked immediately
+  const blockedReq = await authToken({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(blockedReq, {})
+  assert.equal(calls.filter((c) => c.url.endsWith('/api/cli/api-key/create')).length, 1)
+
+  // 3. Pending mint completes after sign-out -> MUST be revoked, NEVER sealed, NEVER published!
+  resolvePendingMint({ apiKey: 'lody_cli_raced', apiKeyId: 'key-raced-1' })
+  assert.deepEqual(await inFlightReq, {})
+
+  assert.deepEqual(
+    calls.filter((c) => c.url.endsWith('/api/cli/api-key/revoke')).map((c) => c.body),
+    [{ keyId: 'key-raced-1' }]
+  )
+  // Verify NO .daemon-cred sealed file was written on disk
+  const { readdir } = await import('node:fs/promises')
+  const hostDir = join(base.dataDir, 'desktop-host-v1')
+  const files = await readdir(hostDir).catch(() => [])
+  assert.deepEqual(
+    files.filter((f) => f.endsWith('.daemon-cred')),
+    []
+  )
+})
