@@ -657,6 +657,20 @@ export const hasEmptyModelSelectOption = (
       option.type === 'select' && option.category === 'model' && option.options.length === 0
   );
 
+/**
+ * Whether a capability reports no usable catalog: no model, mode or config option at
+ * all, or a model select with no choices. Agents report this when a network blip or an
+ * auth lag prevented them from reading their catalog, so such a result must never
+ * replace a usable entry of the same launch (`MachineDocument.updateAcpCapabilities`).
+ */
+export const isEmptyAcpCapabilityCatalog = (entry: {
+  modes: readonly unknown[];
+  models: readonly unknown[];
+  configOptions?: AcpConfigOptionSummary[];
+}): boolean =>
+  hasEmptyModelSelectOption(entry.configOptions) ||
+  (entry.modes.length === 0 && entry.models.length === 0 && !entry.configOptions?.length);
+
 export type AcpCapabilityCacheStaleReason =
   | 'missing'
   | 'cache-version-mismatch'

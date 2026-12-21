@@ -1932,6 +1932,15 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
         self.update_acp_rows(workspace_id, &room, || {
             let (tx, previous) = self.read_acp_capability_row(workspace_id, &room, config_id)?;
+            // An empty catalog from the same launch is a failed read (network blip, auth
+            // lag), not the agent's real catalog: keep the usable row and write nothing.
+            if let Some(previous) = &previous
+                && previous.get("sourceVersion") == entry.get("sourceVersion")
+                && lody_ports::is_empty_acp_capability_catalog(entry)
+                && !lody_ports::is_empty_acp_capability_catalog(previous)
+            {
+                return Ok((tx, Vec::new()));
+            }
             let mut next = entry.clone();
             if let Some(previous) = previous
                 && next.get("authMethods").is_none()

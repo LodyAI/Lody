@@ -262,6 +262,48 @@ describe('MachineDocument ACP capabilities', () => {
     // A probe that did ask, and found none, clears the list.
     await expect(write([])).resolves.toMatchObject({ authMethods: [] });
   });
+
+  it('never lets an empty catalog from the same launch replace a usable one', async () => {
+    const flock = new Flock();
+    const document = new MachineDocument(
+      { openFlockDoc: async () => ({ flock }), flush: async () => {} } as unknown as LoroRepo,
+      'workspace-1' as WorkspaceId,
+      'machine-1' as MachineId,
+      () => {}
+    );
+    const configId = 'provider' as AgentConfigId;
+    const write = (
+      models: { modelId: string; name: string }[],
+      configOptions: AcpConfigOptionSummary[] | undefined,
+      sourceVersion = 'runtime-1'
+    ) =>
+      document.updateAcpCapabilities(
+        configId,
+        'registry',
+        'example',
+        [],
+        models,
+        configOptions,
+        undefined,
+        true,
+        sourceVersion
+      );
+    const usable = await write([{ modelId: 'a', name: 'A' }], undefined);
+
+    // A network blip or auth lag answers with nothing, or with a model picker without choices.
+    const emptyPicker: AcpConfigOptionSummary[] = [
+      { id: 'model', name: 'Model', category: 'model', type: 'select', options: [] },
+    ];
+    for (const configOptions of [undefined, emptyPicker]) {
+      await expect(write([], configOptions)).resolves.toEqual(usable);
+      expect(await document.getAcpCapabilities(configId)).toEqual(usable);
+    }
+
+    // A changed launch describes a different catalog, so its answer is recorded as is.
+    const relaunched = await write([], undefined, 'runtime-2');
+    expect(relaunched.models).toEqual([]);
+    expect(await document.getAcpCapabilities(configId)).toEqual(relaunched);
+  });
 });
 
 describe('MachineDocument per-model option lists', () => {
