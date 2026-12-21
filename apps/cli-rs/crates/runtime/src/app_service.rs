@@ -76,6 +76,13 @@ impl ApplicationService for DaemonRuntime {
         *self.mcp_endpoint.write() = Some(endpoint);
     }
 
+    fn clear_mcp_http_endpoint(&self, expected_url: &str) {
+        let mut guard = self.mcp_endpoint.write();
+        if guard.as_ref().is_some_and(|ep| ep.url == expected_url) {
+            *guard = None;
+        }
+    }
+
     fn register_terminal_sink(&self, sink_id: u64, sink: Arc<dyn TerminalEventSink>) {
         self.deps.pty.register_sink(sink_id, sink);
     }

@@ -2183,6 +2183,8 @@ pub async fn start_mcp_http_server_with_registry(
         token: token.clone(),
     };
     service.set_mcp_http_endpoint(endpoint.clone());
+    let service_for_clear = Arc::clone(&service);
+    let endpoint_url_for_clear = endpoint.url.clone();
 
     let token_registry = Arc::new(McpHttpTokenRegistry::new());
     let state = Arc::new(McpHttpServerState {
@@ -2198,7 +2200,24 @@ pub async fn start_mcp_http_server_with_registry(
         .with_state((state, local_addr))
         .into_make_service_with_connect_info::<SocketAddr>();
 
+    struct McpEndpointClearGuard {
+        service: Arc<dyn ApplicationService>,
+        expected_url: String,
+    }
+
+    impl Drop for McpEndpointClearGuard {
+        fn drop(&mut self) {
+            self.service.clear_mcp_http_endpoint(&self.expected_url);
+        }
+    }
+
+    let clear_guard = McpEndpointClearGuard {
+        service: service_for_clear,
+        expected_url: endpoint_url_for_clear,
+    };
+
     let task = tokio::spawn(async move {
+        let _clear_guard = clear_guard;
         lody_telemetry::ResultObserveExt::log_warn_if_err(
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
@@ -2241,6 +2260,7 @@ mod tests {
         ids: Arc<SequentialIdGenerator>,
         clock: Arc<VirtualClock>,
         recorded_calls: Mutex<Vec<(VerifiedPrincipal, String)>>,
+        mcp_endpoint: Mutex<Option<McpHttpEndpointConfig>>,
     }
 
     impl RecordingMcpAppService {
@@ -2249,11 +2269,22 @@ mod tests {
                 ids: Arc::new(SequentialIdGenerator::new(1)),
                 clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
                 recorded_calls: Mutex::new(Vec::new()),
+                mcp_endpoint: Mutex::new(None),
             }
         }
     }
 
     impl ApplicationService for RecordingMcpAppService {
+        fn set_mcp_http_endpoint(&self, endpoint: McpHttpEndpointConfig) {
+            *self.mcp_endpoint.lock() = Some(endpoint);
+        }
+
+        fn clear_mcp_http_endpoint(&self, expected_url: &str) {
+            let mut guard = self.mcp_endpoint.lock();
+            if guard.as_ref().is_some_and(|ep| ep.url == expected_url) {
+                *guard = None;
+            }
+        }
         fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
             self.recorded_calls
                 .lock()
@@ -2987,6 +3018,56 @@ mod tests {
                 "prompt": "hi",
                 "workContext": { "kind": "github", "repo": "owner/repo" }
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_http_server_clears_endpoint_on_shutdown_and_abort() {
+        let svc = Arc::new(RecordingMcpAppService::new());
+        let shutdown = CancellationToken::new();
+        let (endpoint, task) = start_mcp_http_server(
+            Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            "m-local",
+            "test-ver",
+            shutdown.clone(),
+        )
+        .await
+        .expect("start mcp http server");
+        assert_eq!(
+            svc.mcp_endpoint.lock().as_ref().map(|e| e.url.as_str()),
+            Some(endpoint.url.as_str())
+        );
+
+        shutdown.cancel();
+        task.await.expect("mcp task should shut down cleanly");
+        assert!(
+            svc.mcp_endpoint.lock().is_none(),
+            "mcp_endpoint must be cleared when server stops"
+        );
+
+        // Also verify aborting the task clears the endpoint without clobbering a replacement.
+        let shutdown2 = CancellationToken::new();
+        let (endpoint2, task2) = start_mcp_http_server(
+            Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            "m-local",
+            "test-ver",
+            shutdown2,
+        )
+        .await
+        .expect("start second mcp http server");
+        assert_eq!(
+            svc.mcp_endpoint.lock().as_ref().map(|e| e.url.as_str()),
+            Some(endpoint2.url.as_str())
+        );
+
+        task2.abort();
+        let join_err = task2
+            .await
+            .expect_err("aborted mcp task should report join error");
+        assert!(join_err.is_cancelled());
+        assert!(
+            svc.mcp_endpoint.lock().is_none(),
+            "mcp_endpoint must be cleared when server task aborts"
         );
     }
 }

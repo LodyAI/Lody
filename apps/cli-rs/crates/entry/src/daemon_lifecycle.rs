@@ -1,5 +1,5 @@
 use crate::ipc::DaemonRunMetadata;
-use lody_app::ApplicationService;
+use lody_app::{ApplicationService, PortError, PortErrorKind, PortResult};
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
 use std::fs;
 use std::future::Future;
@@ -86,22 +86,29 @@ pub(crate) fn spawn_parent_stdin_eof_watcher(shutdown: CancellationToken) {
     spawn_res.log_warn_if_err("ipc.spawn_parent_eof_watcher");
 }
 
-/// Runs the probe and control HTTP servers until `cancel` triggers (or either
-/// server exits unexpectedly), then bounds their graceful drain to `http_grace`
-/// before aborting any stalled keep-alive or streaming connections.
+/// Runs the probe, control, and optional MCP HTTP servers until `cancel` triggers
+/// (or any server exits unexpectedly), then bounds their graceful drain to
+/// `http_grace` before aborting any stalled keep-alive or streaming connections.
+/// Returns `Err` when a server exited unexpectedly before shutdown was requested
+/// so the daemon exits non-zero and its supervisor restarts it with a fresh MCP
+/// listener.
 pub(crate) async fn run_http_servers_with_bounded_shutdown<PF, CF>(
     probe_srv: PF,
     control_srv: CF,
+    mut mcp_task: Option<tokio::task::JoinHandle<()>>,
     cancel: CancellationToken,
     http_grace: Duration,
-) where
+) -> PortResult<()>
+where
     PF: Future<Output = io::Result<()>> + Send + 'static,
     CF: Future<Output = io::Result<()>> + Send + 'static,
 {
     let mut probe_task = Some(tokio::spawn(probe_srv));
     let mut control_task = Some(tokio::spawn(control_srv));
+    let mut unexpected_exit: Option<&'static str> = None;
 
     tokio::select! {
+        biased;
         _ = cancel.cancelled() => {}
         res = async {
             match probe_task.as_mut() {
@@ -114,7 +121,10 @@ pub(crate) async fn run_http_servers_with_bounded_shutdown<PF, CF>(
                 Ok(inner) => inner.log_warn_if_err("ipc.probe_serve"),
                 Err(err) => lody_telemetry::tracing::warn!(error = %err, "probe server task failed"),
             }
-            cancel.cancel();
+            if !cancel.is_cancelled() {
+                unexpected_exit = Some("local probe HTTP server exited unexpectedly");
+                cancel.cancel();
+            }
         }
         res = async {
             match control_task.as_mut() {
@@ -127,7 +137,26 @@ pub(crate) async fn run_http_servers_with_bounded_shutdown<PF, CF>(
                 Ok(inner) => inner.log_warn_if_err("ipc.control_serve"),
                 Err(err) => lody_telemetry::tracing::warn!(error = %err, "control server task failed"),
             }
-            cancel.cancel();
+            if !cancel.is_cancelled() {
+                unexpected_exit = Some("local control HTTP server exited unexpectedly");
+                cancel.cancel();
+            }
+        }
+        res = async {
+            match mcp_task.as_mut() {
+                Some(task) => task.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            mcp_task = None;
+            match res {
+                Ok(()) => lody_telemetry::tracing::warn!("local MCP HTTP server exited unexpectedly"),
+                Err(err) => lody_telemetry::tracing::warn!(error = %err, "local MCP HTTP server task failed"),
+            }
+            if !cancel.is_cancelled() {
+                unexpected_exit = Some("local MCP HTTP server exited unexpectedly");
+                cancel.cancel();
+            }
         }
     }
 
@@ -154,7 +183,13 @@ pub(crate) async fn run_http_servers_with_bounded_shutdown<PF, CF>(
                 control_task = None;
             }
         };
-        tokio::join!(probe_fut, control_fut);
+        let mcp_fut = async {
+            if let Some(task) = mcp_task.as_mut() {
+                task.await.log_warn_if_err("ipc.mcp_task_join");
+                mcp_task = None;
+            }
+        };
+        tokio::join!(probe_fut, control_fut, mcp_fut);
     };
     if tokio::time::timeout(http_grace, drain_http).await.is_err() {
         lody_telemetry::tracing::warn!(
@@ -167,6 +202,14 @@ pub(crate) async fn run_http_servers_with_bounded_shutdown<PF, CF>(
         if let Some(task) = control_task.take() {
             task.abort();
         }
+        if let Some(task) = mcp_task.take() {
+            task.abort();
+        }
+    }
+
+    match unexpected_exit {
+        Some(reason) => Err(PortError::new(PortErrorKind::Unavailable, reason)),
+        None => Ok(()),
     }
 }
 
@@ -305,5 +348,87 @@ impl DaemonCleanupState {
                 pid: self.my_pid,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unexpected_mcp_task_exit_cancels_daemon_and_returns_unavailable_error() {
+        let cancel = CancellationToken::new();
+        let probe_cancel = cancel.clone();
+        let control_cancel = cancel.clone();
+        let (mcp_fail_tx, mcp_fail_rx) = tokio::sync::oneshot::channel::<()>();
+        let mcp_task = tokio::spawn(async move {
+            mcp_fail_rx.await.expect("mcp failure signal");
+        });
+
+        let runner = tokio::spawn(run_http_servers_with_bounded_shutdown(
+            async move {
+                probe_cancel.cancelled().await;
+                Ok(())
+            },
+            async move {
+                control_cancel.cancelled().await;
+                Ok(())
+            },
+            Some(mcp_task),
+            cancel.clone(),
+            Duration::from_secs(1),
+        ));
+
+        mcp_fail_tx.send(()).expect("send mcp failure signal");
+        let outcome = tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .expect("daemon lifecycle should finish promptly when MCP server dies")
+            .expect("runner task should not panic");
+
+        assert!(
+            cancel.is_cancelled(),
+            "unexpected MCP server exit must cancel the daemon so its supervisor restarts both"
+        );
+        let err = outcome.expect_err("unexpected MCP exit must return an error");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert!(err.message.contains("MCP HTTP server"));
+    }
+
+    #[tokio::test]
+    async fn graceful_cancel_drains_mcp_task_and_returns_ok() {
+        let cancel = CancellationToken::new();
+        let probe_cancel = cancel.clone();
+        let control_cancel = cancel.clone();
+        let mcp_cancel = cancel.clone();
+        let (mcp_drained_tx, mcp_drained_rx) = tokio::sync::oneshot::channel::<()>();
+        let mcp_task = tokio::spawn(async move {
+            mcp_cancel.cancelled().await;
+            mcp_drained_tx.send(()).expect("send mcp drained signal");
+        });
+
+        let runner = tokio::spawn(run_http_servers_with_bounded_shutdown(
+            async move {
+                probe_cancel.cancelled().await;
+                Ok(())
+            },
+            async move {
+                control_cancel.cancelled().await;
+                Ok(())
+            },
+            Some(mcp_task),
+            cancel.clone(),
+            Duration::from_secs(1),
+        ));
+
+        cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .expect("graceful shutdown should complete")
+            .expect("runner task should not panic");
+
+        assert!(outcome.is_ok(), "graceful cancellation must return Ok(())");
+        mcp_drained_rx
+            .await
+            .expect("mcp_task should finish draining before returning");
     }
 }

@@ -2613,10 +2613,11 @@ async fn serve_local_daemon_inner(
     run_http_servers_with_bounded_shutdown(
         async move { probe_srv.await },
         async move { control_srv.await },
+        cleanup.mcp_task.take(),
         entry_scope.cancel.clone(),
         http_grace,
     )
-    .await;
+    .await?;
     Ok(())
 }
 
