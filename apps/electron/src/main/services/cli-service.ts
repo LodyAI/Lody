@@ -93,6 +93,7 @@ import {
 import type { BootstrapSession } from './auth-service'
 import { desktopInstallationProfile, isLocalPlatform, mainPlatformKind } from '../platform'
 import { getDesktopLog } from '../desktop-log'
+import { appServerCutoverChildEnv } from '../app-server-cutover-switch'
 import { nativeEngineDaemonEnv } from '../native-engine-switch'
 import { desktopIrohConfig } from './e2ee-iroh-config'
 import { createCliProbeTrace } from '../desktop-log-core'
@@ -2457,6 +2458,7 @@ export class CliService {
       ...process.env,
       ...(shellEnv ?? {}),
       ...nativeEngineDaemonEnv(),
+      ...appServerCutoverChildEnv(),
       ...(options?.envOverrides ?? {}),
       ...(target.kind === 'node' ? { ELECTRON_RUN_AS_NODE: '1' } : {})
     }

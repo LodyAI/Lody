@@ -4,6 +4,7 @@ import { getLodyDataDir } from '@lody/shared/node/installation-profile'
 import { readNativeMetaWriteBackMarker } from '@lody/shared/node/native-repo'
 import type { PlatformKind } from '@lody/shared/platform-kind'
 import { desktopInstallationProfile, mainPlatformKind } from './platform'
+import { resolveBundledAppServerBinary } from './services/app-server-binary'
 
 export type AppServerCutoverChannel = 'local' | 'stable' | 'staging' | 'nightly' | 'canary'
 
@@ -270,14 +271,27 @@ export function appServerCutoverDaemonEnv(resolved: AppServerCutoverSwitch): Nod
   }
 }
 
+/**
+ * Flags for the embedded daemon's own environment. They belong in that child's env only:
+ * Main's `process.env` is what `app.relaunch()` inherits, and a derived `LODY_DESKTOP_APP_SERVER=1`
+ * there would outrank, as an environment override, the setting the user changes next.
+ */
+export function appServerCutoverChildEnv(): NodeJS.ProcessEnv {
+  const resolved = initAppServerCutoverSwitch()
+  return resolved.enabled ? appServerCutoverDaemonEnv(resolved) : {}
+}
+
 function resolvedChannelOptions(): Required<
   Pick<AppServerCutoverOptions, 'channel' | 'settingEnables' | 'defaultEnabled'>
 > &
   Pick<AppServerCutoverOptions, 'defaultModules'> {
   const channel = channelOverride?.channel ?? desktopInstallationProfile.releaseChannel
+  // A build whose lody-app-server failed to compile still ships (availability first), so the
+  // switch exists only where the binary it would start is actually present.
   const settingEnables =
     channelOverride?.settingEnables ??
-    isCutoverSettingAvailable(channel, channelOverride?.platform ?? process.platform)
+    (isCutoverSettingAvailable(channel, channelOverride?.platform ?? process.platform) &&
+      resolveBundledAppServerBinary() !== null)
   const defaultEnabled = channel === 'stable' ? false : (channelOverride?.defaultEnabled ?? false)
   return {
     channel,
@@ -366,6 +380,15 @@ export function setAppServerCutoverSetting(
 ): AppServerCutoverView {
   const options = resolvedChannelOptions()
   if (!options.settingEnables) {
+    return appServerCutoverSwitchView(statePath)
+  }
+  initAppServerCutoverSwitch(undefined, statePath)
+  // The environment decides every launch while it is set, so the view shows the switch locked;
+  // a stored value would silently change what happens once the variable goes away.
+  if (
+    resolveAppServerCutoverSwitch(launchEnv, readAppServerCutoverState(statePath), options)
+      .source === 'environment'
+  ) {
     return appServerCutoverSwitchView(statePath)
   }
   writeAppServerCutoverState(statePath, (state) => ({
