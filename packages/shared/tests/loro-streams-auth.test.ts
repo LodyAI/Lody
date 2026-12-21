@@ -101,6 +101,9 @@ describe('loro streams auth helpers', () => {
     const gateway = pilot.managedGatewayFor('https://write-a.streams-api-x.loro.dev');
     const tokyo = 'https://tokyo-streams.lody.ai';
     pilot.streamsRoutes.measure = async (base) => (base === tokyo ? 40 : 400);
+    // Every grant other tests left registered in this process has expired by then.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2030, 0, 1));
     let routeCandidates: string[] | undefined = ['tokyo'];
     const provider = createLoroStreamsTokenProviderLegacy({
       endpoint: 'https://convex.example.com/api/loro-streams/token',
@@ -133,6 +136,7 @@ describe('loro streams auth helpers', () => {
     } finally {
       pilot.streamsRoutes.reset();
       provider.close?.();
+      vi.useRealTimers();
     }
   });
 

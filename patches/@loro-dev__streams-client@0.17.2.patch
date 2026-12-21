@@ -34,7 +34,7 @@ diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,903 @@
+@@ -0,0 +1,910 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -290,22 +290,27 @@ new file mode 100644
 +            this.reset();
 +            return;
 +        }
++        let scope;
 +        if (this.state &&
 +            (this.state.direct !== direct ||
 +                this.state.expires <= Date.now() ||
 +                expires <= Date.now()))
 +            this.reset();
 +        else if (this.state &&
-+            (this.state.tokyo !== offersTokyo || this.state.three !== three))
-+            // A changed offer restarts the race but keeps sockets on routes it still allows.
++            (this.state.tokyo !== offersTokyo || this.state.three !== three)) {
++            // A changed offer restarts the race but keeps sockets on routes it still
++            // allows. They keep their scope, so writes sent from now on are still
++            // observed; receipts of earlier writes stay with the old quality.
++            scope = this.state.scope;
 +            this.reset((route) => (route === 'gcp' ? three : offersTokyo));
++        }
 +        if (expires <= Date.now())
 +            return;
 +        if (!this.state) {
 +            this.state = {
 +                direct,
 +                expires,
-+                scope: Symbol(),
++                scope: scope ?? Symbol(),
 +                origins: new Set(),
 +                samples: [],
 +                quality: new StreamsQuality(),
@@ -824,13 +829,13 @@ new file mode 100644
 +let nextExpiry = Infinity;
 +export function configureLodyStreamsRoutes(grant, owner) {
 +  if (typeof owner !== 'object' || owner === null) throw new TypeError('A grant owner is required');
-+  let origin;
++  let origin = '';
 +  try {
 +    origin = new URL(grant?.gatewayBaseUrl).origin;
 +  } catch {
-+    origin = undefined;
++    // A live grant without a usable gateway offers nothing, so it constrains too.
 +  }
-+  if (origin)
++  if (Number.isFinite(grant?.expiresAtMs))
 +    offers.set(owner, {
 +      origin,
 +      candidates:
@@ -851,7 +856,9 @@ new file mode 100644
 +  const now = Date.now();
 +  let origin;
 +  let common;
-+  let expires = Infinity;
++  // Routes every live grant offers stay allowed until the LAST of them expires;
++  // the first expiry only re-applies, which can only widen the offer.
++  let expires = -Infinity;
 +  nextExpiry = Infinity;
 +  for (const [owner, offer] of offers) {
 +    if (!(offer.expires > now)) {
@@ -864,9 +871,9 @@ new file mode 100644
 +      common === undefined
 +        ? [...offer.candidates]
 +        : common.filter((route) => offer.candidates.includes(route));
-+    expires = Math.min(expires, offer.expires);
++    expires = Math.max(expires, offer.expires);
++    nextExpiry = Math.min(nextExpiry, offer.expires);
 +  }
-+  nextExpiry = expires;
 +  if (origin === undefined || managedGatewayFor(origin) !== origin) return streamsRoutes.reset();
 +  if ((common.includes('tokyo') || common.includes('gcp')) && !installed) {
 +    installed = true;

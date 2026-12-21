@@ -186,6 +186,77 @@ test('a holder that expires without closing stops constraining at the next reque
   routes.releaseLodyStreamsRoutes(b);
   selector.reset();
 });
+test('another holder expiring keeps a socket on a route the remaining grants still allow', async (t) => {
+  let now = Date.UTC(2027, 0, 4);
+  t.mock.method(Date, 'now', () => now);
+  class Socket extends EventTarget {
+    constructor(address) {
+      super();
+      this.url = address;
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+  const factory = (address) => new Socket(address);
+  const selector = routes.streamsRoutes;
+  selector.reset();
+  selector.measure = async (base) => (base === tokyo ? 40 : 400);
+  const calls = [];
+  const client = new StreamsClient({
+    url,
+    fetch: async (target) => {
+      calls.push(String(target));
+      return new Response('ok');
+    },
+  });
+  const a = {};
+  const b = {};
+  await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), expiresAtMs: now + 480_000 }, a);
+  await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), expiresAtMs: now + 959_000 }, b);
+  await selector.refresh();
+  const socket = routes.pilotSocket(socketUrl, factory)(socketUrl, { protocols: ['loro-ds-v1'] });
+  assert.equal(
+    socket.url,
+    socketUrl.replace(direct.replace('https:', 'wss:'), 'wss://tokyo-streams.lody.ai')
+  );
+  // A expires without closing; the next request re-applies B alone, which still allows Tokyo.
+  now += 481_000;
+  await client.rawFetch(url, { method: 'GET' });
+  assert.ok(!socket.closed);
+  assert.equal(calls.at(-1), url.replace(direct, tokyo));
+  routes.releaseLodyStreamsRoutes(b);
+  assert.ok(socket.closed);
+  selector.reset();
+});
+test('a live grant without a gateway offers nothing and keeps the process direct', async (t) => {
+  const now = Date.UTC(2027, 0, 4);
+  t.mock.method(Date, 'now', () => now);
+  const selector = routes.streamsRoutes;
+  selector.reset();
+  selector.measure = async (base) => (base === tokyo ? 40 : 400);
+  const calls = [];
+  const client = new StreamsClient({
+    url,
+    fetch: async (target) => {
+      calls.push(String(target));
+      return new Response('ok');
+    },
+  });
+  const a = {};
+  const b = {};
+  await routes.configureLodyStreamsRoutes({ expiresAtMs: now + 480_000 }, a);
+  await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), expiresAtMs: now + 480_000 }, b);
+  await selector.refresh();
+  await client.rawFetch(url, { method: 'GET' });
+  assert.equal(calls.at(-1), url);
+  routes.releaseLodyStreamsRoutes(a);
+  await selector.refresh();
+  await client.rawFetch(url, { method: 'GET' });
+  assert.equal(calls.at(-1), url.replace(direct, tokyo));
+  routes.releaseLodyStreamsRoutes(b);
+  selector.reset();
+});
 test('the capability probe and the first socket share one 900 ms startup budget', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2027, 1, 1) });
   const selector = routes.streamsRoutes;

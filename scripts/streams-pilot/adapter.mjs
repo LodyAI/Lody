@@ -44,13 +44,13 @@ const offers = new Map();
 let nextExpiry = Infinity;
 export function configureLodyStreamsRoutes(grant, owner) {
   if (typeof owner !== 'object' || owner === null) throw new TypeError('A grant owner is required');
-  let origin;
+  let origin = '';
   try {
     origin = new URL(grant?.gatewayBaseUrl).origin;
   } catch {
-    origin = undefined;
+    // A live grant without a usable gateway offers nothing, so it constrains too.
   }
-  if (origin)
+  if (Number.isFinite(grant?.expiresAtMs))
     offers.set(owner, {
       origin,
       candidates:
@@ -71,7 +71,9 @@ function apply() {
   const now = Date.now();
   let origin;
   let common;
-  let expires = Infinity;
+  // Routes every live grant offers stay allowed until the LAST of them expires;
+  // the first expiry only re-applies, which can only widen the offer.
+  let expires = -Infinity;
   nextExpiry = Infinity;
   for (const [owner, offer] of offers) {
     if (!(offer.expires > now)) {
@@ -84,9 +86,9 @@ function apply() {
       common === undefined
         ? [...offer.candidates]
         : common.filter((route) => offer.candidates.includes(route));
-    expires = Math.min(expires, offer.expires);
+    expires = Math.max(expires, offer.expires);
+    nextExpiry = Math.min(nextExpiry, offer.expires);
   }
-  nextExpiry = expires;
   if (origin === undefined || managedGatewayFor(origin) !== origin) return streamsRoutes.reset();
   if ((common.includes('tokyo') || common.includes('gcp')) && !installed) {
     installed = true;
