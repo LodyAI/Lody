@@ -25,10 +25,11 @@ export function getAuthResponseError(response: unknown): AuthResponseError | nul
     if (typeof error === 'number' || typeof error === 'boolean' || typeof error === 'bigint') {
       return { message: error.toString() };
     }
-    if (typeof error === 'symbol') {
-      return { message: error.description ?? 'Authentication failed' };
+    if (typeof error === 'symbol' && error.description) {
+      return { message: error.description };
     }
-    return { message: 'Authentication failed' };
+    // No usable text: callers render their own localized fallback.
+    return {};
   }
 
   const status = numberFromUnknown(error.status) ?? numberFromUnknown(error.statusCode);

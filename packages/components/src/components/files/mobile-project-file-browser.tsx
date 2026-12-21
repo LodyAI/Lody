@@ -48,6 +48,7 @@ import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
 import { isNativeAppShell } from '@/lib/native-platform';
 import type { FileWorkspaceProvider, FileWorkspaceSnapshot } from '@/lib/file-workspace-provider';
 import { getImageMimeTypeForPath, isSvgPath } from '@/lib/image-file-preview';
+import { getSessionFileErrorPresentation } from '@/components/sessions/session-file-error-state';
 import { getMediaMimeTypeForPath } from '@/lib/video-file-preview';
 import {
   getSessionFileLanguageId,
@@ -676,7 +677,7 @@ function MobileFilePreview({
           setContent({
             status: 'error',
             path,
-            message: result.message ?? t('workspace.projects.fileUnavailable', 'File unavailable'),
+            message: getSessionFileErrorPresentation(result.message ?? '', result.reason, t).title,
           });
           return;
         }

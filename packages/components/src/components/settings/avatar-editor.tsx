@@ -6,6 +6,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius } from '@lody/ui/tokens/scales.stylex';
 import { toast } from '@/lib/toast';
+import { describeAccountActionError } from '@/lib/account-action-error';
 import type { AvatarKind } from '@lody/shared';
 import { withClassName } from '@/lib/stylex';
 import { AVATAR_ACCEPT, validateAvatarFile } from '@/lib/avatar-upload';
@@ -129,7 +130,7 @@ export function AvatarEditor({
         return true;
       } catch (error) {
         toast.error(t('settings.profile.avatar.uploadFailed'), {
-          description: error instanceof Error ? error.message : undefined,
+          description: describeAccountActionError(error, t),
         });
         return false;
       }

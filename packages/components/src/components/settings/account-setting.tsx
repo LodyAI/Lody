@@ -52,6 +52,7 @@ import { WorkspaceOwnershipTransfer } from './workspace-ownership-transfer';
 import { DeletedWorkspaceBilling } from './deleted-workspace-billing';
 import { AccountMachinesOverview } from './account-machines-overview';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { AccountActionError } from '@/lib/account-action-error';
 
 const styles = stylex.create({
   empty: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
@@ -74,7 +75,11 @@ export async function persistUserAvatar({
   refetchActiveOrganization,
 }: UpdateUserAvatarState): Promise<string> {
   const { error } = await updateUser({ image: url });
-  if (error) throw new Error(error.message ?? 'Failed to update avatar');
+  if (error) {
+    throw error.message
+      ? new Error(error.message)
+      : new AccountActionError('avatar_update_failed', 'Failed to update avatar');
+  }
   void refetchSession();
   void refetchActiveOrganization().catch(console.error);
   return url;
@@ -469,7 +474,7 @@ function CloudAccountSettings({
   const handleUploadAvatar = useCallback(
     async ({ kind, file }: { kind: AvatarKind; file: File }) => {
       if (!activeOrganizationId || !sessionToken) {
-        throw new Error('not_authenticated');
+        throw new AccountActionError('not_authenticated', 'not_authenticated');
       }
       const { url } = await uploadAvatarImage({
         workspaceId: activeOrganizationId as WorkspaceId,
@@ -532,14 +537,16 @@ function CloudAccountSettings({
   const handleSetupPassword = useCallback(async () => {
     const email = currentUser?.email;
     if (!email) {
-      throw new Error('no_email');
+      throw new AccountActionError('no_email', 'no_email');
     }
     const { error } = await authClient.requestPasswordReset({
       email,
       redirectTo: getAppShareUrl('/reset-password'),
     });
     if (error) {
-      throw new Error(error.message ?? 'Failed to send email');
+      throw error.message
+        ? new Error(error.message)
+        : new AccountActionError('password_reset_email_failed', 'Failed to send email');
     }
   }, [authClient, currentUser?.email]);
 

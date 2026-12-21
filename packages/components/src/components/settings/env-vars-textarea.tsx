@@ -33,13 +33,43 @@ const styles = stylex.create({
   },
 });
 
+/** One invalid line. `code` is rendered through i18n by `formatEnvVarsParseError`. */
+export type EnvVarsParseError =
+  | { line: number; code: 'missing-separator' }
+  | { line: number; code: 'empty-key' }
+  | { line: number; code: 'invalid-key'; key: string };
+
 /**
  * Result of parsing environment variables from text
  */
 export interface EnvVarsParseResult {
   success: boolean;
   env: Record<string, string>;
-  errors: Array<{ line: number; message: string }>;
+  errors: EnvVarsParseError[];
+}
+
+type Translate = ReturnType<typeof useTranslation>['t'];
+
+/** The user-facing line for one parse error. */
+export function formatEnvVarsParseError(error: EnvVarsParseError, t: Translate): string {
+  const message = (() => {
+    switch (error.code) {
+      case 'missing-separator':
+        return t('agents.envVarsError.missingSeparator', 'Missing "=" separator');
+      case 'empty-key':
+        return t('agents.envVarsError.emptyKey', 'Empty key');
+      case 'invalid-key':
+        return t(
+          'agents.envVarsError.invalidKey',
+          'Invalid key "{{key}}": must start with a letter or underscore and contain only letters, digits, and underscores',
+          { key: error.key }
+        );
+    }
+  })();
+  return t('agents.envVarsLineError', 'Line {{line}}: {{message}}', {
+    line: error.line,
+    message,
+  });
 }
 
 /**
@@ -53,7 +83,7 @@ export interface EnvVarsParseResult {
 export function parseEnvVarsText(text: string): EnvVarsParseResult {
   const lines = text.split('\n');
   const env: Record<string, string> = {};
-  const errors: Array<{ line: number; message: string }> = [];
+  const errors: EnvVarsParseError[] = [];
 
   lines.forEach((line, index) => {
     let trimmedLine = line.trim();
@@ -74,18 +104,12 @@ export function parseEnvVarsText(text: string): EnvVarsParseResult {
     const equalIndex = trimmedLine.indexOf('=');
 
     if (equalIndex === -1) {
-      errors.push({
-        line: index + 1,
-        message: 'Missing "=" separator',
-      });
+      errors.push({ line: index + 1, code: 'missing-separator' });
       return;
     }
 
     if (equalIndex === 0) {
-      errors.push({
-        line: index + 1,
-        message: 'Empty key',
-      });
+      errors.push({ line: index + 1, code: 'empty-key' });
       return;
     }
 
@@ -101,10 +125,7 @@ export function parseEnvVarsText(text: string): EnvVarsParseResult {
 
     // Validate key format (alphanumeric + underscore, starts with letter or underscore)
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key)) {
-      errors.push({
-        line: index + 1,
-        message: `Invalid key "${key}": must start with letter or underscore, contain only alphanumeric and underscore`,
-      });
+      errors.push({ line: index + 1, code: 'invalid-key', key });
       return;
     }
 
@@ -184,7 +205,7 @@ export interface EnvVarsTextareaProps {
   /**
    * Called with parse errors when text is invalid
    */
-  onError?: (errors: Array<{ line: number; message: string }>) => void;
+  onError?: (errors: EnvVarsParseError[]) => void;
   /**
    * Whether to show the label
    */
@@ -237,9 +258,7 @@ export const EnvVarsTextarea = React.forwardRef<EnvVarsTextareaHandle, EnvVarsTe
     const textareaRef = React.useRef<HTMLTextAreaElement>(null);
     const pendingSelectionRef = React.useRef<{ start: number; end: number } | null>(null);
     const [text, setText] = React.useState(() => envVarsToText(value));
-    const [parseErrors, setParseErrors] = React.useState<Array<{ line: number; message: string }>>(
-      []
-    );
+    const [parseErrors, setParseErrors] = React.useState<EnvVarsParseError[]>([]);
 
     const applyParsedResult = React.useCallback(
       (nextText: string) => {
@@ -335,11 +354,7 @@ export const EnvVarsTextarea = React.forwardRef<EnvVarsTextareaHandle, EnvVarsTe
           <div {...stylex.props(styles.errors)}>
             {parseErrors.map((error, index) => (
               <p key={index} {...stylex.props(styles.error)}>
-                {t('agents.envVarsLineError', {
-                  line: error.line,
-                  message: error.message,
-                  defaultValue: `Line ${error.line}: ${error.message}`,
-                })}
+                {formatEnvVarsParseError(error, t)}
               </p>
             ))}
           </div>

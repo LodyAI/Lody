@@ -341,13 +341,17 @@ function makeDraftFromDiscovered(candidate: DiscoveredGitHostCandidate, t: Trans
 }
 
 function draftToInput(
-  draft: EditorDraft
+  draft: EditorDraft,
+  t: Translate
 ): { ok: true; input: GitHostUpsertInput } | { ok: false; error: string } {
   const normalizedUrl = normalizeUserGitHostUrl(draft.baseUrl);
   if (!normalizedUrl) {
     return {
       ok: false,
-      error: 'Enter a valid http:// or https:// GitLab URL (e.g. https://git.corp.internal).',
+      error: t(
+        'settings.gitHosts.invalidUrl',
+        'Enter a valid http:// or https:// GitLab URL (e.g. https://git.corp.internal).'
+      ),
     };
   }
   const sshHosts = draft.sshHostsRaw
@@ -503,7 +507,15 @@ export function useMachineGitHosts(
 
   const upsertHost = useCallback(
     async (input: GitHostUpsertInput) => {
-      if (!runtime) return { ok: false as const, error: 'Runtime unavailable.' };
+      if (!runtime) {
+        return {
+          ok: false as const,
+          error: tRef.current(
+            'settings.gitHosts.runtimeUnavailable',
+            'This machine is not connected. Try again when it is online.'
+          ),
+        };
+      }
       const result = await runtime.requestMachineGitHostControl(machineId, {
         action: 'upsert',
         input,
@@ -520,7 +532,15 @@ export function useMachineGitHosts(
 
   const testDraft = useCallback(
     async (input: GitHostUpsertInput) => {
-      if (!runtime) return { ok: false as const, error: 'Runtime unavailable.' };
+      if (!runtime) {
+        return {
+          ok: false as const,
+          error: tRef.current(
+            'settings.gitHosts.runtimeUnavailable',
+            'This machine is not connected. Try again when it is online.'
+          ),
+        };
+      }
       const result = await runtime.requestMachineGitHostControl(machineId, {
         action: 'test',
         input,
@@ -729,7 +749,7 @@ function GitHostEditorDialog({
     const reqId = ++testReqIdRef.current;
     setFormError(null);
     setTestResult(null);
-    const built = draftToInput(draft);
+    const built = draftToInput(draft, t);
     if (!built.ok) {
       setFormError(built.error);
       return;
@@ -751,7 +771,7 @@ function GitHostEditorDialog({
 
   const handleSave = async () => {
     setFormError(null);
-    const built = draftToInput(draft);
+    const built = draftToInput(draft, t);
     if (!built.ok) {
       setFormError(built.error);
       return;

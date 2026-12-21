@@ -3139,7 +3139,12 @@ function WorkspaceChatLanding({
         }
         if (!response.success) {
           throw new Error(
-            response.message?.trim() || response.error || fastPathError || fallbackMessage
+            response.error === 'unsupported_protocol'
+              ? t(
+                  'chat.localBranchesUnsupported',
+                  'Update Lody on this machine to load branches in an encrypted workspace.'
+                )
+              : response.message?.trim() || response.error || fastPathError || fallbackMessage
           );
         }
 
