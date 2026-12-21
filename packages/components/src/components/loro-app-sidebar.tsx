@@ -641,11 +641,11 @@ import { copyTextToClipboard } from '@/lib/clipboard';
 const sidebarMachineLabel = (name: string): string => name.trim().replace(/\.local$/i, '');
 
 /**
- * Space below a top-level group (a machine, GitHub Worktrees): 16px when open,
+ * Space below a top-level group (a machine, Repositories): 16px when open,
  * wider than the 12px between repo groups inside a section and far wider than
  * the 2px from a header to its first row, so each header binds to its rows.
  */
-// No `last:mb-0`: the last machine group is followed by GitHub Worktrees and
+// No `last:mb-0`: the last machine group is followed by Repositories and
 // Chats, which need the same gap as between machines.
 const SIDEBAR_TOP_GROUP_SPACING = (collapsed: boolean) =>
   stylex.props(collapsed ? appStyles.groupCollapsedSpacing : appStyles.groupOpenSpacing).className;
@@ -3290,7 +3290,7 @@ export function LoroAppSidebar({
         id: task.sessionId,
         kind: isGitlab ? 'gitlab' : 'github',
         title: task.title,
-        sectionLabel: repoName || (isGitlab ? 'GitLab' : 'GitHub Worktrees'),
+        sectionLabel: repoName || (isGitlab ? 'GitLab' : 'GitHub'),
         subtitle: repoName || null,
         repoFullName: repoName || null,
         repoProvider,
@@ -3476,7 +3476,7 @@ export function LoroAppSidebar({
     t,
   ]);
   previousSidebarItemsRef.current = allSidebarItems;
-  // `allSidebarItems` covers Chats, GitHub Worktrees, Project groups, and Local
+  // `allSidebarItems` covers Chats, Repositories, Project groups, and Local
   // Projects in the active task-owner scope, matching every organize mode.
   const unreadSidebarItems = useMemo(
     () => allSidebarItems.filter((item) => item.hasUnreadMessages),
@@ -4466,7 +4466,7 @@ export function LoroAppSidebar({
                   SIDEBAR_STICKY_SECTION_HEADER_CLASS
                 )}
               >
-                {/* No icon: a machine group reads like GitHub Worktrees and
+                {/* No icon: a machine group reads like Repositories and
                     Chats. "Offline" marks the exception, and hovering the
                     header tells what the group is (owner, status, OS). */}
                 <SidebarSectionHeader
@@ -4883,7 +4883,7 @@ export function LoroAppSidebar({
     updateBanner,
   ]);
 
-  const githubWorktreesLabel = useMemo(() => t('sidebar.githubWorktrees', 'GitHub Worktrees'), [t]);
+  const githubWorktreesLabel = useMemo(() => t('sidebar.repositories', 'Repositories'), [t]);
   const githubWorktreesSessions = useMemo(
     () => [...workspaceRepoSessions, ...projectGroupPlacement.anywhere.sessions],
     [workspaceRepoSessions, projectGroupPlacement.anywhere.sessions]
@@ -4934,7 +4934,7 @@ export function LoroAppSidebar({
     ]
   );
 
-  // Chats renders after the GitHub Worktrees list so it reads as the last
+  // Chats renders after the Repositories list so it reads as the last
   // section in Workspace mode.
   const sidebarChatsContent = showChats ? (
     <SessionList

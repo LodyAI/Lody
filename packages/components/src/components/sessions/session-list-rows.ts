@@ -293,7 +293,7 @@ function resolveSessionReadWatermark(session: SessionMeta, nowMs: number): numbe
 
 /**
  * Builds per-row read-receipt chains for "Mark all as read" across every
- * sidebar organize mode (Chats, GitHub Worktrees, Project groups, Local
+ * sidebar organize mode (Chats, Repositories, Project groups, Local
  * Projects, Pinned, Updated, and Status).
  *
  * Each returned chain belongs to one unread sidebar row, ordering any unread
