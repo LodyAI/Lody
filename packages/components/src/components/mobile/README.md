@@ -97,8 +97,8 @@ headings show the conversation count. Activity indicators appear on the rows.
   so the lift and slot feedback stay silent on a freshly loaded page whose
   first gesture is a long press.
 - `MobileStatusSwipeRow`: a leading swipe pins or unpins; a trailing swipe gives
-  Settle and Later on Focus and Later rows, Archive on Settled rows and the
-  default Pinned section, Settle on rows in a named pin section.
+  Settle on every manageable active row, including Pinned and named sections,
+  and Archive only in Settled. Keep the Settled header even at zero.
 - On a fold, one list instance portals its first bucket into the upper panel
   (`splitTargets`), so both panels share one layout, one drag and one planner
   input.

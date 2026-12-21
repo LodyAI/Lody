@@ -273,7 +273,7 @@ export function useMobileStatusList({
       });
     }
     if (row.canPrefer && rowActions?.onTogglePin) {
-      const pinned = chat.isPinned === true;
+      const pinned = place.area.area === 'pinned' && place.area.sectionId === null;
       actions.push({
         id: 'pin',
         icon: icon(pinned ? PinOff : Pin),
@@ -283,7 +283,7 @@ export function useMobileStatusList({
         onClick: () => rowActions.onTogglePin!(sessionId, !pinned),
         separatorBefore: actions.length > 0,
       });
-      if ((namedSections.length > 0 || layout.canManageSections) && (pinned || area !== 'pinned'))
+      if (namedSections.length > 0 || layout.canManageSections)
         actions.push({
           id: 'move-to-section',
           icon: icon(FolderInput),
@@ -502,7 +502,7 @@ export function useMobileStatusList({
             <AlertDialog.Description>
               {t(
                 'chat.mobileHome.status.deleteSectionDescription',
-                'Delete “{{name}}”? Its conversations stay pinned and move to Pinned.',
+                'Delete “{{name}}”? Its conversations return to Focus.',
                 { name: deleteSection?.name ?? '' }
               )}
             </AlertDialog.Description>

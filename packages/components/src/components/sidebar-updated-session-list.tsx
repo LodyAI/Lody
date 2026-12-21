@@ -366,7 +366,7 @@ export function buildSidebarUpdatedBuckets(
 ): SidebarUpdatedBucket[] {
   // A pin section keeps its header while empty: it is still a drop target.
   if (grouping === 'manual') return [{ key: 'all', items: [...items] }];
-  if (!items.length) return [];
+  if (!items.length && !tiers) return [];
   const byId = new Map(items.map((item) => [item.id, item]));
   const rowsOf = (rows: readonly StatusViewRow[]) =>
     flattenStatusViewRows(rows).flatMap((row) => {
@@ -375,7 +375,7 @@ export function buildSidebarUpdatedBuckets(
     });
   if (grouping === 'settled') {
     const settled = tiers ? rowsOf(tiers.settled) : [];
-    return settled.length ? [{ key: 'settled', items: settled }] : [];
+    return [{ key: 'settled', items: settled }];
   }
   if (grouping === 'recency') {
     if (!tiers) return [{ key: 'all', items: sortUpdatedItems(items) }];
@@ -384,14 +384,14 @@ export function buildSidebarUpdatedBuckets(
     const rest = items.filter((item) => !settledIds.has(item.id));
     return [
       ...(rest.length ? [{ key: 'all' as const, items: sortUpdatedItems(rest) }] : []),
-      ...(settled.length ? [{ key: 'settled' as const, items: settled }] : []),
+      { key: 'settled' as const, items: settled },
     ];
   }
   const resolved = tiers ?? buildStatusViewTiers(items.map(toStatusViewSession), nowMs);
   return STATUS_VIEW_TIERS.flatMap<SidebarUpdatedBucket>((key) => {
     const rows = rowsOf(resolved[key]);
     // Keep Focus mounted even when empty so Later/Settled rows can be dragged back into it.
-    if (!rows.length) return key === 'focus' ? [{ key, items: [] }] : [];
+    if (!rows.length && key === 'later') return [];
     return [{ key, items: rows }];
   });
 }
@@ -903,7 +903,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
     );
   }
 
-  if (!items.length && !preserveOrder) {
+  if (!items.length && !preserveOrder && !statusTiers) {
     return (
       <div {...stylex.props(updatedStyles.listStack)}>
         {headerAction ? <HeaderActionRow action={headerAction} /> : null}
@@ -1009,8 +1009,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
             nodes: EMPTY_TREE_NODES,
             collapsedActivity: null,
           };
-          const showBucketCount =
-            (bucket.key === 'later' || bucket.key === 'settled') && bucket.items.length > 0;
+          const showBucketCount = bucket.key === 'later' || bucket.key === 'settled';
           const headerLabel = showBucketCount ? (
             <span {...stylex.props(themeStyles.row)}>
               <span>{bucketLabels[bucket.key]}</span>
@@ -1128,11 +1127,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             onSetParentConversation={onSetItemParentConversation}
                             onTogglePin={onTogglePinItem}
                             onSnooze={bucketStatusActions ? onSnoozeItem : undefined}
-                            onSettle={
-                              bucketStatusActions && (!isPinSection || node.item.isPinned)
-                                ? onSettleItem
-                                : undefined
-                            }
+                            onSettle={bucket.key === 'settled' ? undefined : onSettleItem}
                             onMoveToFocus={bucketStatusActions ? onMoveItemToFocus : undefined}
                             onBeginCustomSnooze={
                               bucketStatusActions ? beginCustomSnooze : undefined
@@ -1426,7 +1421,6 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   onMoveToFocus,
   onBeginCustomSnooze,
   showSnoozeCountdown = false,
-  showStatusActions = false,
   onCopyUrl,
   onShareWithTeam,
   onOpenPullRequest,
@@ -1513,11 +1507,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     !readOnly &&
     typeof onSettle === 'function' &&
     (Boolean(item.isPinned) || statusGroup !== 'settled');
-  // The Status view trades Archive's two-step destructive action for a
-  // one-click Settle on Focus/Later rows and pinned rows in custom pin
-  // sections; Settled rows and the default Pinned section keep Archive in
-  // the hover slot. Other organize modes always show Archive.
-  const showInlineSettle = canSettle && !isMobile && showStatusActions;
+  const showInlineSettle = canSettle && !isMobile;
   const showInlineArchive = canArchive && !isMobile && !showInlineSettle;
   const canMoveToFocus =
     !readOnly && typeof onMoveToFocus === 'function' && statusGroup !== 'focus';
@@ -2051,12 +2041,14 @@ function UpdatedItemRowMenuItems({
       />
       {canTogglePin ? (
         <ContextMenu.Item
-          icon={item.isPinned ? PinOff : Pin}
+          icon={item.isPinned && !pinSectionMenu?.currentSectionId ? PinOff : Pin}
           onClick={() => {
-            onTogglePin?.(item.id, !item.isPinned);
+            onTogglePin?.(item.id, !item.isPinned || Boolean(pinSectionMenu?.currentSectionId));
           }}
         >
-          {item.isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
+          {item.isPinned && !pinSectionMenu?.currentSectionId
+            ? contextMenuLabels.unpin
+            : contextMenuLabels.pin}
         </ContextMenu.Item>
       ) : null}
       {pinSectionMenu ? (

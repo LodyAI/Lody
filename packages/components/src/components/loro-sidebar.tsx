@@ -1658,6 +1658,7 @@ export const LoroSidebar = memo(function LoroSidebar({
     !topContent &&
     !hasPinnedItems &&
     !afterSessionListContent &&
+    !statusTiers?.settled.length &&
     !sessionListProps?.isLoading;
   const chatScopeIsFiltered = chatScope === 'my' || chatScopeNarrowed;
   const workspaceEmptyState = isWorkspaceEmpty ? (
@@ -2222,9 +2223,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     headerAction={sectionHeaderFilterAction ?? undefined}
                     actions={pinSectionActions}
                     onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
-                    onSettleSectionItem={
-                      organizeMode === 'status' ? onSettleUpdatedItem : undefined
-                    }
+                    onSettleSectionItem={onSettleUpdatedItem}
                     emptyTitle={mergedLabels.updated.emptyTitle}
                     emptyDescription={mergedLabels.updated.emptyDescription}
                     listProps={pinnedListProps}
@@ -2233,7 +2232,10 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : null}
               {organizeMode !== 'workspace' ? (
                 // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
-                !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
+                statusTiers ||
+                !hasPinnedItems ||
+                updatedIsLoading ||
+                Boolean(updatedItems?.length) ? (
                   <div
                     className={
                       hasPinnedItems ? undefined : stylex.props(shellStyles.pinnedStack).className
@@ -2308,7 +2310,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   ) : null}
                   {afterSessionListContent}
-                  {statusTiers?.settled.length ? (
+                  {statusTiers ? (
                     // Settled conversations leave their groups for one section at the end.
                     <SidebarUpdatedSessionList
                       items={updatedItems ?? []}

@@ -4812,6 +4812,20 @@ export async function prepareSessionInput(
       ? { parentConversationId: logicalParentConversationId }
       : {}),
   });
+  // Copy a named section once, when creating an independent conversation.
+  // A Tab belongs to its owner and an explicit standalone placement wins.
+  const parentId =
+    parentSessionId || logicalParentConversationId === null
+      ? undefined
+      : (logicalParentConversationId ?? openedByRootSessionId ?? openedBySessionId);
+  const parentDoc = parentId
+    ? await manager.repo.getDocMeta(getSessionRoomId(parentId))
+    : undefined;
+  const parent =
+    parentDoc && !isLoroRepoDocDeleted(parentDoc)
+      ? (parentDoc.meta as SessionMeta | undefined)
+      : undefined;
+  const inheritedSection = parent?.isPinned && !parent.isArchived ? parent.pinSectionId : undefined;
   const meta = {
     id: sessionId,
     machineId: targetMachine.id,
@@ -4829,6 +4843,7 @@ export async function prepareSessionInput(
     }),
     agentConfigId: agentConfig.id,
     ...(orderKey ? { orderKey } : {}),
+    ...(inheritedSection ? { isPinned: true, pinSectionId: inheritedSection } : {}),
     ...(title ? { title, titleSource: 'user' as const } : {}),
     ...(draftTitle ? { title: draftTitle, titleSource: 'draft' as const } : {}),
     ...(project ? { project } : {}),

@@ -32,17 +32,15 @@ place them in named pin sections, such as "Maintenance".
   stays off until the pointer moves.
 - The user can drag a pinned conversation to reorder it within a section or to
   move it to another section; dropping on a section header places it at the
-  top. Dropping an unpinned conversation into the pin area pins it there. The
+  top. A drop assigns the destination section. Only the default section means Pinned. The
   context menu also offers "Move to section", which places the conversation at
   the top of that section, and "New section…".
 - On the desktop, a user section's header menu offers "New Chat in This Section". It
   opens the new-chat page, which names the section beside the project pills and
   keeps the project already chosen there. The conversation started from it is
-  pinned at the top of that section; unchecking the section starts it unpinned.
-  If the section is deleted meanwhile, the conversation lands in the default
-  section.
-- Deleting a section does not unpin its conversations; they return to the
-  default section.
+  placed at the top of that section. Unchecking it starts the conversation in Focus.
+  If the section is deleted meanwhile, the conversation lands in Focus.
+- Deleting a named section returns its active conversations to Focus.
 - Unpinning clears the conversation's section (`pinSectionId`) while retaining
   its `orderKey` so manual ordering in the Status view is preserved. Pinning it
   again places it at the top of the default section with a fresh `orderKey`.
@@ -55,12 +53,12 @@ place them in named pin sections, such as "Maintenance".
   a conversation to a hidden section with "Move to section" shows that section.
 - A view scope that hides a section's conversations leaves the section in
   place; while expanded, it names the hidden row count under its rows.
-- Opener child conversations stay under their root conversation and move with
-  it; they are not ordered independently.
+- A new independent child inherits a named section once. A child of a Pinned, Later or Settled conversation starts in Focus. A Tab stays with its owner.
+- Choose each conversation’s section before nesting. Only nest within the same section. Moving a parent alone leaves its children in place. Reuniting them restores nesting.
 - On phones the behavior is the same on the phone WebView and the native iOS and
   Android clients ([phone note](../.agents/notes/implemented/architecture/2026-11-21-status-view-on-phones.md)): a long
   press that turns into a drag reorders pinned conversations and moves them
-  between sections, dropping an unpinned conversation into the pin area pins it,
+  between sections, a drop selects the destination section,
   the row menu offers "Move to section" and "Move to top", and each section
   header's menu offers New section, Rename, Move up, Move down and Delete.
 
@@ -76,11 +74,7 @@ device, and workspace members see the same pin layout.
 - **Conversation positions** live in session metadata (meta Flock) beside
   `isPinned`, as two new optional fields: `pinSectionId` and `orderKey`.
   Dragging a conversation writes only that conversation's metadata.
-- A conversation whose `pinSectionId` is missing or names a section that no
-  longer exists is shown in the default section. Until the section rows have been
-  read, a conversation that names a section is not shown at all, so it never
-  appears in the default section first and then jumps into its own. Deleting a section never
-  rewrites conversations in bulk.
+- For compatibility, both Pinned and named sections use the existing `isPinned` storage flag. Only a missing section ID denotes Pinned. Wait for the section catalog before resolving a named placement. A deleted section resolves to Focus without bulk rewrites. Moving into a section clears prior Later and Settled state.
 
 No room or document type is added. The workspace Flock already syncs as
 protected content in encrypted workspaces.

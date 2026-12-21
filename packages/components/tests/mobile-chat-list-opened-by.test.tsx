@@ -333,6 +333,7 @@ describe('mobile-chat-list-opened-by', () => {
       ).toEqual([
         [dateBucketIdFor(NOW, NOW), ['fresh-child', 'old-opener', 'old-child']],
         [dateBucketIdFor(NOW - 40 * DAY, NOW), ['old-plain']],
+        ['status:settled', []],
       ]);
     });
 

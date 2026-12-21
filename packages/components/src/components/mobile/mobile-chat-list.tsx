@@ -928,7 +928,7 @@ export function MobileChatListCard({
                  page so exit-collapse never flashes a seam. */
               {...stylex.props(styles.rowShell)}
               data-chat-row-id={conversation.id}
-              {...(status
+              {...(status && (preserveOrder || status.area === 'settled')
                 ? {
                     'data-status-row-id': conversation.id,
                     'data-status-root-id': rootId,
@@ -943,10 +943,14 @@ export function MobileChatListCard({
                 <MobileStatusSwipeRow
                   liftAboveEdgeSwipeZone={showsTreeToggle}
                   isLocked={status.isLocked}
-                  isPinned={conversation.isPinned ?? false}
+                  isPinned={status.area === 'pinned' && status.sectionId === null}
                   onTogglePin={
                     rowActions?.onTogglePin && status.canPrefer(conversation.id)
-                      ? () => rowActions.onTogglePin!(conversation.id, !conversation.isPinned)
+                      ? () =>
+                          rowActions.onTogglePin!(
+                            conversation.id,
+                            !(status.area === 'pinned' && status.sectionId === null)
+                          )
                       : undefined
                   }
                   trailing={statusSwipeActions(status, conversation, rowActions)}
@@ -1026,11 +1030,7 @@ const STATUS_ROW_TOUCH_STYLE = {
   WebkitTouchCallout: 'none',
 } as const;
 
-/**
- * Trailing swipe per tier (note's phone table): Settle + Later, or Archive. A
- * pinned row in a named pin section swipes to Settle, which unpins it, while the
- * default Pinned section keeps Archive (the desktop hover slot's rule).
- */
+/** Archive is a swipe shortcut only inside Settled. */
 function statusSwipeActions(
   status: MobileChatCardStatus,
   conversation: MobileConversationItem,
@@ -1040,15 +1040,10 @@ function statusSwipeActions(
     !conversation.readOnly && rowActions?.onArchive
       ? [{ id: 'archive' as const, onSelect: () => rowActions.onArchive!(conversation.id) }]
       : [];
-  if (status.area === 'pinned') {
-    return status.sectionId !== null &&
-      conversation.isPinned === true &&
-      status.canManage(conversation.id)
-      ? [{ id: 'settle', onSelect: () => status.onSettle(conversation.id) }]
-      : archive;
-  }
+  if (!status.canManage(conversation.id)) return [];
   if (status.area === 'settled') return archive;
-  if (!status.canManage(conversation.id)) return archive;
+  if (status.area === 'pinned')
+    return [{ id: 'settle', onSelect: () => status.onSettle(conversation.id) }];
   return [
     { id: 'settle', onSelect: () => status.onSettle(conversation.id) },
     { id: 'later', onSelect: () => status.onLater(conversation.id) },
@@ -1159,9 +1154,9 @@ const bucketIdOfSection = (sectionId: string | null) =>
   sectionId === null ? PINNED_BUCKET_ID : `${PIN_SECTION_BUCKET_PREFIX}${sectionId}`;
 
 /**
- * Build ordered list sections from the shared Status view layout. The Pinned
- * area comes from the layout in every grouping: pinned rows and the visible
- * rows they opened, split into pin sections in their manual order. Named
+ * Build ordered list sections from the shared Status view layout. Every
+ * grouping uses explicit membership for Pinned and named sections. Children
+ * nest only within their own section. Named
  * sections stay listed while empty so they remain a drop target and their
  * header menu stays reachable. The remaining rows then follow:
  * - `status`: Focus, Later and Settled in the layout's order (Focus always,
@@ -1236,8 +1231,7 @@ export function groupChats(
     ordered.push({ id: STATUS_BUCKET_FOCUS, items: itemsOf(layout.focus), tier: 'focus' });
     if (later.length > 0) ordered.push({ id: STATUS_BUCKET_LATER, items: later, tier: 'later' });
     const settled = itemsOf(layout.settled);
-    if (settled.length > 0)
-      ordered.push({ id: STATUS_BUCKET_SETTLED, items: settled, tier: 'settled' });
+    ordered.push({ id: STATUS_BUCKET_SETTLED, items: settled, tier: 'settled' });
     return ordered;
   }
 
@@ -1258,12 +1252,17 @@ export function groupChats(
       ? { ...chat, isIdle: true }
       : chat;
   const unpinned = chats
-    .filter((chat) => !pinnedIds.has(chat.id) && !chat.isPinned && !settledIds.has(chat.id))
+    .filter(
+      (chat) =>
+        !pinnedIds.has(chat.id) &&
+        !settledIds.has(chat.id) &&
+        (sectionsLoaded || !chat.isPinned || !chat.pinSectionId)
+    )
     .map(withIdle);
   /* One Settled section ends every non-status grouping. It mixes projects, so
      its rows name their own (except in the flat list, which is one project's). */
   const pushSettled = () => {
-    if (settledRows.length === 0) return;
+    if (!splitSettled) return;
     const items = itemsOf(layout.settled).map((item) =>
       groupBy !== 'none' && item.projectLabel ? { ...item, contextLabel: item.projectLabel } : item
     );
@@ -1822,12 +1821,11 @@ export function MobileChatList({
     const expanded = isBucketExpanded(id, tier);
     const isPinnedBucket = pinSectionId !== undefined;
     const dropTarget = statusList.dropTarget;
-    /* The Status grouping's lists, and outside it the one Settled section,
-       which keeps the Status grouping's Settled actions in every grouping. */
+    // Swipe actions follow the section in every grouping.
     const cardStatus: MobileChatCardStatus | undefined =
-      statusCommands && !archived && (statusMode ? tier || isPinnedBucket : tier === 'settled')
+      statusCommands && !archived
         ? {
-            area: tier ?? 'pinned',
+            area: tier ?? (isPinnedBucket ? 'pinned' : 'focus'),
             sectionId: pinSectionId ?? null,
             dropBeforeId:
               dropTarget &&
@@ -1919,6 +1917,7 @@ export function MobileChatList({
             onRequestDelete={selectionEnabled ? requestSwipeDelete : undefined}
             selection={selectionState}
             preview={bucketPreview}
+            status={cardStatus}
             shownIds={shownIds}
           />
         </Fragment>

@@ -1170,6 +1170,37 @@ pub fn plan_status_view_writes_with_scope(
         compare_fractional_indices(&a.order_key, &b.order_key).then_with(|| a.id.cmp(&b.id))
     });
 
+    let leave_section = |id: &str, writes: &mut Vec<PlannedStatusViewWrite>| {
+        if by_id
+            .get(id)
+            .is_some_and(|s| s.pinned || s.pin_section_id.is_some())
+        {
+            for (field, value) in [("isPinned", json!(false)), ("pinSectionId", Value::Null)] {
+                writes.push(PlannedStatusViewWrite::MetaField {
+                    session_id: id.to_owned(),
+                    field: field.to_owned(),
+                    value,
+                });
+            }
+        }
+    };
+    let clear_prior_status = |id: &str, writes: &mut Vec<PlannedStatusViewWrite>| {
+        if let Some(s) = by_id.get(id) {
+            for (field, prior) in [
+                ("settledAt", &s.settled_at),
+                ("snoozedUntil", &s.snoozed_until),
+            ] {
+                if prior.is_some() {
+                    writes.push(PlannedStatusViewWrite::MetaField {
+                        session_id: id.to_owned(),
+                        field: field.to_owned(),
+                        value: Value::Null,
+                    });
+                }
+            }
+        }
+    };
+
     match command {
         StatusViewCommand::Snooze {
             session_id,
@@ -1182,6 +1213,7 @@ pub fn plan_status_view_writes_with_scope(
                 vec![session_id.clone()]
             };
             for sid in targets {
+                leave_section(&sid, &mut writes);
                 writes.push(PlannedStatusViewWrite::MetaField {
                     session_id: sid.clone(),
                     field: "snoozedUntil".to_string(),
@@ -1204,6 +1236,7 @@ pub fn plan_status_view_writes_with_scope(
                 vec![session_id.clone()]
             };
             for sid in targets {
+                leave_section(&sid, &mut writes);
                 let s = by_id.get(sid.as_str()).copied();
                 let last_msg = s
                     .and_then(|sess| sess.last_message_at.as_ref().and_then(|n| n.as_i64()))
@@ -1218,18 +1251,6 @@ pub fn plan_status_view_writes_with_scope(
                     field: "snoozedUntil".to_string(),
                     value: Value::Null,
                 });
-                if s.is_some_and(|sess| sess.pinned || sess.pin_section_id.is_some()) {
-                    writes.push(PlannedStatusViewWrite::MetaField {
-                        session_id: sid.clone(),
-                        field: "isPinned".to_string(),
-                        value: json!(false),
-                    });
-                    writes.push(PlannedStatusViewWrite::MetaField {
-                        session_id: sid,
-                        field: "pinSectionId".to_string(),
-                        value: Value::Null,
-                    });
-                }
             }
         }
         StatusViewCommand::MoveToFocus {
@@ -1242,6 +1263,7 @@ pub fn plan_status_view_writes_with_scope(
                 vec![session_id.clone()]
             };
             for sid in targets {
+                leave_section(&sid, &mut writes);
                 let expired = by_id
                     .get(sid.as_str())
                     .and_then(|s| s.snoozed_until.as_ref().and_then(|n| n.as_i64()))
@@ -1266,6 +1288,7 @@ pub fn plan_status_view_writes_with_scope(
             }
         }
         StatusViewCommand::SetPinned { session_id, pinned } => {
+            clear_prior_status(session_id, &mut writes);
             writes.push(PlannedStatusViewWrite::MetaField {
                 session_id: session_id.clone(),
                 field: "isPinned".to_string(),
@@ -1382,6 +1405,7 @@ pub fn plan_status_view_writes_with_scope(
                 });
             }
             StatusViewMoveTarget::Pinned { section_id } => {
+                clear_prior_status(session_id, &mut writes);
                 let mut peers: Vec<&Session> = sessions
                     .iter()
                     .filter(|s| {
@@ -1458,15 +1482,6 @@ pub fn plan_status_view_writes_with_scope(
             }
         }
         StatusViewCommand::DeleteSection { section_id } => {
-            for s in sessions {
-                if s.pin_section_id.as_deref() == Some(section_id.as_str()) {
-                    writes.push(PlannedStatusViewWrite::MetaField {
-                        session_id: s.id.clone(),
-                        field: "pinSectionId".to_string(),
-                        value: Value::Null,
-                    });
-                }
-            }
             writes.push(PlannedStatusViewWrite::WorkspacePinSection {
                 section_id: section_id.clone(),
                 value: None,
@@ -1532,6 +1547,35 @@ mod status_view_visible_targets_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn pinned_parent_does_not_capture_an_active_or_settled_child() {
+        let mut parent = make_session("parent");
+        parent.pinned = true;
+        let mut child = make_session("child");
+        child.opened_by_session_id = Some(parent.id.clone());
+        let mut done = make_session("done");
+        done.opened_by_session_id = Some(parent.id.clone());
+        done.settled_at = Some(Number::from(1_800_000_000_000_i64));
+        let catalog = Catalog {
+            sessions: vec![parent, child, done],
+            ..Catalog::default()
+        };
+        let view = build_catalog_status_view(
+            &catalog,
+            &StatusViewContext {
+                now_ms: 1_800_000_000_001,
+                current_user_id: None,
+                sections_loaded: true,
+                can_manage_workspace: true,
+                can_prefer: true,
+                presence_entries: &[],
+            },
+        );
+        assert!(view.team.pinned[0].rows[0].children.is_empty());
+        assert_eq!(view.team.focus[0].id, "child");
+        assert_eq!(view.team.settled[0].id, "done");
     }
 
     #[test]

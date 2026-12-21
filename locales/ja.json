@@ -7576,7 +7576,7 @@
   "chat.mobileHome.status.moveUp": "上へ移動",
   "chat.mobileHome.status.moveDown": "下へ移動",
   "chat.mobileHome.filters.view.byStatus": "グループ: ステータス",
-  "chat.mobileHome.status.deleteSectionDescription": "「{{name}}」を削除しますか？含まれる会話はピン留めされたまま、「ピン留め」に移動します。",
+  "chat.mobileHome.status.deleteSectionDescription": "「{{name}}」を削除しますか？含まれる会話は「フォーカス」に戻ります。",
   "settings.account.cliAuth.signInGroup": "サインイン時に自動作成",
   "settings.account.cliAuth.signInGroupHelper": "コンピューターのサインイン時に {{count}} 個の Token が自動作成されました",
   "settings.account.cliAuth.signInGroupHelper_one": "コンピューターのサインイン時に {{count}} 個の Token が自動作成されました",

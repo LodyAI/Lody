@@ -7577,7 +7577,7 @@
   "chat.mobileHome.status.moveUp": "Subir",
   "chat.mobileHome.status.moveDown": "Bajar",
   "chat.mobileHome.filters.view.byStatus": "Agrupar: Estado",
-  "chat.mobileHome.status.deleteSectionDescription": "¿Eliminar “{{name}}”? Sus conversaciones seguirán fijadas y se moverán a Fijadas.",
+  "chat.mobileHome.status.deleteSectionDescription": "¿Eliminar “{{name}}”? Sus conversaciones vuelven a Enfoque.",
   "settings.account.cliAuth.signInGroup": "Creados al iniciar sesión",
   "settings.account.cliAuth.signInGroupHelper": "{{count}} tokens creados automáticamente cuando los equipos iniciaron sesión",
   "settings.account.cliAuth.signInGroupHelper_one": "{{count}} token creado automáticamente cuando un equipo inició sesión",

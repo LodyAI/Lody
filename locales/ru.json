@@ -7562,7 +7562,7 @@
   "chat.mobileHome.status.moveUp": "Переместить вверх",
   "chat.mobileHome.status.moveDown": "Переместить вниз",
   "chat.mobileHome.filters.view.byStatus": "Группировка: Статус",
-  "chat.mobileHome.status.deleteSectionDescription": "Удалить «{{name}}»? Его диалоги останутся закреплёнными и переместятся в «Закреплённые».",
+  "chat.mobileHome.status.deleteSectionDescription": "Удалить «{{name}}»? Диалоги вернутся в раздел «Фокус».",
   "settings.account.cliAuth.signInGroup": "Созданы при входе",
   "settings.account.cliAuth.signInGroupHelper": "Автоматически создано токенов при входе с компьютеров: {{count}}",
   "settings.account.cliAuth.signInGroupHelper_one": "{{count}} токен создан автоматически при входе с компьютера",

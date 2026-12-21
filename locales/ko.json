@@ -7576,7 +7576,7 @@
   "chat.mobileHome.status.moveUp": "위로 이동",
   "chat.mobileHome.status.moveDown": "아래로 이동",
   "chat.mobileHome.filters.view.byStatus": "그룹: 상태별",
-  "chat.mobileHome.status.deleteSectionDescription": "“{{name}}” 섹션을 삭제할까요? 포함된 대화는 고정이 유지된 채 ‘고정됨’으로 이동합니다.",
+  "chat.mobileHome.status.deleteSectionDescription": "“{{name}}” 섹션을 삭제할까요? 포함된 대화는 ‘집중’으로 돌아갑니다.",
   "settings.account.cliAuth.signInGroup": "로그인 시 생성됨",
   "settings.account.cliAuth.signInGroupHelper": "컴퓨터에서 로그인할 때 자동으로 생성된 Token {{count}}개",
   "settings.account.cliAuth.signInGroupHelper_one": "컴퓨터에서 로그인할 때 자동으로 생성된 Token {{count}}개",
