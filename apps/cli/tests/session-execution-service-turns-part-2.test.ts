@@ -1347,7 +1347,7 @@ describe('SessionExecutionService', () => {
       true,
       // Goal actions: this runtime advertises no goal extension.
       undefined,
-      { signal: expect.any(AbortSignal) }
+      { signal: expect.any(AbortSignal), beforeWrite: expect.any(Function) }
     );
     expect(result).toEqual(
       expect.objectContaining({
@@ -1507,7 +1507,11 @@ describe('SessionExecutionService', () => {
         expectedSourceVersion?: () => string | undefined;
         getAcpCapabilities?: () => Promise<AcpCapabilityCacheEntry | undefined>;
         probeConfigOptions?: () => AcpConfigOptionSummary[] | undefined;
+        probeModels?: () => AcpCapabilityCacheEntry['models'];
+        probeModes?: () => AcpCapabilityCacheEntry['modes'];
         probeAuthMethods?: () => Array<{ type: 'agent'; id: string; name: string }> | undefined;
+        waitForProbe?: () => Promise<void>;
+        onProbeStart?: () => void;
       } = {}
     ) => {
       const flock = new InMemoryMachineFlock();
@@ -1529,6 +1533,15 @@ describe('SessionExecutionService', () => {
       let writes = 0;
       let probeCommands: Array<{ name: string }> | undefined = [{ name: 'review' }];
       let onWrite: (() => void) | undefined;
+      const updateAcpAuthMethods = vi.fn(
+        async (
+          _machineId: MachineId,
+          configId: AgentConfigId,
+          methods: NonNullable<AcpCapabilityCacheEntry['authMethods']>
+        ) => {
+          await machine.updateAcpAuthMethods(configId, methods);
+        }
+      );
       const deps = createBaseDeps({
         workspaceDocument: {
           repo: {
@@ -1550,14 +1563,17 @@ describe('SessionExecutionService', () => {
             onWrite = undefined;
             return result;
           },
+          updateAcpAuthMethods,
           getAgentConfigForMachineLaunch: vi.fn(async () => launchConfig),
         } as unknown as LoroDocumentManager,
         fetchAcpCapabilities: async () => {
           probes += 1;
+          options.onProbeStart?.();
+          await options.waitForProbe?.();
           const authMethods = options.probeAuthMethods?.();
           return {
-            modes: [{ id: 'default', name: 'Default' }],
-            models: [{ modelId: 'model-a', name: 'Model A' }],
+            modes: options.probeModes?.() ?? [{ id: 'default', name: 'Default' }],
+            models: options.probeModels?.() ?? [{ modelId: 'model-a', name: 'Model A' }],
             configOptions: options.probeConfigOptions?.(),
             availableCommands: probeCommands,
             sessionFork: false,
@@ -1603,6 +1619,7 @@ describe('SessionExecutionService', () => {
           }),
         flock,
         probes: () => probes,
+        updateAcpAuthMethods,
         editEnv: (env: Record<string, string>) => {
           launchConfig = { ...launchConfig, env };
         },
@@ -1943,6 +1960,260 @@ describe('SessionExecutionService', () => {
         // The forced failure invalidated the fingerprint, so the ordinary call
         // probed instead of answering from the old entry.
         expect(harness.probes()).toBe(3);
+      }));
+
+    it('accepts a legitimate minimal empty catalog after a degraded refresh once launch inputs change', () =>
+      withClock(async () => {
+        let mode: 'healthy' | 'degraded' | 'minimal' = 'healthy';
+        const healthyOptions: AcpConfigOptionSummary[] = [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'model-a',
+            options: [{ value: 'model-a', name: 'Model A' }],
+          },
+        ];
+        const harness = createHarness({
+          probeModels: () =>
+            mode === 'healthy' ? [{ modelId: 'model-a', name: 'Model A' }] : [],
+          probeModes: () => (mode === 'healthy' ? [{ id: 'default', name: 'Default' }] : []),
+          probeConfigOptions: () =>
+            mode === 'healthy'
+              ? healthyOptions
+              : mode === 'degraded'
+                ? [
+                    {
+                      id: 'model',
+                      name: 'Model',
+                      category: 'model',
+                      type: 'select',
+                      currentValue: 'model-a',
+                      options: [],
+                    },
+                  ]
+                : undefined,
+        });
+        await harness.service.refreshMachineAcpCapabilities(request);
+        const healthy = harness.storedEntry();
+
+        mode = 'degraded';
+        const degraded = await harness.service.refreshMachineAcpCapabilities({
+          ...request,
+          force: true,
+        });
+        expect(degraded.success).toBe(false);
+        expect(harness.storedEntry()).toEqual(healthy);
+
+        // A real env change is a different launch identity even though the
+        // source version and stored config shape stay the same.
+        mode = 'minimal';
+        harness.editEnv({ OPENCODE_API_KEY: `${secretToken}-minimal` });
+        const accepted = await harness.service.refreshMachineAcpCapabilities({
+          ...request,
+          force: true,
+        });
+        expect(accepted.success).toBe(true);
+        expect(harness.storedEntry()).toEqual(
+          expect.objectContaining({
+            sourceVersion,
+            modes: [],
+            models: [],
+            configOptions: undefined,
+          })
+        );
+      }));
+
+    it('accepts a provider edit invalidation after restart without a remembered fingerprint', () =>
+      withClock(async () => {
+        const original = createHarness();
+        await original.service.refreshMachineAcpCapabilities(request);
+        const restarted = createHarness({
+          probeModels: () => [],
+          probeModes: () => [],
+        });
+        for (const [key, row] of original.flock.rows) restarted.flock.rows.set(key, row);
+
+        // A daemon restart has no in-memory launch fingerprint; the config
+        // edit invalidation makes the next source switch a legitimate update.
+        restarted.service.noteProviderLaunchConfigChanged(capabilityConfigId);
+        const result = await restarted.service.refreshMachineAcpCapabilities({
+          ...request,
+          force: true,
+        });
+        expect(result.success).toBe(true);
+        expect(restarted.storedEntry()).toEqual(
+          expect.objectContaining({ sourceVersion, modes: [], models: [] })
+        );
+      }));
+
+    it('rejects a refresh whose Provider changed while its probe was running', () =>
+      withClock(async () => {
+        const probeStarted = createDeferred<void>();
+        const releaseProbe = createDeferred<void>();
+        const harness = createHarness({
+          waitForProbe: () => {
+            probeStarted.resolve();
+            return releaseProbe.promise;
+          },
+          probeAuthMethods: () => [{ type: 'agent', id: 'oauth', name: 'OAuth' }],
+          probeConfigOptions: () => [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'model-a',
+              options: [],
+            },
+          ],
+        });
+        const pending = harness.service.refreshMachineAcpCapabilities({
+          ...request,
+          force: true,
+        });
+        await probeStarted.promise;
+        harness.editEnv({ OPENCODE_API_KEY: `${secretToken}-changed-mid-probe` });
+        releaseProbe.resolve();
+
+        const result = await pending;
+        expect(result).toEqual(
+          expect.objectContaining({
+            success: false,
+            error: expect.stringContaining('Provider changed during verification'),
+          })
+        );
+        expect(harness.storedEntry()).toBeUndefined();
+        expect(harness.updateAcpAuthMethods).not.toHaveBeenCalled();
+      }));
+
+    it('does not record auth-required methods after the launch identity changed', () =>
+      withClock(async () => {
+        const probeStarted = createDeferred<void>();
+        const releaseProbe = createDeferred<void>();
+        const harness = createHarness({
+          waitForProbe: async () => {
+            probeStarted.resolve();
+            await releaseProbe.promise;
+            throw new AcpAuthenticationRequiredError([{ type: 'terminal', args: ['--login'] }]);
+          },
+        });
+        const pending = harness.service.refreshMachineAcpCapabilities({
+          ...request,
+          force: true,
+        });
+        await probeStarted.promise;
+        harness.editEnv({ OPENCODE_API_KEY: `${secretToken}-changed-auth` });
+        releaseProbe.resolve();
+
+        const result = await pending;
+        expect(result).toEqual(
+          expect.objectContaining({
+            success: false,
+            authRequired: true,
+          })
+        );
+        expect(harness.updateAcpAuthMethods).not.toHaveBeenCalled();
+      }));
+
+    it('does not let an older request overwrite a newer launch result after a slow cache read', () =>
+      withClock(async () => {
+        const flock = new InMemoryMachineFlock();
+        const machine = new MachineDocument(
+          {
+            openFlockDoc: vi.fn(async () => ({ flock, syncOnce: vi.fn(async () => undefined) })),
+            flush: vi.fn(async () => undefined),
+          } as unknown as LoroRepo,
+          'workspace-1' as WorkspaceId,
+          'machine-1' as MachineId,
+          () => {}
+        );
+        let launchConfig = createLaunchConfig({
+          cliType: 'registry',
+          agentType: 'opencode',
+          env: { OPENCODE_API_KEY: `${secretToken}-old` },
+        });
+        const cacheReadStarted = createDeferred<void>();
+        const releaseCacheRead = createDeferred<void>();
+        let firstRead = true;
+        let probes = 0;
+        const deps = createBaseDeps({
+          workspaceDocument: {
+            repo: {
+              upsertDocMeta: vi.fn(async () => {}),
+              getDocMeta: vi.fn(async () => undefined),
+            },
+            getOrCreateSessionDoc: vi.fn(),
+            getAcpCapabilities: async () => {
+              const snapshot = await machine.getAcpCapabilities(capabilityConfigId);
+              if (firstRead) {
+                firstRead = false;
+                cacheReadStarted.resolve();
+                await releaseCacheRead.promise;
+              }
+              return snapshot;
+            },
+            updateAcpCapabilities: async (
+              _machineId: MachineId,
+              ...rest: Parameters<MachineDocument['updateAcpCapabilities']>
+            ) => await machine.updateAcpCapabilities(...rest),
+            getAgentConfigForMachineLaunch: vi.fn(async () => launchConfig),
+          } as unknown as LoroDocumentManager,
+          fetchAcpCapabilities: async (_cli, _agent, env) => {
+            probes += 1;
+            const modelId =
+              env?.OPENCODE_API_KEY === `${secretToken}-new` ? 'model-new' : 'model-old';
+            return {
+              modes: [],
+              models: [{ modelId, name: modelId }],
+              configOptions: [
+                {
+                  id: 'model',
+                  name: 'Model',
+                  category: 'model',
+                  type: 'select',
+                  currentValue: modelId,
+                  options: [{ value: modelId, name: modelId }],
+                },
+              ],
+              sessionFork: false,
+              acknowledgedSteer: true,
+              capabilitySourceVersion: sourceVersion,
+            };
+          },
+          resolveAcpCapabilitySourceVersion: async () => sourceVersion,
+        });
+        const service = new SessionExecutionService(deps);
+        const oldRefresh = service.refreshMachineAcpCapabilities(request);
+        await cacheReadStarted.promise;
+
+        launchConfig = {
+          ...launchConfig,
+          env: { OPENCODE_API_KEY: `${secretToken}-new` },
+        };
+        const newer = await service.refreshMachineAcpCapabilities({ ...request, force: true });
+        expect(newer.success).toBe(true);
+        expect(await machine.getAcpCapabilities(capabilityConfigId)).toEqual(
+          expect.objectContaining({
+            models: [expect.objectContaining({ modelId: 'model-new' })],
+          })
+        );
+
+        releaseCacheRead.resolve();
+        const older = await oldRefresh;
+        expect(older).toEqual(
+          expect.objectContaining({
+            success: false,
+            error: expect.stringContaining('Provider changed during verification'),
+          })
+        );
+        expect(await machine.getAcpCapabilities(capabilityConfigId)).toEqual(
+          expect.objectContaining({
+            models: [expect.objectContaining({ modelId: 'model-new' })],
+          })
+        );
+        expect(probes).toBe(2);
       }));
 
     it('ignores a created-session capability update whose Provider launch changed', () =>

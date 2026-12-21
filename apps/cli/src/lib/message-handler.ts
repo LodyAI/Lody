@@ -9302,11 +9302,37 @@ export class MessageHandler {
   }
 
   /** The one place that changes this machine's Agents, whichever route a request took. */
-  private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
+  private async controlMachineAgents(
+    operation: AgentConfigControlOperation
+  ): Promise<AgentConfigControlResult> {
     const store = getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId);
     if (!store) throw new Error('This machine does not own its Agents in this workspace');
     const outcome = store.control(operation);
-    if (outcome.ok && operation.action !== 'list') void this.providerSetupManager.kick();
+    if (outcome.ok && operation.action !== 'list') {
+      const configId =
+        'id' in outcome &&
+        typeof outcome.id === 'string' &&
+        (operation.action === 'save' ||
+          operation.action === 'delete' ||
+          operation.action === 'review')
+          ? (outcome.id as AgentConfigId)
+          : undefined;
+      if (configId) {
+        // A Provider edit revokes its previous capability verification and
+        // invalidates the memory-only launch identity even after a daemon restart.
+        this.executionService?.noteProviderLaunchConfigChanged?.(configId);
+        if (typeof this.workspaceDocument.clearAcpCapabilities === 'function') {
+          await this.workspaceDocument
+            .clearAcpCapabilities(this.machineId, configId)
+            .catch((error: unknown) => {
+              this.logger.warn(
+                `[machine-agent-config] Could not clear stale ACP capabilities for ${configId}: ${error instanceof Error ? error.message : String(error)}`
+              );
+            });
+        }
+      }
+      void this.providerSetupManager.kick();
+    }
     return outcome;
   }
 
@@ -10037,7 +10063,7 @@ export class MessageHandler {
         return {
           type: 'machine/agent-config',
           action: 'operation',
-          outcome: this.controlMachineAgents(request.params),
+          outcome: await this.controlMachineAgents(request.params),
         };
       case 'machine/status':
         return this.executionService.getMachineStatus({

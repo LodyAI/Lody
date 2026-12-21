@@ -67,7 +67,8 @@ fn model_options_keep_independent_content_addressed_shapes_across_probes() {
         0,
         json!({
             "id": "model", "name": "Model", "category": "model", "type": "select",
-            "currentValue": "alpha", "options": []
+            "currentValue": "alpha",
+            "options": [{"value": "alpha", "name": "Alpha"}]
         }),
     );
 

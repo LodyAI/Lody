@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import { getAcpCapabilityDegradationReason } from '@lody/shared';
 import type {
   AgentConfigId,
   BuiltinRuntimeOverrides,
@@ -96,6 +97,19 @@ export function useRefreshMachineAcpCapabilities() {
             ? response.error
             : t('agents.acpCapabilities.refreshError', 'Refresh failed');
         throw new Error(errorMessage);
+      }
+      if (
+        !response.authRequired &&
+        getAcpCapabilityDegradationReason(response.capability, {
+          runtimeOverrides: args.runtimeOverrides,
+        }) !== undefined
+      ) {
+        throw new Error(
+          t(
+            'settings.agent.dialog.emptyModelCatalog',
+            'Provider responded but reported no usable models — try verifying again.'
+          )
+        );
       }
       // Apply the freshly returned capability immediately; already-joined live
       // rooms receive Machine Flock updates directly, while unjoined callers

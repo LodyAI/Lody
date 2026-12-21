@@ -1652,9 +1652,9 @@ function resolveInitialTestedCustomKey(
   if (config.cliType !== 'custom' || !config.customAcp) return null;
   const entry = machine.acpCapabilities?.[getAcpCapabilityCacheKey(config.id)];
   if (!isAcpCapabilityCacheEntryCurrent(entry)) return null;
-  const testedVersion = mode.edit
-    ? PUBLISHED_CUSTOM_SOURCE_VERSION
-    : `custom:${serializeCustomAcpLaunchSpec(config.customAcp)}`;
+  // The projected `custom:` source hides the command and cannot prove which
+  // custom launch the cached entry describes; only an exact source match does.
+  const testedVersion = `custom:${serializeCustomAcpLaunchSpec(config.customAcp)}`;
   if (entry.sourceVersion !== testedVersion) return null;
   // A degraded persisted entry (e.g. an empty model catalog) never proves a
   // working provider — the config needs a fresh test instead of inheriting the

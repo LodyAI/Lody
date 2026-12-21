@@ -370,6 +370,87 @@ describe('MachineDocument ACP capabilities', () => {
     expect(newSource.kind).toBe('accepted');
   });
 
+  it('does not log launch source details when rejecting a degraded write', async () => {
+    const flock = new FakeMachineFlock();
+    const warn = vi.fn();
+    const document = new MachineDocument(
+      {
+        openFlockDoc: async () => ({ flock, syncOnce: async () => undefined }),
+        flush: async () => {},
+      } as unknown as LoroRepo,
+      'workspace-1' as WorkspaceId,
+      'machine-1' as MachineId,
+      undefined,
+      { warn } as never
+    );
+    const configId = 'config-1' as AgentConfigId;
+    const secret = 'synthetic-secret-launch-token';
+    const sourceVersion = `custom:{"command":"agent","args":["--token=${secret}"]}`;
+    const healthy = await document.updateAcpCapabilities(
+      configId,
+      'custom',
+      'custom-agent',
+      [],
+      [{ modelId: 'model-a', name: 'Model A' }],
+      undefined,
+      undefined,
+      false,
+      sourceVersion,
+      undefined,
+      false,
+      undefined
+    );
+    expect(healthy.kind).toBe('accepted');
+
+    const rejected = await document.updateAcpCapabilities(
+      configId,
+      'custom',
+      'custom-agent',
+      [],
+      [],
+      undefined,
+      undefined,
+      false,
+      sourceVersion,
+      undefined,
+      false,
+      undefined
+    );
+    expect(rejected.kind).toBe('rejected');
+    expect(warn).toHaveBeenCalledOnce();
+    const logged = JSON.stringify(warn.mock.calls[0]);
+    expect(logged).not.toContain(secret);
+    expect(logged).not.toContain('sourceVersion');
+  });
+
+  it('clears capability and per-model rows for a changed provider only', async () => {
+    const flock = new FakeMachineFlock();
+    const document = new MachineDocument(
+      {
+        openFlockDoc: async () => ({ flock, syncOnce: async () => undefined }),
+        flush: async () => {},
+      } as unknown as LoroRepo,
+      'workspace-1' as WorkspaceId,
+      'machine-1' as MachineId
+    );
+    const configId = 'config-1' as AgentConfigId;
+    const otherId = 'config-other' as AgentConfigId;
+    flock.set(machineFlockKeys.acpCapability(configId), { models: [] });
+    flock.set(machineFlockKeys.acpModelCapability(configId), { models: [] });
+    flock.set(machineFlockKeys.acpModelConfigOptions(configId, 'model-a'), { configOptions: [] });
+    flock.set(machineFlockKeys.acpModelConfigOptionsShape(configId, 'shape-a'), {
+      configOptions: [],
+    });
+    flock.set(machineFlockKeys.acpCapability(otherId), { models: [] });
+
+    await document.clearAcpCapabilities(configId);
+
+    expect([...flock.rows.values()].map((row) => row.key)).toEqual([
+      machineFlockKeys.acpCapability(otherId),
+    ]);
+    expect(flock.commits).toBeGreaterThan(0);
+  });
+
   it('preserves a model’s prior options when a per-model observation is degraded', async () => {
     const flock = new FakeMachineFlock();
     const document = new MachineDocument(

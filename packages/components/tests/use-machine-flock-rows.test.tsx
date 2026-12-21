@@ -436,12 +436,101 @@ describe('useMachineFlockRows', () => {
     await flushMicrotasks();
     expect(lastValue()).toEqual(healthy);
 
+    // Same-source relative emptiness (no empty core select) is also protected.
+    const relativeEmpty: AcpCapabilityCacheEntry = {
+      ...healthy,
+      models: [],
+      configOptions: undefined,
+      fetchedAt: 30,
+    };
+    act(() => {
+      applyRefreshedCapability(runtime, machineId, { configId, value: relativeEmpty });
+    });
+    await flushMicrotasks();
+    expect(lastValue()).toEqual(healthy);
+    act(() => {
+      changes.emit([{ key: rowKey, value: relativeEmpty }]);
+    });
+    await flushMicrotasks();
+    expect(lastValue()).toEqual(healthy);
+
     // An explicit deletion is still honored and does not resurrect an overlay.
     act(() => {
       changes.emit([{ key: rowKey, value: undefined }]);
     });
     await flushMicrotasks();
     expect(lastValue()).toBeUndefined();
+  });
+
+  it('lets a newer cross-source degraded row replace the old source instead of keeping it authoritative', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const store = createStore();
+    const workspaceId = 'workspace-capability-source-switch' as WorkspaceId;
+    const workspaceSlug = 'workspace-capability-source-switch';
+    const machineId = 'machine-capability-source-switch' as MachineId;
+    const configId = 'config-capability-source-switch' as AgentConfigId;
+    const oldSource: AcpCapabilityCacheEntry = {
+      cliType: 'registry',
+      agentType: 'opencode',
+      cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+      provenance: 'runtime',
+      sourceVersion: 'opencode@1',
+      modes: [],
+      models: [{ modelId: 'model-a', name: 'Model A' }],
+      fetchedAt: 10,
+    };
+    const newSourceDegraded: AcpCapabilityCacheEntry = {
+      ...oldSource,
+      sourceVersion: 'opencode@2',
+      models: [],
+      fetchedAt: 20,
+    };
+    const changes = flockChanges();
+    const handle = {
+      flock: {
+        scan: vi.fn(() => []),
+        subscribe: changes.subscribe,
+      },
+      syncOnce: vi.fn(async () => ({ ok: true, transports: [] })),
+      joinRoom: vi.fn(),
+    };
+    const runtime = {
+      workspaceId,
+      workspaceSlug,
+      repo: { openFlockDoc: vi.fn(async () => handle) },
+    } as unknown as WorkspaceRuntime;
+    store.set(runtimeAtom, runtime);
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(currentWorkspaceSlugAtom, workspaceSlug);
+    const updates: MachineFlockRowMap[] = [];
+    render(
+      createElement(
+        Provider,
+        { store },
+        createElement(RowsProbe, {
+          machineId,
+          remoteMachineIds: [],
+          families: ['acpCapability'],
+          onRows: (rows) => updates.push(rows),
+        })
+      )
+    );
+    await flushMicrotasks();
+    const rowKey = machineFlockKeys.acpCapability(configId);
+    const rowId = serializeMachineFlockKey(rowKey);
+    const lastValue = () => updates.at(-1)?.[rowId]?.value;
+
+    act(() => {
+      changes.emit([{ key: rowKey, value: oldSource }]);
+    });
+    await flushMicrotasks();
+    expect(lastValue()).toEqual(oldSource);
+
+    act(() => {
+      changes.emit([{ key: rowKey, value: newSourceDegraded }]);
+    });
+    await flushMicrotasks();
+    expect(lastValue()).toEqual(newSourceDegraded);
   });
 
   it('surfaces refreshedCapability immediately before a slow remote syncOnce settles', async () => {

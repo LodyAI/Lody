@@ -1,6 +1,7 @@
 import { atom } from 'jotai';
 import {
   applyMachineFlockRowEvents,
+  assessAcpCapabilityOverwrite,
   getAcpCapabilityDegradationReason,
   type AcpCapabilityCacheEntry,
   type MachineFlockEvent,
@@ -33,8 +34,9 @@ const readRowFetchedAt = (row: MachineFlockRow | undefined): number | undefined 
 
 /**
  * Chooses whether an incoming `acpCapability` row may replace an in-memory one.
- * A degraded row never hides a healthy catalog; a healthy row heals a degraded
- * one; otherwise the fresher fetchedAt wins.
+ * Same-source relative degradation never hides a healthy catalog; cross-source
+ * rows compete by freshness instead of letting the old source stay
+ * authoritative; within the same source the fresher fetchedAt wins.
  */
 export function shouldPreferIncomingAcpCapabilityRow(
   currentRow: MachineFlockRow,
@@ -45,8 +47,19 @@ export function shouldPreferIncomingAcpCapabilityRow(
     getAcpCapabilityDegradationReason(currentRow.value) !== undefined;
   const incomingDegraded =
     getAcpCapabilityDegradationReason(incomingRow.value) !== undefined;
-  if (!currentDegraded && incomingDegraded) return false;
-  if (currentDegraded && !incomingDegraded) return true;
+  const sameSource =
+    currentRow.value.cliType === incomingRow.value.cliType &&
+    currentRow.value.agentType === incomingRow.value.agentType &&
+    currentRow.value.sourceVersion === incomingRow.value.sourceVersion;
+  if (sameSource) {
+    const overwrite = assessAcpCapabilityOverwrite({
+      existing: currentRow.value,
+      incoming: incomingRow.value,
+    });
+    if (!overwrite.accepted) return false;
+    if (!currentDegraded && incomingDegraded) return false;
+    if (currentDegraded && !incomingDegraded) return true;
+  }
   const currentFetchedAt = readRowFetchedAt(currentRow);
   const incomingFetchedAt = readRowFetchedAt(incomingRow);
   if (

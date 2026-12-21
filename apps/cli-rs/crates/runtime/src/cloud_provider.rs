@@ -86,30 +86,38 @@ impl DaemonRuntime {
         on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
         cfg: AgentConfigRecord,
         saved: Option<AgentConfigRecord>,
+        saved_from_provider_config: bool,
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
         let mut outcome = self.deps.artifacts.probe_acp_capabilities(
             &cfg,
             request.read_model_options,
             on_progress,
         )?;
-        if let Some(saved) = saved
-            && self
+        if let Some(saved) = saved {
+            let data_plane = self
                 .data_plane
                 .as_ref()
-                .ok_or_else(|| PortError::capability_unavailable("provider"))?
-                .read_provider_config(
+                .ok_or_else(|| PortError::capability_unavailable("provider"))?;
+            let current = if saved_from_provider_config {
+                data_plane.read_provider_config(
                     &request.workspace_id,
                     &self.deps.machine_id.0,
                     &request.config_id,
                 )?
-                .map(|v| parse_agent_config_record(&request.config_id, &v))
-                .as_ref()
-                != Some(&saved)
-        {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "Provider changed during verification",
-            ));
+            } else {
+                data_plane.read_agent_config(
+                    &request.workspace_id,
+                    &self.deps.machine_id.0,
+                    &request.config_id,
+                )?
+            }
+            .map(|v| parse_agent_config_record(&request.config_id, &v));
+            if current.as_ref() != Some(&saved) {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "Provider changed during verification",
+                ));
+            }
         }
         let launch_fingerprint = acp_launch_input_fingerprint(&cfg);
         let fingerprint_key = (request.workspace_id.clone(), request.config_id.clone());
@@ -166,6 +174,17 @@ impl DaemonRuntime {
                         outcome.error = Some(format!(
                             "Provider returned an empty or degraded capability catalog ({reason}). The previous capabilities were kept."
                         ));
+                        if !outcome.auth_methods.is_empty() {
+                            let methods =
+                                Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
+                            dp.write_acp_auth_methods(
+                                &request.workspace_id,
+                                &self.deps.machine_id.0,
+                                &request.config_id,
+                                &methods,
+                            )
+                            .log_warn_if_err("runtime.write_acp_auth_methods");
+                        }
                     }
                     Err(err) => {
                         lody_telemetry::tracing::warn!(
@@ -293,7 +312,7 @@ impl DaemonRuntime {
                     read_model_options: p["readModelOptions"] == true,
                 };
                 let mut result = json!({"type":"machine/acp-capabilities-refresh_response","machineId":mid,"configId":id,"cliType":"builtin","agentType":cfg.agent_type,"success":false});
-                match self.probe_config(&req, binary, cfg, Some(saved)) {
+                match self.probe_config(&req, binary, cfg, Some(saved), true) {
                     Ok(out) => {
                         result["success"] = json!(out.success);
                         result["authRequired"] = json!(out.auth_required);
@@ -396,7 +415,7 @@ impl DaemonRuntime {
                         read_model_options: false,
                     };
                     out.capabilities_refreshed = Some(false);
-                    match self.probe_config(&refresh, &|_| {}, cfg, Some(saved)) {
+                    match self.probe_config(&refresh, &|_| {}, cfg, Some(saved), true) {
                         Ok(probe) => {
                             out.auth_required = Some(probe.auth_required);
                             out.auth_methods = Some(probe.auth_methods);

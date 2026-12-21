@@ -4843,6 +4843,24 @@ export class LoroDocumentManager {
     await this.machineFlockSync.markDirtyAndWait(machineId, awaitSync);
   }
 
+  async clearAcpCapabilities(
+    machineId: MachineId,
+    configId: AgentConfigId,
+    options?: { readonly awaitSync?: { readonly reason: string; readonly timeoutMs: number } }
+  ): Promise<void> {
+    if (!this.machine) {
+      this.machine = this.createMachineDocument(machineId);
+      await this.machine.init();
+    }
+    const awaitSync = options?.awaitSync;
+    const changed = await this.machine.clearAcpCapabilities(
+      configId,
+      awaitSync ? { sync: 'none' } : undefined
+    );
+    if (!changed || !awaitSync) return;
+    await this.machineFlockSync.markDirtyAndWait(machineId, awaitSync);
+  }
+
   async updateAcpCapabilities(
     machineId: MachineId,
     configId: AgentConfigId,
@@ -4885,13 +4903,14 @@ export class LoroDocumentManager {
   async updateAcpAuthMethods(
     machineId: MachineId,
     configId: AgentConfigId,
-    authMethods: NonNullable<AcpCapabilityCacheEntry['authMethods']>
+    authMethods: NonNullable<AcpCapabilityCacheEntry['authMethods']>,
+    options?: AcpCapabilityWriteOptions
   ): Promise<void> {
     if (!this.machine) {
       this.machine = this.createMachineDocument(machineId);
       await this.machine.init();
     }
-    await this.machine.updateAcpAuthMethods(configId, authMethods);
+    await this.machine.updateAcpAuthMethods(configId, authMethods, options);
   }
 
   async recordObservedAcpModelConfigOptions(
@@ -7283,6 +7302,8 @@ export type AcpCapabilityWriteResult =
 
 export type AcpCapabilityWriteOptions = {
   signal?: AbortSignal;
+  /** Final commit fence; throwing aborts before any row is written. */
+  beforeWrite?: () => Promise<void> | void;
   sessionTitle?: boolean;
   rateLimits?: LodyRateLimitsCapability;
   /** Runtime overrides of the launch that produced this entry, when known. */
@@ -7457,6 +7478,37 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     });
   }
 
+  async clearAcpCapabilities(
+    configId: AgentConfigId,
+    options?: { readonly sync?: 'background' | 'none' }
+  ): Promise<boolean> {
+    const handle = await this.openMachineFlockDoc();
+    const families = new Set([
+      'acpCapability',
+      'acpModelCapability',
+      'acpModelConfigOptions',
+      'acpModelConfigOptionsShape',
+    ]);
+    const nowMs = getServerNow();
+    let changed = false;
+    for (const row of handle.flock.scan()) {
+      if (!families.has(String(row.key[0])) || row.key[1] !== configId) continue;
+      handle.flock.delete(row.key, nowMs);
+      changed = true;
+    }
+    if (!changed) return false;
+    handle.flock.commit();
+    await this.repo.flush();
+    if (options?.sync !== 'none') {
+      if (this.markMachineFlockDirty) {
+        this.markMachineFlockDirty('acp-capability-clear');
+      } else {
+        await handle.syncOnce().catch(() => undefined);
+      }
+    }
+    return true;
+  }
+
   async updateAcpCapabilities(
     configId: AgentConfigId,
     cliType: AgentConfigCliType,
@@ -7508,6 +7560,10 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     };
     const handle = await this.openAgentRows();
     options.signal?.throwIfAborted();
+    // The final commit fence may await a config read; run it before taking the
+    // row snapshot so no concurrent writer can slip between check and write.
+    await options.beforeWrite?.();
+    options.signal?.throwIfAborted();
     const capabilityKey = getAcpCapabilityCacheKey(configId);
     // Reads the stored row alone, without per-model controls, so the
     // comparison below sees exactly what was written.
@@ -7541,7 +7597,6 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
           configId,
           cliType,
           agentType,
-          sourceVersion,
           reason: overwrite.reason,
           retainedFetchedAt: existing?.fetchedAt,
         }
@@ -7628,9 +7683,12 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
    */
   async updateAcpAuthMethods(
     configId: AgentConfigId,
-    authMethods: NonNullable<AcpCapabilityCacheEntry['authMethods']>
+    authMethods: NonNullable<AcpCapabilityCacheEntry['authMethods']>,
+    options?: AcpCapabilityWriteOptions
   ): Promise<void> {
     const handle = await this.openAgentRows();
+    await options?.beforeWrite?.();
+    options?.signal?.throwIfAborted();
     const key = getAcpCapabilityCacheKey(configId);
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })

@@ -1043,6 +1043,105 @@ describe('startup network behavior', () => {
     await runtime2.dispose();
   });
 
+  it('does not treat a degraded success response as a settled startup ACP refresh', async () => {
+    const workspaceId = 'ws-startup-acp-degraded-success';
+    const machineId = 'machine-startup-acp-degraded-success' as MachineId;
+    const configId = 'config-degraded-success' as AgentConfigId;
+    const agentConfig: AgentConfigMeta = {
+      id: configId,
+      machineId,
+      name: 'OpenCode',
+      cliType: 'registry',
+      agentType: 'opencode',
+      env: {},
+      prompt: '',
+    };
+    const degradedCapability = {
+      cliType: 'registry' as const,
+      agentType: 'opencode',
+      cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+      provenance: 'runtime' as const,
+      sourceVersion: 'opencode@1.0.0',
+      modes: [],
+      models: [],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select' as const,
+          currentValue: 'model-a',
+          options: [],
+        },
+      ],
+      fetchedAt: 20,
+    };
+    mocks.setListDocImpl(async () => [
+      { docId: `machine-${machineId}`, meta: { id: machineId }, exists: true },
+    ]);
+    mocks.setOpenFlockDocImpl(async () => ({
+      flock: {
+        scan: vi.fn(() => [{ key: machineFlockKeys.agentConfig(configId), value: agentConfig }]),
+        subscribe: vi.fn(() => vi.fn()),
+      },
+      syncOnce: vi.fn(async () => ({
+        ok: true,
+        transports: [{ transportId: 'cloud', ok: true, failures: [] }],
+      })),
+      joinRoom: vi.fn(),
+    }));
+    let attempts = 0;
+    mocks.setRpcRefreshImpl(async (options) => {
+      attempts += 1;
+      return {
+        type: 'machine/acp-capabilities-refresh_response',
+        machineId,
+        configId: options.configId,
+        cliType: 'registry',
+        agentType: 'opencode',
+        success: true,
+        capability: degradedCapability,
+      };
+    });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId,
+      apiBaseUrl: 'https://api.example.test',
+      token: 'auth-token',
+      getAuthorizedMachineIds: () => new Set([machineId]),
+    });
+    try {
+      mocks.emitPresenceSnapshot({
+        [`machine:${machineId}`]: {
+          kind: 'machine',
+          machineId,
+          updatedAt: Date.now() + 60_000,
+        },
+      });
+      publishPresenceState('synced');
+      mocks.runCooldown();
+      await flushPromises();
+      await vi.waitFor(() => expect(attempts).toBe(1));
+      expect(
+        warnSpy.mock.calls.filter(
+          (call) => call[0] === 'createWorkspaceRuntime: startup ACP capability refresh failed'
+        )
+      ).toHaveLength(1);
+
+      // A failed degraded pass is not recorded as settled; reconnect retries.
+      publishPresenceState('connecting');
+      publishPresenceState('synced');
+      mocks.runCooldown();
+      await flushPromises();
+      await vi.waitFor(() => expect(attempts).toBe(2));
+    } finally {
+      warnSpy.mockRestore();
+      await runtime.dispose();
+    }
+  });
+
   it('treats authRequired during startup ACP capability refresh as settled without warning or re-probing on reconnect', async () => {
     const workspaceId = 'ws-startup-acp-auth-required';
     const machineId = 'machine-startup-acp-auth-required' as MachineId;

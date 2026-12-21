@@ -423,11 +423,27 @@ describe('AgentConfigDialog', () => {
             ...machine.acpCapabilities![key]!,
             cliType: 'custom',
             agentType: 'custom-stored',
-            sourceVersion: 'custom:',
+            sourceVersion: `custom:${serializeCustomAcpLaunchSpec({ command: 'fixture-agent' })}`,
           },
         },
       };
     };
+
+    it('does not treat the projected custom: source as proving a custom command', async () => {
+      const machine = createMachine('Stored');
+      const key = getAcpCapabilityCacheKey(claudeConfigId);
+      machine.acpCapabilities = {
+        [key]: {
+          ...machine.acpCapabilities![key]!,
+          cliType: 'custom',
+          agentType: 'custom-stored',
+          sourceVersion: 'custom:',
+        },
+      };
+      await renderDialog({ kind: 'edit', config: customConfig }, machine);
+      expect(buttonNamed('Ready')).toBeUndefined();
+      expect(buttonNamed('Test command')).toBeDefined();
+    });
 
     it.each(['unfinished', 'finished'] as const)(
       'saves a correction made after testing a new builtin whose setup is %s',

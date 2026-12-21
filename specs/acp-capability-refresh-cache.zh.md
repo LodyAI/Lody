@@ -22,22 +22,34 @@ Translation: current
   builtin，它根本不依赖环境变量，而 token 或 endpoint 的变化却可能改变 Agent 声明的能力。
 - 该条目不是一次降级探测的结果。显式退化——选项数为零的 model、mode 或 permission select，
   或带静态目录的 builtin 回报 modes、models 与 configOptions 全空——绝不会覆盖已持久化的条目。
-  机器在持久化行的写入边界拒绝该写入，整条保留旧条目，返回 `success: false`，独立记录本次
-  声明的 `authMethods`，并使启动输入记录失效，让下一次非强制刷新重新探测，而不是从旧内存命中。
-  对于相同启动身份下的健康条目，完全为空的传入目录也会被拒绝；改变了 source 或启动输入身份时，
-  合法的新结果可以替换它，合法的缩减（模型变少、移除 effort/fast 控件、在其它选项健康时省略
-  model 选择器）照常接受。历史退化行仍可经 `getAcpCapabilityDegradationReason` 从已存行本身
-  派生为 `degraded`/stale，因此会在下次刷新时 miss 并自愈。同一个谓词也驱动 capability
-  authority：此类条目是 `degraded` 而非 `authoritative`，使验证流程（onboarding、provider
-  test、agent config 验证）不会把不可用的 provider 报告为已验证，同时让模型选择器回退到当前
-  已选模型；完全塌缩的 builtin 行则仅以 `provisional` 身份回退到静态选项用于展示，绝不作为
-  已验证 authority。
+  机器在持久化行的写入边界拒绝该写入，整条保留旧条目，返回 `success: false`，在同一请求代次与
+  启动身份约束下独立记录本次声明的 `authMethods`，并撤销缓存复用资格同时保留上次有效条目的
+  启动身份，让下一次非强制刷新重新探测，而不是从旧内存命中。对于相同启动身份下的健康条目，
+  完全为空的传入目录也会被拒绝；改变了 source 或启动输入身份时，合法的新结果可以替换它，合法的
+  缩减（模型变少、移除 effort/fast 控件、在其它选项健康时省略 model 选择器）照常接受。历史退化
+  行仍可经 `getAcpCapabilityDegradationReason` 从已存行本身派生为 `degraded`/stale，因此会在
+  下次刷新时 miss 并自愈。同一个谓词也驱动 capability authority：此类条目是 `degraded` 而非
+  `authoritative`，使验证流程（onboarding、provider test、agent config 验证）不会把不可用的
+  provider 报告为已验证，同时让模型选择器回退到当前已选模型；完全塌缩的 builtin 行则仅以
+  `provisional` 身份回退到静态选项用于展示，绝不作为已验证 authority。
 
 任何启动输入的变化——二进制、override、命令或任一环境变量值——都会 miss。
 
 这份启动输入记录有意只保存在应答机器的内存里。条目本身存在 Machine Flock 文档中，而该文档会
 同步上云；环境变量值及其任何派生值都不得写入那里——低熵 token 的哈希可以被穷举还原。代价是：
 机器重启后无法把已有条目归属到当前输入，因此每个 config 会先探测一次，之后才再次信任缓存。
+作为受控的配置变更路径，一次成功的本机 Agent 编辑会清除该 Agent 过期的能力行与每模型行并标记
+旧身份失效，因此 daemon 重启前发生的合法极简目录变更不会被锁死。请求顺序在读取缓存前分配，
+主行、`authMethods` 与启动指纹写入按 config 串行并同时复核最新探测代次与当前启动身份；新建
+会话的能力回写使用在会话创建注入 Git 环境变量之前冻结的启动快照。拒绝写入的日志只包含 config、
+Agent 类型与原因，绝不含带命令行的原始 sourceVersion。
+
+仍返回退化目录但 `success: true` 的旧 daemon 会由客户端在 onboarding、配置弹窗、Provider 刷新
+hook 与启动刷新中用完整退化谓词拒绝（启动刷新保持可重试）。UI 快照、overlay 与增量行执行同一
+同源相对空目录保护，同时允许更新的跨来源行替换旧来源；公开投影后的 `custom:` 来源不能证明
+custom 启动，编辑校验要求精确命令匹配或重新测试。Rust 的每模型探测会先在原始结果上校验 model
+选择器、有效 choices 与切换后的 modelId 再剥离选择器；拒绝退化探测时独立持久化声明的登录方式，
+保持旧目录、每模型行与 `fetchedAt` 不变。
 
 机器无法为之算出键的条目永不复用。若期望版本取决于机器在未被要求时拒绝做的工作——比如某个
 managed runtime 尚未安装——机器会去探测，而不是猜一个它将会安装的版本。超过有限寿命的条目会被
@@ -93,10 +105,16 @@ commands 与能力条目，客户端按同样的方式写入自己的 Machine Fl
 每模型过滤）、`apps/cli/tests/agent-setting.test.ts`（期望版本等于启动会打上的
 版本，且 managed runtime 缺失时不可得）、
 `apps/cli/tests/session-execution-service-turns-part-2.test.ts`（退化探测失败、强制刷新失败
-保留旧条目、启动指纹失效与历史行自愈）、
-`packages/components/tests/use-machine-flock-rows.test.tsx`（退化快照与增量事件保留健康行，
-显式删除仍生效）、`packages/components/tests/acp-selector-options.test.ts`（provisional
-静态回退）与 `packages/components/tests/startup-acp-capabilities-refresh.test.ts`（被打断的
-一遍不会重复探测已回答的 config）。改动前的实测行为记录在
+保留旧条目、请求代次与启动身份约束、启动输入或配置变更后的合法极简目录、受约束的 authMethods
+记录与历史行自愈）、`apps/cli/tests/machine-agent-config-rpc.test.ts` 与
+`apps/cli/src/lib/loro/machine-document-capabilities.test.ts`（配置编辑清理过期行；拒绝写入
+日志不泄露原始来源细节）、`packages/components/tests/use-machine-flock-rows.test.tsx`（同源
+相对空目录与跨来源行；退化快照与增量事件保留健康行，显式删除仍生效）、
+`packages/components/tests/startup-network-behavior.test.ts`（退化 `success: true` 不会被视为
+已结算）、`packages/components/tests/agent-config-dialog.test.tsx`（投影后的 `custom:` 来源
+不能证明验证）、`packages/components/tests/acp-selector-options.test.ts`（provisional 静态回退）
+与 `packages/components/tests/startup-acp-capabilities-refresh.test.ts`（被打断的一遍不会重复
+探测已回答的 config）。Rust 覆盖：`lody-agent` 能力探测测试（原始切换结果退化时不持久化）、
+engine 数据面测试（拒绝写入与每模型过滤）以及 runtime `acp_helpers` 测试。改动前的实测行为记录在
 `.agents/notes/implemented/bug-fix/2026-09-16-acp-capability-refresh-cache.md`。
 Draft 待人工评审；测试不构成批准。

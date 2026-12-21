@@ -1072,6 +1072,14 @@ export function ProvidersScreen({
           response.error || t('agents.acpCapabilities.refreshError', 'Refresh failed')
         );
       }
+      if (
+        !response.authRequired &&
+        getAcpCapabilityDegradationReason(response.capability, {
+          runtimeOverrides: args.runtimeOverrides,
+        }) !== undefined
+      ) {
+        return response;
+      }
       const refreshedCapability = response.capability
         ? {
             configId: response.configId,

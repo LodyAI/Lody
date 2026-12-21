@@ -1025,10 +1025,49 @@ type AcpBinaryProgressOptions = {
   signal?: AbortSignal;
 };
 
+type AcpCapabilityLaunchConfig = Pick<
+  SessionConfig,
+  | 'agentConfigId'
+  | 'agentCliType'
+  | 'agentType'
+  | 'env'
+  | 'customAcp'
+  | 'runtimeOverrides'
+  | 'magpieGatewayUrl'
+  | 'codexAuth'
+  | 'accountProfile'
+  | 'profileSharedAssets'
+>;
+
+const snapshotAcpCapabilityLaunchConfig = (config: SessionConfig): AcpCapabilityLaunchConfig => ({
+  agentConfigId: config.agentConfigId,
+  agentCliType: config.agentCliType,
+  agentType: config.agentType,
+  env: config.env ? { ...config.env } : undefined,
+  customAcp: config.customAcp
+    ? {
+        ...config.customAcp,
+        ...(config.customAcp.args ? { args: [...config.customAcp.args] } : {}),
+      }
+    : undefined,
+  runtimeOverrides: config.runtimeOverrides ? structuredClone(config.runtimeOverrides) : undefined,
+  magpieGatewayUrl: config.magpieGatewayUrl,
+  codexAuth: config.codexAuth ? structuredClone(config.codexAuth) : undefined,
+  accountProfile: config.accountProfile ? structuredClone(config.accountProfile) : undefined,
+  profileSharedAssets: config.profileSharedAssets,
+});
+
+type AcpRefreshGeneration = { value: number };
+
+type ExecuteAcpRefreshOptions = AcpBinaryProgressOptions & {
+  generation: AcpRefreshGeneration;
+};
+
 type InFlightAcpRefreshEntry = {
   consumers: Map<object, AcpBinaryProgressSink | undefined>;
   controller: AbortController;
   promise: Promise<MachineAcpCapabilitiesRefreshResponse>;
+  generation: AcpRefreshGeneration;
   settled: boolean;
 };
 
@@ -1735,8 +1774,20 @@ export class SessionExecutionService {
    * An empty map after restart just means each config probes once.
    */
   private readonly acpCapabilityLaunchInputFingerprints = new Map<AgentConfigId, string>();
-  /** Latest started refresh per config, so an older probe cannot commit after a newer one. */
+  /** Monotonic request order per config; compared with probe generations before any write. */
+  private readonly acpCapabilityRefreshRequestOrders = new Map<AgentConfigId, number>();
+  /** Latest probe order per config, so an older request cannot commit after a newer one. */
   private readonly acpCapabilityRefreshGenerations = new Map<AgentConfigId, number>();
+  /**
+   * Fingerprints whose persisted entry may still be displayed but must not be
+   * served from cache after a rejected degraded probe.
+   */
+  private readonly acpCapabilityReuseInvalidatedFingerprints = new Map<AgentConfigId, string>();
+  /**
+   * Provider config edits invalidate the persisted launch identity even when a
+   * process restart left no in-memory fingerprint to compare against.
+   */
+  private readonly acpCapabilityConfigEditedSincePersisted = new Set<AgentConfigId>();
   private readonly acpCapabilityCommitQueues = new Map<AgentConfigId, Promise<void>>();
 
   // Coalesce concurrent install requests for the same agent so the user clicking
@@ -9274,6 +9325,9 @@ export class SessionExecutionService {
       userName: message.userName,
       userEmail: message.userEmail,
     };
+    // Session creation later injects Git credential env into `sessionConfig`;
+    // freeze the Provider launch identity before that mutation.
+    const capabilityLaunchConfig = snapshotAcpCapabilityLaunchConfig(sessionConfig);
 
     // Fold the dispatch-start meta fields into the status transition so the
     // latency-critical create path performs one doc-meta upsert instead of five
@@ -9613,7 +9667,7 @@ export class SessionExecutionService {
               ),
           });
           bindSession(session);
-          self.scheduleCreatedSessionCapabilityUpdate(session, sessionConfig);
+          self.scheduleCreatedSessionCapabilityUpdate(session, capabilityLaunchConfig);
           yield* abortIfCancelled({ terminateSession: true });
           // Use the live initialize result, including on the first uncached launch.
           if (
@@ -10284,7 +10338,10 @@ export class SessionExecutionService {
     };
   }
 
-  private scheduleCreatedSessionCapabilityUpdate(session: ISession, config: SessionConfig): void {
+  private scheduleCreatedSessionCapabilityUpdate(
+    session: ISession,
+    config: AcpCapabilityLaunchConfig
+  ): void {
     const capabilities = session.getAcpCapabilities?.();
     const agentConfigId = config.agentConfigId;
     if (!capabilities || !agentConfigId) {
@@ -10651,6 +10708,20 @@ export class SessionExecutionService {
     }
   }
 
+  /**
+   * A Provider's launch inputs changed (or it was deleted). Fence any in-flight
+   * probe and drop the memory-only launch identity so the next probe cannot be
+   * locked out by the previous source's relative-overwrite protection.
+   */
+  noteProviderLaunchConfigChanged(configId: AgentConfigId): void {
+    const nextOrder = (this.acpCapabilityRefreshRequestOrders.get(configId) ?? 0) + 1;
+    this.acpCapabilityRefreshRequestOrders.set(configId, nextOrder);
+    this.acpCapabilityRefreshGenerations.set(configId, nextOrder);
+    this.acpCapabilityLaunchInputFingerprints.delete(configId);
+    this.acpCapabilityReuseInvalidatedFingerprints.delete(configId);
+    this.acpCapabilityConfigEditedSincePersisted.add(configId);
+  }
+
   async refreshMachineAcpCapabilities(
     message: MachineAcpCapabilitiesRefreshRequestValidated,
     options: AcpBinaryProgressOptions = {}
@@ -10748,6 +10819,11 @@ export class SessionExecutionService {
     if (options.signal?.aborted) {
       throw createAcpRefreshAbortError();
     }
+    // Order requests before the cache read. An older request that waits on I/O
+    // must not receive a newer generation than a newer request that already
+    // completed its probe.
+    const requestOrder = (this.acpCapabilityRefreshRequestOrders.get(message.configId) ?? 0) + 1;
+    this.acpCapabilityRefreshRequestOrders.set(message.configId, requestOrder);
 
     if (message.force !== true) {
       let cached: AcpCapabilityCacheEntry | undefined;
@@ -10775,8 +10851,15 @@ export class SessionExecutionService {
     if (!entry) {
       const controller = new AbortController();
       const consumers = new Map<object, AcpBinaryProgressSink | undefined>();
+      const generation: AcpRefreshGeneration = { value: requestOrder };
+      const latestProbeOrder = Math.max(
+        this.acpCapabilityRefreshGenerations.get(message.configId) ?? 0,
+        requestOrder
+      );
+      this.acpCapabilityRefreshGenerations.set(message.configId, latestProbeOrder);
       let nextEntry!: InFlightAcpRefreshEntry;
       const promise = this.executeAcpRefresh(message, {
+        generation,
         signal: controller.signal,
         onAcpBinaryProgress: (progress) => {
           for (const sink of consumers.values()) {
@@ -10793,10 +10876,20 @@ export class SessionExecutionService {
         consumers,
         controller,
         promise,
+        generation,
         settled: false,
       };
       this.inFlightAcpRefresh.set(dedupeKey, nextEntry);
       entry = nextEntry;
+    } else if (requestOrder > entry.generation.value) {
+      // A newer caller joined this deduplicated probe. The shared result is
+      // allowed to commit on behalf of the latest request for these inputs.
+      entry.generation.value = requestOrder;
+      const latestProbeOrder = Math.max(
+        this.acpCapabilityRefreshGenerations.get(message.configId) ?? 0,
+        requestOrder
+      );
+      this.acpCapabilityRefreshGenerations.set(message.configId, latestProbeOrder);
     }
 
     const consumer = {};
@@ -10852,6 +10945,16 @@ export class SessionExecutionService {
       magpieGatewayUrl: message.magpieGatewayUrl,
       env: message.env,
     });
+    const currentFingerprint = fingerprintAcpLaunchInputs(message);
+    if (
+      this.acpCapabilityConfigEditedSincePersisted.has(message.configId) ||
+      this.acpCapabilityReuseInvalidatedFingerprints.get(message.configId) === currentFingerprint
+    ) {
+      this.deps.logger.debug(
+        `[acp-capabilities] Cache miss (cliType=${message.cliType} agentType=${message.agentType} reason=launch-inputs-invalidated)`
+      );
+      return undefined;
+    }
     const recordedFingerprint = this.acpCapabilityLaunchInputFingerprints.get(message.configId);
     const entry = await this.deps.workspaceDocument.getAcpCapabilities(
       this.deps.machineId,
@@ -10865,7 +10968,7 @@ export class SessionExecutionService {
       launchInputs:
         recordedFingerprint === undefined
           ? 'unknown'
-          : recordedFingerprint === fingerprintAcpLaunchInputs(message)
+          : recordedFingerprint === currentFingerprint
             ? 'matching'
             : 'changed',
       nowMs: getServerNow(),
@@ -10901,14 +11004,86 @@ export class SessionExecutionService {
     return next;
   }
 
+  private async isAcpRefreshLaunchCurrent(
+    message: ResolvedMachineAcpCapabilitiesRefreshRequest
+  ): Promise<boolean> {
+    const document = this.deps.workspaceDocument;
+    if (typeof document.getAgentConfigForMachineLaunch !== 'function') return true;
+    const current = await document.getAgentConfigForMachineLaunch(
+      message.configId,
+      this.deps.machineId
+    );
+    if (!current) return false;
+    return (
+      fingerprintAcpLaunchInputs({
+        configId: message.configId,
+        cliType: current.cliType,
+        agentType: current.agentType,
+        env: current.env,
+        customAcp: current.customAcp,
+        runtimeOverrides: current.runtimeOverrides,
+        magpieGatewayUrl: current.magpieGatewayUrl,
+        codexAuth: current.codexAuth,
+        accountProfile: current.accountProfile,
+        profileSharedAssets: current.profileSharedAssets,
+        sessionDefaults: current.sessionDefaults,
+      }) === fingerprintAcpLaunchInputs(message)
+    );
+  }
+
+  private async writeRefreshAuthMethods(
+    message: ResolvedMachineAcpCapabilitiesRefreshRequest,
+    methods: MachineAcpAuthMethodSummary[],
+    beforeWrite?: () => Promise<void>
+  ): Promise<void> {
+    await Promise.resolve()
+      .then(() => {
+        const document = this.deps.workspaceDocument;
+        if (beforeWrite) {
+          return document.updateAcpAuthMethods?.(this.deps.machineId, message.configId, methods, {
+            beforeWrite,
+          });
+        }
+        return document.updateAcpAuthMethods?.(this.deps.machineId, message.configId, methods);
+      })
+      .catch((cause: unknown) => {
+        this.deps.logger.debug(
+          `[acp-capabilities] Could not record advertised methods: ${formatErrorMessage(cause)}`
+        );
+      });
+  }
+
+  private async recordRefreshAuthMethodsSafely(
+    message: ResolvedMachineAcpCapabilitiesRefreshRequest,
+    methods: MachineAcpAuthMethodSummary[],
+    generation: AcpRefreshGeneration
+  ): Promise<void> {
+    const assertCurrent = async (): Promise<void> => {
+      if (this.acpCapabilityRefreshGenerations.get(message.configId) !== generation.value) {
+        throw new Error('Provider changed during verification');
+      }
+      if (!(await this.isAcpRefreshLaunchCurrent(message))) {
+        throw new Error('Provider changed during verification');
+      }
+    };
+    try {
+      await this.serializeAcpCapabilityCommit(message.configId, async () => {
+        await assertCurrent();
+        await this.writeRefreshAuthMethods(message, methods, assertCurrent);
+      });
+    } catch (cause) {
+      this.deps.logger.debug(
+        `[acp-capabilities] Could not guard advertised methods write: ${formatErrorMessage(cause)}`
+      );
+    }
+  }
+
   private async executeAcpRefresh(
     message: ResolvedMachineAcpCapabilitiesRefreshRequest,
-    options: AcpBinaryProgressOptions = {}
+    options: ExecuteAcpRefreshOptions
   ): Promise<MachineAcpCapabilitiesRefreshResponse> {
     try {
       options.signal?.throwIfAborted();
-      const generation = (this.acpCapabilityRefreshGenerations.get(message.configId) ?? 0) + 1;
-      this.acpCapabilityRefreshGenerations.set(message.configId, generation);
       let managedProfile: ResolvedManagedProfile | undefined;
       if (hasManagedAccountProfile(message)) {
         const config = await this.deps.workspaceDocument.getAgentConfigForMachineLaunch(
@@ -11016,9 +11191,25 @@ export class SessionExecutionService {
       const launchFingerprint = fingerprintAcpLaunchInputs(message);
       const recordedFingerprint = this.acpCapabilityLaunchInputFingerprints.get(message.configId);
       const launchInputsChanged =
-        recordedFingerprint !== undefined && recordedFingerprint !== launchFingerprint;
+        this.acpCapabilityConfigEditedSincePersisted.has(message.configId) ||
+        (recordedFingerprint !== undefined && recordedFingerprint !== launchFingerprint);
+      const assertRefreshCurrent = async (): Promise<void> => {
+        if (
+          this.acpCapabilityRefreshGenerations.get(message.configId) !== options.generation.value
+        ) {
+          throw new Error('Provider changed during verification');
+        }
+        if (!(await this.isAcpRefreshLaunchCurrent(message))) {
+          throw new Error('Provider changed during verification');
+        }
+      };
       const commit = await this.serializeAcpCapabilityCommit(message.configId, async () => {
-        if (this.acpCapabilityRefreshGenerations.get(message.configId) !== generation) {
+        if (
+          this.acpCapabilityRefreshGenerations.get(message.configId) !== options.generation.value
+        ) {
+          return { kind: 'superseded' as const };
+        }
+        if (!(await this.isAcpRefreshLaunchCurrent(message))) {
           return { kind: 'superseded' as const };
         }
         const write = await this.deps.workspaceDocument.updateAcpCapabilities(
@@ -11045,6 +11236,7 @@ export class SessionExecutionService {
           goalActions,
           {
             signal: options.signal,
+            beforeWrite: assertRefreshCurrent,
             sessionTitle,
             rateLimits,
             modelCapabilities,
@@ -11057,16 +11249,24 @@ export class SessionExecutionService {
           }
         );
         if (write.kind === 'rejected') {
-          // A failed forced refresh must not leave the old fingerprint behind,
-          // or the next unforced request would answer from the old entry.
-          if (
-            this.acpCapabilityLaunchInputFingerprints.get(message.configId) === launchFingerprint
-          ) {
-            this.acpCapabilityLaunchInputFingerprints.delete(message.configId);
+          // Keep the last valid launch identity for source comparison, but
+          // revoke its cache-reuse eligibility so the next unforced request
+          // probes again instead of serving the retained row.
+          if (recordedFingerprint !== undefined && recordedFingerprint === launchFingerprint) {
+            this.acpCapabilityReuseInvalidatedFingerprints.set(message.configId, launchFingerprint);
+          }
+          if (advertisedAuthMethods !== undefined) {
+            await this.writeRefreshAuthMethods(
+              message,
+              advertisedAuthMethods,
+              assertRefreshCurrent
+            );
           }
           return { kind: 'rejected' as const, reason: write.reason };
         }
         this.acpCapabilityLaunchInputFingerprints.set(message.configId, launchFingerprint);
+        this.acpCapabilityReuseInvalidatedFingerprints.delete(message.configId);
+        this.acpCapabilityConfigEditedSincePersisted.delete(message.configId);
         return { kind: 'accepted' as const, capability: write.entry };
       });
       if (commit.kind === 'superseded') {
@@ -11116,7 +11316,14 @@ export class SessionExecutionService {
         ...(advertisedAuthMethods ? { authMethods: advertisedAuthMethods } : {}),
       };
     } catch (error) {
-      return this.buildFailedAcpRefreshResponse(message, error);
+      if (error instanceof AcpAuthenticationRequiredError) {
+        await this.recordRefreshAuthMethodsSafely(
+          message,
+          error.authMethods.map(summarizeAcpAuthMethod),
+          options.generation
+        );
+      }
+      return await this.buildFailedAcpRefreshResponse(message, error);
     }
   }
 
@@ -11133,26 +11340,6 @@ export class SessionExecutionService {
       error instanceof AcpAuthenticationRequiredError
         ? error.authMethods.map(summarizeAcpAuthMethod)
         : undefined;
-    const methodsToRecord = requiredAuthMethods ?? options.advertisedAuthMethods;
-    if (methodsToRecord) {
-      // The agent answered "authenticate first" or completed initialize before
-      // its catalog degraded. Record the advertised methods independently so a
-      // Provider becomes visible as a sign-in target without refreshing its
-      // capability timestamp.
-      await Promise.resolve()
-        .then(() =>
-          this.deps.workspaceDocument.updateAcpAuthMethods?.(
-            this.deps.machineId,
-            message.configId,
-            methodsToRecord
-          )
-        )
-        .catch((cause: unknown) => {
-          this.deps.logger.debug(
-            `[acp-capabilities] Could not record advertised methods: ${formatErrorMessage(cause)}`
-          );
-        });
-    }
     const authFields = requiredAuthMethods
       ? { authRequired: true, authMethods: requiredAuthMethods }
       : options.advertisedAuthMethods !== undefined

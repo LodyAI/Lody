@@ -27,12 +27,13 @@ these hold:
   with zero choices, or a builtin with a static catalog reporting no modes, models or options —
   is never written over a persisted entry. The machine rejects the write at the persisted-row
   boundary, keeps the previous entry whole, returns `success: false`, records any advertised
-  `authMethods` independently, and invalidates the launch-input record so an unforced refresh
-  probes again instead of answering from stale memory. A completely empty incoming catalog is
-  also rejected against a healthy entry with the same launch identity; a changed source or
-  launch-input identity may replace it once valid, and legitimate reductions (fewer models,
-  removed effort or fast controls, an omitted model selector alongside healthy options) are
-  accepted. Historical degraded entries remain readable as `degraded`/stale because
+  `authMethods` independently under the same request-order and launch-identity fence, and revokes
+  cache-reuse eligibility while retaining the last valid entry's launch identity so an unforced
+  refresh probes again instead of answering from stale memory. A completely empty incoming
+  catalog is also rejected against a healthy entry with the same launch identity; a changed
+  source or launch-input identity may replace it once valid, and legitimate reductions (fewer
+  models, removed effort or fast controls, an omitted model selector alongside healthy options)
+  are accepted. Historical degraded entries remain readable as `degraded`/stale because
   `getAcpCapabilityDegradationReason` derives the state from the stored row, so they miss and
   self-heal on the next refresh. The same predicate drives the capability authority: such an
   entry is `degraded` rather than `authoritative`, which keeps verification flows (onboarding,
@@ -46,7 +47,25 @@ The launch-input record is deliberately kept only in the answering machine's mem
 lives in the Machine Flock document, which syncs to the cloud, and neither an environment value
 nor any derivative of one — a hash of a low-entropy token can be recovered by enumeration — may be
 written there. The cost is that a machine that restarts cannot attribute an existing entry to its
-current inputs, so it probes each config once before trusting the cache again.
+current inputs, so it probes each config once before trusting the cache again. As a controlled
+config-change path, a successful machine-owned Agent edit clears that Agent's stale capability
+and per-model rows and marks its previous identity invalid, so a legitimate minimal catalog
+cannot be locked out by an edit made before a daemon restart. Request order is allocated before
+the cache read, and every main-row, `authMethods`, and fingerprint write is serialized per config
+and re-checks both the latest probe generation and the current launch identity; a session-created
+capability write uses a launch snapshot captured before session creation injects Git credentials.
+Rejected-write logs name only config, agent type, and reason — never raw command-bearing source
+versions.
+
+Older daemons that still answer `success: true` with a degraded catalog are rejected by the
+client's full degradation predicate in onboarding, the config dialog, provider refresh hooks and
+startup refresh (which leaves the config retryable). UI snapshots, overlays and incremental rows
+apply the same same-source relative-empty protection while letting a newer cross-source row
+replace an old source; projected `custom:` source versions never prove a custom launch, so edit
+verification requires an exact command match or a fresh test. Rust per-model probing validates the
+raw model selector, its choices and the switched model id before stripping the selector, and a
+rejected degraded probe persists advertised sign-in methods independently while leaving the old
+catalog, per-model rows and `fetchedAt` untouched.
 
 An entry the machine cannot key on is never reused. If the expected version depends on work the
 machine refuses to do without being asked — a managed runtime that is not installed yet — the
@@ -112,11 +131,20 @@ rewritten; no environment value or digest prefix reaches the persisted rows),
 degraded overwrites and per-model filtering), `apps/cli/tests/agent-setting.test.ts` (the expected version equals
 what a launch stamps, and is unavailable while a managed runtime is missing),
 `apps/cli/tests/session-execution-service-turns-part-2.test.ts` (degraded probe failure, retained
-entry across a failed forced refresh, fingerprint invalidation and historical row healing),
-`packages/components/tests/use-machine-flock-rows.test.tsx` (degraded snapshots and incremental
-events preserve a healthy row while explicit deletion still wins),
+entry across a failed forced refresh, request-order and launch-identity fencing, legitimate
+minimal catalogs after launch-input/config-edit changes, guarded auth methods, and historical row
+healing), `apps/cli/tests/machine-agent-config-rpc.test.ts` and
+`apps/cli/src/lib/loro/machine-document-capabilities.test.ts` (config-edit invalidation clears
+stale rows; rejected writes never log raw source details),
+`packages/components/tests/use-machine-flock-rows.test.tsx` (same-source relative emptiness and
+cross-source rows, degraded snapshots and incremental events preserve a healthy row while explicit
+deletion still wins), `packages/components/tests/startup-network-behavior.test.ts` (degraded
+`success: true` is retried, not settled), `packages/components/tests/agent-config-dialog.test.tsx`
+(projected `custom:` source cannot prove verification),
 `packages/components/tests/acp-selector-options.test.ts` (provisional static fallback) and
 `packages/components/tests/startup-acp-capabilities-refresh.test.ts` (an aborted pass does not
-re-probe what already answered). Measured behavior before the change is recorded in
+re-probe what already answered). Rust coverage: `lody-agent` capabilities probe tests (raw
+switched-model degradation is not persisted), engine data-plane tests (rejected writes and
+per-model filtering), and runtime `acp_helpers` tests. Measured behavior before the change is recorded in
 `.agents/notes/implemented/bug-fix/2026-09-16-acp-capability-refresh-cache.md`. Draft for human
 review; tests do not grant approval.

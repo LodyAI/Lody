@@ -2198,7 +2198,12 @@ describe('SessionExecutionService', () => {
       const sessionManager = {
         getSession: vi.fn(() => (sessionStarted ? createdSession : null)),
         getPendingSession: vi.fn(() => null),
-        createSession: vi.fn(async () => {
+        createSession: vi.fn(async (sessionConfig: { env?: Record<string, string> }) => {
+          sessionConfig.env = {
+            ...sessionConfig.env,
+            GIT_CONFIG_COUNT: '1',
+            LODY_GIT_CRED_BROKER_STATE_FILE: 'synthetic-session-git-env',
+          };
           sessionStarted = true;
           return createdSession as unknown;
         }),

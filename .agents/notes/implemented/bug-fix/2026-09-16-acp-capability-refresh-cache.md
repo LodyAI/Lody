@@ -120,8 +120,42 @@ a stuck-degraded config costs at most one probe per renderer start.
 
 Writes now also reject explicit degradation (an empty model/mode/permission select or an empty
 builtin catalog) and same-source empty overwrites at the persisted-row boundary in both CLIs,
-so only historical rows can reach that stale state; rejected refreshes fail, invalidate their
-launch-input record, and keep advertised `authMethods` independent.
+so only historical rows can reach that stale state. Rejected refreshes fail, revoke cache-reuse
+eligibility while preserving the last valid entry's launch identity, and record advertised
+`authMethods` under the same request-order and launch-identity fence.
+
+### Review hardening: launch identity, fencing and client fallbacks (2026-12-21)
+
+A second review round found seven edge paths around the first write gate:
+
+- Rejection logs included raw `sourceVersion`; custom commands can put credentials in it. Logs now
+  carry only config id, agent type and reason.
+- A created session's Git credential env injection made its Provider launch look stale. The
+  capability launch snapshot is now captured before session creation mutates the config.
+- Request generations were allocated after the cache read, commits did not re-check the Provider's
+  launch identity, and auth-method writes happened outside the commit fence. Request order is now
+  assigned before cache reads; per-config commit serialization checks both the latest probe order
+  and current launch identity for the main row, `authMethods` and fingerprint updates. The Rust
+  local refresh entry now passes the saved config so its own probe re-checks config changes.
+- Degraded rejection deleted the memory-only fingerprint, so a later legitimate minimal catalog
+  with the same source version could never pass relative-overwrite protection. The last valid
+  entry's launch identity and reuse eligibility are separate now: degradation revokes only reuse.
+  A successful machine-owned Agent edit (the one control path for this machine's configs) also
+  clears that Agent's stale capability/per-model rows and marks its old identity invalid, which
+  covers edits after a daemon restart without persisting env details or derivatives.
+- Old daemons could still return `success: true` with a degraded catalog, and UI row preference
+  protected only absolute degradation. UI snapshots/overlays/events now apply the same same-source
+  relative-empty protection, let newer cross-source rows replace an old source, and onboarding,
+  config dialog, provider refresh hooks and startup refresh all use the full degradation predicate
+  before treating a provider as verified. Projected `custom:` source versions no longer prove a
+  custom launch; edit verification requires an exact command match or a fresh test.
+- Rust per-model probing stripped the model selector before engine validation, losing evidence of
+  an empty selector. The raw switched snapshot is now validated (model selector, choices and
+  target model id, plus empty core selects) before stripping; the engine still accepts legally
+  empty stripped shapes.
+- A rejected Rust probe now persists advertised login methods independently while leaving the old
+  catalog, per-model rows and `fetchedAt` unchanged, and still reports directory degradation
+  separately from `authRequired`.
 
 Resolving "the version a probe would stamp" is the non-obvious part. The stored version is the one
 the *launcher* produced, and for managed builtins that includes the installed runtime version
@@ -240,7 +274,10 @@ Alternatives, both rejected:
   operation.
 - **Invalidating the capability entry when the config is edited.** Also writer-dependent — every
   edit path in every client version must remember to do it — and a missed path fails silently in
-  the stale direction.
+  the stale direction. The later hardening still adds this as a controlled second layer for
+  machine-owned configs (the single `controlMachineAgents` write path on this machine), because it
+  also revokes stale UI verification and unblocks legitimate minimal catalogs after a restart; the
+  in-memory fingerprint remains the cross-client, cross-version mechanism.
 
 The in-memory record compares the inputs the daemon is about to launch with, so it is correct no
 matter which client, in which version, made the edit. It also covers every launch input, so it

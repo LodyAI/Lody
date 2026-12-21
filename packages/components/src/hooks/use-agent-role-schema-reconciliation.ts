@@ -4,6 +4,7 @@ import {
   bindAgentRoleTarget,
   canManageAgentRole,
   getAgentRoleTargets,
+  getAcpCapabilityDegradationReason,
   getServerNow,
   isAcpCapabilityCacheEntryCurrentForRuntimeOverrides,
   type MachineAcpCapabilitiesRefreshResponse,
@@ -97,7 +98,10 @@ export function useAgentRoleSchemaReconciliation(): void {
             !isAcpCapabilityCacheEntryCurrentForRuntimeOverrides(
               response.capability,
               config.runtimeOverrides
-            )
+            ) ||
+            getAcpCapabilityDegradationReason(response.capability, {
+              runtimeOverrides: config.runtimeOverrides,
+            }) !== undefined
           )
             return;
           const cachedCapability = machines.get(role.machineId)?.acpCapabilities?.[config.id];

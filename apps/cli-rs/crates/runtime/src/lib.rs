@@ -2969,7 +2969,8 @@ impl DaemonRuntime {
         on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
         let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
-        self.probe_config(request, on_progress, cfg, None)
+        let saved = cfg.clone();
+        self.probe_config(request, on_progress, cfg, Some(saved), false)
     }
     pub(crate) fn block_on_sync<T>(
         &self,

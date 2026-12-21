@@ -11,6 +11,7 @@ import {
   MachineAcpAuthenticationProgressMessageSchema,
   MachineAcpBinaryProgressMessageSchema,
   MachineAcpCapabilitiesRefreshResponseSchema,
+  getAcpCapabilityDegradationReason,
 } from '@lody/shared';
 import { E2eeAcpInteractionParamsSchema } from '@lody/shared/local-machine-rpc';
 import { createAcpInteraction } from './acp-interaction-client';
@@ -4156,6 +4157,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
               throw new Error(
                 response?.error ?? 'ACP capability refresh did not return a response'
               );
+            }
+            if (
+              getAcpCapabilityDegradationReason(response.capability, {
+                runtimeOverrides: config.runtimeOverrides,
+              }) !== undefined
+            ) {
+              throw new Error('ACP capability refresh returned a degraded catalog');
             }
             if (signal.aborted) return;
             if (

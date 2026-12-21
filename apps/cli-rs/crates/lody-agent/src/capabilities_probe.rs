@@ -242,6 +242,37 @@ fn strip_model_selector(opts: &[AcpConfigOptionSummary]) -> Vec<AcpConfigOptionS
         .collect()
 }
 
+fn has_empty_core_select_option(opts: &[AcpConfigOptionSummary]) -> bool {
+    opts.iter().any(|o| {
+        o.option_type == "select"
+            && o.options.is_empty()
+            && (o.id == "permission_mode"
+                || matches!(
+                    o.category.as_deref(),
+                    Some("model" | "mode" | "_permission")
+                ))
+    })
+}
+
+fn is_usable_model_snapshot(opts: &[AcpConfigOptionSummary], expected_model: &str) -> bool {
+    let Some(model) = opts
+        .iter()
+        .find(|o| o.category.as_deref() == Some("model") && o.option_type == "select")
+    else {
+        return false;
+    };
+    model
+        .current_value
+        .as_str()
+        .is_some_and(|current| current.trim() == expected_model)
+        && !model.options.is_empty()
+        && model
+            .options
+            .iter()
+            .any(|choice| choice.value == expected_model)
+        && !has_empty_core_select_option(opts)
+}
+
 /// Extracts live session capabilities directly from an already-completed ACP `initialize`
 /// and `session/new` / `session/resume` / `session/load` / `session/fork` handshake.
 pub(crate) fn extract_observed_session_capabilities(
@@ -267,6 +298,7 @@ pub(crate) fn extract_observed_session_capabilities(
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+        && is_usable_model_snapshot(&config_options, current_model)
     {
         observed_model_config_options.insert(
             current_model.to_string(),
@@ -363,14 +395,6 @@ fn builtin_fallback_auth_methods(
         }],
         _ => Vec::new(),
     }
-}
-
-fn current_model_option_value(opts: &[AcpConfigOptionSummary]) -> Option<&str> {
-    opts.iter()
-        .find(|o| o.category.as_deref() == Some("model") && o.option_type == "select")
-        .and_then(|o| o.current_value.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -694,9 +718,7 @@ pub(crate) fn probe_acp_capabilities(
             ) {
                 Ok(sw_resp) => {
                     let sw_opts = normalize_config_options(sw_resp.get("configOptions"));
-                    if !sw_opts.is_empty()
-                        && current_model_option_value(&sw_opts) == Some(choice.value.as_str())
-                    {
+                    if is_usable_model_snapshot(&sw_opts, &choice.value) {
                         observed
                             .observed_model_config_options
                             .insert(choice.value.clone(), strip_model_selector(&sw_opts));
@@ -819,6 +841,7 @@ const mkOpts = (current, reasoningVals) => ([
       { value: "m-default", name: "Default" },
       { value: "m-broken", name: "Broken" },
       { value: "m-stale", name: "Stale" },
+      { value: "m-degraded", name: "Degraded" },
       { value: "m-pro", name: "Pro" }
     ]
   },
@@ -844,6 +867,26 @@ rl.on("line", (line) => {
     } else if (req.params.value === "m-stale") {
       // Silently rejects switch by reporting previous model as currentValue.
       send(req.id, { result: { configOptions: mkOpts("m-default", ["low"]) } });
+    } else if (req.params.value === "m-degraded") {
+      // Reports the requested model but loses the selector's choices.
+      send(req.id, { result: { configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "m-degraded",
+          options: []
+        },
+        {
+          id: "reasoning",
+          name: "Reasoning",
+          category: "thought_level",
+          type: "select",
+          currentValue: "low",
+          options: [{ value: "low", name: "low" }]
+        }
+      ] } });
     } else if (req.params.value === "m-pro") {
       send(req.id, { result: { configOptions: mkOpts("m-pro", ["medium", "high"]) } });
     }
@@ -883,6 +926,10 @@ rl.on("line", (line) => {
         assert!(
             !out.observed_model_config_options.contains_key("m-stale"),
             "silently rejected model switch must not be recorded under requested model"
+        );
+        assert!(
+            !out.observed_model_config_options.contains_key("m-degraded"),
+            "switched model with empty selector choices must not be recorded"
         );
         let pro_opts = out
             .observed_model_config_options
