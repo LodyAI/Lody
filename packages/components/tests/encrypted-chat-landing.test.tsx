@@ -58,6 +58,7 @@ import {
   readSessionOperationTargets,
   isLoroRepoDocDeleted,
   type SessionMeta,
+  type MachineId,
   type SessionId,
 } from '@lody/shared';
 import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
@@ -798,7 +799,22 @@ it('applies sidebar section actions to the placed conversations, keeping other g
   const pinned = { ...project, id: 'pinned' as SessionId, isPinned: true };
   const old = { ...project, id: 'old' as SessionId, settledAt: now - 31 * day };
   const recent = { ...project, id: 'recent' as SessionId, settledAt: now - day };
-  const metas = [project, tab, worktree, chat, pinned, old, recent];
+  // A machine with no registered folder, like a Cloud Machine that only runs
+  // repository conversations: those are listed under it, not in the repo group.
+  const cloudMachineId = 'cloud-machine' as MachineId;
+  const cloudMachine = {
+    ...machine,
+    id: cloudMachineId,
+    name: 'Lody Cloud Machine',
+    localProjects: {},
+  };
+  const cloudWorktree: SessionMeta = {
+    ...worktree,
+    id: 'cloud-worktree' as SessionId,
+    machineId: cloudMachineId,
+    project: { kind: 'github', repoFullName: 'example/web', branch: 'main' },
+  };
+  const metas = [project, tab, worktree, cloudWorktree, chat, pinned, old, recent];
   const read = async (session: SessionMeta) =>
     (await repo.getDocMeta(getSessionRoomId(session.id)))?.meta;
   const openMenu = async (name: string) => {
@@ -821,7 +837,10 @@ it('applies sidebar section actions to the placed conversations, keeping other g
     await renderLanding((store) => {
       store.set(chatScopeAtom, 'my');
       store.set(sidebarOrganizeModeAtom, 'workspace');
-      store.set(machineMetaCacheAtom, { [getMachineRoomId(TOUR_MACHINE_ID)]: machine });
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(TOUR_MACHINE_ID)]: machine,
+        [getMachineRoomId(cloudMachineId)]: cloudMachine,
+      });
       store.set(
         sessionMetaCacheAtom,
         Object.fromEntries(metas.map((meta) => [getSessionRoomId(meta.id), meta]))
@@ -840,6 +859,7 @@ it('applies sidebar section actions to the placed conversations, keeping other g
     const readIds = new Set<SessionId>();
     for (const [section, group] of [
       [machine.name!, [project, tab]],
+      [cloudMachine.name, [cloudWorktree]],
       ['Repositories', [worktree]],
       ['Chats', [chat]],
     ] as const) {

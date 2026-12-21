@@ -534,6 +534,7 @@ import {
   getEffectiveSessionActivitySummary,
   getEffectiveLatestMessageAt,
   getLatestPullRequestInfo,
+  partitionRepoSessionsByMachine,
   placeWorkspaceSessionsWithOpeners,
   planSidebarMarkAllRead,
   resolveSidebarLogicalParentRowId,
@@ -4267,7 +4268,7 @@ export function LoroAppSidebar({
   // Filter after pinned trees and opened-by placement have assigned each row
   // its final group. Keep the catalog above for Updated/Pinned and saved order.
   // With "Hide Empty Projects" off, every catalog project stays listed.
-  const localProjectSections = useMemo(
+  const registeredMachineSections = useMemo(
     () =>
       selectVisibleLocalProjectSections({
         sections: catalogLocalProjectSections,
@@ -4286,9 +4287,125 @@ export function LoroAppSidebar({
       workspaceLocalProjectSessionsByKey,
     ]
   );
+  // Compute repos array from persisted state
+  const repos = useMemo<SessionListRepoState[]>(() => {
+    const repoSet = new Set(repoFullNames);
+    const result: SessionListRepoState[] = [];
+    const seen = new Set<string>();
+
+    // First, add repos in persisted order (if they still exist)
+    for (const repoFullName of repoOrder) {
+      if (repoSet.has(repoFullName) && !seen.has(repoFullName)) {
+        seen.add(repoFullName);
+        result.push({
+          repoFullName,
+          collapsed: repoCollapseState[repoFullName] ?? false,
+        });
+      }
+    }
+
+    // Then, add any new repos not in the persisted order
+    for (const repoFullName of repoFullNames) {
+      if (!seen.has(repoFullName)) {
+        seen.add(repoFullName);
+        result.push({
+          repoFullName,
+          collapsed: repoCollapseState[repoFullName] ?? false,
+        });
+      }
+    }
+
+    return result;
+  }, [repoFullNames, repoOrder, repoCollapseState]);
+
+  // A machine with no registered folder still gets a group when conversations
+  // run there from a repository, so a Cloud Machine is listed by name. Registered
+  // folders, not "Hide Empty Projects", decide which machines already have a
+  // group, so flipping the filter never moves a conversation.
+  const repoSessionPlacement = useMemo(() => {
+    const registered = new Set(
+      catalogLocalProjectSections.flatMap((section) =>
+        section.machineId ? [section.machineId] : []
+      )
+    );
+    return partitionRepoSessionsByMachine(
+      workspaceRepoSessions,
+      (machineId) => !registered.has(machineId) && machineMetaMap.has(machineId)
+    );
+  }, [catalogLocalProjectSections, machineMetaMap, workspaceRepoSessions]);
+  const reposOnMachine = useCallback(
+    (machineId: MachineId | null | undefined): SessionListRepoState[] => {
+      const rows = machineId ? repoSessionPlacement.byMachine.get(machineId) : undefined;
+      if (!rows?.length) return EMPTY_REPO_STATES;
+      const names = new Set(rows.map((row) => (row.repoFullName ?? '').trim()));
+      return repos.filter((repo) => names.has(repo.repoFullName));
+    },
+    [repoSessionPlacement, repos]
+  );
+  const repositoriesSectionRepos = useMemo(() => {
+    const names = new Set(repoSessionPlacement.rest.map((row) => (row.repoFullName ?? '').trim()));
+    return repos.filter((repo) => names.has(repo.repoFullName));
+  }, [repoSessionPlacement, repos]);
+  type MachineSection = (typeof registeredMachineSections)[number];
+  const localProjectSections = useMemo<MachineSection[]>(() => {
+    if (repoSessionPlacement.byMachine.size === 0) return registeredMachineSections;
+    const repoOnly: MachineSection[] = [];
+    for (const machineId of repoSessionPlacement.byMachine.keys()) {
+      const machine = machineMetaMap.get(machineId);
+      if (!machine) continue;
+      const isLocal = machineId === localMachineId;
+      const access = resolveMachineAccess({
+        machineId,
+        machineOwnerUserId: machine.ownerUserId,
+        currentUserId: userId,
+        localMachineId,
+        security: workspaceSecurity,
+        shareEvidence: { kind: 'visibility_row', access: machineAccessByMachineId.get(machineId) },
+      });
+      const name = typeof machine.name === 'string' ? machine.name.trim() : '';
+      repoOnly.push({
+        kind: isLocal ? 'local' : 'remote',
+        sectionKey: machineId,
+        machineId,
+        sectionLabel: name ? sidebarMachineLabel(name) : machineId,
+        machineDisplayName: name || null,
+        canImport: isLocal && isElectron,
+        canRemoveProject: false,
+        defaultCollapsed: !isLocal && access.isTeammateForGrouping,
+        projects: [],
+      });
+    }
+    const machineOf = (section: MachineSection) =>
+      section.machineId ? machineMetaMap.get(section.machineId) : undefined;
+    return [...registeredMachineSections, ...repoOnly].sort((left, right) => {
+      if (left.kind !== right.kind) return left.kind === 'local' ? -1 : 1;
+      const leftMachine = machineOf(left);
+      const rightMachine = machineOf(right);
+      if (!leftMachine || !rightMachine) return 0;
+      return compareSidebarMachineOrder(
+        leftMachine,
+        rightMachine,
+        lastKnownLocalMachineId,
+        userId,
+        {
+          security: workspaceSecurity,
+          accessByMachineId: machineAccessByMachineId,
+        }
+      );
+    });
+  }, [
+    lastKnownLocalMachineId,
+    localMachineId,
+    machineAccessByMachineId,
+    machineMetaMap,
+    registeredMachineSections,
+    repoSessionPlacement,
+    userId,
+    workspaceSecurity,
+  ]);
   const showGithubWorktrees =
     sessionsListLoading ||
-    workspaceRepoSessions.length > 0 ||
+    repoSessionPlacement.rest.length > 0 ||
     projectGroupPlacement.anywhere.states.length > 0 ||
     projectGroupPlacement.anywhere.sessions.length > 0;
   const requestProjectEditor = useSetAtom(projectEditorRequestAtom);
@@ -4338,6 +4455,15 @@ export function LoroAppSidebar({
     },
     [setRepoCollapseState]
   );
+  const handleToggleRepoCollapsed = useCallback(
+    (repoFullName: string) => {
+      setRepoCollapseState((prev) => ({
+        ...prev,
+        [repoFullName]: !prev[repoFullName],
+      }));
+    },
+    [setRepoCollapseState]
+  );
   const renderProjectGroupList = (
     bucket: { states: SessionListProjectGroupState[]; sessions: SessionListRow[] } | undefined
   ) =>
@@ -4370,6 +4496,35 @@ export function LoroAppSidebar({
         getSessionHref={getSessionHref}
       />
     ) : null;
+  const renderMachineRepoList = (machineId: MachineId | null | undefined) => {
+    const rows = machineId ? repoSessionPlacement.byMachine.get(machineId) : undefined;
+    return rows?.length ? (
+      <SessionList
+        sessions={rows}
+        repos={reposOnMachine(machineId)}
+        isLoading={false}
+        selectedSessionId={selectedSessionId}
+        activeGroupKey={activeNewSessionGroup}
+        onSelectSession={handleNavigateToSession}
+        onNavigateSessionTab={handleNavigateToSession}
+        onArchiveSession={handleArchiveSession}
+        onSettleSession={statusViewWritable ? handleSettleSession : undefined}
+        onMarkSessionUnread={handleMarkSessionUnread}
+        onRenameSession={handleRenameSession}
+        onSetSessionParentConversation={handleSetSessionParentConversation}
+        onTogglePinSession={handleTogglePinSession}
+        onCopySessionUrl={handleCopySessionUrl}
+        onShareSessionWithTeam={handleRequestShareSession}
+        onToggleRepoCollapsed={handleToggleRepoCollapsed}
+        onEditRepoProject={handleEditRepoProject}
+        onArchiveRepoChats={handleArchiveProjectChats}
+        onMarkSectionRead={handleMarkRead}
+        onOpenPullRequest={handleOpenTaskPullRequest}
+        onNavigateToNewSession={handleNavigateToNewSession}
+        getSessionHref={getSessionHref}
+      />
+    ) : null;
+  };
   // The pinned area takes the filter whenever it renders, including when it only
   // holds empty pin sections.
   const firstSectionFilterAction =
@@ -4394,6 +4549,9 @@ export function LoroAppSidebar({
             : undefined;
           const projectSessions = () =>
             sectionProjectKeys.flatMap((key) => workspaceLocalProjectSessionsByKey.get(key) ?? []);
+          const machineRepoRows = section.machineId
+            ? (repoSessionPlacement.byMachine.get(section.machineId) ?? [])
+            : [];
           const machineMeta = section.machineId ? machineMetaMap.get(section.machineId) : undefined;
           const sectionMachine: SidebarMachineInfo | null =
             section.machineId && machineMeta
@@ -4428,7 +4586,7 @@ export function LoroAppSidebar({
                     sendStates
                   ),
                   summarizeSidebarGroupActivity(
-                    machineGroups?.sessions ?? [],
+                    [...(machineGroups?.sessions ?? []), ...machineRepoRows],
                     sendStates,
                     (row) => row.sessionId
                   )
@@ -4514,6 +4672,7 @@ export function LoroAppSidebar({
                             sidebarItemById.get(id)?.hasUnreadMessages ? [id] : []
                           ),
                           ...unreadSessionRowIds(machineGroups?.sessions ?? []),
+                          ...unreadSessionRowIds(machineRepoRows),
                         ]}
                       />
                     ) : null
@@ -4627,6 +4786,7 @@ export function LoroAppSidebar({
                     </SortableContext>
                   </DndContext>
                   {renderProjectGroupList(machineGroups)}
+                  {renderMachineRepoList(section.machineId)}
                 </>
               )}
             </div>
@@ -4634,37 +4794,6 @@ export function LoroAppSidebar({
         })}
       </div>
     );
-
-  // Compute repos array from persisted state
-  const repos = useMemo<SessionListRepoState[]>(() => {
-    const repoSet = new Set(repoFullNames);
-    const result: SessionListRepoState[] = [];
-    const seen = new Set<string>();
-
-    // First, add repos in persisted order (if they still exist)
-    for (const repoFullName of repoOrder) {
-      if (repoSet.has(repoFullName) && !seen.has(repoFullName)) {
-        seen.add(repoFullName);
-        result.push({
-          repoFullName,
-          collapsed: repoCollapseState[repoFullName] ?? false,
-        });
-      }
-    }
-
-    // Then, add any new repos not in the persisted order
-    for (const repoFullName of repoFullNames) {
-      if (!seen.has(repoFullName)) {
-        seen.add(repoFullName);
-        result.push({
-          repoFullName,
-          collapsed: repoCollapseState[repoFullName] ?? false,
-        });
-      }
-    }
-
-    return result;
-  }, [repoFullNames, repoOrder, repoCollapseState]);
 
   // Append-only sync: register newly discovered repos into `repoOrder`, but
   // never remove. Removing on transient disappearance (scope/visibility/sync
@@ -4885,8 +5014,8 @@ export function LoroAppSidebar({
 
   const githubWorktreesLabel = useMemo(() => t('sidebar.repositories', 'Repositories'), [t]);
   const githubWorktreesSessions = useMemo(
-    () => [...workspaceRepoSessions, ...projectGroupPlacement.anywhere.sessions],
-    [workspaceRepoSessions, projectGroupPlacement.anywhere.sessions]
+    () => [...repoSessionPlacement.rest, ...projectGroupPlacement.anywhere.sessions],
+    [repoSessionPlacement, projectGroupPlacement.anywhere.sessions]
   );
   const githubWorktreesCollapsedActivity = useMemo(
     () =>
@@ -4969,16 +5098,6 @@ export function LoroAppSidebar({
     />
   ) : null;
 
-  const handleToggleRepoCollapsed = useCallback(
-    (repoFullName: string) => {
-      setRepoCollapseState((prev) => ({
-        ...prev,
-        [repoFullName]: !prev[repoFullName],
-      }));
-    },
-    [setRepoCollapseState]
-  );
-
   const handleMoveRepo = useCallback(
     (move: SessionListRepoMove) => {
       // Drag reorders only currently-visible repos. Preserve repos that exist
@@ -4996,7 +5115,7 @@ export function LoroAppSidebar({
   const sidebarSessionListProps = useMemo(
     () => ({
       sessions: githubWorktreesSectionCollapsed ? [] : githubWorktreesSessions,
-      repos: githubWorktreesSectionCollapsed ? [] : repos,
+      repos: githubWorktreesSectionCollapsed ? [] : repositoriesSectionRepos,
       projectGroups: githubWorktreesSectionCollapsed ? [] : projectGroupPlacement.anywhere.states,
       onToggleProjectGroupCollapsed: handleToggleProjectGroupCollapsed,
       onNewInProjectGroup: handleNewInProjectGroup,
@@ -5055,7 +5174,7 @@ export function LoroAppSidebar({
       isMobile,
       projectGroupPlacement.anywhere.states,
       githubWorktreesSessions,
-      repos,
+      repositoriesSectionRepos,
       selectedSessionId,
       sessionsListLoading,
     ]
@@ -5182,6 +5301,8 @@ export function LoroAppSidebar({
         projects,
         projectGroups: groups?.states,
         projectGroupSessions: groups?.sessions,
+        repos: reposOnMachine(machineId),
+        repoSessions: repoSessionPlacement.byMachine.get(machineId),
       });
     }
     return result;
@@ -5192,6 +5313,8 @@ export function LoroAppSidebar({
     localProjectsSectionCollapseState,
     projectGroupPlacement,
     parentLookup,
+    reposOnMachine,
+    repoSessionPlacement,
     revealedRowsByGroup,
     workspaceLocalProjectSessionsByKey,
   ]);
@@ -5281,7 +5404,7 @@ export function LoroAppSidebar({
           githubSectionCollapsed: githubWorktreesSectionCollapsed,
           repoSessions: githubWorktreesSessions,
           projectGroups: projectGroupPlacement.anywhere.states,
-          repos,
+          repos: repositoriesSectionRepos,
           chatSessions: workspaceChatSessions,
           chatsCollapsed,
         },
@@ -5304,7 +5427,7 @@ export function LoroAppSidebar({
       pinnedSectionCollapsed,
       pinSectionsCollapsed,
       pinSectionsHidden,
-      repos,
+      repositoriesSectionRepos,
       revealedRowsByGroup,
       statusTiers,
       updatedBucketCollapseState,
