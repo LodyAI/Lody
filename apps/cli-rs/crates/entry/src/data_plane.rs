@@ -1524,6 +1524,23 @@ fn compute_payload_budget(limits: &DataPlaneLimits, envelope: &Map<String, Value
     limits.max_payload_bytes.min(remaining)
 }
 
+fn parse_flock_record_clock(record: &Value) -> Option<(u64, u64, &str)> {
+    let clock = record.as_object()?.get("c")?.as_str()?;
+    let first_comma = clock.find(',')?;
+    if first_comma == 0 {
+        return None;
+    }
+    let rest = &clock[first_comma + 1..];
+    let second_rel = rest.find(',')?;
+    if second_rel == 0 || second_rel + 1 >= rest.len() {
+        return None;
+    }
+    let physical_time = clock[..first_comma].parse::<u64>().ok()?;
+    let logical_counter = rest[..second_rel].parse::<u64>().ok()?;
+    let peer_id = &rest[second_rel + 1..];
+    Some((physical_time, logical_counter, peer_id))
+}
+
 fn chunk_flock_bundle(bundle: &Value, max_bytes: usize) -> Option<Vec<Value>> {
     if max_bytes == 0 {
         return None;
@@ -1544,10 +1561,24 @@ fn chunk_flock_bundle(bundle: &Value, max_bytes: usize) -> Option<Vec<Value>> {
     if base_bytes > max_bytes {
         return None;
     }
+    // Sort entries by HLC clock ascending before chunking, matching TS
+    // `chunkFlockBundle`: if a connection drops mid-catch-up after chunk 0 is
+    // imported, the client's version vector stays strictly behind every entry
+    // in later chunks so reconnect re-exports them without data loss.
+    let mut ordered_entries: Vec<(&String, &Value, Option<(u64, u64, &str)>)> = entries
+        .iter()
+        .map(|(k, v)| (k, v, parse_flock_record_clock(v)))
+        .collect();
+    ordered_entries.sort_by(|a, b| match (a.2, b.2) {
+        (Some(ca), Some(cb)) => ca.cmp(&cb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
     let mut chunks = Vec::new();
     let mut current = Map::new();
     let mut current_bytes = base_bytes;
-    for (k, v) in entries {
+    for (k, v, _) in ordered_entries {
         let entry_size =
             serde_json::to_string(k).ok()?.len() + serde_json::to_string(v).ok()?.len() + 2;
         if base_bytes + entry_size > max_bytes {
@@ -1826,6 +1857,7 @@ async fn handle_client_line(
                         );
                         return;
                     }
+                    let is_doc_room = matches!(room, DataPlaneRoom::Doc { .. });
                     let mut upd_envelope = Map::new();
                     upd_envelope.insert("type".to_string(), json!("update"));
                     upd_envelope.insert(
@@ -1835,6 +1867,13 @@ async fn handle_client_line(
                     upd_envelope.insert("workspaceId".to_string(), json!(workspace_id));
                     upd_envelope.insert("peerId".to_string(), json!(peer_id));
                     upd_envelope.insert("room".to_string(), room_val.clone());
+                    if is_doc_room {
+                        if let Some(sv) = &sync_res.server_version {
+                            upd_envelope.insert("serverVersion".to_string(), json!(sv));
+                        }
+                    } else {
+                        upd_envelope.insert("requestId".to_string(), json!(request_id));
+                    }
                     let joined_payload_budget = compute_payload_budget(&hub.limits, &joined);
                     let update_payload_budget = compute_payload_budget(&hub.limits, &upd_envelope);
                     let payloads = match sync_res.payload {
@@ -1866,14 +1905,6 @@ async fn handle_client_line(
                         }
                         None => Vec::new(),
                     };
-                    let became_observed = hub.subscribe(
-                        conn_id,
-                        workspace_id,
-                        peer_id,
-                        &room,
-                        sync_res.server_version.clone(),
-                        tx.clone(),
-                    );
                     let mut extra_updates = Vec::new();
                     let fits_in_joined = payloads.len() == 1
                         && payloads[0].get("kind").and_then(Value::as_str)
@@ -1884,16 +1915,70 @@ async fn handle_client_line(
                     if fits_in_joined {
                         joined.insert("payload".to_string(), payloads[0].clone());
                     } else if !payloads.is_empty() {
+                        if !is_doc_room {
+                            joined.insert("catchUpChunks".to_string(), json!(payloads.len()));
+                            let joined_too_large =
+                                serde_json::to_string(&Value::Object(joined.clone()))
+                                    .map(|s| s.len() + 1 > hub.limits.max_frame_bytes)
+                                    .unwrap_or(true);
+                            if joined_too_large {
+                                send_room_error(
+                                    tx,
+                                    workspace_id,
+                                    peer_id,
+                                    Some(request_id),
+                                    &room_val,
+                                    LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
+                                    "Room join reply exceeds local data-plane frame budget",
+                                    true,
+                                );
+                                send_room_status(
+                                    tx,
+                                    workspace_id,
+                                    peer_id,
+                                    &room_val,
+                                    "error",
+                                    OutboundClass::Control,
+                                );
+                                return;
+                            }
+                        }
                         extra_updates = payloads;
                     }
+                    let became_observed = hub.subscribe(
+                        conn_id,
+                        workspace_id,
+                        peer_id,
+                        &room,
+                        sync_res.server_version.clone(),
+                        tx.clone(),
+                    );
                     if send_json_with_class(tx, &Value::Object(joined), OutboundClass::OrderedRoom)
                         .is_disconnected()
                     {
                         hub.unregister_connection(conn_id);
                         return;
                     }
-                    for extra in extra_updates {
-                        let mut upd = upd_envelope.clone();
+                    let last_extra_idx = extra_updates.len().saturating_sub(1);
+                    for (idx, extra) in extra_updates.into_iter().enumerate() {
+                        let mut upd = Map::new();
+                        upd.insert("type".to_string(), json!("update"));
+                        upd.insert(
+                            "protocolVersion".to_string(),
+                            json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                        );
+                        upd.insert("workspaceId".to_string(), json!(workspace_id));
+                        upd.insert("peerId".to_string(), json!(peer_id));
+                        upd.insert("room".to_string(), room_val.clone());
+                        if is_doc_room {
+                            if idx == last_extra_idx {
+                                if let Some(sv) = &sync_res.server_version {
+                                    upd.insert("serverVersion".to_string(), json!(sv));
+                                }
+                            }
+                        } else {
+                            upd.insert("requestId".to_string(), json!(request_id));
+                        }
                         upd.insert("payload".to_string(), extra);
                         match send_json_with_class(
                             tx,

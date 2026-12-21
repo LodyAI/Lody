@@ -1077,6 +1077,213 @@ describe('LocalLoroTransportAdapter workspace subscribe retry', () => {
       await server.disposeLegacy();
     }
   });
+
+  it('does not re-upload server doc history after a chunked join when client uploads an offline edit first', async () => {
+    const serverDoc = new LoroDoc();
+    serverDoc.getText('t').insert(0, 'server-history-'.repeat(400));
+    serverDoc.commit();
+
+    const clientDoc = new LoroDoc();
+    clientDoc.getText('t').insert(0, 'offline-');
+    clientDoc.commit();
+
+    const server = new LocalLoroDataPlaneServerLegacy({
+      writerLegacy,
+      workspaceId: 'ws-doc-baseline',
+      resolveDoc: async () => serverDoc,
+      resolveFlockDoc: async () => {
+        throw new Error('unused');
+      },
+      maxPayloadBytes: 512,
+    });
+
+    const serverOutbox: LocalLoroDataPlaneServerMessage[] = [];
+    const clientOutbox: LocalLoroDataPlaneClientMessage[] = [];
+    const clientListeners = new Set<(message: LocalLoroDataPlaneServerMessage) => void>();
+    const serverConn: LocalLoroDataPlaneServerConnection = {
+      id: 'dp:doc-baseline',
+      send: (message) => {
+        serverOutbox.push(message);
+      },
+    };
+    const adapter = new LocalLoroTransportAdapter({
+      workspaceId: 'ws-doc-baseline',
+      peerId: 'renderer:doc-baseline',
+      maxPayloadBytes: 512,
+      connection: {
+        send: (message) => {
+          clientOutbox.push(message);
+          if (message.type !== 'ping') {
+            void server.handleMessage(serverConn, message);
+          }
+        },
+        onMessage: (listener) => {
+          clientListeners.add(listener);
+          return () => clientListeners.delete(listener);
+        },
+        onStatusChange: () => () => {},
+        isConnected: () => true,
+      },
+    });
+
+    const flushServer = async () => {
+      for (let i = 0; i < 20; i += 1) {
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.resolve();
+      }
+    };
+
+    try {
+      const sub = adapter.joinDocRoom('doc-big', clientDoc);
+      await flushServer();
+
+      // Deliver `joined` alone first so the client immediately uploads its
+      // pre-existing offline edit BEFORE the server's doc-update-chunk frames arrive.
+      const joinedIdx = serverOutbox.findIndex((m) => m.type === 'joined');
+      expect(joinedIdx).toBeGreaterThanOrEqual(0);
+      const [joinedMsg] = serverOutbox.splice(joinedIdx, 1);
+      for (const listener of clientListeners) listener(joinedMsg!);
+      await flushServer();
+
+      // Deliver all remaining doc-update-chunk catch-up frames.
+      while (serverOutbox.length > 0) {
+        const msg = serverOutbox.shift()!;
+        for (const listener of clientListeners) listener(msg);
+      }
+      await flushServer();
+
+      expect(sub.status).toBe('joined');
+      expect(clientDoc.getText('t').toString()).toContain('server-history-');
+
+      // Now make a 1-char edit on the client: it must upload only the tiny delta,
+      // NOT re-upload the server's entire history.
+      clientOutbox.length = 0;
+      clientDoc.getText('t').insert(clientDoc.getText('t').length, '!');
+      clientDoc.commit();
+      await flushServer();
+
+      const docUploads = clientOutbox.filter(
+        (m): m is Extract<LocalLoroDataPlaneClientMessage, { type: 'update' }> =>
+          m.type === 'update'
+      );
+      expect(docUploads).toHaveLength(1);
+      expect(docUploads[0]?.payload.kind).toBe('doc-update');
+      expect(
+        docUploads[0]?.payload.kind === 'doc-update' ? docUploads[0].payload.dataBase64.length : 0
+      ).toBeLessThan(300);
+      expect(serverDoc.getText('t').toString()).toBe(clientDoc.getText('t').toString());
+    } finally {
+      await adapter.close();
+      await server.disposeLegacy();
+    }
+  });
+
+  it('holds Flock firstSyncedWithRemote until all decoupled join catch-up chunks finish importing', async () => {
+    const serverFlock = new MemoryFlock('server-main');
+    for (let index = 0; index < 30; index += 1) {
+      const peer = new MemoryFlock(`peer-catchup-${String(index).padStart(4, '0')}`);
+      peer.set(`["m","session-${index}","machineId"]`, `machine-${'甲'.repeat(20)}-${index}`);
+      serverFlock.importJson(peer.exportJson({}));
+    }
+
+    const maxFrameBytes = 4_096;
+    const maxPayloadBytes = maxFrameBytes - 256;
+    const server = new LocalLoroDataPlaneServerLegacy({
+      writerLegacy,
+      workspaceId: 'ws-flock-barrier',
+      resolveDoc: async () => new LoroDoc(),
+      resolveMetaFlock: async () => serverFlock,
+      resolveFlockDoc: async () => {
+        throw new Error('unused');
+      },
+      maxFrameBytes,
+      maxPayloadBytes,
+    });
+
+    const serverOutbox: LocalLoroDataPlaneServerMessage[] = [];
+    const clientListeners = new Set<(message: LocalLoroDataPlaneServerMessage) => void>();
+    const serverConn: LocalLoroDataPlaneServerConnection = {
+      id: 'dp:flock-barrier',
+      send: (message) => {
+        serverOutbox.push(message);
+      },
+    };
+    const clientFlock = new MemoryFlock('client-cold');
+    const adapter = new LocalLoroTransportAdapter({
+      workspaceId: 'ws-flock-barrier',
+      peerId: 'renderer:flock-barrier',
+      maxFrameBytes,
+      maxPayloadBytes,
+      joinAttemptTimeoutMs: 5_000,
+      connection: {
+        send: (message) => {
+          if (message.type !== 'ping') {
+            void server.handleMessage(serverConn, message);
+          }
+        },
+        onMessage: (listener) => {
+          clientListeners.add(listener);
+          return () => clientListeners.delete(listener);
+        },
+        onStatusChange: () => () => {},
+        isConnected: () => true,
+      },
+    });
+
+    const flush = async () => {
+      for (let i = 0; i < 10; i += 1) {
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.resolve();
+      }
+    };
+
+    try {
+      const sub = adapter.joinMetaRoom(clientFlock);
+      let firstSyncedResolved = false;
+      void sub.firstSyncedWithRemote.then(() => {
+        firstSyncedResolved = true;
+      });
+      await flush();
+
+      const joinedMsg = serverOutbox.shift()!;
+      expect(joinedMsg.type).toBe('joined');
+      expect(joinedMsg.type === 'joined' ? joinedMsg.catchUpChunks : 0).toBeGreaterThan(1);
+      expect(serverOutbox.length).toBe(
+        joinedMsg.type === 'joined' ? joinedMsg.catchUpChunks : -1
+      );
+
+      // Deliver bare `joined`: must NOT declare joined or resolve firstSynced yet.
+      for (const listener of clientListeners) listener(joinedMsg);
+      await flush();
+      expect(sub.status).toBe('connecting');
+      expect(firstSyncedResolved).toBe(false);
+
+      // Deliver all chunks except the last one: still must NOT resolve firstSynced.
+      while (serverOutbox.length > 1) {
+        const chunkMsg = serverOutbox.shift()!;
+        for (const listener of clientListeners) listener(chunkMsg);
+        await flush();
+        expect(sub.status).toBe('connecting');
+        expect(firstSyncedResolved).toBe(false);
+      }
+
+      // Deliver the final catch-up chunk: now firstSynced resolves AND every entry is present.
+      const lastChunk = serverOutbox.shift()!;
+      for (const listener of clientListeners) listener(lastChunk);
+      await flush();
+
+      expect(sub.status).toBe('joined');
+      expect(firstSyncedResolved).toBe(true);
+      for (let index = 0; index < 30; index += 1) {
+        expect(clientFlock.get(`["m","session-${index}","machineId"]`)).toBe(
+          `machine-${'甲'.repeat(20)}-${index}`
+        );
+      }
+    } finally {
+      await adapter.close();
+      await server.disposeLegacy();
+    }
+  });
 });
 
 let writerLegacy: LocalLoroWriterLegacy;

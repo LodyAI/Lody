@@ -258,8 +258,11 @@ const LocalLoroJoinedMessageSchema = z.object({
   // here.
   serverVersion: z.string().optional(),
   // Down-sync delta the client was missing; absent when the client is already
-  // up to date.
+  // up to date or when the catch-up is streamed in trailing `update` frames.
   payload: LocalLoroDataPlanePayloadSchema.optional(),
+  // Number of trailing catch-up `update` frames carrying `requestId` that must
+  // finish importing before the client marks this join first-synced.
+  catchUpChunks: z.number().int().nonnegative().optional(),
 });
 
 const LocalLoroServerUpdateMessageSchema = z.object({
@@ -269,6 +272,7 @@ const LocalLoroServerUpdateMessageSchema = z.object({
   // Target peer: deltas are exported per peer (from that peer's lastSentVV), so
   // updates are always addressed, never ambient.
   peerId: z.string().min(1),
+  requestId: z.string().min(1).optional(),
   room: LocalLoroDataPlaneRoomSchema,
   serverVersion: z.string().optional(),
   payload: LocalLoroDataPlanePayloadSchema,

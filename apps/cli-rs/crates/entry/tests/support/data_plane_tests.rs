@@ -641,6 +641,8 @@ async fn flock_join_with_large_server_version_stays_within_max_frame_bytes() {
     writer.write_all(ping.as_bytes()).await.expect("write ping");
 
     let mut saw_joined = false;
+    let mut advertised_catch_up_chunks: Option<usize> = None;
+    let mut update_chunk_count = 0usize;
     let mut collected_entries = Map::new();
     loop {
         let mut raw_line = String::new();
@@ -661,12 +663,15 @@ async fn flock_join_with_large_server_version_stays_within_max_frame_bytes() {
                 saw_joined = true;
                 assert_eq!(msg["serverVersion"], server_version);
                 assert!(msg.get("payload").is_none());
+                advertised_catch_up_chunks = msg["catchUpChunks"].as_u64().map(|n| n as usize);
             }
             Some("update") => {
+                update_chunk_count += 1;
                 assert!(
                     msg.get("serverVersion").is_none(),
                     "chunked join updates should not repeat serverVersion"
                 );
+                assert_eq!(msg["requestId"], "req-large-sv");
                 if let Some(map) = msg["payload"]["bundle"]["entries"].as_object() {
                     for (k, v) in map {
                         collected_entries.insert(k.clone(), v.clone());
@@ -680,10 +685,33 @@ async fn flock_join_with_large_server_version_stays_within_max_frame_bytes() {
     }
 
     assert!(saw_joined, "client must receive joined reply");
+    assert!(update_chunk_count > 1);
+    assert_eq!(advertised_catch_up_chunks, Some(update_chunk_count));
     assert_eq!(collected_entries.len(), 40);
 
     shutdown.cancel();
     server_task.await.expect("dp server join");
+}
+
+#[test]
+fn chunk_flock_bundle_orders_entries_by_clock_ascending_not_key() {
+    // Key "a" has a NEWER clock (2000) than key "z" (1000) from the same peer.
+    // Chunk 0 must carry the older clock ("z") so a mid-stream disconnect never
+    // advances the client's peer frontier past an undelivered older record.
+    let bundle = json!({
+        "version": 0,
+        "entries": {
+            "[\"a\",\"newer\"]": { "c": "2000,0,peer-same", "d": "X".repeat(80) },
+            "[\"z\",\"older\"]": { "c": "1000,0,peer-same", "d": "Y".repeat(80) },
+        }
+    });
+    let chunks = chunk_flock_bundle(&bundle, 190).expect("chunkable bundle");
+    assert_eq!(chunks.len(), 2);
+    let chunk0_entries = chunks[0]["entries"].as_object().expect("chunk0 entries");
+    let chunk1_entries = chunks[1]["entries"].as_object().expect("chunk1 entries");
+    assert!(chunk0_entries.contains_key("[\"z\",\"older\"]"));
+    assert!(!chunk0_entries.contains_key("[\"a\",\"newer\"]"));
+    assert!(chunk1_entries.contains_key("[\"a\",\"newer\"]"));
 }
 
 #[cfg(unix)]

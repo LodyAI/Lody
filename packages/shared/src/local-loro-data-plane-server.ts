@@ -1235,23 +1235,14 @@ export class LocalLoroDataPlaneServerLegacy {
             self.releaseRoomIfEmptyLegacy(key, entry);
             return [self.payloadTooLargeError(peerId, entry.room, joinRequestId)];
           }
-          const chunkEnvelope =
-            joinRequestId !== null
-              ? {
-                  type: 'update' as const,
-                  protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-                  workspaceId: self.options.workspaceId,
-                  peerId,
-                  room: entry.room,
-                }
-              : {
-                  type: 'update' as const,
-                  protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-                  workspaceId: self.options.workspaceId,
-                  peerId,
-                  room: entry.room,
-                  serverVersion,
-                };
+          const chunkEnvelope = {
+            type: 'update' as const,
+            protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
+            workspaceId: self.options.workspaceId,
+            peerId,
+            room: entry.room,
+            serverVersion,
+          };
           const chunkBudget = computeDataPlanePayloadBudget({
             maxPayloadBytes: self.maxPayloadBytes,
             maxFrameBytes: self.maxFrameBytes,
@@ -1279,6 +1270,7 @@ export class LocalLoroDataPlaneServerLegacy {
               serverVersion,
             });
           }
+          const lastChunkIndex = chunkPayloads.length - 1;
           for (const [index, payload] of chunkPayloads.entries()) {
             frames.push({
               type: 'update',
@@ -1286,7 +1278,7 @@ export class LocalLoroDataPlaneServerLegacy {
               workspaceId: self.options.workspaceId,
               peerId,
               room: entry.room,
-              ...(joinRequestId === null && index === 0 ? { serverVersion } : {}),
+              ...(index === lastChunkIndex ? { serverVersion } : {}),
               payload,
             });
           }
@@ -1448,14 +1440,15 @@ export class LocalLoroDataPlaneServerLegacy {
         }
         // Multi-chunk catch-up (or a single bundle that only fits once separated
         // from a large `serverVersion`): send `joined` first without a payload
-        // so the reply frame stays small and cannot overflow the relay cap, then
-        // stream chunked `update` frames behind it without repeating
-        // `serverVersion` on every chunk.
+        // (advertising `catchUpChunks`) so the reply frame stays small and cannot
+        // overflow the relay cap, then stream chunked `update` frames tagged with
+        // `requestId` behind it without repeating `serverVersion` on every chunk.
         const updateEnvelope = {
           type: 'update' as const,
           protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION as 7,
           workspaceId: self.options.workspaceId,
           peerId,
+          requestId: joinRequestId,
           room: entry.room,
         };
         const updatePayloadBudget = computeDataPlanePayloadBudget({
@@ -1471,7 +1464,16 @@ export class LocalLoroDataPlaneServerLegacy {
           self.releaseRoomIfEmptyLegacy(key, entry);
           return [self.payloadTooLargeError(peerId, entry.room, joinRequestId)];
         }
-        const frames: LocalLoroDataPlaneServerMessage[] = [joinedEnvelope];
+        const joinedWithCatchUp = {
+          ...joinedEnvelope,
+          catchUpChunks: chunks.length,
+        };
+        if (measureDataPlaneFrameBytes(joinedWithCatchUp) > self.maxFrameBytes) {
+          entry.subscribers.delete(peerId);
+          self.releaseRoomIfEmptyLegacy(key, entry);
+          return [self.payloadTooLargeError(peerId, entry.room, joinRequestId)];
+        }
+        const frames: LocalLoroDataPlaneServerMessage[] = [joinedWithCatchUp];
         for (const chunk of chunks) {
           frames.push({
             ...updateEnvelope,

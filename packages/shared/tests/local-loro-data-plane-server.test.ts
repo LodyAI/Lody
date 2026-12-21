@@ -267,8 +267,12 @@ describe('LocalLoroDataPlaneServerLegacy incremental flock sync', () => {
 
       const updateFrames = frames.filter((m) => m.type === 'update');
       expect(updateFrames.length).toBeGreaterThan(1);
+      expect(joinedFrames[0]?.type === 'joined' ? joinedFrames[0].catchUpChunks : undefined).toBe(
+        updateFrames.length
+      );
       for (const frame of updateFrames) {
         expect(frame.type === 'update' ? frame.serverVersion : 'unexpected').toBeUndefined();
+        expect(frame.type === 'update' ? frame.requestId : undefined).toBe('join-large-version');
       }
 
       const clientFlock = new MemoryFlock('client');
