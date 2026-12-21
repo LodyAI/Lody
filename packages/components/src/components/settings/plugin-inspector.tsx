@@ -55,6 +55,7 @@ import {
   subscribePluginPalette,
 } from '../../plugins/appearance';
 import { clientDiagnostics } from '../../plugins/client-diagnostics';
+import { localizeBuiltinClientManifest } from '../../plugins/builtins/manifest-text';
 import {
   useWorkspaceClientPlugins,
   type ClientCatalogInstallation,
@@ -1905,6 +1906,8 @@ type InspectionOverride = {
 
 type ResolvedPluginRow = {
   entry: ClientCatalogInstallation;
+  /** `entry.dev.manifest`, with built-in text in the product language. */
+  manifest: ClientCatalogInstallation['dev']['manifest'];
   entryKey: string;
   selectionId: string;
   activeInspection?: PluginInspection;
@@ -1931,8 +1934,7 @@ function PluginCatalogCard({
   toggleBusy: boolean;
 }) {
   const { t } = useTranslation();
-  const { entry, activeInspection, phase, canControlMachine } = row;
-  const manifest = entry.dev.manifest;
+  const { entry, manifest, activeInspection, phase, canControlMachine } = row;
   const author = normalizePluginAuthor(manifest.author);
   const description = useLocalizedPluginDescription(manifest);
   const hasCustomSettings = useHasPluginInstallationSettings(entry);
@@ -2115,8 +2117,7 @@ function PluginDetailBody({
   toggleBusy: boolean;
 }) {
   const { t } = useTranslation();
-  const { entry, activeInspection, phase, canControlMachine, performMachine } = row;
-  const manifest = entry.dev.manifest;
+  const { entry, manifest, activeInspection, phase, canControlMachine, performMachine } = row;
   const author = normalizePluginAuthor(manifest.author);
   const description = useLocalizedPluginDescription(manifest);
   const isWorkspaceClient = entry.sourceKey === 'workspace';
@@ -2312,13 +2313,14 @@ function WorkspacePluginsSettings({
         const rawInspection =
           stored && stored.baseline === entry.inspection ? stored.current : entry.inspection;
         const clientDiagLines = clientDiagnostics.read(entry);
+        const manifest = localizeBuiltinClientManifest(entry, t);
         const activeInspection: PluginInspection | undefined = rawInspection
           ? {
               ...rawInspection,
               diagnostics: [...new Set([...rawInspection.diagnostics, ...clientDiagLines])],
               projectValues: entry.projectValues ?? rawInspection.projectValues,
               clientDigest: entry.digest || undefined,
-              manifest: entry.dev.manifest,
+              manifest,
             }
           : undefined;
         const phase = activeInspection ? resolvePhase(activeInspection) : undefined;
@@ -2351,6 +2353,7 @@ function WorkspacePluginsSettings({
         };
         return {
           entry,
+          manifest,
           entryKey,
           selectionId,
           activeInspection,
@@ -2361,7 +2364,7 @@ function WorkspacePluginsSettings({
           performMachine,
         };
       });
-  }, [catalogRevision, diagRevision, machineId, machines, overrides, owner, pluginId]);
+  }, [catalogRevision, diagRevision, machineId, machines, overrides, owner, pluginId, t]);
 
   const handleHostToggle = (row: ResolvedPluginRow, nextChecked: boolean) => {
     const { entry, activeInspection, selectionId, performMachine } = row;
@@ -2420,7 +2423,7 @@ function WorkspacePluginsSettings({
   const visibleRows = rows.filter((row) => {
     if (filterMode === 'enabled' && !isRowEnabled(row)) return false;
     if (!normalizedQuery) return true;
-    const manifest = row.entry.dev.manifest;
+    const manifest = row.manifest;
     const author = normalizePluginAuthor(manifest.author);
     const haystack = [
       manifest.id,

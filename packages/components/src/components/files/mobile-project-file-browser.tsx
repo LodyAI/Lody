@@ -378,6 +378,7 @@ function FilesBreadcrumb({
   readonly onNavigateRoot: () => void;
   readonly onNavigateSegment: (index: number) => void;
 }) {
+  const { t } = useTranslation();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
   useEffect(() => {
@@ -394,7 +395,7 @@ function FilesBreadcrumb({
       <button
         type="button"
         onClick={onNavigateRoot}
-        aria-label="Root"
+        aria-label={t('sessions.codeSession.files.rootCrumb', 'Root')}
         {...stylex.props(styles.rootCrumb)}
       >
         <Home {...stylex.props(styles.smallIcon)} aria-hidden="true" />

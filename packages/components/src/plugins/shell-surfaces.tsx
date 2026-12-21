@@ -218,7 +218,7 @@ export function PluginSidebar({
       {active ? active.render(props, () => select(undefined)) : children}
       {list.filter((s) => s.kind === 'footer').map((s) => s.render(props))}
       {list.some((s) => s.kind === 'statusItem') && (
-        <footer aria-label="Plugin status">
+        <footer aria-label={t('plugins.statusBar', 'Plugin status')}>
           {list
             .filter((s) => s.kind === 'statusItem')
             .map((s) => s.render({ workspace: props.workspace }))}

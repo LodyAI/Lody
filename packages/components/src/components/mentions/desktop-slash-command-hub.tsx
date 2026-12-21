@@ -441,7 +441,7 @@ function MachineMicroBars({
       />
       {summary.disk ? (
         <MicroBarStat
-          label="Disk"
+          label={t('chat.machineSelector.diskLabel', 'Disk')}
           percent={summary.disk.usedPct}
           tone={summary.disk.tone}
           valueText={`${summary.disk.freeText} ${t('chat.machineSelector.diskFreeSuffix', 'free')}`}

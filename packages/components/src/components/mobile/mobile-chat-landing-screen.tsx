@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { PanelLeft } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
@@ -108,6 +109,7 @@ export function MobileChatLandingScreen({
   agentConfigHint,
   onOpenMobileDrawer,
 }: MobileChatLandingScreenProps) {
+  const { t } = useTranslation();
   return (
     <div {...stylex.props(styles.root)}>
       <div {...stylex.props(styles.column)}>
@@ -120,7 +122,9 @@ export function MobileChatLandingScreen({
             onClick={onOpenMobileDrawer}
           >
             <PanelLeft className={stylex.props(styles.menuIcon).className} />
-            <span {...stylex.props(styles.visuallyHidden)}>Open sidebar</span>
+            <span {...stylex.props(styles.visuallyHidden)}>
+              {t('sidebar.mobile.open', 'Open sidebar')}
+            </span>
           </Button>
           <span {...stylex.props(styles.visuallyHidden)}>{title}</span>
         </div>

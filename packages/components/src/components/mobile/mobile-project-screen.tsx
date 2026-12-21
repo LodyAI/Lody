@@ -1311,7 +1311,10 @@ export function ConversationRow({
         </span>
       ) : null}
       {conversation.isWorktree ? (
-        <WorktreeIcon {...stylex.props(styles.rowWorktree)} aria-label="Worktree" />
+        <WorktreeIcon
+          {...stylex.props(styles.rowWorktree)}
+          aria-label={t('sessions.infoCard.worktree', 'Worktree')}
+        />
       ) : null}
       {isPrMergeFailed ? (
         <span data-session-pr-merge-phase="failed" {...stylex.props(styles.prMergeMark)}>

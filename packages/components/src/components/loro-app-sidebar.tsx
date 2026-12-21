@@ -4851,6 +4851,14 @@ export function LoroAppSidebar({
       connectionOffline: t('chat.mobileHome.connectionBanner.offline', 'Offline'),
       workspaceSyncing: t('sidebar.workspace.syncing', 'Syncing workspace…'),
       filter: filterLabels,
+      updated: {
+        heading: t('sidebar.updated.heading', 'Chats'),
+        emptyTitle: t('sidebar.updated.empty.title', 'Nothing yet'),
+        emptyDescription: t(
+          'sidebar.updated.empty.description',
+          'Start a chat or open a worktree to see it here.'
+        ),
+      },
     };
   }, [t, filterLabels]);
 
