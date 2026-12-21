@@ -15,8 +15,21 @@ use tokio_util::task::TaskTracker;
 /// Electron's `CLI_QUIT_GRACE_MS` (10s).
 pub const DEFAULT_DAEMON_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
+/// Resolved cloud sync bridge and optional confirmed account user id.
+pub type DeferredRemoteSyncResult = Option<(Arc<dyn lody_app::RemoteSyncBridge>, Option<String>)>;
+
+/// Boxed future returned by [`DeferredRemoteSyncResolver::resolve`].
+pub type DeferredRemoteSyncFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = DeferredRemoteSyncResult> + Send + 'a>>;
+
+/// Resolves an embedded daemon's cloud sync bridge and confirmed account user id asynchronously
+/// after local IPC is already serving so slow/hanging cloud endpoints never block local startup.
+pub trait DeferredRemoteSyncResolver: Send + Sync {
+    fn resolve(&self, machine_id: String) -> DeferredRemoteSyncFuture<'_>;
+}
+
 /// Lifecycle options for a foreground local daemon instance.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct LocalDaemonOptions {
     /// Watch stdin on a detached thread and trigger graceful shutdown on EOF.
     /// Must only be enabled when a supervisor explicitly keeps the stdin pipe open.
@@ -25,6 +38,49 @@ pub struct LocalDaemonOptions {
     pub shutdown_budget: Option<Duration>,
     /// Optional external cancellation token (used by embedded callers and tests).
     pub external_shutdown: Option<CancellationToken>,
+    /// Skip acquiring `app-server.lock` when an embedding host (`lody-app-server`) already owns it.
+    pub skip_data_dir_lock: bool,
+    /// Skip installing process-wide SIGINT/SIGTERM signal handlers when embedded;
+    /// the host drives shutdown via `external_shutdown`.
+    pub skip_signal_handlers: bool,
+    /// Optional watch channel updated to `true` once sockets are bound and `run/daemon.json` is written.
+    pub ready_tx: Option<tokio::sync::watch::Sender<bool>>,
+    /// When true (DesktopHost-managed mode), never fall back to standalone CLI `credentials.json` on disk.
+    pub desktop_host_managed: bool,
+    /// Confirmed DesktopHost user id for `desktop_host_managed` mode (used when cloud catalog is
+    /// temporarily unavailable at startup so local identity never falls back to disk `credentials.json`).
+    pub authenticated_user_id: Option<String>,
+    /// Optional background cloud resolver invoked after local IPC is ready so slow cloud auth/catalog
+    /// cannot delay local daemon availability.
+    pub deferred_remote_sync: Option<Arc<dyn DeferredRemoteSyncResolver>>,
+    /// Shared live indicator flipped to `true` once cloud sync attaches (foreground or background).
+    pub cloud_sync_active_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Optional watch channel signaled `true` once deferred cloud resolution finishes (attached or skipped).
+    pub cloud_sync_settled_tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl std::fmt::Debug for LocalDaemonOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalDaemonOptions")
+            .field("exit_on_stdin_eof", &self.exit_on_stdin_eof)
+            .field("shutdown_budget", &self.shutdown_budget)
+            .field("external_shutdown", &self.external_shutdown.is_some())
+            .field("skip_data_dir_lock", &self.skip_data_dir_lock)
+            .field("skip_signal_handlers", &self.skip_signal_handlers)
+            .field("ready_tx", &self.ready_tx.is_some())
+            .field("desktop_host_managed", &self.desktop_host_managed)
+            .field("authenticated_user_id", &self.authenticated_user_id)
+            .field("deferred_remote_sync", &self.deferred_remote_sync.is_some())
+            .field(
+                "cloud_sync_active_flag",
+                &self.cloud_sync_active_flag.is_some(),
+            )
+            .field(
+                "cloud_sync_settled_tx",
+                &self.cloud_sync_settled_tx.is_some(),
+            )
+            .finish()
+    }
 }
 
 pub(crate) struct EntryTaskScope {
@@ -227,7 +283,9 @@ pub(crate) struct DaemonCleanupState {
     pub(crate) mcp_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) term_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) dp_task: Option<tokio::task::JoinHandle<()>>,
-    pub(crate) remote_handle: Option<Arc<dyn lody_app::RemoteSyncHandle>>,
+    pub(crate) data_plane_sync: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
+    pub(crate) dp_broadcaster: Option<crate::data_plane::DataPlaneBroadcaster>,
+    pub(crate) remote_handle: Arc<parking_lot::Mutex<Option<Arc<dyn lody_app::RemoteSyncHandle>>>>,
 }
 
 impl DaemonCleanupState {
@@ -246,13 +304,21 @@ impl DaemonCleanupState {
             mcp_task: None,
             term_task: None,
             dp_task: None,
-            remote_handle: None,
+            data_plane_sync: None,
+            dp_broadcaster: None,
+            remote_handle: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
     pub(crate) async fn shutdown(mut self, entry_scope: EntryTaskScope, budget: Duration) {
         entry_scope.cancel.cancel();
-        if let Some(rh) = self.remote_handle.take() {
+        if let Some(dp) = self.data_plane_sync.take() {
+            dp.clear_push_sink();
+        }
+        if let Some(broadcaster) = self.dp_broadcaster.take() {
+            broadcaster.clear_callbacks();
+        }
+        if let Some(rh) = self.remote_handle.lock().take() {
             rh.shutdown();
         }
         let tasks_budget = (budget / 2).max(Duration::from_millis(25)).min(budget);
@@ -302,6 +368,9 @@ impl DaemonCleanupState {
             if let Some(task) = mcp_task.take() {
                 task.abort();
             }
+        }
+        if let Some(rh) = self.remote_handle.lock().take() {
+            rh.shutdown();
         }
 
         let svc_for_drain = Arc::clone(&self.service);

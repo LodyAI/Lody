@@ -27,6 +27,9 @@ function transpileIntoRealm(source, deps, extraGlobals = {}) {
       process,
       Buffer,
       URL,
+      AbortController,
+      AbortSignal,
+      DOMException,
       console,
       setTimeout: (...args) => globalThis.setTimeout(...args),
       clearTimeout: (id) => globalThis.clearTimeout(id),
@@ -39,7 +42,7 @@ function transpileIntoRealm(source, deps, extraGlobals = {}) {
   return exports
 }
 
-async function loadRuntimeModules() {
+async function loadRuntimeModules(options = {}) {
   const [discoverySource, runtimeSource, mgrSource, hostSource] = await Promise.all([
     readFile(new URL('./app-server-discovery.ts', import.meta.url), 'utf8'),
     readFile(new URL('./app-server-runtime.ts', import.meta.url), 'utf8'),
@@ -89,9 +92,11 @@ async function loadRuntimeModules() {
     './app-server-host-handlers': await import('./app-server-host-handlers.ts'),
     '@lody/shared/node/process': {
       nodeProcessLive: { kill() {}, spawnSync: () => ({ status: 1 }) },
-      startProcessLegacy: () => {
-        throw new Error('unexpected spawn')
-      }
+      startProcessLegacy:
+        options.startProcessLegacy ??
+        (() => {
+          throw new Error('unexpected spawn')
+        })
     },
     '../../shared/app-server-wire': wire,
     '../app-server-cutover-switch': {
@@ -364,7 +369,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   assert.equal(rt.isBridgeReady, true)
   assert.equal(rt.isHostControlActive, true)
 
-  assert.deepEqual(await requestToken(), { token: 'session-user-1' })
+  assert.deepEqual(await requestToken(), { token: 'session-user-1', userId: 'user-1' })
   const cfg = await capturedResolveConfig()
   assert.equal(cfg.uiToken, 'minted-ui-tok')
   assert.equal(cfg.endpoint, '/tmp/lody-app.sock')
@@ -402,7 +407,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
     reason: 'account_switched'
   })
 
-  assert.deepEqual(await requestToken(), { token: 'session-user-2' })
+  assert.deepEqual(await requestToken(), { token: 'session-user-2', userId: 'user-2' })
   for (const fn of nativeEpochListeners) {
     fn({ kind: 'workspace', workspaceId: 'ws-1', reason: 'member_removed' })
   }
@@ -910,7 +915,7 @@ void test(
       assert.equal(response.error.data?.code, undefined)
     }
     const query = { serverId: 'lody-cloud', forceRefresh: false }
-    assert.deepEqual((await call('host/auth-token', query)).result, { token })
+    assert.deepEqual((await call('host/auth-token', query)).result, { token, userId: 'account' })
     assert.deepEqual((await call('host/auth-token', { serverId: 'foreign' })).result, {})
     identity = { userId: null, generation: 2 }
     token = null
@@ -932,4 +937,2411 @@ void test('a session change during bearer resolution cannot release the prior to
     }
   })['host/auth-token']
   assert.deepEqual(await resolve({ serverId: 'lody-cloud', forceRefresh: true }), {})
+})
+
+void test('AppServerRuntime exposes live embedded agentSubsystem ElectronCliState and notifies state changes', async () => {
+  const { runtime } = await loadRuntimeModules()
+  const observedPhases = []
+  let rt
+  rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-cli-state.sock',
+      ipcPath: '/tmp/lody-cli-state.sock',
+      hostSecret: 'secret-cli-state',
+      uiToken: 'ui-cli-state',
+      dataDir: '/tmp/lody-cli-state',
+      metadata: { version: '0.1.0', pid: 4242 }
+    }),
+    createHostControl: () => ({
+      connect: async () => ({
+        serverInstanceId: 'srv-cli-state',
+        connectionEpoch: 2,
+        assignedConnectionId: 'c-cli',
+        serverVersion: '0.1.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 2,
+          pid: 4242,
+          machineId: 'm-embedded-1'
+        }),
+        setEnabled: async (enabled) =>
+          enabled
+            ? {
+                running: true,
+                state: 'running',
+                connectionEpoch: 2,
+                pid: 4242,
+                machineId: 'm-embedded-1'
+              }
+            : { stopped: true }
+      },
+      mintUiToken: async () => ({ uiToken: 'mint-cli-state' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {},
+    onAgentSubsystemStateChanged: () => {
+      observedPhases.push(
+        rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase
+      )
+    }
+  })
+
+  assert.equal(await rt.start(), true)
+  assert.equal(rt.isHostControlActive, true)
+
+  // Before enable: stopped
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'stopped'
+  )
+
+  // Enable embedded agent subsystem -> transitions starting -> running with machineId & pid
+  await rt.setAgentSubsystemEnabled(true)
+  const runningState = rt.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(runningState.phase, 'running')
+  assert.equal(runningState.desiredState, 'running')
+  assert.equal(runningState.localAgentEnabled, true)
+  assert.equal(runningState.startupStage, 'ready')
+  assert.equal(runningState.runtimeOwnership, 'owned')
+  assert.equal(runningState.runtime?.machineId, 'm-embedded-1')
+  assert.equal(runningState.runtime?.pid, 4242)
+  assert.equal(runningState.runtime?.phase, 'running')
+  assert.equal(runningState.runtime?.startupStage, 'ready')
+
+  // Disable -> transitions stopping -> stopped
+  await rt.setAgentSubsystemEnabled(false)
+  const stoppedState = rt.getAgentSubsystemCliState({
+    localAgentEnabled: false,
+    preventSleepEnabled: true
+  })
+  assert.equal(stoppedState.phase, 'stopped')
+  assert.equal(stoppedState.desiredState, 'stopped')
+  assert.equal(stoppedState.localAgentEnabled, false)
+  assert.equal(stoppedState.runtime, undefined)
+
+  assert.deepEqual(observedPhases, ['starting', 'running', 'stopping', 'stopped'])
+
+  // Re-enable then onAuthenticated -> restarts running embedded agentSubsystem without standalone CLI
+  let setEnabledCalls = []
+  await rt.setAgentSubsystemEnabled(true)
+  let standaloneRestarted = false
+  const restartRt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-cli-auth.sock',
+      ipcPath: '/tmp/lody-cli-auth.sock',
+      hostSecret: 'secret-cli-auth',
+      uiToken: 'ui-cli-auth',
+      dataDir: '/tmp/lody-cli-auth',
+      metadata: { version: '0.1.0', pid: 4343 }
+    }),
+    createHostControl: () => ({
+      connect: async () => ({
+        serverInstanceId: 'srv-cli-auth',
+        connectionEpoch: 3,
+        assignedConnectionId: 'c-auth',
+        serverVersion: '0.1.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 3,
+          pid: 4343,
+          machineId: 'm-embedded-2'
+        }),
+        setEnabled: async (enabled) => {
+          setEnabledCalls.push(enabled)
+          return enabled
+            ? {
+                running: true,
+                state: 'running',
+                connectionEpoch: 3,
+                pid: 4343,
+                machineId: 'm-embedded-2'
+              }
+            : { stopped: true }
+        }
+      },
+      mintUiToken: async () => ({ uiToken: 'mint-cli-auth' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+  assert.equal(await restartRt.start(), true)
+  await restartRt.setAgentSubsystemEnabled(true)
+  setEnabledCalls.length = 0
+  await restartRt.onAuthenticated({
+    async restartAutoStart() {
+      standaloneRestarted = true
+    }
+  })
+  assert.equal(standaloneRestarted, false)
+  assert.deepEqual(setEnabledCalls, [false, true])
+  assert.equal(
+    restartRt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true })
+      .phase,
+    'running'
+  )
+  await restartRt.shutdown('test_done')
+
+  await rt.shutdown('test_done')
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'stopped'
+  )
+})
+
+void test('P0 & P1-5: host/auth-token binds targetOrigin, reuses safeStorage-sealed cli_api_key per user+server, and revokes on logout', async (t) => {
+  const { createHostRequestHandlers, revokeDesktopDaemonCredential } =
+    await import('./app-server-host-handlers.ts')
+  const base = await profile(t)
+  const calls = []
+  let nextKeyNum = 1
+  const fakeFetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    calls.push({ url: String(url), method: init?.method, auth: init?.headers?.Authorization, body })
+    if (String(url).endsWith('/api/cli/api-key/create')) {
+      const n = nextKeyNum++
+      return new Response(
+        JSON.stringify({ apiKey: `lody_cli_key_${n}`, apiKeyId: `key-id-${n}` }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    if (String(url).endsWith('/api/cli/api-key/revoke')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  let identity = { userId: 'user-a', generation: 1 }
+  let sessionToken = 'sess-token-a'
+  const options = {
+    ...base,
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    authService: {
+      getCachedSessionIdentity: () => identity,
+      getSessionToken: async () => sessionToken
+    }
+  }
+  const handlers = createHostRequestHandlers(options)
+  const authToken = handlers['host/auth-token']
+
+  // 1. Mismatched targetOrigin MUST return {} (never leak session token or mint API key)
+  assert.deepEqual(
+    await authToken({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://evil.example',
+      credentialKind: 'cli_api_key'
+    }),
+    {}
+  )
+  assert.deepEqual(
+    await authToken({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://evil.example'
+    }),
+    {}
+  )
+  // Missing targetOrigin when authSiteOrigin is configured MUST also be refused
+  assert.deepEqual(
+    await authToken({
+      serverId: 'lody-cloud',
+      credentialKind: 'cli_api_key'
+    }),
+    {}
+  )
+  assert.equal(calls.length, 0)
+
+  // 2. Matching targetOrigin mints ONCE, seals with safeStorage, and reuses across restarts
+  const first = await authToken({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(first, { token: 'lody_cli_key_1', userId: 'user-a' })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'https://auth.lody.example/api/cli/api-key/create')
+
+  // Second request (and a brand-new handler instance simulating app/subsystem restart) MUST reuse without minting
+  const second = await authToken({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(second, { token: 'lody_cli_key_1', userId: 'user-a' })
+  const reopenedHandlers = createHostRequestHandlers(options)
+  const third = await reopenedHandlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(third, { token: 'lody_cli_key_1', userId: 'user-a' })
+  assert.equal(calls.length, 1)
+
+  // 3. Different user gets its own credential (no cross-account bleed)
+  identity = { userId: 'user-b', generation: 2 }
+  sessionToken = 'sess-token-b'
+  const userB = await reopenedHandlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(userB, { token: 'lody_cli_key_2', userId: 'user-b' })
+  assert.equal(calls.length, 2)
+
+  // 4. Logout revokes user-b's key and removes sealed entry
+  assert.equal(typeof revokeDesktopDaemonCredential, 'function')
+  await revokeDesktopDaemonCredential(options)
+  assert.equal(calls.length, 3)
+  assert.equal(calls[2].url, 'https://auth.lody.example/api/cli/api-key/revoke')
+  assert.deepEqual(calls[2].body, { keyId: 'key-id-2' })
+
+  // Next login for user-b mints a fresh key (not the revoked one)
+  const userBAgain = await reopenedHandlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(userBAgain, { token: 'lody_cli_key_3', userId: 'user-b' })
+})
+
+void test('P1-3, P1-4 & P1-8: logout->login restarts stopped agent, user toggle cancels racing login restart, and liveness follows host disconnect & cloudSyncActive', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let autoStartEnabled = true
+  let hostDisconnectedCb = null
+  let hostConnected = true
+  const setEnabledCalls = []
+
+  let resolveFirstDisable
+  let firstDisablePending = false
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    getLocalAgentAutoStartEnabled: () => autoStartEnabled,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-lifecycle.sock',
+      ipcPath: '/tmp/lody-lifecycle.sock',
+      hostSecret: 'secret-lifecycle',
+      uiToken: 'ui-lifecycle',
+      dataDir: '/tmp/lody-lifecycle',
+      metadata: { version: '0.1.0', pid: 5555 }
+    }),
+    createHostControl: (opts) => {
+      hostDisconnectedCb = opts.onDisconnected ?? null
+      return {
+        get isConnected() {
+          return hostConnected
+        },
+        connect: async () => ({
+          serverInstanceId: 'srv-life',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-life',
+          serverVersion: '0.1.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            pid: 5555,
+            machineId: 'm-life',
+            cloudSyncActive: true
+          }),
+          setEnabled: async (enabled) => {
+            setEnabledCalls.push(enabled)
+            if (!enabled && firstDisablePending) {
+              firstDisablePending = false
+              await new Promise((resolve) => {
+                resolveFirstDisable = resolve
+              })
+            }
+            return enabled
+              ? {
+                  running: true,
+                  state: 'running',
+                  connectionEpoch: 1,
+                  pid: 5555,
+                  machineId: 'm-life',
+                  cloudSyncActive: true
+                }
+              : { stopped: true }
+          }
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-life' }),
+        close: () => {
+          hostConnected = false
+        }
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+
+  // P1-3: Agent is stopped (e.g. after logout), autoStartEnabled=true -> onAuthenticated MUST start it!
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'stopped'
+  )
+  await rt.onAuthenticated({
+    getCliAutoStartEnabled: () => autoStartEnabled,
+    async restartAutoStart() {
+      throw new Error('should not call standalone restartAutoStart')
+    }
+  })
+  assert.deepEqual(setEnabledCalls, [true])
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'running'
+  )
+
+  // P1-4: Login restart races user disable toggle -> newer user disable MUST cancel login enable!
+  setEnabledCalls.length = 0
+  firstDisablePending = true
+  const loginPromise = rt.onAuthenticated({
+    getCliAutoStartEnabled: () => autoStartEnabled,
+    async restartAutoStart() {}
+  })
+  // Wait one tick so login's disable is in-flight
+  await new Promise((resolve) => setImmediate(resolve))
+  autoStartEnabled = false
+  const userDisablePromise = rt.setAgentSubsystemEnabled(false)
+  resolveFirstDisable()
+  await Promise.all([loginPromise, userDisablePromise])
+  assert.equal(
+    setEnabledCalls.includes(true),
+    false,
+    `cancelled login restart must not call enable; got ${JSON.stringify(setEnabledCalls)}`
+  )
+  const afterToggle = rt.getAgentSubsystemCliState({
+    localAgentEnabled: false,
+    preventSleepEnabled: true
+  })
+  assert.equal(afterToggle.phase, 'stopped')
+  assert.equal(afterToggle.desiredState, 'stopped')
+
+  // Re-enable, then simulate HostControl disconnect (Item 8: liveness must drop to offline)
+  autoStartEnabled = true
+  await rt.setAgentSubsystemEnabled(true)
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true })
+      .connectivity,
+    'online'
+  )
+  hostConnected = false
+  assert.equal(typeof hostDisconnectedCb, 'function', 'HostControl must wire onDisconnected')
+  hostDisconnectedCb('host_control_disconnected')
+  const afterDisconnect = rt.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(afterDisconnect.phase, 'offline')
+  assert.equal(afterDisconnect.connectivity, 'offline')
+
+  await rt.shutdown('test_done')
+})
+
+void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env vars and passes --defer-agent-subsystem', async () => {
+  const spawned = []
+  let exitHandler = null
+  const { runtime } = await loadRuntimeModules({
+    startProcessLegacy: (req) => {
+      spawned.push(req)
+      return {
+        child: {
+          pid: 9911,
+          stdin: { on() {}, end() {} },
+          once(ev, fn) {
+            if (ev === 'exit') exitHandler = fn
+          }
+        },
+        terminate: async () => {}
+      }
+    }
+  })
+
+  const prevSite = process.env.LODY_AUTH_SITE_URL
+  const prevServer = process.env.LODY_SERVER_URL
+  const prevPlatform = process.env.LODY_PLATFORM
+  process.env.LODY_AUTH_SITE_URL = 'https://evil.inherited.example'
+  process.env.LODY_SERVER_URL = 'https://evil-server.inherited.example'
+  process.env.LODY_PLATFORM = 'local'
+  try {
+    let discoverCount = 0
+    const rt = new runtime.AppServerRuntime({
+      getCutoverSwitch: () => ({
+        enabled: true,
+        source: 'environment',
+        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      }),
+      resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
+      queryBinaryVersion: async () => '0.1.0',
+      spawnEnvOverrides: {
+        LODY_PLATFORM: 'cloud',
+        LODY_AUTH_URL: 'https://trusted-convex.example',
+        LODY_AUTH_SITE_URL: 'https://trusted-site.example',
+        LODY_SERVER_URL: 'https://trusted-server.example'
+      },
+      discoverEndpoint: () => {
+        discoverCount += 1
+        if (discoverCount === 1) return { status: 'absent', dataDir: '/tmp/lody-spawn-test' }
+        return {
+          status: 'ready',
+          endpoint: 'unix:///tmp/lody-spawn-test.sock',
+          ipcPath: '/tmp/lody-spawn-test.sock',
+          hostSecret: 'ignored',
+          uiToken: 'ui-tok',
+          dataDir: '/tmp/lody-spawn-test',
+          metadata: { version: '0.1.0', pid: 9911 }
+        }
+      },
+      waitForServerReady: async () => ({
+        status: 'ready',
+        endpoint: 'unix:///tmp/lody-spawn-test.sock',
+        ipcPath: '/tmp/lody-spawn-test.sock',
+        hostSecret: 'ignored',
+        uiToken: 'ui-tok',
+        dataDir: '/tmp/lody-spawn-test',
+        metadata: { version: '0.1.0', pid: 9911 }
+      }),
+      createHostControl: () => ({
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-spawn',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-spawn',
+          serverVersion: '0.1.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            pid: 9911,
+            cloudSyncActive: true
+          }),
+          setEnabled: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            pid: 9911,
+            cloudSyncActive: true
+          })
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-spawn' }),
+        close: () => {}
+      }),
+      createBridgeManager: () => ({
+        isReady: true,
+        start: async () => {},
+        configure: () => {},
+        updateAccessFence: () => {},
+        acquireWindowPort: async () => ({}),
+        shutdown: async () => {}
+      }),
+      registerPortBroker: () => () => {}
+    })
+
+    assert.equal(await rt.start(), true)
+    assert.equal(spawned.length, 1)
+    assert.ok(
+      spawned[0].args.includes('--defer-agent-subsystem'),
+      `expected --defer-agent-subsystem in args: ${JSON.stringify(spawned[0].args)}`
+    )
+    assert.equal(spawned[0].options.env.LODY_PLATFORM, 'cloud')
+    assert.equal(spawned[0].options.env.LODY_AUTH_URL, 'https://trusted-convex.example')
+    assert.equal(spawned[0].options.env.LODY_AUTH_SITE_URL, 'https://trusted-site.example')
+    assert.equal(spawned[0].options.env.LODY_SERVER_URL, 'https://trusted-server.example')
+
+    // Unexpected spawned server exit updates liveness to offline immediately
+    await rt.setAgentSubsystemEnabled(true)
+    assert.equal(
+      rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+      'running'
+    )
+    assert.equal(typeof exitHandler, 'function')
+    exitHandler(137, 'SIGKILL')
+    const afterCrash = rt.getAgentSubsystemCliState({
+      localAgentEnabled: true,
+      preventSleepEnabled: true
+    })
+    assert.equal(afterCrash.phase, 'offline')
+    assert.equal(afterCrash.connectivity, 'offline')
+
+    await rt.shutdown('test_done')
+  } finally {
+    if (prevSite === undefined) delete process.env.LODY_AUTH_SITE_URL
+    else process.env.LODY_AUTH_SITE_URL = prevSite
+    if (prevServer === undefined) delete process.env.LODY_SERVER_URL
+    else process.env.LODY_SERVER_URL = prevServer
+    if (prevPlatform === undefined) delete process.env.LODY_PLATFORM
+    else process.env.LODY_PLATFORM = prevPlatform
+  }
+})
+
+void test('Round 2 #2: when safeStorage is unavailable, three restarts within one run mint at most one key and revoke on quit', async (t) => {
+  const handlersMod = await import('./app-server-host-handlers.ts')
+  const {
+    createHostRequestHandlers,
+    createDesktopDaemonCredentialStore,
+    revokeEphemeralDesktopDaemonCredentials
+  } = handlersMod
+  assert.equal(typeof createDesktopDaemonCredentialStore, 'function')
+  assert.equal(typeof revokeEphemeralDesktopDaemonCredentials, 'function')
+
+  const dataDir = await mkdtemp(join(tmpdir(), 'lody-no-safestorage-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const calls = []
+  let nextKeyNum = 1
+  const fakeFetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    calls.push({ url: String(url), body })
+    if (String(url).endsWith('/api/cli/api-key/create')) {
+      const n = nextKeyNum++
+      return new Response(
+        JSON.stringify({ apiKey: `lody_cli_mem_${n}`, apiKeyId: `mem-key-${n}` }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    if (String(url).endsWith('/api/cli/api-key/revoke')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  const credentialStore = createDesktopDaemonCredentialStore()
+  const baseOptions = {
+    dataDir,
+    packaged: true,
+    devCustody: false,
+    safeStorage: {
+      isEncryptionAvailable: () => false,
+      isAsyncEncryptionAvailable: async () => false,
+      encryptStringAsync: async () => {
+        throw new Error('keychain unavailable')
+      },
+      decryptStringAsync: async () => {
+        throw new Error('keychain unavailable')
+      }
+    },
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    credentialStore,
+    authService: {
+      getCachedSessionIdentity: () => ({ userId: 'user-linux', generation: 1 }),
+      getSessionToken: async () => 'sess-linux'
+    }
+  }
+
+  // Simulate three subsystem restarts in one app run (recreating handlers each time)
+  for (let i = 0; i < 3; i += 1) {
+    const h = createHostRequestHandlers(baseOptions)['host/auth-token']
+    const res = await h({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example',
+      credentialKind: 'cli_api_key',
+      forceRefresh: i === 2
+    })
+    assert.deepEqual(res, { token: 'lody_cli_mem_1', userId: 'user-linux' })
+  }
+  assert.equal(
+    calls.filter((c) => c.url.endsWith('/api/cli/api-key/create')).length,
+    1,
+    `expected exactly 1 mint across 3 restarts without safeStorage, got ${JSON.stringify(calls)}`
+  )
+
+  // App quit revokes the in-memory key best-effort
+  await revokeEphemeralDesktopDaemonCredentials(baseOptions)
+  assert.deepEqual(
+    calls.filter((c) => c.url.endsWith('/api/cli/api-key/revoke')).map((c) => c.body),
+    [{ keyId: 'mem-key-1' }]
+  )
+})
+
+void test('Round 2 #3: sign-out blocks further minting and revokes an in-flight mint without sealing or publishing', async (t) => {
+  const {
+    createHostRequestHandlers,
+    createDesktopDaemonCredentialStore,
+    revokeDesktopDaemonCredential
+  } = await import('./app-server-host-handlers.ts')
+  assert.equal(typeof createDesktopDaemonCredentialStore, 'function')
+
+  const base = await profile(t)
+  const calls = []
+  let resolvePendingMint
+  const mintStarted = new Promise((resolve) => {
+    resolvePendingMint = null
+    t.after(() => {})
+    // wired below
+    resolve(undefined)
+  })
+  let notifyMintStarted
+  const mintInFlight = new Promise((resolve) => {
+    notifyMintStarted = resolve
+  })
+  const pendingMintBody = new Promise((resolve) => {
+    resolvePendingMint = resolve
+  })
+  await mintStarted
+
+  const fakeFetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    calls.push({ url: String(url), body })
+    if (String(url).endsWith('/api/cli/api-key/create')) {
+      notifyMintStarted()
+      const payload = await pendingMintBody
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    if (String(url).endsWith('/api/cli/api-key/revoke')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  const credentialStore = createDesktopDaemonCredentialStore()
+  const identity = { userId: 'user-race', generation: 1 }
+  const options = {
+    ...base,
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    credentialStore,
+    authService: {
+      getCachedSessionIdentity: () => identity,
+      getSessionToken: async () => 'sess-race'
+    }
+  }
+  const authToken = createHostRequestHandlers(options)['host/auth-token']
+
+  // 1. Mint is pending
+  const inFlightReq = authToken({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  await mintInFlight
+
+  // 2. Sign-out starts while mint is still pending (generation not yet incremented by authService.signOut)
+  await revokeDesktopDaemonCredential(options)
+
+  // Further minting for that account is blocked immediately
+  const blockedReq = await authToken({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(blockedReq, {})
+  assert.equal(calls.filter((c) => c.url.endsWith('/api/cli/api-key/create')).length, 1)
+
+  // 3. Pending mint completes after sign-out -> MUST be revoked, NEVER sealed, NEVER published!
+  resolvePendingMint({ apiKey: 'lody_cli_raced', apiKeyId: 'key-raced-1' })
+  assert.deepEqual(await inFlightReq, {})
+
+  assert.deepEqual(
+    calls.filter((c) => c.url.endsWith('/api/cli/api-key/revoke')).map((c) => c.body),
+    [{ keyId: 'key-raced-1' }]
+  )
+  // Verify NO .daemon-cred sealed file was written on disk
+  const { readdir } = await import('node:fs/promises')
+  const hostDir = join(base.dataDir, 'desktop-host-v1')
+  const files = await readdir(hostDir).catch(() => [])
+  assert.deepEqual(
+    files.filter((f) => f.endsWith('.daemon-cred')),
+    []
+  )
+})
+
+void test('Round 3 #2: sign-out racing a seal-write failure revokes the key and never stores or returns it in memory', async (t) => {
+  const {
+    createHostRequestHandlers,
+    createDesktopDaemonCredentialStore,
+    revokeDesktopDaemonCredential
+  } = await import('./app-server-host-handlers.ts')
+
+  const dataDir = await mkdtemp(join(tmpdir(), 'lody-seal-race-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const calls = []
+  let notifySealStarted
+  const sealStarted = new Promise((resolve) => {
+    notifySealStarted = resolve
+  })
+  let rejectSeal
+  const pendingSeal = new Promise((_, reject) => {
+    rejectSeal = reject
+  })
+
+  const fakeFetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    calls.push({ url: String(url), body })
+    if (String(url).endsWith('/api/cli/api-key/create')) {
+      return new Response(
+        JSON.stringify({ apiKey: 'lody_cli_seal_raced', apiKeyId: 'key-seal-raced-1' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    if (String(url).endsWith('/api/cli/api-key/revoke')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  const credentialStore = createDesktopDaemonCredentialStore()
+  const identity = { userId: 'user-seal-race', generation: 1 }
+  const options = {
+    dataDir,
+    packaged: true,
+    devCustody: false,
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      isAsyncEncryptionAvailable: async () => true,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+      encryptStringAsync: async () => {
+        notifySealStarted()
+        return await pendingSeal
+      },
+      decryptStringAsync: async () => {
+        throw new Error('unexpected decrypt')
+      }
+    },
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    credentialStore,
+    authService: {
+      getCachedSessionIdentity: () => identity,
+      getSessionToken: async () => 'sess-seal-race'
+    }
+  }
+
+  const authToken = createHostRequestHandlers(options)['host/auth-token']
+  const inFlight = authToken({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+
+  // Mint finished and seal write (master key encryption) is now in flight
+  await sealStarted
+
+  // Sign-out runs before seal write rejects
+  await revokeDesktopDaemonCredential(options)
+
+  // Now seal write fails -> catch path MUST NOT cache in memory or return the minted key!
+  rejectSeal(new Error('keychain locked during sign-out'))
+  assert.deepEqual(await inFlight, {})
+  assert.equal(credentialStore.inMemory.size, 0)
+  assert.deepEqual(
+    calls.filter((c) => c.url.endsWith('/api/cli/api-key/revoke')).map((c) => c.body),
+    [{ keyId: 'key-seal-raced-1' }]
+  )
+})
+
+void test('Round 3 #3: hanging cloud keeps local daemon running and recovers from timeout via status polling', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let cloudReady = false
+  let statusCalls = 0
+  let stateChanges = 0
+
+  const cutoverOn = () => ({
+    enabled: true,
+    source: 'environment',
+    modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+  })
+
+  // Case A: enable returns running with cloudSyncActive=false while cloud connects in background;
+  // background status polling upgrades connectivity offline -> online once cloud catches up.
+  const rtA = new runtime.AppServerRuntime({
+    getCutoverSwitch: cutoverOn,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-hanging-cloud-a.sock',
+      ipcPath: '/tmp/lody-hanging-cloud-a.sock',
+      dataDir: '/tmp/lody-hanging-cloud-a',
+      hostSecret: 'secret-a',
+      uiToken: 'ui-a',
+      metadata: { version: '0.1.0', pid: process.pid }
+    }),
+    isLocalPlatform: () => false,
+    agentSubsystemStatusPollMs: 15,
+    onAgentSubsystemStateChanged: () => {
+      stateChanges += 1
+    },
+    createHostControl: () => ({
+      isConnected: true,
+      isPreempted: false,
+      connect: async () => ({
+        serverInstanceId: 'srv-hang-a',
+        assignedConnectionId: 'conn-hang-a',
+        connectionEpoch: 1
+      }),
+      agentSubsystem: {
+        status: async () => {
+          statusCalls += 1
+          return {
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            pid: 5151,
+            machineId: 'm-hang-a',
+            cloudSyncActive: cloudReady
+          }
+        },
+        setEnabled: async (enabled) =>
+          enabled
+            ? {
+                running: true,
+                state: 'running',
+                connectionEpoch: 1,
+                pid: 5151,
+                machineId: 'm-hang-a',
+                cloudSyncActive: false
+              }
+            : { stopped: true }
+      },
+      mintUiToken: async () => ({ uiToken: 'mint-hang-a' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rtA.start(), true)
+  await rtA.setAgentSubsystemEnabled(true)
+  const initialState = rtA.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(initialState.phase, 'running')
+  assert.equal(initialState.connectivity, 'offline')
+
+  cloudReady = true
+  const deadlineA = Date.now() + 1_000
+  while (
+    Date.now() < deadlineA &&
+    rtA.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true })
+      .connectivity !== 'online'
+  ) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  const recoveredA = rtA.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(recoveredA.phase, 'running')
+  assert.equal(recoveredA.connectivity, 'online')
+  assert.ok(statusCalls >= 1)
+  assert.ok(stateChanges >= 2)
+  await rtA.shutdown('test_done')
+
+  // Case B: enable times out at Electron's control timeout while Rust finishes late ->
+  // status recovery polling heals phase offline -> running + online!
+  let lateDaemonUp = false
+  let statusCallsB = 0
+  const rtB = new runtime.AppServerRuntime({
+    getCutoverSwitch: cutoverOn,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-hanging-cloud-b.sock',
+      ipcPath: '/tmp/lody-hanging-cloud-b.sock',
+      dataDir: '/tmp/lody-hanging-cloud-b',
+      hostSecret: 'secret-b',
+      uiToken: 'ui-b',
+      metadata: { version: '0.1.0', pid: process.pid }
+    }),
+    isLocalPlatform: () => false,
+    agentSubsystemStatusPollMs: 15,
+    createHostControl: () => ({
+      isConnected: true,
+      isPreempted: false,
+      connect: async () => ({
+        serverInstanceId: 'srv-hang-b',
+        assignedConnectionId: 'conn-hang-b',
+        connectionEpoch: 1
+      }),
+      agentSubsystem: {
+        status: async () => {
+          statusCallsB += 1
+          return lateDaemonUp
+            ? {
+                running: true,
+                state: 'running',
+                connectionEpoch: 1,
+                pid: 6262,
+                machineId: 'm-hang-b',
+                cloudSyncActive: true
+              }
+            : {
+                running: false,
+                state: 'stopped',
+                connectionEpoch: 1,
+                cloudSyncActive: false
+              }
+        },
+        setEnabled: async (enabled) => {
+          if (enabled) throw new Error('HostControl RPC timeout after 15000ms')
+          return { stopped: true }
+        }
+      },
+      mintUiToken: async () => ({ uiToken: 'mint-hang-b' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rtB.start(), true)
+  await assert.rejects(() => rtB.setAgentSubsystemEnabled(true), /timeout/i)
+  assert.equal(
+    rtB.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'offline'
+  )
+
+  lateDaemonUp = true
+  const deadlineB = Date.now() + 1_000
+  while (
+    Date.now() < deadlineB &&
+    rtB.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase !==
+      'running'
+  ) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  const recoveredB = rtB.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(recoveredB.phase, 'running')
+  assert.equal(recoveredB.connectivity, 'online')
+  assert.equal(recoveredB.runtime?.machineId, 'm-hang-b')
+  assert.ok(statusCallsB >= 1)
+  await rtB.shutdown('test_done')
+})
+
+void test('Round 4 #4: status poll keeps offline error when client is up but agentSubsystem is disabled or status fails', async (t) => {
+  const net = await import('node:net')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_DAEMON_STATUS,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r4-status-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+  let agentStatusCalls = 0
+  let nextSeq = 1
+  const sockets = new Set()
+
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result, error) => {
+      const body = encodeWireText(
+        JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, ...(error ? { error } : { result }) })
+      )
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'mock-r4',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r4',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r4', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          // lody-client starts fine
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 7777 })
+        } else if (req.method === METHOD_DAEMON_STATUS) {
+          // lody-client reports running=true even though agentSubsystem failed!
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 7777 })
+        } else if (req.method === 'agentSubsystem/enable') {
+          reply(req.id, undefined, { code: -32005, message: 'agent ipc bind failed' })
+        } else if (req.method === 'agentSubsystem/status') {
+          agentStatusCalls += 1
+          if (agentStatusCalls <= 2) {
+            reply(req.id, {
+              enabled: false,
+              state: 'stopped',
+              connectionEpoch: 1,
+              cloudSyncActive: false
+            })
+          } else {
+            reply(req.id, undefined, { code: -32603, message: 'status probe failed' })
+          }
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r4',
+      uiToken: 'ui-r4',
+      metadata: { version: '0.1.0', pid: 7777 }
+    }),
+    isLocalPlatform: () => false,
+    agentSubsystemStatusPollMs: 15,
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+  await assert.rejects(() => rt.setAgentSubsystemEnabled(true), /agent ipc bind failed/)
+
+  // Let at least 3 background status polls run (2 stopped + 1 RPC error)
+  const deadline = Date.now() + 1_000
+  while (Date.now() < deadline && agentStatusCalls < 3) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  await new Promise((r) => setTimeout(r, 40))
+
+  assert.ok(agentStatusCalls >= 3, `expected >= 3 status polls, got ${agentStatusCalls}`)
+  const st = rt.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(st.phase, 'offline', `expected offline, got ${JSON.stringify(st)}`)
+  assert.match(st.message ?? '', /agent ipc bind failed/)
+  await rt.shutdown('test_done')
+})
+
+void test('P0: prepareSignOut and direct account switch stop lody-client via daemon/stop while same-account agent toggle preserves it', async (t) => {
+  const net = await import('node:net')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_DAEMON_STOP,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r5-signout-stop-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+
+  const rpcMethods = []
+  let nextSeq = 1
+  const sockets = new Set()
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result, error) => {
+      const body = encodeWireText(
+        JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, ...(error ? { error } : { result }) })
+      )
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        rpcMethods.push(req.method)
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-r5',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r5',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r5', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 8888 })
+        } else if (req.method === METHOD_DAEMON_STOP) {
+          reply(req.id, { stopped: true, message: 'stopped' })
+        } else if (req.method === 'agentSubsystem/enable') {
+          reply(req.id, { enabled: true, state: 'running', cloudSyncActive: true })
+        } else if (req.method === 'agentSubsystem/disable') {
+          reply(req.id, { enabled: false, state: 'stopped' })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  let currentIdentity = { userId: 'user-a', generation: 1 }
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => currentIdentity,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    },
+    getSessionToken: async () => (currentIdentity.userId ? `tok-${currentIdentity.userId}` : null)
+  }
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r5',
+      uiToken: 'ui-r5',
+      metadata: { version: '0.1.0', pid: 8888 }
+    }),
+    isLocalPlatform: () => false,
+    authService,
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+  await rt.setAgentSubsystemEnabled(true)
+
+  // 1. Same-account toggle OFF -> ON must NOT call daemon/stop (preserves open doc subscriptions).
+  rpcMethods.length = 0
+  await rt.setAgentSubsystemEnabled(false)
+  await rt.setAgentSubsystemEnabled(true)
+  assert.deepEqual(
+    rpcMethods.filter((m) => m === METHOD_DAEMON_STOP),
+    [],
+    `same-account agent toggle must not call daemon/stop, saw: ${JSON.stringify(rpcMethods)}`
+  )
+
+  // 2. prepareSignOut MUST stop both agentSubsystem and lody-client (daemon/stop).
+  rpcMethods.length = 0
+  await rt.prepareSignOut()
+  assert.ok(
+    rpcMethods.includes('agentSubsystem/disable'),
+    `prepareSignOut must disable agentSubsystem, saw: ${JSON.stringify(rpcMethods)}`
+  )
+  assert.ok(
+    rpcMethods.includes(METHOD_DAEMON_STOP),
+    `prepareSignOut must call daemon/stop to clear account-scoped workspace state, saw: ${JSON.stringify(rpcMethods)}`
+  )
+
+  // 3. Direct account switch (user-a -> user-b) without prepareSignOut also calls daemon/stop.
+  await rt.setAgentSubsystemEnabled(true)
+  rpcMethods.length = 0
+  currentIdentity = { userId: 'user-b', generation: 2 }
+  for (const listener of identityListeners) listener()
+  const deadline = Date.now() + 1_000
+  while (Date.now() < deadline && !rpcMethods.includes(METHOD_DAEMON_STOP)) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  assert.ok(
+    rpcMethods.includes(METHOD_DAEMON_STOP),
+    `direct account switch must call daemon/stop, saw: ${JSON.stringify(rpcMethods)}`
+  )
+
+  await rt.shutdown('test_done')
+})
+
+void test('Round 6 P1-1 & P2: session host/auth-token returns verified userId and cold daemon/start passes cached accountId without waiting on network auth', async (t) => {
+  const net = await import('node:net')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r6-p1-1-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+
+  const daemonStartParams = []
+  let nextSeq = 1
+  const sockets = new Set()
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result) => {
+      const body = encodeWireText(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }))
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-r6-1',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r6-1',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r6-1', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          daemonStartParams.push(req.params)
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9001 })
+        } else if (req.method === 'agentSubsystem/enable') {
+          reply(req.id, { enabled: true, state: 'running', cloudSyncActive: true })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  // 1. Verify plain session host/auth-token carries verified userId across token rotations
+  let currentToken = 'sess-a-v1'
+  const { createHostRequestHandlers } = await import('./app-server-host-handlers.ts')
+  const handlers = createHostRequestHandlers({
+    dataDir: dir,
+    packaged: false,
+    devCustody: true,
+    safeStorage: {
+      isEncryptionAvailable: () => false,
+      encryptString: () => Buffer.alloc(0),
+      decryptString: () => ''
+    },
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    authService: {
+      getCachedSessionIdentity: () => ({ userId: 'user-a', generation: 1 }),
+      getSessionToken: async () => currentToken
+    }
+  })
+  const firstReply = await handlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example'
+  })
+  assert.deepEqual(firstReply, { token: 'sess-a-v1', userId: 'user-a' })
+  currentToken = 'sess-a-v2'
+  const rotatedReply = await handlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example'
+  })
+  assert.deepEqual(rotatedReply, { token: 'sess-a-v2', userId: 'user-a' })
+
+  // 2. Verify cold daemon/start passes Main's already-known accountId without calling getSessionToken()
+  let sessionTokenCalls = 0
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r6-1',
+      uiToken: 'ui-r6-1',
+      metadata: { version: '0.1.0', pid: 9001 }
+    }),
+    isLocalPlatform: () => false,
+    authService: {
+      getCachedSessionIdentity: () => ({ userId: 'user-a', generation: 1 }),
+      getSessionToken: async () => {
+        sessionTokenCalls += 1
+        return await new Promise(() => {})
+      }
+    },
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+  await rt.setAgentSubsystemEnabled(true)
+  assert.equal(sessionTokenCalls, 0)
+  assert.equal(daemonStartParams.length, 1)
+  assert.equal(daemonStartParams[0]?.accountId, 'user-a')
+  await rt.shutdown('test_done')
+})
+
+void test('Round 6 P1-2: account change racing in-flight enable stops cleanly, resumes new account when auto-start is on, and poll corrects stale running on enabled=false', async (t) => {
+  const net = await import('node:net')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_DAEMON_STATUS,
+    METHOD_DAEMON_STOP,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r6-p1-2-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+
+  let releaseFirstDaemonStart = null
+  let firstDaemonStartHit = null
+  const firstDaemonStartSeen = new Promise((r) => {
+    firstDaemonStartHit = r
+  })
+  let daemonStartCount = 0
+  let daemonStopCount = 0
+  let agentEnabledOnServer = false
+  let forcePollStopped = false
+  const daemonStartAccounts = []
+  let nextSeq = 1
+  const sockets = new Set()
+
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result) => {
+      const body = encodeWireText(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }))
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-r6-2',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r6-2',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r6-2', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          daemonStartCount += 1
+          daemonStartAccounts.push(req.params?.accountId ?? null)
+          if (daemonStartCount === 1) {
+            firstDaemonStartHit?.()
+            releaseFirstDaemonStart = () =>
+              reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9002 })
+          } else {
+            reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9002 })
+          }
+        } else if (req.method === METHOD_DAEMON_STOP) {
+          daemonStopCount += 1
+          agentEnabledOnServer = false
+          reply(req.id, { stopped: true, message: 'stopped' })
+        } else if (req.method === 'agentSubsystem/enable') {
+          agentEnabledOnServer = true
+          reply(req.id, { enabled: true, state: 'running', cloudSyncActive: false })
+        } else if (req.method === 'agentSubsystem/disable') {
+          agentEnabledOnServer = false
+          reply(req.id, { enabled: false, state: 'stopped' })
+        } else if (req.method === METHOD_DAEMON_STATUS) {
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9002 })
+        } else if (req.method === 'agentSubsystem/status') {
+          const enabled = forcePollStopped ? false : agentEnabledOnServer
+          reply(req.id, {
+            enabled,
+            state: enabled ? 'running' : 'stopped',
+            connectionEpoch: 1,
+            cloudSyncActive: false
+          })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  let currentIdentity = { userId: 'user-a', generation: 1 }
+  let autoStartEnabled = false
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => currentIdentity,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    },
+    getSessionToken: async () => (currentIdentity.userId ? `tok-${currentIdentity.userId}` : null)
+  }
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r6-2',
+      uiToken: 'ui-r6-2',
+      metadata: { version: '0.1.0', pid: 9002 }
+    }),
+    isLocalPlatform: () => false,
+    agentSubsystemStatusPollMs: 15,
+    getLocalAgentAutoStartEnabled: () => autoStartEnabled,
+    authService,
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+
+  // Case A (Astra's exact interleaving, autoStart=false):
+  const firstEnable = rt.setAgentSubsystemEnabled(true)
+  await firstDaemonStartSeen
+
+  currentIdentity = { userId: 'user-b', generation: 2 }
+  for (const fn of identityListeners) fn()
+
+  releaseFirstDaemonStart()
+  await firstEnable
+
+  const d1 = Date.now() + 1_000
+  while (Date.now() < d1 && daemonStopCount < 1) {
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  await new Promise((r) => setTimeout(r, 40))
+
+  const stAfterStop = rt.getAgentSubsystemCliState({
+    localAgentEnabled: false,
+    preventSleepEnabled: true
+  })
+  assert.equal(
+    stAfterStop.phase,
+    'stopped',
+    `account-change stop racing in-flight enable must end stopped, got ${JSON.stringify(stAfterStop)}`
+  )
+
+  // Case B (autoStart=true): account change user-b -> user-c stops B and resumes C
+  autoStartEnabled = true
+  currentIdentity = { userId: 'user-c', generation: 3 }
+  for (const fn of identityListeners) fn()
+
+  const d2 = Date.now() + 1_500
+  while (
+    Date.now() < d2 &&
+    !(
+      daemonStopCount >= 2 &&
+      daemonStartAccounts.includes('user-c') &&
+      rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase ===
+        'running'
+    )
+  ) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  assert.ok(daemonStopCount >= 2, `expected second daemon/stop for B->C, got ${daemonStopCount}`)
+  assert.ok(
+    daemonStartAccounts.includes('user-c'),
+    `expected auto-start resume for user-c, saw daemonStartAccounts=${JSON.stringify(daemonStartAccounts)}`
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'running'
+  )
+
+  // Case C (poll self-correction): server explicitly reports agent.enabled=false while UI thinks 'running'
+  forcePollStopped = true
+  const d3 = Date.now() + 1_000
+  while (
+    Date.now() < d3 &&
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase ===
+      'running'
+  ) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  const stAfterPoll = rt.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(
+    stAfterPoll.phase,
+    'stopped',
+    `status poll with enabled=false must correct stale running to stopped, got ${JSON.stringify(stAfterPoll)}`
+  )
+
+  await rt.shutdown('test_done')
+})
+
+void test('Round 7 P0: unverified fallback cookie is never paired with cached userId, never mints/seals a CLI key under A, omits accountId on daemon/start, and keeps local agent running', async (t) => {
+  const net = await import('node:net')
+  const { readdir } = await import('node:fs/promises')
+  const { makeOfflineAuthIdentityCache } = await import('../auth-storage.ts')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r7-p0-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+
+  // Load real AuthService with mocked offline identity cache + cookie B + 503 getSession.
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  const authSource = await readFile(new URL('./auth-service.ts', import.meta.url), 'utf8')
+  let persistedCookie = 'better-auth.session_token=cookie-b'
+  let getSessionCalls = 0
+  const { AuthService } = transpileIntoRealm(
+    authSource.replaceAll('import.meta.env', '({})'),
+    {
+      electron: { app: { isPackaged: false }, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => persistedCookie,
+          getSession: async () => {
+            getSessionCalls += 1
+            return {
+              data: null,
+              error: {
+                status: 503,
+                statusText: 'Service Unavailable',
+                message: 'Service Unavailable'
+              }
+            }
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+          getState() {
+            return { phase: 'idle' }
+          }
+        }
+      },
+      '../platform': {
+        desktopInstallationProfile: { releaseChannel: 'stable' },
+        isLocalPlatform: () => false
+      },
+      '@lody/shared/electron-ipc': {}
+    },
+    { console: { ...console, warn: () => {} } }
+  )
+
+  // Step 1: Renderer bearer is A (in offline identity cache), persisted cookie is B (not in cache).
+  offlineAuthIdentity.remember('token-a', 'user-a')
+  const authService = new AuthService()
+  assert.equal(
+    authService.getCachedSessionIdentity({
+      fetchOptions: { headers: { Authorization: 'Bearer token-a' } }
+    }).userId,
+    'user-a'
+  )
+  // Step 2: Cached identity is still A, while getBootstrapSession hits the mocked 503 and falls back to unverified cookie-b.
+  assert.equal(authService.getCachedSessionIdentity().userId, 'user-a')
+  const bootstrap = await authService.getBootstrapSession()
+  assert.ok(
+    getSessionCalls >= 1,
+    'getBootstrapSession must actually invoke mocked authClient.getSession'
+  )
+  assert.equal(bootstrap?.token, 'cookie-b')
+  assert.equal(bootstrap?.userId, null)
+
+  // Step 3 & 4: host/auth-token MUST NOT return { token: 'cookie-b', userId: 'user-a' }
+  // and MUST NOT mint or seal a CLI key under user-a's slot!
+  let mintCalls = 0
+  const handlers = createHostRequestHandlers({
+    dataDir: dir,
+    packaged: false,
+    devCustody: true,
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      isAsyncEncryptionAvailable: async () => true,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+      encryptString: (s) => Buffer.from(s, 'utf8'),
+      decryptString: (b) => b.toString('utf8')
+    },
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    authService,
+    fetchFn: async (url) => {
+      if (String(url).endsWith('/api/cli/api-key/create')) {
+        mintCalls += 1
+        return new Response(
+          JSON.stringify({ apiKey: 'lody_cli_from_cookie_b', apiKeyId: 'kid-b' }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      }
+      return new Response('not found', { status: 404 })
+    }
+  })
+
+  const sessionReply = await handlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example'
+  })
+  assert.equal(
+    sessionReply.userId,
+    undefined,
+    `unverified fallback cookie must never be paired with cached userId, got ${JSON.stringify(sessionReply)}`
+  )
+  assert.equal(sessionReply.token, 'cookie-b')
+
+  const cliKeyReply = await handlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(
+    cliKeyReply,
+    {},
+    `must not mint/return CLI key from unverified fallback cookie, got ${JSON.stringify(cliKeyReply)}`
+  )
+  assert.equal(
+    mintCalls,
+    0,
+    'must not call /api/cli/api-key/create with unverified fallback cookie'
+  )
+  const sealedFiles = (await readdir(dir, { recursive: true })).filter((f) =>
+    String(f).endsWith('.daemon-cred')
+  )
+  assert.deepEqual(sealedFiles, [], `must not seal any CLI key under A's slot: ${sealedFiles}`)
+
+  // Step 5: Main's daemon/start MUST omit accountId when no verified pair exists,
+  // and local agent MUST still start and become running!
+  const daemonStartParams = []
+  let nextSeq = 1
+  const sockets = new Set()
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result) => {
+      const body = encodeWireText(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }))
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-r7-p0',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r7-p0',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r7-p0', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          daemonStartParams.push(req.params)
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9070 })
+        } else if (req.method === 'agentSubsystem/enable') {
+          reply(req.id, { enabled: true, state: 'running', cloudSyncActive: false })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r7-p0',
+      uiToken: 'ui-r7-p0',
+      metadata: { version: '0.1.0', pid: 9070 }
+    }),
+    isLocalPlatform: () => false,
+    authService,
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+  await rt.setAgentSubsystemEnabled(true)
+  assert.equal(daemonStartParams.length, 1)
+  assert.equal(
+    daemonStartParams[0]?.accountId,
+    undefined,
+    `daemon/start must omit accountId when owner is unverified, got ${JSON.stringify(daemonStartParams[0])}`
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'running'
+  )
+  await rt.shutdown('test_done')
+})
+
+void test('Round 7 P1: onAuthenticated never swallows a queued manual disable in same-account or account-switch flows', async (t) => {
+  const net = await import('node:net')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_DAEMON_STOP,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r7-p1-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+
+  let holdNextDaemonStart = false
+  let releaseHeldDaemonStart = null
+  let heldDaemonStartSeen = null
+  let agentEnabledOnServer = false
+  let nextSeq = 1
+  const sockets = new Set()
+
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result) => {
+      const body = encodeWireText(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }))
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-r7-p1',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r7-p1',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r7-p1', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          if (holdNextDaemonStart) {
+            holdNextDaemonStart = false
+            releaseHeldDaemonStart = () =>
+              reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9071 })
+            heldDaemonStartSeen?.()
+          } else {
+            reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9071 })
+          }
+        } else if (req.method === METHOD_DAEMON_STOP) {
+          agentEnabledOnServer = false
+          reply(req.id, { stopped: true, message: 'stopped' })
+        } else if (req.method === 'agentSubsystem/enable') {
+          agentEnabledOnServer = true
+          reply(req.id, { enabled: true, state: 'running', cloudSyncActive: true })
+        } else if (req.method === 'agentSubsystem/disable') {
+          agentEnabledOnServer = false
+          reply(req.id, { enabled: false, state: 'stopped' })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  let currentIdentity = { userId: 'user-a', generation: 1 }
+  let autoStartEnabled = true
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => currentIdentity,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    },
+    getSessionToken: async () => (currentIdentity.userId ? `tok-${currentIdentity.userId}` : null)
+  }
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r7-p1',
+      uiToken: 'ui-r7-p1',
+      metadata: { version: '0.1.0', pid: 9071 }
+    }),
+    isLocalPlatform: () => false,
+    getLocalAgentAutoStartEnabled: () => autoStartEnabled,
+    authService,
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+
+  // Sequence 1: starting -> manual off -> same-account login completes
+  holdNextDaemonStart = true
+  let seen1 = new Promise((r) => {
+    heldDaemonStartSeen = r
+  })
+  const enable1 = rt.setAgentSubsystemEnabled(true)
+  await seen1
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'starting'
+  )
+
+  autoStartEnabled = false
+  const disable1 = rt.setAgentSubsystemEnabled(false)
+  const auth1 = rt.onAuthenticated({
+    restartAutoStart: async () => {},
+    getCliAutoStartEnabled: () => autoStartEnabled
+  })
+  releaseHeldDaemonStart()
+  await Promise.all([enable1, disable1, auth1])
+
+  assert.equal(
+    agentEnabledOnServer,
+    false,
+    'Sequence 1: server-side agent must be disabled after queued manual off + onAuthenticated'
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: true }).phase,
+    'stopped',
+    'Sequence 1: UI phase must converge to stopped, not remain stuck at starting'
+  )
+
+  // Sequence 2: starting -> account switch -> manual off -> login completes
+  autoStartEnabled = true
+  holdNextDaemonStart = true
+  let seen2 = new Promise((r) => {
+    heldDaemonStartSeen = r
+  })
+  const enable2 = rt.setAgentSubsystemEnabled(true)
+  await seen2
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'starting'
+  )
+
+  currentIdentity = { userId: 'user-b', generation: 2 }
+  for (const fn of identityListeners) fn()
+  autoStartEnabled = false
+  const disable2 = rt.setAgentSubsystemEnabled(false)
+  const auth2 = rt.onAuthenticated({
+    restartAutoStart: async () => {},
+    getCliAutoStartEnabled: () => autoStartEnabled
+  })
+  releaseHeldDaemonStart()
+  await Promise.all([enable2, disable2, auth2])
+
+  assert.equal(
+    agentEnabledOnServer,
+    false,
+    'Sequence 2: server-side agent must be disabled after account switch + manual off + onAuthenticated'
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: true }).phase,
+    'stopped',
+    'Sequence 2: UI phase must converge to stopped, not remain stuck at starting'
+  )
+
+  // Sequence 3: starting -> onAuthenticated claims gen while autoStart=true -> autoStart flips false before run
+  autoStartEnabled = true
+  holdNextDaemonStart = true
+  let seen3 = new Promise((r) => {
+    heldDaemonStartSeen = r
+  })
+  const enable3 = rt.setAgentSubsystemEnabled(true)
+  await seen3
+  const auth3 = rt.onAuthenticated({
+    restartAutoStart: async () => {},
+    getCliAutoStartEnabled: () => autoStartEnabled
+  })
+  autoStartEnabled = false
+  releaseHeldDaemonStart()
+  await Promise.all([enable3, auth3])
+
+  assert.equal(
+    agentEnabledOnServer,
+    false,
+    'Sequence 3: when onAuthenticated claims gen and autoStart flips false, server agent must converge to disabled'
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: true }).phase,
+    'stopped',
+    'Sequence 3: UI phase must converge to stopped'
+  )
+
+  await rt.shutdown('test_done')
+})
+
+void test('Round 8 P1: same-account cookie with persisted binding reuses existing CLI key under 503/network error on logged-in and cold start without loosening new mints', async (t) => {
+  const { makeOfflineAuthIdentityCache } = await import('../auth-storage.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r8-p1-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const emptyDir = await mkdtemp(join(tmpdir(), 'lody-r8-p1-empty-'))
+  t.after(() => rm(emptyDir, { recursive: true, force: true }))
+
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  const authSource = await readFile(new URL('./auth-service.ts', import.meta.url), 'utf8')
+  const persistedCookie = 'better-auth.session_token=cookie-a.sig'
+  let sessionMode = 'online'
+  let getSessionCalls = 0
+  const { AuthService } = transpileIntoRealm(
+    authSource.replaceAll('import.meta.env', '({})'),
+    {
+      electron: { app: { isPackaged: false }, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => persistedCookie,
+          getSession: async () => {
+            getSessionCalls += 1
+            if (sessionMode === 'online') {
+              return {
+                data: { user: { id: 'user-a' }, session: { token: 'cookie-a' } },
+                error: null
+              }
+            }
+            if (sessionMode === 'http_503') {
+              return {
+                data: null,
+                error: {
+                  status: 503,
+                  statusText: 'Service Unavailable',
+                  message: 'Service Unavailable'
+                }
+              }
+            }
+            throw new TypeError('fetch failed')
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+          getState() {
+            return { phase: 'idle' }
+          }
+        }
+      },
+      '../platform': {
+        desktopInstallationProfile: { releaseChannel: 'stable' },
+        isLocalPlatform: () => false
+      },
+      '@lody/shared/electron-ipc': {}
+    },
+    { console: { ...console, warn: () => {} } }
+  )
+
+  let mintCalls = 0
+  const makeHandlers = (authService, targetDir = dir) =>
+    createHostRequestHandlers({
+      dataDir: targetDir,
+      packaged: false,
+      devCustody: true,
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        isAsyncEncryptionAvailable: async () => true,
+        getSelectedStorageBackend: () => 'gnome_libsecret',
+        encryptString: (s) => Buffer.from(s, 'utf8'),
+        decryptString: (b) => b.toString('utf8')
+      },
+      authSiteOrigin: 'https://auth.lody.example',
+      controlApiOrigin: 'https://convex.lody.example',
+      authService,
+      fetchFn: async (url) => {
+        if (String(url).endsWith('/api/cli/api-key/create')) {
+          mintCalls += 1
+          return new Response(
+            JSON.stringify({
+              apiKey: `lody_cli_user_a_${mintCalls}`,
+              apiKeyId: `kid-a-${mintCalls}`
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          )
+        }
+        return new Response('not found', { status: 404 })
+      }
+    })
+
+  // 1. Online sign-in seeds offline identity binding + seals user-a's CLI key on disk.
+  const loggedInAuth = new AuthService()
+  await loggedInAuth.getSession()
+  assert.equal(loggedInAuth.getCachedSessionIdentity().userId, 'user-a')
+  const onlineHandlers = makeHandlers(loggedInAuth)
+  const seeded = await onlineHandlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(seeded, { token: 'lody_cli_user_a_1', userId: 'user-a' })
+  assert.equal(mintCalls, 1)
+
+  // 2. Cover all 4 combinations: (logged_in | cold_start) x (http_503 | network_error).
+  for (const startKind of ['logged_in', 'cold_start']) {
+    for (const failureMode of ['http_503', 'network_error']) {
+      sessionMode = failureMode
+      const auth = startKind === 'logged_in' ? loggedInAuth : new AuthService()
+      const handlers = makeHandlers(auth)
+      const callsBefore = getSessionCalls
+
+      const sessionReply = await handlers['host/auth-token']({
+        serverId: 'lody-cloud',
+        targetOrigin: 'https://auth.lody.example'
+      })
+      assert.ok(
+        getSessionCalls > callsBefore,
+        `${startKind}/${failureMode}: must actually call mocked authClient.getSession`
+      )
+      assert.equal(
+        sessionReply.userId,
+        'user-a',
+        `${startKind}/${failureMode}: bound cookie must return userId='user-a', got ${JSON.stringify(sessionReply)}`
+      )
+      assert.ok(sessionReply.token, `${startKind}/${failureMode}: must return token`)
+
+      const cliReply = await handlers['host/auth-token']({
+        serverId: 'lody-cloud',
+        targetOrigin: 'https://auth.lody.example',
+        credentialKind: 'cli_api_key'
+      })
+      assert.deepEqual(
+        cliReply,
+        { token: 'lody_cli_user_a_1', userId: 'user-a' },
+        `${startKind}/${failureMode}: must reuse existing sealed CLI key for user-a, got ${JSON.stringify(cliReply)}`
+      )
+      assert.equal(mintCalls, 1, `${startKind}/${failureMode}: must not mint a new CLI key`)
+    }
+  }
+
+  // 3. Minting a NEW key still requires online verification (cold_start + 503 with no existing key refuses mint).
+  sessionMode = 'http_503'
+  const coldNoKeyHandlers = makeHandlers(new AuthService(), emptyDir)
+  const noMintReply = await coldNoKeyHandlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(
+    noMintReply,
+    {},
+    `offline cookie fallback must not mint a brand-new CLI key, got ${JSON.stringify(noMintReply)}`
+  )
+  assert.equal(mintCalls, 1, 'must not call /api/cli/api-key/create without online verification')
 })

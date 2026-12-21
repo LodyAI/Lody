@@ -445,6 +445,12 @@ impl CloudCoordinator {
     }
 }
 
+impl Drop for super::CloudSyncHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl RemoteSyncHandle for super::CloudSyncHandle {
     fn shutdown(&self) {
         self.root_cancel.cancel();
