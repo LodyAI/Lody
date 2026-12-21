@@ -4024,6 +4024,8 @@
   "sessions.systemNotices.agentWarning.title": "Agent 警告",
   "sessions.systemNotices.agentWarning.stopRequestFailed": "停止请求失败",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "Agent 未能处理停止请求，Lody 会继续尝试结束当前任务。",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegraded": "工作区未完全准备好，已继续对话",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegradedGuidance": "Lody 没能准备好这个对话的代码仓库，Agent 已在上次使用的目录中继续。部分仓库或分支可能缺失或不是最新。",
   "sessions.systemNotices.agentWarning.stopTimedOut": "停止耗时过长",
   "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "停止超时后，Lody 会尝试强制结束任务。若恢复会话后仍反复卡住，先确认哪些操作已执行，再新建会话继续。",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "无法停止当前任务",

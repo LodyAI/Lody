@@ -3859,6 +3859,8 @@
   "sessions.systemNotices.agentWarning.title": "에이전트 경고",
   "sessions.systemNotices.agentWarning.stopRequestFailed": "중지 요청 실패",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "에이전트가 중지 요청을 처리하지 못했습니다. Lody가 작업 종료를 계속 시도합니다.",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegraded": "작업 공간을 완전히 준비하지 못한 채 계속했습니다",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegradedGuidance": "Lody가 이 대화의 저장소를 준비하지 못해 에이전트가 마지막으로 사용한 디렉터리에서 계속했습니다. 일부 저장소나 브랜치가 없거나 최신이 아닐 수 있습니다.",
   "sessions.systemNotices.agentWarning.stopTimedOut": "중지하는 데 시간이 너무 오래 걸립니다",
   "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "중지 요청이 시간 초과되면 Lody가 작업 강제 종료를 시도합니다. 세션을 재개한 뒤에도 계속 멈춘다면 이미 실행된 작업을 확인하고 새 세션에서 계속하세요.",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "작업을 중지할 수 없습니다",

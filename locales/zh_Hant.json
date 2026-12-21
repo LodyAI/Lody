@@ -4141,6 +4141,8 @@
   "sessions.systemNotices.agentWarning.title": "Agent 警告",
   "sessions.systemNotices.agentWarning.stopRequestFailed": "停止請求失敗",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "Agent 無法處理停止請求，Lody 將繼續嘗試結束此任務。",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegraded": "工作區未完全準備好，已繼續對話",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegradedGuidance": "Lody 沒能準備好這個對話的程式碼倉庫，Agent 已在上次使用的目錄中繼續。部分倉庫或分支可能缺失或不是最新。",
   "sessions.systemNotices.agentWarning.stopTimedOut": "停止作業耗時過久",
   "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "停止逾時後，Lody 會嘗試強制結束任務。若恢復工作階段後仍反覆卡住，請先確認哪些操作已執行，再建立新的工作階段繼續。",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "無法停止此任務",

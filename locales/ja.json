@@ -3859,6 +3859,8 @@
   "sessions.systemNotices.agentWarning.title": "エージェントの警告",
   "sessions.systemNotices.agentWarning.stopRequestFailed": "停止リクエストに失敗しました",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "エージェントが停止リクエストを処理できませんでした。Lody はタスクの終了を引き続き試行します。",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegraded": "ワークスペースの準備を完了せずに続行しました",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegradedGuidance": "Lody はこの会話のリポジトリを準備できなかったため、エージェントは前回使用したディレクトリで続行しました。一部のリポジトリやブランチが欠けているか、最新でない可能性があります。",
   "sessions.systemNotices.agentWarning.stopTimedOut": "停止に時間がかかりすぎています",
   "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "停止がタイムアウトすると、Lody はタスクの強制終了を試みます。再開後も繰り返し止まる場合は、実行済みの操作を確認してから新しいセッションで続けてください。",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "タスクを停止できませんでした",
