@@ -32,6 +32,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 import {
   ACP_MODEL_OPTIONS_SWITCH_TIMEOUT_MS,
   ACP_PROBE_COMMANDS_WAIT_MS,
+  CODEX_MODELS_DISCOVERY_TIMEOUT_MS,
   fetchAcpCapabilities,
   verifyCodexApiKeyEndpoint,
 } from './acp-capabilities';
@@ -996,5 +997,179 @@ describe('verifyCodexApiKeyEndpoint', () => {
         },
       })
     ).rejects.toThrow('Codex endpoint could not verify this API Key');
+  });
+
+  it('never writes untrusted upstream model IDs into debug logs on failure', async () => {
+    const logged: string[] = [];
+    const logger: Logger = {
+      ...createSilentLogger(),
+      debug: (...args) => logged.push(args.map(String).join(' ')),
+      warn: (...args) => logged.push(args.map(String).join(' ')),
+      info: (...args) => logged.push(args.map(String).join(' ')),
+      error: (...args) => logged.push(args.map(String).join(' ')),
+    };
+    const echoedKey = 'sk-synthetic-echoed-secret';
+    await expect(
+      verifyCodexApiKeyEndpoint({
+        baseUrl: 'https://relay.example.invalid/v1',
+        apiKey: echoedKey,
+        advertisedModels: ['gpt-5.4'],
+        logger,
+        brokerFetch: async (url) => {
+          if (String(url).endsWith('/models')) {
+            return new Response(JSON.stringify({ data: [{ id: `gpt-5.4-${echoedKey}` }] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response('{"error":"unauthorized"}', { status: 401 });
+        },
+      })
+    ).rejects.toThrow('Codex endpoint could not verify this API Key (HTTP 401)');
+    expect(logged.length).toBeGreaterThan(0);
+    expect(logged.join('\n')).not.toContain(echoedKey);
+  });
+
+  it('rejects failed JSON responses, failed response.done events, and SSE streams that close before completion', async () => {
+    // 1. JSON with status: failed + error object + output: []
+    await expect(
+      verifyCodexApiKeyEndpoint({
+        baseUrl: 'https://relay.example.invalid/v1',
+        apiKey: 'sk-secret',
+        advertisedModels: ['gpt-5.4'],
+        logger: createSilentLogger(),
+        brokerFetch: async (url) => {
+          if (String(url).endsWith('/models')) return new Response('', { status: 404 });
+          return new Response(
+            JSON.stringify({
+              id: 'resp_fail',
+              object: 'response',
+              status: 'failed',
+              error: { code: 'invalid_key', message: 'rejected' },
+              output: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      })
+    ).rejects.toThrow('Codex endpoint could not verify this API Key');
+
+    // 2. SSE response.done whose nested response is failed
+    await expect(
+      verifyCodexApiKeyEndpoint({
+        baseUrl: 'https://relay.example.invalid/v1',
+        apiKey: 'sk-secret',
+        advertisedModels: ['gpt-5.4'],
+        logger: createSilentLogger(),
+        brokerFetch: async (url) => {
+          if (String(url).endsWith('/models')) return new Response('', { status: 404 });
+          return new Response(
+            `event: response.done\ndata: ${JSON.stringify({ type: 'response.done', response: { id: 'resp_done_fail', object: 'response', status: 'failed', output: [] } })}\n\n`,
+            { status: 200, headers: { 'content-type': 'text/event-stream' } }
+          );
+        },
+      })
+    ).rejects.toThrow('Codex endpoint could not verify this API Key');
+
+    // 3. SSE that creates an empty message and closes before response.completed
+    await expect(
+      verifyCodexApiKeyEndpoint({
+        baseUrl: 'https://relay.example.invalid/v1',
+        apiKey: 'sk-secret',
+        advertisedModels: ['gpt-5.4'],
+        logger: createSilentLogger(),
+        brokerFetch: async (url) => {
+          if (String(url).endsWith('/models')) return new Response('', { status: 404 });
+          const truncated =
+            [
+              `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_trunc', object: 'response', status: 'in_progress', output: [] } })}`,
+              `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { id: 'msg_1', type: 'message', role: 'assistant', status: 'in_progress', content: [] } })}`,
+            ].join('\n\n') + '\n\n';
+          return new Response(truncated, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        },
+      })
+    ).rejects.toThrow('Codex endpoint did not return a Responses result');
+  });
+
+  it('accepts minimal response.completed paired with output_item.done and JSON responses with error: null', async () => {
+    // 1. Minimal response.completed with only response.id after output_item.done (Codex-compatible)
+    await verifyCodexApiKeyEndpoint({
+      baseUrl: 'https://relay.example.invalid/v1',
+      apiKey: 'sk-secret',
+      advertisedModels: ['gpt-5.4'],
+      logger: createSilentLogger(),
+      brokerFetch: async (url) => {
+        if (String(url).endsWith('/models')) return new Response('', { status: 404 });
+        const minimalSse =
+          [
+            `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'OK' }] } })}`,
+            `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_min' } })}`,
+          ].join('\n\n') + '\n\n';
+        return new Response(minimalSse, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+    });
+
+    // 2. Standard JSON response with explicit error: null
+    await verifyCodexApiKeyEndpoint({
+      baseUrl: 'https://relay.example.invalid/v1',
+      apiKey: 'sk-secret',
+      advertisedModels: ['gpt-5.4'],
+      logger: createSilentLogger(),
+      brokerFetch: async (url) => {
+        if (String(url).endsWith('/models')) return new Response('', { status: 404 });
+        return new Response(
+          JSON.stringify({
+            id: 'resp_ok',
+            object: 'response',
+            status: 'completed',
+            error: null,
+            output: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      },
+    });
+  });
+
+  it('bounds stalled GET /models discovery with an independent timeout and proceeds to /responses', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const modelsEntered = Promise.withResolvers<AbortSignal>();
+    let responsesCalled = false;
+    try {
+      const pending = verifyCodexApiKeyEndpoint({
+        baseUrl: 'https://relay.example.invalid/v1',
+        apiKey: 'sk-secret',
+        advertisedModels: ['gpt-5.4'],
+        logger: createSilentLogger(),
+        brokerFetch: async (url, init) => {
+          if (String(url).endsWith('/models')) {
+            const signal = init?.signal as AbortSignal;
+            modelsEntered.resolve(signal);
+            return await new Promise<Response>((_resolve, reject) =>
+              signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+            );
+          }
+          responsesCalled = true;
+          return new Response(sseCompleted(), {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        },
+      });
+      const modelsSignal = await modelsEntered.promise;
+      expect(modelsSignal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(CODEX_MODELS_DISCOVERY_TIMEOUT_MS);
+      await pending;
+      expect(modelsSignal.aborted).toBe(true);
+      expect(responsesCalled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

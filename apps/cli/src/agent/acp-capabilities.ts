@@ -412,19 +412,13 @@ export async function fetchAcpCapabilities(
 }
 
 const CODEX_VERIFY_MAX_BODY_BYTES = 262_144;
+export const CODEX_MODELS_DISCOVERY_TIMEOUT_MS = 4_000;
 const CODEX_VERIFY_MAX_CANDIDATE_MODELS = 4;
 const CODEX_VERIFY_FALLBACK_MODELS = ['gpt-5.4'] as const;
 const CODEX_NON_RESPONSES_MODEL_RE =
   /^(whisper|tts|dall-e|text-embedding|omni-moderation|babbage|davinci|sora|gpt-image|gpt-audio)|-(embedding|transcribe|tts|realtime|image|audio|moderation)\b/i;
 const CODEX_PREFERRED_ENDPOINT_MODEL_RE = /codex|^(openai\/)?gpt-[456]|^(openai\/)?o[1-9]/i;
-const CODEX_SSE_OUTPUT_EVENTS = new Set([
-  'response.output_item.added',
-  'response.output_item.done',
-  'response.output_text.delta',
-  'response.output_text.done',
-  'response.content_part.added',
-  'response.content_part.done',
-]);
+const CODEX_FAILED_RESPONSE_STATUSES = new Set(['failed', 'cancelled']);
 
 function normalizeUniqueModels(models: readonly string[]): string[] {
   const unique: string[] = [];
@@ -493,23 +487,51 @@ export function selectCodexVerificationModels(
   return normalizeUniqueModels(candidates).slice(0, CODEX_VERIFY_MAX_CANDIDATE_MODELS);
 }
 
-function isResponsesObject(
-  value: unknown,
-  options: { allowMissingOutput?: boolean } = {}
-): boolean {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasFailureError(record: Record<string, unknown>): boolean {
+  return record.error !== undefined && record.error !== null;
+}
+
+function isFailedStatus(record: Record<string, unknown>): boolean {
+  return typeof record.status === 'string' && CODEX_FAILED_RESPONSE_STATUSES.has(record.status);
+}
+
+function isResponsesObject(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  if (hasFailureError(value) || isFailedStatus(value)) return false;
   const validType =
-    record.object === 'response' ||
-    (typeof record.id === 'string' && record.id.length > 0 && typeof record.status === 'string');
-  if (!validType) return false;
-  if (options.allowMissingOutput) return true;
-  return Array.isArray(record.output);
+    value.object === 'response' ||
+    (typeof value.id === 'string' && value.id.length > 0 && typeof value.status === 'string');
+  return validType && Array.isArray(value.output);
+}
+
+function isMinimalCompletedResponse(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  if (hasFailureError(value) || isFailedStatus(value)) return false;
+  return value.object === 'response' || (typeof value.id === 'string' && value.id.length > 0);
+}
+
+function isCompletedOutputEvent(type: string, record: Record<string, unknown>): boolean {
+  if (type === 'response.output_item.done') {
+    return isPlainRecord(record.item) && !isFailedStatus(record.item);
+  }
+  if (type === 'response.output_text.delta') {
+    return typeof record.delta === 'string' && record.delta.length > 0;
+  }
+  if (type === 'response.output_text.done') {
+    return typeof record.text === 'string' && record.text.length > 0;
+  }
+  if (type === 'response.content_part.done') {
+    return isPlainRecord(record.part);
+  }
+  return false;
 }
 
 type SseVerificationState = {
-  sawCreated: boolean;
-  sawOutput: boolean;
+  sawCompletedOutput: boolean;
   sawCompleted: boolean;
   sawFailure: boolean;
 };
@@ -533,27 +555,31 @@ function processSseEventBlock(block: string, state: SseVerificationState): void 
   } catch {
     return;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-  const record = parsed as Record<string, unknown>;
-  const type = typeof record.type === 'string' ? record.type : eventName;
-  if (type === 'error' || type === 'response.failed' || record.error !== undefined) {
+  if (!isPlainRecord(parsed)) return;
+  const type = typeof parsed.type === 'string' ? parsed.type : eventName;
+  const nestedResponse = isPlainRecord(parsed.response) ? parsed.response : undefined;
+  if (
+    type === 'error' ||
+    type === 'response.failed' ||
+    hasFailureError(parsed) ||
+    isFailedStatus(parsed) ||
+    (nestedResponse && (hasFailureError(nestedResponse) || isFailedStatus(nestedResponse)))
+  ) {
     state.sawFailure = true;
     return;
   }
+  if (isCompletedOutputEvent(type, parsed)) {
+    state.sawCompletedOutput = true;
+    return;
+  }
   if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.done') {
-    if (isResponsesObject(record.response ?? record)) {
+    const payload = nestedResponse ?? parsed;
+    if (
+      isResponsesObject(payload) ||
+      (state.sawCompletedOutput && isMinimalCompletedResponse(payload))
+    ) {
       state.sawCompleted = true;
     }
-    return;
-  }
-  if (type === 'response.created' || type === 'response.in_progress') {
-    if (isResponsesObject(record.response ?? record, { allowMissingOutput: true })) {
-      state.sawCreated = true;
-    }
-    return;
-  }
-  if (CODEX_SSE_OUTPUT_EVENTS.has(type)) {
-    state.sawOutput = true;
   }
 }
 
@@ -588,8 +614,7 @@ async function validateCodexVerificationResponse(
     const reader = response.body?.getReader();
     if (!reader) return 'invalid-format';
     const state: SseVerificationState = {
-      sawCreated: false,
-      sawOutput: false,
+      sawCompletedOutput: false,
       sawCompleted: false,
       sawFailure: false,
     };
@@ -623,7 +648,7 @@ async function validateCodexVerificationResponse(
       await reader.cancel();
     }
     if (state.sawFailure) return 'rejected';
-    if (state.sawCompleted || (state.sawCreated && state.sawOutput)) return 'verified';
+    if (state.sawCompleted) return 'verified';
     return 'invalid-format';
   }
 
@@ -635,8 +660,7 @@ async function validateCodexVerificationResponse(
     // Some relays stream SSE without setting Content-Type: text/event-stream.
     if (/^data:/m.test(text)) {
       const state: SseVerificationState = {
-        sawCreated: false,
-        sawOutput: false,
+        sawCompletedOutput: false,
         sawCompleted: false,
         sawFailure: false,
       };
@@ -644,12 +668,21 @@ async function validateCodexVerificationResponse(
         if (block.trim()) processSseEventBlock(block, state);
       }
       if (state.sawFailure) return 'rejected';
-      if (state.sawCompleted || (state.sawCreated && state.sawOutput)) return 'verified';
+      if (state.sawCompleted) return 'verified';
     }
     return 'invalid-format';
   }
+  if (isPlainRecord(value)) {
+    const nested = isPlainRecord(value.response) ? value.response : undefined;
+    if (
+      hasFailureError(value) ||
+      isFailedStatus(value) ||
+      (nested && (hasFailureError(nested) || isFailedStatus(nested)))
+    ) {
+      return 'rejected';
+    }
+  }
   if (isResponsesObject(value)) return 'verified';
-  if (value && typeof value === 'object' && 'error' in value) return 'rejected';
   return 'invalid-format';
 }
 
@@ -693,6 +726,7 @@ export async function verifyCodexApiKeyEndpoint(options: {
   signal?: AbortSignal;
   logger?: Logger;
   brokerFetch?: typeof fetch;
+  modelsDiscoveryTimeoutMs?: number;
 }): Promise<void> {
   const broker = await startCodexCredentialBroker({
     baseUrl: options.baseUrl,
@@ -711,6 +745,14 @@ export async function verifyCodexApiKeyEndpoint(options: {
   };
   try {
     let endpointModels: string[] = [];
+    const discoveryController = new AbortController();
+    const discoveryTimeoutMs =
+      options.modelsDiscoveryTimeoutMs ?? CODEX_MODELS_DISCOVERY_TIMEOUT_MS;
+    const discoveryTimer = setTimeout(() => discoveryController.abort(), discoveryTimeoutMs);
+    discoveryTimer.unref?.();
+    const discoverySignal = options.signal
+      ? AbortSignal.any([options.signal, discoveryController.signal])
+      : discoveryController.signal;
     try {
       const modelsResponse = await brokerRequest('/models', {
         method: 'GET',
@@ -719,7 +761,7 @@ export async function verifyCodexApiKeyEndpoint(options: {
           accept: 'application/json',
         },
         redirect: 'error',
-        signal: options.signal,
+        signal: discoverySignal,
       });
       if (modelsResponse.ok) {
         const modelsText = await readBoundedText(modelsResponse, CODEX_VERIFY_MAX_BODY_BYTES);
@@ -729,7 +771,9 @@ export async function verifyCodexApiKeyEndpoint(options: {
       }
     } catch {
       options.signal?.throwIfAborted();
-      // Best-effort discovery: Responses-only relays often omit GET /models.
+      // Best-effort discovery: Responses-only or slow /models endpoints fall back to Codex models.
+    } finally {
+      clearTimeout(discoveryTimer);
     }
 
     const candidates = selectCodexVerificationModels(options.advertisedModels, endpointModels);
@@ -773,7 +817,7 @@ export async function verifyCodexApiKeyEndpoint(options: {
         }
         lastFailure = { status: 0 };
         options.logger?.debug(
-          `[acp-capabilities] Codex verification stream reported failure for model=${model}`
+          `[acp-capabilities] Codex verification response reported failure candidate=${index + 1}/${candidates.length}`
         );
         continue;
       }
@@ -781,7 +825,7 @@ export async function verifyCodexApiKeyEndpoint(options: {
       const brokerCode = await readBrokerErrorCode(response);
       lastFailure = { status: response.status, brokerCode };
       options.logger?.debug(
-        `[acp-capabilities] Codex verification failed status=${response.status} code=${brokerCode ?? 'none'} model=${model}`
+        `[acp-capabilities] Codex verification failed status=${response.status} code=${brokerCode ?? 'none'} candidate=${index + 1}/${candidates.length}`
       );
       const retryableModelRejection =
         (response.status === 400 || response.status === 404 || response.status === 422) &&
