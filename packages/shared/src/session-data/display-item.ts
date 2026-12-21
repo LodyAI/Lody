@@ -1,6 +1,9 @@
-// Metadata belongs to one immutable display projection. Keep it out of wire
+// Metadata belongs to one display projection with stable headers and live deferred bodies. Keep it out of wire
 // formats and copies. Plain history values have no hints and use their fields.
 export type DisplayItemHints = {
+  /** Copy reads directly from the document, bypassing the display cache. */
+  readForCopy?: () => string;
+  copyStamp?: () => string;
   readText?: () => unknown;
   proseLength?: () => number;
   blankThought?: boolean;
@@ -16,6 +19,8 @@ export function displayItemHints(item: object) {
 type DisplayRevision = {
   readonly previous?: WeakRef<readonly unknown[]>;
   readonly unchanged: number;
+  /** Exact dirty positions in a warm projection, including appended items. */
+  readonly changed?: readonly number[];
 };
 export const displayRevisions = new WeakMap<readonly unknown[], DisplayRevision>();
 export function displayRevision(items: readonly unknown[]) {

@@ -1,4 +1,5 @@
-import type { MessageContent } from '@lody/shared';
+import { assistantSource, activityEdits } from '../lib/assistant-item-index';
+import { displayRevision, type MessageContent } from '@lody/shared';
 import type { SessionRef, ObservedToolCall } from '@lody/plugin-sdk';
 import { clientDiagnostics } from './client-diagnostics';
 import { Fragment, useEffect, useSyncExternalStore, useState, type ReactNode } from 'react';
@@ -162,14 +163,19 @@ export function fences(text: string) {
   }
   return parts;
 }
-// Item arrays are immutable display snapshots. Keep just prefix counts,
+// Reuse only counts proven unchanged by the exact predecessor,
 // and only scan as far as a block renderer actually needs.
-const fencePrefixes = new WeakMap<readonly MessageContent[], number[]>();
+const fencePrefixes = new WeakMap<readonly unknown[], number[]>();
 export function fenceOrdinal(items: readonly MessageContent[], index: number): number {
-  let prefix = fencePrefixes.get(items);
+  const source = assistantSource(items);
+  let prefix = fencePrefixes.get(source);
   if (!prefix) {
-    prefix = [0];
-    fencePrefixes.set(items, prefix);
+    const revision = displayRevision(source);
+    const previous = revision?.previous?.deref();
+    const prior = previous && fencePrefixes.get(previous);
+    const unchanged = activityEdits(source) ? source.length : (revision?.unchanged ?? 0);
+    prefix = prior ? prior.slice(0, unchanged + 1) : [0];
+    fencePrefixes.set(source, prefix);
   }
   for (let i = prefix.length - 1; i < index; i++) {
     const item = items[i];

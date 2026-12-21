@@ -98,19 +98,22 @@ export async function writePreparedTextToClipboard(
 ): Promise<boolean> {
   const scope = ownerWindow ?? globalThis.window;
   const ctor = (scope as Window & { ClipboardItem?: typeof ClipboardItem })?.ClipboardItem;
-  if (nativeClipboard(ownerWindow)) return writeTextToClipboard(await prepare(), ownerWindow);
-  if (!ctor || !scope?.navigator?.clipboard?.write)
-    return writeTextToClipboard(immediate(), ownerWindow);
-  const text = prepare();
   try {
-    await scope.navigator.clipboard.write([
-      new ctor({
-        'text/plain': text.then((value) => new Blob([value], { type: 'text/plain' })),
-      }),
-    ]);
-    return true;
+    if (nativeClipboard(ownerWindow)) return writeTextToClipboard(await prepare(), ownerWindow);
+    if (!ctor || !scope?.navigator?.clipboard?.write)
+      return writeTextToClipboard(immediate(), ownerWindow);
+    const text = prepare();
+    const blob = text.then((value) => new Blob([value], { type: 'text/plain' }));
+    // Some browsers reject before consuming the promise.
+    void blob.catch(() => undefined);
+    try {
+      await scope.navigator.clipboard.write([new ctor({ 'text/plain': blob })]);
+      return true;
+    } catch {
+      return writeTextToClipboard(await text, ownerWindow);
+    }
   } catch {
-    return writeTextToClipboard(await text, ownerWindow);
+    return false;
   }
 }
 

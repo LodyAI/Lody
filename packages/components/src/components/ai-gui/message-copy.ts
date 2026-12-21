@@ -1,5 +1,6 @@
 import { yieldConversationWork } from '@/lib/yield-conversation-work';
 import {
+  displayItemHints,
   applyTextRewrites,
   sanitizeMessageTextSpans,
   type MessageContent,
@@ -31,20 +32,38 @@ const getCopyableItemText = (content: MessageContent): string =>
 export const hasCopyableProse = (items: readonly MessageContent[]) =>
   items.some((item) => getCopyableItemText(item).trim().length > 0);
 
+function readCopyText(item: MessageContent) {
+  if (item.type !== 'text' && item.type !== 'proposed_plan') return '';
+  return displayItemHints(item)?.readForCopy?.() ?? getCopyableItemText(item);
+}
+
 export const getTextContentFromMessageItems = (items: MessageContent[]): string =>
   items
-    .map(getCopyableItemText)
+    .map(readCopyText)
     .filter((text) => text.trim().length > 0)
     .join('\n\n');
 
 export async function collectReplyText(items: MessageContent[]): Promise<string> {
   const parts: string[] = [];
+  // A display getter can go empty after disposal or see a newer revision.
+  // Validate across yields before handing any data to the clipboard.
+  let validate: (() => void) | undefined;
   let started = performance.now();
   for (const item of items) {
-    const text = getCopyableItemText(item);
+    if (!validate) {
+      const hints = displayItemHints(item);
+      if (hints?.copyStamp) {
+        const stamp = hints.copyStamp();
+        validate = () => {
+          if (hints.copyStamp?.() !== stamp) throw new Error('Reply changed during copy');
+        };
+      }
+    }
+    const text = readCopyText(item);
     if (text.trim()) parts.push(text);
     if (performance.now() - started >= 4) {
       await yieldConversationWork();
+      validate?.();
       started = performance.now();
     }
   }
@@ -171,7 +190,11 @@ export function getMessageQuoteEditDraft(
         (s) => s.kind === 'message_quote'
       );
       if (quoteSpans.length > 0) {
-        for (let i = attachmentMentions.length - attachmentReconstructed.attachmentMentions.length; i < attachmentMentions.length; i += 1) {
+        for (
+          let i = attachmentMentions.length - attachmentReconstructed.attachmentMentions.length;
+          i < attachmentMentions.length;
+          i += 1
+        ) {
           const current = attachmentMentions[i]!;
           const localStart = current.start - baseOffset;
           let delta = 0;

@@ -1,4 +1,4 @@
-import { assistantItemIndex } from '@/lib/assistant-item-index';
+import { assistantItemIndex, assistantSource } from '@/lib/assistant-item-index';
 import { cn } from '@lody/views/lib/cn';
 import { SessionFileImagePreview } from '../sessions/session-file-image-preview';
 import { collectFileDownload } from '@/lib/file-download';
@@ -2593,12 +2593,16 @@ const assistantTurnLayoutCache = new WeakMap<SessionHistoryParsed, AssistantTurn
 const getAssistantTurnLayout = (message: SessionHistoryParsed): AssistantTurnLayout => {
   const cached = assistantTurnLayoutCache.get(message);
   if (cached) return cached;
+  const tasks = assistantItemIndex(message.items)?.taskIndices;
   const layout: AssistantTurnLayout = {
     ...buildAssistantTurnRenderLayout(message.id, message.items, message.finished === true),
     subagentTasks:
-      assistantItemIndex(message.items)?.hasTasks === false
+      tasks?.length === 0
         ? EMPTY_SUBAGENT_TASKS
-        : collectSubagentTasks(message.items),
+        : collectSubagentTasks(
+            message.items,
+            tasks?.map((i) => message.items[i]!)
+          ),
   };
   assistantTurnLayoutCache.set(message, layout);
   return layout;
@@ -2625,17 +2629,21 @@ type AssistantTurnRowsCacheEntry = {
 };
 const assistantTurnRowsCache = new WeakMap<SessionMessageItem, AssistantTurnRowsCacheEntry>();
 
-// Only resume at an ordinary text block. It cannot change the preceding
+// A tail splice can only resume at ordinary text. It cannot change the preceding
 // activity group or the position of the worked header. Rebuild that last
 // block too, since it may lose its last-row spacing on append.
-type LiveTextRows = {
+type LiveRows = {
   rows: AssistantChatVirtualRow[];
   tailRow: number;
   tailBlock: number;
-  preceding: AssistantTurnRenderBlock;
+  preceding?: AssistantTurnRenderBlock;
+  // Group keys and positions are stable for ordinary prose growth and
+  // same-kind tool updates. Folded groups have no mounted row to replace.
+  groupRows: Map<string, number>;
+  bodyEnd: number;
   expansion?: BubbleExpandState;
 };
-const liveTextRows = new WeakMap<readonly unknown[], LiveTextRows>();
+const liveRows = new WeakMap<readonly unknown[], LiveRows>();
 const ordinaryProse = (block: AssistantTurnRenderBlock | undefined) =>
   block?.kind === 'content' &&
   block.entry.content.type === 'text' &&
@@ -2758,7 +2766,8 @@ export const buildChatVirtualRows = ({
       continue;
     }
 
-    const { blocks, segments, entries, subagentTasks } = getAssistantTurnLayout(message);
+    const { blocks, segments, entries, subagentTasks, changedGroups } =
+      getAssistantTurnLayout(message);
     const cachedState = selectionLayout?.expandState ?? getExpandState(message.id);
     const cachedExpansion = cachedState.expandedGroups;
     // Collapse into a "Worked for …" summary ONLY when the turn both finished and
@@ -2777,38 +2786,43 @@ export const buildChatVirtualRows = ({
     const isTurnFinished = selectionLayout?.finished ?? message.finished === true;
     // Subagent tasks are message-scoped, so they ride the LAST segment.
     const lastSegmentIndex = segments.length - 1;
+    const source = assistantSource(message.items);
     const revision =
       isLastAssistantMessage &&
       !isTurnFinished &&
       !selectionLayout &&
       !selectionSearchBlockId &&
       !message.plan?.length &&
-      !subagentTasks.length &&
       segments.length === 1 &&
-      !assistantItemIndex(message.items)?.hasPlanSurface &&
-      blocks.length > 1 &&
-      ordinaryProse(blocks.at(-1))
-        ? displayRevision(message.items)
+      !assistantItemIndex(message.items)?.hasPlanSurface
+        ? displayRevision(source)
         : undefined;
     const previous = revision?.previous?.deref();
-    const prior = previous && liveTextRows.get(previous);
+    const prior = previous && liveRows.get(previous);
     const expansion = expandStateCache.get(message.id);
-    let resume: LiveTextRows | undefined;
+    let resume: LiveRows | undefined;
     if (
       prior &&
       previous &&
       revision &&
-      revision.unchanged >= previous.length - 1 &&
       prior.expansion === expansion &&
       prior.rows[0]?.messageIndex === messageIndex &&
       prior.rows[0].item.sessionId === item.sessionId &&
+      prior.rows[0].item.message.id === message.id &&
       prior.rows[0].item.message.acpTurnId === message.acpTurnId &&
-      prior.rows[0].item.message.finished === message.finished &&
-      blocks[prior.tailBlock - 1] === prior.preceding &&
-      blocks.length > prior.tailBlock &&
-      blocks.slice(prior.tailBlock).every(ordinaryProse)
-    )
-      resume = prior;
+      prior.rows[0].item.message.finished === message.finished
+    ) {
+      if (
+        changedGroups ||
+        (revision.unchanged >= previous.length - 1 &&
+          prior.tailBlock > 0 &&
+          blocks[prior.tailBlock - 1] === prior.preceding &&
+          blocks.length > prior.tailBlock &&
+          blocks.slice(prior.tailBlock).every(ordinaryProse))
+      )
+        resume = prior;
+    }
+    const groupRows = resume?.groupRows ?? new Map<string, number>();
     const rowItem = cachedRows?.rows[0]?.item ??
       resume?.rows[0]?.item ?? {
         type: item.type,
@@ -2817,7 +2831,7 @@ export const buildChatVirtualRows = ({
         message: { id: message.id, finished: message.finished, acpTurnId: message.acpTurnId },
       };
     const assistantRows: AssistantChatVirtualRow[] = resume
-      ? resume.rows.slice(0, resume.tailRow)
+      ? resume.rows.slice(0, changedGroups ? resume.bodyEnd : resume.tailRow)
       : [];
 
     if ((message.plan?.length ?? 0) > 0) {
@@ -2868,6 +2882,7 @@ export const buildChatVirtualRows = ({
       );
 
       if (!block.hasVisibleEntries) return;
+      if (revision && !resume) groupRows.set(block.key, target.length);
 
       target.push({
         type: 'assistant',
@@ -2917,8 +2932,29 @@ export const buildChatVirtualRows = ({
 
     let anySegmentUsesWorkedGroup = false;
     if (resume) {
-      for (let i = resume.tailBlock; i < blocks.length; i++)
-        appendBlockRows(assistantRows, blocks[i]!, i, false, segments[0]!.key);
+      if (changedGroups) {
+        for (const i of changedGroups) {
+          const block = blocks[i]!;
+          const start = groupRows.get(block.key);
+          if (start === undefined) continue;
+          const updated: AssistantChatVirtualRow[] = [];
+          appendBlockRows(updated, block, i, true, segments[0]!.key);
+          for (const [offset, row] of updated.entries()) assistantRows[start + offset] = row;
+        }
+        // The footer and task panel may appear or disappear. Never mutate
+        // the previous render's last row when assigning bottom spacing.
+        const last = assistantRows.at(-1);
+        if (last)
+          assistantRows[assistantRows.length - 1] = {
+            ...last,
+            isLastRowForMessage: false,
+            endsRound: undefined,
+          };
+      } else {
+        for (let i = resume.tailBlock; i < blocks.length; i++)
+          appendBlockRows(assistantRows, blocks[i]!, i, false, segments[0]!.key);
+      }
+      if (subagentTasks.length) appendSubagentTasksRow(assistantRows, false);
     }
     for (let segmentIndex = 0; !resume && segmentIndex < segments.length; segmentIndex += 1) {
       const segment = segments[segmentIndex];
@@ -3041,11 +3077,14 @@ export const buildChatVirtualRows = ({
     }
 
     if (revision) {
-      liveTextRows.set(message.items, {
+      const bodyEnd = assistantRows.length - (subagentTasks.length ? 1 : 0);
+      liveRows.set(source, {
         rows: assistantRows,
-        tailRow: assistantRows.length - 1,
-        tailBlock: blocks.length - 1,
-        preceding: blocks[blocks.length - 2]!,
+        bodyEnd,
+        groupRows,
+        tailRow: bodyEnd - 1,
+        tailBlock: ordinaryProse(blocks.at(-1)) ? blocks.length - 1 : -1,
+        preceding: blocks.at(-2),
         expansion,
       });
     }
@@ -3213,6 +3252,11 @@ function useRowMetadata(rows: readonly ChatVirtualRow[]) {
     const selectableRows = prior?.selectableRows.slice(0, i) ?? [];
     for (; i < rows.length; i++) {
       const row = rows[i]!;
+      if (prior && prior.rows[i] === row) {
+        engineRows.push(prior.engineRows[i]!);
+        selectableRows.push(prior.selectableRows[i]!);
+        continue;
+      }
       const meta = engineRowOf(row);
       engineRows.push(meta);
       selectableRows.push({
@@ -8560,17 +8604,25 @@ export const AssistantTurnFooter = ({
     const normalize = (value: string) => normalizeSessionLinksForExport(value, copyWorkspaceId);
     const immediate = () => normalize(getTextContentFromMessageItems(items));
     const ok =
-      items.length > 128
+      message.items.length > 128 || displayRevision(message.items)
         ? await writePreparedTextToClipboard(
             () => collectReplyText(items).then(normalize),
             immediate,
             ownerWindow
           )
         : await writeTextToClipboard(immediate());
-    if (!ok) return;
+    if (!ok) {
+      toast.error(
+        t(
+          'sessions.selectionCopyUnavailable',
+          'The selected text is still loading or could not be loaded. Wait and try copying again.'
+        )
+      );
+      return;
+    }
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [writeTextToClipboard, hasCopyableText, message.items, copyWorkspaceId, ownerWindow]);
+  }, [writeTextToClipboard, hasCopyableText, message.items, copyWorkspaceId, ownerWindow, t]);
 
   return (
     <div {...stylex.props(viewStyles.columnGap1)}>

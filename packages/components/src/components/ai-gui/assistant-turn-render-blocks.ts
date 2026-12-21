@@ -1,4 +1,4 @@
-import { assistantItemIndex } from '../../lib/assistant-item-index';
+import { assistantItemIndex, assistantSource, activityEdits } from '../../lib/assistant-item-index';
 import { displayItemHints, displayRevision } from '@lody/shared';
 import type { MessageContent } from '@lody/shared';
 import {
@@ -66,6 +66,8 @@ export type AssistantTurnRenderSegment = {
 };
 
 export type AssistantTurnRenderLayout = {
+  /** Only these groups changed relative to the exact prior display revision. */
+  changedGroups?: readonly number[];
   blocks: AssistantTurnRenderBlock[];
   segments: readonly AssistantTurnRenderSegment[];
   workBlockKeys: ReadonlySet<string>;
@@ -339,6 +341,51 @@ const answerStart = (
 
 const liveLayouts = new WeakMap<readonly unknown[], AssistantTurnRenderLayout>();
 
+// In a live, unsorted turn, inline groups are ordered by source index.
+// Task previews live outside the groups. A tool update can affect the
+// whole group's summary (e.g. duplicate paths), but no other group.
+function updateActivities(
+  messageId: string,
+  items: readonly MessageContent[],
+  prior: AssistantTurnRenderLayout,
+  changes: readonly number[]
+): AssistantTurnRenderLayout | undefined {
+  if (prior.segments.length !== 1 || prior.segments[0]?.key !== `segment:${messageId}:0`) return;
+  const groups = new Set<number>();
+  let entries: AssistantMessageRenderItem[] | undefined;
+  for (const index of changes) {
+    const content = items[index]!;
+    if (content.type === 'subagent_task') continue;
+    let low = 0,
+      high = prior.blocks.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      const block = prior.blocks[mid]!;
+      const last = block.kind === 'content' ? block.entry : block.entries.at(-1)!;
+      if (last.itemIndex < index) low = mid + 1;
+      else high = mid;
+    }
+    const group = prior.blocks[low];
+    if (group?.kind !== 'activity_group') return;
+    const old = group.entries.find((entry) => entry.itemIndex === index);
+    if (!old) return;
+    entries ??= prior.entries.slice();
+    entries[old.displayIndex] = { ...old, content };
+    groups.add(low);
+  }
+  if (!entries) return { ...prior, changedGroups: [] };
+  const blocks = prior.blocks.slice();
+  for (const index of groups) {
+    const group = blocks[index]!;
+    if (group.kind !== 'activity_group') return;
+    const updated = group.entries.map(
+      (entry) => entries[entry.displayIndex] as AssistantActivityRenderItem
+    );
+    blocks[index] = { ...group, entries: updated, summary: summarizeAssistantActivity(updated) };
+  }
+  return { ...prior, blocks, entries, changedGroups: [...groups] };
+}
+
 // A rendered segment without a plan has source order. Only the last
 // activity group can absorb an appended tool. Rebuild that boundary and
 // the changed suffix, sharing earlier blocks without mutating old rows.
@@ -417,16 +464,20 @@ export const buildAssistantTurnRenderLayout = (
   items: readonly MessageContent[],
   isTurnFinished: boolean
 ): AssistantTurnRenderLayout => {
-  const revision = !isTurnFinished && displayRevision(items);
+  const source = assistantSource(items);
+  const revision = !isTurnFinished && displayRevision(source);
   if (!revision || assistantItemIndex(items)?.hasPlanSurface)
     return fullTurnLayout(messageId, items, isTurnFinished);
   const previous = revision.previous?.deref();
   const prior = previous && liveLayouts.get(previous);
+  const edits = prior && activityEdits(source);
   const result =
+    (prior && edits ? updateActivities(messageId, items, prior, edits) : undefined) ??
     (prior && previous && revision.unchanged >= previous.length - 1
       ? extendLiveLayout(messageId, items, prior, revision.unchanged)
-      : undefined) ?? fullTurnLayout(messageId, items, false);
-  liveLayouts.set(items, result);
+      : undefined) ??
+    fullTurnLayout(messageId, items, false);
+  liveLayouts.set(source, result);
   return result;
 };
 

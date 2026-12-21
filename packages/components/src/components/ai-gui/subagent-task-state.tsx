@@ -66,16 +66,21 @@ export const isRunning = (task: SubagentTask): boolean => {
  * deduped by taskId. Ambient/housekeeping tasks (`skipTranscript`) are omitted
  * from the inline panel per the SDK's guidance.
  */
-export const collectSubagentTasks = (items: readonly MessageContent[]): SubagentTask[] => {
+export const collectSubagentTasks = (
+  items: readonly MessageContent[],
+  candidates: readonly MessageContent[] = items
+): SubagentTask[] => {
   const byId = new Map<string, SubagentTask>();
-  for (const item of items) {
+  for (const item of candidates) {
     if (item.type !== 'subagent_task' || item.skipTranscript) continue;
     byId.set(item.taskId, item);
   }
   const tasks = [...byId.values()];
   // Only linked Bash tasks need a command label. Reading every tool's
   // content here would eagerly open unrelated terminal output.
-  const linked = new Set(tasks.flatMap(task => isBashTask(task) && task.toolUseId ? [task.toolUseId] : []));
+  const linked = new Set(
+    tasks.flatMap((task) => (isBashTask(task) && task.toolUseId ? [task.toolUseId] : []))
+  );
   if (!linked.size) return tasks;
   const commands = new Map<string, string>();
   for (const item of items) {

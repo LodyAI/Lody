@@ -235,8 +235,14 @@ class DisplayField {
     if (!child) return fallback;
     try {
       if ('isDeleted' in child && child.isDeleted()) return fallback;
-      if (toolId !== undefined && readField(child.parent(), 'toolCallId') !== toolId)
-        return fallback;
+      if (toolId !== undefined) {
+        const parent = child.parent();
+        try {
+          if (readField(parent, 'toolCallId') !== toolId) return fallback;
+        } finally {
+          parent?.free();
+        }
+      }
       const cached = cache.get(id);
       if (cached) {
         this.cell = cached;
@@ -265,17 +271,27 @@ function toolHeaders(source: WeakRef<DisplaySource>, id: LoroList['id']) {
   return () => {
     const list = source.deref()?.doc?.getContainerById(id);
     const blocks: { type: unknown; path: unknown }[] = [];
-    if (list?.kind() !== 'List') return blocks;
-    const length = readLength(list);
-    for (let i = 0; i < length; i++) {
-      const block = listValueAt(list, i);
-      const type = readField(block, 'type');
-      blocks.push({
-        type,
-        path: type === 'diff' ? readString(readField(block, 'path')) : undefined,
-      });
+    try {
+      if (list?.kind() !== 'List') return blocks;
+      const length = readLength(list);
+      for (let i = 0; i < length; i++) {
+        const block = listValueAt(list, i);
+        try {
+          const type = readField(block, 'type');
+          const path = type === 'diff' ? readField(block, 'path') : undefined;
+          try {
+            blocks.push({ type, path: readString(path) });
+          } finally {
+            if (isContainer(path)) path.free();
+          }
+        } finally {
+          if (isContainer(block)) block.free();
+        }
+      }
+      return blocks;
+    } finally {
+      list?.free();
     }
-    return blocks;
   };
 }
 
@@ -290,10 +306,27 @@ class ProseField extends DisplayField implements DisplayItemHints {
   proseLength() {
     if (this.length !== undefined) return this.length;
     const child = this.source.deref()?.doc?.getContainerById(this.id);
-    if (child?.kind() !== 'Text') return 0;
-    this.length = (child as LoroText).length;
-    child.free();
-    return this.length;
+    try {
+      if (child?.kind() !== 'Text') return 0;
+      return (this.length = (child as LoroText).length);
+    } finally {
+      child?.free();
+    }
+  }
+  copyStamp() {
+    const doc = this.source.deref()?.doc;
+    if (!doc) throw new Error('Reply source unavailable');
+    return historyStateStamp(doc);
+  }
+  readForCopy() {
+    const child = this.source.deref()?.doc?.getContainerById(this.id);
+    try {
+      if (child?.kind() !== 'Text' || ('isDeleted' in child && child.isDeleted()))
+        throw new Error('Reply source unavailable');
+      return child.toString();
+    } finally {
+      child?.free();
+    }
   }
 }
 
@@ -478,7 +511,8 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
         unchanged = Math.min(unchanged, index);
         next[index] = readDisplayItem(listValueAt(items, index), virtual);
       }
-      if (virtual) displayRevisions.set(next, { previous: entry.value, unchanged });
+      if (virtual)
+        displayRevisions.set(next, { previous: entry.value, unchanged, changed: [...entry.dirty] });
       entry.dirty.clear();
       entry.appended = 0;
       entry.value = new WeakRef(next);
@@ -814,7 +848,9 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
         // Detach the old snapshot without mutating a value already read by a mounted row.
         displaySource.recent.delete(changed.id);
         displayItems.delete(changed.id);
-        changed = changed.parent();
+        const parent = changed.parent();
+        changed.free();
+        changed = parent;
       }
       if (event.path.length === 3 && event.path[2] === 'items' && event.diff.type === 'list') {
         const cached = displayLists.get(event.target);

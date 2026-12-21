@@ -212,6 +212,79 @@ describe('Thought visibility', () => {
     }
   });
 
+  it('keeps changed tools, child progress and code block positions aligned with a fresh reply', async () => {
+    const doc = new LoroDoc();
+    const writer = createHistoryWriter(doc);
+    const id = 'activities';
+    const items = Array.from({ length: 260 }, (_, i) => text('line ' + i));
+    items[4] = text('~~~ts\nfirst\n~~~');
+    items[259] = text('~~~report\nlast');
+    for (const index of [93, 94, 180])
+      items[index] = {
+        type: 'tool_call',
+        toolCallId: String(index),
+        kind: 'execute',
+        status: 'in_progress',
+        title: 'running',
+      };
+    items[111] = {
+      type: 'subagent_task',
+      taskId: 'child',
+      description: 'checking',
+      status: 'in_progress',
+      actor: 'agent',
+    };
+    writer.append({ id, role: 'assistant', timestamp: 'synthetic', finished: false, items });
+    doc.commit();
+    const data = createLoroSessionData({ doc, sessionId, writer });
+    const stored = (doc.getList('history').get(0) as LoroMap).get('items') as LoroList;
+    const at = (i: number) => stored.get(i) as LoroMap;
+    const render = (content: MessageContent[]) =>
+      buildChatVirtualRows({
+        items: [
+          {
+            type: 'message',
+            turnIndex: 0,
+            sessionId,
+            message: makeMessage(id, 'assistant', content, false),
+          },
+        ],
+        lastAssistantMessageId: id,
+        expansionVersion: 0,
+        copyContextAvailable: true,
+      });
+    const check = async (ordinal: number) => {
+      doc.commit();
+      const result = await data.history.readTurnForDisplay(id);
+      if (result.state !== 'ready') throw new Error('missing reply');
+      const projected = result.turn.items as MessageContent[];
+      const fresh = stored.toJSON() as MessageContent[];
+      expect(fenceOrdinal(projected, 259)).toBe(ordinal);
+      expect(render(projected)).toEqual(render(fresh));
+      expect(summarizeTurn({ items: projected })).toEqual(summarizeTurn({ items: fresh }));
+    };
+    try {
+      await check(1);
+      at(93).set('status', 'completed');
+      at(94).set('title', 'next');
+      at(180).set('status', 'failed');
+      await check(1);
+      at(111).set('description', 'checked');
+      await check(1);
+      at(111).set('skipTranscript', true);
+      await check(1);
+      (at(259).get('text') as LoroText).insert(0, 'progress\n');
+      await check(1);
+      (at(4).get('text') as LoroText).update('removed');
+      await check(0);
+      at(93).set('kind', 'read');
+      await check(0);
+    } finally {
+      data.dispose();
+      doc.free();
+    }
+  });
+
   it('loads offscreen prose only on demand and keeps search, copy and fence ids aligned after scrolling and edits', async () => {
     const doc = new LoroDoc();
     const writer = createHistoryWriter(doc);
