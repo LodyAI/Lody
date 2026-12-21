@@ -23,7 +23,8 @@ use lody_core::e2ee::encrypted_attachment::{
 };
 use lody_core::e2ee::machine_pairing::{
     E2eeMachineBootstrapReply, E2eeMachinePairingClaimRequest, E2eeMachinePairingCompleteReply,
-    RemoteMachineOfferV2, RemoteMachineStatusV2,
+    E2eeMachinePairingDescribeRequest, RemoteMachineDescribeResponse, RemoteMachineOfferV2,
+    RemoteMachineStatusV2,
 };
 use lody_core::e2ee::machine_sharing::{
     MACHINE_SHARING_OUTER_CBOR_MAX_BYTES, MACHINE_SHARING_V4_VERSION, MachineSharingHead,
@@ -705,6 +706,37 @@ impl E2eeMachineBackend {
             &[access.credential.expose_secret()],
         )
         .await
+    }
+
+    /// Best-effort `POST {ingress_url}/api/e2ee/machine-pairing/describe` for display metadata
+    /// (workspace name & account email). Returns `None` on any error or unsupported relay.
+    pub async fn pairing_describe(
+        &self,
+        ingress_url: &str,
+        request: &E2eeMachinePairingDescribeRequest,
+    ) -> Option<RemoteMachineDescribeResponse> {
+        let base = ingress_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return None;
+        }
+        let url = format!("{base}/api/e2ee/machine-pairing/describe");
+        let resp = self
+            .http_no_redirect
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(5))
+            .json(request)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let raw_body = resp.text().await.ok()?;
+        let parsed: RemoteMachineDescribeResponse = serde_json::from_str(&raw_body).ok()?;
+        if parsed.pairing_session_id != request.pairing_session_id {
+            return None;
+        }
+        Some(parsed)
     }
 
     /// `POST {ingress_url}/api/e2ee/machine-pairing/claim` with `redirect: Policy::none()`.

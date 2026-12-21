@@ -1,11 +1,14 @@
 import { setTimeout as pause } from 'node:timers/promises';
 import { Data, Effect, Result } from 'effect';
 import {
+  RemoteMachineDescribeResponseSchema,
   RemoteMachineStatusV2Schema,
   remoteMachineClaimMacV1,
   remoteMachineSummaryV2,
   verifyRemoteMachineCommandV2,
   type RemoteMachineCommandV2,
+  type RemoteMachineDescribeResponse,
+  type RemoteMachineLocationV2,
 } from '@lody/shared/e2ee-remote-pairing';
 import { LocalE2eePrepareResponseV2Schema } from '@lody/shared/e2ee-local-pairing';
 import { isTransientHttpStatus, isTransportInterruption } from '../cloud-e2ee-errors';
@@ -165,10 +168,14 @@ export async function pairRemoteMachineLegacy(options: {
   cloud: CloudE2eePort;
   signal: AbortSignal;
   claim: (originalBody: string, signal: AbortSignal) => Promise<unknown>;
+  describe?: (body: string, signal: AbortSignal) => Promise<RemoteMachineDescribeResponse | null>;
   show: (value: {
     summary: string;
     protection: 'os-keystore' | 'file';
-    location?: { country: string | null; city: string | null } | null;
+    workspaceName?: string | null;
+    accountEmail?: string | null;
+    expiresAt?: number;
+    location?: RemoteMachineLocationV2 | null;
     status: string;
   }) => void;
   wait?: (signal: AbortSignal, delayMs: number) => Promise<void>;
@@ -177,6 +184,28 @@ export async function pairRemoteMachineLegacy(options: {
   const wait = options.wait ?? ((signal, delayMs) => pause(delayMs, undefined, { signal }));
   const now = options.now ?? Date.now;
   const offer = await decodeRemoteMachineOffer(options.encodedOffer);
+  let workspaceName: string | null = null;
+  let accountEmail: string | null = null;
+  if (options.describe) {
+    try {
+      const described = await options.describe(
+        JSON.stringify({
+          workspaceId: offer.workspaceId,
+          pairingSessionId: offer.pairingSessionId,
+          token: offer.token,
+        }),
+        options.signal
+      );
+      const checked = RemoteMachineDescribeResponseSchema.safeParse(described);
+      if (checked.success && checked.data.pairingSessionId === offer.pairingSessionId) {
+        workspaceName = checked.data.workspaceName;
+        accountEmail = checked.data.accountEmail;
+      }
+    } catch {
+      // Best-effort display metadata only; claim remains authoritative.
+    }
+  }
+  options.signal.throwIfAborted();
   const prepared = await prepareCliE2eeMachineLegacy({
     machineId: options.machineId,
     accountId: offer.accountId,
@@ -207,12 +236,20 @@ export async function pairRemoteMachineLegacy(options: {
         material,
       })
     : undefined;
-  options.show({ summary, protection: material.protection, status: 'connecting' });
+  const displayMeta = {
+    summary,
+    protection: material.protection,
+    workspaceName,
+    accountEmail,
+    expiresAt: offer.expiresAt,
+  };
+  options.show({ ...displayMeta, status: 'connecting' });
   const body = JSON.stringify({
     workspaceId: offer.workspaceId,
     pairingSessionId: offer.pairingSessionId,
     token: offer.token,
     material,
+    includeDetails: true,
     ...(claimMac ? { claimMac } : {}),
   });
 
@@ -235,8 +272,7 @@ export async function pairRemoteMachineLegacy(options: {
             now,
             signal: options.signal,
             wait,
-            onRetry: () =>
-              options.show({ summary, protection: material.protection, status: 'retrying' }),
+            onRetry: () => options.show({ ...displayMeta, status: 'retrying' }),
           }
         );
         const status = RemoteMachineStatusV2Schema.parse(rawStatus);
@@ -251,8 +287,8 @@ export async function pairRemoteMachineLegacy(options: {
             new FatalPairingError({ code: 'e2ee_pairing_claimed_by_another_machine' })
           );
         options.show({
-          summary,
-          protection: material.protection,
+          ...displayMeta,
+          expiresAt: status.expiresAt,
           location: status.location,
           status: status.status,
         });
@@ -320,8 +356,8 @@ export async function pairRemoteMachineLegacy(options: {
                 wait,
                 onRetry: () =>
                   options.show({
-                    summary,
-                    protection: material.protection,
+                    ...displayMeta,
+                    expiresAt: status.expiresAt,
                     location: status.location,
                     status: 'waiting-for-key',
                   }),
@@ -339,6 +375,8 @@ export async function pairRemoteMachineLegacy(options: {
           return {
             reference: `${offer.accountId}/${offer.workspaceId}`,
             workspaceId: offer.workspaceId,
+            workspaceName,
+            accountEmail,
             machineId: options.machineId,
             summary,
             keyInstalled: failureCode === null,

@@ -8,8 +8,9 @@ use super::{
 use crate::convex_client::RemotePairingExpired;
 use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
 use lody_core::e2ee::machine_pairing::{
-    E2eeMachinePairingClaimRequest, LocalE2eePrepareRequestV2, LocalE2eePrepareResponseV2,
-    RemoteMachineCommandV2, RemoteMachinePairingState, RemoteMachineStatusV2,
+    E2eeMachinePairingClaimRequest, E2eeMachinePairingDescribeRequest, LocalE2eePrepareRequestV2,
+    LocalE2eePrepareResponseV2, RemoteMachineCommandV2, RemoteMachineDescribeResponse,
+    RemoteMachineLocation, RemoteMachinePairingState, RemoteMachineStatusV2,
 };
 use lody_ports::{ErrorCode, PortError, PortErrorKind, PortResult};
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
@@ -28,15 +29,31 @@ fn is_transient_pairing_timeout(err: &PortError) -> bool {
     !RemotePairingExpired::is_error(err) && err.code == ErrorCode::Timeout
 }
 
+#[cfg(test)]
 async fn claim_with_timeout_retries<'a, R: ?Sized, T, F, Fut>(
     claim_req: &'a R,
     claimed: bool,
     backoff: std::time::Duration,
-    mut submit: F,
+    submit: F,
 ) -> PortResult<T>
 where
     F: FnMut(&'a R) -> Fut,
     Fut: std::future::Future<Output = PortResult<T>>,
+{
+    claim_with_timeout_retries_hook(claim_req, claimed, backoff, submit, || Ok(())).await
+}
+
+async fn claim_with_timeout_retries_hook<'a, R: ?Sized, T, F, Fut, H>(
+    claim_req: &'a R,
+    claimed: bool,
+    backoff: std::time::Duration,
+    mut submit: F,
+    mut on_retry: H,
+) -> PortResult<T>
+where
+    F: FnMut(&'a R) -> Fut,
+    Fut: std::future::Future<Output = PortResult<T>>,
+    H: FnMut() -> PortResult<()>,
 {
     let mut retries = 0u32;
     loop {
@@ -47,6 +64,7 @@ where
                     && retries < PAIRING_CLAIM_TIMEOUT_RETRIES =>
             {
                 retries += 1;
+                on_retry()?;
                 if !backoff.is_zero() {
                     tokio::time::sleep(backoff.saturating_mul(retries)).await;
                 }
@@ -57,11 +75,42 @@ where
 }
 
 /// Public fields the claimant can compare with the approving device before admission.
+#[derive(Debug, Clone, Copy)]
 pub struct PairingConfirmation<'a> {
     pub workspace_id: &'a str,
+    pub workspace_name: Option<&'a str>,
+    pub account_email: Option<&'a str>,
     pub machine_id: &'a str,
     pub protection: &'static str,
     pub confirmation_summary: &'a str,
+    pub expires_at: u64,
+}
+
+/// Progressive status events emitted during remote machine pairing.
+#[derive(Debug)]
+pub enum PairingEvent<'a> {
+    /// Initial contact with Lody before the claim completes.
+    Connecting,
+    /// Pre-claim confirmation details computed locally (and enriched via best-effort describe).
+    Prepared(PairingConfirmation<'a>),
+    /// Transient transport retry during claim.
+    Retrying(PairingConfirmation<'a>),
+    /// Claim accepted by relay; waiting for approval in the authorizing Lody app.
+    Claimed {
+        confirmation: PairingConfirmation<'a>,
+        location: Option<&'a RemoteMachineLocation>,
+        expires_at: u64,
+        now_ms: u64,
+    },
+    /// Authorizing device is recording approval.
+    Admitting,
+    /// Approved by authorizing device; installing the workspace key next.
+    Admitted,
+}
+
+pub(super) struct ClaimAdmissionOutcome {
+    pub summary: String,
+    pub described: Option<RemoteMachineDescribeResponse>,
 }
 
 impl E2eeMachineLifecycleController {
@@ -69,8 +118,8 @@ impl E2eeMachineLifecycleController {
         &self,
         command: &RemoteMachineCommandV2,
         claim_req: &E2eeMachinePairingClaimRequest,
-        show: impl FnOnce(PairingConfirmation<'_>) -> PortResult<()> + Send,
-    ) -> PortResult<String> {
+        mut on_event: impl FnMut(PairingEvent<'_>) -> PortResult<()> + Send,
+    ) -> PortResult<ClaimAdmissionOutcome> {
         let offer = &command.offer;
         let material = &claim_req.material;
         let control_url = self.cfg.profile.discovery.control_api_url.trim();
@@ -116,22 +165,43 @@ impl E2eeMachineLifecycleController {
             }
         };
         let summary = offer.summary(material)?;
-        show(PairingConfirmation {
+        on_event(PairingEvent::Connecting)?;
+
+        let describe_req = E2eeMachinePairingDescribeRequest {
+            workspace_id: offer.workspace_id.clone(),
+            pairing_session_id: offer.pairing_session_id,
+            token: offer.token,
+        };
+        let described = self
+            .machine_backend
+            .pairing_describe(claim_base, &describe_req)
+            .await;
+
+        let confirmation = PairingConfirmation {
             workspace_id: &offer.workspace_id,
+            workspace_name: described.as_ref().and_then(|d| d.workspace_name.as_deref()),
+            account_email: described.as_ref().and_then(|d| d.account_email.as_deref()),
             machine_id: &material.machine_id,
             protection: CustodyProtection::from(material.protection).as_str(),
             confirmation_summary: &summary,
-        })?;
+            expires_at: offer.expires_at,
+        };
+        on_event(PairingEvent::Prepared(confirmation))?;
 
         // Re-submit the identical signed claim until admission, checking every reply.
         let max_polls = self.cfg.remote_pair_max_polls.max(1);
         let timeout_backoff =
             std::time::Duration::from_millis(self.cfg.remote_pair_poll_interval_ms.min(500));
         let mut claimed = false;
+        let mut emitted_admitting = false;
         for attempt in 0..max_polls {
-            let status = claim_with_timeout_retries(claim_req, claimed, timeout_backoff, |req| {
-                self.machine_backend.pairing_claim(claim_base, req)
-            })
+            let status = claim_with_timeout_retries_hook(
+                claim_req,
+                claimed,
+                timeout_backoff,
+                |req| self.machine_backend.pairing_claim(claim_base, req),
+                || on_event(PairingEvent::Retrying(confirmation)),
+            )
             .await?;
             if status
                 .material
@@ -146,7 +216,8 @@ impl E2eeMachineLifecycleController {
             verify_claim_status_mac(&status, command.claim_secret.as_ref(), &offer.genesis_hash)?;
             match status.status {
                 RemoteMachinePairingState::Admitted | RemoteMachinePairingState::Ready => {
-                    return Ok(summary);
+                    on_event(PairingEvent::Admitted)?;
+                    return Ok(ClaimAdmissionOutcome { summary, described });
                 }
                 RemoteMachinePairingState::Cancelled => {
                     return Err(PortError::new(
@@ -176,8 +247,27 @@ impl E2eeMachineLifecycleController {
                         .await;
                     }
                 }
-                RemoteMachinePairingState::Claimed | RemoteMachinePairingState::Admitting => {
+                RemoteMachinePairingState::Claimed => {
                     claimed = true;
+                    on_event(PairingEvent::Claimed {
+                        confirmation,
+                        location: status.location.as_ref(),
+                        expires_at: status.expires_at,
+                        now_ms: self.cfg.clock.now_epoch_ms().as_u64(),
+                    })?;
+                    if attempt + 1 < max_polls && self.cfg.remote_pair_poll_interval_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            self.cfg.remote_pair_poll_interval_ms,
+                        ))
+                        .await;
+                    }
+                }
+                RemoteMachinePairingState::Admitting => {
+                    claimed = true;
+                    if !emitted_admitting {
+                        emitted_admitting = true;
+                        on_event(PairingEvent::Admitting)?;
+                    }
                     if attempt + 1 < max_polls && self.cfg.remote_pair_poll_interval_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(
                             self.cfg.remote_pair_poll_interval_ms,

@@ -7,6 +7,11 @@ import { resolvePublishedManagedService } from '@/lib/managed-daemon-release';
 import { registerDaemonAutostart } from './daemon-autostart';
 import { describeHost } from './daemon-install';
 import {
+  formatPairingErrorBlock,
+  formatPairingSuccess,
+  shouldUsePairingColor,
+} from './machine-pair-format';
+import {
   readPidFileRecord,
   spawnDaemonRunnerAndAwaitReady,
   type SpawnDaemonRunnerResult,
@@ -70,24 +75,44 @@ function describeStartFailure(result: Exclude<SpawnDaemonRunnerResult, { status:
  * recorded or registered: switching away from it needs the explicit command
  * printed here. Returns the command's exit code.
  */
+export type StartPairedWorkspaceServiceOptions = {
+  waitingForKey?: boolean;
+  retryingAfterError?: boolean;
+  workspaceLabel?: string;
+  pathHint?: string;
+};
+
 export async function startPairedWorkspaceService(
   reference: string,
-  options: { waitingForKey?: boolean } = {},
+  options: StartPairedWorkspaceServiceOptions = {},
   overrides: Partial<PairedWorkspaceServicePorts> = {}
 ): Promise<number> {
   const ports = { ...defaultPorts, ...overrides };
+  const color = shouldUsePairingColor(process.stdout);
   const manualStart = `lody daemon start --paired-workspace ${reference}`;
   const servesOnly = 'Lody on this machine then serves only this encrypted workspace.';
   const host = await ports.inspectHost();
   if (host) {
     if (ports.ownsDaemon(host)) {
       ports.error(
-        `Paired, but the Lody daemon is already running (PID ${host.pid}), so nothing was switched. To switch it, run: lody daemon restart --paired-workspace ${reference}\n${servesOnly}`
+        formatPairingErrorBlock(
+          {
+            title: `Paired, but Lody daemon is already running (PID ${host.pid})`,
+            detail: `Nothing was switched.\nTo switch it, run: lody daemon restart --paired-workspace ${reference}\n${servesOnly}`,
+          },
+          { color }
+        )
       );
     } else {
       const { name, howToStop } = describeHost(host);
       ports.error(
-        `Paired, but ${name} is already running (PID ${host.pid}), so nothing was switched. To switch, first ${howToStop}, then run: ${manualStart}\n${servesOnly}`
+        formatPairingErrorBlock(
+          {
+            title: `Paired, but ${name} is already running (PID ${host.pid})`,
+            detail: `Nothing was switched.\nTo switch, first ${howToStop}, then run: ${manualStart}\n${servesOnly}`,
+          },
+          { color }
+        )
       );
     }
     return 1;
@@ -97,24 +122,28 @@ export async function startPairedWorkspaceService(
     ports.record(reference);
   } catch (error) {
     ports.error(
-      `Paired, but the background service mode could not be saved: ${error instanceof Error ? error.message : String(error)}\nStart it with: ${manualStart}`
+      formatPairingErrorBlock(
+        {
+          title: 'Paired, but background service mode could not be saved',
+          detail: `${error instanceof Error ? error.message : String(error)}\nStart it with: ${manualStart}`,
+        },
+        { color }
+      )
     );
     return 1;
   }
 
+  let autostart: 'enabled' | 'unavailable' | 'not-official';
   const service = ports.publishedService();
   if (service) {
     try {
-      ports.log(await ports.registerAutostart(service));
+      await ports.registerAutostart(service);
+      autostart = 'enabled';
     } catch {
-      ports.log(
-        'Automatic start at login or boot could not be registered. After a restart, run: lody daemon start'
-      );
+      autostart = 'unavailable';
     }
   } else {
-    ports.log(
-      'This Lody was not installed with the official installer, so it does not start automatically after a restart. Then run: lody daemon start'
-    );
+    autostart = 'not-official';
   }
 
   let result: SpawnDaemonRunnerResult;
@@ -122,18 +151,41 @@ export async function startPairedWorkspaceService(
     result = await ports.startRunner(['--paired-workspace', reference]);
   } catch (error) {
     ports.error(
-      `Paired, but the background service did not start: ${error instanceof Error ? error.message : String(error)}\nCheck 'lody daemon logs', then run: lody daemon start`
+      formatPairingErrorBlock(
+        {
+          title: 'Paired, but the background service did not start',
+          detail: `${error instanceof Error ? error.message : String(error)}\nCheck 'lody daemon logs', then run: lody daemon start`,
+        },
+        { color }
+      )
     );
     return 1;
   }
   if (result.status !== 'ready') {
     ports.error(
-      `Paired, but the background service did not start: ${describeStartFailure(result)}.\nCheck 'lody daemon logs', then run: lody daemon start`
+      formatPairingErrorBlock(
+        {
+          title: 'Paired, but the background service did not start',
+          detail: `Reason: ${describeStartFailure(result)}.\nCheck 'lody daemon logs', then run: lody daemon start`,
+        },
+        { color }
+      )
     );
     return 1;
   }
+  const fallbackWorkspace = reference.includes('/')
+    ? reference.split('/').slice(1).join('/')
+    : reference;
   ports.log(
-    `${options.waitingForKey ? 'Running in the background, waiting for the workspace key' : 'Running in the background'} (PID ${result.pid}); it keeps running after this terminal closes.\nUse 'lody daemon status', 'lody daemon logs' or 'lody daemon stop'.`
+    formatPairingSuccess({
+      workspaceLabel: options.workspaceLabel ?? fallbackWorkspace,
+      pid: result.pid,
+      waitingForKey: options.waitingForKey,
+      retryingAfterError: options.retryingAfterError,
+      autostart,
+      pathHint: options.pathHint,
+      color,
+    })
   );
   return 0;
 }
