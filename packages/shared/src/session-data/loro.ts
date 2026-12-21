@@ -182,10 +182,14 @@ const latestRunStep = (items: unknown): SubagentRunItem[] => {
   return [];
 };
 
-const displayTurn = (
-  value: unknown,
-  readItems: (items: unknown) => unknown[]
-): SessionTurn | undefined => {
+// A single assistant reply can contain tens of thousands of tool/text items.
+// A microtask alone would keep input and paint blocked.
+const yieldDisplay = (): Promise<void> => {
+  const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
+  return scheduler?.yield?.() ?? new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+const displayTurn = (value: unknown, items: unknown[]): SessionTurn | undefined => {
   if (
     !value ||
     typeof value !== 'object' ||
@@ -193,7 +197,7 @@ const displayTurn = (
     (isContainer(value) && value.kind() !== 'Map')
   )
     return undefined;
-  const turn = projectMap(value, { items: readItems });
+  const turn = projectMap(value, { items: () => items });
   return turn as unknown as SessionTurn;
 };
 
@@ -203,10 +207,28 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
   const list = doc.getList(HISTORY_ROOT_KEY);
   // Weak, bounded projections reuse unchanged output without retaining evicted bodies.
   const displayItems = new Map<string, WeakRef<object>>();
-  const displayLists = new Map<
-    string,
-    { value: WeakRef<unknown[]>; dirty: Set<number>; appended: number }
-  >();
+  type DisplayList = {
+    value: WeakRef<unknown[]>;
+    dirty: Set<number>;
+    appended: number;
+    loading?: Promise<void>;
+  };
+  const displayLists = new Map<string, DisplayList>();
+  let disposed = false;
+  const trimDisplayLists = (current: DisplayList) => {
+    // Only retain 64 finished projections. In-flight reads own their slots
+    // until settled so concurrent readers cannot keep evicting each other.
+    if (displayLists.size <= 64) return;
+    let completed = 0;
+    for (const cached of displayLists.values()) if (!cached.loading) completed++;
+    for (const [id, cached] of displayLists) {
+      if (completed <= 64) break;
+      if (!cached.loading && cached !== current) {
+        displayLists.delete(id);
+        completed--;
+      }
+    }
+  };
   const clearDisplayCache = () => {
     displayItems.clear();
     displayLists.clear();
@@ -227,9 +249,46 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     }
     return value;
   };
-  const readDisplayItems = (items: unknown): unknown[] => {
+  // Resolve ordinary items across WASM in small ranges. Never include a child
+  // transcript in a deep range read, even when it falls in the middle of a batch.
+  const fillDisplayList = async (
+    items: LoroList,
+    key: string,
+    entry: DisplayList,
+    next: unknown[]
+  ) => {
+    let started = performance.now();
+    for (let from = 0; from < next.length; from += 32) {
+      const end = Math.min(next.length, from + 32);
+      let start = from;
+      const copy = (until: number) => {
+        if (until <= start) return;
+        const values = items.getRangeValue(start, until);
+        for (let i = 0; i < values.length; i++) next[start + i] = values[i];
+      };
+      for (let i = from; i < end; i++) {
+        const item = items.get(i);
+        if (readString(readField(item, 'type')) !== 'subagent_task') continue;
+        copy(i);
+        next[i] = readDisplayItem(item);
+        start = i + 1;
+      }
+      copy(end);
+      if (end < next.length && performance.now() - started >= 4) {
+        await yieldDisplay();
+        if (displayLists.get(key) !== entry) return;
+        if (doc.opCount() !== displayOpCount) {
+          clearDisplayCache();
+          return;
+        }
+        started = performance.now();
+      }
+    }
+  };
+  const readDisplayItems = (items: unknown): unknown[] | Promise<void> => {
     const key = isContainer(items) && items.kind() === 'List' ? items.id : undefined;
     const entry = key === undefined ? undefined : displayLists.get(key);
+    if (entry?.loading) return entry.loading;
     const previous = entry?.value.deref();
     if (previous && entry && previous.length + entry.appended === readLength(items)) {
       if (entry.dirty.size === 0 && entry.appended === 0) return previous;
@@ -240,13 +299,30 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       entry.value = new WeakRef(next);
       return next;
     }
-    const next = Array.from({ length: readLength(items) }, (_, index) =>
-      readDisplayItem(listValueAt(items, index))
-    );
+    const length = readLength(items);
+    const large = key !== undefined && length > 128;
+    const next = large
+      ? new Array<unknown>(length)
+      : Array.from({ length }, (_, index) => readDisplayItem(listValueAt(items, index)));
     if (key !== undefined) {
-      if (!displayLists.has(key) && displayLists.size >= 64)
-        displayLists.delete(displayLists.keys().next().value!);
-      displayLists.set(key, { value: new WeakRef(next), dirty: new Set(), appended: 0 });
+      const fresh: DisplayList = { value: new WeakRef(next), dirty: new Set(), appended: 0 };
+      displayLists.set(key, fresh);
+      if (large) {
+        // Register before yielding so streaming edits use the same dirty-index
+        // tracking as warm reads. A structural edit invalidates the whole entry.
+        fresh.loading = fillDisplayList(items as LoroList, key, fresh, next).then(
+          () => {
+            fresh.loading = undefined;
+            trimDisplayLists(fresh);
+          },
+          (error) => {
+            if (displayLists.get(key) === fresh) displayLists.delete(key);
+            throw error;
+          }
+        );
+        return fresh.loading;
+      }
+      trimDisplayLists(fresh);
     }
     return next;
   };
@@ -719,7 +795,8 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       const position = locate(turnId);
       return position === undefined ? { state: 'missing' } : readSlot(list, position);
     },
-    readTurnForDisplay(turnId: string): SessionTurnRead {
+    readTurnForDisplay(turnId: string): SessionTurnRead | Promise<SessionTurnRead> {
+      if (disposed) return { state: 'missing' };
       // Pending writes must invalidate without committing the caller's transaction.
       const opCount = doc.opCount();
       if (opCount !== displayOpCount) {
@@ -728,7 +805,11 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       }
       const position = locate(turnId);
       if (position === undefined) return { state: 'missing' };
-      const turn = displayTurn(list.get(position), readDisplayItems);
+      const value = list.get(position);
+      const items = readDisplayItems(readField(value, 'items'));
+      // Re-resolve identity, metadata and pending edits after every async read.
+      if (items instanceof Promise) return items.then(() => history.readTurnForDisplay(turnId));
+      const turn = displayTurn(value, items);
       return turn ? { state: 'ready', turn } : { state: 'invalid' };
     },
     readSubagentRun(
@@ -960,6 +1041,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
   };
 
   const dispose = () => {
+    disposed = true;
     unsubscribeIdentity();
     unsubscribeDirectoryRows();
     clearDisplayCache();
