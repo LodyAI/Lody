@@ -149,7 +149,7 @@ export function builtinClientCatalog(
     builtin(
       {
         id: 'instabox',
-        version: '0.1.0',
+        version: '0.1.1',
         title: 'InstaBox sandboxes',
         description:
           'Runs Sessions in an InstaBox cloud sandbox: creates the box, wakes it on demand and lets it suspend when idle.',

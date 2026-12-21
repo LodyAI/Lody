@@ -54,6 +54,7 @@ export const surface = stylex.create({
     // of the transition is a class of its own.
     opacity: 1,
     transform: 'translateY(0)',
+    transformOrigin: 'var(--transform-origin)',
     transitionProperty: 'opacity, transform',
     transitionDuration: duration.regular,
     transitionTimingFunction: ease.standard,
@@ -75,6 +76,7 @@ export const surface = stylex.create({
     // is the scrolling box, bounded by the `--available-height` it already has.
     overflowY: 'auto',
     overflowX: 'hidden',
+    overscrollBehavior: 'contain',
   },
   popupMenuCompact: { minWidth: '180px' },
   /**
@@ -94,6 +96,7 @@ export const surface = stylex.create({
     padding: popup.panelPadding,
     overflowY: 'auto',
     overflowX: 'hidden',
+    overscrollBehavior: 'contain',
     fontSize: text.bodySize,
     lineHeight: text.bodyLeading,
     fontWeight: 400,
@@ -130,8 +133,14 @@ export const surface = stylex.create({
    * cancels a rise already under way, which a card replaced mid-fade has.
    */
   popupNoTransition: { transitionProperty: 'none' },
-  /** Where the rise starts and ends: 4px below the resting position. */
-  popupHidden: { opacity: 0, transform: `translateY(${popup.rise})` },
+  /** Where the rise starts and ends: 4px below the resting position (opacity-only under reduced motion). */
+  popupHidden: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateY(${popup.rise})`,
+    },
+  },
   /**
    * The same 4px, on the other three sides.
    *
@@ -141,9 +150,27 @@ export const surface = stylex.create({
    * page: the popup starts one step further from what opened it and closes that
    * step as it arrives, whichever side it landed on.
    */
-  popupHiddenAbove: { opacity: 0, transform: `translateY(calc(-1 * ${popup.rise}))` },
-  popupHiddenAfter: { opacity: 0, transform: `translateX(${popup.rise})` },
-  popupHiddenBefore: { opacity: 0, transform: `translateX(calc(-1 * ${popup.rise}))` },
+  popupHiddenAbove: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateY(calc(-1 * ${popup.rise}))`,
+    },
+  },
+  popupHiddenAfter: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateX(${popup.rise})`,
+    },
+  },
+  popupHiddenBefore: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateX(calc(-1 * ${popup.rise}))`,
+    },
+  },
   /**
    * A Select popup that overlaps its trigger so the selected row's text sits
    * on the trigger's value reports `side="none"`. Moving it would slide that
@@ -158,6 +185,7 @@ export const surface = stylex.create({
     minHeight: 0,
     overflowY: 'auto',
     overflowX: 'hidden',
+    overscrollBehavior: 'contain',
     // A row scrolled to the edge stays clear of the scroll arrows above it.
     scrollPaddingBlock: popup.scrollArrowHeight,
     outlineStyle: 'none',

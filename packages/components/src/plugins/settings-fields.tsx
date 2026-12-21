@@ -33,8 +33,8 @@ interface SecretRequest {
 const SecretEditor = createContext<((r: SecretRequest) => void) | null>(null);
 
 const styles = stylex.create({
-  /** A field's well inside a row: the row's control column hugs its content. */
-  field: { width: '240px', maxWidth: '100%' },
+  /** A field's well inside a row: full width on narrow screens, aligned 240px on desktop. */
+  field: { width: { default: '100%', '@media (min-width: 640px)': '240px' }, maxWidth: '100%' },
   dialogForm: { display: 'flex', flexDirection: 'column', gap: space[3] },
   /** A message is a line of the group, so it keeps the rows' own inset. */
   messageLine: { paddingInline: space[4], paddingBlock: space[2] },

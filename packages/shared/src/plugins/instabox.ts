@@ -39,6 +39,7 @@ export type InstaboxSandboxState = z.infer<typeof InstaboxSandboxStateSchema>;
 
 export const InstaboxTemplateSchema = z.object({
   id: z.string().min(1),
+  version: z.string().optional(),
   description: z.string().optional(),
   default: z.boolean().optional(),
   creatable: z.boolean().optional(),
@@ -50,6 +51,7 @@ export type InstaboxTemplate = z.infer<typeof InstaboxTemplateSchema>;
 
 export const InstaboxTemplatesResultSchema = z.object({
   configured: z.boolean(),
+  configuredTemplateId: z.string().optional(),
   templates: z.array(InstaboxTemplateSchema),
 });
 export type InstaboxTemplatesResult = z.infer<typeof InstaboxTemplatesResultSchema>;
