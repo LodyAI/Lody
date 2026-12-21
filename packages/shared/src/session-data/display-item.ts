@@ -3,7 +3,7 @@
 export type DisplayItemHints = {
   /** Copy reads directly from the document, bypassing the display cache. */
   readForCopy?: () => string;
-  copyStamp?: () => string;
+  watchCopy?: () => { validate(): void; dispose(): void };
   readText?: () => unknown;
   proseLength?: () => number;
   blankThought?: boolean;

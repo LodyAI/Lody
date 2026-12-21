@@ -47,27 +47,23 @@ export async function collectReplyText(items: MessageContent[]): Promise<string>
   const parts: string[] = [];
   // A display getter can go empty after disposal or see a newer revision.
   // Validate across yields before handing any data to the clipboard.
-  let validate: (() => void) | undefined;
-  let started = performance.now();
-  for (const item of items) {
-    if (!validate) {
-      const hints = displayItemHints(item);
-      if (hints?.copyStamp) {
-        const stamp = hints.copyStamp();
-        validate = () => {
-          if (hints.copyStamp?.() !== stamp) throw new Error('Reply changed during copy');
-        };
+  let watch: { validate(): void; dispose(): void } | undefined;
+  try {
+    let started = performance.now();
+    for (const item of items) {
+      watch ??= displayItemHints(item)?.watchCopy?.();
+      const text = readCopyText(item);
+      if (text.trim()) parts.push(text);
+      if (performance.now() - started >= 4) {
+        await yieldConversationWork();
+        started = performance.now();
       }
     }
-    const text = readCopyText(item);
-    if (text.trim()) parts.push(text);
-    if (performance.now() - started >= 4) {
-      await yieldConversationWork();
-      validate?.();
-      started = performance.now();
-    }
+    watch?.validate();
+    return parts.join('\n\n');
+  } finally {
+    watch?.dispose();
   }
-  return parts.join('\n\n');
 }
 
 export function extractTurnAttachmentMentionItems(

@@ -43,8 +43,15 @@ it('starts a long reply copy within the user gesture and delivers all prose afte
   expect(await (await written!).text()).toBe('progress\n\nanswer');
 });
 
-it.each(['dispose', 'edit'])(
-  'does not replace the clipboard with a partial or mixed reply after %s between copy slices',
+it.each([
+  'dispose',
+  'edit',
+  'delete',
+  'stream next turn',
+  'pending edit',
+  'pending stream next turn',
+])(
+  'copies a complete reply only if its own source remains intact across slices (%s)',
   async (change) => {
     const doc = new LoroDoc(),
       writer = createHistoryWriter(doc);
@@ -53,6 +60,13 @@ it.each(['dispose', 'edit'])(
       text: 'para-' + i,
     }));
     writer.append({ id: 'a', role: 'assistant', items, finished: true, timestamp: 'synthetic' });
+    writer.append({
+      id: 'b',
+      role: 'assistant',
+      items: [{ type: 'text', text: 'next' }],
+      finished: false,
+      timestamp: 'synthetic',
+    });
     doc.commit();
     const data = createLoroSessionData({ doc, sessionId: 'probe' as SessionId, writer });
     const result = await data.history.readTurnForDisplay('a');
@@ -70,9 +84,17 @@ it.each(['dispose', 'edit'])(
         interrupted = true;
         if (change === 'dispose') data.dispose();
         else {
-          const stored = (doc.getList('history').get(0) as LoroMap).get('items') as LoroList;
+          const history = doc.getList('history');
+          if (change === 'delete') {
+            history.delete(0, 1);
+            doc.commit();
+            return;
+          }
+          const stored = (history.get(change.endsWith('stream next turn') ? 1 : 0) as LoroMap).get(
+            'items'
+          ) as LoroList;
           ((stored.get(0) as LoroMap).get('text') as LoroText).update('changed');
-          doc.commit();
+          if (!change.startsWith('pending')) doc.commit();
         }
       },
     });
@@ -84,13 +106,19 @@ it.each(['dispose', 'edit'])(
           () => getTextContentFromMessageItems(projected),
           owner
         )
-      ).toBe(false);
+      ).toBe(change.endsWith('stream next turn'));
       expect(interrupted).toBe(true);
-      expect(writeText).not.toHaveBeenCalled();
+      if (change.startsWith('pending')) expect(doc.getPendingTxnLength()).toBeGreaterThan(0);
+      if (change.endsWith('stream next turn')) {
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(
+          items.map((item) => item.text).join('\n\n')
+        );
+      } else expect(writeText).not.toHaveBeenCalled();
     } finally {
       clock.mockRestore();
       vi.unstubAllGlobals();
       if (change !== 'dispose' || !interrupted) data.dispose();
+      doc.commit();
       doc.free();
     }
   }

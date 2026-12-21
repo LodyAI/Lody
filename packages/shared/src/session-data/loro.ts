@@ -313,10 +313,51 @@ class ProseField extends DisplayField implements DisplayItemHints {
       child?.free();
     }
   }
-  copyStamp() {
+  // Observe this reply's items only. Later turns can stream between slices.
+  watchCopy() {
     const doc = this.source.deref()?.doc;
-    if (!doc) throw new Error('Reply source unavailable');
-    return historyStateStamp(doc);
+    const text = doc?.getContainerById(this.id);
+    const item = text?.parent();
+    const items = item?.parent();
+    text?.free();
+    item?.free();
+    if (!doc || !items || items.kind() !== 'List' || !('isDeleted' in items) || items.isDeleted()) {
+      items?.free();
+      throw new Error('Reply source unavailable');
+    }
+    let changed = false;
+    const unsubscribe = items.subscribe(() => {
+      changed = true;
+    });
+    return {
+      validate: () => {
+        // Removing the whole turn need not emit an event inside the list.
+        if (!this.source.deref()?.doc || changed || items.isDeleted())
+          throw new Error('Reply changed during copy');
+        // Subscriptions see committed events only. Inspect pending writes once
+        // before handing off the text, without committing the writer's transaction.
+        if (!doc.getPendingTxnLength()) return;
+        const pending = doc.getUncommittedOpsAsJson();
+        for (const change of pending?.changes ?? []) {
+          for (const op of change.ops) {
+            let target = doc.getContainerById(op.container);
+            while (target) {
+              if (target.id === items.id) {
+                target.free();
+                throw new Error('Reply changed during copy');
+              }
+              const parent = target.parent();
+              target.free();
+              target = parent;
+            }
+          }
+        }
+      },
+      dispose() {
+        unsubscribe();
+        items.free();
+      },
+    };
   }
   readForCopy() {
     const child = this.source.deref()?.doc?.getContainerById(this.id);
