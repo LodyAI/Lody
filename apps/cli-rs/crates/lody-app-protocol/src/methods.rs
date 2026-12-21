@@ -502,6 +502,11 @@ pub struct DaemonStartParams {
     pub workspace_id: Option<WorkspaceId>,
     #[serde(default)]
     pub read_only_offline: bool,
+    /// Optional verified account identifier already known by DesktopHost so
+    /// cold `daemon/start` can scope client reuse without waiting on a
+    /// network-bound `host/auth-token` lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 /// `daemon/stop` request parameters.

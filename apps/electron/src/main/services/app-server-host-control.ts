@@ -38,6 +38,7 @@ export interface ProfileSwitchResult {
 export interface DaemonStartParams {
   workspaceId?: string
   readOnlyOffline?: boolean
+  accountId?: string
 }
 
 export interface DaemonStopParams {
@@ -158,12 +159,16 @@ export class AppServerHostControl {
   readonly agentSubsystem = {
     enable: async (params: DaemonStartParams = {}): Promise<DaemonStatusResult> => {
       const daemon = await this.request<DaemonStatusResult>(METHOD_DAEMON_START, params)
+      const agentParams = {
+        ...(params.workspaceId !== undefined ? { workspaceId: params.workspaceId } : {}),
+        ...(params.readOnlyOffline !== undefined ? { readOnlyOffline: params.readOnlyOffline } : {})
+      }
       const agent = await this.request<{
         enabled: boolean
         machineId?: string
         state?: string
         cloudSyncActive?: boolean
-      }>('agentSubsystem/enable', params)
+      }>('agentSubsystem/enable', agentParams)
       if (!agent.enabled) throw new Error('app_server_agent_subsystem_disabled')
       return {
         ...daemon,
@@ -218,7 +223,8 @@ export class AppServerHostControl {
             ...(options?.workspaceId !== undefined ? { workspaceId: options.workspaceId } : {}),
             ...(options?.readOnlyOffline !== undefined
               ? { readOnlyOffline: options.readOnlyOffline }
-              : {})
+              : {}),
+            ...(options?.accountId !== undefined ? { accountId: options.accountId } : {})
           })
         : this.agentSubsystem.disable({
             ...(options?.drainTimeoutMs !== undefined

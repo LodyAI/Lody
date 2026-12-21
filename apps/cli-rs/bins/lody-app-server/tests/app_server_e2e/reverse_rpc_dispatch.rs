@@ -511,6 +511,7 @@ async fn pre_handshake_out_of_order_business_frames_rejected_over_socket() {
                 serde_json::to_value(DaemonStartParams {
                     workspace_id: None,
                     read_only_offline: false,
+                    ..Default::default()
                 })
                 .expect("ser"),
             ),
@@ -573,6 +574,7 @@ async fn pre_handshake_out_of_order_business_frames_rejected_over_stdio() {
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: false,
+                ..Default::default()
             })
             .expect("ser"),
         ),

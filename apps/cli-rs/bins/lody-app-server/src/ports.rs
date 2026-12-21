@@ -865,7 +865,18 @@ impl HostControlPort for DefaultHostControlPort {
                 })?,
             }
         };
-        let current_account_key = self.resolve_account_key(&profile).await;
+        let current_account_key = if !profile.supports(lody_ports::PlatformCapability::CloudSync) {
+            Some(ActiveAccountKey::Local)
+        } else if let Some(raw_account_id) = params.account_id.as_deref() {
+            let trimmed = raw_account_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(ActiveAccountKey::Known(format!("user:{trimmed}")))
+            }
+        } else {
+            self.resolve_account_key(&profile).await
+        };
         let already_running_same_config = {
             let guard = self.state.lock();
             let same_account = matches!(

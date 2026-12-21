@@ -2065,6 +2065,7 @@ async fn re_enabling_agent_subsystem_preserves_open_doc_subscriptions() {
             lody_app_protocol::DaemonStartParams {
                 workspace_id: Some(WorkspaceId("ws-doc-sub".to_string())),
                 read_only_offline: false,
+                ..Default::default()
             },
             1,
         )
@@ -2291,6 +2292,7 @@ async fn account_switch_clears_active_workspace_and_rejects_workspaceless_write_
                 lody_app_protocol::DaemonStartParams {
                     workspace_id: Some(WorkspaceId("ws-account-a".to_string())),
                     read_only_offline: false,
+                    ..Default::default()
                 },
                 1,
             )
@@ -2328,12 +2330,18 @@ async fn account_switch_clears_active_workspace_and_rejects_workspaceless_write_
             .await
             .expect("subscribe_updates for account A");
 
-        // 2. Same-account disable + default start_daemon + enable MUST keep A's doc subscription alive.
+        // 2. Same-account disable + token rotation + default start_daemon + enable MUST keep A's
+        //    doc subscription alive (reuse keys on stable userId, not volatile session/CLI tokens).
         state
             .agent_subsystem
             .disable(AgentSubsystemDisableParams::default(), 2)
             .await
             .expect("account A disable");
+        *bridge.session_token.lock() = Some("sess-account-a-rotated".to_string());
+        *bridge.cli_cred.lock() = Some((
+            "lody_cli_key_a_rotated".to_string(),
+            Some("user-account-a".to_string()),
+        ));
         state
             .ports
             .host_control
@@ -2350,7 +2358,7 @@ async fn account_switch_clears_active_workspace_and_rejects_workspaceless_write_
                 rx_a.try_recv(),
                 Err(tokio::sync::broadcast::error::TryRecvError::Closed)
             ),
-            "same-account disable/enable must keep open doc subscription alive (catalog_503={catalog_status_503})"
+            "same-account disable/enable after token rotation must keep open doc subscription alive (catalog_503={catalog_status_503})"
         );
 
         // 3. Disable, switch host bridge to Account B, then default start_daemon + enable.
@@ -2504,6 +2512,7 @@ async fn read_only_offline_restart_clears_cached_active_workspace_so_later_resel
             lody_app_protocol::DaemonStartParams {
                 workspace_id: Some(WorkspaceId("ws-w".to_string())),
                 read_only_offline: false,
+                ..Default::default()
             },
             1,
         )
@@ -2532,6 +2541,7 @@ async fn read_only_offline_restart_clears_cached_active_workspace_so_later_resel
             lody_app_protocol::DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: true,
+                ..Default::default()
             },
             2,
         )
@@ -2557,6 +2567,7 @@ async fn read_only_offline_restart_clears_cached_active_workspace_so_later_resel
             lody_app_protocol::DaemonStartParams {
                 workspace_id: Some(WorkspaceId("ws-w".to_string())),
                 read_only_offline: true,
+                ..Default::default()
             },
             3,
         )
@@ -2585,6 +2596,336 @@ async fn read_only_offline_restart_clears_cached_active_workspace_so_later_resel
         other => panic!("unexpected reply: {other:?}"),
     }
 
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+    drop(state);
+    drop(data_dir_lock);
+}
+
+#[cfg(feature = "connected")]
+#[tokio::test]
+async fn cold_start_daemon_with_known_account_id_never_blocks_on_hanging_host_auth_lookup() {
+    struct HangingHostBridge;
+
+    #[async_trait::async_trait]
+    impl ClientHostBridge for HangingHostBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            std::future::pending().await
+        }
+
+        async fn current_daemon_cli_credential(
+            &self,
+            _server_id: &ServerId,
+            _target_origin: &str,
+            _force_refresh: bool,
+        ) -> PortResult<Option<(String, Option<String>)>> {
+            std::future::pending().await
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let locks_dir = data_dir.join("locks");
+    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+        &data_dir,
+        &locks_dir,
+        crate::APP_SERVER_VERSION,
+        lody_app_protocol::APP_PROTOCOL_VERSION,
+    )
+    .expect("app-server lock");
+
+    let host_env = lody_env::HostEnv::from_lookup(|key| match key {
+        "LODY_DATA_DIR" => Some(data_dir.to_string_lossy().into_owned()),
+        "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
+        "LODY_PLATFORM" => Some("cloud".to_string()),
+        "LODY_MCP_HTTP_DISABLED" => Some("1".to_string()),
+        "LODY_AUTH_URL" => Some("http://127.0.0.1:1".to_string()),
+        "LODY_AUTH_SITE_URL" => Some("http://127.0.0.1:1".to_string()),
+        "LODY_SERVER_URL" => Some("http://127.0.0.1:1".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-p2-nonblocking-start".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.desktop_host_managed = true;
+    cfg.daemon_config.desktop_host_managed = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+    cfg.daemon_config.host_bridge = Some(Arc::new(HangingHostBridge));
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state");
+
+    // 1. Cold start_daemon with Main's already-known account_id MUST complete immediately
+    //    without blocking on HangingHostBridge!
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.ports.host_control.start_daemon(
+            lody_app_protocol::DaemonStartParams {
+                workspace_id: Some(WorkspaceId("ws-p2".to_string())),
+                read_only_offline: false,
+                account_id: Some("user-a".to_string()),
+            },
+            1,
+        ),
+    )
+    .await
+    .expect("cold start_daemon must not block on hanging host auth lookup")
+    .expect("cold start_daemon ok");
+
+    state
+        .ports
+        .client_port
+        .execute(lody_client::ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(WorkspaceId("ws-p2".to_string())),
+            payload: serde_json::json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin ws-p2 plaintext");
+    let _ = state
+        .ports
+        .client_port
+        .doc_bridge()
+        .open_doc("today-p2")
+        .await
+        .expect("open_doc");
+    let mut rx = state
+        .ports
+        .client_port
+        .doc_bridge()
+        .subscribe_updates("today-p2")
+        .await
+        .expect("subscribe_updates");
+
+    // 2. Same-account toggle with account_id="user-a" stays idempotent and keeps subscription alive.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.ports.host_control.start_daemon(
+            lody_app_protocol::DaemonStartParams {
+                workspace_id: None,
+                read_only_offline: false,
+                account_id: Some("user-a".to_string()),
+            },
+            2,
+        ),
+    )
+    .await
+    .expect("same-account toggle must not block")
+    .expect("same-account toggle ok");
+    assert!(
+        !matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ),
+        "same-account start_daemon with matching account_id must preserve doc subscription"
+    );
+
+    // 3. Account switch with account_id="user-b" restarts client, clears workspace, closes A's doc!
+    let sw = tokio::time::timeout(
+        Duration::from_secs(2),
+        state.ports.host_control.start_daemon(
+            lody_app_protocol::DaemonStartParams {
+                workspace_id: None,
+                read_only_offline: false,
+                account_id: Some("user-b".to_string()),
+            },
+            3,
+        ),
+    )
+    .await
+    .expect("account switch start_daemon must not block")
+    .expect("account switch start_daemon ok");
+    assert_eq!(sw.active_workspace_id, None);
+    let closed_res = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break true,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            }
+        }
+    })
+    .await
+    .expect("A's doc subscription must close after account switch");
+    assert!(closed_res);
+
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+    drop(state);
+    drop(data_dir_lock);
+}
+
+#[cfg(feature = "connected")]
+#[tokio::test]
+async fn remote_desktop_host_bridge_keys_reuse_on_verified_user_id_across_token_rotation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let locks_dir = data_dir.join("locks");
+    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+        &data_dir,
+        &locks_dir,
+        crate::APP_SERVER_VERSION,
+        lody_app_protocol::APP_PROTOCOL_VERSION,
+    )
+    .expect("app-server lock");
+
+    let host_env = lody_env::HostEnv::from_lookup(|key| match key {
+        "LODY_DATA_DIR" => Some(data_dir.to_string_lossy().into_owned()),
+        "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
+        "LODY_PLATFORM" => Some("cloud".to_string()),
+        "LODY_MCP_HTTP_DISABLED" => Some("1".to_string()),
+        "LODY_AUTH_URL" => Some("http://127.0.0.1:1".to_string()),
+        "LODY_AUTH_SITE_URL" => Some("http://127.0.0.1:1".to_string()),
+        "LODY_SERVER_URL" => Some("http://127.0.0.1:1".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-r6-remote-bridge".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.desktop_host_managed = true;
+    cfg.daemon_config.desktop_host_managed = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+    // Intentionally leave `daemon_config.host_bridge = None` so assembly uses the real
+    // `RemoteDesktopHostBridge` backed by `state.coordinator`!
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state");
+
+    let queue = Arc::new(crate::queue::OutboundQueue::new(
+        crate::queue::OutboundQueueConfig::default(),
+    ));
+    let _host_handle =
+        state
+            .coordinator
+            .activate_host(1, "desktop-host-r6".to_string(), Arc::clone(&queue));
+
+    let reply_state: Arc<Mutex<(String, String)>> =
+        Arc::new(Mutex::new(("sess-a-v1".to_string(), "user-a".to_string())));
+    let reply_state_clone = Arc::clone(&reply_state);
+    let coordinator_clone = Arc::clone(&state.coordinator);
+    let responder = tokio::spawn(async move {
+        while let Some((action, _ack, _more)) = queue.next_action().await {
+            if let crate::queue::QueuedOutboundAction::Wire(frame) = action
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&frame.payload)
+                && val.get("method").and_then(serde_json::Value::as_str)
+                    == Some(lody_app_protocol::METHOD_HOST_AUTH_TOKEN)
+                && let Some(req_id) = val.get("id").and_then(|v| {
+                    serde_json::from_value::<lody_app_protocol::RequestId>(v.clone()).ok()
+                })
+            {
+                let (tok, uid) = reply_state_clone.lock().clone();
+                let resp = lody_app_protocol::JsonRpcResponse::ok(
+                    req_id,
+                    serde_json::json!({ "token": tok, "userId": uid }),
+                );
+                let _ = coordinator_clone.resolve_reverse_response(1, resp);
+            }
+        }
+    });
+
+    // 1. Account A starts with ws-r6 active (no account_id override -> exercises RemoteDesktopHostBridge).
+    state
+        .ports
+        .host_control
+        .start_daemon(
+            lody_app_protocol::DaemonStartParams {
+                workspace_id: Some(WorkspaceId("ws-r6".to_string())),
+                read_only_offline: false,
+                account_id: None,
+            },
+            1,
+        )
+        .await
+        .expect("start_daemon A");
+    state
+        .ports
+        .client_port
+        .execute(lody_client::ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(WorkspaceId("ws-r6".to_string())),
+            payload: serde_json::json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin ws-r6 plaintext");
+    let _ = state
+        .ports
+        .client_port
+        .doc_bridge()
+        .open_doc("today-r6")
+        .await
+        .expect("open_doc");
+    let mut doc_rx = state
+        .ports
+        .client_port
+        .doc_bridge()
+        .subscribe_updates("today-r6")
+        .await
+        .expect("subscribe_updates");
+
+    // 2. Rotate session token for SAME user-a (`sess-a-v1` -> `sess-a-v2`, `userId: "user-a"`).
+    //    Default start_daemon MUST reuse client and keep open doc subscription alive!
+    *reply_state.lock() = ("sess-a-v2".to_string(), "user-a".to_string());
+    state
+        .ports
+        .host_control
+        .start_daemon(lody_app_protocol::DaemonStartParams::default(), 2)
+        .await
+        .expect("same-user rotated-token start_daemon");
+    assert!(
+        !matches!(
+            doc_rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ),
+        "RemoteDesktopHostBridge must key reuse on userId so same-user token rotation preserves doc subscription"
+    );
+
+    // 3. Switch to user-b -> MUST restart client, clear workspace, and close A's doc subscription!
+    *reply_state.lock() = ("sess-b-v1".to_string(), "user-b".to_string());
+    let b_status = state
+        .ports
+        .host_control
+        .start_daemon(lody_app_protocol::DaemonStartParams::default(), 3)
+        .await
+        .expect("switch to B start_daemon");
+    assert_eq!(b_status.active_workspace_id, None);
+    let closed_res = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match doc_rx.recv().await {
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break true,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            }
+        }
+    })
+    .await
+    .expect("A's doc subscription must close on A->B switch");
+    assert!(closed_res);
+
+    responder.abort();
     state.agent_subsystem.shutdown().await;
     state.shutdown_storage().await;
     drop(state);

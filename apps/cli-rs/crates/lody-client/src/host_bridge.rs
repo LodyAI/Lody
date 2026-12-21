@@ -178,7 +178,7 @@ pub trait ClientHostBridge: Send + Sync {
     ) -> PortResult<Option<String>> {
         use sha2::{Digest, Sha256};
 
-        let mut parts: Vec<String> = Vec::new();
+        let mut fallback_parts: Vec<String> = Vec::new();
         if let Some(origin) = target_origin.map(str::trim).filter(|s| !s.is_empty())
             && let Some((cli_key, user_id)) = self
                 .current_daemon_cli_credential(server_id, origin, false)
@@ -188,12 +188,12 @@ pub trait ClientHostBridge: Send + Sync {
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty())
             {
-                parts.push(format!("uid:{uid}"));
+                return Ok(Some(format!("user:{uid}")));
             }
             let trimmed_key = cli_key.trim();
             if !trimmed_key.is_empty() {
                 let digest = hex::encode(Sha256::digest(trimmed_key.as_bytes()));
-                parts.push(format!("cli:{digest}"));
+                fallback_parts.push(format!("cli:{digest}"));
             }
         }
         if let Some(tok) = self
@@ -203,12 +203,12 @@ pub trait ClientHostBridge: Send + Sync {
             .filter(|t| !t.is_empty())
         {
             let digest = hex::encode(Sha256::digest(tok.as_bytes()));
-            parts.push(format!("tok:{digest}"));
+            fallback_parts.push(format!("tok:{digest}"));
         }
-        if parts.is_empty() {
+        if fallback_parts.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(parts.join("|")))
+            Ok(Some(fallback_parts.join("|")))
         }
     }
 

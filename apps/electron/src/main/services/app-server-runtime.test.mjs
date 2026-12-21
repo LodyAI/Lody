@@ -366,7 +366,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   assert.equal(rt.isBridgeReady, true)
   assert.equal(rt.isHostControlActive, true)
 
-  assert.deepEqual(await requestToken(), { token: 'session-user-1' })
+  assert.deepEqual(await requestToken(), { token: 'session-user-1', userId: 'user-1' })
   const cfg = await capturedResolveConfig()
   assert.equal(cfg.uiToken, 'minted-ui-tok')
   assert.equal(cfg.endpoint, '/tmp/lody-app.sock')
@@ -404,7 +404,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
     reason: 'account_switched'
   })
 
-  assert.deepEqual(await requestToken(), { token: 'session-user-2' })
+  assert.deepEqual(await requestToken(), { token: 'session-user-2', userId: 'user-2' })
   for (const fn of nativeEpochListeners) {
     fn({ kind: 'workspace', workspaceId: 'ws-1', reason: 'member_removed' })
   }
@@ -912,7 +912,7 @@ void test(
       assert.equal(response.error.data?.code, undefined)
     }
     const query = { serverId: 'lody-cloud', forceRefresh: false }
-    assert.deepEqual((await call('host/auth-token', query)).result, { token })
+    assert.deepEqual((await call('host/auth-token', query)).result, { token, userId: 'account' })
     assert.deepEqual((await call('host/auth-token', { serverId: 'foreign' })).result, {})
     identity = { userId: null, generation: 2 }
     token = null
@@ -2295,6 +2295,394 @@ void test('P0: prepareSignOut and direct account switch stop lody-client via dae
   assert.ok(
     rpcMethods.includes(METHOD_DAEMON_STOP),
     `direct account switch must call daemon/stop, saw: ${JSON.stringify(rpcMethods)}`
+  )
+
+  await rt.shutdown('test_done')
+})
+
+void test('Round 6 P1-1 & P2: session host/auth-token returns verified userId and cold daemon/start passes cached accountId without waiting on network auth', async (t) => {
+  const net = await import('node:net')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r6-p1-1-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+
+  const daemonStartParams = []
+  let nextSeq = 1
+  const sockets = new Set()
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result) => {
+      const body = encodeWireText(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }))
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-r6-1',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r6-1',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r6-1', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          daemonStartParams.push(req.params)
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9001 })
+        } else if (req.method === 'agentSubsystem/enable') {
+          reply(req.id, { enabled: true, state: 'running', cloudSyncActive: true })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  // 1. Verify plain session host/auth-token carries verified userId across token rotations
+  let currentToken = 'sess-a-v1'
+  const { createHostRequestHandlers } = await import('./app-server-host-handlers.ts')
+  const handlers = createHostRequestHandlers({
+    dataDir: dir,
+    packaged: false,
+    devCustody: true,
+    safeStorage: {
+      isEncryptionAvailable: () => false,
+      encryptString: () => Buffer.alloc(0),
+      decryptString: () => ''
+    },
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    authService: {
+      getCachedSessionIdentity: () => ({ userId: 'user-a', generation: 1 }),
+      getSessionToken: async () => currentToken
+    }
+  })
+  const firstReply = await handlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example'
+  })
+  assert.deepEqual(firstReply, { token: 'sess-a-v1', userId: 'user-a' })
+  currentToken = 'sess-a-v2'
+  const rotatedReply = await handlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example'
+  })
+  assert.deepEqual(rotatedReply, { token: 'sess-a-v2', userId: 'user-a' })
+
+  // 2. Verify cold daemon/start passes Main's already-known accountId without calling getSessionToken()
+  let sessionTokenCalls = 0
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r6-1',
+      uiToken: 'ui-r6-1',
+      metadata: { version: '0.1.0', pid: 9001 }
+    }),
+    isLocalPlatform: () => false,
+    authService: {
+      getCachedSessionIdentity: () => ({ userId: 'user-a', generation: 1 }),
+      getSessionToken: async () => {
+        sessionTokenCalls += 1
+        return await new Promise(() => {})
+      }
+    },
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+  await rt.setAgentSubsystemEnabled(true)
+  assert.equal(sessionTokenCalls, 0)
+  assert.equal(daemonStartParams.length, 1)
+  assert.equal(daemonStartParams[0]?.accountId, 'user-a')
+  await rt.shutdown('test_done')
+})
+
+void test('Round 6 P1-2: account change racing in-flight enable stops cleanly, resumes new account when auto-start is on, and poll corrects stale running on enabled=false', async (t) => {
+  const net = await import('node:net')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_DAEMON_STATUS,
+    METHOD_DAEMON_STOP,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r6-p1-2-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+
+  let releaseFirstDaemonStart = null
+  let firstDaemonStartHit = null
+  const firstDaemonStartSeen = new Promise((r) => {
+    firstDaemonStartHit = r
+  })
+  let daemonStartCount = 0
+  let daemonStopCount = 0
+  let agentEnabledOnServer = false
+  let forcePollStopped = false
+  const daemonStartAccounts = []
+  let nextSeq = 1
+  const sockets = new Set()
+
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result) => {
+      const body = encodeWireText(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }))
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-r6-2',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r6-2',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r6-2', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          daemonStartCount += 1
+          daemonStartAccounts.push(req.params?.accountId ?? null)
+          if (daemonStartCount === 1) {
+            firstDaemonStartHit?.()
+            releaseFirstDaemonStart = () =>
+              reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9002 })
+          } else {
+            reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9002 })
+          }
+        } else if (req.method === METHOD_DAEMON_STOP) {
+          daemonStopCount += 1
+          agentEnabledOnServer = false
+          reply(req.id, { stopped: true, message: 'stopped' })
+        } else if (req.method === 'agentSubsystem/enable') {
+          agentEnabledOnServer = true
+          reply(req.id, { enabled: true, state: 'running', cloudSyncActive: false })
+        } else if (req.method === 'agentSubsystem/disable') {
+          agentEnabledOnServer = false
+          reply(req.id, { enabled: false, state: 'stopped' })
+        } else if (req.method === METHOD_DAEMON_STATUS) {
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 9002 })
+        } else if (req.method === 'agentSubsystem/status') {
+          const enabled = forcePollStopped ? false : agentEnabledOnServer
+          reply(req.id, {
+            enabled,
+            state: enabled ? 'running' : 'stopped',
+            connectionEpoch: 1,
+            cloudSyncActive: false
+          })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  let currentIdentity = { userId: 'user-a', generation: 1 }
+  let autoStartEnabled = false
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => currentIdentity,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    },
+    getSessionToken: async () => (currentIdentity.userId ? `tok-${currentIdentity.userId}` : null)
+  }
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r6-2',
+      uiToken: 'ui-r6-2',
+      metadata: { version: '0.1.0', pid: 9002 }
+    }),
+    isLocalPlatform: () => false,
+    agentSubsystemStatusPollMs: 15,
+    getLocalAgentAutoStartEnabled: () => autoStartEnabled,
+    authService,
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+
+  // Case A (Astra's exact interleaving, autoStart=false):
+  const firstEnable = rt.setAgentSubsystemEnabled(true)
+  await firstDaemonStartSeen
+
+  currentIdentity = { userId: 'user-b', generation: 2 }
+  for (const fn of identityListeners) fn()
+
+  releaseFirstDaemonStart()
+  await firstEnable
+
+  const d1 = Date.now() + 1_000
+  while (Date.now() < d1 && daemonStopCount < 1) {
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  await new Promise((r) => setTimeout(r, 40))
+
+  const stAfterStop = rt.getAgentSubsystemCliState({
+    localAgentEnabled: false,
+    preventSleepEnabled: true
+  })
+  assert.equal(
+    stAfterStop.phase,
+    'stopped',
+    `account-change stop racing in-flight enable must end stopped, got ${JSON.stringify(stAfterStop)}`
+  )
+
+  // Case B (autoStart=true): account change user-b -> user-c stops B and resumes C
+  autoStartEnabled = true
+  currentIdentity = { userId: 'user-c', generation: 3 }
+  for (const fn of identityListeners) fn()
+
+  const d2 = Date.now() + 1_500
+  while (
+    Date.now() < d2 &&
+    !(
+      daemonStopCount >= 2 &&
+      daemonStartAccounts.includes('user-c') &&
+      rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase ===
+        'running'
+    )
+  ) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  assert.ok(daemonStopCount >= 2, `expected second daemon/stop for B->C, got ${daemonStopCount}`)
+  assert.ok(
+    daemonStartAccounts.includes('user-c'),
+    `expected auto-start resume for user-c, saw daemonStartAccounts=${JSON.stringify(daemonStartAccounts)}`
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'running'
+  )
+
+  // Case C (poll self-correction): server explicitly reports agent.enabled=false while UI thinks 'running'
+  forcePollStopped = true
+  const d3 = Date.now() + 1_000
+  while (
+    Date.now() < d3 &&
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase ===
+      'running'
+  ) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  const stAfterPoll = rt.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(
+    stAfterPoll.phase,
+    'stopped',
+    `status poll with enabled=false must correct stale running to stopped, got ${JSON.stringify(stAfterPoll)}`
   )
 
   await rt.shutdown('test_done')

@@ -503,7 +503,7 @@ export class AppServerRuntime {
           }
           if (!readAutoStart()) return
           if (this.agentSubsystemPhase === 'running' || this.agentSubsystemPhase === 'starting') {
-            await this.runAgentSubsystemToggle(false).catch((error) => {
+            await this.runAgentSubsystemToggle(false, undefined, opGen).catch((error) => {
               this.logWarn('[app-server-runtime] failed to stop embedded agent on auth', error)
             })
           }
@@ -515,7 +515,7 @@ export class AppServerRuntime {
           ) {
             return
           }
-          await this.runAgentSubsystemToggle(true).catch((error) => {
+          await this.runAgentSubsystemToggle(true, undefined, opGen).catch((error) => {
             this.logWarn('[app-server-runtime] failed to start embedded agent on auth', error)
           })
         })
@@ -556,7 +556,7 @@ export class AppServerRuntime {
         }
         const owner = this.hostControl
         try {
-          await this.runAgentSubsystemToggle(false)
+          await this.runAgentSubsystemToggle(false, undefined, opGen)
         } catch (error) {
           this.logWarn('[app-server-runtime] failed to stop embedded agent on sign-out', error)
         }
@@ -572,17 +572,50 @@ export class AppServerRuntime {
     }
   }
 
-  private async stopDaemonClientForAccountChange(): Promise<void> {
+  private async handleAccountIdentityChange(nextUserId: string | null): Promise<void> {
     if (!this.isHostControlActive) return
+    // Claim the next control generation immediately so any in-flight enable for the
+    // previous account cannot publish `running` or schedule stale polls once it settles.
+    const opGen = ++this.agentControlGeneration
     await this.enqueueAgentControl(async () => {
       const owner = this.hostControl
-      if (!this.isHostControlActive || !owner?.stopDaemon) return
-      await owner.stopDaemon({}).catch((error) => {
-        this.logWarn(
-          '[app-server-runtime] failed to stop lody-client daemon on account switch',
-          error
-        )
+      if (!this.isHostControlActive || !owner) return
+      this.clearAgentSubsystemStatusPoll()
+      await owner.agentSubsystem.setEnabled(false).catch((error) => {
+        this.logWarn('[app-server-runtime] failed to stop embedded agent on account change', error)
       })
+      if (owner === this.hostControl && owner.stopDaemon) {
+        await owner.stopDaemon({}).catch((error) => {
+          this.logWarn(
+            '[app-server-runtime] failed to stop lody-client daemon on account change',
+            error
+          )
+        })
+      }
+      if (owner !== this.hostControl || opGen !== this.agentControlGeneration) {
+        return
+      }
+      this.daemonPid = null
+      this.agentSubsystemMachineId = null
+      this.agentSubsystemCloudSyncActive = false
+      this.agentSubsystemPhase = 'stopped'
+      this.agentSubsystemMessage = undefined
+      this.agentSubsystemUpdatedAtMs = Date.now()
+      this.onAgentSubsystemStateChanged?.()
+
+      const confirmedUserId = this.authService?.getCachedSessionIdentity().userId ?? null
+      if (
+        nextUserId !== null &&
+        confirmedUserId === nextUserId &&
+        this.getLocalAgentAutoStartEnabled()
+      ) {
+        await this.runAgentSubsystemToggle(true, undefined, opGen).catch((error) => {
+          this.logWarn(
+            '[app-server-runtime] failed to resume embedded agent for new account',
+            error
+          )
+        })
+      }
     })
   }
 
@@ -1097,6 +1130,16 @@ export class AppServerRuntime {
             }
             return
           }
+          if (this.agentSubsystemPhase === 'running') {
+            this.daemonPid = null
+            this.agentSubsystemMachineId = null
+            this.agentSubsystemCloudSyncActive = false
+            this.agentSubsystemPhase = 'stopped'
+            this.agentSubsystemMessage = undefined
+            this.agentSubsystemUpdatedAtMs = Date.now()
+            this.onAgentSubsystemStateChanged?.()
+            return
+          }
           if (this.agentSubsystemPhase === 'offline') {
             this.scheduleAgentSubsystemStatusPoll(owner, pollGen, remainingAttempts - 1)
           }
@@ -1119,7 +1162,8 @@ export class AppServerRuntime {
 
   private async runAgentSubsystemToggle(
     enabled: boolean,
-    options?: DaemonStartParams & DaemonStopParams
+    options?: DaemonStartParams & DaemonStopParams,
+    opGen: number = this.agentControlGeneration
   ): Promise<DaemonStatusResult | DaemonStopResult | null> {
     if (!this.isHostControlActive || !this.hostControl) {
       return null
@@ -1130,9 +1174,16 @@ export class AppServerRuntime {
     this.agentSubsystemMessage = undefined
     this.agentSubsystemUpdatedAtMs = Date.now()
     this.onAgentSubsystemStateChanged?.()
+    const effectiveOptions =
+      enabled && !this.checkLocalPlatform() && this.authService && options?.accountId === undefined
+        ? {
+            ...options,
+            accountId: this.authService.getCachedSessionIdentity().userId ?? ''
+          }
+        : options
     try {
-      const result = await owner.agentSubsystem.setEnabled(enabled, options)
-      if (owner === this.hostControl) {
+      const result = await owner.agentSubsystem.setEnabled(enabled, effectiveOptions)
+      if (owner === this.hostControl && opGen === this.agentControlGeneration) {
         if (enabled && 'running' in result && result.running) {
           this.daemonPid = result.pid ?? this.spawnedServer?.pid ?? this.daemonPid
           this.agentSubsystemMachineId =
@@ -1158,7 +1209,7 @@ export class AppServerRuntime {
       }
       return result
     } catch (error) {
-      if (owner === this.hostControl) {
+      if (owner === this.hostControl && opGen === this.agentControlGeneration) {
         this.agentSubsystemPhase = enabled ? 'offline' : 'stopped'
         this.agentSubsystemCloudSyncActive = false
         this.agentSubsystemMessage = error instanceof Error ? error.message : String(error)
@@ -1190,7 +1241,7 @@ export class AppServerRuntime {
       if (opGen !== this.agentControlGeneration || !this.isHostControlActive) {
         return null
       }
-      return await this.runAgentSubsystemToggle(enabled, options)
+      return await this.runAgentSubsystemToggle(enabled, options, opGen)
     })
   }
 
@@ -1199,11 +1250,11 @@ export class AppServerRuntime {
     const opGen = ++this.agentControlGeneration
     await this.enqueueAgentControl(async () => {
       if (opGen !== this.agentControlGeneration || !this.isHostControlActive) return
-      await this.runAgentSubsystemToggle(false)
+      await this.runAgentSubsystemToggle(false, undefined, opGen)
       if (opGen !== this.agentControlGeneration || !this.isHostControlActive || !shouldEnable()) {
         return
       }
-      await this.runAgentSubsystemToggle(true)
+      await this.runAgentSubsystemToggle(true, undefined, opGen)
     })
   }
 
@@ -1357,7 +1408,7 @@ export class AppServerRuntime {
         lastIdentity = next
         this.bumpAccessFence('account', reason)
         if (previousUserId !== null && next.userId !== previousUserId && this.isHostControlActive) {
-          void this.stopDaemonClientForAccountChange()
+          void this.handleAccountIdentityChange(next.userId)
         }
       })
       this.unsubscribers.push(unsubAuth)

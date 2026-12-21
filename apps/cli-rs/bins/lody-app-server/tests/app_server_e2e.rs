@@ -679,6 +679,7 @@ async fn desktop_host_single_master_epoch_preemption_and_reverse_kek_passkey_aut
                 serde_json::to_value(DaemonStartParams {
                     workspace_id: Some(WorkspaceId("ws-corp".to_string())),
                     read_only_offline: false,
+                    ..Default::default()
                 })
                 .expect("serialize"),
             ),
@@ -2658,6 +2659,7 @@ async fn lody_client_runtime_integrates_into_app_server_ports_smoke() {
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: true,
+                ..Default::default()
             })
             .expect("serialize"),
         ),
@@ -3082,6 +3084,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: true,
+                ..Default::default()
             })
             .expect("ser"),
         ),
@@ -3875,6 +3878,7 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: false,
+                ..Default::default()
             })
             .expect("ser"),
         ),
@@ -4710,6 +4714,7 @@ async fn wave_h2a_production_connect_in_process_e2e_and_fail_fast() {
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: true,
+                ..Default::default()
             })
             .expect("ser"),
         ),

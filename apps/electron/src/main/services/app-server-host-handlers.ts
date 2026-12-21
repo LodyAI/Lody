@@ -570,7 +570,7 @@ export function createHostRequestHandlers(
         return {}
 
       if (credentialKind !== 'cli_api_key') {
-        return { token }
+        return { token, userId: after.userId }
       }
 
       const authSiteOrigin = expectedAuthSiteOrigin!
