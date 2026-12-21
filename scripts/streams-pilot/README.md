@@ -1,6 +1,6 @@
 # Lody Streams grant-driven routing
 
-The backend decides. A Streams grant (`/api/loro-streams/token` or the E2EE content grant) carries `routeCandidates: ["tokyo"]` only for users in the backend's indexed `streamsRouteAllowlist` (see the private backend runbook). Clients route only while their latest grant for the managed gateway lists `tokyo`; a renewed grant without it withdraws the offer and closes proxied sockets. There is no build flag. The Tokyo instance is retained; the node terminates TLS and must be trusted with bearer credentials. See `docs/tokyo-relay.md` in Loro Streams for DNS, certificates, firewall, alarms and retirement.
+The backend decides. A Streams grant (`/api/loro-streams/token` or the E2EE content grant) carries `routeCandidates` (for example `["tokyo"]`) while the backend's global route switch lists routes (see the private backend runbook). Clients ignore route names they do not support, so a new route ships in clients before the switch offers it. Clients route only while their latest grant for the managed gateway lists `tokyo`; a renewed grant without it withdraws the offer and closes proxied sockets. There is no build flag. The Tokyo instance is retained; the node terminates TLS and must be trusted with bearer credentials. See `docs/tokyo-relay.md` in Loro Streams for DNS, certificates, firewall, alarms and retirement.
 
 | Client                                                             | How the grant reaches the selector                                                                                                                                                                                                                    |
 | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -17,7 +17,7 @@ Keep the logical Cloudflare gateway supplied by the grant. Grant-driven clients 
 - Anonymous GET /readyz and WSS /ds/ws probes run concurrently. Check the body and negotiated protocol. A route must be clearly faster (candidate + 50 ms < current × 80%) to switch.
 - Demand-driven refresh, normally 60 s, with a 3.5 s timeout. A transport failure on the selected route falls back to the gateway. Unknown writes are never replayed by this layer.
 - JS uses the iOS selector. Wait up to 900 ms on cold WS startup. Keep healthy sockets, use the new choice on new requests and reconnects. Online and connection changes trigger a fresh race where supported. Node checks interfaces locally every five seconds. No address is sent to diagnostics.
-- Disable for a user by removing their allowlist row; clients stop routing at their next grant renewal. Account for installed clients that still probe the node. Remove stale DNS and wait for cached answers to expire before releasing the IP.
+- Disable by setting the backend switch to no routes; clients stop routing at their next grant renewal. Account for installed clients that still probe the node. Remove stale DNS and wait for cached answers to expire before releasing the IP.
 
 ## Verification from the Lody root
 
