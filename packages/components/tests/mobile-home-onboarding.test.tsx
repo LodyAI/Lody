@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { getDefaultStore } from 'jotai';
 import { createElement, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { flushSync } from 'react-dom';
@@ -9,6 +10,7 @@ import {
   MobileHomeScreen,
 } from '../src/components/mobile/mobile-home-screen';
 import { MobileWorkspaceSwitcherSheet } from '../src/components/mobile/mobile-workspace-switcher-sheet';
+import { developerModeEnabledAtom, rustDaemonBetaEnabledAtom } from '../src/atoms/settings';
 import { initI18n } from '../src/i18n';
 import { buildDaemonInstallCommands } from '../src/lib/daemon-installation';
 
@@ -70,6 +72,27 @@ describe('mobile-home-onboarding', () => {
       // The phone never links out to the download page — the desktop path
       // only ever copies or shares the link for the computer.
       expect(container?.querySelector('a[href]')).toBeNull();
+    });
+
+    it('shows the Rust daemon install command only while Developer mode and its Beta switch are both on', () => {
+      const store = getDefaultStore();
+      try {
+        store.set(developerModeEnabledAtom, true);
+        store.set(rustDaemonBetaEnabledAtom, true);
+        renderOnboarding({ labels: {} });
+        const rust = buildDaemonInstallCommands({ rustDaemon: true }).command;
+        expect(rust).toContain("--channel 'nightly' --runtime 'rust'");
+        expect(container?.textContent).toContain(rust);
+
+        // Turning Developer mode off hides the feature but keeps the opt-in for later.
+        flushSync(() => store.set(developerModeEnabledAtom, false));
+        expect(store.get(rustDaemonBetaEnabledAtom)).toBe(true);
+        expect(container?.textContent).toContain(buildDaemonInstallCommands().command);
+        expect(container?.textContent).not.toContain('--runtime');
+      } finally {
+        store.set(developerModeEnabledAtom, false);
+        store.set(rustDaemonBetaEnabledAtom, false);
+      }
     });
 
     it('copies the install command to the clipboard from the command pill', async () => {

@@ -130,6 +130,7 @@ import {
 import { useOpenToday } from '@/components/today/use-open-today';
 import { appendSessionToToday } from '@/lib/today/append-session-to-today';
 import { docMetaCacheReadyAtom, sessionMetaCountAtom } from '@/atoms/doc-meta';
+import { rustDaemonDeveloperGateAtom } from '@/atoms/settings';
 import { projectEditorRequestAtom } from '@/atoms/project-editor';
 import {
   localAgentEnabledAtom,
@@ -1006,6 +1007,7 @@ function WorkspaceChatLanding({
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
   const localAgentEnabled = useAtomValue(localAgentEnabledAtom);
+  const rustDaemon = useAtomValue(rustDaemonDeveloperGateAtom);
   const nativeE2ee = usePlatform().e2eeWorkspaces?.runtime;
   const scanToJoin = useScanToJoinEntry();
   const { state: localCliState } = useElectronCliDaemon();
@@ -8767,7 +8769,7 @@ function WorkspaceChatLanding({
                     'chat.mobileHome.onboarding.commandHeading',
                     'One command — macOS / Linux'
                   ),
-                  command: buildDaemonInstallCommands().command,
+                  command: buildDaemonInstallCommands({ rustDaemon }).command,
                   commandHint: t(
                     'chat.mobileHome.onboarding.commandHint',
                     'Run the installer on a macOS/Linux server, VM, or computer. Node.js is included. It prints a sign-in link you can open on this phone.'

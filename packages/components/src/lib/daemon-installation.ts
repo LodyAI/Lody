@@ -12,6 +12,12 @@ export function buildDaemonInstallCommands(
     e2eeOffer?: string;
     channel?: string;
     baseUrl?: string;
+    /**
+     * Install the experimental Rust daemon. It is published on nightly only, so the shell command
+     * selects nightly whatever this build's channel is; the Windows command is unchanged because
+     * the Rust daemon does not support Windows yet.
+     */
+    rustDaemon?: boolean;
   } = {}
 ): { command: string; windowsCommand: string } {
   const selected = options.channel ?? collectClientBuildInfo().releaseChannel;
@@ -41,8 +47,11 @@ export function buildDaemonInstallCommands(
     : options.e2eeOffer
       ? ` -E2eeOffer ${psQuote(options.e2eeOffer)}`
       : '';
+  const shellRuntime = options.rustDaemon
+    ? ` --channel ${shQuote('nightly')} --runtime ${shQuote('rust')}`
+    : ` --channel ${shQuote(channel)}`;
   return {
-    command: `curl -fsSL ${shQuote(shellUrl)} | sh -s -- --channel ${shQuote(channel)}${shellAuth}`,
+    command: `curl -fsSL ${shQuote(shellUrl)} | sh -s --${shellRuntime}${shellAuth}`,
     windowsCommand: `& ([scriptblock]::Create((irm ${psQuote(psUrl)}))) -Channel ${psQuote(channel)}${psAuth}`,
   };
 }

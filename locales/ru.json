@@ -8199,6 +8199,8 @@
   "settings.categories.plugins.description": "Просматривайте установленные плагины и управляйте доверием и настройками.",
   "settings.beta.cloudMachines": "Облачные машины Lody (экспериментально)",
   "settings.beta.cloudMachinesHelper": "Создавайте и управляйте облачными песочницами для этого рабочего пространства.",
+  "settings.beta.rustDaemon": "Демон на Rust для новых машин (экспериментально)",
+  "settings.beta.rustDaemonHelper": "Команды установки для новых машин macOS и Linux используют экспериментальный демон на Rust из канала nightly. Команды для Windows не меняются.",
   "cloudMachines.wakingIndicator": "Пробуждение облачной машины…",
   "cloudMachines.shapes.m4": "4 vCPU · 8 ГБ",
   "cloudMachines.shapes.m8": "8 vCPU · 16 ГБ",

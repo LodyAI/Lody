@@ -1,3 +1,4 @@
+import { useAtomValue } from 'jotai';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
@@ -12,6 +13,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { Dialog } from '@/ui/dialog';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
+import { rustDaemonDeveloperGateAtom } from '@/atoms/settings';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import {
   deriveBatchRowStatus,
@@ -318,7 +320,11 @@ export function MachineBatchUpdateDialog({
     start();
   };
 
-  const installCommand = useMemo(() => buildDaemonInstallCommands().command, []);
+  const rustDaemon = useAtomValue(rustDaemonDeveloperGateAtom);
+  const installCommand = useMemo(
+    () => buildDaemonInstallCommands({ rustDaemon }).command,
+    [rustDaemon]
+  );
   const statusLabel = (status: BatchRowStatus): string =>
     ({
       requesting: t('settings.machines.batchUpdate.status.requesting', 'Sending request…'),

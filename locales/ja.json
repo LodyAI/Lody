@@ -8059,6 +8059,8 @@
   "settings.mcp.official.tools_one": "{{count}}個のツール",
   "settings.beta.cloudMachines": "Lody クラウドマシン（実験的）",
   "settings.beta.cloudMachinesHelper": "このワークスペース用のクラウドサンドボックスを作成・管理します。",
+  "settings.beta.rustDaemon": "新しいマシンに Rust デーモンを使用（実験的）",
+  "settings.beta.rustDaemonHelper": "新しい macOS／Linux マシンのインストールコマンドは、nightly チャンネルの実験的な Rust デーモンを使用します。Windows のコマンドは変わりません。",
   "cloudMachines.wakingIndicator": "クラウドマシンを起動中…",
   "cloudMachines.shapes.m4": "4 vCPU · 8 GB",
   "cloudMachines.shapes.m8": "8 vCPU · 16 GB",

@@ -10,6 +10,7 @@ import {
   inboxBetaEnabledAtom,
   lodyAgentBetaEnabledAtom,
   roostHistoryExperimentEnabledAtom,
+  rustDaemonBetaEnabledAtom,
   semanticShortcutsBetaEnabledAtom,
 } from '@/atoms/settings';
 import { CloudMachinesBetaPanel } from './cloud-machines-beta-panel';
@@ -51,6 +52,7 @@ export function BetaFeaturesSection() {
   const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
     cloudMachinesBetaEnabledAtom
   );
+  const [rustDaemonEnabled, setRustDaemonEnabled] = useAtom(rustDaemonBetaEnabledAtom);
 
   if (!developerModeEnabled) return null;
 
@@ -142,6 +144,20 @@ export function BetaFeaturesSection() {
           checked={roostHistoryEnabled}
           onCheckedChange={setRoostHistoryEnabled}
           aria-label={t('settings.experimental.roostHistory', 'Roost history')}
+        />
+      </CompactRow>
+
+      <CompactRow
+        label={t('settings.beta.rustDaemon', 'Rust daemon for new machines (experimental)')}
+        info={t(
+          'settings.beta.rustDaemonHelper',
+          'Install commands for new macOS and Linux machines use the experimental Rust daemon from the nightly channel. Windows commands are unchanged.'
+        )}
+      >
+        <Switch
+          checked={rustDaemonEnabled}
+          onCheckedChange={setRustDaemonEnabled}
+          aria-label={t('settings.beta.rustDaemon', 'Rust daemon for new machines (experimental)')}
         />
       </CompactRow>
 

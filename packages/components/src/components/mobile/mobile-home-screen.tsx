@@ -47,7 +47,9 @@ import type { IconType } from 'react-icons';
 import { isIOSRuntimeEnvironment } from '@/lib/native-platform';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { getDownloadPageUrl } from '@/lib/lody-urls';
+import { useAtomValue } from 'jotai';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
+import { rustDaemonDeveloperGateAtom } from '@/atoms/settings';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { cn } from '@lody/views/lib/cn';
 import { withClassName } from '@/lib/stylex';
@@ -3715,7 +3717,8 @@ export function MobileHomeOnboarding({
   /** Encrypted workspaces route directly to E2EE machine pairing instead of the ordinary CLI installer. */
   onConnectMachine?: () => void;
 }) {
-  const command = labels.command ?? buildDaemonInstallCommands().command;
+  const rustDaemon = useAtomValue(rustDaemonDeveloperGateAtom);
+  const command = labels.command ?? buildDaemonInstallCommands({ rustDaemon }).command;
   const copyLabel = labels.copyCommandLabel ?? '复制命令';
   const linkUrl = downloadUrl ?? getDownloadPageUrl(undefined);
   /* The pill displays the URL without its scheme — `lody.ai/download` is
