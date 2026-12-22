@@ -24,19 +24,19 @@ const referenceFade = stylex.keyframes({
   from: { opacity: 0 },
   to: { opacity: 1 },
 });
-const referenceRise = stylex.keyframes({
-  from: { opacity: 0, transform: 'translateY(var(--mention-rise, 4px))' },
+const referenceMobileRise = stylex.keyframes({
+  from: { opacity: 0, transform: 'translateY(4px)' },
   to: { opacity: 1, transform: 'none' },
 });
-const referenceSurfaceMotion = stylex.create({
+const referenceMobileMotion = stylex.create({
   guarded: {
     animationName: {
       default: referenceFade,
-      '@media (prefers-reduced-motion: no-preference)': referenceRise,
+      '@media (prefers-reduced-motion: no-preference)': referenceMobileRise,
     },
   },
   unconditionalRise: {
-    animationName: referenceRise,
+    animationName: referenceMobileRise,
   },
 });
 
@@ -456,29 +456,63 @@ describe('touch selection of prepared mentions', () => {
 describe('Mention surface reduced-motion', () => {
   const host = setupMobileMentionRoot();
 
-  it.each([{ docked: false }, { docked: true }])(
-    'guards mention surface rise animation under prefers-reduced-motion: no-preference (docked=$docked)',
-    async ({ docked }) => {
+  it('guards docked mobile surface rise animation under prefers-reduced-motion: no-preference', async () => {
+    await host.render(
+      <Mention defaultOpen trigger="/" inputValue="/review" autoCloseOnEmpty={false}>
+        <MentionInput value="/review" onChange={() => {}} />
+        <MentionContent dockedOnMobile>
+          <MentionItem value="shortcut">Review</MentionItem>
+        </MentionContent>
+      </Mention>
+    );
+    await act(() => vi.advanceTimersByTime(0));
+
+    const surface = document.querySelector('[role="listbox"]');
+    expect(surface).not.toBeNull();
+    expect(surface!.getAttribute('data-slot')).toBeNull();
+    const surfaceClasses = [...surface!.classList];
+    expect(surfaceClasses).toEqual(
+      expect.arrayContaining(classesFor(referenceMobileMotion.guarded))
+    );
+    for (const className of classesFor(referenceMobileMotion.unconditionalRise)) {
+      expect(surfaceClasses).not.toContain(className);
+    }
+  });
+
+  it('omits spatial CSS rise and transform motion on desktop surface under prefers-reduced-motion: reduce', async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('prefers-reduced-motion: reduce'),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    try {
       await host.render(
         <Mention defaultOpen trigger="/" inputValue="/review" autoCloseOnEmpty={false}>
           <MentionInput value="/review" onChange={() => {}} />
-          <MentionContent dockedOnMobile={docked}>
+          <MentionContent dockedOnMobile={false}>
             <MentionItem value="shortcut">Review</MentionItem>
           </MentionContent>
         </Mention>
       );
       await act(() => vi.advanceTimersByTime(0));
 
-      const surface = document.querySelector('[role="listbox"]');
+      const positioner = document.querySelector('[role="listbox"]');
+      const surface = document.querySelector<HTMLElement>('[data-slot="mention-surface"]');
+      expect(positioner?.getAttribute('data-slot')).toBe('mention-content');
       expect(surface).not.toBeNull();
-      expect(surface!.getAttribute('data-slot')).toBe(docked ? null : 'mention-content');
-      const surfaceClasses = [...surface!.classList];
-      expect(surfaceClasses).toEqual(
-        expect.arrayContaining(classesFor(referenceSurfaceMotion.guarded))
-      );
-      for (const className of classesFor(referenceSurfaceMotion.unconditionalRise)) {
-        expect(surfaceClasses).not.toContain(className);
+      for (const className of classesFor(referenceMobileMotion.unconditionalRise)) {
+        expect([...positioner!.classList]).not.toContain(className);
+        expect([...surface!.classList]).not.toContain(className);
       }
+      expect(surface!.style.transform).toBe('');
+    } finally {
+      window.matchMedia = originalMatchMedia;
     }
-  );
+  });
 });
