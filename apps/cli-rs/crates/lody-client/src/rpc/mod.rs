@@ -2,10 +2,12 @@
 
 mod catalog;
 mod collab;
+mod guide_steer;
 pub(crate) mod roost_access;
 pub(crate) mod roost_ops;
 pub(crate) mod roost_upload_confirm;
 pub(crate) mod roost_write;
+mod send_replay;
 mod session;
 mod session_preview;
 mod settings;
@@ -119,8 +121,22 @@ pub(crate) async fn handle_runtime_call(
         "setCollaborationStopped" => {
             session::handle_set_collaboration_stopped(runtime, effective_workspace, params).await
         }
-        "forkSession" => session::handle_fork_session(runtime, effective_workspace, params).await,
-        "editSession" => session::handle_edit_session(runtime, effective_workspace, params).await,
+        "forkSession" => {
+            Box::pin(session::handle_fork_session(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "editSession" => {
+            Box::pin(session::handle_edit_session(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "generateSessionTitle" => {
             session::handle_generate_session_title(runtime, effective_workspace, params).await
         }
@@ -137,21 +153,64 @@ pub(crate) async fn handle_runtime_call(
         "checkTurnQuota" => {
             turns::handle_check_turn_quota(runtime, effective_workspace, params).await
         }
-        "sendTurn" => turns::handle_send_turn(runtime, effective_workspace, params).await,
+        "sendTurn" => {
+            Box::pin(turns::handle_send_turn(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "manageMessageQueue" => {
-            turns::handle_manage_message_queue(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_manage_message_queue(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "retryPendingInput" => {
-            turns::handle_retry_pending_input(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_retry_pending_input(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "forgetPendingInput" => {
             turns::handle_forget_pending_input(runtime, effective_workspace, params).await
         }
-        "createSession" => turns::handle_create_session(runtime, effective_workspace, params).await,
-        "createTab" => turns::handle_create_tab(runtime, effective_workspace, params).await,
-        "controlTurn" => turns::handle_control_turn(runtime, effective_workspace, params).await,
+        "createSession" => {
+            Box::pin(turns::handle_create_session(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "createTab" => {
+            Box::pin(turns::handle_create_tab(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "controlTurn" => {
+            Box::pin(turns::handle_control_turn(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "respondPermission" => {
-            turns::handle_respond_permission(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_respond_permission(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         // Collab, Discovery & Remote Code Collab Files (S5)
         "parentConversationCandidates" => {
@@ -204,10 +263,20 @@ pub(crate) async fn handle_runtime_call(
             settings::handle_schedule_command(runtime, effective_workspace, params).await
         }
         "inspectProposal" => {
-            session::handle_inspect_proposal(runtime, effective_workspace, params).await
+            Box::pin(session::handle_inspect_proposal(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "decideProposal" => {
-            session::handle_decide_proposal(runtime, effective_workspace, params).await
+            Box::pin(session::handle_decide_proposal(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "machineSettings" => {
             settings::handle_machine_settings(runtime, effective_workspace, params).await

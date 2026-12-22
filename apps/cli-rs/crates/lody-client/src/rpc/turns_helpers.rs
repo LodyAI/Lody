@@ -8,11 +8,12 @@ use lody_mobile_projection::roost_history::{
     RawRoostTurn, RoostProjectionOptions, reconstruct_roost_entries_with_options,
 };
 use lody_mobile_projection::{
-    BillingEntitlement, ClearableString, CreateSessionRejectReason, FlockRow,
+    BillingEntitlement, ClearableString, CreateSessionRejectReason, CreateSessionResult, FlockRow,
     ManageMessageQueueParams, ManageMessageQueueResultState, MessageReference, QuotaReason,
-    SendTurnParams, append_message_quotes, apply_run_config_options, build_queue_task_preview,
-    check_turn_quota_reason, count_billable_turns, doc_fields_from_meta, mq_item_matches_id,
-    mq_item_turn_id, normalize_and_validate_attachments, validate_config_option_values,
+    RetryPendingInputState, SendTurnParams, append_message_quotes, apply_run_config_options,
+    build_queue_task_preview, check_turn_quota_reason, count_billable_turns, doc_fields_from_meta,
+    mq_item_matches_id, mq_item_turn_id, normalize_and_validate_attachments,
+    validate_config_option_values,
 };
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
@@ -24,9 +25,10 @@ use super::roost_access::{
     count_roost_billable_user_turns, read_session_doc_root_strict, roost_read_sync,
 };
 use super::roost_ops::map_roost_read_error;
+use super::steer::push_map_entry_set_op;
 use super::{
-    S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, load_session_meta_fields_cas,
-    read_session_doc_root, trimmed_str,
+    S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, encode_result,
+    load_session_meta_fields_cas, read_session_doc_root, trimmed_str,
 };
 use crate::e2ee_runtime::SIGN_MEMBER_TURN;
 use crate::rooms::{session_doc_id, wire_value_from_json};
@@ -267,6 +269,40 @@ fn apply_full_run_config(
     }
 }
 
+fn is_linked_user_turn_canceled(entries: &[Value], assistant_entry: &Value) -> bool {
+    let Some(user_turn_id) = trimmed_str(assistant_entry.get("userTurnId")) else {
+        return false;
+    };
+    entries
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.get("role").and_then(Value::as_str) == Some("user")
+                && entry.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
+        })
+        .is_some_and(|user| {
+            matches!(
+                user.get("status").and_then(Value::as_str),
+                Some("canceled" | "cancelled")
+            )
+        })
+}
+
+pub(super) fn entries_have_in_flight(entries: &[Value], exclude_turn_id: Option<&str>) -> bool {
+    entries.iter().any(|entry| {
+        if let Some(excl) = exclude_turn_id
+            && entry.get("id").and_then(Value::as_str) == Some(excl)
+        {
+            return false;
+        }
+        if !history_entry_in_flight(entry) {
+            return false;
+        }
+        !(entry.get("role").and_then(Value::as_str) == Some("assistant")
+            && is_linked_user_turn_canceled(entries, entry))
+    })
+}
+
 pub(super) fn find_active_assistant_turn_id(
     doc: Option<&Value>,
     roost_turns: &[RawRoostTurn],
@@ -288,21 +324,32 @@ pub(super) fn find_active_assistant_turn_id(
         );
         merged.as_slice()
     };
-    // A terminal newer assistant supersedes any older abandoned entry.
+    // A terminal newer assistant supersedes any older abandoned entry, and an assistant
+    // whose linked user turn (`U1`) was marked `canceled` is no longer active.
     entries
         .iter()
         .rev()
         .find(|entry| entry["role"] == "assistant")
-        .filter(|entry| history_entry_in_flight(entry))
+        .filter(|entry| {
+            history_entry_in_flight(entry) && !is_linked_user_turn_canceled(entries, entry)
+        })
         .and_then(|entry| trimmed_str(entry.get("id")))
 }
 
-/// A user turn the agent has not finished with, or an assistant turn still running.
+/// A user turn the agent has not finished with (excluding applied `_lodyDeliveryKind: "steer"`
+/// entries, which share their parent turn's lifecycle), or an assistant turn still running.
 pub(super) fn history_entry_in_flight(entry: &Value) -> bool {
     let role = entry.get("role").and_then(Value::as_str);
     let st = entry.get("status").and_then(Value::as_str);
-    (role == Some("user") && matches!(st, Some("pending" | "processing" | "seen")))
+    (role == Some("user")
+        && entry
+            .get("inputConfig")
+            .and_then(|ic| ic.get("_lodyDeliveryKind"))
+            .and_then(Value::as_str)
+            != Some("steer")
+        && matches!(st, Some("pending" | "processing" | "seen")))
         || (role == Some("assistant")
+            && !matches!(st, Some("canceled" | "cancelled"))
             && entry.get("finished").and_then(Value::as_bool) != Some(true)
             && entry.get("endedAt").is_none_or(Value::is_null))
 }
@@ -392,8 +439,9 @@ pub(super) async fn append_mq_turn_doc_cas(
     doc: &loro_repo_client::DocHandle,
     mode: loro_repo_client::ReadMode,
     turn_id: &str,
+    user_id: &str,
     mq_item: &Value,
-) -> PortResult<(Value, bool, bool)> {
+) -> PortResult<(Value, bool, bool, bool)> {
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
         let mq = root_val
@@ -406,43 +454,74 @@ pub(super) async fn append_mq_turn_doc_cas(
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let had_pending = history.iter().any(history_entry_in_flight);
+        let had_pending = entries_have_in_flight(history, Some(turn_id));
+        let has_receipt = root_val
+            .get("humanInputReceipts")
+            .and_then(|m| m.get(turn_id))
+            .is_some();
 
-        if mq
+        let existing_mq_idx = mq
             .iter()
             .enumerate()
-            .any(|(idx, entry)| mq_item_matches_id(entry, idx, turn_id))
+            .find_map(|(idx, entry)| mq_item_matches_id(entry, idx, turn_id).then_some(idx));
+        let already_in_mq = existing_mq_idx.is_some();
+        let already_in_history = history.iter().any(|entry| {
+            entry.get("role").and_then(Value::as_str) == Some("user")
+                && entry.get("id").and_then(Value::as_str) == Some(turn_id)
+        });
+        // Never resurrect a turn that has already been promoted/settled in `history`, promoted
+        // into Roost, or explicitly removed from `mq` (`humanInputReceipts[turn_id]` persists
+        // across removal/promotion while `!already_in_mq`).
+        if !already_in_mq && (already_in_history || has_receipt) {
+            return Ok((root_val, !mq.is_empty(), had_pending, true));
+        }
+        if let Some(idx) = existing_mq_idx
+            && has_receipt
         {
-            return Ok((root_val, mq.len() > 1, had_pending));
+            return Ok((root_val, idx > 0, had_pending, false));
         }
 
-        let had_items_ahead = !mq.is_empty();
+        let had_items_ahead = match existing_mq_idx {
+            Some(idx) => idx > 0,
+            None => !mq.is_empty(),
+        };
         let mut ops = Vec::new();
-        if root_val.get("meta").and_then(Value::as_object).is_none() {
-            ops.push(json!({
-                "op": "set",
-                "path": ["meta"],
-                "value": { "queuePaused": false },
-            }));
+        if !already_in_mq {
+            if root_val.get("meta").and_then(Value::as_object).is_none() {
+                ops.push(json!({
+                    "op": "set",
+                    "path": ["meta"],
+                    "value": { "queuePaused": false },
+                }));
+            }
+            if root_val.get("mq").and_then(Value::as_array).is_some() {
+                ops.push(json!({
+                    "op": "arr_splice",
+                    "path": ["mq"],
+                    "at": mq.len(),
+                    "del": 0,
+                    "items": [mq_item.clone()],
+                }));
+            } else {
+                ops.push(json!({
+                    "op": "set",
+                    "path": ["mq"],
+                    "value": [mq_item.clone()],
+                }));
+            }
         }
-        if root_val.get("mq").and_then(Value::as_array).is_some() {
-            ops.push(json!({
-                "op": "arr_splice",
-                "path": ["mq"],
-                "at": mq.len(),
-                "del": 0,
-                "items": [mq_item.clone()],
-            }));
-        } else {
-            ops.push(json!({
-                "op": "set",
-                "path": ["mq"],
-                "value": [mq_item.clone()],
-            }));
+        if !has_receipt {
+            push_map_entry_set_op(
+                &mut ops,
+                &root_val,
+                "humanInputReceipts",
+                turn_id,
+                json!({ "userId": user_id }),
+            );
         }
         if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
             let (_, fresh) = read_session_doc_root(doc, mode).await?;
-            return Ok((fresh, had_items_ahead, had_pending));
+            return Ok((fresh, had_items_ahead, had_pending, false));
         }
     }
     Err(PortError::new(
@@ -944,6 +1023,7 @@ pub(super) async fn init_new_session_doc_cas(
     sid: &SessionId,
     parent_session_id: Option<&str>,
     initial_mq_item: Option<&Value>,
+    initial_receipt: Option<(&str, &str)>,
 ) -> PortResult<()> {
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
@@ -973,22 +1053,46 @@ pub(super) async fn init_new_session_doc_cas(
         }
         if let Some(item) = initial_mq_item {
             let existing_mq = root_val.get("mq").and_then(Value::as_array);
-            match existing_mq {
-                Some(arr) => ops.push(json!({
-                    "op": "arr_splice",
-                    "path": ["mq"],
-                    "at": arr.len(),
-                    "del": 0,
-                    "items": [item.clone()],
-                })),
-                None => ops.push(json!({
-                    "op": "set",
-                    "path": ["mq"],
-                    "value": [item.clone()],
-                })),
+            let turn_id = mq_item_turn_id(item);
+            let already_in_mq = turn_id.is_some_and(|tid| {
+                existing_mq.is_some_and(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .any(|(i, existing)| mq_item_matches_id(existing, i, tid))
+                })
+            });
+            if !already_in_mq {
+                match existing_mq {
+                    Some(arr) => ops.push(json!({
+                        "op": "arr_splice",
+                        "path": ["mq"],
+                        "at": arr.len(),
+                        "del": 0,
+                        "items": [item.clone()],
+                    })),
+                    None => ops.push(json!({
+                        "op": "set",
+                        "path": ["mq"],
+                        "value": [item.clone()],
+                    })),
+                }
             }
         } else if root_val.get("mq").and_then(Value::as_array).is_none() {
             ops.push(json!({ "op": "set", "path": ["mq"], "value": [] }));
+        }
+        if let Some((turn_id, user_id)) = initial_receipt
+            && root_val
+                .get("humanInputReceipts")
+                .and_then(|m| m.get(turn_id))
+                .is_none()
+        {
+            push_map_entry_set_op(
+                &mut ops,
+                &root_val,
+                "humanInputReceipts",
+                turn_id,
+                json!({ "userId": user_id }),
+            );
         }
 
         if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
@@ -1009,12 +1113,9 @@ pub(super) fn resolve_active_turn_id_for_cancel(
 ) -> Option<String> {
     if let Some(history) = root_val.get("history").and_then(Value::as_array) {
         for entry in history.iter().rev() {
-            let role = entry.get("role").and_then(Value::as_str);
-            let finished = entry.get("finished").and_then(Value::as_bool) == Some(true);
-            let has_ended = entry.get("endedAt").is_some_and(Value::is_number);
-            if role == Some("assistant")
-                && !finished
-                && !has_ended
+            if entry.get("role").and_then(Value::as_str) == Some("assistant")
+                && history_entry_in_flight(entry)
+                && !is_linked_user_turn_canceled(history, entry)
                 && let Some(id) = trimmed_str(entry.get("id"))
             {
                 return Some(id);
@@ -1025,8 +1126,8 @@ pub(super) fn resolve_active_turn_id_for_cancel(
         let entries = reconstruct_roost_entries_with_options(roost_turns, roost_opts);
         for payload in entries.iter().rev() {
             if payload.get("role").and_then(Value::as_str) == Some("assistant")
-                && payload.get("finished").and_then(Value::as_bool) != Some(true)
-                && !payload.get("endedAt").is_some_and(Value::is_number)
+                && history_entry_in_flight(payload)
+                && !is_linked_user_turn_canceled(&entries, payload)
                 && let Some(id) = trimmed_str(payload.get("id"))
             {
                 return Some(id);
@@ -1079,6 +1180,74 @@ pub(super) fn same_permission_outcome(a: &Value, b: &Value) -> bool {
         && a.get("optionId") == b.get("optionId")
         && a.get("answers") == b.get("answers")
         && a.get("_meta") == b.get("_meta")
+}
+
+/// Reads the daemon-owned `steerTurnStatuses[input_id]` value from `:meta`
+/// (`'pending' | 'processing' | 'handled' | 'failed' | 'canceled' | 'delivery_unknown'`).
+pub(super) fn meta_steer_turn_status<'a>(
+    meta_fields: &'a BTreeMap<String, Value>,
+    input_id: &str,
+) -> Option<&'a str> {
+    meta_fields
+        .get("steerTurnStatuses")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(input_id))
+        .and_then(Value::as_str)
+}
+
+/// Returns `true` when `:meta` already marks `input_id` retired/terminal for `retryPendingInput`.
+pub(super) fn meta_fields_retire_retry_input(
+    meta_fields: &BTreeMap<String, Value>,
+    input_id: &str,
+) -> bool {
+    trimmed_str(meta_fields.get("lastHandledUserMsgId")).as_deref() == Some(input_id)
+        || trimmed_str(meta_fields.get("settledActivationUserMsgId")).as_deref() == Some(input_id)
+        || trimmed_str(meta_fields.get("lastCanceledTurn")).as_deref() == Some(input_id)
+        || trimmed_str(meta_fields.get("lastFailedUserMsgId")).as_deref() == Some(input_id)
+        || matches!(
+            meta_steer_turn_status(meta_fields, input_id),
+            Some("handled" | "canceled" | "cancelled" | "failed")
+        )
+}
+
+/// Classifies a turn absent from history/Roost and `mq` against fresh `:meta` bookkeeping so
+/// already-handled, processing, recovery-owned, or `delivery_unknown` turns never degrade to `NotSaved`.
+pub(super) fn classify_missing_retry_input_from_meta(
+    meta_fields: &BTreeMap<String, Value>,
+    input_id: &str,
+) -> Option<RetryPendingInputState> {
+    if meta_fields_retire_retry_input(meta_fields, input_id) {
+        return Some(RetryPendingInputState::Settled);
+    }
+    let steer_st = meta_steer_turn_status(meta_fields, input_id);
+    if trimmed_str(meta_fields.get("processingUserMsgId")).as_deref() == Some(input_id)
+        || matches!(steer_st, Some("processing" | "pending"))
+    {
+        return Some(RetryPendingInputState::Accepted);
+    }
+    if steer_st == Some("delivery_unknown") {
+        return Some(RetryPendingInputState::Pending);
+    }
+    None
+}
+
+pub(super) fn create_rejected(
+    method: &str,
+    reason: Option<CreateSessionRejectReason>,
+) -> PortResult<Value> {
+    encode_result(method, CreateSessionResult::Rejected { reason })
+}
+
+pub(super) fn map_pre_meta_create_err(
+    method: &str,
+    err: &PortError,
+    transient_reason: CreateSessionRejectReason,
+) -> PortResult<Value> {
+    let transient = matches!(
+        err.kind,
+        PortErrorKind::Unavailable | PortErrorKind::Timeout
+    );
+    create_rejected(method, transient.then_some(transient_reason))
 }
 
 #[cfg(test)]

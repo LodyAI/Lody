@@ -847,13 +847,13 @@ fn exhaustive_37_write_rpc_pregate_precedence_and_guest_read_only_matrix() {
                 "createSession",
                 "createSession",
                 json!({ "workspaceId": w, "machineId": "m-1", "agentConfigId": "cfg-1", "title": "New" }),
-                None,
+                Some("rejected:none"),
             ),
             (
                 "createTab",
                 "createTab",
                 json!({ "workspaceId": w, "parentSessionId": s, "title": "Tab" }),
-                None,
+                Some("rejected:none"),
             ),
             (
                 "controlTurn",
@@ -1219,7 +1219,10 @@ fn exhaustive_37_write_rpc_pregate_precedence_and_guest_read_only_matrix() {
                 let outcome = runtime
                     .runtime_call(Some(&ws), method, params.clone())
                     .await;
-                if let Some(expected_state) = structured_state {
+                if let Some(expected_spec) = structured_state {
+                    let (expected_state, expect_reason) = expected_spec
+                        .strip_suffix(":none")
+                        .map_or((*expected_spec, true), |s| (s, false));
                     let val = outcome.unwrap_or_else(|err| {
                         panic!(
                             "[{scenario}] {label} expected structured {expected_state}, got {err:?}"
@@ -1227,12 +1230,13 @@ fn exhaustive_37_write_rpc_pregate_precedence_and_guest_read_only_matrix() {
                     });
                     assert_eq!(
                         val["state"].as_str(),
-                        Some(*expected_state),
+                        Some(expected_state),
                         "[{scenario}] {label}: {val}"
                     );
+                    let want_reason = expect_reason.then_some(*expected_reason);
                     assert_eq!(
-                        val["reason"].as_str(),
-                        Some(*expected_reason),
+                        val.get("reason").and_then(Value::as_str),
+                        want_reason,
                         "[{scenario}] {label}: {val}"
                     );
                 } else {
@@ -1675,25 +1679,31 @@ fn all_four_turns_cas_handlers_return_conflict_on_8_attempt_exhaustion() {
         assert_eq!(err.kind, PortErrorKind::Conflict);
         assert_eq!(cas_hits.load(Ordering::SeqCst), 8);
 
-        // 2. `handle_create_session`: 8 `:meta` CAS failures -> Conflict (NOT silent Created!)
+        // 2. `handle_create_session`: 8 `:meta` CAS failures -> `Rejected { reason: None }` (NOT silent Created or HardErr deadlock!)
         let new_sid = SessionId("44444444-4444-4444-8444-444444444444".to_string());
         cas_hits.store(0, Ordering::SeqCst);
         *contention.lock().expect("set contention") = ContentionMode::MetaRoom { ws: ws.clone() };
-        let err = runtime
-            .runtime_call(
-                Some(&ws),
-                "createSession",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": new_sid.0,
-                    "machineId": "m-1",
-                    "agentConfigId": "cfg-1",
-                    "title": "CAS Fail",
-                }),
-            )
-            .await
-            .expect_err("createSession must return Conflict after 8 meta CAS failures");
-        assert_eq!(err.kind, PortErrorKind::Conflict);
+        let create_res: lody_mobile_projection::CreateSessionResult = serde_json::from_value(
+            runtime
+                .runtime_call(
+                    Some(&ws),
+                    "createSession",
+                    json!({
+                        "workspaceId": ws.0,
+                        "sessionId": new_sid.0,
+                        "machineId": "m-1",
+                        "agentConfigId": "cfg-1",
+                        "title": "CAS Fail",
+                    }),
+                )
+                .await
+                .expect("promptless createSession must return Rejected after 8 meta CAS failures"),
+        )
+        .expect("decode createSession CAS fail");
+        assert!(matches!(
+            create_res,
+            lody_mobile_projection::CreateSessionResult::Rejected { reason: None }
+        ));
         assert_eq!(cas_hits.load(Ordering::SeqCst), 8);
         let meta_snap = ns
             .meta()
@@ -1871,23 +1881,29 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         }),
     )
     .await;
-        // Explicit `mcpServerIds: ["mcp-unconfigured"]` MUST fail with `mcp_connection_missing` (no bypass!).
-        let uncfg_err = runtime
-            .runtime_call(
-                Some(&ws_plain),
-                "sendTurn",
-                json!({
-                    "workspaceId": ws_plain.0,
-                    "sessionId": sid_sys.0,
-                    "id": "u-uncfg",
-                    "text": "hello",
-                    "mcpServerIds": ["mcp-unconfigured"],
-                }),
-            )
-            .await
-            .expect_err("explicit unconfigured MCP must fail with mcp_connection_missing");
-        assert_eq!(uncfg_err.kind, PortErrorKind::InvalidInput);
-        assert_eq!(uncfg_err.message, "mcp_connection_missing");
+        // Explicit `mcpServerIds: ["mcp-unconfigured"]` MUST fail closed with structured `NotSent("mcp_connection_missing")` (no bypass / no HardErr!).
+        let uncfg_res: lody_mobile_projection::SendTurnResult = serde_json::from_value(
+            runtime
+                .runtime_call(
+                    Some(&ws_plain),
+                    "sendTurn",
+                    json!({
+                        "workspaceId": ws_plain.0,
+                        "sessionId": sid_sys.0,
+                        "id": "u-uncfg",
+                        "text": "hello",
+                        "mcpServerIds": ["mcp-unconfigured"],
+                    }),
+                )
+                .await
+                .expect("explicit unconfigured MCP must return NotSent"),
+        )
+        .expect("decode unconfigured MCP NotSent");
+        assert!(matches!(
+            uncfg_res,
+            lody_mobile_projection::SendTurnResult::NotSent { ref reason, ref id }
+                if reason == "mcp_connection_missing" && id.as_deref() == Some("u-uncfg")
+        ));
 
         // First user turn without explicit MCP on system-only Roost session inherits default `["mcp-a"]`!
         let sent_sys = runtime
