@@ -4,8 +4,9 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
 
 - Public facts and permission hints come from the native verified ledger. Main
   rechecks every action; the renderer never receives keys or arbitrary signing.
-- Rotation is manual only. Keep installation/ACK continuation visible after the
-  ledger flag clears. Failures retain old sends and local data; never clear queues.
+- Rotation always follows a person's action: replacing the key, or removing a member or
+  revoking a device together with a key replacement. Keep installation/ACK continuation
+  visible after the ledger flag clears. Failures retain old sends and local data; never clear queues.
   Every page that replaces the key uses `key-replacement.ts`, which keeps progress and
   failure per account and workspace, so leaving a page never re-enables the action.
 - Encrypted workspaces are managed in ordinary Settings: the Encryption tab (devices,
@@ -30,10 +31,11 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   host's verified personal-device role and credential; replacement runtimes must
   qualify again before showing retained management controls.
 
-- The recovery section sets up every uncovered workspace through the port's
-  `setupWorkspaces` (desktop main's `setupRecoveryForWorkspaces`), which unlocks the
-  vault once and reports each
-  workspace separately; one failed workspace never stops or rolls back the others.
+- The recovery section backs up every workspace this device can open that is not backed up
+  yet through the port's `setupWorkspaces` (desktop main's `setupRecoveryForWorkspaces`),
+  which unlocks the vault once and reports each
+  workspace separately; backing up this workspace alone uses `setupWorkspace`. One failed
+  workspace never stops or rolls back the others.
   Only a committed, verified setup counts as done: pending, conflicting, unverified
   or missing results stay unfinished, and a saved but unverified workspace keeps its
   continue action.
@@ -80,9 +82,11 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   partial key recovery distinct, and key rows by workspace id because names repeat.
   Scope observers and final results to the originating account, port and operation;
   leaving the section detaches observation, never cancels the producer or its journal.
-- The lost-access restore page offers deleting or leaving only when the backup does not
-  cover this workspace; a `Pending`, `Unconfirmed` or failed row is checked or retried
-  instead. A partial key restore of this workspace still opens it, marked partial.
+- After a restore, the lost-access page offers the step towards deleting only when the backup
+  does not cover this workspace; before one, "no backup" leads there. Leaving an encrypted
+  workspace is not offered (`canLeave: false`): members ask an owner or admin to remove them.
+  A `Pending`, `Unconfirmed` or failed row is checked or retried instead. A partial key
+  restore of this workspace still opens it, marked partial.
 - Settings > Account shows its recovery row only in encrypted workspaces and opens the
   recovery section of the Encryption tab. The desktop `/recovery` page (`RecoveryAccountPage`
   in `recovery-host.tsx`) still works directly without an encrypted workspace.

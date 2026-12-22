@@ -7,14 +7,14 @@ It uses `@lody/platform/e2ee-passkey` and the public core vault/passkey workflow
 
 ## Opening gates and entry
 
-Native iOS builds provide recovery by default, controlled at runtime by
-`e2eeRecoveryVaultFeatureEnabledAtom`. There is no recovery environment build gate. The
-section is not a server-selected route and does not expose Electron IPC.
+Native iOS and Android builds provide recovery by default, controlled at runtime by
+`e2eeRecoveryVaultFeatureEnabledAtom`; passkeys are iOS only. There is no recovery
+environment build gate. The section is not a server-selected route and does not expose Electron IPC.
 
 Passkey controls additionally require the private `LodyPasskey` plugin and its
 native `LODY_PASSKEY_ENABLED=YES` build. Both App configurations default to
 `NO`. Native availability requires iOS 18.4; the app's minimum stays 16.4. An old
-OS or unavailable passkey implementation retains the recovery-file path.
+OS or unavailable passkey implementation retains the recovery-file and password paths.
 
 Explicit native passkey builds select
 `CODE_SIGN_ENTITLEMENTS=App/App.passkey.entitlements`. The ordinary
@@ -26,25 +26,24 @@ Recovery enablement does not enable native passkey signing, a backend switch or 
 
 ## User operations and authority
 
-- Opening uses an explicitly selected recovery file or a discoverable passkey.
-  Native PRF and UV evidence is verified by the public `unlockVaultWithPasskey`
-  flow, then core authenticates the encrypted index. The UI sees only workspace
-  count and passkey entry IDs/labels, never an unlocked session or key material.
-- Adding asks for a user name (trimmed/collapsed, at most 64 characters) and the
-  recovery file, then runs public registration plus a real assertion of that same
-  credential. PRF/UV failures do not create a usable wrap. The default label uses
+- Opening uses an explicitly selected recovery file, a discoverable passkey or the
+  recovery password. Native PRF and UV evidence is verified by the public
+  `unlockVaultWithPasskey` flow, then core authenticates the encrypted index. The UI sees
+  only the vault ID, workspace IDs, names, statuses and outcomes, workspace count, which
+  unlock methods exist and passkey entry IDs/labels, never an unlocked session or key material.
+- Adding asks for a passkey name (trimmed/collapsed, at most 64 characters) and one
+  existing unlock method (file, passkey or password), then runs public registration plus a
+  real assertion of that same credential. PRF/UV failures do not create a usable wrap. The default label uses
   device family and OS version, never the device hostname.
 - Removing requires explicit confirmation of the copied-wrap limitation and
-  reopens the vault with a freshly selected file or native assertion. Core commits
+  reopens the vault with a freshly selected file, native assertion or password. Core commits
   the index before deleting the wrap. Only confirmed completion shows success.
   A failed/ambiguous removal keeps the warning and does not claim revocation.
-- Confirmed add/remove commands return completion without a follow-up summary
-  read. The UI clears the old list and preserves the completed-change notice.
-  File-based changes separately refresh with that still-owned file; a failure
-  shows a list-refresh warning with file/passkey read-only retries, not another
-  registration/removal. Native removal offers explicit refresh instead of
-  automatically prompting for a second assertion. File bytes are wiped after
-  the separate read settles. Protocol-required deletion/readback and key cleanup
+- A confirmed add returns completion without a follow-up list read. A removal reads the
+  list again with the same open vault, inside the same command. If that read fails, a
+  confirmed removal still stands: the UI drops the old list and keeps the completed-change
+  notice, and **Manage** reads the list anew with a fresh unlock. File bytes are wiped when
+  the command settles. Protocol-required deletion/readback and key cleanup
   remain part of the command, never downgraded to optional refresh.
 - The recovery section in Settings > Encryption can create a vault using an offline file, native passkey
   or Argon2id password through public core. Password and file paths work on iOS 16.4;
@@ -65,13 +64,14 @@ Recovery enablement does not enable native passkey signing, a backend switch or 
 
 ## Ownership and failure behavior
 
-One account plus login session owns a controller. Native iOS/settings admission and
+One account plus login session owns a controller. Native-shell/settings admission and
 that exact owner are checked before and after native/cloud work. Retirement,
 logout, account/session change or disabling the setting rejects late results and
 subsequent writes. Independent capability/security-feed reads never hold the
 vault-command permit, so unavailable activity cannot block file/passkey use.
 
-Vault commands serialize until actual native/network/IDB completion. UI dismissal
+Vault commands serialize until actual native/IDB completion. Each remote call is bounded
+at 90 seconds, so a dead connection releases the command. UI dismissal
 never releases raw work early. Saved-file verification runs inside the command, and
 WKWebView can close its file picker without `cancel` or deliver `change` long after
 focus returns, so focus is never treated as dismissal. Instead the host prompt stays
@@ -89,10 +89,11 @@ while the scene is `.foregroundInactive` waits up to one second for activation; 
 that stays inactive, or `ASAuthorizationError.notInteractive`, rejects `unavailable`,
 which the port reports as `e2ee_passkey_unavailable`, never as `e2ee_passkey_failed`.
 
-`src/e2ee/recovery-journal.ts` stores only public-protocol pins/intents under
-`lody-e2ee:mobile:recovery:v1:<account>`. Every transaction requests **strict**
-durability; CAS compares, writes and reads back within one transaction and reports
-completion only after commit. Reopen preserves originals. Unsupported, blocked,
+`src/e2ee/recovery-journal.ts` opens the shared `@lody/client-e2ee` journal, which stores
+only public-protocol pins/intents in the IndexedDB database
+`lody-e2ee:mobile:recovery:v1:<JSON-encoded account ID>`. Every write transaction requests
+**strict** durability, and reads request `relaxed`; CAS compares, writes and reads back
+within one transaction and reports completion only after commit. Reopen preserves originals. Unsupported, blocked,
 corrupt or failed storage never becomes an empty replacement journal. An owner
 change leaves the old account's retained journal untouched.
 

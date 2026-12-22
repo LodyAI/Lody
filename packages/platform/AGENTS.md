@@ -55,7 +55,7 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - `./host-keys` is host-only and remains unconnected until the crypto and host
   adapters are reviewed. CLI assembly receives machine identity only; never grant
   it personal management operations. No generic private export or arbitrary signing.
-- Credential-confirmed member removal, and credential-confirmed revocation of this device, are the explicit retention exceptions: match the originating identity, drain only that workspace and erase that identity's local content/keys. Device revocation keeps membership and allows re-pairing. Ordinary failures never authorize deletion.
+- Credential-confirmed member removal, and credential-confirmed revocation of this device, are the explicit retention exceptions: match the originating identity, drain only that workspace and erase that identity's local content/keys. Device revocation keeps membership and allows re-pairing; on a CLI machine it erases Roost history and plugin custody, wipes the native engine store when no other local identity is current, and archives the revoked identity when the machine is paired again. Ordinary failures never authorize deletion.
 - Failure, scope close, logout and ordinary cache cleanup must not delete identity
   keys. Preserve uncertain failure reasons and writes. Personal devices never use file protection; machine-only custody may select file protection at first creation under the owner-approved M1 policy, never on reopen.
 - Native fixtures use random UUIDs and isolated test keychains only. Verify exact

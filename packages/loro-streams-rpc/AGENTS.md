@@ -17,18 +17,20 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   with wipe registration; never put remote policy waits under that uninterruptible section.
 
 - Encrypted machine RPC uses one feature DTO/chunk codec and shared complete-response assembler.
-  The closed pure-read list uses fresh read authority, never execution journals; other admitted
+  The closed pure-read list uses fresh read authority (execution authority for
+  project-scoped reads), never execution journals; other admitted
   Code Collab/preview actions require write authority and execution claims. Only
-  `E2EE_RPC_POLICIES` Session, project and session-read work, plus plugin catalog/bundles
-  and non-machine-scoped plugin calls, target other members' machines;
+  `E2EE_RPC_POLICIES` Session, project and session-read work, plus plugin calls except
+  `plugin/control` and machine-scoped ones, target other members' machines;
   retain exact originals and explicit size errors without ordinary RPC fallback.
 - Encrypted dispatch fails with `e2ee_machine_not_shared` only when `authorizeTarget`
   returns a verified `false`. An unknown policy signs, because senders withhold input
   only for a known withdrawal and the receiving machine decides.
 - A fully verified ledger view that no longer contains the requester classifies
   dispatch/read as exact `e2ee_device_revoked` (membership retained) or
-  `e2ee_member_removed`; never as generic `e2ee_rpc_denied`.
-- Encrypted dispatch retains exact frames across retry/fallback. Receipt ACK never
+  `e2ee_member_removed`; never generic `e2ee_rpc_denied`.
+- Encrypted dispatch retains exact frames across retry/fallback. Only an
+  `epoch-mismatch` refusal seals a saved original again. Receipt ACK never
   completes the shared execution claim. [Ownership/close](README.md#encrypted-dispatch).
 - Encrypted Streams replies use the verified request signer’s ledger device ID.
 - Ordinary `getLoroMachineRpcRequestStreamId(workspaceId, machineId)` returns
@@ -38,8 +40,8 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   and send that exact ID in each request’s `replyTo`.
 - `getLoroMachineRpcResponseStreamId(workspaceId, machineId)` remains the legacy
   response stream base for direct `LoroStreamsMachineRpcClient` construction and
-  old clients. Servers must continue to append to the request's `replyTo` and accept
-  both response stream naming schemes.
+  old clients. Servers must append to the request's `replyTo` and accept
+  both naming schemes.
 - Method names live in `src/rpc.ts` `LoroStreamsRpcMethodSchema`; client convenience
   methods are on `LoroStreamsMachineRpcClient`.
 - `createLoroStreamsJsonStreamClient` append must select its shard **stably** per stream

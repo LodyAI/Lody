@@ -4,7 +4,8 @@ AuthenticationServices passkey ceremonies with PRF, for the [recovery vault](../
 The main process calls it through `src/main/services/e2ee-passkey-macos.mts`. Without the built
 addon, or below macOS 15, the port reports unavailable, so ordinary builds are unaffected.
 
-It builds with Xcode 27.2 for Electron 44.9.3 on arm64.
+It was built with Xcode 27.2 for Electron 44.9.3 on arm64. The app now pins Electron 44.12.1,
+and release packaging builds arm64 and x64 against that pin.
 **No signed build or real ceremony has exercised it.** Synthetic native checks cover input
 validation, unexpected credential types, and PRF erasure at deallocation.
 
@@ -44,15 +45,19 @@ optimized cleanup. These checks do not establish real-device ceremony acceptance
 
 ## Packaging the cloud desktop
 
-The cloud build owns these, because the public build has no vault:
+Only the cloud packaging path does this, because the local-only build has no vault. It is
+opt-in, and [the packaging contract](../../passkey-packaging.md) owns its inputs;
+`apps/electron/scripts/build-passkey-addons.mjs` builds and stages the addon per architecture.
+It must:
 
 - Ship `build/Release/passkey_bridge.node` to `Contents/Resources/passkey_bridge.node`, signed by
   the same team. The main app keeps library validation.
 - Add to the main app's entitlements only, never the inherit plist:
   `com.apple.developer.associated-domains` with `webcredentials:lody.ai`,
-  `com.apple.application-identifier` with `YTRMX32C99.ai.lody.desktop`, and
+  `com.apple.application-identifier` with `YTRMX32C99.ai.lody.desktop`
+  (`YTRMX32C99.ai.lody.desktop.nightly` for Nightly), and
   `com.apple.developer.team-identifier` with `YTRMX32C99`.
-- Embed a Developer ID provisioning profile with Associated Domains for `ai.lody.desktop`.
+- Embed a Developer ID provisioning profile with Associated Domains for that same app ID.
 
 ## Unverified
 

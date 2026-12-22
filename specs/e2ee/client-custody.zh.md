@@ -124,17 +124,27 @@ next，phase 为 protected，revision 为 oldRevision+1。拒绝复用任何已�
 
 [共享固定向量](../../packages/e2ee-core/test/client-custody-vector.json)固定每一种用途、
 NUL 结尾 domain、规范文本/字节串 AAD 和本地版本 1 包装字节，KEK/nonce/载荷均为公开
-合成输入。封闭的用途集合新增 `signature-seed`，用于包装设备的签名种子；保管里已有的 Ed25519
-种子改作传输密钥。新用途会改变这些向量和原生钥匙串插件；当前文件早于它，只固定五种用途。独立生成器使用另一份最小 CBOR 编码器与 OpenSSL；测试核对锁定的 DAG-CBOR
+合成输入。封闭的用途集合共六种：包装设备签名种子的 `signature-seed`、
+`transport-private-key`（Ed25519 传输密钥）、`encryption-private-key`、`device-credential`、
+`installed-epoch-key` 和 `rotation-candidate`。当前文件固定全部六种，两个 Capacitor 钥匙串插件也只接受这六种。独立生成器使用另一份最小 CBOR 编码器与 OpenSSL；测试核对锁定的 DAG-CBOR
 库、WebCrypto 和 noble AES-GCM，并拒绝绑定/用途调换。原生适配器使用同一 JSON 字节。
 本地 AAD 不得扩展刻意不含文本的账本受限 CBOR 子集。
 公开合成 KEK 在原生单元测试内部使用；这些向量不授权增加生产 KEK 导入/导出或插件
 测试能力。
 
-本次定义端口、纯替换计划器和固定向量检查，不实现持久安装 store。
-浏览器跨进程 KEK 持久化、真实 IDB abort/配额/CAS、
-签名/HPKE 字节互通、iOS 16.4 WebKit 上的 WebCrypto P-384 签名与 PKCS#8 导入、可移植 host/runtime 组合、原生首次解锁/重装及最低 OS 真机验收
-均须后续实现证据，不表示已部署。
+最初的改动只定义端口、纯替换计划器和固定向量检查。代码现在还包含 IndexedDB 安装 store
+与浏览器保管（[适配器](../../packages/e2ee-core/src/adapters)）、
+[可移植 host](../../packages/e2ee-client/README.zh.md)、
+[Web／移动端组合](../../packages/client-e2ee/README.md)和 Capacitor
+[保管适配器](../../apps/mobile-capacitor/e2ee-native-adapter.md)。iOS 16.4 WebKit 上的
+WebCrypto P-384 签名与 PKCS#8 导入、原生首次解锁/重装及最低 OS 真机验收仍须单独的证据，不表示已部署。
+
+独立的原生 iOS 和 Android 应用不使用这个包装格式、用途集合和安装 store。它们运行 Rust 客户端：
+每个工作区一个保管容器，用随机数据密钥密封；数据密钥再用一把新的包装密钥密封；这把包装密钥由应用的
+Keychain 或 Keystore 密钥包装。最后这一步沿用 `0x01 || nonce || ciphertext || tag` 的字节框架，
+但 AAD 由各平台自定，因此本 Spec 的 AAD 和向量不描述它。
+
+确认移除或设备撤销后删除本设备身份，目前由[桌面端](desktop-custody.zh.md)实现，不要假定其他客户端也如此。
 
 
 ## 配对的发起与批准方（owner 于 2026-11-01 批准）
@@ -188,6 +198,10 @@ passkey 使用经真实用户验证的 PRF 输出，通过既有 HKDF 域与 vau
 恢复包的新浏览器仍需另一台个人设备批准。**第一台设备就是浏览器的加密工作区创建
 暂不支持。**
 
+当前状态（2026-12-22 检查）：代码已超出最后这句话。共享的创建引擎带有 `web` 命名空间，Web host
+可以用它创建加密工作区，让浏览器成为第一台设备。上述批准不包含这一点；仅凭本仓库也无法判断
+已部署的 Web 版本是否提供该功能。
+
 ### 在现有设备宿主内恢复
 
 先认证恢复包，再从包内 genesis 重放完整成员历史，核对账本链在包内固定的长度处命中包内
@@ -212,7 +226,7 @@ Web 应用拥有唯一宿主和执行器。恢复命令借用它已有的会话�
 用户可见名称为“用 passkey 或恢复文件打开”“保存恢复文件”“添加 passkey”；说明
 “登录本身不能打开加密内容”“空恢复文件还未备份任何工作区”。统一使用“安全码”与
 “成员信息和授权信息”，不显示账本、版本号或密钥代数。部分失败保留继续入口，不阻塞
-已获准内容和其他设备批准。功能继续默认关闭，部署、真实系统提示和实体设备验收另行记录。
+已获准内容和其他设备批准。批准时功能默认关闭；恢复设置现在默认开启。部署、真实系统提示和实体设备验收另行记录。
 
 ### 取舍与已查证范围
 

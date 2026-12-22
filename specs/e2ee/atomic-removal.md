@@ -29,16 +29,20 @@ commit to are current-only and preserve the monotonic declared capability set;
 snapshots use format v7 ([proposal §10](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#10-authorization-state-digest-and-snapshot-format-v7)).
 Unknown supported-shape declarations
 require an upgrade; older state formats are rejected, not migrated. Ledger v1 is
-not yet production-frozen; its independent vector is updated with capability 1,
-tag 10 and an unknown capability stop. Tag 2 remains rejected. Existing tag 8
+not yet production-frozen. Its independent vectors (`ledger-v2-vector.json` and
+`cloud-machines-v1-vector.json` in `packages/e2ee-core/test`) declare capabilities 1
+and 2 and contain tag 12, but no tag 8 or tag 10 record and no unknown capability;
+only the ledger tests cover those. Tag 2 remains rejected. Existing tag 8
 `[8, targetMembershipId, nextEpoch, commitment, previousEpochKey]` keeps its
 Owner-personal atomic removal/next-epoch semantics, but is not the MVP removal UI.
+Current clients differ: desktop always removes with tag 10, while the Web and
+Capacitor clients use tag 8 when the Owner removes a member and tag 10 when an Admin does.
 An active Owner/Admin personal device may separately publish tag 7. It may also
 revoke another device of its own membership and publish the next epoch in one
 tag 12 record `[12, targetDeviceId, epoch, commitment, history(72)]`, valid only
 where tag 5 followed by tag 7 would be valid at that position. Tag 12 is in the
-v1 base set without a capability declaration; its exact bytes are fixed with the
-phase 1 vectors, and separate tag 5 and tag 7 records stay valid. Epoch overflow
+v1 base set without a capability declaration; its exact bytes are fixed by
+`ledger-v2-vector.json`, and separate tag 5 and tag 7 records stay valid. Epoch overflow
 and reused commitments fail; publication clears the rotation reminder.
 
 Server acceptance must invalidate every device projection, credential and renewal
@@ -55,9 +59,10 @@ long-poll, rechecks after buffering/retry, and storage-side commit deadlines are
 deferred upstream work, not launch blockers. The MVP does not actively revoke
 issued JWTs or disconnect a connection when a member is removed. Honest
 clients stop sync/remote execution and delete this encrypted workspace's local
-data when removal is learned on the next open. This does not erase maliciously
-retained copies. Readmission requires a new invitation, membership instance and
-device keys; retired credentials never revive.
+data when removal is learned on the next open. For keys, this is implemented on
+[desktop](desktop-custody.md); do not assume it on other clients. This does not
+erase maliciously retained copies. Readmission requires a new invitation, membership
+instance and device keys; retired credentials never revive.
 
 ## Stage first, commit once
 
@@ -76,10 +81,13 @@ device keys; retired credentials never revive.
 4. On success the ledger is the only activation point. On conflict discard the
    local protected candidate; do not install, re-sign or silently retry another
    candidate. On an unknown outcome reconcile exact original R through P09 and
-   retain/reuse the same staged group, including after a process crash.
+   retain/reuse the same staged group, including after a process crash. A draft whose
+   record was never handed to submission may be dropped when the ledger has moved past
+   it or it can no longer be opened; a later explicit publication then creates a new
+   candidate, and the dropped draft's staged group, if any, is not cleaned up.
 
 A staged envelope is inert until a genuine verified ledger includes its tag 7, 8,
-11 or 12 record, exact epoch, commitment and signer. This historical publication proof
+11, 12 or 16 record, exact epoch, commitment and signer. This historical publication proof
 remains distinct from ordinary mailbox sender eligibility: later revocation of
 that publisher does not strand still-eligible staged recipients. Recipients
 verify their current device/key binding and the actual HPKE/commitment before

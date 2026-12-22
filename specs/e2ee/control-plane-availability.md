@@ -25,7 +25,7 @@ What these share: one non-Owner member, using records the ledger accepts, can st
 Add capability 2 and operation tag 11 `[11, nextEpoch, commitment, baseEpoch, baseKeyPacket]`:
 
 - Only an active personal device of the Owner may sign it. Admins, machines and recovery devices are rejected.
-- `baseEpoch` is lower than the current epoch and is the latest non-abandoned epoch whose key the signer actually holds; `nextEpoch` is the current epoch plus one. Epochs after `baseEpoch` and before `nextEpoch` are marked **abandoned**.
+- `baseEpoch` is lower than the current epoch and is the latest non-abandoned epoch whose key the signer actually holds. Choosing the latest such epoch is the signer's responsibility, not a ledger rule. `nextEpoch` is the current epoch plus one. Epochs after `baseEpoch` and before `nextEpoch` are marked **abandoned**.
 - `baseKeyPacket` encrypts the `baseEpoch` key under the new epoch key, authenticated against genesis, `nextEpoch` and `baseEpoch`. Its AAD is `lody-e2ee/epoch-abandon-history/v1\0 || genesis32 || u32be(nextEpoch) || u32be(baseEpoch)`. The history key chain therefore connects the new epoch directly back to `baseEpoch`, skipping abandoned epochs.
 - Publication follows [stage first, commit once](atomic-removal.md#stage-first-commit-once): persist the candidate key, the original record and the envelopes for all active devices, stage and read them back, and only then commit.
 - The record clears the rotation reminder. Commitments must not repeat and the epoch must not overflow.
@@ -34,7 +34,7 @@ The ledger cannot verify that nobody holds a given epoch key; the Owner decides.
 
 ### 2. A quota for self-service records
 
-The host rate-limits each membership instance's self-service records (admitting or revoking its own devices, registering a recovery device) by their size in bytes, with 96 KiB per hour and 256 KiB per day as initial values. Over the limit it returns a recognisable error and the client shows when to retry. Owner/Admin management records (removal, role changes, rotation, abandoning epochs, capability declarations) do not count, and neither do checkpoints, which any active device appends at their fixed positions. A tag 12 record, in which an Owner or Admin revokes another of its own devices and publishes the next epoch, counts as a self-service revocation: it is charged once by the size of its whole original record, while a standalone tag 7 stays exempt. Rate limits depend on time and cannot be expressed as ledger rules, so they are a host responsibility; the host is already trusted for availability.
+The host rate-limits each membership instance's self-service records (admitting or revoking its own devices, registering a recovery device) by their size in bytes, with 96 KiB per hour and 256 KiB per day as initial values. Over the limit it returns a recognisable error and the client shows when to retry. Owner/Admin management records (admitting or removing members, role changes, ownership transfer, rotation, abandoning epochs, capability declarations, cloud-machine records) do not count, and neither do checkpoints, which any active device appends at their fixed positions. A tag 12 record, in which an Owner or Admin revokes another of its own devices and publishes the next epoch, counts as a self-service revocation: it is charged once by the size of its whole original record, while a standalone tag 7 stays exempt. Rate limits depend on time and cannot be expressed as ledger rules, so they are a host responsibility; the host is already trusted for availability.
 
 A client verifies the ledger from its verified starting point (normally a checkpoint its entry path vouches for, or its rollback pin) in resumable pages of at most 8 MiB, with no hard limit on total length ([whitepaper §5.2](whitepaper.md#52-a-verifiable-sequential-ledger)). A long-lived workspace does not stop as a whole because of its cumulative record count.
 
@@ -53,7 +53,7 @@ When admitting a device or a member, ledger rules run core's check on the full 1
 - When nobody holds the current epoch key, the Owner restores the ability to rotate with one record. Other members do not rejoin, and history at `baseEpoch` and earlier stays readable to all active devices and to devices that join later.
 - Abandoning widens nobody's permissions and withdraws no key. Installed keys are append-only and are not deleted.
 - After seeing the record, honest clients stop sealing new content under abandoned epochs.
-- Within the quota, a single non-Owner member can add at most 256 KiB of self-service records a day at the initial values and cannot starve an administrator's submission.
+- Within the quota, a single Member or Guest can add at most 256 KiB of self-service records a day at the initial values and cannot starve an administrator's submission. This guarantee covers Members and Guests, not Admins.
 
 ## Not guaranteed
 
@@ -64,7 +64,7 @@ When admitting a device or a member, ledger rules run core's check on the full 1
 
 ## Trade-offs considered
 
-Owner Zixuan Chen (zxch3n) approved these options on 2026-11-24 ([approval record](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)); this draft revises option 3 from 10 records per hour and 30 per day to the byte-based values below, which await approval. Implementation and real-device acceptance are recorded separately.
+Owner Zixuan Chen (zxch3n) approved these options on 2026-11-24 ([approval record](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)); option 3 was later revised from 10 records per hour and 30 per day to the byte-based values below, approved with the whitepaper 0.21 revision linked above. Implementation and real-device acceptance are recorded separately.
 
 1. **The old-epoch write window is not extended while an epoch is stranded.** Extending it would avoid an outage while the Owner is offline, but if the withheld rotation was meant to follow a member removal, the removed member could read that much more new content. It stays at 15 minutes.
 2. **Admins can still rotate.** Restricting rotation to the Owner would remove the stranded-epoch case at its source, but then nobody could rotate after a removal while the Owner is offline. Admin rotation stays, with the abandon operation as the backstop.

@@ -54,8 +54,8 @@ Follow the package [boundary](../../../AGENTS.md) and [record/replay contract](R
   persist exact snapshot/suffix/position together. No SQL-chosen endorser, unknown
   prefix skipping or implied snapshot-only submission authorization.
 - Retained state (`exportVerifiedState`/`restoreVerifiedState`) restores only the
-  caller's own export: no signature or curve-point recheck, no acceptance from
-  another party, no unretained fact invented. A supplied `stateDigest` is
+  caller's own export: no record-signature recheck (active device and cloud-machine
+  keys are still validated), no acceptance from another party, no unretained fact invented. A supplied `stateDigest` is
   recomputed from the bytes after decoding. Restore results equal full replay.
 - State formats are versioned and current-only. Local retained v7 preserves existing
   verified hashes and publication originals through compaction; it never invents

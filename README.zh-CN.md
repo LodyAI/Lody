@@ -181,7 +181,9 @@ Lody 仍在走向完整的 local-first 支持。
 - `packages/e2ee-core` — 端到端加密库：签名账本、密钥投递、服务与适配器（[中文导读](packages/e2ee-core/README.zh.md)）。产品宿主见 [工作区引导](.agents/docs/e2ee-workspace-bootstrap.zh.md)
 - `packages/e2ee-client` — 个人设备 E2EE 宿主
 - `packages/e2ee-machine-sharing` — 机器服务共享策略
+- `packages/e2ee-lab` — 针对 `@lody/e2ee-core` 的本地对抗性使用方与持久化探针
 - `packages/turn-diff-store` — 本地按内容寻址的回合快照
+- `packages/iroh-native` — 加密工作区 RPC 的原生 iroh 传输（[规则](packages/iroh-native/AGENTS.md)）
 - `site-docs` — 官网、文档与博客
 - [`skills`](skills/README.md) — 官方 Agent 技能子模块（`LodyAI/skills`），包含 `lody` 与 `lody-cli`
 

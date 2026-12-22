@@ -62,7 +62,8 @@ children and releases resources before returning `LabScenarioError/watchdog`
 (CLI exit1). Final evidence is written only after successful owner cleanup;
 this watchdog is not a performance pass threshold or strict freshness B.
 The test suite uses a 180-second outer watchdog (120 seconds for hooks) instead of per-case
-5/10/15/20-second arrival budgets. Tests wait for explicit events or actual
+5/10/15/20-second arrival budgets. `plan-snapshot` and `scenario-properties` set no outer
+limit and rely on the scenario watchdog. Tests wait for explicit events or actual
 operation completion; an operation ending before its required event is a harness
 failure. The outer bound leaves cleanup time after the inner 120-second scenario
 watchdog. Slow execution alone is not evidence for a protocol refusal. After
@@ -100,7 +101,8 @@ A blocked first page does not prevent explicitly continuing to later work.
 
 Call `enqueueRepair(stableId, rejectedDigest?)` explicitly: reject only an exact
 known-bad frame, and retry local storage/native failures without inventing a new
-request ID. `receiveResults`, `repairResults` and `deliveryResults` expose retained
+request ID. The one repair a round queues itself is `retired:<digest>`, for a received
+envelope its receive phase reports as retired. `receiveResults`, `repairResults` and `deliveryResults` expose retained
 outcomes. After consuming one, call the matching `acknowledgeReceive`,
 `acknowledgeRepair` or `acknowledgeDelivery` with its exact ID. Rounds never ACK
 automatically. Delivery ACK frees active task capacity; all original rows remain.
@@ -145,9 +147,10 @@ SQLite stores share the current-format connection helper. Opening validates the
 file identity and bindings; local hostile-process mutation audits are outside the
 threat model. Signed history is still verified on reopen and transaction/target-row
 readback semantics remain in place.
-Rejected native snapshots first replay verified retained history; if that prefix is
-trimmed, repair-enabled sessions retry the next authentic snapshot. The validated
-410 recovery cause stays retryable, including when a prior provider check failed.
+A rejected native snapshot makes the SDK replay retained history first. If that prefix is
+trimmed, the read fails with a 410 `protocol_error`; the document stays active and an explicit
+recovery bootstraps again. That
+410 cause stays retryable, including when a prior provider check failed.
 Explicit recovery rebuilds the native owner and uses the patched SDK's available
 history or authenticated content snapshot plus suffix. An ordinary read from the
 beginning can return HTTP 410 after native snapshot retention while bootstrap still
@@ -217,16 +220,17 @@ Document configuration explicitly enables `snapshotUpload: true` before
 `uploadSnapshotForTesting`, not a public production upload API. Provider header4 is
 exactly `[4]`. Content v1 carries a u16be byte length and raw ASCII continuation
 offset immediately after its 32-byte `signerDeviceId`; the entire field enters the device P-384
-signature and AEAD. All four document purposes share the same leaf key and retain
+signature and AEAD. The Loro and Flock update and snapshot purposes share the same document key and retain
 docEpoch=0. Update content-frame overhead is 175 bytes (96-byte P-384 signature); snapshots add 2 bytes plus
 the offset byte count. The gateway checks an actual record boundary no later than the native
 head, without interpreting opaque caller offsets. Readers compare the exact
 continuation after decryption; native document state and cursor commit together.
 The [three-role plan](test/plan-snapshot.test.ts) bootstraps Loro/Flock snapshot plus
 tail, rejects a moved response offset, observes the real trimmed-history 410, and
-automatically retries an authentic native bootstrap before reopening its durable
-result. The SQL failure case still proves that neither half of the durable pair
-advances when replay persistence is refused. It preserves native retention and ordinary HTTP 410.
+then recovers through an explicit new bootstrap before reopening its durable
+result. The failed pull advances neither half of the durable pair; the SQL failure case in
+`test/snapshot-content.test.ts` shows the same when persistence is
+refused. It preserves native retention and ordinary HTTP 410.
 
 `removeMemberAndRotate(member)` shares the existing candidate publisher/P09 and
 writes one removal+epoch record. A real admitted R now exercises personal-device
@@ -331,7 +335,7 @@ cannot delete its group even when providing a genuine occupied tuple.
 
 ## Current integration round
 
-`full-session` consumes public `E2eeWorkspace`. Historical devices may read only the control ledger to observe their own revocation; this grants no content, key, mailbox or write access. The SQLite vault adapter implements the opaque immutable-entry/index-CAS port. Synthetic protection is not desktop custody evidence.
+`full-session` consumes public `E2eeWorkspace`. Historical devices may read only the control ledger, to observe their own revocation, and checkpoint snapshots from before it; this grants no content, key, mailbox or write access. The SQLite vault adapter implements the opaque immutable-entry/index-CAS port. Synthetic protection is not desktop custody evidence.
 
 Every action records an independent pre-action prediction and measured comparison. Transport/storage failures are not permission-refusal proofs; missing observations remain unavailable. `explore <directory> <goal-and-actors.json>` is optional and manual, using `OPENAI_API_KEY` and `E2EE_LAB_MODEL`. It sends only the explicit synthetic goal, actor configuration and action schema, and never runs in CI. Model expectations are discarded; actual property violations count only after fresh deterministic replay. Tests use recorded replies and no model network. See [Responses JSON mode](https://developers.openai.com/api/docs/guides/structured-outputs).
 

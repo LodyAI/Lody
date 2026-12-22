@@ -5,7 +5,7 @@ Translation: current
 
 [中文](roost-streams-format.zh.md)
 
-Roost session history moves from per-machine publication streams in a dedicated bucket to a shared workspace stream synchronized through `@loro-dev/streams-crdt/effect` (`makeDurableStream`) across web browsers, mobile WebViews, the CLI daemon, and the Rust native engine (`loro-repo-engine`). This specification fixes the stream naming, plaintext batch framing, size ceilings, and `LSCE v2` + content-v1 encryption contract shared by all implementations. Stage 2A enables encrypted Roost over the JS Streams bridge.
+Roost session history moves from per-machine publication streams in a dedicated bucket to a shared workspace stream. Web browsers, mobile WebViews, and the CLI daemon synchronize it through `@loro-dev/streams-crdt/effect` (`makeDurableStream`); the Rust native engine (`loro-repo-engine`) connects through `RoomKind::RoostStream`. This specification fixes the stream naming, plaintext batch framing, size ceilings, and `LSCE v2` + content-v1 encryption contract shared by all implementations. Stage 2A enables encrypted Roost over the JS Streams bridge.
 
 The encryption contract is content frame v1 from [whitepaper 0.21](e2ee/whitepaper.md#42-content-updates) and [formats-v1 §11](e2ee/formats-v1.md#11-content-frames-v1): a 32-byte signer deviceId, a 96-byte ECDSA-P384 device signature, and `/v1` content domains.
 

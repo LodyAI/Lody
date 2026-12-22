@@ -253,10 +253,10 @@ ids instead of opening a replica.
   `replaceEditableTail`, imports and stored copies are refused.
 - **Authorization and outcomes.** Main admits patches only to `history`, `mq`,
   `humanInputReceipts` and `cancelRequest`; a receipt only as a set for the current
-  local user (`authorizeSessionPatch`). In an encrypted workspace the writer must
+  local user (`authorizeSessionPatch`). In a cloud workspace, plaintext or encrypted, the writer must
   also be allowed to edit the Session (below). A renderer's legacy replica of a
-  Session is not imported: it is a copy of what the daemon (local) or the cloud
-  (encrypted) already holds, and a raw import would bypass these checks. A refused write rolls the optimistic state
+  Session is not imported: it is a copy of what the daemon (local workspace) or the
+  cloud already holds, and a raw import would bypass these checks. A refused write rolls the optimistic state
   back to the engine's; a lost reply is `RemoteWriteIndeterminateError` and is never
   treated as unwritten. Receipts are committed before the turn is written or
   activated (`commitSessionState`).
@@ -376,7 +376,7 @@ their legacy ids and streams:
 | Room                                         | Kind          | Remote                                          |
 | -------------------------------------------- | ------------- | ----------------------------------------------- |
 | `<ws>:shortcut-index`                        | Flock         | its stream, encrypted in an encrypted workspace |
-| `<ws>:shortcut:<body>`                       | Loro document | its stream                                      |
+| `<ws>:shortcut:<body>`                       | Loro document | its stream, encrypted in an encrypted workspace |
 | `shortcut-local:<ws>:<user>` (outbox ledger) | Flock         | never: a skip route                             |
 | `shortcut-working:<id>` (working copy)       | Loro document | never: a skip route                             |
 
@@ -391,8 +391,8 @@ has committed it, because the engine owns the upload. Local workspaces keep no
 remote, as before.
 
 Main checks every request (`authorizeNativeShortcutRoom`): a ledger is only its
-own member's, and in an encrypted workspace the index and bodies are written
-only with the write role, so a Guest's commit is refused even if the renderer
+own member's, and in a cloud workspace, plaintext or encrypted, the index and
+bodies are written only with the write role, so a Guest's commit is refused even if the renderer
 allowed it. Every room a window opens or writes is recorded in the migrations
 room, because the engine has no room listing and write-back needs the list.
 
@@ -427,9 +427,11 @@ for its member's file (`readShortcutHandoff`, a file read that starts no
 engine), merges it into the store before the ledger opens, then asks main to
 remove it (`ackShortcutHandoff`), which happens only if the file's SHA-256 still
 matches what was read. Flock and Loro imports are idempotent, so a crash before
-the removal merges the same file again and creates no Shortcut twice. An
-encrypted workspace writes back when Shortcut rooms are recorded even with
-nothing pending upload, because the ledger never uploads.
+the removal merges the same file again and creates no Shortcut twice. Only a
+local workspace writes back during the rollout pause (see
+[Migration from legacy replicas](#migration-from-legacy-replicas)). The cloud path, now
+suspended, writes back when Shortcut rooms are recorded even with nothing pending
+upload, because the ledger never uploads.
 
 ## Code Collab file index
 
@@ -478,16 +480,16 @@ replicas in the renderer, as the owner decided on 2026-12-05
 - **Routing.** The room keeps its document id, so the encrypted AAD is
   unchanged. Its stream needs the SDK route rule with a fixed-length tail
   (`route_tail`), because `{rest}` cannot turn the dash between user and date
-  into `:`. An encrypted workspace's engine owns Today pages only while it
+  into `:`. A cloud workspace's engine owns Today pages only while it
   advertises `route_tail` (`ownsTodayPages`). Until then they stay on the legacy
   path everywhere: in the renderer's owner, its backlog replay, main's admission
   and the CLI's import. So an engine never uploads a page to a wrong stream.
   Local workspaces have no remote and always use the engine.
-- **Access.** In an encrypted workspace a write needs the write role. Every
+- **Access.** In a cloud workspace a write needs the write role. Every
   member reads every member's page, as on the legacy path.
 - **Migration.** The CLI imports every Today page in its legacy store when native
   mode starts, as for Preview comments. A renderer imports its own replica of a
-  page on first open. Encrypted unconfirmed edits are replayed through main.
+  page on first open. In a cloud workspace its unconfirmed edits are replayed through main.
   Write-back is that of every owned document. Web and mobile keep the legacy path
   and read the same bytes.
 
@@ -640,17 +642,17 @@ both share the namespace on one engine.
 The keyring, snapshot policy and live transport live in engine memory, so they are reinstalled on
 every reconnect (host restart or build handoff). Until that reinstall, the engine refuses
 a local write to an encrypted room that names this process's writer
-(`WRITER_NOT_BOUND`), because only the connection that installed a seed may write
+(`WRITER_NOT_BOUND`), because only the connection that installed its signing key may write
 as it. The attachment therefore tracks whether its writer is bound
 (`setNativeWriterState`). Every write that names the writer goes through
 `withNativeWriter`: it waits, bounded at 30 s, until the writer is bound, and on a
 `WRITER_NOT_BOUND` refusal it waits for the next install and writes again. A
 streamed turn or a renderer patch in a host-restart window therefore lands once
-the seed is back, instead of failing. A read-only or retired writer has no seed to
+the signing key is back, instead of failing. A read-only or retired writer has no key to
 wait for and fails at once. `refresh()` reruns the install
 for the Spec's notification table. Daemon and main share the namespace, and each
 installs its own writer. The engine seals a writer's rows only for the connection
-that installed its seed (K1), so every local write names this process's writer
+that installed its signing key (K1), so every local write names this process's writer
 (`nativeWriteOptions`). A replica's local edits are imported with
 `enqueueOutbox` (`nativeLocalImportOptions`); without it the engine marks them
 synced and never uploads them. The writer that may write registers its token at
@@ -822,9 +824,9 @@ offline).
 
 On the daemon, `LoroDocumentManager.create` attaches plaintext cloud workspaces
 using `options.streamsTokens` and migrates legacy SQLite state split by
-`cliLegacyConfirmedVersions(..., () => LORO_STREAMS_BUCKET_ID)`; switching the
-flag off writes unuploaded native state and Prompt Shortcut handoffs back into
-the legacy SQLite replica and cloud handoff directory. On the desktop, Electron
+`cliLegacyConfirmedVersions(..., () => LORO_STREAMS_BUCKET_ID)`. Writing unuploaded
+native state and Prompt Shortcut handoffs back when the flag is off is suspended
+during the rollout pause. On the desktop, Electron
 main admits plaintext cloud workspaces via
 [`native-cloud-access.ts`](../../apps/electron/src/main/services/native-cloud-access.ts)
 (refusing any workspace with an E2EE identity, classifying online via

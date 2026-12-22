@@ -13,15 +13,20 @@ remote creation remains an explicit platform capability.
 `open` reopens retained originals and independently selected pins. The static recovery entry invokes the real vault workflow, closes its temporary R
 scope, and rechecks newly admitted personal C before opening C resources. Owned
 opaque recovered keys transfer into C’s protected store; all temporary copies are
-disposed. Pending/Conflict return no workspace.
+disposed. Pending/Conflict return no workspace. A Committed result also reports
+`partialEpochKey` when only an earlier epoch key could be recovered. Known gap: the entry reads
+every epoch from zero to the recovered one, so it fails after the admission commits when an
+abandoning publication skipped an epoch whose key recovery does not return.
 
 The facade owns common close, command serialization, finite key rounds, installed
 history and content bindings. A receive failure still permits reconciliation and
 delivery. `WorkspaceKeyRoundFailure` retains both phase results and their independent
 retry cursors. Unknown sender rows request ledger refresh without digest rejection;
-only verified retired identities can supply deterministic retirement diagnostics. `execute` uses the existing Committed/Conflict/Pending
-P09 outcome and never silently re-signs. `rotate`/`removeMember` use the supplied
-staged publisher; an unconfigured publisher fails explicitly. `document` returns
+only verified retired identities can supply deterministic retirement diagnostics. `execute` returns the
+`LedgerSubmission` outcome `Committed` or `Conflict` and never silently re-signs; an unknown
+outcome fails with `SubmissionError` reason `unconfirmed` and keeps the original for `resume`.
+`rotate`/`removeMember` use `EpochPublisher`; its staging, publication and protection ports are
+required parts of `WorkspacePorts`. `document` returns
 seal/open/position-bound snapshot plus the platform's native document owner.
 
 `rotationStatus()` returns `rotationRequired`, `epoch` and `mayRotate` from the
@@ -35,7 +40,8 @@ when rotation is needed and permitted; explicit manual rotation stays available.
 `recovery.skip` requires explicit recovery-loss confirmation, while
 `recovery.replace` resumes the same durable replacement workflow. Product callers
 can reach these choices through the facade without opening a second recovery owner.
-Without it setup/test fail and status reports paired/envelope/recoverable false;
+Without it `setup`, `skip`, `replace` and `test` fail `recovery-unavailable` and `status` reports
+paired/envelope/recoverable false;
 that is not an installed vault. The Lab's full session consumes this same facade,
 with concrete native HTTP, SQLite, Loro and Flock adapters.
 
@@ -45,5 +51,5 @@ Failed acquisition also closes its child scope. One cached close completion is
 shared by explicit callers and parent release.
 
 Joins use tag 13 checkpoints ([Spec](../../../../../specs/e2ee/snapshot-join.md)). Retained
-suffixes are still verified one by one; a historical known device may read only
-control bytes to learn its revocation.
+suffixes are still verified one by one. To learn its revocation, a revoked bound device may read only
+the control data in the Spec's [read authorization](../../../../../specs/e2ee/snapshot-join.md#read-authorization) table.

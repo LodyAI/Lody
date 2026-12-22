@@ -134,9 +134,9 @@ A notification failure cannot replay Agent execution.
 - `session-history-owner.ts` — native Effect readiness barrier for history RPC; waits
   for this session's owner/backend metadata and releases its observer on every exit.
 - `roost-rpc-session.ts` — Cloud CLI history services backed by owner RPC;
-  `lib/command-runtime.ts` supplies this composition for standalone commands, Stage 1
-  encrypted daemon remote sessions, and the lazy write fallback inside
-  `roost-remote-session.ts` for plaintext daemon remote sessions.
+  `lib/command-runtime.ts` supplies this composition for standalone commands in ordinary
+  workspaces and for the lazy write fallback inside `roost-remote-session.ts` for plaintext
+  daemon remote sessions. Encrypted workspaces never use it.
 - `turn-history-gate.ts` — ordering barrier for RPC fast-path turns. Created in
   message-handler's `beginConversationTurn`, stored/disposed via `SessionTransientStore` turn
   state; it creates the assistant entry when it opens.
@@ -630,9 +630,9 @@ devices and workspaces keep their own files.
 Encrypted daemons advertise `e2eeRoostStreams: 1`. Remote browsers and desktops
 sync directly over `lody-ec` via `RoostHistoryReplica` and write signed user turns
 carrying `entry.e2eeIntent`. Daemon-hosted cross-machine writes sync over `lody-ec`
-from isolated ephemeral `remote-write-*.sqlite3` stores under `roost/`. Standalone
-CLI commands use local `history.sqlite3` for sessions owned by the current
-machine, including offline exports. Trusted same-machine IPC supports
+from isolated ephemeral `remote-write-*.sqlite3` stores under `roost/`. Online standalone
+CLI commands also read and write over `lody-ec`. Offline commands and exports use the
+local `history.sqlite3`, only for sessions owned by the current machine. Trusted same-machine IPC supports
 `session/history-read` for those sessions. The owner verifies stored input and
 `e2eeIntent` against the workspace ledger at execution. Fork, steer, and
 edit-and-resend remain on encrypted feature RPC. Attachment manifests retain

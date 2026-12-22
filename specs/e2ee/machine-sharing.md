@@ -32,12 +32,17 @@ default. A machine's owner may share it with the team, project by project.
   turns its machine on; turning the machine off keeps the project choices.
 - Team sharing includes members who join later. Guests and recovery devices never
   run work on a shared machine.
+- The same signed policy (format v4) also holds the owner's read-only conversation
+  grants, for the team or for one member. They are independent of the machine and
+  project switches and never allow running work; see
+  [session access](../session-access.md).
 
 ## Execution
 
 The receiving machine runs a member's task only if the current policy shares the
-machine and every project the task uses. Otherwise it refuses with a specific
-reason, such as "machine not shared" or "project not shared". The owner's own
+machine and every project the task uses. Otherwise it refuses. The policy check
+tells "machine not shared" from "project not shared", but a member's task usually
+shows one combined reason: "The machine or project is not shared". The owner's own
 work needs no policy.
 
 ## Withdrawal

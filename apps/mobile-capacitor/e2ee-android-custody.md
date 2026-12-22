@@ -28,8 +28,8 @@ so 32-byte input produces 61 bytes). AAD is canonical DAG-CBOR of
 `["lody-e2ee/client-custody/v1\0", 1, accountId, workspaceId, genesis, device, installationId, purpose]`.
 The NUL is one byte; genesis/device are **32-byte CBOR byte strings**, not text.
 For the JSON bridge, `genesisHash` and `deviceId` carry their lowercase 64-digit
-hex representations: `deviceId` means the expected **signing public key**, never
-a display/device identifier. `installationId` is also lowercase hex of 32 secure
+hex representations: `deviceId` means the 32-byte deviceId, the SHA-256 fingerprint
+of the device's four public keys, never a single key or a display identifier. `installationId` is also lowercase hex of 32 secure
 random bytes, durably retained by the host. Native code validates and decodes these
 fields itself, builds the fixed canonical array and rejects unknown versions,
 malformed lengths and noncanonical hex. The host never supplies arbitrary AAD.

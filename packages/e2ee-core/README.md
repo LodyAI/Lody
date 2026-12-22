@@ -67,12 +67,13 @@ DTOs. See the [sharing note](../../.agents/notes/implemented/architecture/2026-1
 
 The signed sharing format is current-only v4. Every scope includes a generation:
 the initial machine admission's deviceId of its uninterrupted atomic-replacement chain.
-`verifyMachineSharingGeneration` qualifies that chain's original admission records
-at their genuine ledger positions. Supply its opaque `machineGeneration` evidence
+`verifyMachineSharingGeneration` reads that generation from the verified ledger state;
+when you also pass the optional `admissionChain`, it checks every original admission
+record at its genuine ledger position. Supply its opaque `machineGeneration` evidence
 to seal/open/admission/execution calls. Removal/readmission starts a new
 resource at revision 1 with private defaults; atomic replacement retains the root.
-A compact view without those ledger checkpoints needs qualification against a
-full verified endpoint; server hints or removed-policy high waters are insufficient.
+A supplied chain needs a view that verified those positions; a compact view without
+them refuses it. Server hints or removed-policy high waters are never a substitute.
 
 | Import | Contents | Stability |
 | --- | --- | --- |
@@ -83,7 +84,8 @@ full verified endpoint; server hints or removed-policy high waters are insuffici
 | `@lody/e2ee-core/adapters/browser-crypto` | Scope-owned Ed25519 transport public key and opaque X-Wing handles; no signing, storage or host enablement | public |
 | `@lody/e2ee-core/adapters/indexeddb` | scoped ledger/original stores, installation and key/snapshot journals | public |
 | `@lody/e2ee-core/adapters/browser-custody` | single-writer, nonextractable AES-GCM KEK and wrapped originals; no host approval | public |
-| `@lody/e2ee-core/adapters/node-sqlite` | SQLite implementation of every local store, reference mailbox backend | public |
+| `@lody/e2ee-core/adapters/node-custody` | Node device keys, access credentials and key protection under a host-supplied KEK wrapper | public |
+| `@lody/e2ee-core/adapters/node-sqlite` | SQLite implementation of the ledger, key, submission and recovery local stores, reference mailbox backend and snapshot journal | public |
 | `@lody/e2ee-core/adapters/loro-streams` | `LedgerLog` / `LedgerFeedSource` over a Loro / Durable Streams control stream | public |
 | `@lody/e2ee-core/cloudflare` | Imported once in a Cloudflare Worker so X-Wing HPKE and the post-quantum signature-key module run in WebAssembly (workerd forbids runtime compilation; neither has a JS fallback); other runtimes need nothing ([X-Wing decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) | public |
 | `@lody/e2ee-core/internal` | internals for this repository's tests and the Lab | **unstable** |
@@ -136,11 +138,15 @@ src/
   services/                "/services" ports
   protocol/                "/protocol" pure protocol barrel
   host/                    "/host"     backend contract
+  cloudflare/              "/cloudflare" bundle-time WebAssembly for workerd
+  adapters/browser-crypto/ Transport public key and X-Wing handles from raw seeds
   adapters/indexeddb/      Browser ledger/original, installation, key/snapshot journals
   adapters/browser-custody/ Scoped Web Locks and persistent AES-GCM protection
-  adapters/node-sqlite/    SQLite stores, reference mailbox backend
+  adapters/node-custody/   Node device originals, credentials, KEK protection
+  adapters/node-sqlite/    SQLite stores, reference mailbox backend, snapshot journal
   adapters/loro-streams/   Streams ledger log and feed source
-  internal/                implementation: foundation, crypto, ledger, keys, submission
+  internal/                implementation: foundation, crypto, ledger, keys, submission,
+                           content, recovery, workspace, pairing, machine sharing
 test/                      behavior suites (real SQLite, real crypto, child processes)
 scripts/check-public-docs.ts  JSDoc and surface documentation check
 docs/                      architecture, services, workflows, surface, backend guide
@@ -171,8 +177,9 @@ Module notes for protocol internals: [ledger](src/internal/ledger/README.md),
 append (Loro / Durable Streams works out of the box), a key mailbox and a
 staging store. Implement them on any stack: [backend guide](docs/backend-guide.md).
 
-**What can the server see?** Metadata only: identifiers, epochs, sizes and
-timing. Never keys or plaintext. See the whitepaper's threat model.
+**What can the server see?** Metadata only: identifiers, epochs, sizes, timing and
+the plaintext signed ledger (members, roles, devices and public keys). Never keys or
+document plaintext. See [the full list](../../specs/e2ee/whitepaper.md#13-metadata-visible-to-the-service).
 
 **How does a new device get the key?** It is admitted by a signed ledger
 record. Existing devices see it in the ledger and `KeyDistributor` sends it an
@@ -184,28 +191,32 @@ envelope through the mailbox. The new device runs `KeyReceiver.fetchAndInstall`.
 
 **How do I rotate the key or remove a member?** `EpochPublisher.publish()` /
 `publishRemoving(membershipId)`, or `publishRevokingDevice(deviceId)` for another device
-of your own membership. Removal and rotation are one signed record, so
-there is no window where a removed member or device can read new content. An unknown CAS
+of your own membership. Removal and rotation are one signed record, and the new epoch
+key is never sent to the removed member or device, so they cannot read content sealed
+with it. For at most 15 minutes after it first verifies the new epoch, a writer that does
+not have the new key yet may still seal with the newest earlier key it holds; a writer that has not seen the record also still uses
+the old key. Holders of the old key can decrypt those frames if they obtain them. An unknown CAS
 resumes a matching retained submission instead of staging again
 ([pending publication recovery](../../.agents/notes/implemented/bug-fix/2026-10-28-e2ee-pending-publication-recovery.md)).
 
-**What if a device crashes mid-operation?** Every workflow saves its exact
-originals before any network step. Call `resume` / `flush…` after restart; the
+**What if a device crashes mid-operation?** Every durable workflow saves the exact
+originals it sends before sending them. Call `resume` / `flush…` after restart; the
 same bytes are retried and nothing is re-signed.
 
 **How is rollback prevented?** `VerifiedLedger` pins the newest verified
 checkpoint durably and refuses any view that does not contain it.
 
-**Where are keys stored?** Only `InstalledEpochKeys` touches key material.
-Blobs are protected by your `KeyProtector` and stored by `InstalledKeyStore`;
+**Where are keys stored?** `InstalledEpochKeys` holds installed key material; unpublished
+rotation keys stay behind `CandidateProtector` in `EpochPublisher`, and `EngineKeyringSync`
+copies installed keys only into the local native engine. Installed-key blobs are protected by your `KeyProtector` and stored by `InstalledKeyStore`;
 callers receive opaque keys they must dispose.
 
 **What if all devices are lost?** A recovery device whose keys live in an
-encrypted vault (recovery file or passkey) admits a new personal device:
+encrypted vault (recovery file, passkey or password) admits a new personal device:
 `E2eeWorkspace.restoreFromRecovery`. See [workflows](docs/workflows.md#recovery).
 
-**Is there a background loop?** No. Every operation is a finite page that
-returns a `next` hint; the application schedules calls.
+**Is there a background loop?** No. Every operation is finite, and paged ones return
+a `next` hint; the application schedules calls.
 
 **What errors can a call return?** Method signatures name their typed errors;
 JSDoc explains the behavior and ownership contract. Each workflow exports its
@@ -225,8 +236,9 @@ pnpm --filter @lody/e2ee-core test        # includes the public-docs test
 pnpm --filter @lody/e2ee-core check:docs  # exports, namespaces and service members
 ```
 
-Tests use fixed synthetic vectors, real SQLite, real Ed25519/HPKE and child
-processes; the `test/generate-*.py` scripts regenerate vectors (optional).
+Tests use fixed synthetic vectors, real SQLite, real P-384, ML-DSA-65 and X-Wing HPKE and child
+processes. The `test/generate-*.py` scripts regenerate synthetic vectors, except that
+`ledger-v2-vector.json` is never regenerated after the [ledger freeze](INVARIANTS.md).
 
 
 Streams adapters and the Lab use the workspace catalog version. Node hosts can share

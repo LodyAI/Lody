@@ -205,7 +205,7 @@ Applies to `lody-app-server` (Rust server) and `app-server-bridge` (Node client)
 ## 7. Security & Authorization Invariants in `app-server-bridge`
 
 - **Untrusted Renderer assumption**: Even though Renderer is sandboxed, `app-server-bridge` runs unsandboxed Node.js with access to `lody-app-server`. Every message from a Renderer `MessagePort` MUST pass strict schema validation and per-port authorization (`authorizeUiClientRpc`, workspace scope binding).
-- **Main-driven access fence**: Main pushes monotonic `(accountEpoch, workspaceEpoch)` invalidation commands to `app-server-bridge` on sign-out, account switch, member removal, or device revocation. `app-server-bridge` synchronously increments its fence generation, closes/drops affected subscriptions, and discards any in-flight replies from `lody-app-server` before they reach `port2.postMessage`.
+- **Main-driven access fence**: Main pushes monotonic `(accountEpoch, workspaceEpoch)` invalidation commands to `app-server-bridge` on sign-out and account switch, and when Main detaches or wipes an encrypted workspace that it has open (this includes member removal and device revocation). `app-server-bridge` synchronously adopts the newer epochs, drops every window's document and event subscriptions, and discards in-flight replies from `lody-app-server` that carry an older epoch before they reach `port2.postMessage`.
 - **Role separation**: `app-server-bridge` connects to `lody-app-server` using `UiClient` (or scoped UI-bridge) privileges — never exposing `DesktopHost` control operations (`daemon/start`, `daemon/stop`, `server/shutdown`, migration/reset) to Renderer ports.
 
 ---

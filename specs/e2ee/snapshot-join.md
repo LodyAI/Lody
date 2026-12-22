@@ -173,7 +173,8 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
        `code` matches `^[a-z0-9_-]{1,64}$` (for example,
        `{ "code": "e2ee_device_revoked" }`).
 
-3. **Client streaming read and verification sequence (aligned with `formats-v1` §7.2):**
+3. **Client streaming read and verification sequence (aligned with `formats-v1` §7.2):** this sequence describes the
+   shared client downloader (`packages/e2ee-client`).
    - **Pre-body header checks:** Before reading any `200` manifest or chunk
      response body, the client MUST reject the response if `Content-Encoding` is
      present and not `identity`, or if `Content-Length` is missing, malformed,
@@ -196,13 +197,16 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
        (`> 7 -> upgrade-required` halt), and require
        `SnapshotManifestV7[1] == expectedStateDigest` and `0 < totalBytes <= B`.
    - **Chunk bounds, pre-request budget check & abort rule:**
-     - Budget `B` applies to **all chunk download attempts combined**: cumulative
-       received chunk bytes MUST NOT exceed **`min(B, totalBytes)`**. Every
-       received chunk byte is charged immediately and **never refunded** on
-       failure or retry.
+     - Budget `B` bounds the snapshot size (`totalBytes <= B`). The chunk bytes
+       received by **all attempts of one download combined** have a separate cap:
+       **`min(3 * B, max(3 * totalBytes, 4 MiB))`**. Every received chunk byte is
+       charged immediately and **never refunded** on failure or retry. (The
+       approved revision capped them at `min(B, totalBytes)`; the shipped client
+       allows this larger cap so a transient failure can be retried.)
      - For each `chunkIndex = 0 .. totalChunks - 1` (resumably), **before
        sending the HTTP request**, compare the remaining cumulative chunk budget
-       against the next chunk's expected byte length (`2,097,152` for
+       (the cap above minus the bytes already charged) against the next chunk's
+       expected byte length (`2,097,152` for
        `chunkIndex < totalChunks - 1`; `totalBytes - (totalChunks - 1) * 2,097,152`
        for the last chunk); if the remaining budget is smaller than the expected
        chunk length, **do not send the request** and fail closed.
@@ -266,10 +270,10 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
     retains its independent read permission (a lingering account session on a
     stolen device is an account-session revocation concern, outside the E2EE
     ledger).
-  - *Normative client rule (Phase 5):* Once a client's device credential receives
+  - *Normative client rule:* Once a client's device credential receives
     `e2ee_device_revoked`, the client MUST **NOT** fall back to the account
-    session to re-read the ledger (explicitly changing existing `network.ts:526`
-    fallback behavior; implemented in Phase 5).
+    session to re-read the ledger. The shared client implements this: it reports
+    the refusal and does not retry the read without the device credential.
   - *Two-step authentication (the ledger does not store `credentialHash`):*
     1. **Hosted credential binding:** Authenticate the presented credential
        against the hosted backend's device-credential binding record for
@@ -281,7 +285,7 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
        `kind = 1`, `replaces != null`) — and read its verified `kind` and
        invalidation position. (`R` denial on snapshot endpoints is enforced
        strictly from this verified `kind == 2`.)
-  - *Unified readable range & post-revocation read cutoff (enforced on both new and legacy `history` endpoints, including `cursor`, `after`, `fromIndex`, and batch reads; backend work in Phase 5A):*
+  - *Unified readable range & post-revocation read cutoff (enforced on both new and legacy `history` endpoints, including `cursor`, `after`, `fromIndex`, and batch reads):*
     - **`history` (unified upper bound):** For every request, first compute the
       caller's **readable upper bound** as the **earlier** of (a) the ledger head
       pinned for this paging round (`checkpoint`) and (b) the revocation cutoff

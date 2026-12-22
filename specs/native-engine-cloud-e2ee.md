@@ -49,7 +49,8 @@ formats**:
 - length-prefixed update appends, the shared snapshot codec and HEAD/bootstrap
   catch-up;
 - for encrypted workspaces, LSCE v2 with provider headers `[3]`/`[4]`, the
-  loro-repo room AAD wrapper over namespace `lody-e2ee:<genesis>`, and the
+  loro-repo room AAD wrapper over namespace `lody-e2ee:<genesis>` (Roost history
+  streams use the envelope AAD without this wrapper, section 7), and the
   current [content frame v1](e2ee/formats-v1.md#11-content-frames-v1) with
   deviceId signers and ECDSA-P384 signatures.
 
@@ -153,6 +154,12 @@ wrote; the daemon's legacy client then uploads them under the machine's
 signature. Both identities belong to the same member, but the signer of those
 rows becomes the machine.
 
+**Current state (rollout pause).** The automatic write-back above is suspended for
+cloud workspaces, plaintext and encrypted. With the switch off, the daemon opens its
+legacy store directly and does not read the native outbox. Rows held only by the
+engine stay in its local storage: they are neither lost nor uploaded until they are
+recovered separately ([design document](../.agents/docs/native-workspace-meta.md)).
+
 **Turning native on.** A legacy store can hold writes its remote never
 confirmed (written offline, or refused). They are not lost or hidden when the
 engine takes over. Each process replays its own: the daemon queues them under its
@@ -187,6 +194,8 @@ reversible.
   starts keep it; until it first receives one, the environment variables decide.
   A running engine applies it on the next start and asks the user to restart.
   Local builds make no product-cloud request and have no remote switch.
+  Current state: no shipped client reads this flag. The desktop resolves the switch
+  from the environment variables alone, so "disabled" has no effect today.
 - _Diagnostics._ The machine bug report gains a native engine section: the switch
   and its source; the engine version and connection state; host launches,
   takeovers, disconnects, reconnects, stalls, migration and write-back failures, with
@@ -229,16 +238,21 @@ material when its state changes.
 for its machine identity. A renderer never installs anything and never
 receives key material.
 
-**Notifications.** Each trigger has one owner, and each owner pushes one thing:
+**Notifications.** Each trigger has one owner. For every trigger except the last
+three rows below, the owner runs the same idempotent full sync
+(`EngineKeyringSync.sync`). The table names the change that matters for that
+trigger:
 
 | Trigger | Who pushes | What the engine receives |
 | ------- | ---------- | ------------------------ |
 | Content-open admission, with a usable key in core | main or daemon | full install |
 | New epoch committed and installed in core | the same | install that epoch, then move the seal epoch to it |
 | Ledger advances or a new device is admitted | the same | admit the new public keys |
-| This device loses write permission (Guest, role change, exhausted 15-minute epoch budget) | the same | hold sealing and snapshot upload for its writer; admission and older epochs stay |
-| This device's member is removed or the device is revoked | the same | clear the keyring, remove the remote, drop the namespace |
+| This device loses write permission (Guest, role change, exhausted 15-minute epoch budget) | the same | hold sealing for its writer and turn the namespace's snapshot upload policy off; admission and older epochs stay |
 | The host restarts, reconnects or hands off to a new build | the same, on reconnect | full reinstall (the keyring never persists) |
+| The workspace needs a newer app version | the same | hold receiving and sealing for its writer; keep the keys |
+| This device's member is removed | the same | remove the remote, drop the namespace; the drop also clears the keyring |
+| This device is revoked while its member stays | the same | hold sealing and remove this writer's signer; remove the remote and drop the namespace only when no other identity of this installation is current (owner decision, 2026-11-22) |
 
 A revoked or removed member's public key stays admitted, so their historical
 frames stay readable as core requires. Rows written before keys arrive wait in
@@ -248,8 +262,10 @@ frames stay readable as core requires. Rows written before keys arrive wait in
 
 - **Write only.** No engine request returns key material. The engine exposes
   content sealing and opening, never a general signing call.
-- **Same-user access only.** The socket and `engine.json` are mode 0600 in the
-  user's data directory.
+- **Same-user access only.** On macOS and Linux the socket and `engine.json` are
+  mode 0600 in the user's data directory. When that path is too long for a socket,
+  the socket is in a private mode-0700 directory under `/tmp`. Windows uses a named
+  pipe.
 - **One channel.** Keys travel only from main or the daemon to the engine, in
   binary frames. They never pass through a renderer, disk, JSON or logs.
 - **Writer-bound connections (K1).** Only the connection that installed a
@@ -258,26 +274,26 @@ frames stay readable as core requires. Rows written before keys arrive wait in
 
 **Accepted cost.** The host is a third process holding keys and device signing
 keys in memory. The owner accepts this because the data process is trusted and managed
-by Lody. Its one mitigation is that the host process disables core dumps and
-attaches no crash reporter.
+by Lody. Its one mitigation is that the host process attaches no crash reporter
+and, on macOS and Linux, disables core dumps. The core dump part does not cover
+Windows yet.
 
-**Removal and cleanup.** On credential-confirmed member removal or revocation
-of this device, Lody:
+**Removal and cleanup.** On credential-confirmed member removal, or on revocation
+of this device when no other identity of this installation is current, Lody:
 
-1. writes a durable *pending wipe* marker beside the workspace's identity
-   records;
-2. clears the keyring;
-3. removes the remote;
-4. drops the namespace (E1).
+1. writes a durable *pending wipe* marker (`pending-wipes/` in the engine data
+   directory);
+2. removes the remote;
+3. drops the namespace (E1), which also clears its keyring.
 
 A successful `dropNamespace` reply is the confirmation, and only that reply
 clears the marker.
 
 If the host is down at that moment, there are no keys to clear, because the
-keyring never persists. On the next connect, Lody finishes steps 2 to 4 before
-any other request for that namespace. While the marker exists, content-open
-admission refuses the namespace. A failed wipe is reported and retried; it
-blocks nothing else.
+keyring never persists. On the next connect, Lody finishes steps 2 and 3 before
+any other request for that namespace. While the marker exists, opening the
+namespace finishes the wipe first and fails if the drop fails. A failed wipe is
+retried on the next connection; it blocks nothing else.
 
 **Unchanged rules.**
 

@@ -8,9 +8,11 @@ Translation: current
 
 ## 主进程拥有者
 
-Electron 主进程在组合时显式创建 core 保护能力。随机 256 位 KEK 由真实异步 safeStorage 加密，保存为私有文件，不复用现有账号 cookie 字符串路径。本模块不注册启动调用、IPC 或启用产品 E2EE；Web／移动／CLI 保管仍不可用。
+Electron 主进程在组合时显式创建 core 保护能力。随机 256 位 KEK 由真实异步 safeStorage 加密，保存为私有文件，不复用现有账号 cookie 字符串路径。本模块自身不注册启动调用、IPC 或产品开关；加密工作区首次需要时，由桌面账号运行时打开它。Web 和移动端有各自的[客户端保管](client-custody.zh.md)。CLI 机器把 KEK 存在只有本用户可读的文件里，不用系统钥匙串。
 
 safeStorage 不可用时拒绝；Linux basic_text、未知或不可用钥匙串后端均拒绝，绝不落明文备用文件。设备私钥材料、已安装 epoch 载荷和换代候选载荷用 XChaCha20-Poly1305 与每次安全随机的 24 字节 nonce 加密。设备私钥材料是 32 字节签名种子（控制密钥 ML-DSA-65 加 ECDSA-P384，以及 ECDSA-P384 设备签名密钥，都从它派生）、X-Wing 种子和 Ed25519 传输密钥；受保护的设备密封体从 80 字节变为 112 字节（[提案 §2](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#2-设备密钥)）。和所有客户端一样，密钥派生和 ML-DSA-65 在 core 的 WebAssembly 模块里执行，JavaScript 从不对私钥标量做运算。P-384 签名使用不可导出的 WebCrypto 密钥，唯一例外是[原生引擎](../native-engine-cloud-e2ee.zh.md)用 core 为它派生的设备 P-384 私钥签内容帧；引擎拿不到签名种子，所以推不出控制密钥。AAD 绑定用途及原有完整 Org／recipient／epoch／commitment；候选另绑定原签名记录，设备绑定 Org、经 deviceId 指纹绑定的全部公钥及 personal／machine 类型。R 秘密不经过设备持久化路径。
+
+一个默认关闭的本地开关可以把桌面 E2EE 保管交给 Rust app-server。这时主进程另持一把 256 位主密钥，由 safeStorage 保护，Linux 后端规则相同，并用它以 AES-256-GCM 包装 app-server 的密钥。下文的文件、重新包裹和日志规则描述默认的主进程保管，不描述这条路径。
 
 ## 持久化与清理
 

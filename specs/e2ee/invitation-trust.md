@@ -5,6 +5,8 @@ Translation: current
 
 > **GA scope note (2026-11-24):** Unattended automatic email admission is disabled for GA (both email and link invitations enter the pending approval list and require explicit Owner/Admin approval). Persistent "unverified" email badges and 128-bit fragment-secret self-delivered link auto-admission are deferred Post-GA and do not change ledger v1 format.
 
+> **Current state:** Part of section 2 is implemented. A generated link carries the fragment secret, the invitee's request carries the authentication code, and the pending-request list of the device that generated the link shows whether the code verifies. On that device, the TypeScript interface and the Rust client refuse a request whose code is missing or wrong. Every request still needs explicit approval. The persistent "unverified" marks in sections 1–3, automatic admission of single-recipient links and the recording of comparisons are not implemented.
+
 [中文](invitation-trust.zh.md)
 
 ## Scenario
@@ -76,10 +78,12 @@ The owner agreed to the following directions in the review conversation on 2026-
 ## Evidence
 
 - The server sends the email and assembles the genesis: the private backend's invitation email logic (not citable from this repository); on the public side `packages/components/src/lib/e2ee-member-offer.ts` reads those fields from the link fragment.
-- Links are generated on the administrator device: `memberInvitationUrl(offer)` in `packages/components/src/components/settings/e2ee-team-settings.tsx`.
+- Links are generated on the administrator device: `memberInvitationUrl(offer, linkSecret)` in `packages/components/src/components/settings/e2ee-team-settings.tsx`.
 - Links carry the genesis hash and the checkpoint pin that anchors the join, not the genesis record (`publicMemberOffer` in `packages/components/src/lib/e2ee-member-offer.ts`; [proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)).
-- Invitation signature check before automatic admission: `verifyAutomaticMemberAdmission` in `packages/e2ee-client/src/member.ts` ([#2549](https://github.com/LodyAI/Lody/pull/2549)); it checks the endorsing device's control signature.
+- Invitation signature check before automatic admission: `verifyAutomaticMemberAdmission` in `packages/e2ee-client/src/member.ts` ([#2549](https://github.com/LodyAI/Lody/pull/2549)); it checks the endorsing device's control signature. No product code calls it now, because automatic admission is off.
 - Account-wide pairing already uses the same "secret never sent to the server" approach: [whitepaper §3](whitepaper.md).
 - The security code interface exists; recording verification by position is not yet wired in: [whitepaper §5.2](whitepaper.md).
 
-These are conclusions from reading code and documents; no tests were run. The exact construction of the authentication code is settled in format review before implementation.
+- Link secret and authentication code: `generateMemberLinkSecret`, `computeMemberJoinRequestMac` and `verifyMemberJoinRequestMac` in `packages/e2ee-client/src/member.ts`. The code is HMAC-SHA256 over the workspace, the genesis hash, the token digest and the digest of the key package.
+
+These are conclusions from reading code and documents; no tests were run.

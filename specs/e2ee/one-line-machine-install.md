@@ -25,7 +25,8 @@ This Spec defines the encrypted equivalent. It follows the owner-approved direct
 managed background service; as today, the device that generated the command approves
 it and delivers the workspace key. A command that joins without any approval is out of scope.
 The owner's answers to the review questions (2026-12-11) are folded in below and
-listed under [Owner decisions](#owner-decisions).
+listed under [Owner decisions](#owner-decisions). Parts of this draft are not implemented
+yet or differ in code; [Delivery](#delivery) lists them.
 
 ## What changes vs. today
 
@@ -55,7 +56,7 @@ changes is how the server is installed and run, and what people see.
    `expiresAt` becomes 30 minutes after creation, up from 10.
 2. **The installer gains one flag.** `install.sh --e2ee-offer '<payload>'`
    (PowerShell `-E2eeOffer`) installs the fixed service entry without account sign-in,
-   then runs that entry's `machine pair --offer`. The flag excludes `--auth` and
+   then pairs with the same code as `machine pair --offer`. The flag excludes `--auth` and
    `--no-start`.
 3. **Approval, not key arrival, starts the service.** Once the machine sees its own
    admission, it records the paired workspace and registers login/boot autostart.
@@ -100,15 +101,17 @@ sequenceDiagram
 The command contains no workspace key, device key or account credential. Its lifetime
 is the offer's signed `expiresAt`: 30 minutes, enough for a slow download and install,
 and the same as the ordinary one-time token. The server enforces the same expiry. The
-command is single use: the first machine to claim the session reserves it. Any other
-machine then gets `e2ee_pairing_claimed_by_another_machine`, and an expired or cancelled
-session ends with a terminal receipt. Machine keys are generated on the server and
+command is single use: at most one machine can be admitted with it. If a second machine
+claims the session with different material before the approval, the session ends in
+conflict: neither machine is admitted, both report
+`e2ee_pairing_claimed_by_another_machine`, and the person creates a new command. An
+expired or cancelled session ends with a terminal receipt. Machine keys are generated on the server and
 never leave its custody.
 
 ## Installer behaviour
 
 - The installer refuses `--e2ee-offer` combined with `--auth` or `--no-start`. It
-  validates and passes the payload only to the installed entry's `machine pair`.
+  validates the payload and passes it only to the capsule's `daemon install`, which pairs.
 - It never writes the payload to a URL, a service definition, a log or the
   `daemon-service.json` mode record. The record holds only `account/workspace`
   references.
@@ -237,15 +240,15 @@ credential and activation marker, so the crypto side is per workspace.
 
 ## Threat model
 
-| Threat                                                                                                             | What stops it                                                                                                                                                                                     | What remains                                                                                                                                                                   |
-| ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Leaked command (shell history, screenshot, CI log)                                                                 | Single use, a signed 30-minute lifetime, explicit approval, and location, hostname and OS display. If the attacker claims first, the real server fails visibly with "claimed by another machine". | A person who approves a machine without looking admits it. The MAC cannot help here, because a leak gives the attacker the secret too. The longer lifetime widens this window. |
-| Same-host users reading process arguments during installation                                                      | Installation is short-lived and the payload is single use.                                                                                                                                        | `sh -s -- --e2ee-offer` arguments are visible in the process list while it runs. This is the same exposure `--auth` has today.                                                 |
-| Phishing toward the approver ("send me the command and I'll set the server up")                                    | Approval needs the generating session and a click; the warning text; location, hostname and OS display.                                                                                           | Social engineering of a willing approver. Spoofed hostnames are possible, which is why they are labelled unverified.                                                           |
-| Phishing toward the server owner (an attacker's one-liner pairs the victim's server into the attacker's workspace) | Required: before claiming, the terminal names the account and workspace the server will join. The service runs as the invoking OS user.                                                           | Running a stranger's `curl \| sh` already grants code execution. Pairing adds persistent agent execution for the attacker, so the terminal output must be unambiguous.         |
-| Malicious or compromised service substituting a machine                                                            | The offer is device-signed, the claim is MAC-verified with a secret the service never sees, both sides compute the summary independently, and admission is a signed ledger record.                | Availability, and the unverified display fields: the service can refuse, delay, or alter the hostname, OS or location.                                                         |
-| Replay of an old command or claim                                                                                  | `pairingSessionId` is reserved once, `expiresAt` is signed and enforced, terminal receipts retire sessions, admission is idempotent, and reused keys are rejected (formats-v1 §3.3).              | None known beyond the leak window.                                                                                                                                             |
-| Cloned VM images                                                                                                   | A command baked into an image or cloud-init pairs at most one instance; the others fail visibly.                                                                                                  | Cloning an already paired disk duplicates its identity and credential. Detecting that is a non-goal; re-pair each clone and revoke the shared identity.                        |
+| Threat                                                                                                             | What stops it                                                                                                                                                                                                  | What remains                                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Leaked command (shell history, screenshot, CI log)                                                                 | Single use, a signed 30-minute lifetime, explicit approval, and the location display. If the attacker and the real server both claim before the approval, the session ends in conflict and nobody is admitted. | A person who approves a machine without looking admits it. The MAC cannot help here, because a leak gives the attacker the secret too. The longer lifetime widens this window. |
+| Same-host users reading process arguments during installation                                                      | Installation is short-lived and the payload is single use.                                                                                                                                                     | `sh -s -- --e2ee-offer` arguments are visible in the process list while it runs. This is the same exposure `--auth` has today.                                                 |
+| Phishing toward the approver ("send me the command and I'll set the server up")                                    | Approval needs the generating session and a click; the page shows the location.                                                                                                                                | Social engineering of a willing approver. Spoofed hostnames are possible, which is why they are labelled unverified.                                                           |
+| Phishing toward the server owner (an attacker's one-liner pairs the victim's server into the attacker's workspace) | Required: before claiming, the terminal names the account and workspace the server will join. The service runs as the invoking OS user.                                                                        | Running a stranger's `curl \| sh` already grants code execution. Pairing adds persistent agent execution for the attacker, so the terminal output must be unambiguous.         |
+| Malicious or compromised service substituting a machine                                                            | The offer is device-signed, the claim is MAC-verified with a secret the service never sees, both sides compute the summary independently, and admission is a signed ledger record.                             | Availability, and the unverified display fields: the service can refuse, delay, or alter the hostname, OS or location.                                                         |
+| Replay of an old command or claim                                                                                  | `pairingSessionId` is reserved once, `expiresAt` is signed and enforced, terminal receipts retire sessions, admission is idempotent, and reused keys are rejected (formats-v1 §3.3).                           | None known beyond the leak window.                                                                                                                                             |
+| Cloned VM images                                                                                                   | A command baked into an image or cloud-init pairs at most one instance; if several claim before the approval, none is admitted.                                                                                | Cloning an already paired disk duplicates its identity and credential. Detecting that is a non-goal; re-pair each clone and revoke the shared identity.                        |
 
 ## Composition with existing contracts
 
@@ -339,6 +342,18 @@ Non-normative order:
 4. Hostname, OS and region in the claim and approval UI.
 5. Several paired workspaces per daemon.
 
+Current state of the code:
+
+- Steps 1 to 3 are implemented.
+- Step 4 is partial. The relay supports region, hostname and OS, and the terminal shows
+  the region. The approval page shows the machine ID, city and country, how the machine
+  protects its keys, the summary and the time left. The rest of
+  [What the approval shows](#what-the-approval-shows) is planned.
+- Step 5 is not implemented. Pairing replaces the recorded workspace instead of adding to
+  the list, and the daemon refuses to start with more than one.
+- Decision 13 is partial. The terminal looks up the account and workspace names and shows
+  them with the pairing summary, or shows the workspace ID when it has no name.
+
 ## Evidence
 
 - **Intended behaviour.** This draft.
@@ -350,14 +365,13 @@ Non-normative order:
     `packages/shared/src/e2ee-remote-pairing.ts`, introduced in #3986, including the
     status `location` fields (country and city);
   - CLI claim, the 30-second foreground key wait (`FOREGROUND_KEY_WAIT_MS`) and the
-    account and workspace shown before claiming: `apps/cli/src/lib/e2ee/remote-pairing.ts`;
-    the managed service start after pairing: `apps/cli/src/commands/machine-pair.ts`;
+    account and workspace lookup before claiming: `apps/cli/src/lib/e2ee/remote-pairing.ts`;
+    showing them, and the managed service start after pairing:
+    `apps/cli/src/commands/machine-pair.ts`;
   - single-workspace machine port and Fleet scope: `createCloudE2eeMachinePort` in
     `apps/cli/src/lib/cloud-cli-port.ts`, `e2eeMachineScope` in
     `apps/cli/src/lib/lody-fleet.ts` and `apps/cli/src/lib/remote-bridge.ts`;
   - installer flags: `apps/cli/install.sh` and `apps/cli/install.ps1`;
   - ordinary command builder: `packages/components/src/lib/daemon-installation.ts`.
-- **Recorded gap.** formats-v1 §16.1 does not yet describe `claimSecret` or the
-  claim MAC, although both ship.
 - **Executed validation.** None for the one-line flow. Its managed-service step and
   list-shaped record are tested in #4191.

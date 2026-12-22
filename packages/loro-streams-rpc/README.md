@@ -23,8 +23,8 @@ Streams requires a verified target, a session grant and a device signature that
 also binds the reply stream. The owner-session content key alone cannot
 authenticate a caller. The public daemon leaves the ordinary adapter off
 without a trusted grant verifier. Encrypted saves require both Files and Save
-on the encrypted plane. The owner signs each operation, including status, and
-the daemon journals each original. Before delivering a reply, including a cached
+on the encrypted plane, which only the Rust daemon serves. The owner signs each
+operation, including status, and the daemon journals each original. Before delivering a reply, including a cached
 save result, the daemon checks the workspace and signer again. A lost commit
 reply is reconciled by save ID on that same plane.
 
@@ -63,7 +63,7 @@ write grant. A read grant cannot authorize a save.
 Session participants can open the outer envelope. Encrypt the complete save
 parameters with AES-256-GCM before signing. Derive the request key via
 HMAC-SHA256 keyed by the machine reply key over UTF-8
-`lody.rpc.machine.save.v1\\0<requestId>` (a NUL separator). Use a random
+`lody.rpc.machine.save.v1\0<requestId>` (a NUL separator). Use a random
 12-byte nonce and UTF-8 `code-collab/v3-save` as associated data. Sign the
 intent digest of `{sessionId, nonce, ciphertext}` with unpadded base64url
 bytes and a trailing 16-byte tag. Authenticate replies as for reads.
@@ -88,12 +88,16 @@ authorization, original lookup and interaction binding.
 `./e2ee-client` owns portable crypto and the complete-response assembler over an
 effectful immutable `E2eeRpcStore`; `./e2ee-native` supplies the existing SQLite
 adapter. The fixed DTOs, closed method list and wire bytes are shared;
-`./e2ee-streams` owns bounded shared readers and request correlation. The browser
+`./e2ee-streams` owns bounded shared readers and request correlation. Product UI
 uses narrow host preparation/response methods and never receives signing keys.
 Preparation and ACK verification compare the parsed DTO's JSON wire representation,
 so omitted optional fields reuse the saved original without changing its ID/frame.
-An 800 ms acceleration deadline falls back to the encrypted history/Meta path.
-Both paths use the same user turn and original frame; the CLI's existing
+The exception is a saved original whose epoch the current ledger no longer accepts
+(`epoch-mismatch`): preparation seals it again at the current epoch and replaces it.
+A dispatch then gets a new request ID; a feature request keeps its ID.
+A sender with an Iroh route tries it for at most 800 ms, then sends the same frame
+through Streams and waits up to 2.5 seconds for the receipt. The encrypted
+history/Meta path delivers the same user turn when no receipt arrives. The CLI's existing
 `agent-start:<userTurnId>` journal and current membership authorization decide
 whether execution can start. A progress ACK confirms receipt, not execution.
 
@@ -103,10 +107,11 @@ which covers response-stream setup too) go through `retryTransientGateway`. When
 and `makeEncryptedRpcListener` pass WS `autoCreate` (`application/json`, 86400s TTL) and
 skip the upfront HTTP `PUT ensureJsonStream` (falling back to `ensureJsonStream` on 404),
 and `makeEncryptedStreamsEnvelopeDelivery` likewise skips upfront `ensureJsonStream` and
-recovers on `not_found`/404. It retries an explicit gateway status from
-`@lody/shared/transient-gateway` (502/503/504,
-60 ms then 150 ms) on Effect's clock, inside the caller's receipt deadline; the
-Electron and client-e2ee cloud clients use the same statuses and delays. Other statuses,
+recovers on `not_found`/404. `retryTransientGateway` retries an explicit gateway status from
+`@lody/shared/transient-gateway` (502/503/504) at most three times, after up to
+100, 300 and 800 ms, each shortened by up to half at random. It runs on Effect's clock,
+inside the caller's receipt deadline. The client-e2ee cloud client uses the same statuses
+and delays; the Electron cloud client uses the same delays without jitter. Other statuses,
 refusals and raw network errors are not retried. A duplicate append is harmless
 because receivers journal the exact original and requesters settle each request id once.
 
@@ -118,6 +123,8 @@ The pure codecs in `src/e2ee-wire.ts` also define nested error and presence
 bodies; those codecs do not enable additional RPC methods or presence transport
 ([body codec decision](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-realtime-body-codecs.md)).
 
+A dispatch original has no deadline: its signed expiry must be `0`, so a machine that
+was offline for days can still start it once.
 Feature RPC signs an 11-minute read deadline or a 25-minute write deadline: the
 usual 1/15-minute TTL plus 10 minutes for a slow sender. Admission allows another
 10 minutes above that TTL for a fast sender. Thus relative clock offsets up to
@@ -191,11 +198,15 @@ room boundaries and acceptance limits are recorded in the
 
 `ios-simulator/control` and `android-emulator/control` use this channel as owner-membership writes requiring `e2eeRemoteControl`; agent-control remains local-only. The receiver selects the remote viewer transport under live authority, and replies retain the platform schema and Session binding. Media keeps the existing private viewer transport and its security limits.
 
-`session-read` methods (`session/live-status`, `code-collab/open-diff-manifest`, and
-`code-collab/read-blob`) also permit requests to another member's machine, including
+`session-read` methods (`session/live-status`, `code-collab/open-diff-manifest`,
+`code-collab/read-blob`, `code-collab/v3-diff` and `code-collab/v3-diff-read`) also
+permit requests to another member's machine, including
 from Guests with a current read grant. Preparation, retained-request reuse and
 response verification keep the same target signer. Streams and Iroh receivers share
-the actual-session authorization check; other feature methods retain the same-member
+the actual-session authorization check. Session and project methods in
+`E2EE_RPC_POLICIES`, and plugin calls other than `plugin/control` and machine-scoped
+ones, may also target another member's machine, but never from a Guest; the receiver
+checks that machine's sharing policy. Every other feature method keeps the same-member
 machine restriction. Encrypted Roost history syncs directly over `lody-ec` Streams
 rather than feature RPC.
 

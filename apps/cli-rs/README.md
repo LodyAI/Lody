@@ -67,8 +67,9 @@ If the outcome is unknown, preserve the draft.
 
 An active encrypted RPC worker advertises Browse, Files, DiffList and Diff
 in encrypted machine metadata. These hints select a protocol. The host verifies the signed
-request, current device and grants on every call. Browse and Files require machine
-owner access. Session read access covers retained turn diffs and current diffs on
+request, current device and grants on every call. Browse and Files are reserved for
+the machine owner; that guarantee does not cover this daemon yet, and the rule remains its
+requirement. Session read access covers retained turn diffs and current diffs on
 session-exclusive roots. Shared roots also require machine read access for
 current diffs. Each request and reply fits one frame, including the hex-encoded
 JSON envelope within 256 KiB. A continuation rechecks the caller, root and
@@ -206,11 +207,13 @@ With `method: "file"`, save the returned `recoveryFileB64` as decoded, canonical
 the same vault. Password-only setup uses `method: "password"`.
 
 For `vaultRestore`, supply the workspace ID and either `fileBase64` or
-`password`. The runtime verifies the package against the signed ledger and
+`password`; without either, the host asks for the vault's passkey. The runtime verifies the package against the signed ledger and
 retrieves R's epoch envelope. R signs a fresh personal device admission.
-`vaultReplace` rotates R for one unlocked workspace within the same vault.
-It keeps the file and password valid. Whole-account vault replacement is
-separate and remains unavailable through this RPC.
+`vaultReplace` with a workspace ID and the current file or password rotates R for
+that unlocked workspace within the same vault. It keeps the file and password valid.
+`vaultReplace` with `method`, `newPassword` or `compromised`, or without a workspace
+ID, replaces the whole account vault. `vaultContinueReplacement` resumes an
+interrupted whole-vault replacement and `vaultAbandonReplacement` drops it.
 
 The Convex append uses `signerCredential` for R and `credentialHash` for the
 new device. Mailbox fetch uses `credential`. The self-host server keeps a

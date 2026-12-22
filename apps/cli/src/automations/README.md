@@ -299,8 +299,8 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   wait for a post-block PR observation before dispatch. Turning it off cancels a request that
   has not reached the Session queue, since a disabled rule's receipt would stay
   `blocked` and keep the group from settling. The daemon never mutates GitHub;
-  the agent merges with `gh`. Encrypted workspaces refuse it because no PR poller runs
-  there.
+  the agent merges with `gh`. The session UI does not offer it in encrypted workspaces yet,
+  although the daemon accepts the setting there and its local PR poller supplies the observations.
 - **Idle compact:** context occupancy must reach the configured threshold. The same
   idle turn must still be current. The provider preview gates preparation. Before
   sending, the CLI checks the live native Session's commands, waiting up to two

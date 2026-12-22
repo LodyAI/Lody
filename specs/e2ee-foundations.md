@@ -6,6 +6,7 @@ Translation: current
 
 Also pending: the pre-freeze X-Wing HPKE / genesis 7-tuple / Snapshot v6 revision
 ([decision note](../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)).
+Its genesis tuple and Snapshot v6 have since been replaced by the v1 layouts linked above.
 Approval: 2026-11-24, owner Zixuan Chen (zxch3n) approved this specification and the
 inline machine-sharing, derived-work, automatic current-workspace pairing, and instant QR join
 increments; [approval record](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval).
@@ -48,8 +49,9 @@ immediately after the signer field; their overhead is 175 + 2 + offset bytes. Ex
 bytes are fixed by the independent vectors; the earlier v0 format (32-byte Ed25519
 key, 64-byte signature, 143 bytes overhead) is recorded in the
 [appendix](#content-frame-and-api-details). The complete header binds signature and AAD. Document context binds genesis and resource; purpose and
-optional external binding participate in authentication. The four document
-update/snapshot purposes share key-derivation context, not authentication bytes.
+optional external binding participate in authentication. The five document purposes
+(Loro and Flock updates and snapshots, and Roost updates) share key-derivation context,
+not authentication bytes.
 
 Byte wrappers copy public material. Canonical CBOR rejects alternate encodings,
 trailing input and unsupported types, with size/depth/array limits.
@@ -70,14 +72,16 @@ invalid signatures, noncanonical or mixed-torsion points, identity A and R and
 S >= L, in both pure and native verification) has left E2EE paths, because nothing
 verifies Ed25519 E2EE signatures.
 
-Signature validity is only one prerequisite. The foundation primitives (`@lody/e2ee-core/protocol`) do not verify current
+Signature validity is only one prerequisite. The signature and AEAD primitives of
+`@lody/e2ee-core/protocol` do not by themselves verify current
 membership, freshness, write permission, snapshot history or server admission.
 The separate AEAD primitive derives a scoped content key with HKDF-SHA-256 and
 validates XChaCha20-Poly1305 tags using caller-supplied context/header and binding.
 New encryption requires a secure random 24-byte nonce. Tag validity alone does
-not establish author identity or authority. It does not expose a signer, private-key export, platform storage,
-transport or production feature switch. Platform custody and full content opening
-remain separate work. Spec approval is not product or all-platform acceptance.
+not establish author identity or authority. The AEAD primitive exposes no signer, private-key export, platform storage,
+transport or production feature switch. The same entry separately exports the device signer
+(`makeDeviceKeySigner`) and full content sealing and opening (`sealDocument`, `openDocument`);
+platform custody sits behind its own ports ([client custody](e2ee/client-custody.md)). Spec approval is not product or all-platform acceptance.
 
 The separate HPKE epoch primitive uses fixed Base X-Wing (`0x647A`, ML-KEM-768 + X25519) /
 HKDF-SHA-256 / ChaCha20-Poly1305, info `lody-e2ee/hpke-epoch/v2\0` and the canonical four-field
@@ -94,16 +98,20 @@ required; async native completion precedes temporary-buffer cleanup and cancella
 completion. Outer signatures, current eligibility and epoch commitments remain
 mandatory caller responsibilities; HPKE validity does not establish sender identity.
 
-Private-key operations run only in WebAssembly (X-Wing, ML-DSA-65, P-384 key derivation
+In the TypeScript hosts, private-key operations run only in WebAssembly (X-Wing, ML-DSA-65, P-384 key derivation
 and transport public-key derivation) or in WebCrypto (P-384 signing with non-extractable
-keys), with no pure-JavaScript fallback: a client without WebAssembly, such as iOS in
-Lockdown Mode, fails closed with guidance until the planned native iOS module. Native
+keys), with no pure-JavaScript fallback: a client without WebAssembly, such as a WebView on iOS in
+Lockdown Mode, fails closed with guidance. In those hosts native
 code is the exception in two places: iroh holds the transport key, and the
 [native engine](native-engine-cloud-e2ee.md) on desktops and machines signs content
 frames with the device P-384 key that core derives for it. The engine never receives
 the signature seed, so it cannot derive the control key or produce a control signature.
-Verification with public data alone may use an established JavaScript library where
-WebAssembly is unavailable, for example in hosted backend isolates
+The Rust clients (`apps/cli-rs`: the optional Rust daemon, the native iOS app's core and the
+Android app's optional Rust runtime) are separate implementations: they hold all of the
+device's private keys and make every signature, including control signatures, in native code.
+P-384 verification with public data alone may use an established JavaScript library or
+`node:crypto`. ML-DSA-65 verification, and so every control signature check, needs
+WebAssembly on TypeScript hosts; hosted isolates load a precompiled module
 ([proposal §13](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#13-runtime)).
 
 ## Realtime RPC and presence (M5 review draft)
@@ -155,7 +163,9 @@ unused pad bits and any spelling that fails exact decode/re-encode equality;
 also validate the decoded 1..256-byte strict UTF-8 ledger identity. Thus every
 valid ledger ID has exactly one lossless resource spelling, including IDs longer
 than 128 bytes or containing non-ASCII characters. A decoded name alone grants
-no machine authority. This resource codec is absent from PR-25's body codec.
+no machine authority. This resource codec is absent from PR-25's body codec; it is
+implemented separately in
+[`e2ee-resource.ts`](../packages/loro-streams-rpc/src/e2ee-resource.ts).
 
 ### MVP presence: minimal plaintext (owner approved 2026-10-28)
 
@@ -182,6 +192,13 @@ optional enum fields: `activity` = `image_generation`, `phase` = `finalizing`,
 and `stage` = `git-clone` / `managed-runtime` / `acp` / `resuming`, where valid
 for that status type. IDs must remain actual existing identifiers, not labels
 or text carriers; `since` and `updatedAt` are validated timestamps.
+
+**The current code allows two more items.** `MinimalLodyPresenceStateSchema` in
+[shared presence](../packages/shared/src/presence.ts) also passes an optional `o` on
+`session` (whole seconds since the daemon last saw visible output, a nonnegative integer) and a
+fourth record kind, `desktop-foreground`, with `kind`, `userId`, `instanceId` and
+`updatedAt`. Both were added after the approval above; this Spec links no approval for them.
+The schema also accepts only fixed ID formats, so an arbitrary string cannot pass as an ID.
 
 **Strip every unlisted field before it enters the local ephemeral store or any
 local/cloud presence publisher.** In particular, never publish `status.detail`,
@@ -226,7 +243,7 @@ Response kind is exactly 0 progress, 1 final success, or 2 final error. A final
 error's entire payload is `code:text16, detail:bytes32`, **without another version
 byte**. Code is 1..64 ASCII letters, digits, `_` or `-`; payload size is
 `6 + codeBytes + detailBytes` and at most the RPC body bound minus 58 bytes
-(1,048,375 bytes with content v0), leaving the response's 58-byte prefix inside the
+(1,048,343 bytes with content v1; 1,048,375 with the earlier content v0), leaving the response's 58-byte prefix inside the
 RPC body bound. Both response encoding and decoding
 validate this nested error layout. Empty params, success/progress payloads
 and error detail are permitted by the RPC body codec; the method schema applies
@@ -286,8 +303,18 @@ until the owner resolves it, for example by comparing safety codes. Resolutions 
 recorded by workspace, signing device, position and both heads, so a resolved conflict
 never halts the machine again, while inputs carrying it stay refused. Two validly
 signed records with the same parent are not fork evidence, because a writer that loses
-a compare-and-swap leaves one. Exact bytes are fixed with the phase 1 vectors; the
+a compare-and-swap leaves one. Exact bytes are fixed by the
+[independent vectors](../packages/e2ee-core/test/execution-intent-v2-vector.json); the
 other rules above are unchanged.
+
+**Current v2 details.** A fourth kind, permission response, signs the answer to an agent's
+permission request the same way. The two fork outcomes add refusal reasons:
+`e2ee_ledger_fork_conflict` for an input whose claim conflicts, and `e2ee_fork_halted` while
+the machine waits for its owner. One input has no signed row of its own: an Inbox result
+continuation, for which the machine authorizes every source turn through its signed human
+root ([continuations](../.agents/notes/implemented/architecture/2026-10-31-e2ee-shared-member-derivation.md#inbox-result-continuations)).
+The Node CLI implements these claim and fork rules. They do not cover the optional Rust
+daemon yet.
 
 Method params, success/progress and error details remain exact opaque bytes for
 the authorized method codec; JSON methods use their explicit UTF-8 JSON codec,
@@ -322,6 +349,9 @@ Lookup itself needs authentication and read authorization; an ID/digest grants
 no access. A retained outcome may become a fresh response to a separate authorized
 query; that does not re-sign/re-encrypt the original request for retry.
 
+**Known gap:** the current feature receiver does not publish a response, even a retained one,
+once the request's `expiresAt` has passed, and no separate result-query method exists yet.
+
 ### Machine binding and current-only development state
 
 Machine `AdmitDevice` signs the exact machineId and device public keys together;
@@ -329,11 +359,12 @@ machine possession (off-ledger evidence under the 0.21 revision) also covers tha
 machineId. Obtain `machineId → deviceId` and the machine's registered keys, including
 the transport key that iroh dials, only from a genuine locally verified ledger, never
 directory rows, addresses or possession of an epoch key. Keep existing member/account
-and machine ownership/sharing checks. Credential-binding/v1 still binds the pairing
-exchange to its session (a device P-384 signature under a bumped domain version in the
-0.21 revision); it is not the machineId proof.
+and machine ownership/sharing checks. The credential binding still binds the pairing
+exchange to its session (since the 0.21 revision a device P-384 signature under
+`lody-e2ee/device-credential-binding/v2\0`, replacing v1); it is not the machineId proof.
 
-At most one active device binds a machineId in a workspace. Replacement names the
+At most one active device binds a machineId in a workspace, counting active cloud machines
+(ledger tags 14–16, [formats §4.8](e2ee/formats-v1.md)). Replacement names the
 same member's currently active device with that machineId and revokes that device in
 the same signed record. The earlier pre-freeze machine tag4/possession format with inline
 possession signatures added no new operation or capability
@@ -369,18 +400,22 @@ a new root/resource even for the same member/machineId. The old generation remai
 terminal. New sharing requires new explicit owner intent and starts at revision
 1/null parent, without importing old grants, pins or deleted policy history.
 
-Signed current-only policy v3 binds workspace ID, pinned genesis, machineId,
+Signed current-only policy (v4 today; v3 at the approval above) binds workspace ID, pinned genesis, machineId,
 owner membership instance, generation, revision/previous original-frame digest,
 requestId, complete state, personal signer and descriptive issuedAt. A distinct
 business signature/AAD domain and generation-qualified resource use existing
-content-v0 encryption, docEpoch zero; no ledger record or state format changes.
+content encryption (content v1 today), docEpoch zero; no ledger record or state format changes.
+The v4 state also lists read-only conversation grants, each for the whole team or one user;
+they do not depend on the machine switch and never permit execution
+([layout](e2ee/formats-v1.md#182-machine-sharing-policy-frame-v4)).
 Under the 0.21 revision the policy, as a trust root, carries a composite control
 signature instead of a device signature
 ([proposal §5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)):
 the sealed plaintext becomes `[policy, signerKeyBundle, compositeSignature]` in a
 content v1 frame, the frame keeps its outer device signature, which the hosted backend
-checks without decrypting, and the frame limit grows by about 6.8 KB for the bundle
-and signature while the policy's own CBOR limits stay unchanged.
+checks without decrypting, and the plaintext limit grows by 7,168 bytes to 269,312 bytes
+to fit the bundle and signature (269,487 bytes for the whole frame) while the policy's own
+256 KiB CBOR limit stays unchanged.
 Within a generation, server CAS orders immutable originals and checks current
 ledger generation plus full head status/scope/position in the same transaction.
 Old pending requests cannot cross removal, even when numeric positions match.
@@ -416,7 +451,10 @@ On 2026-10-28, the owner confirmed acceptance of trusting the server not to
 continuously withhold newer heads; the MVP adds no signed freshness proof. Restart or
 clock uncertainty requires revalidation; unrelated content/local work stays usable.
 The machine-sharing host performs these reads, caches and execution checks for the CLI;
-product enablement remains separate. See the [proposed sharing decision](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
+product enablement remains separate.
+
+The Node CLI enforces the machine-sharing and execution-freshness rules in this section. These
+guarantees do not cover the optional Rust daemon yet; the rules remain its requirement. See the [proposed sharing decision](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
 
 **Derived work (owner approved 2026-11-24).** On 2026-10-31 the owner chose to restore
 work that a shared member's turn derives through the machine (child Sessions, chat,
@@ -428,7 +466,7 @@ the member's rights ∩ the owner's sharing policy ∩ every reached project. Pe
 decision of 2026-11-10 (approved), no start deadline applies; only the active-turn and
 per-origin bounds do. Member hops inherit the same human-signed root and share
 at most 20 durable starts across restarts. Owner same-machine delegation retains
-and rechecks its root, has no such quota and may steer. Owner cross-machine delegation
+and rechecks its root, has no such quota, may steer and may resume after its driving turn ended. Owner cross-machine delegation
 rechecks the root before sending, then retains the existing machine-signed path
 without local-only provenance. Member cross-machine derivation remains unsupported; a future version would use a user-approved signature
 from the originating member's personal device. See [derived work](../.agents/notes/implemented/architecture/2026-10-31-e2ee-shared-member-derivation.md).
@@ -456,6 +494,7 @@ never wait on network under a global account lock. Restart discards this grant
 and requires online authenticated revalidation before new remote execution.
 Use the greater wall/monotonic elapsed time, as specified in the outage decision;
 suspend or a wall-clock correction alone does not invalidate the live cache.
+The Node CLI implements this window; it does not cover the optional Rust daemon yet.
 Retained verified-history checkpoints, ledger checkpoint records and journal
 timestamps cannot restore execution freshness.
 Offline documents/editing and retained results remain available; expired freshness
@@ -552,6 +591,11 @@ receipt ACK, save the original in the shared journal. Identity is
 original expiry are immutable. Another requester or another original at that
 identity is a conflict, not another execution. Forwarding never renews expiry. The
 actual start is keyed by message ID with its content digest (approved, above).
+The sender has one exception: when the epoch changed and its retained frame no longer opens
+(`epoch-mismatch`), it seals a replacement under the current epoch and stores that as the
+original. A dispatch then gets a new request ID and a newly signed intent for the same
+message ID and content; a feature request keeps its request ID and gets a new deadline. The
+actual-start claim and the receiver's conflict check still prevent a second execution.
 
 The journal retains received, started, completed and uncertain outcomes. Atomically
 claim received **immediately before the first business side effect**; one winner
@@ -573,6 +617,8 @@ Timeouts cannot steal ownership.
 
 **No automatic collection:** expiry or acknowledgement deletes neither originals,
 results, responses nor deduplication evidence, and never makes an ID reusable.
+Confirmed member removal is the exception: it erases that identity's local encrypted state,
+including this journal.
 Later bounded retention needs an approved policy for result consumption, uncertain
 work, durable retired IDs and backup rollback. Until then, exhausted capacity
 rejects new work without evicting evidence. MVP presence follows the separate
@@ -590,27 +636,28 @@ and covered by independent vectors in `packages/e2ee-core/test/`.
 Existing presence fields and 90-second TTL are defined in
 [shared presence](../packages/shared/src/presence.ts) and the
 [channel contract](loro-ephemeral-presence-channel.md). Its general schema still
-allows free-text `status.detail`; the encrypted-workspace publish allowlist is
-an integration requirement, not behavior established by this documentation.
-Resource encoding, authenticated transport/freshness, sender outbox, actual
-execution and durable fallback wiring, result-query authorization, iroh custody,
-installed-platform and latency acceptance are not established by those subsets.
+allows free-text `status.detail`; encrypted workspaces filter through the separate minimal
+schema before publication and on receipt.
+Those pinned subsets do not establish resource encoding, authenticated transport/freshness,
+the sender outbox, actual execution and durable fallback wiring, or iroh custody; these were
+implemented later. Result queries are not implemented, and installed-platform and latency
+acceptance are not established here.
 The complete Spec revision `e4351fda` was approved on 2026-10-28 through the
 owner-authorized coordinator review recorded above. Spec approval does not enable
 product channels or establish runtime acceptance.
 
 ## Format compatibility
 
-**v1 backward-compatibility baseline.** Ledger v1 (its record format, signing and hash domains, the authorization-state digest that checkpoints commit to, and the operation codes in the [permission-ledger Spec](e2ee/permission-ledger.zh.md)) locks its backward-compatibility baseline when a production deployment first enables encrypted workspace creation, because only then can a ledger exist whose existing records must never break. Merging code does not lock it. Until that point the format may still change with owner approval, and the same change regenerates `packages/e2ee-core/test/ledger-v2-vector.json` with its independent generator; development and staging ledgers created earlier may stop verifying. The 0.21 revision is such a pre-freeze change ([proposal §6](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#6-ledger-records)). Record v2, `[body, controlSignature]`, replaces record version 1 and its `sig/v1` and `rec/v1` domains: composite control signatures use `lody-e2ee/sig/v2\0`, the record hash is `SHA-256("lody-e2ee/rec/v2\0" || body)` over the signed body only, and signers are deviceIds. Tags 12 (`revokeDeviceAndPublishEpoch`) and 13 (`checkpoint`, at exactly the positions that are multiples of 129) join the v1 base operation set without a capability declaration, and the authorization-state digest, versioned independently of snapshot transports, freezes with the ledger format. Its vectors come from an independent generator written from the phase 1 layouts, and development and staging encrypted workspaces are recreated. Production creation must not be enabled before a format review confirms that the record shapes, operation codes, signing domains, the state-digest encoding and the open items in permission-ledger §9 (recovery vault encoding, rotation after self-revocation, recovery-device enrollment order) need no change to how existing records encode or verify. Once the production v1 backward-compatibility baseline is locked, `ledger-v2-vector.json` is never regenerated and future evolution proceeds strictly forward.
+**v1 backward-compatibility baseline.** Ledger v1 (its record format, signing and hash domains, the authorization-state digest that checkpoints commit to, and the operation codes in the [permission-ledger Spec](e2ee/permission-ledger.zh.md)) locks its backward-compatibility baseline when a production deployment first enables encrypted workspace creation, because only then can a ledger exist whose existing records must never break. Merging code does not lock it. Until that point the format may still change with owner approval, and the same change regenerates `packages/e2ee-core/test/ledger-v2-vector.json` with its independent generator; development and staging ledgers created earlier may stop verifying. The 0.21 revision is such a pre-freeze change ([proposal §6](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#6-ledger-records)). Record v2, `[body, controlSignature]`, replaces record version 1 and its `sig/v1` and `rec/v1` domains: composite control signatures use `lody-e2ee/sig/v2\0`, the record hash is `SHA-256("lody-e2ee/rec/v2\0" || body)` over the signed body only, and signers are deviceIds. Tags 12 (`revokeDeviceAndPublishEpoch`) and 13 (`checkpoint`, at exactly the positions that are multiples of 129) join the v1 base operation set without a capability declaration, as did tags 14–16 (the cloud-machine registry) later, and the authorization-state digest, versioned independently of snapshot transports, freezes with the ledger format. Its vectors come from an independent generator written from the phase 1 layouts, and development and staging encrypted workspaces are recreated. Production creation must not be enabled before a format review confirms that the record shapes, operation codes, signing domains, the state-digest encoding and the open items in permission-ledger §9 (for example rotation after self-revocation; the recovery vault encoding is now settled in the [recovery vault Spec](e2ee/recovery-vault.md)) need no change to how existing records encode or verify. Once the production v1 backward-compatibility baseline is locked, `ledger-v2-vector.json` is never regenerated and future evolution proceeds strictly forward.
 
 **What stays backward-compatible.** Every record that v1 accepts at a position must stay accepted by every later client, with the same bytes, hashes and resulting ledger state. New behavior, including relaxed or extended permissions, evolves strictly forward and takes effect only through records after a capability declaration or across a ReInit link to a new ledger; it never breaks or changes how an existing v1 record verifies.
 
 Ledger evolution is append-only:
 
-- A new operation becomes valid only after a capability declaration (operation tag 9) earlier in the same ledger. The declaration lists strictly ascending nonzero u32 capability codes, is signed by an Owner or Admin personal device and is monotonic. A client that does not implement a declared capability verifies the preceding records and stops at the declaration with `upgrade-required`; it never reports corruption or skips the record. Writers and hosts refuse a declaration they do not implement and any operation whose capability was not declared earlier.
+- A new operation becomes valid only after a capability declaration (operation tag 9) earlier in the same ledger. The declaration lists strictly ascending nonzero u32 capability codes, is signed by an Owner or Admin personal device and is monotonic. A client that does not implement a declared capability verifies the preceding records and stops at the declaration with `upgrade-required`; it never reports corruption or skips the record. Writers and hosts refuse a declaration they do not implement and any operation whose capability was not declared earlier. Position 1 of every ledger is such a declaration and must include capabilities 1 and 2.
 - Changing the cipher suite or another genesis-level parameter creates a new ledger with a new genesis. The old ledger is never rewritten; it ends with a link record introduced through a capability, as MLS ReInit links a replacement group.
 
-Every other format remains current-only. Content, journal, local-store and snapshot formats have no deployed data: support only the current format for each entrypoint, with no old-format decoders, dual readers, schema upgrades, legacy imports or compatibility facades. Snapshots can always be rebuilt from full v1 history, so a snapshot format change does not break ledger compatibility as long as it reproduces the frozen state digest (snapshot v7 is the first transport under the 0.21 revision); a client that joined from a checkpoint rebuilds local state by replaying from that join anchor instead of from genesis. Unsupported formats fail without application-level rewriting of their schema or committed evidence. SQLite may perform its own transaction rollback recovery and WAL checkpoint while opening or closing a database, including before the application can identify and reject an unsupported version; these native operations may change physical files but must preserve committed logical data and format. This does not permit application migrations or rebuilding an unsupported store. The host execution journal has a narrow operator-recovery exception: rename and retain an unsupported store, report its evidence path, and require explicit local reset before provisioning a fresh journal. Reset never imports or automatically re-executes archived work; current-format request IDs remain fenced across reset. A provably empty interrupted first creation may finish initialization. See the [MVP recovery decision](../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.md). Normal reopening of current stores, verified history within the current ledger and epoch-key history recovery remain required. This scope choice does not select any pending replacement format or approve production activation.
+Every other format remains current-only. Content, journal, local-store and snapshot formats have no deployed data: support only the current format for each entrypoint, with no old-format decoders, dual readers, schema upgrades, legacy imports or compatibility facades. Snapshots can always be rebuilt from full v1 history, so a snapshot format change does not break ledger compatibility as long as it reproduces the frozen state digest (snapshot v7 is the first transport under the 0.21 revision); a client that joined from a checkpoint rebuilds local state by replaying from that join anchor instead of from genesis. Unsupported formats fail without application-level rewriting of their schema or committed evidence. SQLite may perform its own transaction rollback recovery and WAL checkpoint while opening or closing a database, including before the application can identify and reject an unsupported version; these native operations may change physical files but must preserve committed logical data and format. This does not permit application migrations or rebuilding an unsupported store. The host execution journal has a narrow operator-recovery exception: rename and retain an unsupported store, report its evidence path, and require explicit local reset before provisioning a fresh journal. Reset never imports or automatically re-executes archived work; current-format request IDs remain fenced across reset. A provably empty interrupted first creation may finish initialization. The code also widens a few device-local SQLite stores in place when it opens them: the ledger-feed metadata, the ledger pin's halt records, the submission and machine-pairing journals, the checkpoint download store and the execution journal's control store. These steps add or rebuild tables and columns and keep the existing rows; they never convert ledger, content or snapshot bytes. See the [MVP recovery decision](../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.md). Normal reopening of current stores, verified history within the current ledger and epoch-key history recovery remain required. This scope choice does not select any pending replacement format or approve production activation.
 
 ## Machine identity before the ledger freeze
 
@@ -626,13 +673,13 @@ present and the key bundle): the approving device and the hosted backend verify 
 compare it field by field with the record, which stores only its digest. Session IDs remain one-time
 pairing context bound by the separate bindingSignature, never permanent ledger facts.
 
-Only one device may currently bind a machineId within one workspace. Replacing it
+Only one device, counting active cloud machines, may currently bind a machineId within one workspace. Replacing it
 requires the existing same-member personal-device authority and revokes the exact
 old device while admitting the new one in the same record. Historical keys stay
 non-reusable, under the 0.21 revision for every component key of every device ever
 admitted; rotationRequired advises administrators to update keys without blocking
-new seals or workspace use. Snapshot and retained state (version 6 since the X-Wing
-revision) preserve the binding and historical device kind; under the 0.21 revision the
+new seals or workspace use. Snapshot and retained state (version 6 in the X-Wing
+revision, version 7 now) preserve the binding and historical device kind; under the 0.21 revision the
 state digest and snapshot v7 also carry the generation facts that distinguish an atomic
 key replacement from a revocation followed by readmission.
 Old developer machine records require workspace recreation, without a legacy reader
@@ -667,8 +714,8 @@ and a copyable pairing string, both encoding S.
 - per workspace, the genesis, N's possession evidence and credential hash. The
   evidence carries N's key bundle and the membership ID that N takes from the workspace
   list and treats as unconfirmed until its admission verifies, so the row drops the
-  separate public keys; it adds about 5.6 KB per workspace, and the client and hosted
-  request limits rise to match;
+  separate public keys; it takes about 7 KB per workspace (at most 16 KiB), and the client and hosted
+  request limits are 2 MiB for at most 64 workspaces;
 - a lookup ID derived one-way from S;
 - an HMAC over the canonical request, keyed by a key derived from S.
 
@@ -752,6 +799,19 @@ cannot sign for stay pending for another approver.
   person.
 - Ledger details move to an advanced diagnostics view.
 
+**Where the current code differs.**
+
+- The service returns no location yet, so A shows it as unknown.
+- The user's other devices show a new-device notice inside the App, taken from the verified
+  ledger. No account email is sent for an ordinary approval yet.
+- A signs one more time only when the verified ledger shows a different record in the
+  journaled admission's position, so that original can never commit. When N's device is
+  already admitted, A delivers the original admission again instead of signing.
+- The Rust client requests and approves one workspace at a time. The journaling, per-workspace
+  check and terminal-state guarantees above describe the TypeScript clients and do not cover
+  the Rust client yet. It joins by replaying the ledger from genesis, because its hosted
+  adapter does not download checkpoint snapshots yet.
+
 ### Member approvers deliver history instead of a snapshot (approved increment)
 
 **Increment status: approved by the owner by merging [#2203](https://github.com/LodyAI/Lody/pull/2203) (2026-11-02,
@@ -815,6 +875,19 @@ fall back to the per-workspace pairing exchange.
 
 ## Retained verified state (proposed)
 
+**Current state: implemented as version 7**, with the byte layout in
+[formats §8](e2ee/formats-v1.md#8-retained-local-state-v7). The CLI and core's `LedgerFeed` restore
+it on open. The text below is the earlier proposal. The code differs from it as follows:
+
+- `stateDigest` is the canonical authorization-state digest, a tree over the state tables. When
+  the caller supplies it, restore recomputes it from the decoded tables instead of hashing
+  the retained bytes.
+- The envelope also keeps the verified record hashes it holds, the join anchor of a checkpoint
+  join and the original epoch publication records, so a restored view can still stage keys for
+  epochs published before the restore point.
+- A higher version fails with `upgrade-required`, and the client keeps the state and halts
+  instead of rebuilding. A lower version fails with `unknown-version` and is rebuilt.
+
 Full replay costs about 5.4 ms per record on an idle desktop-class host (4,096 records: 22 s); extending a held view by one record costs about 5 ms. Replaying from genesis on every request is therefore not viable for a host or a client. This section proposes a core entry that lets a party resume from **its own** previously verified state. It does not change the ledger v1 record format. See the [proposal note](../.agents/notes/rejected/architecture/2026-10-19-e2ee-retained-ledger-state.md).
 
 - **Export.** `exportVerifiedState(view)` returns the canonical state encoding (the same deterministic encoding that snapshot bodies use, so one state has exactly one byte representation), its genesis, length, head and `stateDigest`. The digest is computed once, at export.
@@ -841,8 +914,10 @@ this contract does not claim OS isolation or reversible erasure of those copies.
 Installation reporting must follow durable save, actual reload/unprotect and
 independent commitment verification. Failure must never claim reported installation.
 Native settlement and temporary cleanup precede cancellation/Scope completion.
-No plaintext fallback or production composition is allowed. Native adapter choice,
-recovery file/wrapping/concurrency and native custody remain separate decisions; publisher availability uses
+No plaintext fallback is allowed. This section itself approves no production composition;
+the hosts now compose protection under the [client](e2ee/client-custody.md) and
+[desktop](e2ee/desktop-custody.md) custody Specs, and recovery storage has its own
+[Spec](e2ee/recovery-vault.md). Publisher availability uses
 [stage-before-CAS](e2ee/publisher-key-recoverability.md). This Spec revision is approved as recorded above; boundary approval
 and executed synthetic tests do not establish native custody acceptance.
 
@@ -860,16 +935,18 @@ independent vectors in `packages/e2ee-core/test/`.
 
 ## Settled content v0 and snapshot continuation
 
-Content v0 with docEpoch=0 is the selected format, replacing the proposed v2;
+Content v0 with docEpoch=0 was the selected format, replacing the proposed v2;
 there is no v2 reader. All four document purposes share one document leaf to
 support future per-document grants; distinct purpose-bound AAD/signatures stop
-cross-purpose substitution. Update wire bytes are unchanged.
+cross-purpose substitution. v0 update wire bytes are unchanged, with 143 bytes of overhead;
+v0 snapshots insert a u16be length and the continuationOffset after the signer key, for
+143 + 2 + offset bytes.
 
 Under the 0.21 revision content v1 replaces content v0 the same way, with no v0 reader
 ([proposal §5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)):
 the header carries the signer's deviceId, the signature is a 96-byte ECDSA-P384 device
 signature, and every content domain moves from `/v0` to `/v1`. docEpoch stays 0, the
-four document purposes still share one leaf, and snapshot frames keep the length and
+document purposes still share one leaf (five since `roost-update` was added), and snapshot frames keep the length and
 continuationOffset after the signer field, bound by signature and AEAD. The rest of this
 section applies unchanged.
 
@@ -891,8 +968,9 @@ is approved as recorded above; approval does not enable product encryption.
 
 The client and operating system are trusted under the whitepaper threat model.
 Current-store creation/open checks application/version and fixed genesis/recipient
-bindings, uses WAL/FULL and transactions, and revalidates stored ledger records on
-open. SQL rows do not establish authority. Operations retain first-original
+bindings, and uses WAL/FULL and transactions. On open, a client restores its own retained
+verified state and verifies the stored ledger records after it; without usable retained state
+it verifies all stored records. SQL rows do not establish authority. Operations retain first-original
 readback and genuine-ledger rollback-pin comparisons; unchanged head/count pins
 produce no write. They do not scan old rows or audit schemas, triggers and local
 write counters to detect an unrelated local process changing the database.
@@ -917,7 +995,8 @@ pairing code, as a QR code or 28 characters with a checksum, in either approved 
 of the [account-wide protocol](#account-wide-personal-device-pairing-owner-approved-2026-11-01);
 Instant QR stays removed. The paragraphs below record the approved six-digit and Instant
 QR revisions that this supersedes. Code approval uses the account-wide confirmation, where every
-workspace is deselectable.
+workspace is deselectable. The automatic-request window still differs: it always includes the
+request's own workspace and lets the person deselect only the others.
 
 **Adding a phone from a computer (owner decision 2026-12-10).** An approved computer shows a
 one-time code as a QR code, the phone scans it inside Lody, and the person allows the phone on

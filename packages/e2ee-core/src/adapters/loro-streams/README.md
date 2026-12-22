@@ -11,6 +11,10 @@ Runtime, timer or background fiber.
 | `streamsLedgerLog(options)` / `makeStreamsLedgerLog`         | `LedgerLog`        | `ledger-log.ts`         |
 | `streamsLedgerFeedSource(stream)` / `makeLedgerStreamReader` | `LedgerFeedSource` | `ledger-feed-source.ts` |
 
+The entry also exports the document bindings `streamsDocumentBinding` /
+`makeStreamsUpdateBinding` (`document-binding.ts`), which protect document updates and
+snapshots, and `makeRealtimeContentBinding` (`realtime-binding.ts`).
+
 ## LedgerLog: full audit and CAS
 
 `read` always audits the complete original history from offset `-1`: fixed
@@ -28,9 +32,11 @@ generic `LedgerLog` port exposes only records and checkpoint, and
 `LedgerSubmission` verifies them independently.
 
 `appendCas` requires a matching verified mapping, an ordinary signed record
-that extends that history, and original u32be framing. There is no retry
-producer, unconditional append fallback or offset ordering. A mismatch,
-unsupported response or uncertain acknowledgement is a `LedgerLogError`. Even a
+that extends that history, and original u32be framing. A record that admits a device
+also carries its possession evidence as a second frame; the adapter checks it first.
+There is no retry producer, unconditional append fallback or offset ordering. A mismatch,
+unsupported response or uncertain acknowledgement is a `LedgerLogError`; an explicit
+quota refusal has reason `self-service-rate-limited` with `retryAt`. Even a
 successful append leaves the mapping unchanged: `LedgerSubmission` reads back
 and decides Committed or Conflict.
 

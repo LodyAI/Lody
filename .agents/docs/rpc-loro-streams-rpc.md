@@ -257,7 +257,8 @@ through `isOwnerScopedEncryptedRpcMethod`.
 folder of the session's own workspace, in the same envelope and owner check, so a
 listed file is always one `file/preview` can open. `local-project/list-dir` lists the
 project's original folder instead, which differs from a worktree conversation's
-workspace. Encrypted workspaces answer `unsupported_protocol` for now.
+workspace. Encrypted workspaces serve `file/list-dir` over the encrypted feature
+RPC as a machine read (`E2EE_RPC_POLICIES`).
 
 ## Project group member probing
 

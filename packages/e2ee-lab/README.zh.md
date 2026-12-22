@@ -55,6 +55,7 @@ SIGINT/TERM 先停止接收新工作，再等待真实子进程终止。
 返回 `LabScenarioError/watchdog`（CLI exit1）。只有 owner 清理成功后才写最终证据；
 它不是耗时通过阈值，也不改变严格 freshness B。
 测试套件使用 180 秒的外层看门狗（清理 hook 为 120 秒），替代各用例零散的 5/10/15/20 秒到达预算。
+`plan-snapshot` 与 `scenario-properties` 不设外层上限，只靠场景看门狗。
 测试等待明确事件或操作实际结束；操作结束却缺少所需事件时，直接报测试设施失败。
 外层预算给内部 120 秒场景看门狗留出清理余量。运行缓慢不能证明协议拒绝。发出 SIGKILL 或收到关闭确认后，进程 owner 仍等待真实
 `close`，不会因为过去了五秒就提前释放资源。
@@ -87,7 +88,8 @@ Promise-phase API 已删除。父事件身份使用 JSON tuple；replay 精确�
 也不能选择权限；第一页阻塞时仍可显式继续后页。
 
 调用者显式 `enqueueRepair(stableId, rejectedDigest?)`：只有精确坏帧才提交其摘要，
-本地存储/原生故障应重试，不自动换 repair ID。`receiveResults`、`repairResults`、
+本地存储/原生故障应重试，不自动换 repair ID。轮次自己只会排入 `retired:<digest>` 一种修复，
+对应接收阶段报告为已退役的信封。`receiveResults`、`repairResults`、
 `deliveryResults` 返回保留结果。消费后再以准确 ID 调用对应的 `acknowledgeReceive`、
 `acknowledgeRepair`、`acknowledgeDelivery`。轮次不会自动确认；配送确认释放活动任务
 预算，但原始行继续保留。
@@ -123,7 +125,9 @@ P09 写入要求已发布完整签名控制前缀（含原 genesis）。
 每个文档把原生状态与精确 SDK 游标原子提交。远端认证、解密、格式错误或本地存储损坏才停止该文档。
 网络、超时、5xx、409 和权限拒绝保留 active 及原持久状态，可以直接重试。
 SQLite 存储共用当前格式的连接 helper，打开时校验文件身份和绑定；本机恶意进程篡改审计不在威胁模型内。
-重开仍验证签名历史，事务及目标行读回语义保持。显式恢复重建原生 owner，使用已发布 SDK 可读取的历史，
+重开仍验证签名历史，事务及目标行读回语义保持。原生快照被拒时，SDK 先重放仍保留的历史；
+前缀已裁剪则本次读取以 410 `protocol_error` 失败，文档保持 active，由显式恢复重新 bootstrap。
+即使此前 provider 检查失败，这个 410 原因仍可重试。显式恢复重建原生 owner，使用已发布 SDK 可读取的历史，
 或经过认证的内容快照加 suffix。Native 快照保留策略可能让从头读取返回410，但 bootstrap
 仍成功；这不等于恢复已裁剪的前缀。恢复材料不足时 fail closed，不重置宿主 offset，
 也不删除快照。Flock 使用明确的单调逻辑时钟。
@@ -177,11 +181,12 @@ Lab 没有按位置分页的 `history`；`labJoinSource` 把 Durable Streams con
 文档配置显式 `snapshotUpload: true` 才开放 `uploadSnapshot(id)`。Lab 调用已发布
 SDK 标为 internal 的 `uploadSnapshotForTesting`，不是产品公开上传 API。Provider header4
 仅为 `[4]`；content v1 在 32 字节 `signerDeviceId` 后紧接 u16be 字节长度和原样 ASCII 续读位置，
-完整字段进入设备 P-384 签名与 AEAD。四种文档 purpose 共用文档叶，docEpoch=0；update 的 content-frame
+完整字段进入设备 P-384 签名与 AEAD。Loro 与 Flock 的 update、snapshot purpose 共用文档密钥，docEpoch=0；update 的 content-frame
 开销为 175 字节（96 字节 P-384 签名），快照另加2 字节及 offset 字节数。网关核对不晚于 native head 的真实记录边界，
 不解释调用方不透明 offset；接收方解密后对比精确位置，native 文档与 cursor 原子保存。
 [三角色计划](test/plan-snapshot.test.ts) 实际消费 Loro／Flock 快照加 tail，篡改响应位置时
-不推进持久状态，再通过新的真实 bootstrap 恢复；native 保留策略与普通读取410都保持原样。
+遇到真实的裁剪历史 410，不推进持久状态，再通过显式的新 bootstrap 恢复并重开；`test/snapshot-content.test.ts`
+的 SQL 失败用例同样证明两半都不推进。native 保留策略与普通读取410都保持原样。
 
 `removeMemberAndRotate(member)` 复用同一个候选 publisher/P09，把移除与新代写成
 一条记录。已入账 R 为本人新 personal 登记、丢回执后重开原记录、认证收钥和读文档
@@ -255,7 +260,7 @@ occupied 元组，也不能删除别人的组。
 
 ## 本轮组合
 
-`full-session` 消费公开 `E2eeWorkspace`。历史设备只能读取控制账本以看见自身撤销，不因此获得正文、钥匙、信箱或写入权限。SQLite vault 使用不透明不可变条目／索引 CAS 端口；合成保护器不算桌面保管验收。
+`full-session` 消费公开 `E2eeWorkspace`。历史设备只能读取控制账本以看见自身撤销，以及撤销之前的检查点快照，不因此获得正文、钥匙、信箱或写入权限。SQLite vault 使用不透明不可变条目／索引 CAS 端口；合成保护器不算桌面保管验收。
 
 每个动作执行前记录独立预测，执行后比较真实结果；网络或存储失败不能证明权限拒绝，缺测保持 unavailable。`explore <目录> <目标和actors.json>` 为手动工具，使用 `OPENAI_API_KEY`、`E2EE_LAB_MODEL`，仅发送显式合成目标、角色配置和动作 schema，不进 CI。模型自报期望被丢弃；真实性质违规须经新进程确定性重放才计入发现。测试使用录制回复，不调用模型网络，接口见 [Responses JSON mode](https://developers.openai.com/api/docs/guides/structured-outputs)。
 

@@ -1,12 +1,13 @@
 # Native encrypted machine sharing
 
-The desktop and CLI hosts share one policy workflow. Cryptography belongs to
+The desktop, webview and TypeScript CLI hosts share one policy workflow. The
+optional Rust daemon has its own implementation, which this document does not cover. Cryptography belongs to
 `e2ee-core`; device-authenticated DTOs belong to `cloud-api`; renderer methods
 belong to `platform`. This package never constructs a cloud SDK client.
 
 ```text
 Desktop owner intent → validate current personal ownership
-  → authenticate latest ledger/head and its current owner signature
+  → authenticate latest ledger/head and its owner-personal signature (signer may since be revoked)
   → apply complete machine/project switches and independent read-only session grants
   → retain requestId + exact ciphertext + full expected head
   → reconcile request → commit exact original under CAS
@@ -16,11 +17,12 @@ RPC or durable input → verify original requester → resolve actual execution 
   → synchronous current-policy fence → existing actual-start journal claim
 ```
 
-`makeLazyMachineSharingHost` defers the SQLite owner until policy-dependent work.
+`makeLazyMachineSharingHost` defers the policy store (SQLite on desktop and CLI,
+IndexedDB in the webview) until policy-dependent work.
 A failed policy store does not block content reads or same-member execution.
 The workspace Scope owns each admitted operation and joins it before closing its
 store; cancelling a waiter leaves the retained operation with that owner.
-Atomic SQLite comparisons fence concurrent results without holding a lock over
+Atomic store comparisons fence concurrent results without holding a lock over
 network or cryptographic work. Failed opens can retry.
 
 Every binding, policy original, request lookup, rollback pin and RAM cache includes

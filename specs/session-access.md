@@ -29,7 +29,8 @@ Effective access is the maximum of these sources:
 | Every member of the workspace it was imported into from a workspace bundle | Read only (its machine stays in the source workspace)    |
 | None                                                                       | Hidden                                                   |
 
-Grants apply only when their machine equals current Meta's machine. Only direct,
+A verified shared Cloud Machine opens all of its local projects, so its sessions need
+no separate project share. Grants apply only when their machine equals current Meta's machine. Only direct,
 same-machine contained Tabs and Side Chats inherit the root's grant. Missing
 `childSessionPlacement` means Tab; `side-panel` means Side Chat. Unknown placements,
 nested parents and opener-only provenance do not inherit. Team and personal grants
@@ -45,7 +46,7 @@ selected recipients must be current workspace members. Convex subscriptions carr
 changes. Public code owns DTOs and capability-gated platform calls; private #4253
 owns backend handlers.
 
-Encrypted owner-signed v3 policies hold
+Encrypted owner-signed v4 policies hold
 `sessions: [{sessionId, audience: 'team' | {userId}, level: 'read'}]` independently of
 machine/project switches. IDs are bounded, entries are canonical and duplicate
 session/audience pairs fail. Only read is supported; later write access requires a
@@ -81,7 +82,7 @@ Remaining `session-read` feature RPC methods (`session/live-status`, Code Collab
 diffs) keep exact-session admission: ordinary requests relay a short-lived,
 purpose-bound proof while the serving machine checks current membership and
 target metadata online (CLI proofs bind the credential account, declared
-requester and source machine); encrypted requests use the verified device and v3
+requester and source machine); encrypted requests use the verified device and v4
 policy with a revocable ledger-generation/policy permit through the response.
 Contained children resolve the same root. Read admission grants no writes,
 execution, file or terminal methods, or other sessions. Loro retains its

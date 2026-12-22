@@ -33,7 +33,8 @@
   it in `status`; execution, RPC, bindings, intent signing and keys refuse (`e2ee_upgrade_required`)
   and running turns are cancelled until an upgraded client verifies the halting record (formats-v1 §4.5).
 - Retain originals before feed/pin. Pin before compaction, attempted every
-  64 records; its failures only warn. Retired cache cleanup must fail closed.
+  64 records; its failures only warn. A failed cleanup of the replaced cache never
+  undoes a verified rebuild.
 - Iroh and Streams receivers share journal claims and live write completions, registered before
   invocation. Only ownerless uncertain writes return errors; see [iroh rules](../../../../../packages/iroh-native/AGENTS.md).
 - Follow [Schedule rules](../schedules/AGENTS.md).
@@ -43,8 +44,8 @@
   Retire readable current keys before intact archive; unreadable keys refuse reset.
   No auto-replace/GC/archive replay/import. Exact originals/first outcome;
   uncertain=unknown/no takeover; independent IDs. Floors: genesis/workspace.
-  Feature writes reject local >10min ahead of authenticated now, never frame
-  time; no reference: current local time, no retained peak. Execution records (`expiresAt` 0) skip that clock. Reset: stop owners, archive/new ID;
+  Feature writes use current local time with no retained peak; a host-supplied trusted
+  time, never frame time, rejects a clock >10min ahead of it. Execution records (`expiresAt` 0) skip that clock. Reset: stop owners, archive/new ID;
   keep control/retired IDs/intent. Shared calls/exclusive reset; keep locks on
   failed main close. Bound permits/cleanup; reply before send; exact retries.
   `agent-execution.ts`: userTurnId claim for RPC/Meta/history; verified signer + host
@@ -54,10 +55,10 @@
   substitution or uncertain ACP retry.
   [Recovery](../../../README.md#local-encrypted-execution-log-recovery).
 - `prepareCliE2eeMachineLegacy` binds the retained credential hash to the 16-byte pairing session (P-384 binding v2). Machine possession binds strict UTF-8 `machineId`; activation matches the verified device and retained signed admission. Session IDs stay outside possession and ledger records.
-- Pairing v2 (formats-v1 §16) pins only the genesis hash. The machine retains the first history record hashing to it and reopens offline from it. Confirmation requires the pinned approver and checkpoint in verified history.
+- Pairing v2 (formats-v1 §16) pins only the genesis hash. The machine joins from the pinned checkpoint snapshot when its position is above zero; otherwise it retains the first history record hashing to the genesis. It reopens offline from the retained origin. Confirmation requires the pinned approver and checkpoint in the verified view.
 - Local prepare/activate uses OS-user socket; remote uses signed offer and scoped port. Fleet checks account/workspace/genesis first: missing/conflicting catalog rows wait for the first authoritative list outcome, then fail closed; cached matches proceed offline ([decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-30-e2ee-pairing-first-workspace-list.md)). Activation refreshes verified ledger/mailbox and ACKs only an installed current key; failure stays retryable. Archive known-revoked identities before new offers; never offer a revoked key ([re-pairing](../../../../../.agents/notes/implemented/feature/2026-10-27-e2ee-remote-machine-pairing.md#re-pairing-a-revoked-machine)). After admission, `lody machine pair` records the pairing and starts the service; the daemon keeps the workspace parked and retries activation until the key installs ([note](../../../../../.agents/notes/implemented/feature/2026-10-27-e2ee-remote-machine-pairing.md)).
 - Staging read failures never block verified mailbox reception. Retain sealed old-epoch sends and historical reads; new seals use core's verified current epoch when installed, or the newest retained published key only within core's durable 15-min missing-key budget (exhaustion fails for retry). Provider epoch hints and `rotationRequired` are not encryption authority.
-- Rejected dispatch/feature requests naming a newer epoch or missing current-epoch key, signed by a current ledger device, join one bounded catch-up per verified ledger state, then reopen (core guard still decides); joined older refreshes missing the key get at most one extra round. Unchanged-state failures cool down independently (`at`-based 4 s `missing-key` vs 60 s newer-epoch); successful key install clears cooldown. Logs carry only both epochs ([M3](../../../../../.agents/notes/implemented/architecture/2026-10-27-e2ee-epoch-receive-barrier.md)).
+- Rejected dispatch/feature requests naming a newer epoch or missing current-epoch key, signed by a current ledger device, join one bounded catch-up per verified ledger state, then reopen (core guard still decides); joined older refreshes missing the key get at most one extra round. Unchanged-state failures cool down independently (`at`-based 4 s `missing-key` vs 60 s newer-epoch); successful key install clears cooldown. Logs carry only both epochs and the outcome ([M3](../../../../../.agents/notes/implemented/architecture/2026-10-27-e2ee-epoch-receive-barrier.md)).
 - Prepared bindings cannot start content replicas: verify current installed key, then write `activation.json` before Fleet attaches rooms. Remote activation closes its owner; local promotes it into Fleet's start (closed unless adopted). Markers grant no authority (match genesis/device). Activated workspaces reopen offline; join identical intents; Fleet shutdown drains activation before cloud-port close.
 - Encrypted pollers publish protected Loro metadata with null hosted PR association. `runtime-cloud-port.ts` closes plaintext channels but keeps attachment relay URL and preview tunnel (proof verifier rejects); MessageHandler fences plaintext attachment reads. Edit-and-resend replacements include `signMachineInput` intent in the same commit. Account E2EE ports retain repo-scoped GitHub credentials (personal: account-bound; others: App tokens); device-only ports omit GitHub.
 - Fleet/Lody/one-shot commands load `workspace-legacy` only in the encrypted branch; keep custody/core off the ordinary entry graph so CLI plus maps fit in the 4 GiB build heap.
@@ -70,7 +71,7 @@
 
 ## Local machine pairing
 
-- `pairing-journal.ts` owns `pairings.sqlite` exclusively (never open it elsewhere) and retains immutable frontend/session proofs and admissions before key receipt. Verify full history and current same-member personal authority; new sessions require consent and preserve signer/keys/credential. Preflight latest session before Fleet ownership changes and reject late sessions.
+- `pairing-journal.ts` owns `pairings.sqlite` exclusively (never open it elsewhere) and retains immutable frontend/session proofs and admissions before key receipt. Verify the ledger from genesis or the pinned checkpoint, and current same-member personal authority; new sessions require consent and preserve signer/keys/credential. Preflight latest session before Fleet ownership changes and reject late sessions.
 - Publish ownership before replacement originals; publish material and current identity atomically. Same-scope takeover atomically marks old `creating=-1` and new `creating=1`, retaining bytes, matching account/machine/workspace/genesis/member; superseded sessions cannot publish or retake. Unpublished generations with retained credentials cannot replace missing devices; fresh explicit sessions may replace lost published identities with deviceId-scoped credentials, whose deviceId the published material carries. Material carries `possess/v3` evidence signed by the machine's ledger signer; its signatures are randomized, so confirmation matches the admitted deviceId and machine fields, never evidence bytes. Ledger-only owners cannot receive keys; same-identity retries keep healthy owners; only identical intents share flights; cancellation never guesses remote settlement ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-local-pairing-recovery.md)).
 - Remote pairing uses workspace custody and scoped grants ([contract](../../../../../.agents/notes/implemented/feature/2026-10-27-e2ee-remote-machine-pairing.md)), retries only `RetryablePairingError` within bounded budget, and never re-calls `claim` after admission. Pass `AbortSignal` explicitly on `CloudE2eePort` (no `AsyncLocalStorage`/hidden symbols) and fence `publishActivation` (`link`/`rename`) and `completeRemotePairing` against cancellation and expiry.
 

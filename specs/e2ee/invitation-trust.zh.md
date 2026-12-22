@@ -5,6 +5,8 @@ Translation: current
 
 > **GA 范围说明（2026-11-24）：** GA 阶段已关闭邮件邀请的无人值守自动接纳（邮件与链接邀请一律进入待审列表，须由 Owner/Admin 显式批准）。持续显示“未核对”状态标牌及自投递链接 128 位 fragment 秘密自动放行均延后至 Post-GA，且不改变账本 v1 格式。
 
+> **当前状态：** 第 2 节已部分实现。生成的链接带 fragment 秘密，受邀人的申请带认证码，生成链接的那台设备的待审列表会显示认证码是否通过。在这台设备上，TypeScript 界面和 Rust 客户端会拒绝认证码缺失或错误的申请。每次申请仍须显式批准。第 1–3 节的持续“未核对”标记、单人链接自动接纳和核对结果记录尚未实现。
+
 [English](invitation-trust.md)
 
 ## 场景
@@ -76,10 +78,12 @@ Owner 于 2026-11-11 在评审对话中同意以下方向。
 ## 证据
 
 - 邮件由服务端发送并拼接 genesis：私有后端的邀请邮件发送逻辑（本仓库无法引用）；公开侧 `packages/components/src/lib/e2ee-member-offer.ts` 从链接 fragment 读取这些字段。
-- 链接在管理员设备上生成：`packages/components/src/components/settings/e2ee-team-settings.tsx` 的 `memberInvitationUrl(offer)`。
+- 链接在管理员设备上生成：`packages/components/src/components/settings/e2ee-team-settings.tsx` 的 `memberInvitationUrl(offer, linkSecret)`。
 - 链接携带 genesis 哈希和为加入担保的检查点固定值，不携带 genesis 记录本身（`packages/components/src/lib/e2ee-member-offer.ts` 的 `publicMemberOffer`；[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)）。
-- 自动接纳前的邀请签名核验：`packages/e2ee-client/src/member.ts` 的 `verifyAutomaticMemberAdmission`（[#2549](https://github.com/LodyAI/Lody/pull/2549)）；它核验背书设备的控制签名。
+- 自动接纳前的邀请签名核验：`packages/e2ee-client/src/member.ts` 的 `verifyAutomaticMemberAdmission`（[#2549](https://github.com/LodyAI/Lody/pull/2549)）；它核验背书设备的控制签名。自动接纳已关闭，现在没有产品代码调用它。
 - 账号级配对已采用“秘密不发给服务端”的同类做法：[白皮书 §3](whitepaper.zh.md)。
 - 安全码界面已存在，按位置记录核对结果尚未接入：[白皮书 §5.2](whitepaper.zh.md)。
 
-以上为读码与读文档结论，未运行测试；认证码的具体构造在实现前随格式审查确定。
+- 链接秘密与认证码：`packages/e2ee-client/src/member.ts` 的 `generateMemberLinkSecret`、`computeMemberJoinRequestMac` 和 `verifyMemberJoinRequestMac`。认证码是 HMAC-SHA256，覆盖工作区、genesis 哈希、token 摘要和密钥包摘要。
+
+以上为读码与读文档结论，未运行测试。

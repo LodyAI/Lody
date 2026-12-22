@@ -76,7 +76,8 @@ Native phase scheduling uses the Effect PhaseParent context only. Register each 
 
 Key rounds are finite pages, with separate caller-supplied hints for each queue.
 Session/IPC results are returned intact; repair IDs and targeted rejection are
-caller choices. Acknowledge each consumed result explicitly, never automatically
+caller choices, except the `retired:<digest>` repair a round queues for a retired
+envelope. Acknowledge each consumed result explicitly, never automatically
 or by deleting original task/report/ciphertext rows.
 
 Current host composition refreshes actual signed control before authorization. A

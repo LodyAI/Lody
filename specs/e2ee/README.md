@@ -6,8 +6,8 @@
 - [v1 wire and persisted formats (draft)](formats-v1.md) · [中文](formats-v1.zh.md): exact byte layouts, canonical CBOR schemas, domain strings, and validation rules for the 0.21 post-quantum revision.
 - [Web/mobile custody](client-custody.md) · [中文](client-custody.zh.md): platform trust, installation and original-byte ownership; not product activation.
 - [Machine sharing](machine-sharing.md) · [中文](machine-sharing.zh.md): owner-only, per-project sharing of a member's machine (approved 0.21 revision).
-- [Execution freshness during a backend outage](execution-freshness-outage.md) · [中文](execution-freshness-outage.zh.md): longer local windows when the latest ledger read gets no answer (approved, CLI implemented; desktop/mobile UI notice deferred Post-GA).
-- [Invitation trust](invitation-trust.md) · [中文](invitation-trust.zh.md): email invitations trust the server until verified; self-delivered links carry a secret the server never sees (approved 0.21 revision, deferred Post-GA; GA requires explicit approval for email invitations).
+- [Execution freshness during a backend outage](execution-freshness-outage.md) · [中文](execution-freshness-outage.zh.md): longer local windows when the latest ledger read gets no answer (approved; implemented in the Node CLI, while the optional Rust daemon is not covered; desktop/mobile UI notice deferred Post-GA).
+- [Invitation trust](invitation-trust.md) · [中文](invitation-trust.zh.md): email invitations trust the server until verified; self-delivered links carry a secret the server never sees (approved 0.21 revision; the link secret and authentication code are implemented, the rest is deferred Post-GA; GA requires explicit approval for email and link invitations).
 - [One-line machine install and pairing](one-line-machine-install.md) · [中文](one-line-machine-install.zh.md): one installer command pairs a server into an encrypted workspace and runs it as the managed service after one approval by the generating device (draft; owner decisions of 2026-12-11 and 2026-12-12 recorded, no questions open).
 - [Device notes](device-notes.md) · [中文](device-notes.zh.md): readable device names and approval times in encrypted workspace content, never in the ledger or on the server (draft; owner decision 2026-12-10).
 - [Control-plane availability](control-plane-availability.md) · [中文](control-plane-availability.zh.md): Owner abandons unusable epochs, byte-based self-service quota, low-order key rejection (approved 0.21 revision).
@@ -16,4 +16,4 @@
 These Specs describe intended architecture and retain explicit unresolved decisions.
 They do not enable product E2EE or approve unfinished protocol formats.
 
-Recovery: [recovery vault](recovery-vault.md), approved. [Checkpoint joins](snapshot-join.md), [atomic removal](atomic-removal.md), [desktop custody](desktop-custody.md) and the [permission ledger](permission-ledger.zh.md) carry approved 0.21 revisions.
+Recovery: [recovery vault](recovery-vault.md), approved. [Checkpoint joins](snapshot-join.md): the 0.21 revision is approved, and a later revision that adds a snapshot read interface is a draft. [Atomic removal](atomic-removal.md), [desktop custody](desktop-custody.md) and the [permission ledger](permission-ledger.zh.md) carry approved 0.21 revisions.
