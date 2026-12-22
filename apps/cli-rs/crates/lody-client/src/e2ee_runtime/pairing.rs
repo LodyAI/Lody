@@ -1726,18 +1726,24 @@ impl LoroE2eeRuntimeEngine {
                     None => DEFAULT_MACHINE_OFFER_TTL_MS,
                 };
                 let expires_at_ms = now_ms.saturating_add(ttl_ms);
-                let default_origin = self
-                    .control_backend
-                    .profile()
-                    .server_origin_typed()?
-                    .as_str()
-                    .to_string();
+                // The CLI claims on the site, but fetches the ledger and key delivery
+                // through Convex. A split-origin server refuses RPCs at the site.
+                let profile = self.control_backend.profile();
+                let deployment = profile
+                    .control_api_url()?
+                    .to_url()?
+                    .origin()
+                    .ascii_serialization();
+                let ingress = match profile.typed_site_origin()? {
+                    Some(site) => site,
+                    None => profile.server_origin_typed()?,
+                };
                 let deployment_url = p
                     .deployment_url
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&default_origin)
+                    .unwrap_or(&deployment)
                     .trim_end_matches('/')
                     .to_string();
                 let ingress_url = p
@@ -1745,7 +1751,7 @@ impl LoroE2eeRuntimeEngine {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&deployment_url)
+                    .unwrap_or(ingress.as_str())
                     .trim_end_matches('/')
                     .to_string();
 

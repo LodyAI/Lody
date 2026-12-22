@@ -1255,7 +1255,7 @@ impl LoroE2eeRuntimeEngine {
                 }
                 Err(_) => return Err(err(PortErrorKind::Forbidden, "pairing-tampered")),
             }
-            match self.admit_and_seal_ws(ws, row, &cloud).await {
+            match Box::pin(self.admit_and_seal_ws(ws, row, &cloud)).await {
                 Some(c) => committed.push(c),
                 None => {
                     outcomes.insert(ws.0.clone(), "not-admitted");

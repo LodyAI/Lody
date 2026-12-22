@@ -1862,8 +1862,7 @@ impl LoroE2eeRuntimeEngine {
         match action {
             "desktop_prepare_creation" => self.handle_desktop_prepare_creation(payload).await,
             "desktop_record_created" => {
-                self.handle_desktop_record_created(workspace_id, payload)
-                    .await
+                Box::pin(self.handle_desktop_record_created(workspace_id, payload)).await
             }
             "desktop_open" => self.handle_desktop_open(workspace_id, payload).await,
             "desktop_close" => self.handle_desktop_close(workspace_id, payload).await,
@@ -1875,8 +1874,7 @@ impl LoroE2eeRuntimeEngine {
             }
             "desktop_upgrade_halt" => self.handle_desktop_upgrade_halt(workspace_id).await,
             "desktop_ingest_ledger_records" => {
-                self.handle_desktop_ingest_ledger_records(workspace_id, payload)
-                    .await
+                Box::pin(self.handle_desktop_ingest_ledger_records(workspace_id, payload)).await
             }
             "desktop_ledger_view" => self.handle_desktop_ledger_view(workspace_id).await,
             "desktop_reset_identity" => {
