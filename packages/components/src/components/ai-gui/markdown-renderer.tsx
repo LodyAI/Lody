@@ -28,7 +28,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { buildTodayLink, type SessionId } from '@lody/shared';
-import { useAtomValue, useStore } from 'jotai';
+import { useAtomValue } from 'jotai';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import { parseAnyTodayLink, parseAppSessionUrl } from '@/lib/session-app-url';
 import type { StreamdownProps } from '@lobehub/streamdown';
@@ -48,6 +48,8 @@ import {
   CalendarClock,
   Check,
   Copy,
+  ExternalLink,
+  Globe,
   MessagesSquare,
   NotebookPen,
   SlidersHorizontal,
@@ -56,6 +58,7 @@ import { useTranslation } from 'react-i18next';
 import { DEFAULT_CONVERSATION_FONT_SIZE, inlineMathEnabledAtom } from '@/atoms/settings';
 import { MonochromeFileIcon } from '@/components/icons/file-icons';
 import { useWindowClipboard } from '@/lib/popup-window-context';
+import { openExternalUrl } from '@/lib/native-browser';
 import { toast } from '@/lib/toast';
 import { AgentFileLinkIndexContext, useAgentFileLinkMatch } from './agent-file-link-context';
 import { isAbsoluteFilePath } from '@/lib/session-local-file-path';
@@ -79,6 +82,10 @@ import {
   themeRadius,
   themeSpace,
 } from '../../style/theme-scale.stylex';
+import {
+  useExternalLinkContextMenu,
+  type ExternalLinkContextMenuState,
+} from './external-link-browser-context';
 import { usePrLinkInterceptor } from './pr-link-context';
 import {
   parseAppActionLinkHref,
@@ -458,6 +465,17 @@ const markdownStyles = stylex.create({
     width: themeSpace[3.5],
     height: themeSpace[3.5],
   },
+  menuHostLabel: {
+    letterSpacing: 'normal',
+    textTransform: 'none',
+  },
+  menuHostText: {
+    minWidth: 0,
+    maxWidth: 240,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
   image: {
     marginBlock: themeSpace[2],
     maxHeight: '32rem',
@@ -657,6 +675,71 @@ type MarkdownExternalLinkProps = ComponentPropsWithoutRef<'a'> & {
   href?: string;
 };
 
+function MarkdownExternalLinkMenuItems({
+  menu,
+  selectedText,
+}: {
+  readonly menu: ExternalLinkContextMenuState;
+  readonly selectedText: string;
+}) {
+  const { t } = useTranslation();
+  const { writeTextToClipboard } = useWindowClipboard();
+  const handleCopyUrl = async () => {
+    const copied = await writeTextToClipboard(menu.url);
+    if (copied) {
+      toast.success(t('sessions.browser.copied', 'Copied URL'));
+    } else {
+      toast.error(t('sessions.browser.copyFailed', 'Failed to copy URL'));
+    }
+  };
+  return (
+    <>
+      <ContextMenu.Group>
+        <ContextMenu.GroupLabel title={menu.url} xstyle={markdownStyles.menuHostLabel}>
+          <span {...stylex.props(markdownStyles.menuHostText)}>{menu.displayHost}</span>
+        </ContextMenu.GroupLabel>
+        <ContextMenu.Item
+          icon={<Copy {...stylex.props(markdownStyles.menuGlyph)} />}
+          onClick={() => {
+            void handleCopyUrl();
+          }}
+        >
+          {t('sessions.browser.copyLink', 'Copy link')}
+        </ContextMenu.Item>
+        <ContextMenu.Item
+          icon={<ExternalLink {...stylex.props(markdownStyles.menuGlyph)} />}
+          onClick={() => {
+            void openExternalUrl(menu.url);
+          }}
+        >
+          {t('sessions.browser.openInSystemBrowser', 'Open in system browser')}
+        </ContextMenu.Item>
+        {menu.openInBuiltInBrowser ? (
+          <ContextMenu.Item
+            icon={<Globe {...stylex.props(markdownStyles.menuGlyph)} />}
+            onClick={menu.openInBuiltInBrowser}
+          >
+            {t('sessions.browser.openInBuiltInBrowser', 'Open in Lody Browser')}
+          </ContextMenu.Item>
+        ) : null}
+      </ContextMenu.Group>
+      {selectedText ? (
+        <>
+          <ContextMenu.Separator />
+          <ContextMenu.Item
+            icon={<Copy {...stylex.props(markdownStyles.menuGlyph)} />}
+            onClick={() => {
+              void writeTextToClipboard(selectedText);
+            }}
+          >
+            {t('common.copy', 'Copy')}
+          </ContextMenu.Item>
+        </>
+      ) : null}
+    </>
+  );
+}
+
 /**
  * Renders an `<a>` for markdown output, with an escape hatch: if the href
  * names a conversation in the current workspace or a GitHub pull request,
@@ -673,7 +756,19 @@ function MarkdownExternalLink({
   const prHandler = usePrLinkInterceptor(href);
   const navigateSession = useSessionLinkNavigator();
   const readonly = useContext(SessionReadonlyContext);
-  const store = useStore();
+  const inMessageSelection = useContext(MessageSelectionContext) !== null;
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const currentWorkspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const [selectedText, setSelectedText] = useState('');
+  const sameWorkspaceSession = useMemo(() => {
+    if (!href || readonly || !currentWorkspaceId || !currentWorkspaceSlug) return null;
+    const session = parseAppSessionUrl(href);
+    if (!session || session.workspaceSlug !== currentWorkspaceSlug) return null;
+    return { sessionId: session.sessionId as SessionId, workspaceId: currentWorkspaceId };
+  }, [currentWorkspaceId, currentWorkspaceSlug, href, readonly]);
+  const externalLinkMenu = useExternalLinkContextMenu(
+    !readonly && !sameWorkspaceSession ? href : undefined
+  );
   const handleClick = useCallback(
     (event: React.MouseEvent<HTMLAnchorElement>) => {
       onClick?.(event);
@@ -681,28 +776,38 @@ function MarkdownExternalLink({
       // Respect modifier-click / non-primary clicks — let the browser do its thing.
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       if (event.button !== 0) return;
-      const session = href && navigateSession && !readonly ? parseAppSessionUrl(href) : null;
-      const workspaceId = store.get(currentWorkspaceIdAtom);
-      if (
-        navigateSession &&
-        session &&
-        workspaceId &&
-        session.workspaceSlug === store.get(currentWorkspaceSlugAtom)
-      ) {
+      if (navigateSession && sameWorkspaceSession) {
         event.preventDefault();
-        navigateSession({ sessionId: session.sessionId as SessionId, workspaceId });
+        navigateSession(sameWorkspaceSession);
         return;
       }
       if (readonly || !prHandler) return;
       event.preventDefault();
       prHandler();
     },
-    [href, navigateSession, onClick, prHandler, readonly, store]
+    [navigateSession, onClick, prHandler, readonly, sameWorkspaceSession]
   );
-  return (
+  const handleContextMenu = useCallback((event: React.MouseEvent<HTMLElement>) => {
+    const selection =
+      event.currentTarget.ownerDocument.defaultView?.getSelection()?.toString() ?? '';
+    setSelectedText(selection.trim() ? selection : '');
+  }, []);
+
+  const anchor = (
     <a {...rest} href={href} target="_blank" rel={ensureLinkRel(rel)} onClick={handleClick}>
       {children}
     </a>
+  );
+
+  if (!externalLinkMenu) return anchor;
+
+  return (
+    <ContextMenu.Root disabled={inMessageSelection}>
+      <ContextMenu.Trigger onContextMenu={handleContextMenu} render={anchor} />
+      <ContextMenu.Content minWidth={200} maxWidth={280}>
+        <MarkdownExternalLinkMenuItems menu={externalLinkMenu} selectedText={selectedText} />
+      </ContextMenu.Content>
+    </ContextMenu.Root>
   );
 }
 

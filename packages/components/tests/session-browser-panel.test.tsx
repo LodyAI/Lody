@@ -346,8 +346,10 @@ describe('SessionBrowserPanel controller', () => {
     rt: WorkspaceRuntime,
     o?: {
       reqId?: number;
+      urlReq?: { id: number; url: string; fromPage?: boolean } | null;
       s?: S.SessionMeta;
       onHandled?: (id: number) => void;
+      onUrlHandled?: (id: number) => void;
       caps?: Record<string, number>;
       user?: ReturnType<typeof mkUser>;
     }
@@ -361,6 +363,8 @@ describe('SessionBrowserPanel controller', () => {
             session={s}
             candidateNavigationRequestId={o?.reqId}
             onCandidateNavigationRequestHandled={o?.onHandled}
+            urlNavigationRequest={o?.urlReq}
+            onUrlNavigationRequestHandled={o?.onUrlHandled}
           />
         </Provider>
       )
@@ -1663,5 +1667,54 @@ describe('SessionBrowserPanel controller', () => {
         delete (HTMLElement.prototype as { checkVisibility?: unknown }).checkVisibility;
       }
     }
+  });
+
+  it('handles urlNavigationRequest for public web links and consumes the request once', async () => {
+    window.__LODY_ELECTRON__ = true;
+    const rt = mkRt({ plane: 'local' });
+    const onUrlHandled = vi.fn();
+    await mountPanel(rt.runtime, {
+      urlReq: { id: 1, url: 'https://example.com/docs', fromPage: true },
+      onUrlHandled,
+    });
+
+    expect(onUrlHandled).toHaveBeenCalledWith(1);
+    expect(pub(box!)?.getAttribute('data-url')).toBe('https://example.com/docs');
+    expect(addr(box!)).toBe('https://example.com/docs');
+  });
+
+  it('refuses private-LAN and requires explicit approval for remote loopback urlNavigationRequest', async () => {
+    window.__LODY_ELECTRON__ = true;
+    const rt = mkRt({ plane: 'cloud' });
+    const onUrlHandled = vi.fn();
+    await mountPanel(rt.runtime, {
+      urlReq: { id: 1, url: 'http://192.168.1.10/admin', fromPage: true },
+      onUrlHandled,
+    });
+
+    expect(onUrlHandled).toHaveBeenCalledWith(1);
+    expect(pub(box!)).toBeNull();
+    expect(box?.textContent).toContain('private network address');
+
+    await reset();
+    const rtRemote = mkRt({
+      plane: 'cloud',
+      preview: {
+        connection: {
+          ...remConn,
+          target: { protocol: 'http', host: '127.0.0.1', port: 3000, path: '/' },
+        },
+      },
+    });
+    const onRemoteHandled = vi.fn();
+    await mountPanel(rtRemote.runtime, {
+      urlReq: { id: 2, url: 'http://127.0.0.1:5173/admin', fromPage: true },
+      onUrlHandled: onRemoteHandled,
+    });
+
+    expect(onRemoteHandled).toHaveBeenCalledWith(2);
+    expect(rtRemote.create).not.toHaveBeenCalled();
+    expect(addr(box!)).toBe('http://127.0.0.1:5173/admin');
+    expect(box?.textContent).toContain('Press Enter to authorize');
   });
 });

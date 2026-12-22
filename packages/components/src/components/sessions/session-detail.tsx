@@ -275,6 +275,7 @@ import {
 } from './pr-tab-target';
 import { getGitHostPresentation } from '@/lib/git-host-presentation';
 import { PrLinkProvider, type PrLinkTarget } from '@/components/ai-gui/pr-link-context';
+import { resolveBuiltInBrowserLinkTarget } from '@/components/ai-gui/external-link-browser-context';
 import { SessionBrowserPanel, toPublicBrowserId } from './session-browser-panel';
 import {
   MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS,
@@ -1292,6 +1293,7 @@ function SessionChatSurface({
   );
   const openBrowser = useStableCallback(() => props.onOpenBrowser?.());
   const openExistingBrowser = useStableCallback(() => props.onOpenExistingBrowser?.());
+  const openBrowserUrl = useStableCallback((url: string) => props.onOpenBrowserUrl?.(url));
   const openIosSimulator = useStableCallback(() => props.onOpenIosSimulator?.());
   const openAndroidEmulator = useStableCallback(() => props.onOpenAndroidEmulator?.());
   const forkLastAssistant = useStableCallback(
@@ -1324,6 +1326,7 @@ function SessionChatSurface({
       ref={setChatRef}
       onOpenBrowser={props.onOpenBrowser ? openBrowser : undefined}
       onOpenExistingBrowser={props.onOpenExistingBrowser ? openExistingBrowser : undefined}
+      onOpenBrowserUrl={props.onOpenBrowserUrl ? openBrowserUrl : undefined}
       onOpenIosSimulator={props.onOpenIosSimulator ? openIosSimulator : undefined}
       onOpenAndroidEmulator={props.onOpenAndroidEmulator ? openAndroidEmulator : undefined}
       onForkLastAssistant={props.onForkLastAssistant ? forkLastAssistant : undefined}
@@ -1470,6 +1473,14 @@ const SessionDetail = ({
     id: number;
   } | null>(null);
   const browserCandidateNavigationSequenceRef = useRef(0);
+  const [browserUrlNavigationRequest, setBrowserUrlNavigationRequest] = useState<{
+    sessionId: SessionId;
+    tabId: string;
+    id: number;
+    url: string;
+    fromPage: true;
+  } | null>(null);
+  const browserUrlNavigationSequenceRef = useRef(0);
   const [cachedBrowserSessions, setCachedBrowserSessions] = useState<
     BackgroundBrowserSessionEntry<SessionMeta>[]
   >([]);
@@ -1931,6 +1942,7 @@ const SessionDetail = ({
     setMobileDiffState(null);
     setMobileFilesBrowserOpen(false);
     setFileProviderRequestedByInteraction(false);
+    setBrowserUrlNavigationRequest(null);
   }
 
   const setDraftTabs = useCallback(
@@ -4696,6 +4708,37 @@ const SessionDetail = ({
     setBrowserCandidateNavigationRequest((current) => (current?.id === requestId ? null : current));
   }, []);
 
+  // Stabilized so memoized detached Side Chat windows always read the current
+  // `activeBrowserSession` and `activateSidebarTab` (including newly detached
+  // Browser windows) without forcing full re-renders on unrelated tab switches.
+  const handleOpenBrowserUrl = useStableCallback((url: string, sourceSession?: SessionMeta) => {
+    requireWorkspaceFeature(
+      { mode: runtime?.contentMode === 'e2ee' ? 'protected' : 'plaintext' },
+      'remote-preview'
+    );
+    if (isMobile || !activeBrowserSession) return;
+    const parsed = resolveBuiltInBrowserLinkTarget(url, {
+      isElectron: isElectronRenderer(),
+      canOpenManagedPreview: !sourceSession || sourceSession.id === activeBrowserSession.id,
+    });
+    if (!parsed) return;
+    const targetBrowserTabId = activateSidebarTab('browser').tabId;
+    setBrowserUrlNavigationRequest({
+      sessionId: activeBrowserSession.id,
+      tabId: targetBrowserTabId,
+      id: ++browserUrlNavigationSequenceRef.current,
+      url: parsed.logicalUrl,
+      fromPage: true,
+    });
+    captureSessionDetailEvent('session/browser_tab_opened', {
+      tab_session_id: sourceSession?.id ?? activeTabSessionId,
+    });
+  });
+
+  const handleBrowserUrlNavigationRequestHandled = useCallback((requestId: number) => {
+    setBrowserUrlNavigationRequest((current) => (current?.id === requestId ? null : current));
+  }, []);
+
   const handleCloseBrowserTab = useCallback(() => {
     replaceSessionUrlBrowser(false);
   }, [replaceSessionUrlBrowser]);
@@ -5595,6 +5638,9 @@ const SessionDetail = ({
       }
       setBrowserCandidateNavigationRequest((current) =>
         current?.tabId && closingIds.has(current.tabId) ? null : current
+      );
+      setBrowserUrlNavigationRequest((current) =>
+        current && closingIds.has(current.tabId) ? null : current
       );
       setSidePanelSplit((current) =>
         current && (closingIds.has(current[0]) || closingIds.has(current[1])) ? null : current
@@ -8344,6 +8390,9 @@ const SessionDetail = ({
       browserCandidateNavigationRequest?.sessionId === browserSession.id &&
       (browserCandidateNavigationRequest.tabId === null ||
         browserCandidateNavigationRequest.tabId === instanceId);
+    const matchesUrlRequest =
+      browserUrlNavigationRequest?.sessionId === browserSession.id &&
+      browserUrlNavigationRequest.tabId === instanceId;
     return (
       <SessionBrowserPanel
         session={browserSession}
@@ -8353,6 +8402,8 @@ const SessionDetail = ({
           matchesCandidateRequest ? browserCandidateNavigationRequest.id : 0
         }
         onCandidateNavigationRequestHandled={handleBrowserCandidateNavigationRequestHandled}
+        urlNavigationRequest={matchesUrlRequest ? browserUrlNavigationRequest : null}
+        onUrlNavigationRequestHandled={handleBrowserUrlNavigationRequestHandled}
         onTabLabelChange={
           reportLabel ? (label) => setDynamicSidePanelLabel(instanceId, label) : undefined
         }
@@ -8499,6 +8550,12 @@ const SessionDetail = ({
       onOpenAndroidEmulator: () => handleOpenAndroidEmulator(),
       onOpenBrowser: previewAllowed ? () => handleOpenBrowser(chatSession.id, true) : undefined,
       onOpenExistingBrowser: () => handleOpenBrowser(chatSession.id, false),
+      onOpenBrowserUrl:
+        !isMobile && previewAllowed && activeBrowserSession
+          ? (url: string) => handleOpenBrowserUrl(url, chatSession)
+          : undefined,
+      canOpenBrowserLoopbackUrl:
+        !isMobile && previewAllowed && activeBrowserSession?.id === chatSession.id,
       onNavigateToComment: handleNavigateToComment,
       onCommentReferencesChange: getCommentReferencesChangeHandler(chatSession.id),
       onVisualAnnotationReferencesChange: getVisualAnnotationReferencesChangeHandler(
@@ -8823,10 +8880,15 @@ const SessionDetail = ({
             browserCandidateNavigationRequest?.sessionId === activeBrowserSession.id &&
             (browserCandidateNavigationRequest.tabId === null ||
               browserCandidateNavigationRequest.tabId === entry.tabId);
+          const matchesUrlRequest =
+            activeBrowserSession &&
+            browserUrlNavigationRequest?.sessionId === activeBrowserSession.id &&
+            browserUrlNavigationRequest.tabId === entry.tabId;
           contentDeps = [
             activeBrowserSession,
             previewAllowed,
             matchesCandidateRequest ? browserCandidateNavigationRequest.id : 0,
+            matchesUrlRequest ? browserUrlNavigationRequest.id : 0,
             activeBrowserSession
               ? visualAnnotationReferenceKeysBySession[activeBrowserSession.id]
               : undefined,
@@ -8852,6 +8914,7 @@ const SessionDetail = ({
           contentDeps = [
             sideSession,
             activeSession,
+            activeBrowserSession?.id ?? null,
             sideSession ? forkController.isOptimisticFork(sideSession.id) : false,
             sideSession ? forkController.getForkingTurnId(sideSession.id) : undefined,
             previewAllowed,
