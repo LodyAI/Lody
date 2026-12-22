@@ -8,6 +8,7 @@ mod custody;
 mod desktop_content_rpc;
 mod desktop_lifecycle;
 mod desktop_local_agent;
+mod desktop_machines;
 mod desktop_management;
 mod desktop_members;
 mod desktop_pairing;

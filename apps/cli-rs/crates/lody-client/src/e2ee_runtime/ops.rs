@@ -24,7 +24,8 @@ use hmac::{KeyInit as HmacKeyInit, Mac};
 use lody_core::GenesisHash;
 use lody_core::e2ee::machine_sharing::{
     MACHINE_SHARING_V4_DOMAIN, MachineSharingOuterEnvelope, MachineSharingPolicyBody,
-    MachineSharingScope, open_machine_sharing_frame_v1, seal_machine_sharing_frame_v1_with_nonce,
+    MachineSharingScope, MachineSharingState, open_machine_sharing_frame_v1,
+    seal_machine_sharing_frame_v1_with_nonce,
 };
 use lody_mobile_projection::{
     E2eeCreateWorkspaceParams, E2eeCreateWorkspaceResult, E2eeDeviceSummary, E2eeDeviceSummaryKind,
@@ -52,8 +53,8 @@ use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
     MemberEvidenceFields, decode_member_evidence, sign_member_evidence_with_rnd,
 };
-use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, Role, UserId};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::{LedgerView, MembershipId, hash_record_bytes};
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     DeviceCredentialBinding, MemberOfferBodyV2, MemberOfferMode, sign_device_credential_binding,
     verify_device_credential_binding,
@@ -2006,7 +2007,7 @@ pub(super) async fn s5_invite_revoke(
     )
 }
 
-fn parse_sharing_head(
+pub(super) fn parse_sharing_head(
     head_res: Option<&Value>,
 ) -> (i64, bool, Option<String>, Option<Value>, Option<String>) {
     let Some(v) = head_res.filter(|v| !v.is_null()) else {
@@ -2032,6 +2033,185 @@ fn parse_sharing_head(
     (revision, removed, digest, expected_head, inline_frame_hex)
 }
 
+/// The latest head of one sharing policy, with its original inlined when the backend can.
+pub(super) async fn read_sharing_head(
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    custody: &UnsealedWorkspaceCustody,
+    scope: &MachineSharingScope,
+) -> PortResult<Value> {
+    let read = |include_version| E2eeConvexEndpoint::E2eeMachineSharingReadHead {
+        workspace_id: scope.workspace_id.0.clone(),
+        credential: custody.credential_hex.clone(),
+        genesis_hash: scope.genesis_hash.clone(),
+        machine_id: scope.machine_id.0.clone(),
+        owner_membership_id: scope.owner_membership_id.clone(),
+        generation: scope.generation.clone(),
+        include_version,
+    };
+    match cloud.call_e2ee_endpoint(read(Some(true))).await {
+        Ok(head) => Ok(head),
+        Err(_) => cloud.call_e2ee_endpoint(read(None)).await,
+    }
+}
+
+pub(super) struct OpenedSharingPolicy {
+    pub(super) policy: MachineSharingPolicyBody,
+    /// The signing device has left the ledger; its grants stay until the owner re-signs.
+    pub(super) signer_revoked: bool,
+}
+
+/// Decrypts and verifies the policy an active head points at.
+pub(super) async fn open_sharing_policy(
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    custody: &UnsealedWorkspaceCustody,
+    ledger_view: &LedgerView,
+    scope: &MachineSharingScope,
+    owner: &MembershipId,
+    head: Option<&Value>,
+) -> PortResult<OpenedSharingPolicy> {
+    let (revision, _, _, _, inline_frame_hex) = parse_sharing_head(head);
+    let frame_hex = match inline_frame_hex {
+        Some(frame) => frame,
+        None => cloud
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadVersion {
+                workspace_id: scope.workspace_id.0.clone(),
+                credential: custody.credential_hex.clone(),
+                genesis_hash: scope.genesis_hash.clone(),
+                machine_id: scope.machine_id.0.clone(),
+                owner_membership_id: scope.owner_membership_id.clone(),
+                generation: scope.generation.clone(),
+                revision,
+            })
+            .await?["frameHex"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Forbidden,
+                    "missing encrypted machine sharing frame for active revision",
+                )
+            })?,
+    };
+    let frame_bytes = hex::decode(&frame_hex).map_err(|err| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid machine sharing frameHex: {err}"),
+        )
+    })?;
+    let snap = ledger_view.inspect_state();
+    let mut signer_revoked = false;
+    let (_outer, policy, _signer_id) = open_machine_sharing_frame_v1(
+        scope,
+        &frame_bytes,
+        |_epoch, signer_id| {
+            let pk_slice = ledger_view
+                .historical_device_signing_key(signer_id)
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Forbidden,
+                        "machine sharing signer device not found in verified ledger",
+                    )
+                })?;
+            if let Some(active_signer) = snap.devices.get(signer_id) {
+                if active_signer.membership_id != *owner {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "machine sharing policy signer membership mismatch",
+                    ));
+                }
+            } else {
+                signer_revoked = true;
+            }
+            <[u8; 97]>::try_from(pk_slice).map_err(|_| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "machine sharing signer P-384 key must be 97 bytes",
+                )
+            })
+        },
+        |epoch| custody.open_epoch_by_number(epoch),
+        &ProtocolProfile::LODY_V1,
+    )?;
+    if policy.revision as i64 != revision {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "machine sharing frame revision mismatch against head",
+        ));
+    }
+    Ok(OpenedSharingPolicy {
+        policy,
+        signer_revoked,
+    })
+}
+
+/// Signs `state` as this device's next policy and seals it under the given epoch key.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn seal_sharing_policy(
+    custody: &UnsealedWorkspaceCustody,
+    scope: MachineSharingScope,
+    state: MachineSharingState,
+    revision: u64,
+    previous_digest: Option<String>,
+    request_id: String,
+    epoch: u32,
+    epoch_key: &[u8; 32],
+    issued_at: u64,
+) -> PortResult<String> {
+    let profile = ProtocolProfile::LODY_V1;
+    let derived_id = custody.secrets.derive_identity(&profile).map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("derive identity for machine sharing: {e}"),
+        )
+    })?;
+    let dev_p384 = derive_device_p384_key(&custody.secrets.signature_seed, &profile);
+    let body = MachineSharingPolicyBody {
+        scope: scope.clone(),
+        revision,
+        previous_digest,
+        shared_with_team: state.shared_with_team,
+        projects: state.projects,
+        signer: hex::encode(custody.device_id),
+        issued_at,
+        request_id,
+        sessions: state.sessions,
+    };
+    let encoded_body = body.encode_cbor()?;
+    let sign_rnd = random_bytes::<RND_LEN>()?;
+    let sig = composite_sign(
+        &custody.secrets.signature_seed,
+        &profile,
+        &sign_rnd,
+        MACHINE_SHARING_V4_DOMAIN,
+        &encoded_body,
+    )
+    .map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("composite sign machine sharing policy: {e}"),
+        )
+    })?;
+    let outer = MachineSharingOuterEnvelope {
+        policy_bytes: encoded_body,
+        control_public_key: derived_id.control_public_key.to_vec(),
+        device_signing_public_key: derived_id.signing_public_key.to_vec(),
+        encryption_public_key: derived_id.encryption_public_key.to_vec(),
+        transport_public_key: derived_id.transport_public_key.to_vec(),
+        composite_signature: sig.to_vec(),
+    };
+    let nonce_bytes = random_bytes::<24>()?;
+    let frame_bytes = seal_machine_sharing_frame_v1_with_nonce(
+        &scope,
+        epoch,
+        epoch_key,
+        &custody.device_id,
+        dev_p384.private_scalar().as_slice(),
+        &outer,
+        &nonce_bytes,
+    )?;
+    Ok(hex::encode(frame_bytes))
+}
+
 async fn s5_machine_sharing_list(
     engine: &LoroE2eeRuntimeEngine,
     params: Value,
@@ -2045,7 +2225,6 @@ async fn s5_machine_sharing_list(
             .await?;
     let snap = ledger_view.inspect_state();
     let my_mid = hex::encode(custody.member_id);
-    let profile = ProtocolProfile::LODY_V1;
 
     let mut policies = Vec::new();
     for (did, dev) in &snap.devices {
@@ -2073,106 +2252,30 @@ async fn s5_machine_sharing_list(
         };
         scope.validate()?;
 
-        let head_res = match cloud
-            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadHead {
-                workspace_id: p.workspace_id.clone(),
-                credential: custody.credential_hex.clone(),
-                machine_id: machine_id.clone(),
-                owner_membership_id: owner_mid.clone(),
-                generation: generation.clone(),
-                include_version: Some(true),
-            })
-            .await
-        {
-            Ok(v) => Some(v),
-            Err(_) => cloud
-                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadHead {
-                    workspace_id: p.workspace_id.clone(),
-                    credential: custody.credential_hex.clone(),
-                    machine_id: machine_id.clone(),
-                    owner_membership_id: owner_mid.clone(),
-                    generation: generation.clone(),
-                    include_version: None,
-                })
-                .await
-                .ok(),
-        };
-        let (revision, removed, _digest, _expected_head, mut frame_hex_opt) =
-            parse_sharing_head(head_res.as_ref());
+        // A head that cannot be read lists as never shared, as before.
+        let head = read_sharing_head(&cloud, &custody, &scope).await;
+        let (revision, removed, _digest, _expected_head, _) =
+            parse_sharing_head(head.as_ref().ok());
 
         let mut shared_with_team = false;
         let mut projects = Vec::new();
         let mut signer_revoked = false;
-        let mut needs_re_sign = false;
 
         if !removed && revision > 0 {
-            if frame_hex_opt.is_none() {
-                let ver_res = cloud
-                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadVersion {
-                        workspace_id: p.workspace_id.clone(),
-                        credential: custody.credential_hex.clone(),
-                        machine_id: machine_id.clone(),
-                        owner_membership_id: owner_mid.clone(),
-                        generation: generation.clone(),
-                        revision,
-                    })
-                    .await?;
-                frame_hex_opt = ver_res["frameHex"].as_str().map(ToOwned::to_owned);
-            }
-            let frame_hex = frame_hex_opt.ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Forbidden,
-                    "missing encrypted machine sharing frame for active revision",
-                )
-            })?;
-            let frame_bytes = hex::decode(&frame_hex).map_err(|err| {
-                PortError::new(
-                    PortErrorKind::InvalidInput,
-                    format!("invalid machine sharing frameHex: {err}"),
-                )
-            })?;
-            let (_outer, verified_policy, _signer_id) = open_machine_sharing_frame_v1(
+            let opened = open_sharing_policy(
+                &cloud,
+                &custody,
+                &ledger_view,
                 &scope,
-                &frame_bytes,
-                |_epoch, signer_id| {
-                    let pk_slice = ledger_view
-                        .historical_device_signing_key(signer_id)
-                        .ok_or_else(|| {
-                            PortError::new(
-                                PortErrorKind::Forbidden,
-                                "machine sharing signer device not found in verified ledger",
-                            )
-                        })?;
-                    if let Some(active_signer) = snap.devices.get(signer_id) {
-                        if active_signer.membership_id != dev.membership_id {
-                            return Err(PortError::new(
-                                PortErrorKind::Forbidden,
-                                "machine sharing policy signer membership mismatch",
-                            ));
-                        }
-                    } else {
-                        signer_revoked = true;
-                        needs_re_sign = true;
-                    }
-                    <[u8; 97]>::try_from(pk_slice).map_err(|_| {
-                        PortError::new(
-                            PortErrorKind::InvalidInput,
-                            "machine sharing signer P-384 key must be 97 bytes",
-                        )
-                    })
-                },
-                |epoch| custody.open_epoch_by_number(epoch),
-                &profile,
-            )?;
-            if verified_policy.revision as i64 != revision {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "machine sharing frame revision mismatch against head",
-                ));
-            }
-            shared_with_team = verified_policy.shared_with_team;
-            projects = verified_policy.projects;
+                &dev.membership_id,
+                head.as_ref().ok(),
+            )
+            .await?;
+            signer_revoked = opened.signer_revoked;
+            shared_with_team = opened.policy.shared_with_team;
+            projects = opened.policy.projects;
         }
+        let needs_re_sign = signer_revoked;
 
         policies.push(E2eeMachineSharingPolicySummary {
             machine_id,
@@ -2232,6 +2335,7 @@ async fn s5_machine_sharing_update(
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadHead {
             workspace_id: p.workspace_id.clone(),
             credential: custody.credential_hex.clone(),
+            genesis_hash: custody.genesis_hash.clone(),
             machine_id: p.machine_id.clone(),
             owner_membership_id: owner_membership_id.clone(),
             generation: generation.clone(),
@@ -2260,15 +2364,6 @@ async fn s5_machine_sharing_update(
             )
         })?;
 
-    let profile = ProtocolProfile::LODY_V1;
-    let derived_id = custody.secrets.derive_identity(&profile).map_err(|e| {
-        PortError::new(
-            PortErrorKind::Internal,
-            format!("derive identity for machine sharing: {e}"),
-        )
-    })?;
-    let dev_p384 = derive_device_p384_key(&custody.secrets.signature_seed, &profile);
-
     let scope = MachineSharingScope {
         workspace_id: ws.clone(),
         genesis_hash: custody.genesis_hash.clone(),
@@ -2276,51 +2371,21 @@ async fn s5_machine_sharing_update(
         owner_membership_id: owner_membership_id.clone(),
         generation: generation.clone(),
     };
-    let body = MachineSharingPolicyBody {
-        scope: scope.clone(),
-        revision: next_revision,
-        previous_digest: previous_digest.clone(),
-        shared_with_team: p.shared_with_team,
-        projects: p.projects.clone().unwrap_or_default(),
-        signer: hex::encode(custody.device_id),
-        issued_at: engine.clock.now_epoch_ms().as_u64(),
-        request_id: request_id.clone(),
-        sessions: Vec::new(),
-    };
-    let encoded_body = body.encode_cbor()?;
-    let sign_rnd = random_bytes::<RND_LEN>()?;
-    let sig = composite_sign(
-        &custody.secrets.signature_seed,
-        &profile,
-        &sign_rnd,
-        MACHINE_SHARING_V4_DOMAIN,
-        &encoded_body,
-    )
-    .map_err(|e| {
-        PortError::new(
-            PortErrorKind::Internal,
-            format!("composite sign machine sharing policy: {e}"),
-        )
-    })?;
-    let outer = MachineSharingOuterEnvelope {
-        policy_bytes: encoded_body,
-        control_public_key: derived_id.control_public_key.to_vec(),
-        device_signing_public_key: derived_id.signing_public_key.to_vec(),
-        encryption_public_key: derived_id.encryption_public_key.to_vec(),
-        transport_public_key: derived_id.transport_public_key.to_vec(),
-        composite_signature: sig.to_vec(),
-    };
-    let nonce_bytes = random_bytes::<24>()?;
-    let frame_bytes = seal_machine_sharing_frame_v1_with_nonce(
-        &scope,
+    let frame_hex = seal_sharing_policy(
+        &custody,
+        scope,
+        MachineSharingState {
+            shared_with_team: p.shared_with_team,
+            projects: p.projects.clone().unwrap_or_default(),
+            sessions: Vec::new(),
+        },
+        next_revision,
+        previous_digest.clone(),
+        request_id.clone(),
         snap.epoch,
         &epoch_key,
-        &custody.device_id,
-        dev_p384.private_scalar().as_slice(),
-        &outer,
-        &nonce_bytes,
+        engine.clock.now_epoch_ms().as_u64(),
     )?;
-    let frame_hex = hex::encode(frame_bytes);
 
     let commit_reply = cloud
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingCommit {

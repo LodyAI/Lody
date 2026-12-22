@@ -495,8 +495,12 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                 workspace_id,
                 record_hex,
                 evidence_hex,
+                machine_pairing_session_id,
                 ..
             } => {
+                if let Some(session) = &machine_pairing_session_id {
+                    self.members.lock().machines.admitted(session);
+                }
                 if let Some(evidence) = &evidence_hex {
                     let gate = self.members.lock().admission_gate.take();
                     if let Some((entered, release)) = gate {
@@ -517,6 +521,9 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                     .append_ledger_event(&gid, page.head_seq, bytes)
                     .await
                     .map_err(|e| PortError::new(PortErrorKind::Conflict, e.to_string()))?;
+                if machine_pairing_session_id.is_some() {
+                    self.members.lock().machines.take_admission_fault()?;
+                }
                 Ok(json!({
                     "status": "committed",
                     "recordHash": hex::encode(hash),
@@ -529,11 +536,18 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                 ..
             } => {
                 self.members.lock().take_mailbox_fault()?;
-                self.mailbox
-                    .lock()
-                    .entry(workspace_id)
-                    .or_default()
-                    .push((id, frame_hex.clone()));
+                {
+                    let mut mailbox = self.mailbox.lock();
+                    let stored = mailbox.entry(workspace_id).or_default();
+                    // The reference mailbox refuses a different envelope under a used id.
+                    if stored.iter().any(|(i, f)| *i == id && *f != frame_hex) {
+                        return Err(PortError::new(PortErrorKind::Conflict, "replay"));
+                    }
+                    stored.push((id, frame_hex.clone()));
+                }
+                if std::mem::take(&mut self.members.lock().machines.lose_next_mailbox_reply) {
+                    return Err(PortError::new(PortErrorKind::Unavailable, "network down"));
+                }
                 Ok(json!({ "ok": true, "frameHex": frame_hex }))
             }
             E2eeConvexEndpoint::E2eeMailboxFetch { workspace_id, .. } => {

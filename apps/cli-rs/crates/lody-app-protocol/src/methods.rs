@@ -1425,6 +1425,12 @@ pub const UI_CLIENT_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_abandon_recovery_replacement",
     "desktop_inspect_recovery_file",
     "desktop_restore_from_recovery_file",
+    "desktop_read_machine_sharing",
+    "desktop_update_machine_sharing",
+    "desktop_begin_remote_machine_pairing",
+    "desktop_inspect_remote_machine_pairing",
+    "desktop_approve_remote_machine_pairing",
+    "desktop_cancel_remote_machine_pairing",
 ];
 
 /// Explicit allowlist of E2EE actions permitted for `DesktopHost` (including `export_notification_keys`).
@@ -1529,6 +1535,12 @@ pub const DESKTOP_HOST_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_abandon_recovery_replacement",
     "desktop_inspect_recovery_file",
     "desktop_restore_from_recovery_file",
+    "desktop_read_machine_sharing",
+    "desktop_update_machine_sharing",
+    "desktop_begin_remote_machine_pairing",
+    "desktop_inspect_remote_machine_pairing",
+    "desktop_approve_remote_machine_pairing",
+    "desktop_cancel_remote_machine_pairing",
 ];
 
 /// Explicit allowlist of read/presence `machine` actions permitted for `UiClient`.

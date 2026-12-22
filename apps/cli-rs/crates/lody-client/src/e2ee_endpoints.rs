@@ -171,6 +171,7 @@ pub enum E2eeConvexEndpoint {
     E2eeMachineSharingReadHead {
         workspace_id: String,
         credential: Zeroizing<String>,
+        genesis_hash: String,
         machine_id: String,
         owner_membership_id: String,
         generation: String,
@@ -179,6 +180,7 @@ pub enum E2eeConvexEndpoint {
     E2eeMachineSharingReadVersion {
         workspace_id: String,
         credential: Zeroizing<String>,
+        genesis_hash: String,
         machine_id: String,
         owner_membership_id: String,
         generation: String,
@@ -689,6 +691,7 @@ impl E2eeConvexEndpoint {
             Self::E2eeMachineSharingReadHead {
                 workspace_id,
                 credential,
+                genesis_hash,
                 machine_id,
                 owner_membership_id,
                 generation,
@@ -697,6 +700,7 @@ impl E2eeConvexEndpoint {
                 let mut args = json!({
                     "workspaceId": workspace_id,
                     "credential": credential.as_str(),
+                    "genesisHash": genesis_hash,
                     "machineId": machine_id,
                     "ownerMembershipId": owner_membership_id,
                     "generation": generation,
@@ -711,6 +715,7 @@ impl E2eeConvexEndpoint {
             Self::E2eeMachineSharingReadVersion {
                 workspace_id,
                 credential,
+                genesis_hash,
                 machine_id,
                 owner_membership_id,
                 generation,
@@ -718,6 +723,7 @@ impl E2eeConvexEndpoint {
             } => json!({
                 "workspaceId": workspace_id,
                 "credential": credential.as_str(),
+                "genesisHash": genesis_hash,
                 "machineId": machine_id,
                 "ownerMembershipId": owner_membership_id,
                 "generation": generation,

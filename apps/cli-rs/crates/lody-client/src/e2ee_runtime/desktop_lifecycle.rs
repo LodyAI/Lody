@@ -1992,6 +1992,28 @@ impl LoroE2eeRuntimeEngine {
             "desktop_transfer_ownership" => {
                 Box::pin(self.handle_desktop_transfer_ownership(workspace_id, payload)).await
             }
+            "desktop_read_machine_sharing" => {
+                Box::pin(self.handle_desktop_read_machine_sharing(workspace_id, payload)).await
+            }
+            "desktop_update_machine_sharing" => {
+                Box::pin(self.handle_desktop_update_machine_sharing(workspace_id, payload)).await
+            }
+            "desktop_begin_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_begin_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_inspect_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_inspect_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_approve_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_approve_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
+            "desktop_cancel_remote_machine_pairing" => {
+                Box::pin(self.handle_desktop_cancel_remote_machine_pairing(workspace_id, payload))
+                    .await
+            }
             "desktop_pending_member_join" => {
                 Box::pin(self.handle_desktop_pending_member_join(workspace_id)).await
             }

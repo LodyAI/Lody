@@ -2469,6 +2469,97 @@ void test('e2eeRuntime routes member management channels to lody-app-server with
   }
 })
 
+void test('e2eeRuntime routes machine sharing and remote pairing to lody-app-server without Main fallback', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  const seen = []
+  const fallbackInvocations = []
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request' || data.method !== 'client/execute') return
+    const cmd = data.params.command
+    seen.push([cmd.action, cmd.workspace_id, cmd.payload])
+    port2.postMessage({
+      type: 'rpc-response',
+      id: data.id,
+      result: { reply: { kind: 'json', schema_version: 1, data: { echo: cmd.action } } }
+    })
+  })
+  const router = createAppServerIpcRouter({
+    docBridge: new AppServerDocBridgeAdapter({ client }),
+    fallbackIpc: {
+      async invoke(channel, ...args) {
+        fallbackInvocations.push({ channel, args })
+        return { via: 'fallback' }
+      },
+      on() {
+        return () => {}
+      },
+      send() {}
+    },
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    })
+  })
+  const session = '2'.repeat(32)
+  const change = { kind: 'machine', sharedWithTeam: true }
+  const cases = [
+    [
+      'readMachineSharing',
+      ['ws-s', 'machine-1'],
+      'desktop_read_machine_sharing',
+      { machineId: 'machine-1' }
+    ],
+    [
+      'updateMachineSharing',
+      ['ws-s', 'machine-1', 'gen', 'req', change],
+      'desktop_update_machine_sharing',
+      { machineId: 'machine-1', generation: 'gen', requestId: 'req', change }
+    ],
+    [
+      'beginRemoteMachinePairing',
+      ['ws-s'],
+      'desktop_begin_remote_machine_pairing',
+      { deploymentUrl: 'https://deploy.example.test', ingressUrl: 'https://site.example.test' }
+    ],
+    [
+      'inspectRemoteMachinePairing',
+      ['ws-s', session],
+      'desktop_inspect_remote_machine_pairing',
+      { pairingSessionId: session }
+    ],
+    [
+      'approveRemoteMachinePairing',
+      ['ws-s', session, 'summary'],
+      'desktop_approve_remote_machine_pairing',
+      { pairingSessionId: session, summary: 'summary' }
+    ],
+    [
+      'cancelRemoteMachinePairing',
+      ['ws-s', session],
+      'desktop_cancel_remote_machine_pairing',
+      { pairingSessionId: session }
+    ]
+  ]
+  globalThis.__LODY_CLOUD_ENDPOINTS__ = {
+    VITE_CONVEX_DEPLOY_URL: 'https://deploy.example.test',
+    VITE_SERVER_URL: 'https://site.example.test'
+  }
+  try {
+    for (const [method, args, action] of cases) {
+      assert.deepEqual(await router.invoke('e2ee.' + method, ...args), { echo: action }, method)
+    }
+  } finally {
+    delete globalThis.__LODY_CLOUD_ENDPOINTS__
+  }
+  assert.deepEqual(
+    seen,
+    cases.map(([, , action, payload]) => [action, 'ws-s', payload])
+  )
+  assert.deepEqual(fallbackInvocations, [])
+})
+
 void test('createAppServerIpcRouter admits multiple attached workspaces concurrently regardless of activeWorkspace and resets on fence update', async () => {
   assert.equal(
     isAppServerWorkspaceAttached(
