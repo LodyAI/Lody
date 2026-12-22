@@ -2993,3 +2993,566 @@ fn cli_defer_agent_subsystem_flag_defaults_false_for_standalone_and_parses_for_e
         _ => panic!("expected Serve"),
     }
 }
+
+#[cfg(unix)]
+fn build_r3_sqlite_e2ee_engine(
+    dir: &Path,
+    account_id: &str,
+) -> (
+    Arc<LoroEngineHub>,
+    lody_client::LoroE2eeRuntimeEngine,
+    Arc<dyn loro_e2ee::E2eeStore>,
+) {
+    use lody_client::{ClientE2eeEngine, ClientHostBridge, KekCustodyPort, LoroE2eeRuntimeEngine};
+    use lody_core::{
+        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
+        ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{
+        MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken, UserId,
+    };
+    use loro_e2ee::{E2eeBackend, E2eeStore, SimControlCloud, SqliteE2eeStore};
+    use loro_repo_client::ClientOptions;
+
+    struct StaticAccountBackend {
+        profile: ServerProfile,
+        account_id: String,
+    }
+
+    #[async_trait]
+    impl AuthAndAccessPort for StaticAccountBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn verify_delegated_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn register_machine(&self, _w: &WorkspaceId, _m: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId(self.account_id.clone())))
+        }
+        fn cached_user_id(&self) -> Option<UserId> {
+            Some(UserId(self.account_id.clone()))
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for StaticAccountBackend {
+        async fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+    }
+
+    impl LodyControlBackend for StaticAccountBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.profile
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+
+    struct InMemoryKekPort {
+        blobs: parking_lot::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl KekCustodyPort for InMemoryKekPort {
+        async fn load_kek(&self, namespace: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
+            Ok(self
+                .blobs
+                .lock()
+                .get(&(namespace.to_string(), key_id.to_string()))
+                .cloned())
+        }
+
+        async fn store_kek(
+            &self,
+            namespace: &str,
+            key_id: &str,
+            wrapped_kek: &[u8],
+        ) -> PortResult<()> {
+            self.blobs.lock().insert(
+                (namespace.to_string(), key_id.to_string()),
+                wrapped_kek.to_vec(),
+            );
+            Ok(())
+        }
+
+        async fn delete_kek(&self, namespace: &str, key_id: &str) -> PortResult<()> {
+            self.blobs
+                .lock()
+                .remove(&(namespace.to_string(), key_id.to_string()));
+            Ok(())
+        }
+    }
+
+    struct SimpleHostBridge {
+        kek: InMemoryKekPort,
+    }
+
+    #[async_trait]
+    impl ClientHostBridge for SimpleHostBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(Some("bearer-r3".to_string()))
+        }
+        fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+            Some(&self.kek)
+        }
+    }
+
+    let server_id = ServerId::official_cloud();
+    let profile = ServerProfile {
+        server_id,
+        server_origin: "https://api.lody.ai".to_string(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "inst-r3-p0".to_string(),
+            control_api_url: "https://api.lody.ai/api".to_string(),
+            auth_issuer_url: "https://api.lody.ai".to_string(),
+            site_origin: None,
+            auth_methods: Vec::new(),
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities::local_only(),
+        },
+        network: BackendNetworkPolicy::default(),
+    };
+    let hub = LoroEngineHub::open_dir(dir, MachineId("m-r3-p0".to_string())).expect("open hub");
+    let repo_client = hub.engine().connect_in_process(ClientOptions::default());
+    let sqlite_store: Arc<dyn E2eeStore> =
+        Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("open sqlite"));
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let backend: Arc<dyn LodyControlBackend> = Arc::new(StaticAccountBackend {
+        profile,
+        account_id: account_id.to_string(),
+    });
+    let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(SimpleHostBridge {
+        kek: InMemoryKekPort {
+            blobs: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        },
+    });
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let engine = LoroE2eeRuntimeEngine::new(
+        repo_client,
+        backend,
+        host_bridge,
+        Arc::clone(&sqlite_store),
+        clock,
+    )
+    .with_blind_backend(sim_cloud as Arc<dyn E2eeBackend>);
+    engine.set_pin_store_dir(dir).expect("bind pins");
+    (hub, engine, sqlite_store)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p0_r3_repro_a_reset_retry_after_plan_write_failure_preserves_post_reset_creation_on_sqlite()
+ {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_hub, engine, _sqlite) = build_r3_sqlite_e2ee_engine(dir.path(), "acct-a");
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let acct_hash = hex::encode(Sha256::digest(b"acct-a"));
+
+    let ClientReply::Json {
+        data: prep_orig, ..
+    } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r3_repro_a_orig_01",
+                "name": "Original Vault",
+                "slug": "original-vault",
+            }),
+        )
+        .await
+        .expect("prepare orig")
+    else {
+        panic!("expected json");
+    };
+    let gh_orig = prep_orig["genesisHashHex"].as_str().unwrap().to_string();
+    let ws_orig = WorkspaceId("ws-r3-orig".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws_orig,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_orig.0,
+                "genesisHash": gh_orig,
+                "requestId": "req_r3_repro_a_orig_01",
+            }),
+        )
+        .await
+        .expect("record orig");
+
+    let plans_acct_dir = dir.path().join("e2ee_reset_plans").join(&acct_hash);
+    std::fs::create_dir_all(&plans_acct_dir).expect("mkdir plans dir");
+    std::fs::set_permissions(&plans_acct_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod plans read-only");
+
+    let reset_id_a = "aaaa3333-2222-4333-8444-555555555551";
+    let fail_a = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_reset_identity",
+            json!({
+                "resetId": reset_id_a,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await;
+    std::fs::set_permissions(&plans_acct_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restore plans perms");
+    assert!(fail_a.is_err(), "Repro A: reset must fail on plan write");
+    assert!(
+        dir.path()
+            .join("e2ee_reset_archives")
+            .join(&acct_hash)
+            .join(reset_id_a)
+            .join("manifest.json")
+            .exists(),
+        "Repro A: archive manifest must already be written on disk"
+    );
+    assert!(
+        !plans_acct_dir.join(format!("{reset_id_a}.json")).exists(),
+        "Repro A: plan file must not exist yet"
+    );
+
+    // Disk recovers; user runs a new prepareCreation producing genesis G_a.
+    let ClientReply::Json {
+        data: prep_post_a, ..
+    } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r3_repro_a_post_01",
+                "name": "Post Reset Vault A",
+                "slug": "post-reset-vault-a",
+            }),
+        )
+        .await
+        .expect("prepare post-a")
+    else {
+        panic!("expected json");
+    };
+    let gh_post_a = prep_post_a["genesisHashHex"].as_str().unwrap().to_string();
+
+    // Retry the old resetId_a: must derive scope from existing archive, delete ws_orig only,
+    // and leave G_a completely untouched.
+    engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_reset_identity",
+            json!({
+                "resetId": reset_id_a,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await
+        .expect("Repro A: retry reset must succeed");
+
+    // Original workspace must be removed.
+    assert!(
+        engine
+            .execute_e2ee_command(
+                &ws_orig,
+                "desktop_read_identity",
+                json!({ "accountId": "acct-a", "workspaceId": ws_orig.0 }),
+            )
+            .await
+            .is_err(),
+        "Repro A: original archived workspace must be deleted"
+    );
+
+    // Post-reset creation G_a must still record and open cleanly!
+    let ws_post_a = WorkspaceId("ws-r3-post-a".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws_post_a,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_post_a.0,
+                "genesisHash": gh_post_a,
+                "requestId": "req_r3_repro_a_post_01",
+            }),
+        )
+        .await
+        .expect("Repro A: post-reset creation G_a must NOT be deleted by old reset retry");
+    let ClientReply::Json {
+        data: open_post_a, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws_post_a,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("Repro A: open post-reset workspace must succeed")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(open_post_a["hasCurrentKey"], json!(true));
+    assert_eq!(open_post_a["genesisHash"], json!(gh_post_a));
+
+    let ClientReply::Json { data: reprep_a, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r3_repro_a_post_01",
+                "name": "Post Reset Vault A",
+                "slug": "post-reset-vault-a",
+            }),
+        )
+        .await
+        .expect("re-prepare post-a")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(
+        reprep_a["genesisHashHex"],
+        json!(gh_post_a),
+        "Repro A: re-preparing post-reset request must return identical genesis G_a"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p0_r3_repro_b_reset_retry_after_receipt_failure_preserves_reprepared_creation_and_recreated_ws_on_sqlite()
+ {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_hub, engine, _sqlite) = build_r3_sqlite_e2ee_engine(dir.path(), "acct-a");
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let acct_hash = hex::encode(Sha256::digest(b"acct-a"));
+
+    // Seed both a pending creation R -> G0 and an existing workspace ws_reused -> G_ws0.
+    let ClientReply::Json { data: prep_b0, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r3_repro_b_same_01",
+                "name": "Repro B Vault",
+                "slug": "repro-b-vault",
+            }),
+        )
+        .await
+        .expect("prepare b0")
+    else {
+        panic!("expected json");
+    };
+    let gh_b0 = prep_b0["genesisHashHex"].as_str().unwrap().to_string();
+
+    let ClientReply::Json { data: prep_ws0, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r3_repro_b_ws_old",
+                "name": "Old WS",
+                "slug": "old-ws",
+            }),
+        )
+        .await
+        .expect("prepare ws0")
+    else {
+        panic!("expected json");
+    };
+    let gh_ws0 = prep_ws0["genesisHashHex"].as_str().unwrap().to_string();
+    let ws_reused = WorkspaceId("ws-r3-reused".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws_reused,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_reused.0,
+                "genesisHash": gh_ws0,
+                "requestId": "req_r3_repro_b_ws_old",
+            }),
+        )
+        .await
+        .expect("record ws0");
+
+    let receipts_acct_dir = dir.path().join("e2ee_reset_receipts").join(&acct_hash);
+    std::fs::create_dir_all(&receipts_acct_dir).expect("mkdir receipts dir");
+    std::fs::set_permissions(&receipts_acct_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod receipts read-only");
+
+    let reset_id_b = "bbbb3333-2222-4333-8444-555555555552";
+    let fail_b = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_reset_identity",
+            json!({
+                "resetId": reset_id_b,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await;
+    std::fs::set_permissions(&receipts_acct_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restore receipts perms");
+    assert!(fail_b.is_err(), "Repro B: reset must fail on receipt write");
+    assert!(
+        dir.path()
+            .join("e2ee_reset_plans")
+            .join(&acct_hash)
+            .join(format!("{reset_id_b}.json"))
+            .exists(),
+        "Repro B: plan file must exist after failed receipt write"
+    );
+
+    // Re-prepare the SAME requestId R -> creates a new genesis G1 != G0!
+    let ClientReply::Json { data: prep_b1, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r3_repro_b_same_01",
+                "name": "Repro B Vault",
+                "slug": "repro-b-vault",
+            }),
+        )
+        .await
+        .expect("re-prepare R after reset deleted G0")
+    else {
+        panic!("expected json");
+    };
+    let gh_b1 = prep_b1["genesisHashHex"].as_str().unwrap().to_string();
+    assert_ne!(
+        gh_b1, gh_b0,
+        "re-prepared request must have fresh genesis G1"
+    );
+
+    // Also re-create ws_reused under the exact same workspaceId with a new genesis!
+    let ClientReply::Json {
+        data: prep_ws_new, ..
+    } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r3_repro_b_ws_new",
+                "name": "Recreated Same WS",
+                "slug": "recreated-same-ws",
+            }),
+        )
+        .await
+        .expect("prepare recreated same ws")
+    else {
+        panic!("expected json");
+    };
+    let gh_ws_new = prep_ws_new["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .execute_e2ee_command(
+            &ws_reused,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_reused.0,
+                "genesisHash": gh_ws_new,
+                "requestId": "req_r3_repro_b_ws_new",
+            }),
+        )
+        .await
+        .expect("record recreated ws under same workspaceId");
+
+    // Retry reset_id_b: must NOT delete G1 (same requestId R, new genesis) or recreated ws_reused!
+    engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_reset_identity",
+            json!({
+                "resetId": reset_id_b,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await
+        .expect("Repro B: retry reset must succeed");
+
+    // G1 must still record & open cleanly!
+    let ws_post_b = WorkspaceId("ws-r3-post-b".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws_post_b,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_post_b.0,
+                "genesisHash": gh_b1,
+                "requestId": "req_r3_repro_b_same_01",
+            }),
+        )
+        .await
+        .expect("Repro B: re-prepared creation G1 must NOT be deleted by old reset retry");
+    let ClientReply::Json {
+        data: open_post_b, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws_post_b,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("Repro B: open ws-r3-post-b must succeed")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(open_post_b["hasCurrentKey"], json!(true));
+    assert_eq!(open_post_b["genesisHash"], json!(gh_b1));
+
+    // And the workspace recreated under ws_reused with a newer genesis must ALSO survive!
+    let ClientReply::Json {
+        data: open_recreated,
+        ..
+    } = engine
+        .execute_e2ee_command(
+            &ws_reused,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("Repro B: workspace recreated under same workspaceId must NOT be deleted")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(open_recreated["hasCurrentKey"], json!(true));
+    assert_eq!(open_recreated["genesisHash"], json!(gh_ws_new));
+}
