@@ -7,6 +7,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -46,7 +47,10 @@ import {
   type GitCredentialBrokerAuth,
   type WorktreeManagerSource,
 } from './worktree/worktree-manager';
-import { markWorktreeArtifactsCleaned } from './worktree/worktree-artifact-cleaner';
+import {
+  hasWorktreeArtifactsCleaned,
+  markWorktreeArtifactsCleaned,
+} from './worktree/worktree-artifact-cleaner';
 import { getReclaimedFilesDir } from './worktree/worktree-reclaim';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
@@ -1844,6 +1848,80 @@ describe('SessionManager worktree setup', () => {
     expect(readFileSync(path.join(worktreePath, '.env'), 'utf8')).toBe('TOKEN=local\n');
     expect(worktrees.hasPendingReclaim(sessionId)).toBe(false);
     expect(warnings).toEqual([]);
+  });
+
+  it('keeps local files when setup runs again, fails, or races with an edit', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    appendFileSync(path.join(sourceDir, '.git', 'info', 'exclude'), '.env\n');
+    const sessionId = 'setup-rerun-session' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const config = createSessionConfig({
+      sessionId,
+      branch: 'main',
+      workdir: sourceDir,
+      project: {
+        kind: 'local',
+        localProjectId: 'local-project-1' as LocalProjectId,
+        branch: 'main',
+        useWorktree: true,
+      },
+    });
+    await createSessionInner(manager, config);
+    const worktreePath = getWorktreeManager({
+      repoId: deriveRepoIdFromLocalProjectPath(sourceDir),
+      source: { kind: 'local-shared', originalRootPath: sourceDir },
+      logger: createLogger(),
+    }).getWorktreeHostPath(sessionId);
+    const env = path.join(worktreePath, '.env');
+    const writesTemplate = async () => writeFileSync(env, 'TOKEN=example\n');
+    writeFileSync(env, 'TOKEN=local\n');
+    await markWorktreeArtifactsCleaned(worktreePath);
+
+    // The script copies its template, then a later step fails; the next turn runs it again.
+    vi.mocked(runWorktreeSetup).mockImplementationOnce(async () => {
+      await writesTemplate();
+      throw new Error('install failed');
+    });
+    await createSessionInner(manager, { ...config, resume: true }).catch(() => undefined);
+    expect(readFileSync(env, 'utf8')).toBe('TOKEN=local\n');
+    expect(hasWorktreeArtifactsCleaned(worktreePath)).toBe(true);
+
+    // The root and a child Tab ask for it together: it runs once.
+    const rerun = (run: () => Promise<void>) =>
+      (
+        manager as unknown as {
+          rerunWorktreeSetup(id: SessionId, dir: string, run: () => Promise<void>): Promise<void>;
+        }
+      ).rerunWorktreeSetup(sessionId, worktreePath, run);
+    let runs = 0;
+    const countedTemplate = async () => {
+      runs += 1;
+      await writesTemplate();
+    };
+    await Promise.all([rerun(countedTemplate), rerun(countedTemplate)]);
+    expect(runs).toBe(1);
+    expect(readFileSync(env, 'utf8')).toBe('TOKEN=local\n');
+
+    // An edit made while setup runs is replaced but stays recoverable.
+    const reclaimedDir = path.dirname(getReclaimedFilesDir(worktreePath));
+    rmSync(reclaimedDir, { recursive: true, force: true });
+    await markWorktreeArtifactsCleaned(worktreePath);
+    await rerun(async () => writeFileSync(env, 'TOKEN=edited\n'));
+    expect(readFileSync(env, 'utf8')).toBe('TOKEN=local\n');
+    const [setAside] = readdirSync(reclaimedDir);
+    expect(readFileSync(path.join(reclaimedDir, setAside ?? '', 'files', '.env'), 'utf8')).toBe(
+      'TOKEN=edited\n'
+    );
   });
 
   it('never degrades a worktree resume into the original project directory', async () => {

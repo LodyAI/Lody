@@ -1,6 +1,10 @@
 import fs from 'fs';
 import path from 'path';
 
+import { runCommandTextLegacy } from '@lody/shared/node/process';
+
+import { toShared } from '@/platform/process-options';
+
 import { rethrowWorktreeGitInfrastructureFailure } from './git-execution-legacy';
 import {
   containsNestedGitRepo,
@@ -21,6 +25,7 @@ export const RECLAIM_KEPT_BYTES_LIMIT = 20 * 1024 * 1024;
 const MANIFEST_FILE = 'manifest.json';
 const FILES_DIR = 'files';
 const MANIFEST_VERSION = 1;
+const LOCAL_FILES_GIT_TIMEOUT_MS = 30_000;
 
 export type ReclaimRetainReason =
   | 'detached-head'
@@ -57,7 +62,7 @@ export function getReclaimedFilesDir(worktreePath: string): string {
   return path.join(path.dirname(path.dirname(resolved)), 'reclaimed', path.basename(resolved));
 }
 
-/** Files already put back, held until setup has run (see `reapplyRestoredFiles`). */
+/** Local files held while setup runs again (see `runSetupKeepingLocalFiles`). */
 const getRestoredFilesDir = (worktreePath: string): string =>
   `${getReclaimedFilesDir(worktreePath)}.restored`;
 
@@ -172,7 +177,9 @@ export async function inspectDormantWorktree(
       [`--git-dir=${moduleGitDir}`, 'rev-list', '-n', '1', 'HEAD', '--all', '--not', '--remotes'],
       worktreePath
     );
-    if (unpublished !== '') return { eligible: false, reason: 'submodule-unpublished' };
+    if (unpublished !== '' || !(await isHeadHistoryPublished(moduleGitDir, worktreePath, runGit))) {
+      return { eligible: false, reason: 'submodule-unpublished' };
+    }
   }
 
   const entries: KeptEntry[] = [];
@@ -244,6 +251,32 @@ async function inspectSubmoduleDir(
   const dotGit = children.find((child) => child.name === '.git');
   if (dotGit) return dotGit.isFile() ? 'populated' : 'nested-repository';
   return children.length === 0 ? 'empty' : 'submodule-kept-files';
+}
+
+/**
+ * Whether every commit HEAD ever pointed to in this submodule is on a remote. A commit
+ * made on a detached HEAD and recorded by the parent repository leaves no local ref
+ * behind once the parent switches branches; only HEAD's reflog still names it.
+ */
+async function isHeadHistoryPublished(
+  moduleGitDir: string,
+  cwd: string,
+  runGit: ReclaimGitRunner
+): Promise<boolean> {
+  const gitDir = `--git-dir=${moduleGitDir}`;
+  const history = await gitSucceeds(runGit, [gitDir, 'rev-list', '--walk-reflogs', 'HEAD'], cwd);
+  if (history === null) return false;
+  const commits = [...new Set(history.split('\n').filter(Boolean))];
+  for (let start = 0; start < commits.length; start += 200) {
+    const batch = commits.slice(start, start + 200);
+    const unpublished = await gitSucceeds(
+      runGit,
+      [gitDir, 'rev-list', '-n', '1', '--ignore-missing', ...batch, '--not', '--remotes'],
+      cwd
+    );
+    if (unpublished !== '') return false;
+  }
+  return true;
 }
 
 /** Every Git directory under `<git-dir>/modules`, nested submodules included. */
@@ -322,12 +355,23 @@ export async function saveReclaimedFiles(
   inspection: Extract<DormantWorktreeInspection, { eligible: true }>,
   nowMs: number
 ): Promise<void> {
-  const target = getReclaimedFilesDir(worktreePath);
+  await writeBundle(worktreePath, getReclaimedFilesDir(worktreePath), {
+    version: MANIFEST_VERSION,
+    branchName: inspection.branchName,
+    reclaimedAt: nowMs,
+    entries: inspection.entries,
+  });
+}
+
+async function writeBundle(
+  worktreePath: string,
+  target: string,
+  manifest: ReclaimManifest
+): Promise<void> {
   await fs.promises.mkdir(path.dirname(target), { recursive: true });
-  await fs.promises.rm(getRestoredFilesDir(worktreePath), { recursive: true, force: true });
-  const staging = await fs.promises.mkdtemp(`${target}.staging-`);
+  const staging = await fs.promises.mkdtemp(`${getReclaimedFilesDir(worktreePath)}.staging-`);
   try {
-    for (const entry of inspection.entries) {
+    for (const entry of manifest.entries) {
       const destination = path.join(staging, FILES_DIR, entry.path);
       await fs.promises.mkdir(path.dirname(destination), { recursive: true });
       if (entry.type === 'symlink') {
@@ -336,12 +380,6 @@ export async function saveReclaimedFiles(
         await fs.promises.copyFile(path.join(worktreePath, entry.path), destination);
       }
     }
-    const manifest: ReclaimManifest = {
-      version: MANIFEST_VERSION,
-      branchName: inspection.branchName,
-      reclaimedAt: nowMs,
-      entries: inspection.entries,
-    };
     await fs.promises.writeFile(path.join(staging, MANIFEST_FILE), JSON.stringify(manifest));
     await fs.promises.rename(staging, target);
   } catch (error) {
@@ -458,13 +496,117 @@ export async function restoreReclaimedFiles(
   return { restored, conflicts };
 }
 
+const gitText: ReclaimGitRunner = async (args, cwd) => {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))
+  );
+  const output = await runCommandTextLegacy(
+    {
+      command: 'git',
+      args: ['--no-optional-locks', ...args],
+      cwd,
+      env,
+      timeout: LOCAL_FILES_GIT_TIMEOUT_MS,
+      check: 'none',
+    },
+    toShared()
+  );
+  if (output.code !== 0) {
+    throw new Error(`git ${args[0]} failed in ${cwd}: ${output.stderr.trim()}`);
+  }
+  return output.stdout;
+};
+
 /**
- * Puts restored files back over whatever setup wrote, then drops the held copy. Setup
- * scripts commonly create local configuration (`cp .env.example .env`), which must not
- * replace the conversation's own version. Returns the replaced paths.
+ * Runs setup again in a worktree that already went through it, keeping the conversation's
+ * own ignored files: setup scripts commonly write local configuration
+ * (`cp .env.example .env`) that must not replace them. The copy is durable, so a run cut
+ * short by a restart still has the original versions next time. A version found in their
+ * place afterwards is set aside, not dropped, because it may be a user's edit made
+ * meanwhile. Files beyond the size limit are not covered.
  */
-export async function reapplyRestoredFiles(worktreePath: string): Promise<string[]> {
+export async function runSetupKeepingLocalFiles(
+  worktreePath: string,
+  nowMs: number,
+  runSetup: () => Promise<void>
+): Promise<{ replaced: string[]; setAsideDir: string }> {
   const held = getRestoredFilesDir(worktreePath);
+  // A copy already there comes from the restore, or from a run that never finished.
+  if (!fs.existsSync(held)) {
+    await writeBundle(worktreePath, held, {
+      version: MANIFEST_VERSION,
+      branchName: '',
+      reclaimedAt: nowMs,
+      entries: await listLocalFiles(worktreePath),
+    });
+  }
+  const setAsideDir = `${getReclaimedFilesDir(worktreePath)}.conflicts-${nowMs}`;
+  let replaced: string[] = [];
+  try {
+    await runSetup();
+  } finally {
+    replaced = await reapplyHeldFiles(worktreePath, held, setAsideDir);
+  }
+  return { replaced, setAsideDir };
+}
+
+async function listLocalFiles(worktreePath: string): Promise<KeptEntry[]> {
+  const entries: KeptEntry[] = [];
+  const verdicts = new Map<string, boolean>();
+  let budget = RECLAIM_KEPT_BYTES_LIMIT;
+  const repoRoots = [worktreePath];
+  for (const repoRoot of repoRoots) {
+    for (const line of splitNul(await gitText(['ls-files', '-z', '--stage'], repoRoot))) {
+      if (!line.startsWith('160000 ')) continue;
+      const submodule = path.join(repoRoot, line.slice(line.indexOf('\t') + 1));
+      if (fs.existsSync(path.join(submodule, '.git'))) repoRoots.push(submodule);
+    }
+    const ignored = splitNul(
+      await gitText(
+        ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'],
+        repoRoot
+      )
+    );
+    const prefix = path.relative(worktreePath, repoRoot).split(path.sep).join('/');
+    for (const listed of ignored) {
+      const relative = listed.replace(/\/$/, '');
+      if ((await findArtifactDir(repoRoot, relative, verdicts)) !== null) continue;
+      const found = path.posix.join(prefix, relative);
+      budget -= await collectCopyable(worktreePath, found, entries, budget);
+    }
+  }
+  return entries;
+}
+
+/** Like `collectKept`, but leaves out what does not fit instead of refusing. */
+async function collectCopyable(
+  worktreePath: string,
+  relative: string,
+  entries: KeptEntry[],
+  budget: number
+): Promise<number> {
+  const absolute = path.join(worktreePath, relative);
+  const stat = await fs.promises.lstat(absolute);
+  if (!stat.isDirectory()) {
+    const used = await collectKept(worktreePath, relative, entries, budget);
+    return typeof used === 'number' ? used : 0;
+  }
+  const children = await fs.promises.readdir(absolute, { withFileTypes: true });
+  if (children.some((child) => child.name === '.git')) return 0;
+  let used = 0;
+  for (const child of children) {
+    if (child.isDirectory() && DEFAULT_ARTIFACT_DIR_NAMES.has(child.name)) continue;
+    const childPath = path.posix.join(relative, child.name);
+    used += await collectCopyable(worktreePath, childPath, entries, budget - used);
+  }
+  return used;
+}
+
+async function reapplyHeldFiles(
+  worktreePath: string,
+  held: string,
+  setAsideDir: string
+): Promise<string[]> {
   const manifest = await readManifest(held);
   if (!manifest) return [];
   const worktreeRoot = await fs.promises.realpath(worktreePath);
@@ -475,18 +617,13 @@ export async function reapplyRestoredFiles(worktreePath: string): Promise<string
     const destination = path.join(worktreeRoot, entry.path);
     if (!(await ensureParentInside(worktreeRoot, entry.path))) continue;
     if (fs.existsSync(destination) || isDanglingSymlink(destination)) {
-      if (!fs.existsSync(held)) break;
       if (await sameEntry(source, destination, entry)) continue;
-      if ((await fs.promises.lstat(destination)).isDirectory()) continue;
+      const setAside = path.join(setAsideDir, FILES_DIR, entry.path);
+      await fs.promises.mkdir(path.dirname(setAside), { recursive: true });
+      await fs.promises.rename(destination, setAside);
+      replaced.push(entry.path);
     }
-    try {
-      await writeEntry(source, destination, entry);
-    } catch (error) {
-      // The root's and a child Tab's setup can finish together; the other pass is done.
-      if (hasErrorCode(error, 'ENOENT') && !fs.existsSync(held)) break;
-      throw error;
-    }
-    replaced.push(entry.path);
+    await writeEntry(source, destination, entry);
   }
   await fs.promises.rm(held, { recursive: true, force: true });
   return replaced;

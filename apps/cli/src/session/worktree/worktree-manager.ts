@@ -1806,6 +1806,9 @@ export class WorktreeManager {
       if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
       const worktreePath = this.getWorktreeHostPath(sessionId);
       if (!fs.existsSync(worktreePath)) return null;
+      if (hasUnfinishedRestore(worktreePath)) {
+        return { eligible: false, reason: 'kept-files-pending' };
+      }
       return inspectDormantWorktree(worktreePath, (args, cwd) => this.runGit(args, cwd), options);
     });
   }
@@ -1833,7 +1836,7 @@ export class WorktreeManager {
       if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
       const worktreePath = this.getWorktreeHostPath(sessionId);
       if (!fs.existsSync(worktreePath)) return { kind: 'retained', reason: 'missing' };
-      if (hasReclaimedFiles(worktreePath)) {
+      if (hasUnfinishedRestore(worktreePath)) {
         return { kind: 'retained', reason: 'kept-files-pending' };
       }
       if (await options.shouldAbort()) return { kind: 'retained', reason: 'aborted' };

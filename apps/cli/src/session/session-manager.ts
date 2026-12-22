@@ -148,7 +148,7 @@ import {
   scriptApprovalItem,
   stdioApprovalItem,
 } from '@/lib/execution-approval';
-import { reapplyRestoredFiles } from './worktree/worktree-reclaim';
+import { runSetupKeepingLocalFiles } from './worktree/worktree-reclaim';
 import { runWorktreeSetup } from './worktree/worktree-setup-runner';
 import {
   deriveRepoIdFromGitLabRepo,
@@ -498,6 +498,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   /** Per-instance listener teardown for `detachSession`; see `registerSessionEvents`. */
   private readonly sessionEventDetachers = new WeakMap<ISession, () => void>();
   private readonly pendingSessionCreates = new Map<SessionId, Promise<ISession>>();
+  private readonly worktreeSetupReruns = new Map<string, Promise<void>>();
   private readonly pendingCreateParentBySession = new Map<SessionId, SessionId>();
   private readonly pendingCreateControllers = new Map<SessionId, AbortController>();
   private readonly pendingTerminationPromises = new Map<SessionId, Promise<void>>();
@@ -2313,13 +2314,37 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return { workdir };
   }
 
-  /** Setup may have overwritten files a reclaim kept; the conversation's own versions win. */
-  private async reapplyRestoredWorktreeFiles(sessionId: SessionId, workdir: string) {
-    const replaced = await reapplyRestoredFiles(workdir);
-    if (replaced.length > 0) {
-      this.logger.info(
-        `[${sessionId}] Kept ${replaced.length} restored file(s) over versions written by worktree setup`
+  /**
+   * Reruns setup after artifact cleanup or a reclaim, then clears the marker asking for it.
+   * The root and its child Tabs share the directory, so runs queue and a run that finds the
+   * marker already cleared has nothing left to do.
+   */
+  private async rerunWorktreeSetup(
+    sessionId: SessionId,
+    workdir: string,
+    runSetup: () => Promise<void>
+  ): Promise<void> {
+    const previous = this.worktreeSetupReruns.get(workdir);
+    const run = (async () => {
+      await previous?.catch(() => undefined);
+      if (!hasWorktreeArtifactsCleaned(workdir)) return;
+      const { replaced, setAsideDir } = await runSetupKeepingLocalFiles(
+        workdir,
+        Date.now(),
+        runSetup
       );
+      if (replaced.length > 0) {
+        this.logger.info(
+          `[${sessionId}] Kept ${replaced.length} local file(s) over versions written while worktree setup ran; those are in ${setAsideDir}`
+        );
+      }
+      await clearWorktreeArtifactsCleaned(workdir);
+    })();
+    this.worktreeSetupReruns.set(workdir, run);
+    try {
+      await run;
+    } finally {
+      if (this.worktreeSetupReruns.get(workdir) === run) this.worktreeSetupReruns.delete(workdir);
     }
   }
 
@@ -2537,7 +2562,6 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           `[${config.sessionId}] Skipping worktree setup for restored session because the worktree already exists`
         );
       } else {
-        const setupWorkdir = workdir;
         const setupHistory = createWorktreeScriptHistoryRecorder({
           sessionDoc,
           sessionId: config.sessionId!,
@@ -2546,7 +2570,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           backend: await createSessionBackend(sessionDoc),
           insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
         });
-        await runWorktreeSetup({
+        const setupOptions: Parameters<typeof runWorktreeSetup>[0] = {
           config: await this.resolveWorktreeSetupConfig(config),
           sessionId: config.sessionId!,
           workspaceId: config.workspaceId,
@@ -2568,9 +2592,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
             onStepEnd: (event) => setupHistory.onStepEnd?.(event),
             onEnd: (event) => setupHistory.onEnd?.(event),
           },
-        }).finally(() => this.reapplyRestoredWorktreeFiles(config.sessionId!, setupWorkdir));
+        };
         if (artifactsWereCleaned) {
-          await clearWorktreeArtifactsCleaned(workdir);
+          await this.rerunWorktreeSetup(config.sessionId!, workdir, () =>
+            runWorktreeSetup(setupOptions)
+          );
+        } else {
+          await runWorktreeSetup(setupOptions);
         }
       }
     } else if (config.parentSessionId) {
@@ -2581,7 +2609,6 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       if (parentMeta?.isWorktree) {
         await sessionDoc.setIsWorktree(true);
         if (workdir && hasWorktreeArtifactsCleaned(workdir)) {
-          const setupWorkdir = workdir;
           const setupHistory = createWorktreeScriptHistoryRecorder({
             sessionDoc,
             sessionId: config.sessionId!,
@@ -2590,7 +2617,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
             backend: await createSessionBackend(sessionDoc),
             insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
           });
-          await runWorktreeSetup({
+          const setupOptions: Parameters<typeof runWorktreeSetup>[0] = {
             config: await this.resolveWorktreeSetupConfig(config),
             sessionId: config.sessionId!,
             workspaceId: config.workspaceId,
@@ -2610,8 +2637,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
               onStepEnd: (event) => setupHistory.onStepEnd?.(event),
               onEnd: (event) => setupHistory.onEnd?.(event),
             },
-          }).finally(() => this.reapplyRestoredWorktreeFiles(config.sessionId!, setupWorkdir));
-          await clearWorktreeArtifactsCleaned(workdir);
+          };
+          await this.rerunWorktreeSetup(config.sessionId!, workdir, () =>
+            runWorktreeSetup(setupOptions)
+          );
         }
       }
       this.logger.debug(

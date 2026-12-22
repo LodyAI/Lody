@@ -27,7 +27,11 @@ import {
   type WorktreeOwnerState,
 } from '../src/session/worktree/worktree-gc';
 import { getWorktreeManager } from '../src/session/worktree/worktree-manager';
-import { getReclaimedFilesDir, hasReclaimedFiles } from '../src/session/worktree/worktree-reclaim';
+import {
+  getReclaimedFilesDir,
+  hasReclaimedFiles,
+  runSetupKeepingLocalFiles,
+} from '../src/session/worktree/worktree-reclaim';
 import type { Logger } from '../src/utils/logger';
 import {
   createLocalRepo,
@@ -1370,7 +1374,18 @@ describe('WorktreeGarbageCollector', () => {
       gitCommit(taggedSubmodule, 'tagged work');
       runGit(taggedSubmodule, ['tag', 'local-only']);
       runGit(taggedSubmodule, ['checkout', '-q', 'main']);
-      for (const { root } of [stray, cloned, tagged]) {
+      // A detached commit only another parent branch still records.
+      const recordedId = 'gc-reclaim-submodule-recorded' as SessionId;
+      const recorded = await createSettledGitHubWorktree(recordedId);
+      const recordedSubmodule = addSubmodule(recorded.root);
+      runGit(recordedSubmodule, ['checkout', '-q', '--detach']);
+      runGit(recorded.root, ['checkout', '-q', '-b', 'bump']);
+      fs.writeFileSync(path.join(recordedSubmodule, 'bump.txt'), 'only here');
+      gitCommit(recordedSubmodule, 'unpublished bump');
+      gitCommit(recorded.root, 'record submodule bump');
+      runGit(recorded.root, ['checkout', '-q', '-']);
+      runGit(recorded.root, ['submodule', 'update', '-q']);
+      for (const { root } of [stray, cloned, tagged, recorded]) {
         expect(runGit(root, ['status', '--porcelain'])).toBe('');
       }
 
@@ -1381,6 +1396,7 @@ describe('WorktreeGarbageCollector', () => {
           [strayId]: settled(strayId),
           [clonedId]: settled(clonedId),
           [taggedId]: settled(taggedId),
+          [recordedId]: settled(recordedId),
         },
         { now: () => settledAt + SETTLED_WORKTREE_RECLAIM_GRACE_MS }
       );
@@ -1461,6 +1477,34 @@ describe('WorktreeGarbageCollector', () => {
       nowMs = Date.now() + 2 * 60 * 60 * 1000;
       await gc.sweep();
       expect(trash()).toEqual([]);
+    });
+
+    it('never reclaims a worktree whose interrupted setup still owes files back', async () => {
+      const sessionId = 'gc-reclaim-interrupted-setup' as SessionId;
+      const { manager, root, worktree } = await createSettledGitHubWorktree(sessionId);
+      const cleanupRan: string[] = [];
+      let nowMs = settledAt + SETTLED_WORKTREE_RECLAIM_GRACE_MS;
+      const { gc } = createGc(
+        { [sessionId]: settled(sessionId, { branchName: worktree.branch }) },
+        {
+          now: () => nowMs,
+          runCleanupScript: async ({ worktreePath }) => {
+            cleanupRan.push(worktreePath);
+          },
+        }
+      );
+      expect((await gc.sweep()).removed).toEqual([sessionId]);
+      await manager.createWorktree(sessionId, undefined, worktree.branch);
+      // Setup wrote its template, then the daemon died.
+      fs.writeFileSync(path.join(root, '.env'), 'TOKEN=example\n');
+
+      nowMs += 7 * 60 * 60 * 1000;
+      expect((await gc.sweep()).removed).toEqual([]);
+      expect(cleanupRan).toEqual([root]);
+
+      await runSetupKeepingLocalFiles(root, nowMs, async () => {});
+      expect(fs.readFileSync(path.join(root, '.env'), 'utf8')).toBe('TOKEN=local\n');
+      expect(manager.hasPendingReclaim(sessionId)).toBe(false);
     });
 
     it('retries a restore that ran out of space instead of treating it as a conflict', async () => {

@@ -137,21 +137,26 @@ the conversation changes, and there is no backup commit because only clean workt
   uncommitted or untracked changes (submodules included), no tracked file marked
   skip-worktree or assume-unchanged, no merge, rebase or similar operation in progress, a
   named branch checked out, no files in an uninitialized submodule's directory, and
-  everything local refs reach in every submodule Git directory, deinitialized ones included,
+  everything
+  local refs or HEAD's reflog reach in every submodule Git directory, deinitialized ones included,
   already on one of its remotes (submodule Git data is removed with the worktree). A
   repository anywhere in the worktree, inside
   build-artifact directories too, keeps it. Unpushed commits of the worktree's own branch
   are fine: the branch is kept.
 - Gitignored files outside ignored directories with a known build-artifact name (for example `.env`, design
   artifacts, attachments, generated files) are copied beside the repository data first and put
-  back when the worktree is recreated, before setup runs and again after it, so a setup script
-  that writes a default `.env` does not replace the conversation's own. Build artifacts are
+  back when the worktree is recreated, before setup runs. Build artifacts are
   discarded. If the
   kept files exceed 20 MB, or a submodule holds any (they would be restored before the
   submodule is checked out again), the worktree is not reclaimed.
 - The configured cleanup script runs before removal; setup runs again on recreation, also when
   a child Tab's turn recreates its root's worktree. If the conversation wakes up after the
   cleanup script ran, the worktree stays and its next turn reruns setup.
+- Whenever setup runs again in a worktree, after a reclaim or after artifact cleanup, the
+  conversation's gitignored files win: they are copied first (up to 20 MB) and put back
+  afterwards, so a script that writes a default `.env` does not replace the user's. A version
+  written meanwhile is set aside beside the repository data, not dropped. An interrupted run
+  keeps the copy for the next one, and the worktree is not reclaimed until then.
 - The branch name Git reports is written back before removal; a failed write keeps the worktree.
 - Pinned, child-Tab, running and project-group worktrees, and worktrees with an open terminal,
   are never reclaimed. A worktree found ineligible is inspected again later.
