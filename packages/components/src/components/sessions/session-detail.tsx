@@ -4712,17 +4712,31 @@ const SessionDetail = ({
       canOpenManagedPreview: !sourceSession || sourceSession.id === activeBrowserSession.id,
     });
     if (!parsed) return;
-    const targetBrowserTabId = activateSidebarTab('browser').tabId;
+    let target = activateSidebarTab('browser');
     setBrowserCandidateNavigationRequest((current) =>
       current &&
       current.sessionId === activeBrowserSession.id &&
-      (current.tabId === null || current.tabId === targetBrowserTabId)
+      (current.tabId === null || current.tabId === target.tabId)
         ? null
         : current
     );
+    if (target.detached) {
+      const dispatched = detachedPanels.requestBrowserUrlNavigation(target.tabId, {
+        subjectSessionId: activeBrowserSession.id,
+        url: parsed.logicalUrl,
+        fromPage: true,
+      });
+      if (dispatched) {
+        captureSessionDetailEvent('session/browser_tab_opened', {
+          tab_session_id: sourceSession?.id ?? activeTabSessionId,
+        });
+        return;
+      }
+      target = activateSidebarTab('browser', { createNew: true });
+    }
     setBrowserUrlNavigationRequest({
       sessionId: activeBrowserSession.id,
-      tabId: targetBrowserTabId,
+      tabId: target.tabId,
       id: ++browserUrlNavigationSequenceRef.current,
       url: parsed.logicalUrl,
       fromPage: true,

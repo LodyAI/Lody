@@ -674,4 +674,83 @@ describe('workspace-detached panel lifecycle, caches, and scope invariants', () 
     clearDevicePreviewOutsideWorkspace(WS_A);
     expect(readDevicePreviewSnapshot(androidKey)).toBeNull();
   });
+
+  it('routes one-shot browser URL navigation requests only to matching detached browser records', async () => {
+    await openDetached({
+      tabId: 'browser',
+      subjectSessionId: SESSION_A,
+      payload: { kind: 'browser' },
+    });
+    await openDetached({
+      tabId: 'files',
+      subjectSessionId: SESSION_A,
+      payload: { kind: 'files' },
+    });
+
+    const browserScope = { workspaceId: WS_A, rootSessionId: SESSION_A, tabId: 'browser' };
+
+    // Mismatched subjectSessionId and non-browser panels must be rejected.
+    expect(
+      workspaceDetachedPanelsStore.requestBrowserUrlNavigation(browserScope, {
+        subjectSessionId: CHILD_SESSION_A,
+        url: 'http://localhost:5173/',
+        fromPage: true,
+      })
+    ).toBe(false);
+    expect(
+      workspaceDetachedPanelsStore.requestBrowserUrlNavigation(
+        { workspaceId: WS_A, rootSessionId: SESSION_A, tabId: 'files' },
+        {
+          subjectSessionId: SESSION_A,
+          url: 'https://example.com/',
+          fromPage: true,
+        }
+      )
+    ).toBe(false);
+
+    // Matching subjectSessionId dispatches a monotonic one-shot request.
+    expect(
+      workspaceDetachedPanelsStore.requestBrowserUrlNavigation(browserScope, {
+        subjectSessionId: SESSION_A,
+        url: 'https://example.com/first',
+        fromPage: true,
+      })
+    ).toBe(true);
+    const firstRecord = workspaceDetachedPanelsStore.getRecord(browserScope);
+    expect(firstRecord?.payload.kind).toBe('browser');
+    const firstReq =
+      firstRecord?.payload.kind === 'browser' ? firstRecord.payload.urlNavigationRequest : null;
+    expect(firstReq).toEqual({
+      id: 1,
+      url: 'https://example.com/first',
+      fromPage: true,
+    });
+
+    // Superseding request bumps id; clearing stale id leaves the newer request intact.
+    expect(
+      workspaceDetachedPanelsStore.requestBrowserUrlNavigation(browserScope, {
+        subjectSessionId: SESSION_A,
+        url: 'https://example.com/second',
+        fromPage: true,
+      })
+    ).toBe(true);
+    workspaceDetachedPanelsStore.clearBrowserUrlNavigationRequest(browserScope, 1);
+    const afterStaleClear = workspaceDetachedPanelsStore.getRecord(browserScope);
+    expect(
+      afterStaleClear?.payload.kind === 'browser'
+        ? afterStaleClear.payload.urlNavigationRequest
+        : null
+    ).toEqual({
+      id: 2,
+      url: 'https://example.com/second',
+      fromPage: true,
+    });
+
+    // Clearing the matching id consumes the request.
+    workspaceDetachedPanelsStore.clearBrowserUrlNavigationRequest(browserScope, 2);
+    const afterClear = workspaceDetachedPanelsStore.getRecord(browserScope);
+    expect(
+      afterClear?.payload.kind === 'browser' ? afterClear.payload.urlNavigationRequest : undefined
+    ).toBeNull();
+  });
 });

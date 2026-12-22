@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
@@ -68,7 +76,10 @@ import { SessionBrowserPanel } from '../session-browser-panel';
 import { SessionChangesSidebar } from '../session-changes-sidebar';
 import { SessionConversationDiffPanel } from '../session-conversation-diff-panel';
 import { SessionFileActionsMenu } from '../session-file-actions-menu';
-import { SessionFileContentView, type SessionFileSaveViewState } from '../session-file-content-view';
+import {
+  SessionFileContentView,
+  type SessionFileSaveViewState,
+} from '../session-file-content-view';
 import { SessionDevicePreviewPanel } from '../ios-simulator/session-ios-simulator-panel';
 import { SidePanelTabIcon } from '../session-side-panel-tab-bar';
 import { useSessionDiffSummary } from '../use-session-diff-summary';
@@ -78,11 +89,7 @@ import {
   type DetachedPanelScopeKey,
   type WorkspaceDetachedPanelRecord,
 } from './detached-panels';
-import {
-  formatDetachedPanelWindowTitle,
-  formatPrTabDisplayTitle,
-  type ViewerTab,
-} from './model';
+import { formatDetachedPanelWindowTitle, formatPrTabDisplayTitle, type ViewerTab } from './model';
 
 const styles = stylex.create({
   rootFill: { width: '100%', height: '100%' },
@@ -570,8 +577,7 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
   );
 
   const canOpenPrLink = useCallback(
-    (target: PrLinkTarget) =>
-      canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc }),
+    (target: PrLinkTarget) => canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc }),
     [canUseGitLabMrRpc, hasHostedGitHub]
   );
 
@@ -640,7 +646,9 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
           fileProviderPending={fileProviderPending}
           fileProviderMessage={fileProviderMessage}
           active
-          {...(codeCollabFiles.role === undefined ? {} : { fileProviderRole: codeCollabFiles.role })}
+          {...(codeCollabFiles.role === undefined
+            ? {}
+            : { fileProviderRole: codeCollabFiles.role })}
           onSaveStateChange={(state) => handleSaveStateChange(displayedViewerTab.id, state)}
           onAddVisualAnnotationToChat={(reference) =>
             callChatBridge((b) => b.addVisualAnnotationReference?.(reference))
@@ -740,6 +748,10 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
         session={activeSession}
         instanceId={record.tabId}
         active
+        urlNavigationRequest={record.payload.urlNavigationRequest ?? null}
+        onUrlNavigationRequestHandled={(requestId) =>
+          workspaceDetachedPanelsStore.clearBrowserUrlNavigationRequest(scopeKey, requestId)
+        }
         onTabLabelChange={(label) => workspaceDetachedPanelsStore.setDynamicLabel(scopeKey, label)}
         onAddVisualAnnotationToChat={(reference) =>
           callChatBridge((b) => b.addVisualAnnotationReference?.(reference))
