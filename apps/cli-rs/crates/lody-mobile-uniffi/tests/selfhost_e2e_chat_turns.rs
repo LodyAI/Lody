@@ -10,16 +10,19 @@
 //! run reports every broken contract rather than only the first.
 //! `LODY_SELFHOST_NODE` overrides `node`; `LODY_PARITY_RUST_BIN` and
 //! `LODY_SCRIPTED_ACP_BIN` select prebuilt binaries.
+//! For encrypted Roost, first run `LODY_PLATFORM=cloud pnpm --filter lody run dev:build`.
+//! Set `LODY_SCRIPTED_ACP_BIN` to an absolute path, then run this test target
+//! with `-- --ignored --exact selfhost_e2e_encrypted_roost`.
 #![allow(clippy::disallowed_methods)]
 
 use lody_core::{ExecutionIntentV2, IntentKind};
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileEventListener,
-    MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig,
+    MobileAuthBridge, MobileClientError, MobileClientEvent, MobileClientEventKind,
+    MobileEventListener, MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig,
     open_mobile_lody_client_with_ca,
 };
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -110,6 +113,16 @@ impl Drop for SelfhostServer {
 
 #[test]
 fn selfhost_e2e_chat_turns() {
+    run_with_server("chat");
+}
+
+#[test]
+#[ignore = "requires a cloud CLI dev build and LODY_SCRIPTED_ACP_BIN"]
+fn selfhost_e2e_encrypted_roost() {
+    run_with_server("encrypted-roost");
+}
+
+fn run_with_server(journey: &str) {
     let server = SelfhostServer::start();
     let ready_path = server.dir.path().join("ready.json");
     let ready: Value =
@@ -123,6 +136,7 @@ fn selfhost_e2e_chat_turns() {
             "--test-threads=1",
         ])
         .env(READY_ENV, &ready_path)
+        .env("LODY_SELFHOST_CHAT_JOURNEY", journey)
         .env(
             "SSL_CERT_FILE",
             ready["caCertPath"].as_str().expect("caCertPath"),
@@ -188,11 +202,10 @@ impl Events {
 struct Listener(Arc<Events>);
 impl MobileEventListener for Listener {
     fn on_client_event(&self, event: MobileClientEvent) {
-        self.0
-            .log
-            .lock()
-            .expect("log")
-            .push(format!("{:?}", event.kind));
+        self.0.log.lock().expect("log").push(match event.kind {
+            MobileClientEventKind::Runtime { event_json } => event_json,
+            kind => format!("{kind:?}"),
+        });
         *self.0.seq.lock().expect("events") += 1;
         self.0.changed.notify_all();
     }
@@ -294,15 +307,40 @@ fn attach(client: &MobileLodyClient, events: &Events, ws: &str, generation: u64)
     });
 }
 
-/// First `perm-req-<n>` id the scripted agent raised in events since `from`.
+/// Decode the same nested session payload consumed by the native shells.
+fn projected_assistant_item(
+    events: &Events,
+    from: usize,
+    sid: &str,
+    matches: impl Fn(&Value) -> bool,
+) -> Option<Value> {
+    let log = events.log.lock().expect("events");
+    log.iter()
+        .skip(from)
+        .rev()
+        .filter(|s| s.contains(sid))
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|event| event["payload"]["sessionId"] == sid)
+        .filter_map(|event| {
+            serde_json::from_str::<Value>(event["payload"]["session"].as_str()?).ok()
+        })
+        .find_map(|session| {
+            session["entries"]
+                .as_array()?
+                .iter()
+                .filter(|entry| entry["role"] == "assistant")
+                .flat_map(|entry| entry["items"].as_array().into_iter().flatten())
+                .find(|item| matches(item))
+                .cloned()
+        })
+}
+
+/// Request IDs are assigned by the daemon and differ between implementations.
 fn permission_request_id(events: &Events, from: usize, sid: &str) -> Option<String> {
-    let hit = events.find_since(from, |e| e.contains(sid) && e.contains("perm-req-"))?;
-    let at = hit.find("perm-req-")?;
-    let digits: String = hit[at + 9..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    (!digits.is_empty()).then(|| format!("perm-req-{digits}"))
+    let item = projected_assistant_item(events, from, sid, |item| {
+        item["permission"]["pending"] == true
+    })?;
+    item["permission"]["requestId"].as_str().map(str::to_owned)
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -500,21 +538,19 @@ fn chat_turns_journey() {
     let data = tempfile::tempdir().expect("data dir");
 
     let events = Arc::new(Events::default());
-    let client = open_mobile_lody_client_with_ca(
-        MobileProductionConfig {
-            server_id: String::new(),
-            base_data_dir: data.path().join("device").to_string_lossy().into_owned(),
-            initial_workspace_id: None,
-            read_only_offline: false,
-            instance_id: wk["instanceId"].as_str().expect("instanceId").into(),
-            control_api_url: convex,
-            auth_issuer_url: site,
-            streams_sync_url: Some(url("workerUrl")),
-            user_id: Some(user.clone()),
-        },
-        Some(ca_path),
-    )
-    .expect("open production client");
+    let config = MobileProductionConfig {
+        server_id: String::new(),
+        base_data_dir: data.path().join("device").to_string_lossy().into_owned(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+        instance_id: wk["instanceId"].as_str().expect("instanceId").into(),
+        control_api_url: convex,
+        auth_issuer_url: site,
+        streams_sync_url: Some(url("workerUrl")),
+        user_id: Some(user.clone()),
+    };
+    let client =
+        open_mobile_lody_client_with_ca(config, Some(ca_path)).expect("open production client");
     client
         .start(
             Box::new(Auth(token)),
@@ -524,6 +560,35 @@ fn chat_turns_journey() {
         )
         .expect("start client");
 
+    if std::env::var("LODY_SELFHOST_CHAT_JOURNEY").as_deref() == Ok("encrypted-roost") {
+        client.set_active(true).expect("active");
+        let control = url("convexUrl");
+        for (label, text) in ROOST_CANARIES {
+            let registered = rt
+                .block_on(
+                    http.post(format!("{control}/__audit/canaries"))
+                        .json(&json!({"label": label, "text": text}))
+                        .send(),
+                )
+                .expect("register canary");
+            assert_eq!(registered.status().as_u16(), 201);
+        }
+        encrypted_roost(&client, &events, &ready);
+        client.stop().expect("stop");
+        let violations: Value = rt.block_on(async {
+            http.get(format!("{control}/__audit/violations"))
+                .send()
+                .await
+                .expect("audit")
+                .error_for_status()
+                .expect("audit status")
+                .json()
+                .await
+                .expect("audit response")
+        });
+        assert_eq!(violations, json!([]), "plaintext canary in server traffic");
+        return;
+    }
     let ws = url("workspaceId");
     let machine = url("machineId");
     let agent = url("agentConfigId");
@@ -571,7 +636,7 @@ fn chat_turns_journey() {
     checks.check(
         "roost permission request reaches mobile",
         request_id.is_some(),
-        "no perm-req-* event for the Roost session",
+        "no pending permission in the Roost projection",
     );
     if let Some(request_id) = request_id {
         let answer = call(
@@ -747,6 +812,9 @@ fn chat_turns_journey() {
         json!({ "sessionId": sid_a, "machineId": machine, "id": spoof_id,
                 "text": "Spoofed steer" }),
     );
+    // sendTurn already recorded ownership. Rollback must preserve that receipt.
+    let before_stale = session_raw(&client, &ws, sid_a);
+    let queued_receipt = &before_stale["doc"]["humanInputReceipts"][spoof_id];
     let stale_steer = call(
         &client,
         "controlTurn",
@@ -761,9 +829,8 @@ fn chat_turns_journey() {
             .is_ok_and(|r| r["state"] == "not_applied")
             && mq_item(&raw_after_stale, spoof_id).is_some()
             && !history_has_user(&raw_after_stale, spoof_id)
-            && raw_after_stale["doc"]["humanInputReceipts"]
-                .get(spoof_id)
-                .is_none_or(Value::is_null)
+            && queued_receipt["userId"].as_str() == Some(user.as_str())
+            && &raw_after_stale["doc"]["humanInputReceipts"][spoof_id] == queued_receipt
             && raw_after_stale["doc"]["lodySteerLinks"]
                 .get(spoof_id)
                 .is_none_or(Value::is_null),
@@ -984,4 +1051,259 @@ fn chat_turns_journey() {
         checks.0.len(),
         checks.0.join("\n- ")
     );
+}
+
+/// Closing stdin releases the foreground daemon, including on assertion failures.
+struct Peer(Child);
+impl Drop for Peer {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        drop(self.0.wait());
+    }
+}
+
+const PROMPT: &str = "roost-prompt-46d55978dae5494d9d13e19657691c80";
+const TOOL: &str = "roost-tool-79ab135d52444528bf83d14f72ad1b52";
+const REPLY: &str = "roost-reply-79352318bc9c436faa46ea9dfdfa413a";
+const ROOST_CANARIES: [(&str, &str); 3] = [("prompt", PROMPT), ("tool", TOOL), ("reply", REPLY)];
+
+fn encrypted_roost(client: &MobileLodyClient, events: &Events, ready: &Value) {
+    let created = must(client, "e2eeCreateWorkspace", json!({"name":"Roost Vault"}));
+    let ws = created["workspaceId"].as_str().unwrap();
+    e2ee(client, ws, "sync_ledger");
+    attach(client, events, ws, 1);
+    // Encrypted presence only publishes UUID or legacy 64-hex machine IDs.
+    let mid = "91313f65-ef14-4078-a003-6aa565312a77";
+    let offer = must(
+        client,
+        "e2eeMachineOffer",
+        json!({"workspaceId":ws, "operation":"create", "machineId":mid}),
+    );
+    let home = tempfile::Builder::new()
+        .prefix("rr-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let data = home.path().join("d");
+    std::fs::create_dir(&data).unwrap();
+    let node = std::env::var_os("LODY_SELFHOST_NODE").unwrap_or_else(|| "node".into());
+    let root = repo_root();
+    let mut peer = Peer(
+        Command::new(node)
+            .current_dir(&root)
+            .args([
+                "--no-use-env-proxy",
+                "--import",
+                "./apps/electron/scripts/node-test-ts-resolve.mjs",
+                "apps/cli-rs/parity-e2e/mobile-roost-daemon.mts",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .env("LODY_DATA_DIR", &data)
+            .env("LODY_PLATFORM", "cloud")
+            .env("LODY_E2E", "1")
+            .env("LODY_MACHINE_ID", mid)
+            .env("LODY_AUTH_URL", ready["convexUrl"].as_str().unwrap())
+            .env("LODY_AUTH_SITE_URL", ready["siteUrl"].as_str().unwrap())
+            .env("LODY_SERVER_URL", ready["convexUrl"].as_str().unwrap())
+            .env(
+                "LODY_LORO_STREAMS_BASE_URL",
+                ready["workerUrl"].as_str().unwrap(),
+            )
+            .env("NODE_EXTRA_CA_CERTS", ready["caCertPath"].as_str().unwrap())
+            .env("SSL_CERT_FILE", ready["caCertPath"].as_str().unwrap())
+            .env(
+                "LODY_SCRIPTED_ACP_BIN",
+                std::env::var_os("LODY_SCRIPTED_ACP_BIN").expect("scripted ACP path"),
+            )
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start pairing peer"),
+    );
+    writeln!(
+        peer.0.stdin.as_mut().unwrap(),
+        "{}",
+        offer["offer"].as_str().unwrap()
+    )
+    .unwrap();
+    let claim = events
+        .try_wait(|| {
+            assert!(
+                peer.0.try_wait().unwrap().is_none(),
+                "pairing helper exited"
+            );
+            let p = must(
+                client,
+                "e2eeMachineOffer",
+                json!({"workspaceId":ws,"operation":"poll","offerId":offer["offerId"]}),
+            );
+            (p["status"] == "claimed").then_some(p)
+        })
+        .expect("machine claim");
+    assert_eq!(claim["autoApproved"], false);
+    let approval = must(
+        client,
+        "e2eeMachineOffer",
+        json!({
+            "workspaceId":ws,"operation":"approve","offerId":offer["offerId"],
+            "machineId":mid,"confirmationSummary":claim["confirmationSummary"]
+        }),
+    );
+    assert_eq!(approval["status"], "approved");
+    eprintln!("[encrypted-roost] machine approved");
+    e2ee(client, ws, "sync_ledger");
+    let project = events
+        .try_wait(|| {
+            assert!(peer.0.try_wait().unwrap().is_none(), "daemon setup failed");
+            std::fs::read_to_string(home.path().join("project-id"))
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .expect("paired daemon started");
+    let cfg = "mobile-roost-agent";
+    events
+        .try_wait(|| {
+            let v = command(
+                client,
+                json!({"domain":"machine","action":"read_agent_configs",
+            "workspace_id":ws,"machine_id":mid,"payload":{"machineId":mid}}),
+            )
+            .ok()?;
+            v["entries"]
+                .as_array()?
+                .iter()
+                .any(|e| e["key"][1] == cfg)
+                .then_some(())
+        })
+        .expect("agent registered");
+    let refresh_catalog = || {
+        events
+            .try_wait(
+                || match call(client, "requestCatalog", json!({"workspaceId":ws})) {
+                    Ok(_) => Some(()),
+                    Err(err) if err.contains("upstream_unavailable") => None,
+                    Err(err) => panic!("encrypted catalog: {err}"),
+                },
+            )
+            .expect("encrypted catalog refresh");
+    };
+    refresh_catalog();
+    for needle in [cfg, &project] {
+        events
+            .try_wait(|| {
+                events.find_since(0, |e| {
+                    e.contains("catalogDelta") && e.contains(mid) && e.contains(needle)
+                })
+            })
+            .expect("encrypted machine, project and agent in mobile catalog");
+    }
+    events
+        .try_wait(|| events.find_since(0, |e| e.contains("onlineMachineIds") && e.contains(mid)))
+        .expect("paired machine online in encrypted workspace");
+    let sid = "6b2f6c1e-1d4a-4e0b-9a51-0c1d2e3f4a06";
+    let from = events.len();
+    let create = json!({
+        "workspaceId":ws,"sessionId":sid,"machineId":mid,"agentConfigId":cfg,
+        "projectId": format!("{mid}:local:{project}"), "title":"Encrypted Roost",
+        "prompt":format!("[MARK:{PROMPT}] [SCRIPTED:PERMISSION:{TOOL}]"), "preferRoost":true,
+        "billingEntitlement":null
+    });
+    let mut result = must(client, "createSession", create.clone());
+    // Match the native outbox: refresh on an explicit pre-write rejection,
+    // reusing the original session ID. An unknown outcome must never replay.
+    for _ in 0..2 {
+        if result["state"] != "rejected"
+            || !matches!(
+                result["reason"].as_str(),
+                Some("metadata_not_ready" | "machine_not_ready")
+            )
+        {
+            break;
+        }
+        eprintln!(
+            "[encrypted-roost] refreshing catalog after {}",
+            result["reason"]
+        );
+        refresh_catalog();
+        result = must(client, "createSession", create.clone());
+    }
+    assert_eq!(result["state"], "created", "{result}");
+    must(
+        client,
+        "openSession",
+        json!({"workspaceId":ws,"sessionId":sid}),
+    );
+    let request = events
+        .try_wait(|| {
+            projected_assistant_item(events, from, sid, |item| {
+                item["permission"]["pending"] == true && item["title"] == TOOL
+            })
+        })
+        .expect("encrypted permission request in mobile session events");
+    let allow = &request["permission"]["options"][0];
+    assert_eq!(allow["optionId"], "allow-once");
+    let request_id = request["permission"]["requestId"]
+        .as_str()
+        .expect("permission id");
+    let answer = must(
+        client,
+        "respondPermission",
+        json!({
+            "workspaceId":ws, "sessionId":sid, "requestId":request_id, "optionId":"allow-once"
+        }),
+    );
+    assert_eq!(answer["state"], "accepted", "{answer}");
+    events
+        .try_wait(|| {
+            projected_assistant_item(events, from, sid, |item| {
+                item.to_string().contains("Permission outcome: allow-once")
+            })
+        })
+        .expect("daemon verified permission response");
+
+    // A follow-up must execute via the normal mobile send path. Check an assistant
+    // item specifically so the optimistic local echo cannot satisfy this assertion.
+    let from = events.len();
+    let turn = "0f1e2d3c-4b5a-4968-8776-655443322199";
+    let sent = must(
+        client,
+        "sendTurn",
+        json!({
+            "workspaceId":ws, "machineId":mid, "sessionId":sid, "id":turn,
+            "text":format!("[MARK:{REPLY}] [SCRIPTED:REPLY:{REPLY}]")
+        }),
+    );
+    assert!(
+        matches!(
+            sent["state"].as_str(),
+            Some("accepted" | "queued" | "uploaded")
+        ),
+        "encrypted follow-up: {sent}"
+    );
+    events
+        .try_wait(|| {
+            projected_assistant_item(events, from, sid, |item| item.to_string().contains(REPLY))
+        })
+        .expect("encrypted follow-up execution");
+    let raw = session_raw(client, ws, sid);
+    assert_eq!(raw["meta"]["historyBackend"], "roost");
+    for field in ["history", "mq"] {
+        let rows = &raw["doc"][field];
+        assert!(
+            rows.is_null() || rows.as_array().is_some_and(Vec::is_empty),
+            "duplicate Loro {field}"
+        );
+    }
+    drop(peer);
+    let log = std::fs::read_to_string(home.path().join("events.jsonl")).expect("ACP event log");
+    let records: Vec<Value> = log
+        .lines()
+        .map(|s| serde_json::from_str(s).expect("ACP event"))
+        .collect();
+    let approvals: Vec<_> = records
+        .iter()
+        .filter(|e| e["event"] == "permission-outcome")
+        .map(|e| (e["marker"].as_str(), e["outcome"].as_str()))
+        .collect();
+    assert_eq!(approvals, [(Some(PROMPT), Some("allow-once"))]);
 }

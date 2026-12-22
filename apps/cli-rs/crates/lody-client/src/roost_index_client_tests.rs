@@ -474,6 +474,7 @@ async fn out_of_order_supersession_duplicate_events_and_cursor_reset_preserve_su
             physical_turn_id: hex_tid(88),
             sealed_hash: "e".repeat(64),
             burned_at_ms: 1_000,
+            supersession_sealed: false,
         },
     )
     .await
@@ -560,6 +561,39 @@ async fn out_of_order_supersession_duplicate_events_and_cursor_reset_preserve_su
 
     // 4. Verify `lody_mc_supp_v1` CRUD (`clear_room_unconfirmed_uploads` preserves in-flight,
     // `peek_burned_primary`, `take_burned_primary`).
+    for (n, kind, denied, id) in [
+        (80, "user_turn", false, "a-1"),
+        (81, "steer_turn", true, "a-1"),
+        (82, "guide_turn", false, "a-1"),
+        (83, "notice_state", false, "a-1"),
+        (84, "initial_turn", false, "other"),
+    ] {
+        upsert_unconfirmed_upload(
+            &roost,
+            &UnconfirmedUploadRecord {
+                physical_turn_id: hex_tid(n),
+                kind: Some(kind.into()),
+                business_id: Some(id.into()),
+                last_error_403: denied,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    forget_unconfirmed_input(&roost, "a-1", || HashSet::from([hex_tid(82)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        load_suppressed_turn_ids(&roost).await.unwrap(),
+        HashSet::from([
+            hex_tid(81),
+            hex_tid(82),
+            hex_tid(83),
+            hex_tid(84),
+            hex_tid(99)
+        ])
+    );
     let inflight = HashSet::from([hex_tid(99)]);
     clear_room_unconfirmed_uploads(&roost, &inflight)
         .await
@@ -1108,6 +1142,102 @@ async fn pr3b1_p1_2_drain_clear_unconfirmed_preserves_concurrent_in_flight_turn(
             .len(),
         1
     );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn unretired_burned_primary_blocks_supp_drain_and_disp_preserves_deferred_mq_fields() {
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ws = WorkspaceId("ws-burn-guard".to_string());
+    let sid = SessionId("s-burn-guard".to_string());
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+
+    let t_burn = hex_tid(41);
+    upsert_unconfirmed_upload(
+        &roost,
+        &UnconfirmedUploadRecord {
+            physical_turn_id: t_burn.clone(),
+            business_id: Some("q-burn".to_string()),
+            last_error_403: true,
+            created_at_ms: 100,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upsert supp");
+    let mut burn = BurnedPrimaryRecord {
+        logical_turn_id: "q-burn".to_string(),
+        physical_turn_id: t_burn.clone(),
+        sealed_hash: "b".repeat(64),
+        burned_at_ms: 100,
+        supersession_sealed: false,
+    };
+    mark_burned_primary(&roost, &burn)
+        .await
+        .expect("mark unretired burn");
+
+    // Unretired burn (`supersession_sealed == false`) MUST block both drain and supp clearing.
+    let targets = HashSet::from([t_burn.clone()]);
+    assert!(
+        !crate::session_sync_recovery::try_drain_and_clear_unconfirmed_uploads(
+            &ns,
+            &ws,
+            &sid,
+            &targets,
+            HashSet::new,
+        )
+        .await
+    );
+    assert_eq!(
+        clear_room_unconfirmed_uploads_matching(&roost, &targets, HashSet::new)
+            .await
+            .expect("clear blocked"),
+        0
+    );
+    assert_eq!(
+        load_unconfirmed_uploads(&roost)
+            .await
+            .expect("supp preserved")
+            .len(),
+        1
+    );
+
+    // Once supersession is durably sealed (`supersession_sealed == true`), supp clearing proceeds.
+    burn.supersession_sealed = true;
+    mark_burned_primary(&roost, &burn)
+        .await
+        .expect("mark sealed burn");
+    assert_eq!(
+        clear_room_unconfirmed_uploads_matching(&roost, &targets, HashSet::new)
+            .await
+            .expect("clear allowed"),
+        1
+    );
+    assert!(
+        load_unconfirmed_uploads(&roost)
+            .await
+            .expect("supp empty")
+            .is_empty()
+    );
+
+    // `PendingRoostDispatchRecord` durably preserves deferred `mq_item_id` & `burned_mq_key`.
+    let disp = PendingRoostDispatchRecord {
+        logical_turn_id: "u-rot".to_string(),
+        physical_turn_id: Some(t_burn.clone()),
+        created_at_ms: 200,
+        mq_item_id: Some("q-burn".to_string()),
+        burned_mq_key: Some("q-burn".to_string()),
+    };
+    upsert_pending_roost_dispatch(&roost, &disp)
+        .await
+        .expect("upsert disp");
+    let loaded = load_pending_roost_dispatches(&roost)
+        .await
+        .expect("load disp");
+    assert_eq!(loaded, vec![disp]);
 
     srv.abort();
 }
