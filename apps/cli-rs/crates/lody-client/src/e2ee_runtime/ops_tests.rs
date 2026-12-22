@@ -1708,8 +1708,16 @@ async fn p0_1_desktop_reset_scopes_to_current_account_archives_full_keys_and_ret
     assert!(archive_path.exists(), "archive directory must exist");
 
     // Archive MUST contain A's complete key material (`custodyBlob` matching original bytes)
-    let ws_a_archive =
-        archive_path.join(format!("workspace-{}.json", hex::encode(ws_a.0.as_bytes())));
+    let ws_a_prefix = format!("workspace-{}-", hex::encode(ws_a.0.as_bytes()));
+    let ws_a_archive = std::fs::read_dir(&archive_path)
+        .expect("read archive dir")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&ws_a_prefix) && n.ends_with(".json"))
+        })
+        .expect("archived A file must exist");
     let archived_json: Value =
         serde_json::from_slice(&std::fs::read(&ws_a_archive).expect("read archived A")).unwrap();
     assert_eq!(
@@ -1853,14 +1861,18 @@ async fn p0_1_desktop_reset_scopes_to_current_account_archives_full_keys_and_ret
         panic!("json");
     };
     let single_arch = std::path::PathBuf::from(single_res["archive"].as_str().unwrap());
-    let ws_a2_archive: Value = serde_json::from_slice(
-        &std::fs::read(single_arch.join(format!(
-            "workspace-{}.json",
-            hex::encode(ws_a2.0.as_bytes())
-        )))
-        .expect("read archived A2"),
-    )
-    .unwrap();
+    let ws_a2_prefix = format!("workspace-{}-", hex::encode(ws_a2.0.as_bytes()));
+    let ws_a2_file = std::fs::read_dir(&single_arch)
+        .expect("read single archive dir")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&ws_a2_prefix) && n.ends_with(".json"))
+        })
+        .expect("archived A2 file must exist");
+    let ws_a2_archive: Value =
+        serde_json::from_slice(&std::fs::read(&ws_a2_file).expect("read archived A2")).unwrap();
     assert_eq!(
         ws_a2_archive["custodyBlobHex"].as_str(),
         Some(hex::encode(&orig_stored_a2.custody_blob).as_str()),
@@ -2517,11 +2529,18 @@ async fn p0_1_r2_interrupted_reset_retry_preserves_original_archive_and_resumes_
             "pin must now be removed"
         );
         let arch1 = std::path::PathBuf::from(retry1["archive"].as_str().expect("archive path"));
-        let ws1_arch: Value = serde_json::from_slice(
-            &std::fs::read(arch1.join(format!("workspace-{}.json", hex::encode(ws1.0.as_bytes()))))
-                .expect("read ws1 archive"),
-        )
-        .unwrap();
+        let ws1_prefix = format!("workspace-{}-", hex::encode(ws1.0.as_bytes()));
+        let ws1_file = std::fs::read_dir(&arch1)
+            .expect("read arch1 dir")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&ws1_prefix) && n.ends_with(".json"))
+            })
+            .expect("archived ws1 file must exist");
+        let ws1_arch: Value =
+            serde_json::from_slice(&std::fs::read(&ws1_file).expect("read ws1 archive")).unwrap();
         assert_eq!(
             ws1_arch["custodyBlobHex"].as_str(),
             Some(orig1_custody_hex.as_str()),
@@ -2624,11 +2643,18 @@ async fn p0_1_r2_interrupted_reset_retry_preserves_original_archive_and_resumes_
         };
         assert!(!rec_file.exists(), "ledger record must be deleted on retry");
         let arch2 = std::path::PathBuf::from(retry2["archive"].as_str().expect("archive2"));
-        let ws2_arch: Value = serde_json::from_slice(
-            &std::fs::read(arch2.join(format!("workspace-{}.json", hex::encode(ws2.0.as_bytes()))))
-                .expect("read ws2 archive"),
-        )
-        .unwrap();
+        let ws2_prefix = format!("workspace-{}-", hex::encode(ws2.0.as_bytes()));
+        let ws2_file = std::fs::read_dir(&arch2)
+            .expect("read arch2 dir")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&ws2_prefix) && n.ends_with(".json"))
+            })
+            .expect("archived ws2 file must exist");
+        let ws2_arch: Value =
+            serde_json::from_slice(&std::fs::read(&ws2_file).expect("read ws2 archive")).unwrap();
         assert_eq!(
             ws2_arch["custodyBlobHex"].as_str(),
             Some(orig2_custody_hex.as_str())
