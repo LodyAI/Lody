@@ -127,6 +127,7 @@ impl LoroEngineHub {
             (workspace_id.clone(), machine_id.to_owned()),
             Arc::downgrade(&lease),
         );
+        self.notify_push_sink(&workspace_id.0, DataPlaneRoom::Meta);
         Ok(lease)
     }
 
