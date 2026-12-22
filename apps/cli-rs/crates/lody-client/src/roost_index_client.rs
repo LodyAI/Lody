@@ -1967,6 +1967,16 @@ where
     Ok(count)
 }
 
+/// A push drains the entire stream, including any rejected primary still waiting for retirement.
+pub(crate) async fn roost_supersessions_sealed(
+    roost: &RoostHandle,
+) -> Result<bool, RoostReadError> {
+    Ok(load_burned_primaries(roost)
+        .await?
+        .iter()
+        .all(|rec| rec.supersession_sealed))
+}
+
 /// Loads all burned `CreateOnce` primary records from `lody_mc_supp_v1` (`P0-1`).
 pub(crate) async fn load_burned_primaries(
     roost: &RoostHandle,

@@ -1180,9 +1180,78 @@ async fn unretired_burned_primary_blocks_supp_drain_and_disp_preserves_deferred_
         .expect("mark unretired burn");
 
     // Unretired burn (`supersession_sealed == false`) MUST block both drain and supp clearing.
-    let targets = HashSet::from([t_burn.clone()]);
+    state.lock().remote_status_namespace = Some(ws.0.clone());
+    let sibling = hex_tid(42);
+    upsert_unconfirmed_upload(
+        &roost,
+        &UnconfirmedUploadRecord {
+            physical_turn_id: sibling.clone(),
+            business_id: Some("q-sibling".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("insert sibling");
+    let targets = HashSet::from([t_burn.clone(), sibling.clone()]);
+    // A successful stream sync would expose both turns, even when only the sibling is eligible.
     assert!(
         !crate::session_sync_recovery::try_drain_and_clear_unconfirmed_uploads(
+            &ns,
+            &ws,
+            &sid,
+            &HashSet::from([sibling.clone()]),
+            HashSet::new,
+        )
+        .await
+    );
+    let pending = PendingRoostDispatchRecord {
+        logical_turn_id: "q-sibling".to_string(),
+        physical_turn_id: Some(sibling),
+        created_at_ms: 101,
+        mq_item_id: None,
+        burned_mq_key: None,
+    };
+    upsert_pending_roost_dispatch(&roost, &pending)
+        .await
+        .unwrap();
+    let result = crate::session_sync_recovery::try_drain_unconfirmed_and_pending_dispatches(
+        &ns,
+        &ws,
+        &sid,
+        None,
+        &HashSet::new(),
+        105,
+        true,
+        None,
+        HashSet::new,
+    )
+    .await;
+    assert!(!result.cleared_suppressed);
+    assert_eq!(load_unconfirmed_uploads(&roost).await.unwrap().len(), 2);
+    assert_eq!(
+        load_pending_roost_dispatches(&roost).await.unwrap(),
+        vec![pending]
+    );
+    remove_pending_roost_dispatch(&roost, "q-sibling")
+        .await
+        .unwrap();
+    assert_eq!(
+        clear_room_unconfirmed_uploads_matching(
+            &roost,
+            &HashSet::from([t_burn.clone()]),
+            HashSet::new
+        )
+        .await
+        .expect("clear blocked"),
+        0
+    );
+
+    burn.supersession_sealed = true;
+    mark_burned_primary(&roost, &burn)
+        .await
+        .expect("mark sealed burn");
+    assert!(
+        crate::session_sync_recovery::try_drain_and_clear_unconfirmed_uploads(
             &ns,
             &ws,
             &sid,
@@ -1191,37 +1260,7 @@ async fn unretired_burned_primary_blocks_supp_drain_and_disp_preserves_deferred_
         )
         .await
     );
-    assert_eq!(
-        clear_room_unconfirmed_uploads_matching(&roost, &targets, HashSet::new)
-            .await
-            .expect("clear blocked"),
-        0
-    );
-    assert_eq!(
-        load_unconfirmed_uploads(&roost)
-            .await
-            .expect("supp preserved")
-            .len(),
-        1
-    );
-
-    // Once supersession is durably sealed (`supersession_sealed == true`), supp clearing proceeds.
-    burn.supersession_sealed = true;
-    mark_burned_primary(&roost, &burn)
-        .await
-        .expect("mark sealed burn");
-    assert_eq!(
-        clear_room_unconfirmed_uploads_matching(&roost, &targets, HashSet::new)
-            .await
-            .expect("clear allowed"),
-        1
-    );
-    assert!(
-        load_unconfirmed_uploads(&roost)
-            .await
-            .expect("supp empty")
-            .is_empty()
-    );
+    assert!(load_unconfirmed_uploads(&roost).await.unwrap().is_empty());
 
     // `PendingRoostDispatchRecord` durably preserves deferred `mq_item_id` & `burned_mq_key`.
     let disp = PendingRoostDispatchRecord {

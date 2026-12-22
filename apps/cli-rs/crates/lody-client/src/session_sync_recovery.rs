@@ -35,12 +35,13 @@ use crate::rooms::{
 };
 use crate::roost_index_client::{
     PendingRoostDispatchRecord, clear_room_unconfirmed_uploads_matching,
-    ensure_client_roost_index_caught_up, load_burned_primaries, load_pending_roost_dispatches,
-    load_suppressed_turn_ids, load_unconfirmed_uploads, remove_pending_roost_dispatch,
-    resolve_authoritative_primary_turn_ids, take_burned_primary,
+    ensure_client_roost_index_caught_up, load_pending_roost_dispatches, load_suppressed_turn_ids,
+    load_unconfirmed_uploads, remove_pending_roost_dispatch,
+    resolve_authoritative_primary_turn_ids, roost_supersessions_sealed, take_burned_primary,
 };
 use crate::rpc::roost_access::{
-    CustodyVerdict, RoostReadSync, find_latest_roost_user_turn, resolve_e2ee_custody_state,
+    CustodyVerdict, RoostReadSync, find_latest_roost_user_turn, is_doc_soft_deleted,
+    resolve_e2ee_custody_state,
 };
 use crate::rpc::roost_write::{
     MonotonicLatestDecision, MonotonicLatestPullState,
@@ -349,6 +350,15 @@ async fn push_and_confirm_rooms_5point(
     if ns.is_receive_halted() {
         return RoomPushConfirm::BlockedOrRefused;
     }
+    // Sync pushes a whole stream. A sibling's retry must not publish a rejected
+    // primary before its supersession has been sealed in the same outbox.
+    for room in rooms.iter().filter(|r| r.kind == RoomKind::RoostStream) {
+        match roost_supersessions_sealed(&ns.roost(room.id.clone())).await {
+            Ok(true) => {}
+            Ok(_) => return RoomPushConfirm::BlockedOrRefused,
+            Err(_) => return RoomPushConfirm::Retryable,
+        }
+    }
     let report = match tokio::time::timeout(
         Duration::from_millis(SUPP_DRAIN_PUSH_TIMEOUT_MS),
         ns.sync_rooms(rooms.to_vec(), Some(DEFAULT_REMOTE_ID), false),
@@ -419,23 +429,6 @@ where
     }
     let roost_id = session_roost_id(workspace_id, session_id);
     let roost = ns.roost(roost_id.clone());
-    // Never trigger a proactive push or un-suppress any burned primary whose supersession turn
-    // has not been sealed locally (`P0-1`).
-    let unretired_burned: HashSet<String> = load_burned_primaries(&roost)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|rec| !rec.supersession_sealed)
-        .map(|rec| rec.physical_turn_id.to_ascii_lowercase())
-        .collect();
-    let eligible_turn_ids: HashSet<String> = allowed_turn_ids
-        .iter()
-        .filter(|tid| !unretired_burned.contains(tid.as_str()))
-        .cloned()
-        .collect();
-    if eligible_turn_ids.is_empty() {
-        return false;
-    }
     let roost_room = RoomKey::new(RoomKind::RoostStream, roost_id);
     if push_and_confirm_rooms_5point(ns, workspace_id, &[roost_room]).await
         != RoomPushConfirm::Confirmed
@@ -445,7 +438,7 @@ where
     matches!(
         clear_room_unconfirmed_uploads_matching(
             &roost,
-            &eligible_turn_ids,
+            allowed_turn_ids,
             sample_in_flight_turn_ids,
         )
         .await,
@@ -505,6 +498,15 @@ async fn publish_pending_dispatch_meta_cas(
         Ok(set) => set,
         Err(_) => return PendingDispatchMetaAction::RetryLater,
     };
+    // Suppression is temporary. An in-flight retry or failed cleanup can
+    // hide the only candidate without retiring it.
+    if disp
+        .physical_turn_id
+        .as_ref()
+        .is_some_and(|tid| suppressed.contains(&tid.to_ascii_lowercase()))
+    {
+        return PendingDispatchMetaAction::RetryLater;
+    }
     let roost_opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex: owner_lower.clone(),
@@ -533,20 +535,21 @@ async fn publish_pending_dispatch_meta_cas(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
         .or_else(|| target_resolved.authoritative.get(turn_id).cloned());
-    if let Some(ref target_tid) = target_primary_lower
-        && matches!(
-            roost_turn_is_active_user_turn_raw(
-                &roost,
-                target_tid,
-                turn_id,
-                &roost_opts,
-                &target_resolved.authoritative,
-            )
-            .await,
-            Ok(false)
-        )
+    let Some(ref target_tid) = target_primary_lower else {
+        return PendingDispatchMetaAction::RetryLater;
+    };
+    match roost_turn_is_active_user_turn_raw(
+        &roost,
+        target_tid,
+        turn_id,
+        &roost_opts,
+        &target_resolved.authoritative,
+    )
+    .await
     {
-        return PendingDispatchMetaAction::Done;
+        Ok(true) => {}
+        Ok(false) => return PendingDispatchMetaAction::Done,
+        Err(_) => return PendingDispatchMetaAction::RetryLater,
     }
 
     let mut pull_state = MonotonicLatestPullState::default();
@@ -557,7 +560,11 @@ async fn publish_pending_dispatch_meta_cas(
         };
         let meta_rows = map_to_flock_rows(&scan.rows);
         if !session_present(&meta_rows, &doc_id) {
-            return PendingDispatchMetaAction::Done;
+            return if is_doc_soft_deleted(&meta_rows, &doc_id) {
+                PendingDispatchMetaAction::Done
+            } else {
+                PendingDispatchMetaAction::RetryLater
+            };
         }
         let fields: BTreeMap<String, Value> = doc_fields_from_meta(&meta_rows, &doc_id)
             .into_iter()
@@ -830,7 +837,10 @@ where
     let roost_id = session_roost_id(workspace_id, session_id);
     let roost = ns.roost(roost_id.clone());
 
-    let pre_unconfirmed = load_unconfirmed_uploads(&roost).await.unwrap_or_default();
+    let Ok(pre_unconfirmed) = load_unconfirmed_uploads(&roost).await else {
+        outcome.has_remaining_dispatches = true;
+        return outcome;
+    };
     let blocked_403_phys: HashSet<String> = pre_unconfirmed
         .iter()
         .filter(|rec| rec.last_error_403)
@@ -867,6 +877,15 @@ where
         return outcome;
     }
 
+    // Check before changing queue ownership, as well as immediately before sync.
+    match roost_supersessions_sealed(&roost).await {
+        Ok(true) => {}
+        Ok(_) => return outcome,
+        Err(_) => {
+            outcome.has_remaining_dispatches = true;
+            return outcome;
+        }
+    }
     // Complete any deferred `mq` item removal (and post-removal `burn:` cleanup) BEFORE pushing
     // `[roost, doc]` and BEFORE publishing `:meta.latestUserMsgId` (`P1-4`).
     let doc = session_doc(ns, session_id);
@@ -941,7 +960,8 @@ where
         return outcome;
     }
     match meta_pull {
-        Ok(Ok(_)) => {}
+        Ok(Ok(report)) if report.blocked_rooms == 0 => {}
+        Ok(Ok(_)) => return outcome,
         Ok(Err(err)) if is_streams_http_403_client_err(&err) => return outcome,
         _ => {
             outcome.has_remaining_dispatches = true;
