@@ -2,8 +2,8 @@
 //! machine sharing policies, and member/device management on [`LoroE2eeRuntimeEngine`].
 
 use super::custody::{
-    PersistedLinkSecret, PersistedPendingJoin, load_link_secrets, load_pending_joins,
-    save_link_secrets, save_pending_joins, unseal_custody_blob,
+    PersistedLinkSecret, PersistedPendingJoin, UnsealedWorkspaceCustody, load_link_secrets,
+    load_pending_joins, save_link_secrets, save_pending_joins, unseal_custody_blob,
 };
 use super::lifecycle::map_runtime_err;
 use super::pins::VerifiedPinProof;
@@ -55,7 +55,7 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
 use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, Role, UserId};
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
-    DeviceCredentialBinding, MemberOfferMode, sign_device_credential_binding,
+    DeviceCredentialBinding, MemberOfferBodyV2, MemberOfferMode, sign_device_credential_binding,
     verify_device_credential_binding,
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
@@ -72,7 +72,7 @@ use zeroize::Zeroizing;
 
 const MEMBER_LINK_MAC_DOMAIN: &str = "lody-e2ee/member-join-request-mac/v1\0";
 const INVITE_SAFETY_NUMBER_DOMAIN: &str = "lody-e2ee/safety-number/v1\0";
-const INVITE_TTL_MS: u64 = 48 * 60 * 60 * 1_000;
+pub(super) const INVITE_TTL_MS: u64 = 48 * 60 * 60 * 1_000;
 const MAX_KEY_PACKAGE_CHARS: usize = 40_960;
 const MAX_EVIDENCE_BYTES: usize = 16_384;
 
@@ -542,15 +542,15 @@ fn user_id_from_account(account_id: &str) -> PortResult<UserId> {
     super::ledger_user_id_from_account_id(account_id)
 }
 
-struct DecodedMemberKeyPackage {
-    fields: MemberEvidenceFields,
-    evidence_bytes: Vec<u8>,
-    credential_hash_hex: String,
-    device_id: [u8; 32],
+pub(super) struct DecodedMemberKeyPackage {
+    pub(super) fields: MemberEvidenceFields,
+    pub(super) evidence_bytes: Vec<u8>,
+    pub(super) credential_hash_hex: String,
+    pub(super) device_id: [u8; 32],
     safety_number: String,
 }
 
-fn decode_v2_member_key_package(raw: &str) -> PortResult<DecodedMemberKeyPackage> {
+pub(super) fn decode_v2_member_key_package(raw: &str) -> PortResult<DecodedMemberKeyPackage> {
     if raw.len() > MAX_KEY_PACKAGE_CHARS {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -745,7 +745,7 @@ async fn remove_persisted_link_secret(
     Ok(())
 }
 
-async fn load_pending_join_for_workspace(
+pub(super) async fn load_pending_join_for_workspace(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &str,
 ) -> PortResult<Option<PersistedPendingJoin>> {
@@ -811,7 +811,7 @@ async fn save_pending_join_for_workspace(
     save_pending_joins(engine, &disk).await
 }
 
-async fn remove_pending_join_for_workspace(
+pub(super) async fn remove_pending_join_for_workspace(
     engine: &LoroE2eeRuntimeEngine,
     workspace_id: &str,
 ) -> PortResult<()> {
@@ -840,6 +840,16 @@ pub(super) enum PendingJoinClaimOutcome {
 pub(super) async fn try_claim_and_unlock_pending_join(
     engine: &LoroE2eeRuntimeEngine,
     ws: &WorkspaceId,
+) -> PortResult<PendingJoinClaimOutcome> {
+    claim_pending_join_from_anchor(engine, ws, None).await
+}
+
+/// `recovery_anchor` is a `(position, record hash)` the person supplied in place of the
+/// offer's checkpoint; either one must appear in the ledger verified from genesis.
+pub(super) async fn claim_pending_join_from_anchor(
+    engine: &LoroE2eeRuntimeEngine,
+    ws: &WorkspaceId,
+    recovery_anchor: Option<(u64, String)>,
 ) -> PortResult<PendingJoinClaimOutcome> {
     let Some(pending) = load_pending_join_for_workspace(engine, &ws.0).await? else {
         return Ok(PendingJoinClaimOutcome::NoPending);
@@ -886,12 +896,17 @@ pub(super) async fn try_claim_and_unlock_pending_join(
     let gid = decode_hex_32(&pending.genesis_hash, "genesisHash")?;
     let (_records, view) = fetch_and_verify_ledger_from_cloud(engine, &cloud, &ws.0, gid).await?;
 
-    let ckpt_pos = pending.offer_json["checkpointPosition"]
-        .as_u64()
-        .unwrap_or(0);
-    let ckpt_hash_hex = pending.offer_json["checkpointHash"]
-        .as_str()
-        .unwrap_or(&pending.genesis_hash);
+    let (ckpt_pos, ckpt_hash_hex) = match &recovery_anchor {
+        Some((position, hash)) => (*position, hash.as_str()),
+        None => (
+            pending.offer_json["checkpointPosition"]
+                .as_u64()
+                .unwrap_or(0),
+            pending.offer_json["checkpointHash"]
+                .as_str()
+                .unwrap_or(&pending.genesis_hash),
+        ),
+    };
     if ckpt_pos == 0 {
         if ckpt_hash_hex != pending.genesis_hash {
             return Err(PortError::new(
@@ -983,6 +998,24 @@ pub(super) async fn try_claim_and_unlock_pending_join(
     }))
 }
 
+/// The unsigned v2 member offer exactly as it travels in invite links.
+pub(super) fn member_offer_json(workspace_id: &str, body: &MemberOfferBodyV2) -> Value {
+    json!({
+        "version": 2,
+        "workspaceId": workspace_id,
+        "genesisHash": hex::encode(body.genesis_hash),
+        "endorser": hex::encode(body.endorser_device_id),
+        "token": hex::encode(body.token),
+        "mode": match body.mode {
+            MemberOfferMode::Email => "email",
+            MemberOfferMode::Link => "link",
+        },
+        "expiresAt": body.expires_at,
+        "checkpointPosition": body.checkpoint_position,
+        "checkpointHash": hex::encode(body.checkpoint_hash),
+    })
+}
+
 async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortResult<Value> {
     let p: E2eeInviteCreateParams = decode_s5("e2eeInviteCreate", params)?;
     let ws = WorkspaceId(p.workspace_id.clone());
@@ -991,10 +1024,10 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         .unseal_workspace_custody_checked(&ws, None, false)
         .await?;
     let is_email = p.email.as_deref().is_some_and(|e| !e.trim().is_empty());
-    let (offer_mode, mode_str) = if is_email {
-        (MemberOfferMode::Email, "email")
+    let offer_mode = if is_email {
+        MemberOfferMode::Email
     } else {
-        (MemberOfferMode::Link, "link")
+        MemberOfferMode::Link
     };
     let expires_at = engine
         .clock
@@ -1006,21 +1039,7 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         .invite_member_typed(&ws, offer_mode, token, expires_at)
         .await?;
     let token_hex = hex::encode(body.token);
-    let genesis_hex = hex::encode(body.genesis_hash);
-    let endorser_hex = hex::encode(body.endorser_device_id);
-    let ckpt_hash_hex = hex::encode(body.checkpoint_hash);
-
-    let public_offer = json!({
-        "version": 2,
-        "workspaceId": p.workspace_id,
-        "genesisHash": genesis_hex,
-        "endorser": endorser_hex,
-        "token": token_hex,
-        "mode": mode_str,
-        "expiresAt": body.expires_at,
-        "checkpointPosition": body.checkpoint_position,
-        "checkpointHash": ckpt_hash_hex,
-    });
+    let public_offer = member_offer_json(&p.workspace_id, &body);
     let mut offer_wire = public_offer.clone();
     if let Some(obj) = offer_wire.as_object_mut() {
         obj.insert("signature".to_string(), Value::String(hex::encode(sig)));
@@ -1215,7 +1234,10 @@ async fn submit_and_finalize_pending_join(
     )
 }
 
-async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortResult<Value> {
+pub(super) async fn s5_invite_join(
+    engine: &LoroE2eeRuntimeEngine,
+    params: Value,
+) -> PortResult<Value> {
     let p: E2eeInviteJoinParams = decode_s5("e2eeInviteJoin", params)?;
     let (token_opt, offer_opt, share_secret_opt) = parse_invite_join_input(&p);
 
@@ -1711,6 +1733,71 @@ async fn s5_invite_list_pending(
     )
 }
 
+/// The current epoch key sealed to one device of an admitted member.
+pub(super) struct EpochKeyDelivery<'a> {
+    pub(super) epoch: u32,
+    pub(super) epoch_commitment: [u8; 32],
+    pub(super) epoch_key: &'a [u8; 32],
+    pub(super) request_id: [u8; 16],
+    pub(super) device_id: [u8; 32],
+    pub(super) encryption_public_key: &'a [u8],
+}
+
+/// Puts the envelope in the member's mailbox. The id is derived, so a retry is idempotent.
+pub(super) async fn deliver_member_epoch_key(
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    workspace_id: &str,
+    custody: &UnsealedWorkspaceCustody,
+    delivery: &EpochKeyDelivery<'_>,
+) -> PortResult<()> {
+    let env_ctx = EpochEnvelopeContext {
+        genesis: custody.scope.group_id,
+        epoch: delivery.epoch,
+        sender_device_id: custody.device_id,
+        recipient_device_id: delivery.device_id,
+    };
+    let sig_seed = custody.signature_seed();
+    let frame = seal_epoch_envelope_with_rng(
+        &env_ctx,
+        &ProtocolProfile::LODY_V1,
+        &sig_seed,
+        delivery.encryption_public_key,
+        delivery.epoch_key,
+        Some(&delivery.epoch_commitment),
+        &mut OsCryptoRng,
+    )
+    .map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("seal member epoch envelope: {e}"),
+        )
+    })?;
+
+    let mut id_hasher = Sha256::new();
+    id_hasher.update(b"lody-e2ee/member-mailbox-id/v1\0");
+    id_hasher.update(delivery.request_id);
+    id_hasher.update(delivery.device_id);
+    id_hasher.update(delivery.epoch.to_be_bytes());
+    let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
+
+    let receipt = cloud
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
+            workspace_id: workspace_id.to_string(),
+            credential: custody.credential_hex.clone(),
+            id: mailbox_id,
+            frame_hex: hex::encode(&frame),
+            include_receipt: true,
+        })
+        .await?;
+    if receipt["frameHex"] != hex::encode(&frame) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "member mailbox delivery receipt frameHex mismatch",
+        ));
+    }
+    Ok(())
+}
+
 async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortResult<Value> {
     let p: E2eeInviteDecideParams = decode_s5("e2eeInviteDecide", params)?;
     let ws = WorkspaceId(p.workspace_id.clone());
@@ -1865,51 +1952,20 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             )
         })?;
 
-    let env_ctx = EpochEnvelopeContext {
-        genesis: custody.scope.group_id,
-        epoch: view.epoch,
-        sender_device_id: custody.device_id,
-        recipient_device_id: decoded_pkg.device_id,
-    };
-    let sig_seed = custody.signature_seed();
-    let frame = seal_epoch_envelope_with_rng(
-        &env_ctx,
-        &ProtocolProfile::LODY_V1,
-        &sig_seed,
-        kb.encryption_public_key(),
-        &epoch_key,
-        Some(&view.epoch_commitment),
-        &mut OsCryptoRng,
+    deliver_member_epoch_key(
+        &cloud,
+        &p.workspace_id,
+        &custody,
+        &EpochKeyDelivery {
+            epoch: view.epoch,
+            epoch_commitment: view.epoch_commitment,
+            epoch_key: &epoch_key,
+            request_id: decoded_pkg.fields.request_id,
+            device_id: decoded_pkg.device_id,
+            encryption_public_key: kb.encryption_public_key(),
+        },
     )
-    .map_err(|e| {
-        PortError::new(
-            PortErrorKind::Internal,
-            format!("seal member epoch envelope: {e}"),
-        )
-    })?;
-
-    let mut id_hasher = Sha256::new();
-    id_hasher.update(b"lody-e2ee/member-mailbox-id/v1\0");
-    id_hasher.update(decoded_pkg.fields.request_id);
-    id_hasher.update(decoded_pkg.device_id);
-    id_hasher.update(view.epoch.to_be_bytes());
-    let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
-
-    let receipt = cloud
-        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
-            workspace_id: p.workspace_id.clone(),
-            credential: custody.credential_hex.clone(),
-            id: mailbox_id,
-            frame_hex: hex::encode(&frame),
-            include_receipt: true,
-        })
-        .await?;
-    if receipt["frameHex"] != hex::encode(&frame) {
-        return Err(PortError::new(
-            PortErrorKind::Unavailable,
-            "member mailbox delivery receipt frameHex mismatch",
-        ));
-    }
+    .await?;
 
     drop(engine.refresh_and_emit_status(&ws).await?);
     encode_s5(
@@ -1921,7 +1977,10 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
     )
 }
 
-async fn s5_invite_revoke(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortResult<Value> {
+pub(super) async fn s5_invite_revoke(
+    engine: &LoroE2eeRuntimeEngine,
+    params: Value,
+) -> PortResult<Value> {
     let p: E2eeInviteRevokeParams = decode_s5("e2eeInviteRevoke", params)?;
     let ws = WorkspaceId(p.workspace_id.clone());
     let cloud = engine.require_cloud_rpc()?;
@@ -2579,6 +2638,7 @@ async fn s5_member_retire(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
                 workspace_id: p.workspace_id.clone(),
                 token: p.token,
                 key_package_hex: p.key_package_hex,
+                cancel_pending: false,
             })
             .await?,
     );

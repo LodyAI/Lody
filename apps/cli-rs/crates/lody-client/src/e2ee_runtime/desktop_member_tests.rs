@@ -1,0 +1,697 @@
+//! Member management on the desktop actions, against an in-memory member relay that follows
+//! `parity-e2e/mobile-selfhost-server.mts`.
+
+use super::*;
+use crate::e2ee_runtime::ops::decode_v2_member_key_package;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+#[derive(Default)]
+pub(super) struct MemberRelay {
+    pub(super) genesis_records: BTreeMap<String, String>,
+    /// token -> (workspace, offer, revoked)
+    invitations: BTreeMap<String, (String, Value, bool)>,
+    requests: Vec<Value>,
+    failing_mailbox_puts: u32,
+    cancel_pending_retires: u32,
+}
+
+fn relay_missing(code: &str) -> PortError {
+    PortError::new(PortErrorKind::NotFound, code.to_string())
+}
+
+fn without_signature(offer: &Value) -> Value {
+    let mut offer = offer.clone();
+    if let Some(obj) = offer.as_object_mut() {
+        drop(obj.remove("signature"));
+    }
+    offer
+}
+
+impl MemberRelay {
+    pub(super) fn take_mailbox_fault(&mut self) -> PortResult<()> {
+        if self.failing_mailbox_puts == 0 {
+            return Ok(());
+        }
+        self.failing_mailbox_puts -= 1;
+        Err(PortError::new(PortErrorKind::Unavailable, "network down"))
+    }
+
+    pub(super) fn commit_admission(&mut self, evidence_hex: &str) {
+        for request in &mut self.requests {
+            if request["keyPackageHex"]
+                .as_str()
+                .is_some_and(|pkg| pkg.contains(evidence_hex))
+            {
+                request["state"] = json!("committed");
+            }
+        }
+    }
+
+    fn request(&mut self, workspace_id: &str, request_id: &str) -> PortResult<&mut Value> {
+        self.requests
+            .iter_mut()
+            .find(|r| r["workspaceId"] == workspace_id && r["requestId"] == request_id)
+            .ok_or_else(|| relay_missing("e2ee_member_request_missing"))
+    }
+
+    pub(super) fn call(&mut self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
+        match endpoint {
+            E2eeConvexEndpoint::E2eeMembersCreateInvitation {
+                workspace_id,
+                offer,
+                ..
+            } => {
+                let token = offer["token"].as_str().unwrap().to_string();
+                self.invitations
+                    .insert(token, (workspace_id, offer.clone(), false));
+                Ok(json!({ "offer": offer }))
+            }
+            E2eeConvexEndpoint::E2eeMembersPreview { token, .. } => {
+                match self.invitations.get(&token) {
+                    Some((ws, offer, false)) => Ok(json!({
+                        "status": "available",
+                        "offer": without_signature(offer),
+                        "genesisRecordHex": self.genesis_records[ws],
+                    })),
+                    _ => Ok(json!({ "status": "unavailable" })),
+                }
+            }
+            E2eeConvexEndpoint::E2eeMembersSubmit {
+                token,
+                key_package_hex,
+                request_mac,
+                ..
+            } => {
+                let Some((ws, offer, false)) = self.invitations.get(&token) else {
+                    return Err(relay_missing("e2ee_invitation_unavailable"));
+                };
+                let fields = decode_v2_member_key_package(&key_package_hex)?.fields;
+                let request_id = hex::encode(fields.request_id);
+                let account_id =
+                    crate::e2ee_runtime::account_id_from_ledger_user_id(&fields.user_id).unwrap();
+                if let Some(existing) = self
+                    .requests
+                    .iter()
+                    .find(|r| r["requestId"] == request_id.as_str())
+                {
+                    return Ok(existing.clone());
+                }
+                let mut request = json!({
+                    "id": format!("mreq-{request_id}"),
+                    "workspaceId": ws,
+                    "accountId": account_id,
+                    "keyPackageHex": key_package_hex,
+                    "requestId": request_id,
+                    "source": offer["mode"],
+                    "state": "pending",
+                    "expiresAt": offer["expiresAt"],
+                    "offer": offer,
+                });
+                if let Some(mac) = request_mac {
+                    request["requestMac"] = json!(mac);
+                }
+                self.requests.push(request.clone());
+                Ok(request)
+            }
+            E2eeConvexEndpoint::E2eeMembersRetire {
+                token,
+                key_package_hex,
+                cancel_pending,
+                ..
+            } => {
+                self.cancel_pending_retires += u32::from(cancel_pending);
+                let Some(found) = self.requests.iter_mut().find(|r| {
+                    r["offer"]["token"].as_str() == token.as_deref()
+                        && r["keyPackageHex"].as_str() == key_package_hex.as_deref()
+                }) else {
+                    return Ok(json!({ "state": "cancelled" }));
+                };
+                if found["state"] == "pending" {
+                    found["state"] = json!("cancelled");
+                }
+                Ok(json!({ "state": found["state"] }))
+            }
+            E2eeConvexEndpoint::E2eeMembersPending { workspace_id, .. } => {
+                let invitations: Vec<Value> = self
+                    .invitations
+                    .values()
+                    .filter(|(ws, _, revoked)| *ws == workspace_id && !revoked)
+                    .map(|(_, offer, _)| without_signature(offer))
+                    .collect();
+                let items: Vec<Value> = self
+                    .requests
+                    .iter()
+                    .filter(|r| r["workspaceId"] == workspace_id && r["state"] == "pending")
+                    .cloned()
+                    .collect();
+                Ok(json!({
+                    "invitations": invitations,
+                    "items": items,
+                    "hasMore": false,
+                    "seatPreview": { "status": "not_billed", "reason": "free" },
+                }))
+            }
+            E2eeConvexEndpoint::E2eeMembersRead {
+                workspace_id,
+                request_id,
+                ..
+            }
+            | E2eeConvexEndpoint::E2eeMembersClaim {
+                workspace_id,
+                request_id,
+            } => Ok(self.request(&workspace_id, &request_id)?.clone()),
+            E2eeConvexEndpoint::E2eeMembersReject {
+                workspace_id,
+                request_id,
+                ..
+            } => {
+                self.request(&workspace_id, &request_id)?["state"] = json!("rejected");
+                Ok(json!({ "state": "rejected" }))
+            }
+            E2eeConvexEndpoint::E2eeMembersRevoke { token, .. } => {
+                if let Some(invitation) = self.invitations.get_mut(&token) {
+                    invitation.2 = true;
+                }
+                Ok(json!({ "revoked": true }))
+            }
+            other => Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                format!("unexpected test cloud endpoint: {other:?}"),
+            )),
+        }
+    }
+}
+
+const OWNER: &str = "0123456789abcdefghjkmnpqrstvwxyz";
+const BOB: &str = "1123456789abcdefghjkmnpqrstvwxyz";
+const CAROL: &str = "2123456789abcdefghjkmnpqrstvwxyz";
+
+struct Person {
+    engine: Arc<LoroE2eeRuntimeEngine>,
+    kek: Arc<TestKekPort>,
+    backend: Arc<TestControlBackend>,
+    account: &'static str,
+    dir: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Person {
+    fn drop(&mut self) {
+        self.task.abort();
+        drop(std::fs::remove_dir_all(&self.dir));
+    }
+}
+
+struct Team {
+    cloud: Arc<SharedPairingCloud>,
+    clock: Arc<VirtualClock>,
+    ws: WorkspaceId,
+    owner: Person,
+}
+
+impl Team {
+    async fn new() -> Self {
+        let cloud = Arc::new(SharedPairingCloud::default());
+        let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+        let ws = WorkspaceId("ws-members".to_string());
+        let owner = person(OWNER, &cloud, &clock);
+        create_encrypted_workspace_on_device(
+            &owner.engine,
+            &cloud,
+            OWNER,
+            &ws,
+            "req_members_create_000001",
+        )
+        .await;
+        Self {
+            cloud,
+            clock,
+            ws,
+            owner,
+        }
+    }
+
+    fn person(&self, account: &'static str) -> Person {
+        person(account, &self.cloud, &self.clock)
+    }
+
+    async fn run(&self, who: &Person, action: &str, payload: Value) -> PortResult<Value> {
+        exec_json(&who.engine, &self.ws, action, payload).await
+    }
+
+    async fn ok(&self, who: &Person, action: &str, payload: Value) -> Value {
+        self.run(who, action, payload)
+            .await
+            .unwrap_or_else(|err| panic!("{action}: {err}"))
+    }
+
+    async fn invite(&self) -> Value {
+        self.ok(
+            &self.owner,
+            "desktop_create_member_invitation",
+            json!({ "mode": "link" }),
+        )
+        .await
+    }
+
+    /// Invites and has `who` submit the join request; returns the request id.
+    async fn request_join(&self, who: &Person) -> String {
+        let offer = self.invite().await;
+        let request = self
+            .ok(
+                who,
+                "desktop_prepare_member_join",
+                json!({ "offer": offer, "linkSecret": "AAAAAAAAAAAAAAAAAAAAAA" }),
+            )
+            .await;
+        assert_eq!(request["state"], "pending");
+        request["requestId"].as_str().unwrap().to_string()
+    }
+
+    async fn approve(&self, request_id: &str) -> Value {
+        self.ok(
+            &self.owner,
+            "desktop_approve_member_join",
+            json!({ "requestId": request_id, "mode": "explicit" }),
+        )
+        .await
+    }
+
+    /// Full join; returns the membership id.
+    async fn join(&self, who: &Person) -> String {
+        let id = self.request_join(who).await;
+        self.approve(&id).await;
+        let claim = self
+            .ok(who, "desktop_claim_member_join", json!({ "requestId": id }))
+            .await;
+        assert_eq!(claim["ready"], true);
+        self.open(who).await;
+        id
+    }
+
+    async fn open(&self, who: &Person) -> Value {
+        self.ok(
+            who,
+            "desktop_open",
+            json!({ "expectedAccountId": who.account }),
+        )
+        .await
+    }
+
+    async fn role(&self, who: &Person) -> String {
+        let status = self.ok(who, "desktop_refresh", json!({})).await;
+        status["memberRole"].as_str().unwrap().to_string()
+    }
+
+    async fn seal(&self, who: &Person, text: &str) -> Value {
+        self.ok(
+            who,
+            "desktop_seal",
+            json!({
+                "epoch": 0,
+                "room": { "kind": "meta" },
+                "context": content_context(),
+                "plaintextB64": BASE64_STANDARD.encode(text),
+                "additionalDataB64": BASE64_STANDARD.encode(b"aad"),
+            }),
+        )
+        .await
+    }
+
+    async fn read(&self, who: &Person, sealed: &Value) -> PortResult<String> {
+        let opened = self
+            .run(
+                who,
+                "desktop_open_content",
+                json!({
+                    "room": { "kind": "meta" },
+                    "context": content_context(),
+                    "headerB64": sealed["headerB64"],
+                    "sealedB64": sealed["sealedB64"],
+                    "additionalDataB64": BASE64_STANDARD.encode(b"aad"),
+                }),
+            )
+            .await?;
+        let bytes = BASE64_STANDARD
+            .decode(opened["plaintextB64"].as_str().unwrap())
+            .unwrap();
+        Ok(String::from_utf8(bytes).unwrap())
+    }
+}
+
+fn content_context() -> Value {
+    json!({
+        "protocol": "loro-streams-crdt-payload-protection",
+        "version": 2,
+        "kind": "update_batch",
+    })
+}
+
+fn person(
+    account: &'static str,
+    cloud: &Arc<SharedPairingCloud>,
+    clock: &Arc<VirtualClock>,
+) -> Person {
+    let dir = make_temp_dir("member");
+    let kek = Arc::new(TestKekPort::default());
+    let (engine, backend, task) = build_device_engine_at(
+        &dir,
+        Arc::clone(&kek),
+        account,
+        Arc::clone(cloud),
+        Arc::clone(clock),
+    );
+    Person {
+        engine,
+        kek,
+        backend,
+        account,
+        dir,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn desktop_member_invite_join_approve_and_new_member_decrypts() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+
+    let offer = team.invite().await;
+    assert_eq!(offer["mode"], "link");
+    assert_eq!(offer["workspaceId"], team.ws.0.as_str());
+
+    let request = team
+        .ok(
+            &bob,
+            "desktop_prepare_member_join",
+            json!({ "offer": offer, "linkSecret": "AAAAAAAAAAAAAAAAAAAAAA" }),
+        )
+        .await;
+    let id = request["requestId"].as_str().unwrap().to_string();
+    let pending = team
+        .ok(&bob, "desktop_pending_member_join", json!({}))
+        .await;
+    assert_eq!(pending["requestId"], id.as_str());
+
+    let listed = team
+        .ok(&team.owner, "desktop_member_join_requests", json!({}))
+        .await;
+    assert_eq!(listed["items"][0]["requestId"], id.as_str());
+    assert_eq!(listed["items"][0]["requestMac"].as_str().unwrap().len(), 64);
+
+    let waiting = team
+        .ok(
+            &bob,
+            "desktop_claim_member_join",
+            json!({ "requestId": id }),
+        )
+        .await;
+    assert_eq!(waiting, json!({ "ready": false, "state": "pending" }));
+
+    let approved = team.approve(&id).await;
+    assert_eq!(
+        approved,
+        json!({ "admitted": true, "keyPending": true, "keyDelivery": "delivered" })
+    );
+    // A repeated click reconciles with the ledger instead of signing a second admission.
+    assert_eq!(team.approve(&id).await["admitted"], true);
+
+    let ready = team
+        .ok(
+            &bob,
+            "desktop_claim_member_join",
+            json!({ "requestId": id }),
+        )
+        .await;
+    assert_eq!(ready, json!({ "ready": true, "state": "committed" }));
+    assert_eq!(team.open(&bob).await["memberRole"], "member");
+
+    let sealed = team.seal(&team.owner, "history before reply").await;
+    assert_eq!(
+        team.read(&bob, &sealed).await.unwrap(),
+        "history before reply"
+    );
+    let reply = team.seal(&bob, "reply").await;
+    assert_eq!(team.read(&team.owner, &reply).await.unwrap(), "reply");
+}
+
+#[tokio::test]
+async fn desktop_member_requests_end_by_reject_revoke_and_cancel() {
+    let team = Team::new().await;
+
+    let bob = team.person(BOB);
+    let id = team.request_join(&bob).await;
+    let rejected = team
+        .ok(
+            &team.owner,
+            "desktop_reject_member_join",
+            json!({ "requestId": id }),
+        )
+        .await;
+    assert_eq!(rejected, json!({ "state": "rejected" }));
+    let claim = team
+        .ok(
+            &bob,
+            "desktop_claim_member_join",
+            json!({ "requestId": id }),
+        )
+        .await;
+    assert_eq!(claim, json!({ "ready": false, "state": "rejected" }));
+    assert_eq!(
+        team.ok(&bob, "desktop_pending_member_join", json!({}))
+            .await,
+        Value::Null
+    );
+
+    let offer = team.invite().await;
+    let revoked = team
+        .ok(
+            &team.owner,
+            "desktop_revoke_member_invitation",
+            json!({ "token": offer["token"] }),
+        )
+        .await;
+    assert_eq!(revoked, json!({ "revoked": true }));
+    let carol = team.person(CAROL);
+    let refused = team
+        .run(
+            &carol,
+            "desktop_prepare_member_join",
+            json!({ "offer": offer }),
+        )
+        .await
+        .expect_err("a revoked invitation takes no request");
+    assert!(refused.message.contains("unavailable"), "{refused}");
+
+    let id = team.request_join(&carol).await;
+    // Another account on the same desktop never sees or cancels this request.
+    *carol.backend.account_id.lock() = Some(BOB.to_string());
+    assert_eq!(
+        team.ok(&carol, "desktop_pending_member_join", json!({}))
+            .await,
+        Value::Null
+    );
+    *carol.backend.account_id.lock() = Some(CAROL.to_string());
+    let cancelled = team
+        .ok(
+            &carol,
+            "desktop_cancel_pending_member_join",
+            json!({ "expectedRequestId": id }),
+        )
+        .await;
+    assert_eq!(cancelled, json!({ "state": "cancelled" }));
+    assert_eq!(team.cloud.members.lock().cancel_pending_retires, 1);
+    assert_eq!(
+        team.ok(&carol, "desktop_pending_member_join", json!({}))
+            .await,
+        Value::Null
+    );
+    let listed = team
+        .ok(&team.owner, "desktop_member_join_requests", json!({}))
+        .await;
+    assert_eq!(listed["items"], json!([]));
+}
+
+#[tokio::test]
+async fn desktop_member_removal_rotates_keys_for_the_remaining_members() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let carol = team.person(CAROL);
+    let bob_id = team.join(&bob).await;
+    team.join(&carol).await;
+    let before = team.open(&team.owner).await["epoch"].as_u64().unwrap();
+
+    team.ok(
+        &team.owner,
+        "desktop_remove_member",
+        json!({ "membershipId": bob_id }),
+    )
+    .await;
+    let after = team.ok(&team.owner, "desktop_refresh", json!({})).await;
+    assert!(after["epoch"].as_u64().unwrap() > before);
+    assert_eq!(after["rotationRequired"], false);
+
+    let sealed = team.seal(&team.owner, "after removal").await;
+    team.ok(&carol, "desktop_refresh", json!({})).await;
+    assert_eq!(team.read(&carol, &sealed).await.unwrap(), "after removal");
+    drop(team.run(&bob, "desktop_refresh", json!({})).await);
+    let lost = team
+        .read(&bob, &sealed)
+        .await
+        .expect_err("a removed member cannot read new content");
+    assert!(lost.message.contains("member_removed"), "{lost}");
+
+    // A later invitation lets the same person back in on the same desktop.
+    team.join(&bob).await;
+    assert_eq!(team.read(&bob, &sealed).await.unwrap(), "after removal");
+}
+
+#[tokio::test]
+async fn desktop_member_role_change_and_ownership_transfer() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let bob_id = team.join(&bob).await;
+
+    let forbidden = team
+        .run(
+            &bob,
+            "desktop_set_member_role",
+            json!({ "membershipId": bob_id, "role": "admin" }),
+        )
+        .await
+        .expect_err("only the owner changes roles");
+    assert_eq!(forbidden.message, "e2ee_member_management_forbidden");
+
+    team.ok(
+        &team.owner,
+        "desktop_set_member_role",
+        json!({ "membershipId": bob_id, "role": "admin" }),
+    )
+    .await;
+    assert_eq!(team.role(&bob).await, "admin");
+
+    // An admin removes a member without publishing an epoch, then rotates the keys.
+    let carol = team.person(CAROL);
+    let carol_id = team.join(&carol).await;
+    team.ok(&bob, "desktop_refresh", json!({})).await;
+    team.ok(
+        &bob,
+        "desktop_remove_member",
+        json!({ "membershipId": carol_id }),
+    )
+    .await;
+    let removed = team.ok(&bob, "desktop_refresh", json!({})).await;
+    assert_eq!(removed["rotationRequired"], true);
+    team.ok(&bob, "desktop_update_keys", json!({})).await;
+    let rotated = team.ok(&team.owner, "desktop_refresh", json!({})).await;
+    assert_eq!(rotated["rotationRequired"], false);
+    let sealed = team.seal(&team.owner, "after admin removal").await;
+    assert_eq!(
+        team.read(&bob, &sealed).await.unwrap(),
+        "after admin removal"
+    );
+    drop(team.run(&carol, "desktop_refresh", json!({})).await);
+    team.read(&carol, &sealed)
+        .await
+        .expect_err("a removed member cannot read new content");
+
+    team.ok(
+        &team.owner,
+        "desktop_transfer_ownership",
+        json!({ "membershipId": bob_id }),
+    )
+    .await;
+    assert_eq!(team.role(&bob).await, "owner");
+    assert_eq!(team.role(&team.owner).await, "admin");
+    // Repeating it after a lost acknowledgement succeeds.
+    team.ok(
+        &team.owner,
+        "desktop_transfer_ownership",
+        json!({ "membershipId": bob_id }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn desktop_member_key_delivery_survives_a_dropped_network_and_a_restart() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let carol = team.person(CAROL);
+
+    let id = team.request_join(&bob).await;
+    team.cloud.members.lock().failing_mailbox_puts = 1;
+    let approved = team.approve(&id).await;
+    assert_eq!(approved["admitted"], true);
+    assert_eq!(approved["keyDelivery"], "failed");
+    let claim = team
+        .ok(
+            &bob,
+            "desktop_claim_member_join",
+            json!({ "requestId": id }),
+        )
+        .await;
+    assert_eq!(claim, json!({ "ready": false, "state": "committed" }));
+    let retried = team
+        .ok(
+            &team.owner,
+            "desktop_retry_member_key_delivery",
+            json!({ "requestId": id }),
+        )
+        .await;
+    assert_eq!(retried, json!({ "requestId": id, "state": "delivered" }));
+    let claim = team
+        .ok(
+            &bob,
+            "desktop_claim_member_join",
+            json!({ "requestId": id }),
+        )
+        .await;
+    assert_eq!(claim["ready"], true);
+
+    // The owner quits before delivery succeeds; the next list after reopening delivers.
+    let id = team.request_join(&carol).await;
+    team.cloud.members.lock().failing_mailbox_puts = 1;
+    assert_eq!(team.approve(&id).await["keyDelivery"], "failed");
+    let (reopened, _backend, task) = build_device_engine_at(
+        &team.owner.dir,
+        Arc::clone(&team.owner.kek),
+        OWNER,
+        Arc::clone(&team.cloud),
+        Arc::clone(&team.clock),
+    );
+    drop(
+        exec_json(
+            &reopened,
+            &team.ws,
+            "desktop_open",
+            json!({ "expectedAccountId": OWNER }),
+        )
+        .await
+        .expect("reopen"),
+    );
+    let listed = exec_json(
+        &reopened,
+        &team.ws,
+        "desktop_member_key_deliveries",
+        json!({}),
+    )
+    .await
+    .expect("deliveries");
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({ "requestId": id, "state": "delivered" })),
+        "{listed}"
+    );
+    let claim = team
+        .ok(
+            &carol,
+            "desktop_claim_member_join",
+            json!({ "requestId": id }),
+        )
+        .await;
+    assert_eq!(claim["ready"], true);
+    task.abort();
+}

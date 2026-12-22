@@ -2018,6 +2018,20 @@ fn is_e2ee_control_or_read_action(action: &str) -> bool {
             | "desktop_update_keys"
             | "desktop_revoke_device"
             | "desktop_revoke_device_and_rotate"
+            | "desktop_create_member_invitation"
+            | "desktop_revoke_member_invitation"
+            | "desktop_prepare_member_join"
+            | "desktop_claim_member_join"
+            | "desktop_pending_member_join"
+            | "desktop_cancel_pending_member_join"
+            | "desktop_member_join_requests"
+            | "desktop_approve_member_join"
+            | "desktop_reject_member_join"
+            | "desktop_member_key_deliveries"
+            | "desktop_retry_member_key_delivery"
+            | "desktop_remove_member"
+            | "desktop_set_member_role"
+            | "desktop_transfer_ownership"
     )
 }
 

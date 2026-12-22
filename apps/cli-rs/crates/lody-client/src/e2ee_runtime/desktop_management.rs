@@ -63,8 +63,45 @@ fn owner_can_govern_without(
     })
 }
 
+/// Signs `operation` onto the writer prefix returned by `prepare_management_write` and
+/// appends it. One call per prepare: the next record needs a fresh head.
+pub(super) async fn append_ledger_operation(
+    workspace_id: &WorkspaceId,
+    cloud: &dyn E2eeCloudRpcPort,
+    custody: &UnsealedWorkspaceCustody,
+    operation: &Operation,
+) -> PortResult<()> {
+    let (head, _) = custody
+        .checkpoint
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_invalid-ledger"))?;
+    let (record, rec_hash) = sign_ordinary_record_with_rng(
+        &custody.signature_seed(),
+        &custody.device_id,
+        &head,
+        operation,
+        &mut OsCryptoRng,
+        &ProtocolProfile::LODY_V1,
+    )
+    .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
+    let rec_hash_hex = hex::encode(rec_hash);
+    let append_res = cloud
+        .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+            workspace_id: workspace_id.0.clone(),
+            request_id: rec_hash_hex.clone(),
+            record_hex: hex::encode(&record),
+            credential_hash: None,
+            machine_pairing_session_id: None,
+            evidence_hex: None,
+        })
+        .await?;
+    if append_res["status"] != "committed" || append_res["recordHash"] != rec_hash_hex {
+        return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+    }
+    Ok(())
+}
+
 impl LoroE2eeRuntimeEngine {
-    async fn prepare_management_write(
+    pub(super) async fn prepare_management_write(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<(
@@ -268,32 +305,13 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
 
-        let (head, _) = custody
-            .checkpoint
-            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_invalid-ledger"))?;
-        let (record, rec_hash) = sign_ordinary_record_with_rng(
-            &custody.signature_seed(),
-            &custody.device_id,
-            &head,
+        append_ledger_operation(
+            workspace_id,
+            cloud.as_ref(),
+            &custody,
             &Operation::RevokeDevice { target: target_id },
-            &mut OsCryptoRng,
-            &ProtocolProfile::LODY_V1,
         )
-        .map_err(|_| PortError::new(PortErrorKind::Internal, "e2ee_crypto-failed"))?;
-        let rec_hash_hex = hex::encode(rec_hash);
-        let append_res = cloud
-            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
-                workspace_id: workspace_id.0.clone(),
-                request_id: rec_hash_hex.clone(),
-                record_hex: hex::encode(&record),
-                credential_hash: None,
-                machine_pairing_session_id: None,
-                evidence_hex: None,
-            })
-            .await?;
-        if append_res["status"] != "committed" || append_res["recordHash"] != rec_hash_hex {
-            return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
-        }
+        .await?;
         match rt.sync_ledger().await {
             Ok(_) => drop(self.refresh_and_emit_status(workspace_id).await),
             Err(err @ RuntimeError::PendingWipe { .. }) => {

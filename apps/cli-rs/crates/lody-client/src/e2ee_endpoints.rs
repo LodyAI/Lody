@@ -146,6 +146,8 @@ pub enum E2eeConvexEndpoint {
         workspace_id: String,
         token: Option<String>,
         key_package_hex: Option<String>,
+        /// Explicitly cancels a request that is still pending.
+        cancel_pending: bool,
     },
     E2eeMailboxPut {
         workspace_id: String,
@@ -625,14 +627,20 @@ impl E2eeConvexEndpoint {
                 "token": token,
             }),
             Self::E2eeMembersRetire {
-                workspace_id,
+                workspace_id: _,
                 token,
                 key_package_hex,
-            } => json!({
-                "workspaceId": workspace_id,
-                "token": token,
-                "keyPackageHex": key_package_hex,
-            }),
+                cancel_pending,
+            } => {
+                let mut args = json!({
+                    "token": token,
+                    "keyPackageHex": key_package_hex,
+                });
+                if cancel_pending && let Some(obj) = args.as_object_mut() {
+                    obj.insert("cancelPending".to_string(), Value::Bool(true));
+                }
+                args
+            }
             Self::E2eeMailboxPut {
                 workspace_id,
                 credential,

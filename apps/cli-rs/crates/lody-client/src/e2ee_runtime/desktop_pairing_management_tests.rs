@@ -174,11 +174,16 @@ struct SharedPairingCloud {
     mailbox: SyncMutex<BTreeMap<String, Vec<(String, String)>>>,
     pairing_requests: SyncMutex<BTreeMap<String, AccountPairingRequestRecord>>,
     pairing_claims: SyncMutex<BTreeMap<String, AccountPairingClaimReply>>,
+    members: SyncMutex<member_tests::MemberRelay>,
 }
 
 impl SharedPairingCloud {
     async fn register_workspace(&self, ws_id: &str, gid: [u8; 32], genesis_record_bytes: Vec<u8>) {
         self.workspace_geneses.lock().insert(ws_id.to_string(), gid);
+        self.members
+            .lock()
+            .genesis_records
+            .insert(ws_id.to_string(), hex::encode(&genesis_record_bytes));
         self.sim
             .append_ledger_event(&gid, 0, genesis_record_bytes)
             .await
@@ -467,8 +472,12 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
             E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
                 workspace_id,
                 record_hex,
+                evidence_hex,
                 ..
             } => {
+                if let Some(evidence) = &evidence_hex {
+                    self.members.lock().commit_admission(evidence);
+                }
                 let gid = self.gid_for(&workspace_id)?;
                 let bytes = hex::decode(&record_hex).expect("record hex");
                 let hash = hash_record_bytes(&bytes, &ProtocolProfile::LODY_V1).expect("hash");
@@ -492,6 +501,7 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                 frame_hex,
                 ..
             } => {
+                self.members.lock().take_mailbox_fault()?;
                 self.mailbox
                     .lock()
                     .entry(workspace_id)
@@ -511,10 +521,7 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                     .collect();
                 Ok(json!({ "items": items, "next": Value::Null }))
             }
-            other => Err(PortError::new(
-                PortErrorKind::CapabilityUnavailable,
-                format!("unexpected test cloud endpoint: {other:?}"),
-            )),
+            other => self.members.lock().call(other),
         }
     }
 }
@@ -567,6 +574,23 @@ fn build_device_engine(
     tokio::task::JoinHandle<()>,
 ) {
     let dir = make_temp_dir(label);
+    let kek = Arc::new(TestKekPort::default());
+    let (engine, backend, server_task) =
+        build_device_engine_at(&dir, kek, account_id, cloud, clock);
+    (engine, backend, dir, server_task)
+}
+
+fn build_device_engine_at(
+    dir: &std::path::Path,
+    kek: Arc<TestKekPort>,
+    account_id: &str,
+    cloud: Arc<SharedPairingCloud>,
+    clock: Arc<VirtualClock>,
+) -> (
+    Arc<LoroE2eeRuntimeEngine>,
+    Arc<TestControlBackend>,
+    tokio::task::JoinHandle<()>,
+) {
     let (repo_client, server_task) = spawn_noop_repo_client();
     let profile = ServerProfile {
         server_id: ServerId::official_cloud(),
@@ -591,7 +615,6 @@ fn build_device_engine(
         profile,
         account_id: SyncMutex::new(Some(account_id.to_string())),
     });
-    let kek = Arc::new(TestKekPort::default());
     let host_bridge = Arc::new(TestHostBridge { kek });
     let store: Arc<dyn E2eeStore> =
         Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("sqlite store"));
@@ -609,11 +632,11 @@ fn build_device_engine(
     );
     engine
         .pins
-        .load_and_bind(&dir, "official-cloud")
+        .load_and_bind(dir, ServerId::official_cloud().as_str())
         .expect("bind pins");
-    engine.set_legacy_ts_data_dir(&dir);
+    engine.set_legacy_ts_data_dir(dir);
     engine.set_detached_keyring(true);
-    (engine, backend, dir, server_task)
+    (engine, backend, server_task)
 }
 
 async fn create_encrypted_workspace_on_device(
@@ -1063,3 +1086,7 @@ async fn desktop_device_management_lists_revokes_and_rotates_devices() {
     drop(std::fs::remove_dir_all(&dir_b));
     drop(std::fs::remove_dir_all(&dir_c));
 }
+
+#[cfg(test)]
+#[path = "desktop_member_tests.rs"]
+mod member_tests;
