@@ -615,7 +615,7 @@ describe('DesktopMachineMenu offline selection', () => {
   });
 });
 
-describe('permission mode id aliases', () => {
+describe('permission mode icons', () => {
   let view: HTMLDivElement;
   let root: Root;
 
@@ -665,6 +665,18 @@ describe('permission mode id aliases', () => {
       icon: button?.querySelector<SVGSVGElement>('svg') ?? null,
     };
   };
+
+  it('distinguishes Codex Agent from Auto review on the icon-only desktop button', () => {
+    const modes = [
+      { value: 'agent', label: 'Agent' },
+      { value: 'agent-auto-review', label: 'Auto review' },
+    ];
+    const agent = renderDesktopPermission('agent', modes);
+    expect(agent.icon?.classList.contains('lucide-pen-line')).toBe(true);
+
+    const autoReview = renderDesktopPermission('agent-auto-review', modes);
+    expect(autoReview.icon?.classList.contains('lucide-shield-check')).toBe(true);
+  });
 
   it('renders the edit icon for accept-edits exactly like acceptEdits on desktop', () => {
     const defaultButton = renderDesktopPermission('default');
