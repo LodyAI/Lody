@@ -1464,3 +1464,179 @@ pub(super) async fn has_authoritative_roost_assistant_reply(
         }
     }))
 }
+
+/// Returns `true` when `turn_id` is already durably present in local SQLite state
+/// (`uncertain_inputs`, `:s:<sid>` `mq`/`history`/`humanInputReceipts`, or `{ws}:sh:{sid}`
+/// including locally suppressed `lody_mc_supp_v1` turns).
+///
+/// Strictly local-only: NEVER triggers network I/O, `current_user_id()`, workspace remote
+/// attachment, or disk `ROOST_WRITER_SEED` creation (`REQ-GATE-10`, `REQ-WRITE-24`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn is_turn_already_sealed_locally(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    session_coord: Option<&WorkspaceSessionCoordinator>,
+    is_roost: bool,
+    encrypted: bool,
+    turn_id: Option<&str>,
+) -> bool {
+    let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if session_coord.is_some_and(|coord| coord.is_uncertain_input(sid, tid)) {
+        return true;
+    }
+    let doc = session_doc(ns, sid);
+    if let Ok((_, root)) = read_session_doc_root(&doc, ReadMode::LocalOnly).await {
+        let in_mq = root.get("mq").and_then(Value::as_array).is_some_and(|mq| {
+            mq.iter()
+                .enumerate()
+                .any(|(idx, item)| mq_item_matches_id(item, idx, tid))
+        });
+        let in_history = root
+            .get("history")
+            .and_then(Value::as_array)
+            .is_some_and(|hist| {
+                hist.iter().any(|row| {
+                    row.get("role").and_then(Value::as_str) == Some("user")
+                        && row.get("id").and_then(Value::as_str) == Some(tid)
+                })
+            });
+        if in_mq || in_history || doc_has_human_input_receipt(&root, tid) {
+            return true;
+        }
+    }
+    if is_roost {
+        let local_owner_hex =
+            session_coord.and_then(|coord| coord.roost_projection_options_for(sid).local_owner_hex);
+        if let Ok(RoostReplayTurnLookup::Active(_) | RoostReplayTurnLookup::Superseded) =
+            Box::pin(inspect_roost_turn_status_for_replay(
+                runtime,
+                ns,
+                ws,
+                sid,
+                tid,
+                encrypted,
+                local_owner_hex.as_deref(),
+            ))
+            .await
+        {
+            return true;
+        }
+        let roost = ns.roost(session_roost_id(ws, sid));
+        if let Ok(records) = crate::roost_index_client::load_unconfirmed_uploads(&roost).await
+            && records
+                .iter()
+                .any(|r| r.business_id.as_deref() == Some(tid))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Maps a pre-write transient/remote-sync failure in `handle_send_turn` to `Unknown` when
+/// `caller_id` is already locally sealed in SQLite outbox, or `NotSent` for unwritten turns.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_turn_preflight_failure_result(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    session_coord: &WorkspaceSessionCoordinator,
+    is_roost: bool,
+    encrypted: bool,
+    caller_id: Option<&str>,
+    not_sent_id: Option<String>,
+    reason: String,
+) -> SendTurnResult {
+    if let Some(tid) = caller_id.map(str::trim).filter(|s| !s.is_empty())
+        && Box::pin(is_turn_already_sealed_locally(
+            runtime,
+            ns,
+            ws,
+            sid,
+            Some(session_coord),
+            is_roost,
+            encrypted,
+            Some(tid),
+        ))
+        .await
+    {
+        return SendTurnResult::Unknown {
+            id: tid.to_string(),
+            reason: Some(reason),
+        };
+    }
+    SendTurnResult::NotSent {
+        reason,
+        id: not_sent_id,
+    }
+}
+
+/// Maps a workspace-level `pregate_workspace_write` failure in `handle_send_turn`:
+/// - Unwritten turns return `NotSent` with ZERO network I/O, ZERO workspace attachment, ZERO
+///   observer spawning, and ZERO disk writer-seed creation (`REQ-GATE-10`, `REQ-WRITE-24`).
+/// - Already-sealed local SQLite turns (checked via zero-I/O in-memory `uncertain_inputs`, and when
+///   `check_workspace_e2ee_read_pregate` permits local reads, via a strictly local-only zero-remote
+///   guarded namespace handle) return `Unknown` instead of `NotSent` (`INV-4`, `REQ-WRITE-08`).
+pub(super) async fn send_turn_pregate_failure_result(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    caller_id: Option<&str>,
+    reason: String,
+) -> SendTurnResult {
+    let Some(tid) = caller_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SendTurnResult::NotSent { reason, id: None };
+    };
+    let existing_coord = runtime.get_s2_workspace(ws);
+    if existing_coord
+        .as_ref()
+        .is_some_and(|coord| coord.is_uncertain_input(sid, tid))
+    {
+        return SendTurnResult::Unknown {
+            id: tid.to_string(),
+            reason: Some(reason),
+        };
+    }
+    if super::roost_access::check_workspace_e2ee_read_pregate(runtime, ws)
+        .await
+        .is_ok()
+    {
+        let security_mode = runtime.e2ee_engine().workspace_security_mode(ws);
+        let encrypted = matches!(
+            security_mode,
+            lody_ports::WorkspaceSecurityMode::Encrypted { .. }
+        );
+        if let Ok((_, meta_fields)) = load_session_meta_fields_cas(runtime, ws, sid).await
+            && let Ok(ns) =
+                crate::util::open_guarded_namespace(runtime.repo_client(), ws, &security_mode, None)
+        {
+            let is_roost = super::roost_access::is_roost_session(&meta_fields);
+            if Box::pin(is_turn_already_sealed_locally(
+                runtime,
+                &ns,
+                ws,
+                sid,
+                existing_coord.as_deref(),
+                is_roost,
+                encrypted,
+                Some(tid),
+            ))
+            .await
+            {
+                return SendTurnResult::Unknown {
+                    id: tid.to_string(),
+                    reason: Some(reason),
+                };
+            }
+        }
+    }
+    SendTurnResult::NotSent {
+        reason,
+        id: caller_id.map(ToOwned::to_owned),
+    }
+}

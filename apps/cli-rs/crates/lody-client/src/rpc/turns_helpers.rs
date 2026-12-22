@@ -471,8 +471,10 @@ pub(super) async fn append_mq_turn_doc_cas(
             entry.get("role").and_then(Value::as_str) == Some("user")
                 && entry.get("id").and_then(Value::as_str) == Some(turn_id)
         });
-        // Never resurrect a turn that has already been promoted/settled in `history` back into `mq`.
-        if !already_in_mq && already_in_history {
+        // Never resurrect a turn that has already been promoted/settled in `history`, promoted
+        // into Roost, or explicitly removed from `mq` (`humanInputReceipts[turn_id]` persists
+        // across removal/promotion while `!already_in_mq`).
+        if !already_in_mq && (already_in_history || has_receipt) {
             return Ok((root_val, !mq.is_empty(), had_pending, true));
         }
         if let Some(idx) = existing_mq_idx

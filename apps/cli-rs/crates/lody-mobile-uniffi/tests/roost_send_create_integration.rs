@@ -5763,6 +5763,12 @@ async fn round6_audit_p1_loro_branch_a_mq_paused_editing_and_degraded_cold_guide
         fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
             self.inner.pinned_mode(workspace_id)
         }
+        fn set_legacy_ts_data_dir(&self, base_data_dir: &std::path::Path) {
+            self.inner.set_legacy_ts_data_dir(base_data_dir);
+        }
+        fn set_pin_store_dir(&self, scoped_data_dir: &std::path::Path) -> PortResult<()> {
+            self.inner.set_pin_store_dir(scoped_data_dir)
+        }
         fn verify_and_pin_mode(
             &self,
             workspace_id: &WorkspaceId,
@@ -7633,4 +7639,1186 @@ async fn round9_audit_p1_meta_busy_signals_and_post_steer_idle_symmetry() {
     );
 
     drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Round-12 P1-1 & P1-2 regressions:
+/// 1. P1-1 (`INV-6` Loro remote `:meta` symmetry): Loro `sendTurn` MUST strictly pull remote
+///    `RoomKey::meta()` before writing `:s:<sid>` or evaluating `NotFound`/`isArchived`/busy signals,
+///    so cross-peer remote archive/soft-delete fails closed with zero orphan writes and remote
+///    `:meta` busy signals (`initializing`, `steerTurnStatuses["pending"]`) queue instead of
+///    overwriting `latestUserMsgId` and firing `session/dispatch-turn`.
+/// 2. P1-2 (`INV-4`, `REQ-WRITE-03(c1)`, `REQ-WRITE-08`): Once a turn is already durably sealed in
+///    local SQLite outbox (Roost `{ws}:sh:{sid}`/`lody_mc_supp_v1` or Loro `:s:<sid>` `mq`/`history`/
+///    `humanInputReceipts`), retrying `sendTurn(id = turn_id)` on a cold session under 503 or under
+///    real encrypted `WorkspaceRemoteState::Degraded` (`guide=true`) MUST return `Unknown` — NEVER
+///    `NotSent` — while brand-new unwritten turn IDs under the exact same faults return `NotSent`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round12_audit_p1_loro_remote_meta_symmetry_and_sealed_turn_never_not_sent() {
+    let cloud = Arc::new(SimStreamsCloud::new());
+    let dir_a = make_temp_dir("round12-p1-a");
+    let dir_b = make_temp_dir("round12-p1-b");
+    let rpc_a = Arc::new(ScriptedRpcPort::new());
+    let rpc_b = Arc::new(ScriptedRpcPort::new());
+    let (_eng_a, client_a, rt_a, e2ee_a) = start_sim_runtime(
+        &dir_a,
+        Arc::clone(&cloud),
+        [0xc1u8; 32],
+        "user-a",
+        Arc::clone(&rpc_a),
+    )
+    .await;
+    let (_eng_b, client_b, rt_b, e2ee_b) = start_sim_runtime(
+        &dir_b,
+        Arc::clone(&cloud),
+        [0xc2u8; 32],
+        "user-b",
+        Arc::clone(&rpc_b),
+    )
+    .await;
+
+    let ws = WorkspaceId("ws-round12-p1".to_string());
+    e2ee_a.set_plaintext(&ws);
+    e2ee_b.set_plaintext(&ws);
+    attach_workspace(&rt_a, &ws).await;
+    attach_workspace(&rt_b, &ws).await;
+    let ns_a = client_a.namespace(&ws.0, NamespaceConfig::default());
+    let ns_b = client_b.namespace(&ws.0, NamespaceConfig::default());
+    seed_machine(&ns_a, &ws, "m-1", json!({ "sessionHistory": 5 }), "cfg-1").await;
+    sync_rooms_ok(&ns_a, vec![RoomKey::meta()]).await;
+    sync_rooms_ok(&ns_b, vec![RoomKey::meta()]).await;
+
+    // --- P1-1A: Cross-peer remote archive on Loro fails closed with 0 orphan writes ---
+    let sid_arch = SessionId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01".to_string());
+    seed_session_meta(&ns_a, &sid_arch, "m-1", "loro").await;
+    patch_doc(
+        &session_doc(&ns_a, &sid_arch),
+        vec![
+            json!({ "op": "set", "path": ["history"], "value": [] }),
+            json!({ "op": "set", "path": ["mq"], "value": [] }),
+        ],
+    )
+    .await;
+    sync_rooms_ok(
+        &ns_a,
+        vec![RoomKey::meta(), RoomKey::doc(session_doc_id(&sid_arch))],
+    )
+    .await;
+    ns_b.sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+        .await
+        .expect("peer B pull meta");
+    ns_b.meta()
+        .batch(
+            vec![set_doc_meta_field(
+                session_doc_id(&sid_arch),
+                "isArchived",
+                wire_val(&json!(true)),
+            )],
+            None,
+        )
+        .await
+        .expect("peer B archive loro session");
+    sync_rooms_ok(&ns_b, vec![RoomKey::meta()]).await;
+
+    let _ = rpc_a.take_calls();
+    let arch_err = rt_a
+        .runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_arch.0,
+                "id": "u-r12-loro-arch",
+                "machineId": "m-1",
+                "text": "must not write into remotely archived loro session",
+            }),
+        )
+        .await
+        .expect_err("remotely archived Loro session MUST reject sendTurn");
+    assert_eq!(arch_err.kind, PortErrorKind::Conflict);
+    assert_eq!(arch_err.message, "session_archived");
+    assert!(rpc_a.take_calls().is_empty());
+    let doc_arch_after = read_doc_root(&session_doc(&ns_a, &sid_arch)).await;
+    assert_eq!(doc_arch_after["mq"], json!([]));
+    assert!(
+        doc_arch_after
+            .get("humanInputReceipts")
+            .and_then(|m| m.get("u-r12-loro-arch"))
+            .is_none(),
+        "remotely archived Loro session MUST have ZERO orphan humanInputReceipts"
+    );
+
+    // --- P1-1B: Cross-peer remote soft-delete on Loro fails closed with 0 orphan writes ---
+    let sid_sdel = SessionId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02".to_string());
+    seed_session_meta(&ns_a, &sid_sdel, "m-1", "loro").await;
+    patch_doc(
+        &session_doc(&ns_a, &sid_sdel),
+        vec![
+            json!({ "op": "set", "path": ["history"], "value": [] }),
+            json!({ "op": "set", "path": ["mq"], "value": [] }),
+        ],
+    )
+    .await;
+    sync_rooms_ok(
+        &ns_a,
+        vec![RoomKey::meta(), RoomKey::doc(session_doc_id(&sid_sdel))],
+    )
+    .await;
+    ns_b.sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+        .await
+        .expect("peer B pull meta");
+    let sdel_doc_id = session_doc_id(&sid_sdel);
+    ns_b.meta()
+        .batch(
+            vec![FlockOp::Put {
+                key: flock_key(&["e", &sdel_doc_id]),
+                value: wire_val(&json!(false)),
+            }],
+            None,
+        )
+        .await
+        .expect("peer B soft-delete loro session");
+    sync_rooms_ok(&ns_b, vec![RoomKey::meta()]).await;
+
+    let _ = rpc_a.take_calls();
+    let sdel_err = rt_a
+        .runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_sdel.0,
+                "id": "u-r12-loro-sdel",
+                "machineId": "m-1",
+                "text": "must not write into remotely soft-deleted loro session",
+            }),
+        )
+        .await
+        .expect_err("remotely soft-deleted Loro session MUST reject sendTurn");
+    assert_eq!(sdel_err.kind, PortErrorKind::NotFound);
+    assert!(rpc_a.take_calls().is_empty());
+    let doc_sdel_after = read_doc_root(&session_doc(&ns_a, &sid_sdel)).await;
+    assert_eq!(doc_sdel_after["mq"], json!([]));
+
+    // --- P1-1C: Cross-peer remote `:meta` busy signals on Loro (`initializing` & Branch (b) steer) ---
+    let sid_busy = SessionId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb03".to_string());
+    seed_session_meta(&ns_a, &sid_busy, "m-1", "loro").await;
+    let doc_busy_id = session_doc_id(&sid_busy);
+    ns_a.meta()
+        .batch(
+            vec![
+                set_doc_meta_field(&doc_busy_id, "status", wire_val(&json!({ "type": "idle" }))),
+                set_doc_meta_field(&doc_busy_id, "latestUserMsgId", wire_val(&json!("u0"))),
+                set_doc_meta_field(&doc_busy_id, "lastHandledUserMsgId", wire_val(&json!("u0"))),
+            ],
+            None,
+        )
+        .await
+        .expect("seed idle loro session on peer A");
+    patch_doc(
+        &session_doc(&ns_a, &sid_busy),
+        vec![
+            json!({
+                "op": "set",
+                "path": ["history"],
+                "value": [{
+                    "id": "s1-remote",
+                    "role": "user",
+                    "userId": "user-b",
+                    "status": "pending_apply",
+                    "items": [{ "type": "text", "text": "pending apply steer" }],
+                }],
+            }),
+            json!({ "op": "set", "path": ["mq"], "value": [] }),
+            json!({ "op": "set", "path": ["meta"], "value": { "queuePaused": false } }),
+        ],
+    )
+    .await;
+    sync_rooms_ok(
+        &ns_a,
+        vec![RoomKey::meta(), RoomKey::doc(doc_busy_id.clone())],
+    )
+    .await;
+    // Peer B marks remote `:meta` busy via `steerTurnStatuses["s1-remote"] = "pending"` (without SSE into A):
+    ns_b.sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+        .await
+        .expect("peer B pull meta");
+    ns_b.meta()
+        .batch(
+            vec![
+                set_doc_meta_field(
+                    &doc_busy_id,
+                    "steerTurnStatuses",
+                    wire_val(&json!({ "s1-remote": "pending" })),
+                ),
+                set_doc_meta_field(
+                    &doc_busy_id,
+                    "status",
+                    wire_val(&json!({ "type": "initializing", "stage": "acp" })),
+                ),
+            ],
+            None,
+        )
+        .await
+        .expect("peer B mark remote loro busy");
+    sync_rooms_ok(&ns_b, vec![RoomKey::meta()]).await;
+
+    let _ = rpc_a.take_calls();
+    let busy_res: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_busy.0,
+                "id": "u-r12-loro-queued",
+                "machineId": "m-1",
+                "text": "must queue behind remote meta busy signal",
+            }),
+        )
+        .await
+        .expect("sendTurn on remotely busy loro session"),
+    )
+    .expect("decode");
+    assert_eq!(
+        busy_res,
+        SendTurnResult::Queued {
+            id: "u-r12-loro-queued".to_string(),
+        },
+        "Loro sendTurn MUST pull remote :meta and return Queued when remote :meta is busy"
+    );
+    assert!(
+        rpc_a.take_calls().is_empty(),
+        "Queued Loro sendTurn MUST fire zero session/dispatch-turn RPCs"
+    );
+    assert_eq!(
+        load_session_meta_fields(&ns_a, &sid_busy)
+            .await
+            .expect("meta after loro busy send")
+            .get("latestUserMsgId"),
+        Some(&json!("u0")),
+        "Queued Loro sendTurn MUST NOT clobber :meta.latestUserMsgId"
+    );
+
+    // --- P1-2A: Cold-session retry of ALREADY-SEALED Roost & Loro turns under 503 MUST return Unknown, NEVER NotSent ---
+    let sid_cold_r = SessionId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb04".to_string());
+    seed_session_meta(&ns_a, &sid_cold_r, "m-1", "roost").await;
+    patch_doc(
+        &session_doc(&ns_a, &sid_cold_r),
+        vec![
+            json!({ "op": "set", "path": ["history"], "value": [] }),
+            json!({ "op": "set", "path": ["mq"], "value": [] }),
+        ],
+    )
+    .await;
+    sync_rooms_ok(
+        &ns_a,
+        vec![RoomKey::meta(), RoomKey::doc(session_doc_id(&sid_cold_r))],
+    )
+    .await;
+    // Call 1 seals `u-r12-cold-roost` into local SQLite Roost outbox while AppendBatch returns 503:
+    cloud
+        .set_sticky_fault(
+            SimOp::AppendBatch,
+            &format!("%3Ash%3A{}", sid_cold_r.0),
+            Some(SimFault::Retryable),
+        )
+        .await;
+    let first_r: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_r.0,
+                "id": "u-r12-cold-roost",
+                "machineId": "m-1",
+                "text": "sealed locally before 503",
+            }),
+        )
+        .await
+        .expect("call 1 seals locally -> Unknown"),
+    )
+    .expect("decode");
+    assert!(matches!(first_r, SendTurnResult::Unknown { .. }));
+    // Close session so `tracked_synced == false` AND in-memory `uncertain_inputs` is cleared!
+    let _ = rt_a
+        .runtime_call(
+            Some(&ws),
+            "closeSession",
+            json!({ "sessionId": sid_cold_r.0 }),
+        )
+        .await
+        .expect("close cold roost session");
+    cloud
+        .set_sticky_fault(
+            SimOp::AppendBatch,
+            &format!("%3Ash%3A{}", sid_cold_r.0),
+            None,
+        )
+        .await;
+    // Inject 503 on `:meta` pull (hits `assert_roost_write_allowed` pre-write gate!):
+    cloud
+        .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    let retry_r_meta503: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_r.0,
+                "id": "u-r12-cold-roost",
+                "machineId": "m-1",
+                "text": "sealed locally before 503",
+            }),
+        )
+        .await
+        .expect("cold retry of sealed Roost turn under :meta 503"),
+    )
+    .expect("decode");
+    assert!(
+        matches!(
+            retry_r_meta503,
+            SendTurnResult::Unknown { ref id, .. } if id == "u-r12-cold-roost"
+        ),
+        "cold retry of already-sealed Roost turn under :meta 503 MUST return Unknown (never NotSent), got {retry_r_meta503:?}"
+    );
+    let fresh_r_meta503: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_r.0,
+                "id": "u-r12-brand-new-roost",
+                "machineId": "m-1",
+                "text": "never sealed before 503",
+            }),
+        )
+        .await
+        .expect("fresh Roost turn under :meta 503"),
+    )
+    .expect("decode");
+    assert!(
+        matches!(fresh_r_meta503, SendTurnResult::NotSent { .. }),
+        "unwritten fresh Roost turn under :meta 503 MUST still return NotSent, got {fresh_r_meta503:?}"
+    );
+    // Clear `:meta` 503, inject 503 on `{ws}:sh:{sid}` pull (hits cold `find_latest_roost_user_turn`/`hydrate_roost_turns_if_cold`):
+    cloud.set_sticky_fault(SimOp::Any, "%3Ameta", None).await;
+    cloud
+        .set_sticky_fault(
+            SimOp::Any,
+            &format!("%3Ash%3A{}", sid_cold_r.0),
+            Some(SimFault::Retryable),
+        )
+        .await;
+    let retry_r_read503: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_r.0,
+                "id": "u-r12-cold-roost",
+                "machineId": "m-1",
+                "text": "sealed locally before 503",
+            }),
+        )
+        .await
+        .expect("cold retry of sealed Roost turn under stream read 503"),
+    )
+    .expect("decode");
+    assert!(
+        matches!(
+            retry_r_read503,
+            SendTurnResult::Unknown { ref id, .. } if id == "u-r12-cold-roost"
+        ),
+        "cold retry of already-sealed Roost turn under stream read 503 MUST return Unknown (never NotSent), got {retry_r_read503:?}"
+    );
+    cloud
+        .set_sticky_fault(SimOp::Any, &format!("%3Ash%3A{}", sid_cold_r.0), None)
+        .await;
+
+    // Same cold-session 503 test on Loro:
+    let sid_cold_l = SessionId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb05".to_string());
+    seed_session_meta(&ns_a, &sid_cold_l, "m-1", "loro").await;
+    patch_doc(
+        &session_doc(&ns_a, &sid_cold_l),
+        vec![
+            json!({ "op": "set", "path": ["history"], "value": [] }),
+            json!({ "op": "set", "path": ["mq"], "value": [] }),
+        ],
+    )
+    .await;
+    sync_rooms_ok(
+        &ns_a,
+        vec![RoomKey::meta(), RoomKey::doc(session_doc_id(&sid_cold_l))],
+    )
+    .await;
+    cloud
+        .set_sticky_fault(
+            SimOp::AppendBatch,
+            &format!("%3As%3A{}", sid_cold_l.0),
+            Some(SimFault::Retryable),
+        )
+        .await;
+    let first_l: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_l.0,
+                "id": "u-r12-cold-loro",
+                "machineId": "m-1",
+                "text": "loro sealed locally before 503",
+            }),
+        )
+        .await
+        .expect("call 1 loro seals locally -> Unknown"),
+    )
+    .expect("decode");
+    assert!(matches!(first_l, SendTurnResult::Unknown { .. }));
+    let _ = rt_a
+        .runtime_call(
+            Some(&ws),
+            "closeSession",
+            json!({ "sessionId": sid_cold_l.0 }),
+        )
+        .await
+        .expect("close cold loro session");
+    cloud
+        .set_sticky_fault(
+            SimOp::AppendBatch,
+            &format!("%3As%3A{}", sid_cold_l.0),
+            None,
+        )
+        .await;
+    cloud
+        .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    let retry_l_meta503: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_l.0,
+                "id": "u-r12-cold-loro",
+                "machineId": "m-1",
+                "text": "loro sealed locally before 503",
+            }),
+        )
+        .await
+        .expect("cold retry of sealed Loro turn under :meta 503"),
+    )
+    .expect("decode");
+    assert!(
+        matches!(
+            retry_l_meta503,
+            SendTurnResult::Unknown { ref id, .. } if id == "u-r12-cold-loro"
+        ),
+        "cold retry of already-sealed Loro turn under :meta 503 MUST return Unknown (never NotSent), got {retry_l_meta503:?}"
+    );
+    let fresh_l_meta503: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_l.0,
+                "id": "u-r12-brand-new-loro",
+                "machineId": "m-1",
+                "text": "never sealed loro",
+            }),
+        )
+        .await
+        .expect("fresh Loro turn under :meta 503"),
+    )
+    .expect("decode");
+    assert!(
+        matches!(fresh_l_meta503, SendTurnResult::NotSent { .. }),
+        "unwritten fresh Loro turn under :meta 503 MUST still return NotSent, got {fresh_l_meta503:?}"
+    );
+    cloud.set_sticky_fault(SimOp::Any, "%3Ameta", None).await;
+
+    // --- P1-2B: Real encrypted `WorkspaceRemoteState::Degraded` `guide=true` retry of ALREADY-SEALED
+    // Roost & Loro turns MUST return `Unknown("session_not_ready")` (never `NotSent`), while a
+    // brand-new unwritten `guide=true` turn returns `NotSent("session_not_ready")` with 0 writes! ---
+    struct DegradedGuideRetryE2ee {
+        inner: Arc<LoroE2eeRuntimeEngine>,
+    }
+    #[async_trait]
+    impl ClientE2eeEngine for DegradedGuideRetryE2ee {
+        fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
+            self.inner.workspace_security_mode(workspace_id)
+        }
+        fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+            self.inner.pinned_mode(workspace_id)
+        }
+        fn set_legacy_ts_data_dir(&self, base_data_dir: &std::path::Path) {
+            self.inner.set_legacy_ts_data_dir(base_data_dir);
+        }
+        fn set_pin_store_dir(&self, scoped_data_dir: &std::path::Path) -> PortResult<()> {
+            self.inner.set_pin_store_dir(scoped_data_dir)
+        }
+        fn verify_and_pin_mode(
+            &self,
+            workspace_id: &WorkspaceId,
+            mode: &WorkspaceSecurityMode,
+        ) -> PortResult<()> {
+            self.inner.verify_and_pin_mode(workspace_id, mode)
+        }
+        async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+            self.inner.state_v2(workspace_id).await
+        }
+        async fn open_inbound_bytes(
+            &self,
+            workspace_id: &WorkspaceId,
+            bytes: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            self.inner.open_inbound_bytes(workspace_id, bytes).await
+        }
+        async fn seal_outbound_bytes(
+            &self,
+            workspace_id: &WorkspaceId,
+            bytes: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            self.inner.seal_outbound_bytes(workspace_id, bytes).await
+        }
+        async fn execute_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
+            self.inner.execute_s5_rpc(method, params).await
+        }
+        async fn content_grant(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _genesis_hash: &str,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "sim_content_grant_unavailable",
+            ))
+        }
+    }
+
+    let dir_deg = make_temp_dir("round12-p1-degraded-guide");
+    let protector_deg: Arc<dyn loro_repo_engine::ContentProtector> =
+        Arc::new(LodyKeyringProtector::new());
+    let eng_deg = RepoEngine::open_dir_with_streams_backend(
+        &dir_deg,
+        Some(protector_deg),
+        SimStreamsCloud::new() as Arc<dyn StreamsBackend>,
+    )
+    .expect("open degraded engine");
+    let client_deg = eng_deg.connect_in_process(ClientOptions::default());
+    let rpc_deg = Arc::new(ScriptedRpcPort::new());
+    let prof_deg = test_profile(Some("https://sim-streams.invalid".to_string()));
+    let backend_deg = Arc::new(TestBackend {
+        profile: prof_deg.clone(),
+        user_id: "user-1".to_string(),
+    });
+    let bridge_deg = Arc::new(TestHostBridge {
+        rpc: Arc::clone(&rpc_deg),
+        kek: Arc::new(MemKekPort::default()),
+    });
+    let store_deg = Arc::new(
+        SqliteE2eeStore::open(dir_deg.join("e2ee.sqlite3")).expect("open SqliteE2eeStore"),
+    );
+    let clock_deg: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let e2ee_cloud_deg = Arc::new(SimControlCloud::default());
+    let real_e2ee_deg = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            client_deg.clone(),
+            Arc::clone(&backend_deg) as Arc<dyn LodyControlBackend>,
+            Arc::clone(&bridge_deg) as Arc<dyn ClientHostBridge>,
+            store_deg,
+            Arc::clone(&clock_deg),
+        )
+        .with_blind_backend(e2ee_cloud_deg as Arc<dyn E2eeBackend>),
+    );
+    let e2ee_deg: Arc<dyn ClientE2eeEngine> = Arc::new(DegradedGuideRetryE2ee {
+        inner: Arc::clone(&real_e2ee_deg),
+    });
+    let rt_deg = Arc::new(LodyClientRuntime::new(
+        client_deg.clone(),
+        backend_deg as Arc<dyn LodyControlBackend>,
+        bridge_deg as Arc<dyn ClientHostBridge>,
+        e2ee_deg,
+        clock_deg,
+    ));
+    rt_deg
+        .start(ClientStartConfig {
+            server_profile: prof_deg,
+            base_data_dir: dir_deg.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start degraded rt");
+    let ws_deg = WorkspaceId("ws-round12-degraded".to_string());
+    let _ = real_e2ee_deg
+        .execute_e2ee_command(
+            &ws_deg,
+            "create_group",
+            json!({
+                "userId": "user-1",
+                "membershipId": hex::encode([0x77u8; 16]),
+            }),
+        )
+        .await
+        .expect("create real E2EE group");
+    attach_workspace(&rt_deg, &ws_deg).await;
+    let mode_deg = real_e2ee_deg.workspace_security_mode(&ws_deg);
+    assert!(matches!(mode_deg, WorkspaceSecurityMode::Encrypted { .. }));
+    let ns_deg = client_deg.namespace(
+        &ws_deg.0,
+        VerifiedNamespaceEncryption::from_security_mode(&ws_deg, &mode_deg)
+            .expect("encrypted ns config")
+            .into_namespace_config(None),
+    );
+    assert!(
+        ns_deg
+            .remote_status(Some("default"))
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "degraded encrypted workspace must have no attached remote"
+    );
+    seed_machine(
+        &ns_deg,
+        &ws_deg,
+        "m-1",
+        json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        "cfg-1",
+    )
+    .await;
+
+    // 1) Already-sealed Roost `pending_apply` guide turn in local SQLite -> retry under Degraded MUST return Unknown!
+    let sid_deg_r = SessionId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb06".to_string());
+    seed_session_meta(&ns_deg, &sid_deg_r, "m-1", "roost").await;
+    patch_doc(
+        &session_doc(&ns_deg, &sid_deg_r),
+        vec![
+            json!({ "op": "set", "path": ["history"], "value": [] }),
+            json!({ "op": "set", "path": ["mq"], "value": [] }),
+        ],
+    )
+    .await;
+    let seed_reply = real_e2ee_deg
+        .execute_s5_rpc("lodyInternal/roostWriterSeed", json!({}))
+        .await
+        .expect("real writer seed");
+    let seed_bytes = STANDARD
+        .decode(seed_reply["seedB64"].as_str().expect("seedB64"))
+        .expect("decode seed");
+    let mut seed_arr = [0u8; 32];
+    seed_arr.copy_from_slice(&seed_bytes);
+    let _ = seal_roost_turn(
+        &ns_deg.roost(session_roost_id(&ws_deg, &sid_deg_r)),
+        seed_arr,
+        "message",
+        "u-deg-roost-sealed",
+        "primary",
+        json!({
+            "id": "u-deg-roost-sealed",
+            "role": "user",
+            "userId": "user-1",
+            "timestamp": "2026-12-20T00:00:00Z",
+            "status": "pending_apply",
+            "items": [{ "type": "text", "text": "sealed before degraded" }],
+            "inputConfig": { "prompt": "sealed before degraded" },
+        }),
+        Vec::new(),
+    )
+    .await;
+    let deg_roost_retry: SendTurnResult = serde_json::from_value(
+        rt_deg
+            .runtime_call(
+                Some(&ws_deg),
+                "sendTurn",
+                json!({
+                    "sessionId": sid_deg_r.0,
+                    "id": "u-deg-roost-sealed",
+                    "machineId": "m-1",
+                    "text": "sealed before degraded",
+                    "guide": true,
+                }),
+            )
+            .await
+            .expect("degraded guide retry for already-sealed Roost turn"),
+    )
+    .expect("decode");
+    assert_eq!(
+        deg_roost_retry,
+        SendTurnResult::Unknown {
+            id: "u-deg-roost-sealed".to_string(),
+            reason: Some("session_not_ready".to_string()),
+        },
+        "Already-sealed Roost guide turn under Degraded MUST return Unknown (never NotSent)"
+    );
+    let deg_roost_fresh: SendTurnResult = serde_json::from_value(
+        rt_deg
+            .runtime_call(
+                Some(&ws_deg),
+                "sendTurn",
+                json!({
+                    "sessionId": sid_deg_r.0,
+                    "id": "u-deg-roost-fresh",
+                    "machineId": "m-1",
+                    "text": "unwritten fresh guide under degraded",
+                    "guide": true,
+                }),
+            )
+            .await
+            .expect("degraded guide for fresh Roost turn"),
+    )
+    .expect("decode");
+    assert_eq!(
+        deg_roost_fresh,
+        SendTurnResult::NotSent {
+            reason: "session_not_ready".to_string(),
+            id: Some("u-deg-roost-fresh".to_string()),
+        }
+    );
+
+    // 2) Already-sealed Loro `pending_apply` guide turn in local SQLite -> retry under Degraded MUST return Unknown!
+    let sid_deg_l = SessionId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb07".to_string());
+    seed_session_meta(&ns_deg, &sid_deg_l, "m-1", "loro").await;
+    patch_doc(
+        &session_doc(&ns_deg, &sid_deg_l),
+        vec![
+            json!({
+                "op": "set",
+                "path": ["history"],
+                "value": [{
+                    "id": "u-deg-loro-sealed",
+                    "role": "user",
+                    "userId": "user-1",
+                    "status": "pending_apply",
+                    "items": [{ "type": "text", "text": "loro sealed before degraded" }],
+                }],
+            }),
+            json!({ "op": "set", "path": ["mq"], "value": [] }),
+        ],
+    )
+    .await;
+    let deg_loro_retry: SendTurnResult = serde_json::from_value(
+        rt_deg
+            .runtime_call(
+                Some(&ws_deg),
+                "sendTurn",
+                json!({
+                    "sessionId": sid_deg_l.0,
+                    "id": "u-deg-loro-sealed",
+                    "machineId": "m-1",
+                    "text": "loro sealed before degraded",
+                    "guide": true,
+                }),
+            )
+            .await
+            .expect("degraded guide retry for already-sealed Loro turn"),
+    )
+    .expect("decode");
+    assert_eq!(
+        deg_loro_retry,
+        SendTurnResult::Unknown {
+            id: "u-deg-loro-sealed".to_string(),
+            reason: Some("session_not_ready".to_string()),
+        },
+        "Already-sealed Loro guide turn under Degraded MUST return Unknown (never NotSent)"
+    );
+    let deg_loro_fresh: SendTurnResult = serde_json::from_value(
+        rt_deg
+            .runtime_call(
+                Some(&ws_deg),
+                "sendTurn",
+                json!({
+                    "sessionId": sid_deg_l.0,
+                    "id": "u-deg-loro-fresh",
+                    "machineId": "m-1",
+                    "text": "unwritten fresh loro guide under degraded",
+                    "guide": true,
+                }),
+            )
+            .await
+            .expect("degraded guide for fresh Loro turn"),
+    )
+    .expect("decode");
+    assert_eq!(
+        deg_loro_fresh,
+        SendTurnResult::NotSent {
+            reason: "session_not_ready".to_string(),
+            id: Some("u-deg-loro-fresh".to_string()),
+        }
+    );
+
+    // --- P1-2C: `guide=true` under `:meta` 503 AND free-tier cold stream 503 MUST report
+    // `"session_not_ready"` (REQ-WRITE-01); AND already-sealed Roost turn after remote/SSE
+    // machine capability downgrade MUST return `Unknown("roost_input_unsupported")`, NEVER `NotSent`! ---
+    cloud
+        .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    for (sid_g, tid_g) in [
+        (&sid_cold_r, "u-r12-guide-roost-meta503"),
+        (&sid_cold_l, "u-r12-guide-loro-meta503"),
+    ] {
+        let g_meta503: SendTurnResult = serde_json::from_value(
+            rt_a.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "sessionId": sid_g.0,
+                    "id": tid_g,
+                    "machineId": "m-1",
+                    "text": "guide during meta 503",
+                    "guide": true,
+                }),
+            )
+            .await
+            .expect("guide during :meta 503"),
+        )
+        .expect("decode");
+        assert_eq!(
+            g_meta503,
+            SendTurnResult::NotSent {
+                reason: "session_not_ready".to_string(),
+                id: Some(tid_g.to_string()),
+            },
+            "guide=true during :meta 503 MUST map Unavailable/Timeout to session_not_ready"
+        );
+    }
+    cloud.set_sticky_fault(SimOp::Any, "%3Ameta", None).await;
+    cloud
+        .set_sticky_fault(
+            SimOp::Any,
+            &format!("%3Ash%3A{}", sid_cold_r.0),
+            Some(SimFault::Retryable),
+        )
+        .await;
+    let g_quota_503: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_r.0,
+                "id": "u-r12-guide-free-quota-503",
+                "machineId": "m-1",
+                "text": "free-tier guide during stream 503",
+                "guide": true,
+                "billingEntitlement": {
+                    "effectivePlanTier": "free",
+                    "checkoutPending": false,
+                },
+            }),
+        )
+        .await
+        .expect("free-tier guide during cold stream 503"),
+    )
+    .expect("decode");
+    assert_eq!(
+        g_quota_503,
+        SendTurnResult::NotSent {
+            reason: "session_not_ready".to_string(),
+            id: Some("u-r12-guide-free-quota-503".to_string()),
+        },
+        "free-tier guide=true during cold quota stream 503 MUST return session_not_ready"
+    );
+    cloud
+        .set_sticky_fault(SimOp::Any, &format!("%3Ash%3A{}", sid_cold_r.0), None)
+        .await;
+
+    // Peer B downgrades machine `m-1` remotely to `sessionHistory: 4` (no Roost support):
+    ns_b.sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+        .await
+        .expect("peer B pull meta before downgrade");
+    ns_b.meta()
+        .batch(
+            vec![set_doc_meta_field(
+                "machine-m-1",
+                "protocolCapabilities",
+                wire_val(&json!({ "sessionHistory": 4 })),
+            )],
+            None,
+        )
+        .await
+        .expect("peer B downgrade m-1");
+    sync_rooms_ok(&ns_b, vec![RoomKey::meta()]).await;
+    // Call 1 (remote pull downgrade) AND Call 2 (now already cached locally in `:meta`) MUST BOTH
+    // return `Unknown("roost_input_unsupported")` for already-sealed `u-r12-cold-roost`, NEVER `NotSent`!
+    for attempt_label in ["remote-pull downgrade", "local-cached downgrade"] {
+        let sealed_downgraded: SendTurnResult = serde_json::from_value(
+            rt_a.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "sessionId": sid_cold_r.0,
+                    "id": "u-r12-cold-roost",
+                    "machineId": "m-1",
+                    "text": "sealed locally before 503",
+                }),
+            )
+            .await
+            .expect("retry sealed turn after downgrade"),
+        )
+        .expect("decode");
+        assert_eq!(
+            sealed_downgraded,
+            SendTurnResult::Unknown {
+                id: "u-r12-cold-roost".to_string(),
+                reason: Some("roost_input_unsupported".to_string()),
+            },
+            "already-sealed Roost turn under {attempt_label} MUST return Unknown (never NotSent)"
+        );
+    }
+    let fresh_downgraded: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_r.0,
+                "id": "u-r12-fresh-after-downgrade",
+                "machineId": "m-1",
+                "text": "brand new turn after downgrade",
+            }),
+        )
+        .await
+        .expect("fresh turn after downgrade"),
+    )
+    .expect("decode");
+    assert_eq!(
+        fresh_downgraded,
+        SendTurnResult::NotSent {
+            reason: "roost_input_unsupported".to_string(),
+            id: Some("u-r12-fresh-after-downgrade".to_string()),
+        },
+        "unwritten turn after downgrade MUST still return NotSent(roost_input_unsupported)"
+    );
+
+    // --- P1-1 (Stale local capability cache MUST NOT block online Roost sendTurn once upgraded!) ---
+    // Peer B upgrades `m-1` back to `sessionHistory: 5` remotely while Peer A still has local `4`:
+    ns_b.meta()
+        .batch(
+            vec![set_doc_meta_field(
+                "machine-m-1",
+                "protocolCapabilities",
+                wire_val(&json!({ "sessionHistory": 5 })),
+            )],
+            None,
+        )
+        .await
+        .expect("peer B upgrade m-1 back to v5");
+    sync_rooms_ok(&ns_b, vec![RoomKey::meta()]).await;
+    let sid_upgraded = SessionId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb08".to_string());
+    seed_session_meta(&ns_a, &sid_upgraded, "m-1", "roost").await;
+    patch_doc(
+        &session_doc(&ns_a, &sid_upgraded),
+        vec![
+            json!({ "op": "set", "path": ["history"], "value": [] }),
+            json!({ "op": "set", "path": ["mq"], "value": [] }),
+        ],
+    )
+    .await;
+    sync_rooms_ok(&ns_a, vec![RoomKey::doc(session_doc_id(&sid_upgraded))]).await;
+    let upgraded_res: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_upgraded.0,
+                "id": "u-r12-after-upgrade",
+                "machineId": "m-1",
+                "text": "succeeds after remote upgrade",
+            }),
+        )
+        .await
+        .expect("sendTurn must pull live :meta and recover from stale local v4 cache"),
+    )
+    .expect("decode");
+    assert_eq!(
+        upgraded_res,
+        SendTurnResult::Accepted {
+            id: "u-r12-after-upgrade".to_string(),
+            rpc_accepted: Some(true),
+        },
+        "online sendTurn MUST NOT be locked out by stale local sessionHistory: 4 cache"
+    );
+
+    // --- P1-2 (Workspace-level pregate `ReadOnlyRole` MUST return `Unknown` for already-sealed
+    // local SQLite turn, while returning `NotSent` for unwritten turns!) ---
+    rt_a.set_workspace_role_policy(&ws, lody_client::WorkspaceRolePolicy::ReadOnlyRole);
+    let sealed_under_guest: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_r.0,
+                "id": "u-r12-cold-roost",
+                "machineId": "m-1",
+                "text": "sealed locally before guest demotion",
+            }),
+        )
+        .await
+        .expect("already-sealed turn under ReadOnlyRole pregate"),
+    )
+    .expect("decode");
+    assert_eq!(
+        sealed_under_guest,
+        SendTurnResult::Unknown {
+            id: "u-r12-cold-roost".to_string(),
+            reason: Some("workspace_read_only".to_string()),
+        },
+        "already-sealed local SQLite turn under ReadOnlyRole MUST return Unknown, NEVER NotSent"
+    );
+    let fresh_under_guest: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_cold_r.0,
+                "id": "u-r12-fresh-under-guest",
+                "machineId": "m-1",
+                "text": "unwritten under guest",
+            }),
+        )
+        .await
+        .expect("unwritten turn under ReadOnlyRole pregate"),
+    )
+    .expect("decode");
+    assert_eq!(
+        fresh_under_guest,
+        SendTurnResult::NotSent {
+            reason: "workspace_read_only".to_string(),
+            id: Some("u-r12-fresh-under-guest".to_string()),
+        }
+    );
+    rt_a.set_workspace_role_policy(&ws, lody_client::WorkspaceRolePolicy::ReadWrite);
+
+    // --- P1-3 (Cold `:meta` 503 on `guide=true` MUST return `NotSent("session_not_ready")`,
+    // never throw raw `Err(PortError)`!) ---
+    let sid_unknown_cold = SessionId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb09".to_string());
+    cloud
+        .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    let cold_meta_guide: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_unknown_cold.0,
+                "id": "u-r12-cold-meta-guide",
+                "machineId": "m-1",
+                "text": "guide on cold meta 503",
+                "guide": true,
+            }),
+        )
+        .await
+        .expect("cold :meta 503 for guide=true MUST return Ok(NotSent), not Err"),
+    )
+    .expect("decode");
+    assert_eq!(
+        cold_meta_guide,
+        SendTurnResult::NotSent {
+            reason: "session_not_ready".to_string(),
+            id: Some("u-r12-cold-meta-guide".to_string()),
+        }
+    );
+    cloud.set_sticky_fault(SimOp::Any, "%3Ameta", None).await;
+
+    // --- P1-1 / P1-2 Final Regressions:
+    // 1) Deleted `mq` item whose `humanInputReceipts[tid]` persists MUST NEVER be resurrected by
+    //    `append_mq_turn_doc_cas` even if `tracked_doc` has not refreshed yet!
+    let sid_no_res = SessionId("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb10".to_string());
+    seed_session_meta(&ns_a, &sid_no_res, "m-1", "roost").await;
+    patch_doc(
+        &session_doc(&ns_a, &sid_no_res),
+        vec![
+            json!({ "op": "set", "path": ["history"], "value": [] }),
+            json!({
+                "op": "set",
+                "path": ["mq"],
+                "value": [{ "userTurnId": "u-r12-removed", "task": "will be deleted" }],
+            }),
+            json!({
+                "op": "set",
+                "path": ["humanInputReceipts"],
+                "value": { "u-r12-removed": { "userId": "user-a" } },
+            }),
+        ],
+    )
+    .await;
+    sync_rooms_ok(
+        &ns_a,
+        vec![RoomKey::meta(), RoomKey::doc(session_doc_id(&sid_no_res))],
+    )
+    .await;
+    let _ = rt_a
+        .runtime_call(
+            Some(&ws),
+            "openSession",
+            json!({ "sessionId": sid_no_res.0 }),
+        )
+        .await
+        .expect("openSession caches tracked_doc");
+    // Remove `u-r12-removed` from local SQLite `:s:<sid>.mq` (leaving `humanInputReceipts` intact)
+    // WITHOUT refreshing `tracked_doc`:
+    patch_doc(
+        &session_doc(&ns_a, &sid_no_res),
+        vec![json!({ "op": "set", "path": ["mq"], "value": [] })],
+    )
+    .await;
+    sync_rooms_ok(&ns_a, vec![RoomKey::doc(session_doc_id(&sid_no_res))]).await;
+    let no_res_out: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid_no_res.0,
+                "id": "u-r12-removed",
+                "machineId": "m-1",
+                "text": "will be deleted",
+                "queue": true,
+            }),
+        )
+        .await
+        .expect("replaying deleted mq item must not resurrect"),
+    )
+    .expect("decode");
+    assert_eq!(
+        no_res_out,
+        SendTurnResult::Unknown {
+            id: "u-r12-removed".to_string(),
+            reason: Some("queue_item_removed".to_string()),
+        },
+        "deleted mq item with humanInputReceipts MUST return Unknown(queue_item_removed)"
+    );
+    assert_eq!(
+        read_doc_root(&session_doc(&ns_a, &sid_no_res)).await["mq"],
+        json!([]),
+        "deleted mq item MUST NOT be resurrected into :s:<sid>.mq"
+    );
+
+    // 2) Unattached `ReadOnlyRole` workspace rejected at `pregate_workspace_write` MUST NOT attach
+    //    the workspace, mint sync tokens, or call `ROOST_WRITER_SEED` (`REQ-GATE-10`, `REQ-WRITE-24`)!
+    let ws_unattached = WorkspaceId("ws-round12-unattached-guest".to_string());
+    e2ee_a.set_plaintext(&ws_unattached);
+    rt_a.set_workspace_role_policy(
+        &ws_unattached,
+        lody_client::WorkspaceRolePolicy::ReadOnlyRole,
+    );
+    let unattached_guest_res: SendTurnResult = serde_json::from_value(
+        rt_a.runtime_call(
+            Some(&ws_unattached),
+            "sendTurn",
+            json!({
+                "sessionId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb11",
+                "id": "u-r12-unattached-guest",
+                "machineId": "m-1",
+                "text": "rejected without attach or network I/O",
+            }),
+        )
+        .await
+        .expect("unattached guest pregate rejection"),
+    )
+    .expect("decode");
+    assert_eq!(
+        unattached_guest_res,
+        SendTurnResult::NotSent {
+            reason: "workspace_read_only".to_string(),
+            id: Some("u-r12-unattached-guest".to_string()),
+        }
+    );
+
+    drop(std::fs::remove_dir_all(&dir_deg));
+    drop(std::fs::remove_dir_all(&dir_a));
+    drop(std::fs::remove_dir_all(&dir_b));
 }
