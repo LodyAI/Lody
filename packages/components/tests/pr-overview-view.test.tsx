@@ -809,13 +809,38 @@ describe('resolveMachinePrFetchCandidates workspace & E2EE guards', () => {
     ).toEqual([]);
   });
 
-  it('excludes E2EE shared machines and remote machines lacking e2eeRemoteControl while admitting local and owned remote', () => {
+  it('excludes E2EE shared machines, remote machines lacking e2eeRemoteControl, and remote machines when protectedRpcAvailable is false', () => {
+    const withoutProtectedRpc = resolveMachinePrFetchCandidates({
+      isLocalPlatform: false,
+      workspaceId: 'ws-e2ee',
+      legacyStatus: 'blocked',
+      runtimeWorkspaceId: 'ws-e2ee',
+      runtimeContentMode: 'e2ee',
+      runtimeProtectedRpcAvailable: false,
+      localMachineId: mLocal,
+      localCliStarting: false,
+      realOnlineMachineIds: new Set([mLocal, mOwnedE2ee, mOwnedNoRemoteCtrl, mShared]),
+      visibleMachines,
+      ownedMachineIds: new Set([mLocal, mOwnedE2ee, mOwnedNoRemoteCtrl]),
+      encryptedSharedMachineIds: new Set([mShared]),
+    });
+    expect(withoutProtectedRpc).toEqual([
+      {
+        machineId: mLocal,
+        canListGitHubPrs: true,
+        canListGitLabMrs: true,
+        isLocal: true,
+        localRepoKeys: undefined,
+      },
+    ]);
+
     const candidates = resolveMachinePrFetchCandidates({
       isLocalPlatform: false,
       workspaceId: 'ws-e2ee',
       legacyStatus: 'blocked',
       runtimeWorkspaceId: 'ws-e2ee',
       runtimeContentMode: 'e2ee',
+      runtimeProtectedRpcAvailable: true,
       localMachineId: mLocal,
       localCliStarting: false,
       realOnlineMachineIds: new Set([mLocal, mOwnedE2ee, mOwnedNoRemoteCtrl, mShared]),

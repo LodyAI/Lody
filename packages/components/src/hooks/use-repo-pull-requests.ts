@@ -306,6 +306,7 @@ export type ResolveMachinePrFetchCandidatesInput = {
   legacyStatus: LegacyWorkspaceQueryStatus;
   runtimeWorkspaceId?: string | null;
   runtimeContentMode?: string | null;
+  runtimeProtectedRpcAvailable?: boolean;
   localMachineId: MachineId | null;
   localCliStarting: boolean;
   realOnlineMachineIds: ReadonlySet<MachineId>;
@@ -331,6 +332,7 @@ export function resolveMachinePrFetchCandidates({
   legacyStatus,
   runtimeWorkspaceId,
   runtimeContentMode,
+  runtimeProtectedRpcAvailable,
   localMachineId,
   localCliStarting,
   realOnlineMachineIds,
@@ -358,6 +360,7 @@ export function resolveMachinePrFetchCandidates({
     const canReachEncryptedRemote =
       isEncryptedWorkspace &&
       runtimeContentMode === 'e2ee' &&
+      runtimeProtectedRpcAvailable === true &&
       isOwned &&
       !isEncryptedShared &&
       machineSupportsProtocolCapability(machine, MACHINE_PROTOCOL_CAPABILITIES.e2eeRemoteControl);
@@ -535,6 +538,7 @@ export function useRepoPullRequests({
         legacyStatus,
         runtimeWorkspaceId: matchedRuntime?.workspaceId ?? null,
         runtimeContentMode: matchedRuntime?.contentMode ?? null,
+        runtimeProtectedRpcAvailable: matchedRuntime?.protectedRpcAvailable === true,
         localMachineId,
         localCliStarting,
         realOnlineMachineIds,
@@ -551,6 +555,7 @@ export function useRepoPullRequests({
       localMachineId,
       localRepoKeysByMachine,
       matchedRuntime?.contentMode,
+      matchedRuntime?.protectedRpcAvailable,
       matchedRuntime?.workspaceId,
       ownedMachineIds,
       realOnlineMachineIds,

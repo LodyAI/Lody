@@ -1589,6 +1589,32 @@ describe('rpc-secret peer requirements in the facade', () => {
     });
   });
 
+  it('fails closed on protectedContent workspaces when encrypted feature RPC is unavailable instead of falling back to plaintext sealed RPC', async () => {
+    let clientRequested = false;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+        gitHostControl: 3,
+        rpcSecretV2: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        clientRequested = true;
+        return null as never;
+      },
+    });
+    const res = await facade.requestMachineGitHostControl(remoteMachineId, {
+      action: 'list-github-prs',
+      repoFullName: 'LodyAI/Lody',
+    });
+    expect(clientRequested).toBe(false);
+    expect(res).toMatchObject({ type: 'machine/git-host-control', ok: false });
+  });
+
   it('decrypts large remote Sorbet model catalogs (>30 KB)', async () => {
     const configId = 'sorbet-config' as import('@lody/shared').AgentConfigId;
     const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');

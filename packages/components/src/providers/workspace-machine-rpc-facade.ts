@@ -3388,6 +3388,9 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           ? MachineGitHostControlResultSchema.parse(response.result)
           : fail(response.error);
       }
+      if (deps.protectedContent) {
+        return fail(workspaceFeatureUnavailableMessage('rpc'));
+      }
       return await executeSealedMachineRpc({
         machineId,
         method: 'machine/git-host-control',
