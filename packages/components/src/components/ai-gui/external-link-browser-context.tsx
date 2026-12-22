@@ -152,10 +152,7 @@ export function useExternalLinkContextMenu(
 
     const { onOpenUrl } = ctx;
     const builtInTarget = onOpenUrl
-      ? resolveBuiltInBrowserFromParsed(explicit.trimmed, explicit.url, {
-          isElectron: ctx.isElectron,
-          canOpenManagedPreview: ctx.canOpenManagedPreview,
-        })
+      ? resolveBuiltInBrowserFromParsed(explicit.trimmed, explicit.url, ctx)
       : null;
 
     if (!ctx.isElectron && !builtInTarget) return null;

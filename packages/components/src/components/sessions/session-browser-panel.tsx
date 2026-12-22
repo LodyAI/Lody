@@ -569,14 +569,14 @@ function SessionBrowserPanelController(props: PanelProps) {
     addr?.engine === 'managed-preview' && addr.target ? (addr as ManagedAddr) : null;
   const isReusableManaged = (mgd: ManagedAddr | null): boolean =>
     Boolean(mgd && (isOpenOn(mgd.target) || findReusable(mgd.target, mgd.logicalUrl, isLocal)));
-  let candAddr: S.BrowserAddress | null = null;
-  if (suggested) {
+  const tryParseAddr = (url: string): S.BrowserAddress | null => {
     try {
-      candAddr = S.parseBrowserAddress(suggested);
+      return S.parseBrowserAddress(url);
     } catch {
-      /* ignore */
+      return null;
     }
-  }
+  };
+  const candAddr = suggested ? tryParseAddr(suggested) : null;
   const candMgd = asManaged(candAddr);
   const candReuse = suggested
     ? isReusableManaged(candMgd)
@@ -584,15 +584,7 @@ function SessionBrowserPanelController(props: PanelProps) {
   const urlNavReqId = urlNavReq?.id ?? 0;
   const urlNavReqUrl = urlNavReq?.url ?? '';
   const urlNavReqFromPage = urlNavReq?.fromPage !== false;
-  let urlAddr: S.BrowserAddress | null = null;
-  let urlParseErr: unknown;
-  if (urlNavReqId > ctrl.handledUrlReq) {
-    try {
-      urlAddr = S.parseBrowserAddress(urlNavReqUrl);
-    } catch (e) {
-      urlParseErr = e;
-    }
-  }
+  const urlAddr = urlNavReqId > ctrl.handledUrlReq ? tryParseAddr(urlNavReqUrl) : null;
   const urlMgd = asManaged(urlAddr);
   const urlReuse = isReusableManaged(urlMgd);
 
@@ -613,12 +605,7 @@ function SessionBrowserPanelController(props: PanelProps) {
       ctrl.handledUrlReq = urlNavReqId;
       ctrl.resumeAddr = undefined;
       liveRef.current.onUrlNav?.(urlNavReqId);
-      if (!urlAddr) {
-        return setErr(
-          urlParseErr instanceof S.BrowserAddressError ? errMsg(urlParseErr) : E.badAddr
-        );
-      }
-      return void openAddress(urlAddr, { fromPage: urlNavReqFromPage });
+      return tryOpen(urlNavReqUrl, { fromPage: urlNavReqFromPage }, E.badAddr);
     }
     if (candReqId > ctrl.handledReq) {
       if (!isLocal && !candReuse && s.checking) return;

@@ -823,13 +823,10 @@ function MarkdownAppSessionLink({
 
 function MarkdownExternalLink(props: MarkdownExternalLinkProps) {
   const readonly = useContext(SessionReadonlyContext);
-  const parsedSession = useMemo(
-    () =>
-      !readonly && props.href && props.href.includes('/sessions/')
-        ? parseAppSessionUrl(props.href)
-        : null,
-    [props.href, readonly]
-  );
+  const parsedSession =
+    !readonly && props.href && props.href.includes('/sessions/')
+      ? parseAppSessionUrl(props.href)
+      : null;
   if (parsedSession) {
     return <MarkdownAppSessionLink {...props} parsedSession={parsedSession} />;
   }

@@ -4712,43 +4712,57 @@ const SessionDetail = ({
       canOpenManagedPreview: !sourceSession || sourceSession.id === activeBrowserSession.id,
     });
     if (!parsed) return;
-    let target = activateSidebarTab('browser');
-    setBrowserCandidateNavigationRequest((current) =>
-      current &&
-      current.sessionId === activeBrowserSession.id &&
-      (current.tabId === null || current.tabId === target.tabId)
-        ? null
-        : current
+    const dockedBrowsers = openedPanelInstancesRef.current.filter(
+      (item) => item.kind === 'browser' && !detachedPanels.detachedTabIds.has(item.id)
     );
-    if (target.detached) {
-      const dispatched = detachedPanels.requestBrowserUrlNavigation(target.tabId, {
+    const reusableDocked =
+      dockedBrowsers.find((item) => item.id === activeSidebarTab) ?? dockedBrowsers[0];
+
+    let targetTabId: string;
+    if (reusableDocked) {
+      targetTabId = activateSidebarTab(reusableDocked.id).tabId;
+      setBrowserUrlNavigationRequest({
+        sessionId: activeBrowserSession.id,
+        tabId: targetTabId,
+        id: ++browserUrlNavigationSequenceRef.current,
+        url: parsed.logicalUrl,
+        fromPage: true,
+      });
+    } else {
+      const detachedTabId = detachedPanels.focusAndRequestBrowserUrlNavigation({
         subjectSessionId: activeBrowserSession.id,
         url: parsed.logicalUrl,
         fromPage: true,
       });
-      if (dispatched) {
-        captureSessionDetailEvent('session/browser_tab_opened', {
-          tab_session_id: sourceSession?.id ?? activeTabSessionId,
+      if (detachedTabId) {
+        targetTabId = detachedTabId;
+      } else {
+        targetTabId = activateSidebarTab('browser', { createNew: true }).tabId;
+        setBrowserUrlNavigationRequest({
+          sessionId: activeBrowserSession.id,
+          tabId: targetTabId,
+          id: ++browserUrlNavigationSequenceRef.current,
+          url: parsed.logicalUrl,
+          fromPage: true,
         });
-        return;
       }
-      target = activateSidebarTab('browser', { createNew: true });
     }
-    setBrowserUrlNavigationRequest({
-      sessionId: activeBrowserSession.id,
-      tabId: target.tabId,
-      id: ++browserUrlNavigationSequenceRef.current,
-      url: parsed.logicalUrl,
-      fromPage: true,
-    });
+
+    setBrowserCandidateNavigationRequest((current) =>
+      current &&
+      current.sessionId === activeBrowserSession.id &&
+      (current.tabId === null || current.tabId === targetTabId)
+        ? null
+        : current
+    );
     captureSessionDetailEvent('session/browser_tab_opened', {
       tab_session_id: sourceSession?.id ?? activeTabSessionId,
     });
   });
 
-  const handleBrowserUrlNavigationRequestHandled = useCallback((requestId: number) => {
+  const handleBrowserUrlNavigationRequestHandled = (requestId: number) => {
     setBrowserUrlNavigationRequest((current) => (current?.id === requestId ? null : current));
-  }, []);
+  };
 
   const handleCloseBrowserTab = useCallback(() => {
     replaceSessionUrlBrowser(false);
@@ -6385,6 +6399,10 @@ const SessionDetail = ({
         setSidePanelSplit((current) =>
           current && (current[0] === tabId || current[1] === tabId) ? null : current
         );
+        setBrowserCandidateNavigationRequest((current) =>
+          current?.tabId === tabId ? null : current
+        );
+        setBrowserUrlNavigationRequest((current) => (current?.tabId === tabId ? null : current));
         const latestTabIds = sidePanelTabIdsRef.current;
         const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(latestTabIds, tabId);
         if (!sidebarOpen) {
