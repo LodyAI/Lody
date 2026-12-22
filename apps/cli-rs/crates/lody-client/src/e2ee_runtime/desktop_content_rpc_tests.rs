@@ -874,6 +874,95 @@ async fn e2ee_pr2_signed_rpc_dispatch_feature_and_intents() {
         r1["response"],
         json!({ "ok": true, "result": { "pong": 42 } })
     );
+    assert_eq!(
+        engine
+            .desktop_rpc_originals
+            .read()
+            .get(&ws)
+            .map_or(0, |o| o.features.len()),
+        0,
+        "completed feature RPC entry must be freed after full response assembly"
+    );
+
+    // Also verify an authenticated error frame (kind == 2) frees its feature RPC entry.
+    let err_req_id = "22".repeat(16);
+    let err_feature_input = json!({
+        "requestId": err_req_id,
+        "request": {
+            "workspaceId": ws.0,
+            "machineId": machine_id,
+            "method": "machine/ping",
+            "params": { "fail": true },
+        }
+    });
+    let ClientReply::Json { data: err_prep, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_prepare_feature_rpc",
+            json!({ "input": err_feature_input }),
+        )
+        .await
+        .expect("prepare error feature rpc")
+    else {
+        panic!("expected json");
+    };
+    let mut err_req_digest = Sha256::new();
+    for fhex in err_prep["frames"].as_array().unwrap() {
+        let fb = hex::decode(fhex.as_str().unwrap()).unwrap();
+        err_req_digest.update((fb.len() as u32).to_be_bytes());
+        err_req_digest.update(&fb);
+    }
+    let err_req_digest_bytes: [u8; 32] = err_req_digest.finalize().into();
+    let mut err_payload = Vec::new();
+    let code = b"e2ee_rpc_denied";
+    let msg = b"denied";
+    err_payload.extend_from_slice(&(code.len() as u16).to_be_bytes());
+    err_payload.extend_from_slice(code);
+    err_payload.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+    err_payload.extend_from_slice(msg);
+    let mut err_body = vec![0u8];
+    err_body.extend_from_slice(&hex::decode(&err_req_id).unwrap());
+    err_body.extend_from_slice(&err_req_digest_bytes);
+    err_body.push(2u8);
+    err_body.extend_from_slice(&0u32.to_be_bytes());
+    err_body.extend_from_slice(&(err_payload.len() as u32).to_be_bytes());
+    err_body.extend_from_slice(&err_payload);
+    let err_frame = seal_content_v1_with_nonce(
+        &resp_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::RpcResponse,
+        None,
+        &machine_ident.device_id,
+        &machine_signer,
+        &[],
+        &err_body,
+        &[0x89; 24],
+    )
+    .unwrap();
+    let ClientReply::Json { data: err_r, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_accept_feature_rpc_response",
+            json!({ "input": err_feature_input, "frameHex": hex::encode(err_frame) }),
+        )
+        .await
+        .expect("error frame accept")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(err_r["response"]["ok"], false);
+    assert_eq!(err_r["response"]["error"]["code"], "e2ee_rpc_denied");
+    assert_eq!(
+        engine
+            .desktop_rpc_originals
+            .read()
+            .get(&ws)
+            .map_or(0, |o| o.features.len()),
+        0,
+        "feature RPC entry must be freed after authenticated error frame"
+    );
 
     // 3. signPermissionResponse, signScheduleDeclaration, signForkClaimResolution
     let ClientReply::Json { data: perm, .. } = engine
@@ -1308,6 +1397,695 @@ async fn e2ee_pr2_local_agent_prepare_admit_and_reset() {
         panic!("json");
     };
     assert_eq!(st["hasCurrentKey"], true);
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn e2ee_pr2_open_content_accepts_removed_or_replaced_device() {
+    let dir = make_temp_dir("hist-signer");
+    let ws = WorkspaceId("ws-pr2-hist-signer".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (engine, _cloud, genesis_hex, srv) =
+        setup_pr2_engine_with_workspace(&dir, account_id, &ws).await;
+    let genesis: [u8; 32] = hex::decode(&genesis_hex).unwrap().try_into().unwrap();
+    let profile = ProtocolProfile::LODY_V1;
+    let machine_id = "machine-hist-1";
+
+    // Admit machine M1, seal content signed by M1 under epoch 0.
+    let m1_secrets = NodeDeviceSecrets {
+        transport_seed: [0x21; 32],
+        encryption_seed: [0x22; 32],
+        signature_seed: [0x23; 32],
+    };
+    let m1_ident = m1_secrets.derive_identity(&profile).unwrap();
+    let m1_kb = KeyBundle::from_parts(
+        &m1_ident.control_public_key,
+        &m1_ident.signing_public_key,
+        &m1_ident.encryption_public_key,
+        &m1_ident.transport_public_key,
+    )
+    .unwrap();
+    let custody = engine.unseal_workspace_custody(&ws).await.unwrap();
+    let (head, len) = custody.checkpoint.unwrap();
+    let m1_ev_fields = DeviceEvidenceFields {
+        genesis,
+        kind: DeviceKind::Machine,
+        target_membership_id: custody.member_id,
+        machine_id: Some(machine_id.to_string()),
+        key_bundle: m1_kb.clone(),
+    };
+    let (_ev, m1_digest) = sign_device_evidence_with_rnd(
+        &m1_secrets.signature_seed,
+        &m1_ev_fields,
+        &[0x45; 32],
+        &profile,
+    )
+    .unwrap();
+    let (caps_rec, caps_hash) = sign_ordinary_record_with_rng(
+        &custody.signature_seed(),
+        &custody.device_id,
+        &head,
+        &Operation::DeclareCapabilities {
+            capabilities: vec![1, 2],
+        },
+        &mut loro_e2ee::clock::OsCryptoRng,
+        &profile,
+    )
+    .unwrap();
+    let (admit1_rec, admit1_hash) = sign_ordinary_record_with_rng(
+        &custody.signature_seed(),
+        &custody.device_id,
+        &caps_hash,
+        &Operation::AdmitDevice {
+            kind: DeviceKind::Machine,
+            key_bundle: m1_kb,
+            possession_digest: m1_digest,
+            machine_id: Some(machine_id.to_string()),
+            replaces: None,
+        },
+        &mut loro_e2ee::clock::OsCryptoRng,
+        &profile,
+    )
+    .unwrap();
+
+    // Now replace M1 with M2 (removing M1 from active ledger.devices).
+    let m2_secrets = NodeDeviceSecrets {
+        transport_seed: [0x31; 32],
+        encryption_seed: [0x32; 32],
+        signature_seed: [0x33; 32],
+    };
+    let m2_ident = m2_secrets.derive_identity(&profile).unwrap();
+    let m2_kb = KeyBundle::from_parts(
+        &m2_ident.control_public_key,
+        &m2_ident.signing_public_key,
+        &m2_ident.encryption_public_key,
+        &m2_ident.transport_public_key,
+    )
+    .unwrap();
+    let m2_ev_fields = DeviceEvidenceFields {
+        genesis,
+        kind: DeviceKind::Machine,
+        target_membership_id: custody.member_id,
+        machine_id: Some(machine_id.to_string()),
+        key_bundle: m2_kb.clone(),
+    };
+    let (_ev2, m2_digest) = sign_device_evidence_with_rnd(
+        &m2_secrets.signature_seed,
+        &m2_ev_fields,
+        &[0x46; 32],
+        &profile,
+    )
+    .unwrap();
+    let (admit2_rec, admit2_hash) = sign_ordinary_record_with_rng(
+        &custody.signature_seed(),
+        &custody.device_id,
+        &admit1_hash,
+        &Operation::AdmitDevice {
+            kind: DeviceKind::Machine,
+            key_bundle: m2_kb,
+            possession_digest: m2_digest,
+            machine_id: Some(machine_id.to_string()),
+            replaces: Some(m1_ident.device_id),
+        },
+        &mut loro_e2ee::clock::OsCryptoRng,
+        &profile,
+    )
+    .unwrap();
+
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_ingest_ledger_records",
+            json!({
+                "page": {
+                    "workspaceId": ws.0,
+                    "genesisHash": genesis_hex,
+                    "startIndex": len,
+                    "recordsHex": [
+                        hex::encode(&caps_rec),
+                        hex::encode(&admit1_rec),
+                        hex::encode(&admit2_rec),
+                    ],
+                    "checkpoint": {
+                        "length": len + 3,
+                        "headHash": hex::encode(admit2_hash),
+                    },
+                    "position": format!("p1:{}:{}:{}", ws.0, len + 3, hex::encode(admit2_hash)),
+                }
+            }),
+        )
+        .await
+        .expect("ingest admit + replace records");
+
+    // Verify M1 is no longer active on the ledger snapshot.
+    let (ledger_snap, _, _) = engine
+        .load_verified_ledger_for_desktop(&ws, genesis)
+        .await
+        .expect("load ledger");
+    assert!(
+        !ledger_snap.devices.contains_key(&m1_ident.device_id),
+        "M1 must be replaced/removed from active devices"
+    );
+
+    // Seal a roost content frame signed by removed device M1 under epoch 0.
+    let stream_id = format!("{}:sh:sess-hist", ws.0);
+    let resource = format!("roost:{stream_id}");
+    let epoch0_key = custody.open_epoch_by_number(0).unwrap().unwrap();
+    let content_key = derive_content_key_v1(
+        &epoch0_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::RoostUpdate,
+    )
+    .unwrap();
+    let m1_p384 = derive_device_p384_key(&m1_secrets.signature_seed, &profile);
+    let (m1_signer, _) = parse_p384_signing_key(m1_p384.private_scalar()).unwrap();
+    let plaintext = b"turn written by replaced local agent";
+    let aad = b"streams-hist-aad";
+    let sealed = seal_content_v1_with_nonce(
+        &content_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::RoostUpdate,
+        None,
+        &m1_ident.device_id,
+        &m1_signer,
+        aad,
+        plaintext,
+        &[0x5A; 24],
+    )
+    .unwrap();
+
+    let ClientReply::Json { data: opened, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_open_content",
+            json!({
+                "room": { "kind": "roost", "streamId": stream_id },
+                "context": {
+                    "protocol": "loro-streams-crdt-payload-protection",
+                    "version": 2,
+                    "kind": "update_batch",
+                },
+                "headerB64": B64_STD.encode([3u8]),
+                "sealedB64": B64_STD.encode(&sealed),
+                "additionalDataB64": B64_STD.encode(aad),
+            }),
+        )
+        .await
+        .expect("content signed by a removed/replaced device must still open")
+    else {
+        panic!("expected json");
+    };
+    let decoded = B64_STD
+        .decode(opened["plaintextB64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded, plaintext);
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn e2ee_pr2_open_content_unknown_signer_returns_key_pending() {
+    let dir = make_temp_dir("unknown-signer");
+    let ws = WorkspaceId("ws-pr2-unknown-signer".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (engine, _cloud, genesis_hex, srv) =
+        setup_pr2_engine_with_workspace(&dir, account_id, &ws).await;
+    let genesis: [u8; 32] = hex::decode(&genesis_hex).unwrap().try_into().unwrap();
+    let profile = ProtocolProfile::LODY_V1;
+    let custody = engine.unseal_workspace_custody(&ws).await.unwrap();
+
+    // Seal a frame signed by a just-paired device not yet in our local ledger.
+    let unknown_secrets = NodeDeviceSecrets {
+        transport_seed: [0x61; 32],
+        encryption_seed: [0x62; 32],
+        signature_seed: [0x63; 32],
+    };
+    let unknown_ident = unknown_secrets.derive_identity(&profile).unwrap();
+    let doc_id = "today:2026-12-22";
+    let resource = format!("doc:{doc_id}");
+    let epoch0_key = custody.open_epoch_by_number(0).unwrap().unwrap();
+    let content_key = derive_content_key_v1(
+        &epoch0_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::DocUpdate,
+    )
+    .unwrap();
+    let unknown_p384 = derive_device_p384_key(&unknown_secrets.signature_seed, &profile);
+    let (unknown_signer, _) = parse_p384_signing_key(unknown_p384.private_scalar()).unwrap();
+    let aad = b"streams-unknown-aad";
+    let sealed = seal_content_v1_with_nonce(
+        &content_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::DocUpdate,
+        None,
+        &unknown_ident.device_id,
+        &unknown_signer,
+        aad,
+        b"from just-paired phone",
+        &[0x6B; 24],
+    )
+    .unwrap();
+
+    let err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_open_content",
+            json!({
+                "room": { "kind": "doc", "docId": doc_id },
+                "context": {
+                    "protocol": "loro-streams-crdt-payload-protection",
+                    "version": 2,
+                    "kind": "update_batch",
+                },
+                "headerB64": B64_STD.encode([3u8]),
+                "sealedB64": B64_STD.encode(&sealed),
+                "additionalDataB64": B64_STD.encode(aad),
+            }),
+        )
+        .await
+        .expect_err("unknown signer must return e2ee_key-pending");
+    assert_eq!(
+        err.message(),
+        "e2ee_key-pending",
+        "renderer refreshes and retries only on exact e2ee_key-pending"
+    );
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn e2ee_pr2_local_agent_admit_retries_after_head_advance_and_post_admit_drop() {
+    use super::super::desktop_local_agent::LocalAgentE2eeControlPort;
+    use lody_core::e2ee::machine_pairing::{
+        LocalE2eePairingRequestV2, LocalE2eePrepareReplyV2, LocalE2eePrepareResponseV2,
+        MachineKeyProtection,
+    };
+    use loro_e2ee::E2eeBackend;
+    use loro_e2ee::loro_e2ee_core::pq_sig::SignatureSeed;
+    use loro_e2ee::loro_e2ee_core::protocol::ledger::{RecordBody, decode_record};
+    use loro_e2ee::loro_e2ee_core::protocol::pairing::{
+        DeviceCredentialBinding, sign_device_credential_binding,
+    };
+
+    struct SwappableMockAgent {
+        machine_id: String,
+        secrets: SyncMutex<NodeDeviceSecrets>,
+        activated: SyncMutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl LocalAgentE2eeControlPort for SwappableMockAgent {
+        async fn local_machine_id(&self) -> PortResult<String> {
+            Ok(self.machine_id.clone())
+        }
+
+        async fn local_e2ee_pairing(&self, payload: Value) -> PortResult<Value> {
+            let req: LocalE2eePairingRequestV2 = serde_json::from_value(payload).unwrap();
+            match req {
+                LocalE2eePairingRequestV2::Prepare(prep) => {
+                    let secrets = self.secrets.lock().clone();
+                    let profile = ProtocolProfile::LODY_V1;
+                    let ident = secrets.derive_identity(&profile).unwrap();
+                    let kb = KeyBundle::from_parts(
+                        &ident.control_public_key,
+                        &ident.signing_public_key,
+                        &ident.encryption_public_key,
+                        &ident.transport_public_key,
+                    )
+                    .unwrap();
+                    let ev_fields = DeviceEvidenceFields {
+                        genesis: prep.genesis_hash,
+                        kind: DeviceKind::Machine,
+                        target_membership_id: prep.membership_id,
+                        machine_id: Some(self.machine_id.clone()),
+                        key_bundle: kb,
+                    };
+                    let (ev_bytes, _) = sign_device_evidence_with_rnd(
+                        &secrets.signature_seed,
+                        &ev_fields,
+                        &[0x92; 32],
+                        &profile,
+                    )
+                    .unwrap();
+                    let cred_hash: [u8; 32] = Sha256::digest(&secrets.signature_seed).into();
+                    let binding = DeviceCredentialBinding {
+                        genesis: prep.genesis_hash,
+                        pairing_session_id: prep.pairing_session_id,
+                        device_id: ident.device_id,
+                        credential_hash: cred_hash,
+                    };
+                    let sig = sign_device_credential_binding(
+                        &binding,
+                        &SignatureSeed::from_bytes(secrets.signature_seed),
+                        &profile,
+                    )
+                    .unwrap();
+                    Ok(serde_json::to_value(LocalE2eePrepareReplyV2::Prepare(
+                        LocalE2eePrepareResponseV2 {
+                            machine_id: self.machine_id.clone(),
+                            pairing_session_id: prep.pairing_session_id,
+                            device_id: ident.device_id,
+                            possession_evidence: ev_bytes,
+                            credential_hash: cred_hash,
+                            binding_signature: sig,
+                            protection: MachineKeyProtection::OsKeystore,
+                        },
+                    ))
+                    .unwrap())
+                }
+                LocalE2eePairingRequestV2::Activate(act) => {
+                    self.activated
+                        .lock()
+                        .push(serde_json::to_value(&act).unwrap());
+                    Ok(json!({ "ok": true }))
+                }
+            }
+        }
+
+        async fn local_e2ee_reset_identity(&self, payload: Value) -> PortResult<Value> {
+            Ok(json!({ "resetId": payload["resetId"], "archive": Value::Null }))
+        }
+    }
+
+    // Strict SimControlCloud wrapper that rejects stale parent_hash on append (matching Convex),
+    // plus fault switches for (a) failing first AdmitDevice before commit and (b) dropping the
+    // network right after a replacement AdmitDevice commits (failing PublishEpoch once).
+    struct StrictCloudAdapter {
+        sim: Arc<loro_e2ee::SimControlCloud>,
+        gid: SyncMutex<Option<[u8; 32]>>,
+        fail_next_admit: std::sync::atomic::AtomicBool,
+        drop_after_next_admit_commit: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl E2eeCloudRpcPort for StrictCloudAdapter {
+        async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
+            match endpoint {
+                E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                    record_hex,
+                    evidence_hex,
+                    ..
+                } => {
+                    let is_admit = evidence_hex.is_some();
+                    if is_admit
+                        && self
+                            .fail_next_admit
+                            .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(PortError::retryable("transient_append_drop", None));
+                    }
+                    let raw = hex::decode(&record_hex).unwrap();
+                    let decoded =
+                        decode_record(&raw, &ProtocolProfile::LODY_V1).expect("decode record");
+                    let gid = self.gid.lock().expect("gid set");
+                    let page = self
+                        .sim
+                        .fetch_ledger_events(&gid, 0, 128)
+                        .await
+                        .expect("fetch sim");
+                    let current_head = hash_record_bytes(
+                        &page
+                            .events
+                            .last()
+                            .expect("genesis present")
+                            .signed_event_cbor,
+                        &ProtocolProfile::LODY_V1,
+                    )
+                    .expect("hash head");
+                    if let RecordBody::Ordinary { previous_hash, .. } = &decoded.body
+                        && *previous_hash != current_head
+                    {
+                        return Err(PortError::new(PortErrorKind::Conflict, "stale_ledger_head"));
+                    }
+                    let hash =
+                        hash_record_bytes(&raw, &ProtocolProfile::LODY_V1).expect("hash record");
+                    let _res = self
+                        .sim
+                        .append_ledger_event(&gid, page.events.len() as u64, raw)
+                        .await
+                        .expect("sim append");
+                    if is_admit
+                        && self
+                            .drop_after_next_admit_commit
+                            .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        // Simulate network drop after server committed AdmitDevice (before response).
+                        return Err(PortError::retryable("network_drop_after_commit", None));
+                    }
+                    Ok(json!({ "status": "committed", "recordHash": hex::encode(hash) }))
+                }
+                E2eeConvexEndpoint::E2eeMailboxPut { id, frame_hex, .. } => {
+                    Ok(json!({ "id": id, "frameHex": frame_hex }))
+                }
+                other => Err(PortError::capability_unavailable(&format!(
+                    "unmocked {:?}",
+                    other
+                ))),
+            }
+        }
+    }
+
+    let dir = make_temp_dir("local-agent-retries");
+    let ws = WorkspaceId("ws-pr2-local-agent-retries".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let sim_cloud = Arc::new(loro_e2ee::SimControlCloud::default());
+    let (repo, srv) = spawn_pr2_repo_client();
+    let kek = Arc::new(Pr2TestKekPort::default());
+    let bridge = Arc::new(Pr2TestHostBridge { kek });
+    let store: Arc<dyn E2eeStore> =
+        Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("open sqlite"));
+    let cloud_adapter = Arc::new(StrictCloudAdapter {
+        sim: Arc::clone(&sim_cloud),
+        gid: SyncMutex::new(None),
+        fail_next_admit: std::sync::atomic::AtomicBool::new(true),
+        drop_after_next_admit_commit: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            repo,
+            Arc::new(Pr2TestBackend {
+                profile: pr2_profile(),
+                account_id: account_id.to_string(),
+            }),
+            bridge,
+            store,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        )
+        .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn loro_e2ee::E2eeBackend>)
+        .with_cloud_rpc(Arc::clone(&cloud_adapter) as Arc<dyn E2eeCloudRpcPort>),
+    );
+    engine
+        .pins
+        .load_and_bind(&dir, ServerId::official_cloud().as_str())
+        .expect("bind pins");
+
+    let ClientReply::Json { data: prep, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": "req_pr2_retry_001",
+                "name": "Retry Vault",
+                "slug": "retry-vault",
+            }),
+        )
+        .await
+        .expect("prepare creation")
+    else {
+        panic!("json");
+    };
+    let genesis_hex = prep["genesisHashHex"].as_str().unwrap().to_string();
+    let gid: [u8; 32] = hex::decode(&genesis_hex).unwrap().try_into().unwrap();
+    *cloud_adapter.gid.lock() = Some(gid);
+    let genesis_rec = hex::decode(prep["genesisRecordHex"].as_str().unwrap()).unwrap();
+    let _res = sim_cloud
+        .append_ledger_event(&gid, 0, genesis_rec)
+        .await
+        .unwrap();
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws.0,
+                "genesisHash": genesis_hex,
+                "requestId": "req_pr2_retry_001",
+            }),
+        )
+        .await
+        .expect("record created");
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_open",
+            json!({ "expectedAccountId": account_id, "readerOwner": "win-1" }),
+        )
+        .await
+        .expect("desktop open");
+
+    let mock_agent = Arc::new(SwappableMockAgent {
+        machine_id: "machine-retry-1".to_string(),
+        secrets: SyncMutex::new(NodeDeviceSecrets {
+            transport_seed: [0xB1; 32],
+            encryption_seed: [0xB2; 32],
+            signature_seed: [0xB3; 32],
+        }),
+        activated: SyncMutex::new(Vec::new()),
+    });
+    engine.set_local_agent_control(Some(
+        Arc::clone(&mock_agent) as Arc<dyn LocalAgentE2eeControlPort>
+    ));
+
+    // Part A (Item 3): first admit fails transiently; another record advances the ledger head;
+    // retrying desktop_admit_local_agent must sign afresh against the new head and commit.
+    let ClientReply::Json { data: prep1, .. } = engine
+        .execute_e2ee_command(&ws, "desktop_prepare_local_agent", json!({}))
+        .await
+        .expect("prepare M1")
+    else {
+        panic!("json");
+    };
+    let psid1 = prep1["pairingSessionId"].as_str().unwrap().to_string();
+    let first_err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_admit_local_agent",
+            json!({ "pairingSessionId": psid1 }),
+        )
+        .await
+        .expect_err("first admit must fail transiently");
+    assert!(first_err.message().contains("transient_append_drop"));
+
+    // Advance the ledger head (simulating another device admitting a phone in between).
+    let custody = engine.unseal_workspace_custody(&ws).await.unwrap();
+    let page = sim_cloud.fetch_ledger_events(&gid, 0, 128).await.unwrap();
+    let cur_head = hash_record_bytes(
+        &page.events.last().unwrap().signed_event_cbor,
+        &ProtocolProfile::LODY_V1,
+    )
+    .unwrap();
+    let phone_secrets = NodeDeviceSecrets {
+        transport_seed: [0xD1; 32],
+        encryption_seed: [0xD2; 32],
+        signature_seed: [0xD3; 32],
+    };
+    let phone_ident = phone_secrets
+        .derive_identity(&ProtocolProfile::LODY_V1)
+        .unwrap();
+    let phone_kb = KeyBundle::from_parts(
+        &phone_ident.control_public_key,
+        &phone_ident.signing_public_key,
+        &phone_ident.encryption_public_key,
+        &phone_ident.transport_public_key,
+    )
+    .unwrap();
+    let phone_ev = DeviceEvidenceFields {
+        genesis: gid,
+        kind: DeviceKind::Personal,
+        target_membership_id: custody.member_id,
+        machine_id: None,
+        key_bundle: phone_kb.clone(),
+    };
+    let (_, phone_digest) = sign_device_evidence_with_rnd(
+        &phone_secrets.signature_seed,
+        &phone_ev,
+        &[0xD4; 32],
+        &ProtocolProfile::LODY_V1,
+    )
+    .unwrap();
+    let (other_rec, _) = sign_ordinary_record_with_rng(
+        &custody.signature_seed(),
+        &custody.device_id,
+        &cur_head,
+        &Operation::AdmitDevice {
+            kind: DeviceKind::Personal,
+            key_bundle: phone_kb,
+            possession_digest: phone_digest,
+            machine_id: None,
+            replaces: None,
+        },
+        &mut loro_e2ee::clock::OsCryptoRng,
+        &ProtocolProfile::LODY_V1,
+    )
+    .unwrap();
+    let _res = sim_cloud
+        .append_ledger_event(&gid, page.events.len() as u64, other_rec)
+        .await
+        .unwrap();
+
+    // Retry admit: must NOT resend stale cached signed_record_hex; must sign afresh and succeed.
+    let ClientReply::Json { data: admit1, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_admit_local_agent",
+            json!({ "pairingSessionId": psid1 }),
+        )
+        .await
+        .expect("retry admit after concurrent head advance must succeed")
+    else {
+        panic!("json");
+    };
+    assert_eq!(admit1["admitted"], true);
+    assert_eq!(admit1["ready"], true);
+
+    // Part B (Item 4): reset/swap machine to M2 (replaces M1 => rotation_required=true on commit).
+    // Drop network right after AdmitDevice(M2) commits, then retry desktop_admit_local_agent:
+    // retry must still run rotate_epoch instead of skipping rotation and failing e2ee_key-update-required.
+    *mock_agent.secrets.lock() = NodeDeviceSecrets {
+        transport_seed: [0xC1; 32],
+        encryption_seed: [0xC2; 32],
+        signature_seed: [0xC3; 32],
+    };
+    let ClientReply::Json { data: prep2, .. } = engine
+        .execute_e2ee_command(&ws, "desktop_prepare_local_agent", json!({}))
+        .await
+        .expect("prepare M2 must rotate to a fresh session after M1 was admitted")
+    else {
+        panic!("json");
+    };
+    let psid2 = prep2["pairingSessionId"].as_str().unwrap().to_string();
+    assert_ne!(psid2, psid1);
+
+    cloud_adapter
+        .drop_after_next_admit_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let drop_err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_admit_local_agent",
+            json!({ "pairingSessionId": psid2 }),
+        )
+        .await
+        .expect_err("simulated network drop after admit commit");
+    assert!(drop_err.message().contains("network_drop_after_commit"));
+
+    // Retry with same psid2: M2 is already admitted on ledger with rotation_required=true.
+    let ClientReply::Json { data: admit2, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_admit_local_agent",
+            json!({ "pairingSessionId": psid2 }),
+        )
+        .await
+        .expect("retry after post-admit drop must rotate epoch and succeed")
+    else {
+        panic!("json");
+    };
+    assert_eq!(admit2["admitted"], true);
+    assert_eq!(admit2["ready"], true);
 
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));

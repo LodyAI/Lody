@@ -476,10 +476,24 @@ impl CloudCoordinator {
             }
         };
 
+        let mut mounted_e2ee_devices: std::collections::BTreeMap<String, Option<[u8; 32]>> =
+            std::collections::BTreeMap::new();
         loop {
             let provider = self.e2ee_provider.read().clone();
             if let Some(provider) = provider {
                 let unlocked = provider.list_unlocked_e2ee_workspace_ids();
+                let next_devices: std::collections::BTreeMap<String, Option<[u8; 32]>> = unlocked
+                    .iter()
+                    .map(|ws_id| (ws_id.clone(), provider.workspace_device_id(ws_id)))
+                    .collect();
+                for (ws_id, prev_device_id) in &mounted_e2ee_devices {
+                    let current_device_id = next_devices.get(ws_id);
+                    if current_device_id.is_none() || current_device_id != Some(prev_device_id) {
+                        self.remove_workspace(ws_id);
+                    }
+                }
+                mounted_e2ee_devices = next_devices;
+
                 for ws_id in unlocked {
                     let existing = self.workspace_link_for(&ws_id);
                     if existing

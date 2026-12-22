@@ -1687,6 +1687,14 @@ void test('E2EE-PR 2: renderer router routes content crypto, signed RPC, and loc
         assert.equal(typeof cmd.payload.sealedB64, 'string')
         assert.equal(typeof cmd.payload.headerB64, 'string')
         assert.equal(typeof cmd.payload.additionalDataB64, 'string')
+        if (cmd.workspace_id === 'ws-e2ee-pending') {
+          port2.postMessage({
+            type: 'rpc-response',
+            id: msg.id,
+            error: { code: -32005, message: 'e2ee_key-pending' }
+          })
+          return
+        }
         data = {
           plaintextB64: Buffer.from('opened-plaintext-bytes').toString('base64')
         }
@@ -1820,6 +1828,25 @@ void test('E2EE-PR 2: renderer router routes content crypto, signed RPC, and loc
     assert.ok(opened instanceof Uint8Array)
     assert.equal(Buffer.from(opened).toString('utf8'), 'opened-plaintext-bytes')
 
+    // Confirm unknown-signer / key-pending errors arrive in the exact format matched by
+    // `packages/components/src/providers/desktop-e2ee-content.ts` (`keyPending` regex).
+    const keyPendingRegex =
+      /^(?:Error invoking remote method 'e2ee[.:]openContent': Error: )?e2ee_key-pending$/
+    await assert.rejects(
+      router.invoke('e2ee.openContent', 'ws-e2ee-pending', {
+        room: { kind: 'doc', docId: 'today-1' },
+        context: {
+          protocol: 'loro-streams-crdt-payload-protection',
+          version: 2,
+          kind: 'update_batch'
+        },
+        sealed: new Uint8Array([9, 8, 7]),
+        header: new Uint8Array([3]),
+        additionalData: new Uint8Array([4, 5])
+      }),
+      (err) => err instanceof Error && keyPendingRegex.test(err.message)
+    )
+
     const dispatchInput = {
       sessionId: 'sess-1',
       userTurnId: 'turn-1',
@@ -1915,6 +1942,7 @@ void test('E2EE-PR 2: renderer router routes content crypto, signed RPC, and loc
       [
         'desktop_content_streams_token',
         'desktop_seal',
+        'desktop_open_content',
         'desktop_open_content',
         'desktop_prepare_dispatch',
         'desktop_accept_dispatch_response',

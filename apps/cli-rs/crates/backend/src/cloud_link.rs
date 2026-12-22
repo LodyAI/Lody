@@ -180,6 +180,11 @@ pub trait E2eeWorkspaceAccessProvider: Send + Sync {
         Vec::new()
     }
 
+    /// Returns the currently admitted local device ID for an unlocked E2EE workspace, if any.
+    fn workspace_device_id(&self, _workspace_id: &str) -> Option<[u8; 32]> {
+        None
+    }
+
     /// Returns true if an E2EE workspace has reached terminal `Removed` / wiped state.
     fn is_e2ee_workspace_removed(&self, _workspace_id: &str) -> bool {
         false

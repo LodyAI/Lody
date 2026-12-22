@@ -34,8 +34,9 @@ use loro_e2ee::loro_e2ee_core::content::{
     parse_p384_signing_key, seal_content_v1_with_nonce, validate_snapshot_offset,
 };
 use loro_e2ee::loro_e2ee_core::pq_sig::{derive_device_p384_key, device_sign};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, Role};
-use loro_e2ee::loro_e2ee_core::protocol::ledger::{ActiveDevice, LedgerStateSnapshot};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::{ActiveDevice, LedgerStateSnapshot, LedgerView};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -347,11 +348,10 @@ fn decode_hex_exact<const N: usize>(raw: &str) -> PortResult<[u8; N]> {
 
 fn map_content_open_err(err: ContentError) -> PortError {
     match err.kind {
-        ContentErrorKind::UnknownKey | ContentErrorKind::MissingProvider => {
+        ContentErrorKind::UnknownKey
+        | ContentErrorKind::MissingProvider
+        | ContentErrorKind::Unauthorized => {
             PortError::new(PortErrorKind::Unavailable, "e2ee_key-pending")
-        }
-        ContentErrorKind::Unauthorized => {
-            PortError::new(PortErrorKind::Forbidden, "e2ee_unauthorized")
         }
         ContentErrorKind::Unsupported => PortError::new(
             PortErrorKind::InvalidInput,
@@ -439,6 +439,67 @@ impl LoroE2eeRuntimeEngine {
             ));
         }
         Ok((ledger, ckpt.length - 1, ckpt.head))
+    }
+
+    pub(super) async fn load_verified_ledger_view_for_desktop(
+        &self,
+        workspace_id: &WorkspaceId,
+        gid: [u8; 32],
+    ) -> PortResult<LedgerView> {
+        let rt = self
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
+            .await?;
+        let status = rt
+            .status_snapshot()
+            .await
+            .map_err(|e| map_desktop_runtime_err(&e))?;
+        if let Some(wipe) = status.wiped_reason.or(status.pending_wipe) {
+            return Err(PortError::new(PortErrorKind::Forbidden, wipe_code(wipe)));
+        }
+        if status.upgrade_required.is_some() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_upgrade-required",
+            ));
+        }
+        let scope = self.custody_scope(gid);
+        let stored = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        if let Some(wipe) = stored.safety_flags.effective_wipe_reason() {
+            return Err(PortError::new(PortErrorKind::Forbidden, wipe_code(wipe)));
+        }
+        if stored.upgrade_required || !stored.safety_flags.upgrade_halts.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_upgrade-required",
+            ));
+        }
+        let ckpt = loro_e2ee::LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor)
+            .map_err(|e| map_desktop_runtime_err(&e))?;
+        if ckpt.length == 0 {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "e2ee_invalid-ledger",
+            ));
+        }
+        let expected = RetainedStateExpectation {
+            genesis: ckpt.genesis,
+            position: ckpt.length.saturating_sub(1),
+            head: ckpt.head,
+            state_digest: Some(ckpt.state_digest),
+            supported_capabilities: None,
+        };
+        self.verifier
+            .restore_retained_state(
+                &ckpt.retained_state_v7,
+                &expected,
+                &ProtocolProfile::LODY_V1,
+            )
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
     }
 
     pub(super) async fn handle_desktop_content_streams_token(
@@ -587,8 +648,8 @@ impl LoroE2eeRuntimeEngine {
             .unseal_workspace_custody_checked(workspace_id, None, false)
             .await?;
         let genesis = custody.scope.group_id;
-        let (ledger, _, _) = self
-            .load_verified_ledger_for_desktop(workspace_id, genesis)
+        let ledger_view = self
+            .load_verified_ledger_view_for_desktop(workspace_id, genesis)
             .await?;
 
         let (plaintext, _meta) = open_content_v1(
@@ -603,18 +664,15 @@ impl LoroE2eeRuntimeEngine {
             },
             &additional_data,
             |_epoch, signer_device_id| {
-                let dev = ledger
-                    .devices
-                    .get(signer_device_id)
+                let signing_pk = ledger_view
+                    .historical_device_signing_key(signer_device_id)
                     .ok_or_else(|| ContentError {
-                        kind: ContentErrorKind::Unauthorized,
+                        kind: ContentErrorKind::UnknownKey,
                         message: "unknown signer device".to_string(),
                     })?;
-                <[u8; 97]>::try_from(dev.key_bundle.signing_public_key()).map_err(|_| {
-                    ContentError {
-                        kind: ContentErrorKind::CryptoAuthFailed,
-                        message: "invalid signer key".to_string(),
-                    }
+                <[u8; 97]>::try_from(signing_pk).map_err(|_| ContentError {
+                    kind: ContentErrorKind::CryptoAuthFailed,
+                    message: "invalid signer key".to_string(),
                 })
             },
             |epoch| {
@@ -1430,6 +1488,10 @@ impl LoroE2eeRuntimeEngine {
                 .get(end + 4..end + 4 + msg_len)
                 .and_then(|s| std::str::from_utf8(s).ok())
                 .unwrap_or(code);
+            let mut guard = self.desktop_rpc_originals.write();
+            if let Some(ws_originals) = guard.get_mut(workspace_id) {
+                ws_originals.features.remove(request_id);
+            }
             return Ok(json!({
                 "response": {
                     "ok": false,
@@ -1502,6 +1564,9 @@ impl LoroE2eeRuntimeEngine {
                         PortErrorKind::Forbidden,
                         "e2ee_feature_page",
                     ));
+                }
+                if let Some(ws_originals) = guard.get_mut(workspace_id) {
+                    ws_originals.features.remove(request_id);
                 }
                 Some(combined)
             } else {

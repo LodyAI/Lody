@@ -2055,6 +2055,7 @@ struct CodeCollabV3Publisher {
 
 struct ManagedRpcWorker {
     worker_id: u64,
+    device_id: Option<[u8; 32]>,
     cancel: CancellationToken,
     handle: JoinHandle<()>,
 }
@@ -2211,21 +2212,26 @@ async fn reconcile_rpc_workers(
     backoffs: &mut BTreeMap<String, lody_backend::StreamBackoff>,
     retry_after_mono_ms: &mut BTreeMap<String, u64>,
 ) {
-    let mut desired = BTreeSet::new();
+    let mut desired = BTreeMap::new();
     for ws_id in controller.list_managed_workspace_ids() {
         if let Ok(true) = controller.allows_remote_pulls(&ws_id) {
-            desired.insert(ws_id);
+            desired.insert(ws_id.clone(), controller.workspace_device_id(&ws_id));
         }
     }
 
     let stale: Vec<String> = workers
-        .keys()
-        .filter(|ws_id| !desired.contains(*ws_id))
-        .cloned()
+        .iter()
+        .filter(|(ws_id, worker)| {
+            desired
+                .get(*ws_id)
+                .is_none_or(|dev| *dev != worker.device_id)
+        })
+        .map(|(ws_id, _)| ws_id.clone())
         .collect();
     for ws_id in stale {
         backoffs.remove(&ws_id);
         retry_after_mono_ms.remove(&ws_id);
+        transport.invalidate_token(&ws_id);
         if let Some(worker) = workers.remove(&ws_id) {
             worker.cancel.cancel();
             if let Err(err) = worker.handle.await {
@@ -2237,11 +2243,11 @@ async fn reconcile_rpc_workers(
             }
         }
     }
-    backoffs.retain(|ws_id, _| desired.contains(ws_id));
-    retry_after_mono_ms.retain(|ws_id, _| desired.contains(ws_id));
+    backoffs.retain(|ws_id, _| desired.contains_key(ws_id));
+    retry_after_mono_ms.retain(|ws_id, _| desired.contains_key(ws_id));
 
     let now_mono = clock.now_monotonic_ms().as_u64();
-    for ws_id in desired {
+    for (ws_id, device_id) in desired {
         if workers.get(&ws_id).is_some_and(|w| w.handle.is_finished())
             && let Some(old) = workers.remove(&ws_id)
         {
@@ -2293,6 +2299,7 @@ async fn reconcile_rpc_workers(
             ws_id,
             ManagedRpcWorker {
                 worker_id,
+                device_id,
                 cancel: worker_cancel,
                 handle,
             },
