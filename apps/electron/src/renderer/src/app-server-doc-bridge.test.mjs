@@ -2377,7 +2377,12 @@ void test('e2eeRuntime routes member management channels to lody-app-server with
       'desktop_create_member_invitation',
       { mode: 'email', email: 'bob@example.test' }
     ],
-    ['revokeMemberInvitation', ['ws-m', 'tok'], 'desktop_revoke_member_invitation', { token: 'tok' }],
+    [
+      'revokeMemberInvitation',
+      ['ws-m', 'tok'],
+      'desktop_revoke_member_invitation',
+      { token: 'tok' }
+    ],
     [
       'prepareMemberJoin',
       [offer, { linkSecret: 'secret' }],
@@ -2419,12 +2424,7 @@ void test('e2eeRuntime routes member management channels to lody-app-server with
       'desktop_set_member_role',
       { membershipId: member, role: 'admin' }
     ],
-    [
-      'transferOwnership',
-      ['ws-m', member],
-      'desktop_transfer_ownership',
-      { membershipId: member }
-    ]
+    ['transferOwnership', ['ws-m', member], 'desktop_transfer_ownership', { membershipId: member }]
   ]
   const voidMethods = new Set(['removeMember', 'setMemberRole', 'transferOwnership'])
 

@@ -433,10 +433,7 @@ const E2EE_MEMBER_ROUTES: Readonly<Record<string, E2eeMemberRoute>> = {
       return { mode, email }
     }
   ],
-  'e2ee.revokeMemberInvitation': [
-    'desktop_revoke_member_invitation',
-    ([, token]) => ({ token })
-  ],
+  'e2ee.revokeMemberInvitation': ['desktop_revoke_member_invitation', ([, token]) => ({ token })],
   'e2ee.prepareMemberJoin': [
     'desktop_prepare_member_join',
     ([offer, options]) => ({
@@ -469,10 +466,7 @@ const E2EE_MEMBER_ROUTES: Readonly<Record<string, E2eeMemberRoute>> = {
     'desktop_set_member_role',
     ([, membershipId, role]) => ({ membershipId, role })
   ],
-  'e2ee.transferOwnership': [
-    'desktop_transfer_ownership',
-    ([, membershipId]) => ({ membershipId })
-  ]
+  'e2ee.transferOwnership': ['desktop_transfer_ownership', ([, membershipId]) => ({ membershipId })]
 }
 /** Member channels whose contract resolves to `void`. */
 const E2EE_VOID_MEMBER_CHANNELS = new Set([
