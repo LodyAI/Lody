@@ -387,7 +387,6 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn mark_roost_upload_in_flight(
         &self,
         session_id: &SessionId,
@@ -402,7 +401,6 @@ impl WorkspaceSessionCoordinator {
         *entry = entry.saturating_add(1);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn unmark_roost_upload_in_flight(
         &self,
         session_id: &SessionId,
@@ -467,7 +465,6 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn roost_projection_options_for(
         &self,
         session_id: &SessionId,
@@ -1367,12 +1364,12 @@ impl WorkspaceSessionCoordinator {
         pull_once: bool,
         immediate: bool,
     ) -> PortResult<()> {
-        self.refresh_session_with_priority(
+        Box::pin(self.refresh_session_with_priority(
             session_id,
             pull_once,
             immediate,
             RefreshPriority::Foreground,
-        )
+        ))
         .await
     }
 
@@ -2872,6 +2869,21 @@ impl WorkspaceSessionCoordinator {
         if let Some(st) = store.sessions.get_mut(session_id) {
             st.rpc_delivered_turns.insert(turn_id.clone());
             st.uncertain_inputs.remove(&turn_id);
+        }
+    }
+
+    pub(crate) fn is_uncertain_input(&self, session_id: &SessionId, input_id: &str) -> bool {
+        self.store
+            .lock()
+            .sessions
+            .get(session_id)
+            .is_some_and(|st| st.uncertain_inputs.contains(input_id))
+    }
+
+    pub(crate) fn mark_uncertain_input(&self, session_id: &SessionId, input_id: String) {
+        let mut store = self.store.lock();
+        if let Some(st) = store.sessions.get_mut(session_id) {
+            st.uncertain_inputs.insert(input_id);
         }
     }
 

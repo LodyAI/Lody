@@ -1,3 +1,4 @@
+import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
 import {
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
@@ -592,6 +593,33 @@ function extractWorkspaceIdArg(arg: unknown): string | undefined {
  * Electron Main IPC fallback so unknown `ClientCommandDto` domains or missing
  * required fields are never emitted.
  */
+const DESKTOP_PLATFORM_OS_LABELS: Readonly<Record<string, string>> = {
+  darwin: 'macOS',
+  win32: 'Windows',
+  linux: 'Linux'
+}
+
+function defaultDesktopDeviceLabel(): string | undefined {
+  const platform =
+    typeof window !== 'undefined'
+      ? (
+          window as {
+            __LODY_PLATFORM__?: {
+              machineName?: string
+              os?: string
+              osVersion?: string
+            }
+          }
+        ).__LODY_PLATFORM__
+      : undefined
+  if (!platform) return undefined
+  return formatE2eeDeviceLabel({
+    name: platform.machineName,
+    os: platform.os ? (DESKTOP_PLATFORM_OS_LABELS[platform.os] ?? platform.os) : undefined,
+    osVersion: platform.osVersion
+  })
+}
+
 export function createAppServerIpcRouter(options: {
   readonly docBridge: AppServerDocBridgeAdapter
   readonly fallbackIpc: RendererIpcFallback
@@ -1052,11 +1080,17 @@ export function createAppServerIpcRouter(options: {
       if (channel === 'e2ee.requestAccountPairing') {
         const input = (args[0] ?? {}) as Record<string, unknown>
         const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
+        const explicitName =
+          typeof input.deviceName === 'string' && input.deviceName.trim().length > 0
+            ? input.deviceName
+            : undefined
+        const deviceName = explicitName ?? defaultDesktopDeviceLabel()
         return await executeE2ee(
           'desktop_request_account_pairing',
           E2EE_ACCOUNT_WORKSPACE_SENTINEL,
           {
             ...input,
+            ...(deviceName ? { deviceName } : {}),
             ...hints
           }
         )

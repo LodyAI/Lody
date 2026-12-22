@@ -180,39 +180,49 @@ or `apps/mobile/android/runtime/package-lock.json`) rather than the root pnpm wo
 or Capacitor web bundle. Android caches Gradle using `apps/mobile/android/**/*.gradle*`,
 `apps/mobile/android/gradle/libs.versions.toml`, and `apps/mobile/android/gradle/wrapper/gradle-wrapper.properties`.
 
-Native Nightly iOS starts dependency installation/archive/export after common
-validation and Nightly version reservation, concurrently with SEA. Native Stable
-iOS waits for `verify-daemon-installation` via job `needs` before starting its
-`xcode-27` job so it does not compete with Electron and SEA macOS builds for
-macOS runner slots. Immediately before uploading, `wait-release-gate.mjs` verifies
-(and on Nightly waits up to 60 minutes for) the current run's exact-source
-`verify-daemon-installation` job to succeed, failing fast if an upstream gate
-fails. Failure, cancellation, skip, ambiguous/wrong-source evidence or timeout
-prevents upload. Manual iOS checks the exact version's public installer at that
-same upload boundary. Keep the existing iOS lock across build and upload so
-concurrent builds cannot reuse an unresolved App Store train/build number. Stable
-recovery rechecks App Store admission after the wait, immediately before upload.
+Native Nightly iOS waits for `verify-daemon-installation` and `build-macos`
+(proceeding even if `build-macos` fails) so it does not compete with SEA, Rust
+daemon, or desktop macOS builds for macOS runner slots. Native Stable iOS waits
+for `verify-daemon-installation` and `build-electron` (proceeding even if
+`build-electron` is skipped or fails) for the same reason. Immediately before
+uploading, `wait-release-gate.mjs` verifies (and on Nightly waits up to 60
+minutes for) the current run's exact-source `verify-daemon-installation` job to
+succeed, failing fast if an upstream gate fails. Failure, cancellation, skip,
+ambiguous/wrong-source evidence or timeout prevents upload. Manual iOS checks
+the exact version's public installer at that same upload boundary. Keep the
+existing iOS lock across build and upload so concurrent builds cannot reuse an
+unresolved App Store train/build number. Stable recovery rechecks App Store
+admission after the wait, immediately before upload.
 
 Nightly's `compile-desktop` job runs after version reservation and compiles
-Electron `out/` and CLI `dist/` once on Linux x64. The desktop matrix waits for
-this job. Linux x64 and the split `mac-arm64` and `mac-x64` runners verify and
-restore its immutable same-run archive, install only the `{./apps/electron}...`
-and `{./apps/cli}...` dependency closure with `LODY_SKIP_ELECTRON_POSTINSTALL=1`,
-then stage the CLI native packages with `sync:cli` on the target runner.
-Windows and Linux arm64 compile on their own runners. Both `build` and
-`build-electron` packaging jobs set `LODY_SKIP_ELECTRON_POSTINSTALL=1` and pass
-`LODY_PASSKEY_ARCHES` matching their target architecture so unused Electron
-binaries and universal Passkey addons are not built twice; Nightly macOS jobs run
-`package:nightly:mac:arm64` / `package:nightly:mac:x64`, generate `lzfse`
-Sparkle deltas in parallel with `format: ULFO` DMGs, upload uncompressed CI
-artifacts (`compression-level: 0`), and `nightly-release.mjs publish` merges the
-verified split `nightly-mac.yml` manifests before committing feeds.
+Electron `out/` and CLI `dist/` once on Linux x64. Windows and Linux desktop
+builds (`build`) start immediately after `compile-desktop`; macOS desktop builds
+(`build-macos`) are staggered after `publish-daemon-rs` (which itself waits for
+`publish-daemon`) so at most two macOS jobs request hosted macOS runners at any
+time. Linux x64 and the split `mac-arm64` and `mac-x64` runners verify and
+restore `compile-desktop`'s immutable same-run archive, install only the
+`{./apps/electron}...` and `{./apps/cli}...` dependency closure with
+`LODY_SKIP_ELECTRON_POSTINSTALL=1`, then stage the CLI native packages with
+`sync:cli` on the target runner. Windows and Linux arm64 compile on their own
+runners. Both `build`/`build-macos` and `build-electron` packaging jobs set
+`LODY_SKIP_ELECTRON_POSTINSTALL=1` and pass `LODY_PASSKEY_ARCHES` matching their
+target architecture so unused Electron binaries and universal Passkey addons are
+not built twice; Nightly macOS jobs run `package:nightly:mac:arm64` /
+`package:nightly:mac:x64`, generate `lzfse` Sparkle deltas in parallel with
+`format: ULFO` DMGs, upload uncompressed CI artifacts (`compression-level: 0`),
+and `nightly-release.mjs publish` merges the verified split `nightly-mac.yml`
+manifests before committing feeds.
 
-Nightly macOS and Linux desktop jobs also build and stage `lody-app-server`
+Nightly macOS and Linux desktop jobs also package `lody-app-server`
 (`--features connected`, stripped) with `apps/electron/scripts/app-server-packaging.mjs`
 so the Lody Rust Engine switch works; `beforePack` copies it beside `lody`, and Stable,
-Next and Windows builds neither build nor package it. The build must never block a
-Nightly release: its steps continue on error, a platform whose build failed ships
+Next and Windows builds neither build nor package it. To avoid compiling `apps/cli-rs`
+twice on macOS, `publish-daemon-rs.yml` compiles and uploads the stripped
+`lody-app-server` artifact (`nightly-app-server-<run_id>-<platform>`) from its warm
+Cargo workspace (before signing secrets are in scope), and `build-macos` downloads and
+stages that artifact instead of running Cargo again, falling back to a local
+`continue-on-error` build only if the prebuilt artifact is absent. The build must never
+block a Nightly release: its steps continue on error, a platform whose build failed ships
 without the binary (the settings switch then stays hidden) and the run shows a
 `::warning::`; a candidate commit that predates the script is packaged without it the
 same way. The script stages the binary only after the build, glibc check and strip
@@ -285,10 +295,12 @@ All client workflows pin Node `22.23.4` for desktop/mobile native extension
 compatibility. Only `publish-daemon-sea.yml` pins Node `26.13.0` for SEA packaging.
 
 `publish-daemon-rs.yml` is the experimental Rust daemon publisher, nightly only. Nightly calls
-it with the same admitted SHA and version and uses the `cloud-nightly` environment and R2
-credentials of `publish-daemon-sea.yml`. No job depends on it and all its jobs set
-`continue-on-error`, so it can never block or fail a Nightly release. It has no manual
-dispatch, because the channel pointer only moves forward. See
+it after `publish-daemon` (to keep macOS runner concurrency bounded) with the same admitted SHA
+and version, using the `cloud-nightly` environment and R2 credentials of `publish-daemon-sea.yml`.
+All its jobs set `continue-on-error`, and `build-macos` proceeds even if it fails or skips, so
+it can never block or fail a Nightly release. It also builds and uploads the stripped
+`lody-app-server` artifact per platform for `build-macos` to reuse. It has no manual dispatch,
+because the channel pointer only moves forward. See
 [the Rust daemon notes](../apps/cli/SEA.md#experimental-rust-daemon).
 
 Create `cloud-staging` and `cloud-nightly` restricted to `main`, and

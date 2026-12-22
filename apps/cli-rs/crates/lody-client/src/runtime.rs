@@ -872,7 +872,14 @@ impl LodyClientRuntime {
                     match rpc.access_class(&normalized_params) {
                         RuntimeRpcAccessClass::E2eeControl => {}
                         RuntimeRpcAccessClass::WorkspaceWrite => {
-                            if !matches!(other, "sendTurn" | "manageMessageQueue" | "editSession") {
+                            if !matches!(
+                                other,
+                                "sendTurn"
+                                    | "manageMessageQueue"
+                                    | "editSession"
+                                    | "createSession"
+                                    | "createTab"
+                            ) {
                                 if let Some(ref ws) = effective_workspace {
                                     crate::rpc::roost_access::pregate_workspace_write(self, ws)
                                         .await?;
@@ -1073,6 +1080,28 @@ impl LodyClientRuntime {
         workspace_id: &WorkspaceId,
     ) -> Option<Arc<WorkspaceSessionCoordinator>> {
         self.session_sync.get_workspace(workspace_id)
+    }
+
+    /// Returns `true` only when `workspace_id` has completed attachment in this running online
+    /// runtime (`!read_only_offline`, `catalog_sync` attached, and `workspaces.get(ws).ns.is_some()`),
+    /// so local outbox probes never cold-open unattached/failed-attach namespaces or wake
+    /// `RepoEngine` background push loops.
+    pub(crate) fn is_workspace_attached_for_local_probe(&self, workspace_id: &WorkspaceId) -> bool {
+        if self.catalog_sync.get_workspace(workspace_id).is_none() {
+            return false;
+        }
+        let guard = self.state.lock();
+        match &*guard {
+            RuntimePhase::Running {
+                connectivity,
+                workspaces,
+                ..
+            } => {
+                !connectivity.is_offline()
+                    && workspaces.get(workspace_id).is_some_and(|w| w.ns.is_some())
+            }
+            RuntimePhase::Stopped => false,
+        }
     }
 
     pub(crate) fn ensure_started(&self) -> PortResult<()> {
@@ -2333,10 +2362,6 @@ mod tests {
                     "localProjects",
                     json!({ "workspaceId": "ws-1", "action": "add", "machineId": "m1", "path": "/a" }),
                 ),
-                (
-                    "createSession",
-                    json!({ "workspaceId": "ws-1", "title": "x" }),
-                ),
             ] {
                 let err = runtime
                     .runtime_call(Some(&WorkspaceId("ws-1".to_string())), method, params)
@@ -2345,6 +2370,20 @@ mod tests {
                 assert_eq!(err.kind, PortErrorKind::Forbidden);
                 assert_eq!(err.message, "workspace_read_only");
             }
+            let create_res = runtime
+                .runtime_call(
+                    Some(&WorkspaceId("ws-1".to_string())),
+                    "createSession",
+                    json!({
+                        "workspaceId": "ws-1",
+                        "machineId": "m1",
+                        "agentConfigId": "cfg1",
+                        "title": "x",
+                    }),
+                )
+                .await
+                .expect("ReadOnlyRole createSession must return structured Rejected");
+            assert_eq!(create_res, json!({ "state": "rejected" }));
         }
         drop(std::fs::remove_dir_all(&dir));
     }

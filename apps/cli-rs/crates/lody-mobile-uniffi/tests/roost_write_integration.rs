@@ -1244,10 +1244,9 @@ async fn send_turn_roost_direct_queue_and_guide_preserve_invariants() {
     .expect("decode guide");
     assert_eq!(
         guided,
-        SendTurnResult::Uploaded {
+        SendTurnResult::Accepted {
             id: "u-guide-3".to_string(),
-            reason: None,
-            awaiting_guide: Some(true),
+            rpc_accepted: Some(true),
         }
     );
 
@@ -2368,22 +2367,31 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     );
 
     let new_sid_403 = SessionId("77777777-7777-4777-8777-777777777702".to_string());
-    let create_403_err = runtime_403
-        .runtime_call(
-            Some(&ws_403),
-            "createSession",
-            json!({
-                "sessionId": new_sid_403.0,
-                "machineId": "m-1",
-                "agentConfigId": "cfg-1",
-                "preferRoost": true,
-                "prompt": "blocked initial prompt",
-                "turnId": "t-create-403",
-            }),
-        )
-        .await
-        .expect_err("createSession initial turn 403 must abort before publishing :meta");
-    assert_eq!(create_403_err.kind, PortErrorKind::Forbidden);
+    let create_403: CreateSessionResult = serde_json::from_value(
+        runtime_403
+            .runtime_call(
+                Some(&ws_403),
+                "createSession",
+                json!({
+                    "sessionId": new_sid_403.0,
+                    "machineId": "m-1",
+                    "agentConfigId": "cfg-1",
+                    "preferRoost": true,
+                    "prompt": "blocked initial prompt",
+                    "turnId": "t-create-403",
+                }),
+            )
+            .await
+            .expect("createSession initial turn 403 must return Unknown without publishing :meta"),
+    )
+    .expect("decode create 403");
+    assert!(
+        matches!(
+            &create_403,
+            CreateSessionResult::Unknown { session: Some(s) } if s.id == new_sid_403.0
+        ),
+        "post-seal createSession 403 must return Unknown with session, got {create_403:?}"
+    );
     assert!(
         load_session_meta_fields(&ns_403, &new_sid_403)
             .await
@@ -2441,9 +2449,9 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     assert!(
         matches!(
             &send_503,
-            SendTurnResult::Uploaded { id, awaiting_guide: None, .. } if id == "u-503-1"
+            SendTurnResult::Unknown { id, .. } if id == "u-503-1"
         ),
-        "transient 503 must return Uploaded (outbox durable), got {send_503:?}"
+        "transient 503 must return Unknown (outbox durable, REQ-WRITE-08), got {send_503:?}"
     );
     let meta_503 = load_session_meta_fields(&ns_503, &sid_503)
         .await
@@ -2451,22 +2459,31 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     assert!(!meta_503.contains_key("latestUserMsgId"));
 
     let new_sid_503 = SessionId("77777777-7777-4777-8777-777777777704".to_string());
-    let create_503_err = runtime_503
-        .runtime_call(
-            Some(&ws_503),
-            "createSession",
-            json!({
-                "sessionId": new_sid_503.0,
-                "machineId": "m-1",
-                "agentConfigId": "cfg-1",
-                "preferRoost": true,
-                "prompt": "offline initial prompt",
-                "turnId": "t-create-503",
-            }),
-        )
-        .await
-        .expect_err("createSession initial turn 503 must abort before publishing :meta");
-    assert_eq!(create_503_err.kind, PortErrorKind::Unavailable);
+    let create_503: CreateSessionResult = serde_json::from_value(
+        runtime_503
+            .runtime_call(
+                Some(&ws_503),
+                "createSession",
+                json!({
+                    "sessionId": new_sid_503.0,
+                    "machineId": "m-1",
+                    "agentConfigId": "cfg-1",
+                    "preferRoost": true,
+                    "prompt": "offline initial prompt",
+                    "turnId": "t-create-503",
+                }),
+            )
+            .await
+            .expect("createSession initial turn 503 must return Unknown without publishing :meta"),
+    )
+    .expect("decode create 503");
+    assert!(
+        matches!(
+            &create_503,
+            CreateSessionResult::Unknown { session: Some(s) } if s.id == new_sid_503.0
+        ),
+        "post-seal createSession 503 must return Unknown with session, got {create_503:?}"
+    );
     assert!(
         load_session_meta_fields(&ns_503, &new_sid_503)
             .await
