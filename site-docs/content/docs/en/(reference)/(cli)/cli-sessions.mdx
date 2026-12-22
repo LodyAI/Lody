@@ -13,9 +13,9 @@ Commands that run an agent locally (`create`, `chat`, `cancel`, `inbox deliver`)
 
 | Subcommand | Purpose | Local Daemon Required |
 | --- | --- | --- |
-| `lody session create` | Start a new session on a GitHub repo or local project | Yes |
-| `lody session chat` | Send a follow-up turn (`queue` or `--steer`) | Yes |
-| `lody session cancel` | Cancel the currently running turn | Yes |
+| `lody session create` | Start a new session on a GitHub repo or local project | Only when it runs on this machine |
+| `lody session chat` | Send a follow-up turn (`queue` or `--steer`) | Only when it runs on this machine |
+| `lody session cancel` | Cancel the currently running turn | Only when it runs on this machine |
 | `lody session list` | List and filter workspace sessions | No |
 | `lody session observe` | Print a snapshot or stream live JSONL lifecycle events | No *(cloud login)* |
 | `lody session history` | Read visible user-facing transcript turns | No |
@@ -51,7 +51,7 @@ Key flags on `create` / `chat`:
 - `--mode <id>`, `--model <id>`, `--mcp-server-ids <json>` (`[]` disables all), repeatable `--env KEY=VALUE`.
 - Prompt input from positional text, `--prompt`, `--prompt-file <path|->`, or stdin.
 - Repeatable `--attach <path>`: reads local files before sending (up to **8 non-empty files**, **100 MiB each**; supported images within the image limit keep visual input).
-- On `chat`: `--delivery-mode <queue|steer>` (`--steer` is shorthand and cannot combine with `--wait`).
+- On `chat`: `--delivery-mode <queue|steer|interrupt>` (`--steer` is shorthand and cannot combine with `--wait`).
 - `--wait` and `--timeout <seconds>` wait for turn completion before exiting.
 
 ### Inspect, observe, and manage lifecycle

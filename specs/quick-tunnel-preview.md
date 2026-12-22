@@ -136,7 +136,7 @@ OAuth and browser compatibility are not guaranteed. The local viewer host is
 separate from the approved development target; target access remains loopback-only.
 No iOS simulator work is included.
 
-Implementation is in progress. Acceptance requires behavioral HTTP/WS tests,
+Acceptance requires behavioral HTTP/WS tests,
 deterministic idle/cancellation tests, actual iframe authentication on supported
 clients, Browser recovery tests, binary lifecycle checks, and separate real-network
 performance measurements. Passing proxy tests alone does not establish completion.

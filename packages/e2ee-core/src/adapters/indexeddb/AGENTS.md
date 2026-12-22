@@ -16,6 +16,8 @@ explains the public adapter boundary.
   transaction, and report success only after complete. Abort/quota never advance state.
 - Validate the entire suffix before rebase deletes covered rows. Unknown, missing,
   fractional or malformed records abort while retaining every original and metadata.
+  `rebuild` and the one-time feed layout upgrade instead drop the re-readable feed and
+  record cache without that check; pins, submissions and pairing originals stay.
 - Current installation and retired archive switch atomically, using the approved
   replacement plan and full old binding/revision. Ordinary CAS never changes identity
   or clears retired state. A null slot with residual state is corruption, not first use.

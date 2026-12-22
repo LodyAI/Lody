@@ -8,20 +8,21 @@ flat with one light above it: see [Material](#material).
 
 One rung per component. The rung fixes background and shadow together.
 
-| rung     | background            | shadow                     | examples                                                                          |
-| -------- | --------------------- | -------------------------- | --------------------------------------------------------------------------------- |
-| well     | `wellBackground`      | `shadow.inset`             | input, select, textarea, switch off, checkbox off, segmented track, selected item |
-| page     | `background`          | none                       | app ground                                                                        |
-| region   | `secondaryBackground` | none                       | sidebar, footer band, a block inside a card                                       |
-| card     | `elevatedBackground`  | `shadow.card`              | card, panel, composer, alert                                                      |
-| floating | `raisedBackground`    | `shadow.popover`           | menu, popover, select list, toast, tooltip                                        |
-| modal    | `elevatedBackground`  | `shadow.large` + `overlay` | dialog, alert dialog, drawer                                                      |
+| rung     | background            | shadow                                            | examples                                                                          |
+| -------- | --------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------- |
+| well     | `wellBackground`      | `field.well` on a field, `shadow.inset` elsewhere | input, select, textarea, switch off, checkbox off, segmented track, selected item |
+| page     | `background`          | none                                              | app ground                                                                        |
+| region   | `secondaryBackground` | none                                              | sidebar, footer band, a block inside a card                                       |
+| card     | `elevatedBackground`  | `shadow.card`                                     | card, panel, composer, alert                                                      |
+| floating | `raisedBackground`    | `shadow.popover`                                  | menu, popover, select list, toast, tooltip                                        |
+| modal    | `elevatedBackground`  | `shadow.large` + `overlay`                        | dialog, alert dialog, drawer                                                      |
 
 ## Edges
 
 - `separator`: next row. Dividers between list and table rows only. Never
   around a surface, never under a header.
-- well: you can put something here. `wellBackground` + `shadow.inset`.
+- well: you can put something here. `wellBackground`, with
+  `field.well` on a field and `shadow.inset` on a pressed toggle or a progress track.
 - raised: you can press this. `raisedBackground` + `shadow.raised` +
   `sheen.raised`. Primary and destructive buttons are raised with
   `shadow.inkEdge` and `sheen.ink`: a top highlight and a contact shadow.
@@ -531,8 +532,7 @@ the version that teaches people to ignore it.
 A bar that reports an outcome rather than progress takes that outcome's tone,
 and one that measures something rather than progressing through it — a quota, a
 share of storage — takes `neutral` and gives the accent back. Ink is never the
-answer here: ink is for a value that is stored, and a bar in motion is the
-opposite.
+answer here: ink fills the primary button, and a bar is not pressed.
 
 A skeleton breathes rather than sweeping, because a page of sweeping blocks is a
 page of movement, and it stops where a person has asked for less of it — it
@@ -730,7 +730,7 @@ Five tones: the four a message reports, and `running`, which `Progress` adds for
 the same reason — a machine being reached is live state, which is what `accent`
 is for. There is no hover, no focus ring and no pressed state. A chip that
 answered a pointer would be a Button, and the deleted implementation's filled
-`default` variant — ink, which the rules give a stored value — invited exactly
+`default` variant — ink, which the rules give the primary button — invited exactly
 that press.
 
 ### Separator
@@ -832,10 +832,10 @@ of the light, and it takes four rules. The owner's rulings behind them are in th
   spread keeps it under the object instead of haloing round it. Dark palettes
   draw the hairline in light (`white` at 6–10%) and keep the inset top highlight,
   because a dark shadow does not read on a near-black page.
-- **A field is a shallow recess.** `shadow.inset` is a short shadow inside the
-  top edge, one inner hairline and a lit lower lip, over a fill just under the
-  surface. Depth comes from the light, not from a gray fill: a mid-gray well on a
-  white card read as a hole.
+- **A field is a shallow recess.** `field.well` is one flat inner hairline over a
+  fill just under the surface, with no inner shadow or lit lip. The other wells
+  take `shadow.inset`, a short shadow inside the top edge, one inner hairline and a
+  lit lower lip. The step stays small: a mid-gray well on a white card read as a hole.
 - **Light falls off down a raised face.** `sheen.raised` and `sheen.ink` are that
   fall-off as a `background-image` over the fill, a few percent at most, so a
   hover that changes the fill keeps it. A press drops it: a thing pressed flush

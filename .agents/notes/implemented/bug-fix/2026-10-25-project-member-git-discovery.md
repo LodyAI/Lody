@@ -15,7 +15,7 @@ messages only with exit 128; other command failures continue to propagate.
 
 ## Decision and evidence
 
-The [non-Git member contract](../../proposed/architecture/2026-10-16-multi-repo-projects.md#revision-non-git-members-and-multiple-roots)
+The [non-Git member contract](../architecture/2026-10-16-multi-repo-projects.md#revision-non-git-members-and-multiple-roots)
 requires a successful non-Git probe for an existing ordinary directory. Git emits
 `not a git repository (or any parent up to mount point ...)` when discovery stops
 at a mount boundary. The adapter previously recognized only

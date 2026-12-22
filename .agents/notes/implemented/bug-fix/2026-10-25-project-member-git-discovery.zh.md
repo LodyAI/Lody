@@ -14,7 +14,7 @@ Project 成员探测识别了 Git 遍历完父目录的报错，却拒绝了文�
 
 ## 决策与证据
 
-[非 Git 成员契约](../../proposed/architecture/2026-10-16-multi-repo-projects.md#revision-non-git-members-and-multiple-roots)
+[非 Git 成员契约](../architecture/2026-10-16-multi-repo-projects.md#revision-non-git-members-and-multiple-roots)
 要求已存在的普通目录可成功返回非 Git 探测结果。Git 在挂载边界停止查找时返回
 `not a git repository (or any parent up to mount point ...)`，原适配器只识别
 `not a git repository (or any of the parent directories)`。

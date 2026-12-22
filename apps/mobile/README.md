@@ -38,20 +38,18 @@ switch appears directly below it; both clients then use Roost for new
 conversations when the selected machine supports it. Existing conversations retain
 their history backend.
 
-Workspace lists retain encrypted workspaces with a lock. Native clients currently
-require Lody Desktop to open them. Each backend's local encryption pins survive
-logout and restart and reject plaintext downgrades. New workspaces remain blocked
-until `e2eeWorkspaces:describe` confirms plaintext or explicitly admits an ordinary
-legacy workspace. A failed mode query shows a retry button; retry preserves login
+iOS opens encrypted workspaces once this device is admitted. Android opens them only
+with the Rust runtime switch that Developer Mode adds; otherwise they stay listed with
+a lock. Each backend's local encryption pins survive logout and restart and reject
+plaintext downgrades. New workspaces remain blocked until `e2eeWorkspaces:describe`
+confirms plaintext or explicitly admits an ordinary legacy workspace. A failed mode query shows a retry button; retry preserves login
 and the selected workspace. Mode queries share a six-second budget with at most
 four requests in flight and skip pinned encrypted workspaces. Plaintext cache
 writes are optional and cannot revoke successful online admission. Native creation,
-Outbox writes, Share export and attachment uploads all check plaintext admission.
+Outbox writes, Share export and attachment uploads all check the workspace mode.
 
-The clients are under active development. This source import does not establish
-an App Store, Play Store, or TestFlight release for this repository. The mobile
-clients currently use Lody Cloud; they are not a mobile frontend for the OSS
-desktop’s local-only composition.
+The clients are under active development. They currently use Lody Cloud; they are not a
+mobile frontend for the OSS desktop’s local-only composition.
 
 ## Credits and origins
 
@@ -262,7 +260,3 @@ FlowDown, unixzii, MarkdownView, Litext, Loro, AXe, baguette, and other contribu
 Android’s Inter and JetBrains Mono notices accompany its bundled fonts. Lucide
 notices accompany the native icon assets; iOS retains its imported font notices
 as attribution history.
-
-The imported platform `AGENTS.md` files retain their existing detailed native
-contracts with explicit word-budget exceptions. Splitting those contracts is
-separate from this source migration so their ownership is not changed implicitly.

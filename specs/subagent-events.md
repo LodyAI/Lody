@@ -8,7 +8,7 @@ Translation: current
 When an agent delegates work, users should see the child's state and whatever
 execution details its provider actually exposes. A running task with no text
 feed must not look like a broken stream. This draft describes the target contract;
-Codex has passed user testing and the remaining builtin adapters are being integrated. It does not
+Codex has passed user testing and the other builtin adapters also implement it in source. It does not
 claim that every provider offers equivalent output.
 
 ## Responsibilities and transport
@@ -153,7 +153,7 @@ Host ownership is captured when the run is first bound to its initiating parent
 tool/turn, not whichever turn is current during a later flush. Unresolved ownership
 must remain pending/incomplete, not attach arbitrarily. A parent's prompt result
 does not finish its children. Preserve each provider's existing prompt-completion
-contract; this proposal does not create a background scheduler.
+contract; this contract does not create a background scheduler.
 
 Persist received task state and content through the existing SessionMirror /
 HistoryWriter owner. As in root tool history, discard ACP image blocks and embedded
@@ -205,7 +205,9 @@ persisted transcripts remain readable offline. Old histories are not rewritten.
 Claude, Grok, DSH, Kimi and Pi reuse this carrier after Codex validation. Per-run
 support reflects the observed native surface, not provider-wide parity. Kimi and Pi
 remain isolated managed runtimes; source integration is separate from publishing
-and pinning their checksummed artifacts. Existing run controls remain disabled.
+and pinning their checksummed artifacts. The task dialog can cancel a run when the
+agent advertises Core `subagents.cancel` (DSH does) or exposes the run as a native ACP
+v2 child session (Claude does); other agents offer no per-run cancellation.
 
 Review focus: accept the Core envelope versus native child-session transport;
 accept per-run transcripts inside one Lody session; accept truthful capability
@@ -225,7 +227,7 @@ does not add child permission, fork or dispatch controls.
 ## Evidence and validation limits
 
 Provider event inventory and rationale are in the
-[proposal note](../.agents/notes/proposed/architecture/2026-09-26-subagent-events.md).
+[decision note](../.agents/notes/implemented/architecture/2026-09-26-subagent-events.md).
 Codex synthetic tests cover routing, permissions, nested/reused runs, terminal
 races and persistence across turns, and the user has confirmed Codex works. Other
 providers require their own live verification after the source and runtime rollout.

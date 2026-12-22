@@ -98,4 +98,5 @@ owner 在 2026-12-10 选择了这个方案，没有选把名称和时间存在�
 `packages/components/src/lib/e2ee-device-notes.ts` 负责；机器自己的那一行由
 `apps/cli/src/lib/e2ee/machine-device-note.ts` 负责。相应测试覆盖优先级、重试、错误行和名称
 清洗。常见名称下，一行加密前约 130 到 150 字节，最多约 500 字节；100 台设备、两种行都有时，
-Flock 文件实测约 6 KB。每台设备一生最多写两行。
+Flock 文件实测约 6 KB。每台设备最多两行。上面的格式规则描述 TypeScript 客户端。
+Rust 客户端有自己的名称清理，128 的上限按码点计算。

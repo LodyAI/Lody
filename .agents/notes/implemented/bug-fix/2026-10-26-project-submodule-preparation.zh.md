@@ -18,7 +18,7 @@ Translation: current
 linked worktree 的 `canReferenceProjectRepository` 校验，以及未物化子模块的归档和恢复保证，
 继续适用于已配置的子模块 Member。
 
-所属设计见[项目组决定](../../proposed/architecture/2026-10-16-multi-repo-projects.zh.md)。本次检查的源码版本为 `274d74a724de7bfb42c6ff0685c52c0abce7d487`，也核对了已安装桌面版本使用相同的命令构造。本文不包含捕获的对话或机器记录。
+所属设计见[项目组决定](../architecture/2026-10-16-multi-repo-projects.zh.md)。本次检查的源码版本为 `274d74a724de7bfb42c6ff0685c52c0abce7d487`，也核对了已安装桌面版本使用相同的命令构造。本文不包含捕获的对话或机器记录。
 
 ### 部分克隆不是完整的对象参考库
 

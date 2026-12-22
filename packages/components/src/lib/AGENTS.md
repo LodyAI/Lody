@@ -4,7 +4,7 @@ Rules bind callers too. [Background](../../../../.agents/docs/components-package
 
 - Direct ordinary attachment uploads require trusted mode admission for the current account and workspace before sending source bytes; a provisional runtime is not that proof. Protected attachment failures never enable ordinary HTTP or plaintext local fallback.
 - Send/cancel/RPC await local commits, never Repo flush; interrupt follows turn write. Save `humanInputReceipts` before activation; RPC is redundant.
-- Encrypted sends refuse a host-verified machine withdrawal before any write. [Gate](../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md#sender-withdrawal-gate).
+- Encrypted sends refuse a host-verified machine withdrawal before any write. [Gate](../../../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md#sender-withdrawal-gate).
 - Retry immutable Roost input; absent receipts stay unknown. Direct browser Roost writes follow [conversation-view rules](conversation-view/AGENTS.md).
 - Remote Roost uses Streams exclusively. Refusal ends access and preserves encrypted replicas and pending writes.
 
@@ -64,7 +64,7 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 
 ## File Preview and Code Collab
 
-- [Ordinary Streams v3](../../../loro-streams-rpc/README.md#code-collab-v3-reads) requires authenticated machine ownership. Only confirmed initial absence permits fallback.
+- [Ordinary Streams v3](../../../loro-streams-rpc/README.md#code-collab-v3-reads-and-saves) requires authenticated machine ownership. Only confirmed initial absence permits fallback.
 
 - Electron negotiates local Browse and DiffList independently. Each v3 surface
   skips FI and watches. Only explicit incompatibility permits legacy fallback.

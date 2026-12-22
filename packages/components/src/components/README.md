@@ -138,17 +138,6 @@ Mobile workspace creation and deletion use the Vaul-backed
 slotted-child styles keep precedence. The sheet still owns validation, pending
 state and keyboard handling.
 
-In the Project (Workspace) view the Details group adds a third switch, `Hide
-Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default). On, a project
-is listed only while it has Session rows after per-conversation section placement and opener
-placement, and an emptied machine section is hidden unless it still holds a
-multi-repository project with conversations; off, every registered project under
-each machine stays listed. The
-selection lives in `selectVisibleLocalProjectSections`
-(`lib/project-group-placement.ts`). Multi-repository projects that run anywhere
-sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says.
-
 Status organize mode lists the same rows as Updated below the Pinned area, in the
 Focus, Later and Settled tiers of the [Status view Spec](../../../../specs/sidebar-status-view.md).
 The shared Status view in `packages/shared/src/status-view/` decides each row's tier,
@@ -271,8 +260,6 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   The root helper defaults to the page surface; the main workspace explicitly
   selects `surface: 'sidebar'`, choosing one background in the same StyleX
   composition. Settings and existing default callers keep the page surface.
-  Its retained `h-svh` hook also serves the old-browser fallback and Electron devbar;
-  it is not an unused utility.
   The persistent
   [`workspace inset browser suite`](../../tests/e2e/workspace-layout-insets.spec.ts)
   checks the real composer fixtures, local inset readers, natural keyboard-padding

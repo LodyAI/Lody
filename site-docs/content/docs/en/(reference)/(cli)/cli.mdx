@@ -119,7 +119,7 @@ lody logout                        # clear local credentials on this machine
 | --- | --- |
 | `lody daemon start` | Start the background daemon (`--auth`, `--machine-name`, `--skip-auth-check`) |
 | `lody daemon stop` | Gracefully drain and stop the running daemon |
-| `lody daemon status` | Show daemon PID, machine identity, version, and connection state |
+| `lody daemon status` | Show daemon PID, machine identity, and connection state |
 | `lody daemon logs` | Print recent daemon logs from `~/.lody/logs` (`-n, --lines <count>`, default `50`) |
 | `lody daemon restart` | Stop and restart the daemon reusing its saved start options |
 | `lody daemon install` | Install the standalone binary as the managed service entry (`--auth`, `--start`, `--autostart`, `--replace`, `--no-modify-path`) |
@@ -183,7 +183,6 @@ lody app reset-cache --cancel # cancel a pending reset before relaunching
 | `lody workspace members` | List workspace members (helpful for `lody today --member`) |
 | `lody workspace export --out <file>` | Export a re-importable workspace bundle (owners & admins; `--offline` supported) |
 | `lody workspace import <file>` | Merge a workspace bundle into a workspace (`--dry-run`, `--yes`) |
-| `lody workspace reset-identity` | Reset local workspace identity (`--reset-id <uuid>` for safe retries) |
 
 ```bash
 lody workspace list

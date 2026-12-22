@@ -7,7 +7,7 @@ Translation: current
 
 ## Abstract
 
-One document per one-time message adds document and registry retention to a session-local feature. Propose one durable Loro document per session, created on first use, with keyed message requests and execution receipts. A pinned machine accepts revisions and performs durable dispatch; the existing queue UI combines ordinary and scheduled sources. This replaces the storage choice in the [earlier proposal](../feature/2026-10-27-scheduled-messages.md), not general recurring Schedules. History compaction and physical deletion remain distinct from removing visible entries and require verified repository lifecycle support.
+One document per one-time message adds document and registry retention to a session-local feature. Propose one durable Loro document per session, created on first use, with keyed message requests and execution receipts. A pinned machine accepts revisions and performs durable dispatch; the existing queue UI combines ordinary and scheduled sources. This replaces the storage choice in the [shipped per-message design](../../implemented/feature/2026-10-27-scheduled-messages.md), not general recurring Schedules. History compaction and physical deletion remain distinct from removing visible entries and require verified repository lifecycle support.
 
 ## Model and ownership
 

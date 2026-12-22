@@ -119,7 +119,7 @@ lody logout                        # 清除本機登入憑證
 | --- | --- |
 | `lody daemon start` | 背景啟動守護處理程序（`--auth`、`--machine-name`、`--skip-auth-check`） |
 | `lody daemon stop` | 優雅停止執行中的守護處理程序 |
-| `lody daemon status` | 檢視守護處理程序 PID、機器身份、版本與連線狀態 |
+| `lody daemon status` | 檢視守護處理程序 PID、機器身份與連線狀態 |
 | `lody daemon logs` | 檢視 `~/.lody/logs` 下的最近日誌（`-n, --lines <數量>`，預設 `50`） |
 | `lody daemon restart` | 複用原有啟動參數重啟守護處理程序 |
 | `lody daemon install` | 將獨立執行檔安裝為受管服務入口（`--auth`、`--start`、`--autostart`、`--replace`、`--no-modify-path`） |
@@ -183,7 +183,6 @@ lody app reset-cache --cancel # 取消尚未生效的快取重設預約
 | `lody workspace members` | 列出工作區成員（搭配 `lody today --member` 使用） |
 | `lody workspace export --out <file>` | 匯出可重新匯入的完整工作區打包檔案（擁有者/管理員，支援 `--offline`） |
 | `lody workspace import <file>` | 將打包檔案合併匯入工作區（支援 `--dry-run` 與 `--yes`） |
-| `lody workspace reset-identity` | 重設本機工作區身份識別（重試時可複用 `--reset-id <uuid>`） |
 
 ```bash
 lody workspace list

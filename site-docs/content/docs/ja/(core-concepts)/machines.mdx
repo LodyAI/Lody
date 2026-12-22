@@ -107,11 +107,11 @@ loginctl enable-linger "$USER"
 | **Update when idle** | 実行中の会話がすべて完了するのを待ってから、安全にデーモンを更新・再起動します。 |
 | **Update now** | 即座に更新します（実行中のターンは中断されますが、完了後に各会話を再開できます）。 |
 | **インラインでの名前変更** | 詳細ヘッダーのマシン名をクリックして、`mac-studio` や `eu-build-01` のような分かりやすい名前を付けられます。 |
-| **Restore ID** | 再インストールしたデーモンを以前のオフラインマシン ID に再紐付けし、過去のセッションとの関連を維持します。オフライン環境では `lody machine restore-id <machineId>` でも実行可能です。 |
+| **Restore old machine identity** | 再インストールしたデーモンを以前のオフラインマシン ID に再紐付けし、過去のセッションとの関連を維持します。オフライン環境では `lody machine restore-id <machineId>` でも実行可能です。 |
 | **Revoke machine access** | マシンを**すべての**ワークスペースから即座にサインアウトします。再接続には新しいペアリングが必要です。 |
 | **Remove from workspace** | 該当マシン上のファイルを消去せずに、オフラインマシンの項目を現在のワークスペース一覧から削除します。 |
 
-<Callout type="info" title="Restore ID を使うタイミング">
+<Callout type="info" title="Restore old machine identity を使うタイミング">
   **Restore old machine identity**（または `lody machine restore-id <machineId>`）は、再インストールやローカルの `~/.lody` 状態の消失後に、古い ID で稼働しているマシンが他に存在しない場合にのみ使用してください。会話履歴との紐付けは復元されますが、削除済みのローカルファイルやプロバイダー設定は復元されません。
 </Callout>
 

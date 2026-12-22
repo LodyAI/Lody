@@ -119,7 +119,7 @@ lody logout                        # 清除本机登录凭据
 | --- | --- |
 | `lody daemon start` | 后台启动守护进程（`--auth`、`--machine-name`、`--skip-auth-check`） |
 | `lody daemon stop` | 优雅停止运行中的守护进程 |
-| `lody daemon status` | 查看守护进程 PID、机器身份、版本与连接状态 |
+| `lody daemon status` | 查看守护进程 PID、机器身份与连接状态 |
 | `lody daemon logs` | 查看 `~/.lody/logs` 下的最近日志（`-n, --lines <数量>`，默认 `50`） |
 | `lody daemon restart` | 复用原有启动参数重启守护进程 |
 | `lody daemon install` | 将独立可执行程序安装为受管服务入口（`--auth`、`--start`、`--autostart`、`--replace`、`--no-modify-path`） |
@@ -183,7 +183,6 @@ lody app reset-cache --cancel # 取消尚未生效的缓存重置预约
 | `lody workspace members` | 列出工作区成员（配合 `lody today --member` 使用） |
 | `lody workspace export --out <file>` | 导出可重新导入的完整工作区打包文件（所有者/管理员，支持 `--offline`） |
 | `lody workspace import <file>` | 将打包文件合并导入工作区（支持 `--dry-run` 与 `--yes`） |
-| `lody workspace reset-identity` | 重置本地工作区身份标识（重试时可复用 `--reset-id <uuid>`） |
 
 ```bash
 lody workspace list

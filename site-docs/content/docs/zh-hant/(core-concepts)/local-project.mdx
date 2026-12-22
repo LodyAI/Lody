@@ -1,6 +1,6 @@
 ---
 title: 本機專案
-description: 將本機或遠端伺服器上的任意目錄新增為 Lody 本機專案，享受離線可用、自動 Git 工作樹、同步 Codex / Claude Code 歷史與團隊共享。
+description: 將本機或遠端伺服器上的任意目錄新增為 Lody 本機專案，享受離線可用、可選的 Git 工作樹、同步 Codex / Claude Code 歷史與團隊共享。
 ---
 
 # 本機專案
@@ -53,7 +53,7 @@ lody app .
 
 ## 本機 Git 專案的工作樹
 
-本機 Git 專案同樣享有與 GitHub / GitLab 儲存庫一致的隔離[工作樹流程](/zh-hant/docs/worktrees)：每個工作階段按需自動建立獨立 Worktree，封存時自動回收，且絕不改動你原本的工作目錄和分支。
+本機 Git 專案支援與 GitHub / GitLab 儲存庫一致的隔離[工作樹流程](/zh-hant/docs/worktrees)，但工作階段預設直接在你的原資料夾中工作。在輸入框勾選 **Worktree** 後，工作階段才會使用獨立的工作樹；它會在封存時自動回收，不改動你原本的工作目錄和分支。同一專案要同時執行多個工作階段時，請務必開啟。
 
 建立工作樹前，Lody 會先向遠端拉取所選分支，並依以下規則決定起始提交：
 

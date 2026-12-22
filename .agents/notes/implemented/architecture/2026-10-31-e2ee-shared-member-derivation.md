@@ -142,4 +142,4 @@ discussion.
   revocation, the requester match, budget exhaustion, mixed refusals and pending evidence.
   `apps/cli/tests/session-execution-service-inbox.test.ts` runs real SQLite Inbox batches
   through the execution service. Real encrypted workspaces remain unverified.
-- Related: [Operation Inbox](2026-10-12-operation-inbox.md); [machine sharing](../../proposed/architecture/2026-10-28-e2ee-machine-sharing.md); [#2149](https://github.com/LodyAI/Lody/pull/2149).
+- Related: [Operation Inbox](2026-10-12-operation-inbox.md); [machine sharing](2026-10-28-e2ee-machine-sharing.md); [#2149](https://github.com/LodyAI/Lody/pull/2149).

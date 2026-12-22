@@ -15,7 +15,7 @@ Its [content boundary](../../specs/workspace-streams-content.md) keeps ordinary 
 and persistence intact while exposing protection and snapshot handling to future callers.
 The protected seam is not a product E2EE entry point or a persisted-mode resolver.
 The owning transport suite also composes merged P07 signature/AEAD and P08 current
-ledger replay through the published Repo 0.22.0 interfaces, using a synthetic
+ledger replay through the published Repo interfaces, using a synthetic
 native test signer. It checks v0 batches, compressed snapshots, safe error reasons
 and durable state/cursor retention. This [P10 preparation](../notes/implemented/testing/2026-10-11-e2ee-sdk-preparation.md)
 does not supply historical-author authorization, a production signer, host snapshot
@@ -377,7 +377,7 @@ leases. Native text copy can still retain their mounted UI without fabricating a
 history body. Local ordinary input displays truthful sending activity while its
 outcome is unresolved and error-free; actual presence and formal pre-start take
 priority. Startup/Stop derivation still requires the existing formal evidence. The
-[current send comparison](../notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md#current-lororoost-send-comparison-2026-10-15)
+[current send comparison](../notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md#current-lororoost-send-comparison-2026-10-15)
 records the original integration gap, controlled ordering probes and repair limits.
 
 The metadata circle is separate from the loading spinner beside the bubble.
@@ -426,7 +426,7 @@ execution delivery follows only its owner receipt. The projection stays until
 the authoritative view contains the same ID. Control queues keep the Loro writer
 and wait behind earlier input under the same lease. Unprepared attachments remain
 in the existing memory queue. Cache recovery preserves saved input; full reset
-may delete it. See the [owning decision](../notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md).
+may delete it. See the [owning decision](../notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md).
 
 An unresolved input holds every later input of its conversation, in every window,
 because they share storage and the session lease. The client log records this
@@ -580,7 +580,7 @@ identity, detaches the channel abort signal from `/ds/ws` probes, and pre-warms 
 `online`) when WS and dispatch are enabled.
 Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
 receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
-and `@loro-dev/streams-client` 0.17.1 packages implement URL override, Repo
+and `@loro-dev/streams-client` 0.17.2 packages implement URL override, Repo
 forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
 liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
 WS default off. Physical connection reuse is not proven by HTTP compatibility

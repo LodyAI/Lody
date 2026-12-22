@@ -16,9 +16,9 @@ Translation: current
 
 本次收窄[按命令选择 GitHub 凭据](../architecture/2026-09-26-github-command-credentials.zh.md)的适用范围，
 不改变其目标仓库选择。以 `project.kind` 为准，而不是是否有 GitHub 元数据或 `useWorktree`。
-`SessionManager.prepareGitHubRepoSessionConfig` 提前返回，同时覆盖冷启动和预准备启动。
+`SessionManager.prepareGitHubRepoSessionConfig` 提前返回，覆盖会话启动。
 现有本地宿主 worktree 路径已经跳过 broker 认证。
-`GitCredentialBroker.refreshSessionContext` 只轮换已注册上下文。
+`GitCredentialBroker.acquireContext` 的租约只属于托管运行时。
 因此保留原生 token 环境变量、helper 配置、SSH 和 shell 设置，不再让本地命令经过托管偏好与降级检查。
 
 现有 session-manager 测试集新增两种本地项目模式，覆盖 GitHub 元数据、原生环境保留，

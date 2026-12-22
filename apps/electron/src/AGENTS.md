@@ -14,9 +14,8 @@ native-dependency, and OSS-composition rules stay in `apps/electron/AGENTS.md`.
   Nightly reserves the CLI Host before application import and passes that identity
   to `CliService`; Worker stop/restart and control-only mode must not release it.
   Stable/local keep their existing external-runtime policy.
-- Put domain services in `src/main/services/*`, IPC handlers and input validation in
-  `src/main/ipc/*`, and local-project worker/storage code in
-  `src/main/local-project/*`.
+- Put domain services in `src/main/services/*`, and IPC handlers and input validation in
+  `src/main/ipc/*`.
 - Exported helpers in `src/main/services/e2ee-recovery-vault.mts` are also consumed across repository boundaries by external test harnesses; retain backward-compatible parameter overloads until external callers migrate.
 - Main starts, awaits and signals processes only through `@lody/shared/node/process`
   (never `child_process` or `kill`); `check:cli-process-boundary` enforces it.

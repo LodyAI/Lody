@@ -55,9 +55,6 @@ and refuses the append when building or storing it fails. Snapshot routes serve 
 the committed checkpoint carries, refuse recovery devices, and give a revoked bound device only
 checkpoints strictly before its invalidating record.
 
-Snapshot cache rows contain bytes, never independent qualification. Every read
-reverifies v1 with caller-pinned peer/role/position; no SQL-selected endorser or latest.
-
 Synthetic protection is a Lab-only known-key boundary, never native custody or
 production wrapping. Restricted A local restore reads installed protected originals;
 it must not silently reopen a historical envelope or relax new sender eligibility.
@@ -79,7 +76,8 @@ Native phase scheduling uses the Effect PhaseParent context only. Register each 
 
 Key rounds are finite pages, with separate caller-supplied hints for each queue.
 Session/IPC results are returned intact; repair IDs and targeted rejection are
-caller choices. Acknowledge each consumed result explicitly, never automatically
+caller choices, except the `retired:<digest>` repair a round queues for a retired
+envelope. Acknowledge each consumed result explicitly, never automatically
 or by deleting original task/report/ciphertext rows.
 
 Current host composition refreshes actual signed control before authorization. A

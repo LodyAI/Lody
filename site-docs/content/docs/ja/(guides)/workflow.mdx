@@ -26,7 +26,7 @@ Lody は**並列・レビュー可能・再現可能なエージェント作業*
 
 ### 2. Worktree で並列実行、または `@role` で Agent Team に委譲する
 
-ホームコンポーザーやクイックセッション（`Cmd/Ctrl+Shift+N`）から独立したタスクを同時に起動します。各 Git セッションは固有の隔離 [Worktree](/ja/docs/worktrees) とブランチを持つため、エージェント同士がファイルを上書きしません。
+ホームコンポーザーから独立したタスクを同時に起動します。GitHub と GitLab の各セッションは固有の隔離 [Worktree](/ja/docs/worktrees) とブランチを持つため、エージェント同士がファイルを上書きしません。ローカルプロジェクトは既定で元のフォルダーを使うため、並列実行する前にコンポーザーで **Worktree** を選択してください。
 
 - **主要な Git ホストとローカルに対応：** [GitHub](/ja/docs/github)、[GitLab](/ja/docs/gitlab)、[ローカルプロジェクト](/ja/docs/local-project) のすべてで動作します。
 - **プロバイダーを自由に組み合わせ：** 設計リファクタは Claude Code、単体テストは Codex、UI 調整は Antigravity、ドキュメントは Kimi Code というように同一ワークスペースで並列実行できます。

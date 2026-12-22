@@ -4,7 +4,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 
 ## Styling
 
-- StyleX, not Tailwind; tokens/rules: `../../style/` and its `MIGRATION.md`.
+- StyleX, not Tailwind; tokens/rules: `../../style/README.md`.
 
 ## Sidebar and session rows
 

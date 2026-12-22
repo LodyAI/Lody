@@ -14,7 +14,7 @@ deadline and removes the cursor entirely. Stop no longer rejects authorized
 condition evaluation or reads: a matched continuation remains blocked at admission
 until explicit restoration, and Cancel revokes it. This preserves the existing
 Wait and receipt states while correcting the implementation of the
-[coordinator contract](../../proposed/architecture/2026-10-25-session-automation-coordinator.md).
+[coordinator contract](../architecture/2026-10-25-session-automation-coordinator.md).
 
 ## Decisions and ownership
 
@@ -65,5 +65,5 @@ verification and full packaging remain unverified.
 Current behavior and module navigation belong in the
 [Automations guide](../../../../apps/cli/src/automations/README.md). This correction
 also connects the explicit restoration action described by the
-[continuation UI proposal](../../proposed/feature/2026-10-27-session-continuation-note-ui.md)
+[continuation UI proposal](../feature/2026-10-27-session-continuation-note-ui.md)
 without approving that broader proposal.

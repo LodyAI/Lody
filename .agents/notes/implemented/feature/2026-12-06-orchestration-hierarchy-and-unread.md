@@ -88,7 +88,7 @@ remain deferred.
     (`turnNotificationAudience`) stays strictly author-derived while
     `resolveEffectiveTurnAudience` elevates `_lodyStandaloneCreate` for alerting;
     standalone create Operations persist terminal `items_json` in
-    `OperationStore.finish` and settle `operation_progress` cards at `'created'`.
+    `LodyOperationStore.finish` and settle `operation_progress` cards at `'created'`.
   - Humans adjust parent links from sidebar row `⋯`/context menus,
     `SessionHeaderMenu`, mobile WebView menus, and `SessionRelationsChip` via
     the workspace-singleton `<ParentConversationPickerHost />`

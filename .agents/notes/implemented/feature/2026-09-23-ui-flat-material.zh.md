@@ -87,12 +87,10 @@ token 组，在凸起面上叠一层只有几个百分点的光线衰减，按�
   不会出现的灰卡片。评判设置页必须放在这个作用域里，
   `Design System/Settings Material Study` 就是用四个真实界面这样做的。
 
-实样改的是设置页共享的容器，而不是逐页修改，这样所有用到它们的页面会一起变化
-（16 个文件用 `CompactSection`，5 个用 `SETTINGS_ROW_CARD_CLASS`）：
+实样改的是设置页共享的容器，而不是逐页修改，这样所有用到它们的页面会一起变化：
 
-- `CompactSection` 和 `SETTINGS_ROW_CARD_CLASS` 改为无边框的 14px 卡片，边缘就是
-  `shadow.card`。因为这一层不编译 StyleX，所以用 Tailwind 重写了一遍数值，在
-  `@lody/ui` 出分组列表基元替代它们之前，两边必须保持一致。分组标题放到卡片上方，
+- `CompactSection` 使用无边框的 `settingsSurface.card`（`settings/surface.ts`），填充、边缘和
+  圆角来自 `settings/material.stylex.ts`。分组标题放到卡片上方，
   行与行之间只用分隔线，危险区用一圈破坏色发丝环标出。
 - `form-primitives` 的 `Section` 不再画框。一个表单就是一个表面，分组靠留白隔开。
   Role 表单里的两条说明行改用 region 填充，不再描边。

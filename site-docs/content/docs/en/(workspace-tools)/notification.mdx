@@ -1,6 +1,6 @@
 ---
 title: Notifications
-description: Configure Lody desktop, browser, and mobile push notifications for completed turns, approvals, questions, and errors — plus automatic phone notification pausing while you work at your computer.
+description: Configure Lody desktop, browser, and mobile push notifications for completed turns, approvals, questions, and errors — plus automatic phone notification pausing while Lody is open on your computer.
 ---
 
 # Notifications
@@ -14,7 +14,7 @@ Lody notifies you across desktop, browser, and mobile when a coding agent finish
 On both the **Desktop App** and **Desktop Browser**, open **Settings → Preferences → Conversations**:
 
 - **Enable notifications:** Turn on desktop or browser alerts for session updates.
-- **Pause phone notifications while using this computer:** When enabled on desktop, Lody suppresses finished-task push notifications on your phone while the Lody desktop app is focused — while **still alerting your phone for approval requests and questions** that block the agent.
+- **Pause phone notifications while Lody is open on this computer:** When enabled on desktop, Lody sends no push notifications to your phone while the Lody desktop app is open — including approval requests and questions. They resume when the computer sleeps or locks, or when you quit Lody.
 
 On the **Mobile App**, [install Lody on iOS or Android](/docs/mobile) and enable push notifications in **Settings → Preferences**.
 
@@ -22,9 +22,9 @@ On the **Mobile App**, [install Lody on iOS or Android](/docs/mobile) and enable
 
 | Event | Desktop focused | Desktop unfocused | Mobile push |
 | --- | --- | --- | --- |
-| **Turn finished** | Quiet (visible in window) | Desktop / browser notification | Push alert (paused if **Pause phone notifications while using this computer** is on and desktop is focused) |
-| **Approval needed** | In-app approval prompt | Desktop / browser notification | Push alert (not suppressed by desktop focus) |
-| **Agent question** | In-app question prompt | Desktop / browser notification | Push alert (not suppressed by desktop focus) |
+| **Turn finished** | Quiet (visible in window) | Desktop / browser notification | Push alert |
+| **Approval needed** | In-app approval prompt | Desktop / browser notification | Push alert |
+| **Agent question** | In-app question prompt | Desktop / browser notification | Push alert |
 | **Failure / error** | In-app error notice | Desktop / browser notification | Push alert |
 
 ## Platform permission setup

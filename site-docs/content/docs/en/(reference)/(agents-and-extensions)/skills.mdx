@@ -23,7 +23,7 @@ To teach an external agent or bot (such as Grok Bot, Muse, Claude Code, or Codex
 Local projects scan gitignored skill directories present on disk automatically. For GitHub repositories using `skills-lock.json`, locked external skills are not materialized in the git tree, so they stay excluded from `$` mentions until installed during [Worktree setup](/docs/worktrees):
 
 ```bash
-# Example Worktree setup script (Settings → Projects → [repo] → Setup script)
+# Example Worktree setup script (Settings → Projects → [repo] → Worktree setup)
 npx -y skills install --frozen-lockfile
 ```
 </Callout>

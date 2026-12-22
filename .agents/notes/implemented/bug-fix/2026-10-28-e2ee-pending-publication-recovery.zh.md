@@ -14,7 +14,7 @@ PR: https://github.com/LodyAI/Lody/pull/1987
 
 Publisher 先持久化 candidate、暂存完整信封组并精确读回，再创建 submission 日志项。恢复先比较日志原件与已校验 candidate 的记录字节；匹配后直接恢复 LedgerSubmission，不重复暂存 I/O。日志只是执行顺序的凭据，不是账本权限。成功与确认前仍要求真实账本绑定和已安装密钥验证；未知 CAS 保留原件，不能据此重新签名。
 
-没有匹配 submission 的 candidate，在首次 CAS 前仍须暂存／读回。独立撤销按既有[手动管理决定](../../proposed/architecture/2026-10-27-e2ee-manual-key-management.zh.md)可绕过这种仅本地 candidate。Core publisher 继续负责恢复，沿用宿主已有的 scope 接纳与 drain，不新增后台所有者或重试循环。成员移除调用方可直接复用，无须另造 signer 或日志。
+没有匹配 submission 的 candidate，在首次 CAS 前仍须暂存／读回。独立撤销按既有[手动管理决定](../architecture/2026-10-27-e2ee-manual-key-management.zh.md)可绕过这种仅本地 candidate。Core publisher 继续负责恢复，沿用宿主已有的 scope 接纳与 drain，不新增后台所有者或重试循环。成员移除调用方可直接复用，无须另造 signer 或日志。
 
 ## 证据与限制
 
