@@ -50,9 +50,9 @@ use crate::e2ee_runtime::{ROOST_WRITER_SEED, turn_execution_content};
 use crate::error::map_client_err;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
-    McTurnKind, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
-    read_reply_turn_ids_for_users, read_state_turn_ids_for_primaries, read_turn_entries_batch,
-    resolve_authoritative_primary_turn_ids,
+    McTurnKind, clear_room_unconfirmed_uploads_matching, ensure_client_roost_index_caught_up,
+    load_suppressed_turn_ids, read_reply_turn_ids_for_users, read_state_turn_ids_for_primaries,
+    read_turn_entries_batch, resolve_authoritative_primary_turn_ids,
 };
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
@@ -522,8 +522,47 @@ pub(crate) async fn remove_mq_item_doc_cas(
     ))
 }
 
-fn is_hex_bytes(s: &str, expected_bytes: usize) -> bool {
+pub(crate) fn is_hex_bytes(s: &str, expected_bytes: usize) -> bool {
     s.len() == expected_bytes * 2 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Snapshots the set of physical Roost turn IDs suppressed in `lody_mc_supp_v1` BEFORE calling
+/// `confirm_room_upload_bounded`, so post-confirm clearing never deletes concurrent sibling writes.
+pub(crate) async fn snapshot_pre_sync_suppressed_uploads(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+) -> PortResult<HashSet<String>> {
+    let roost = ns.roost(session_roost_id(ws, sid));
+    match load_suppressed_turn_ids(&roost).await {
+        Ok(set) => Ok(set),
+        Err(err) => Err(map_roost_read_error(runtime, ws, err).await),
+    }
+}
+
+/// Clears only `pre_sync_suppressed` IDs from `lody_mc_supp_v1` (excluding any currently in-flight
+/// uploads) after a confirmed `[roost]` upload.
+pub(crate) async fn clear_pre_sync_roost_unconfirmed_uploads(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    session_coord: &WorkspaceSessionCoordinator,
+    pre_sync_suppressed: &HashSet<String>,
+) -> PortResult<()> {
+    if pre_sync_suppressed.is_empty() {
+        return Ok(());
+    }
+    let roost = ns.roost(session_roost_id(ws, sid));
+    match clear_room_unconfirmed_uploads_matching(&roost, pre_sync_suppressed, || {
+        session_coord.in_flight_uploads_for(sid)
+    })
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(err) => Err(map_roost_read_error(runtime, ws, err).await),
+    }
 }
 
 /// Reads the newest locally sealed, body-verified Roost turn to chain causal `parents`
