@@ -418,8 +418,9 @@ export function E2eeSecurityPanel({
   );
 }
 
-/** The first card of Settings > Encryption: what is protected, the workspace key, and
- * waiting join requests. The key row always answers whether a replacement is due. */
+/** The first card of Settings > Encryption: what is protected, and what needs a decision
+ * now. The workspace key appears only when a replacement is due; while it is current there
+ * is nothing to do with it, so it is not shown. */
 export function E2eeEncryptionStatus({
   state,
   busy,
@@ -431,7 +432,6 @@ export function E2eeEncryptionStatus({
 }: PanelState & { onUpdate: () => void; onReview: () => void } & ErrorSteps) {
   const { t } = useTranslation();
   const error = effectiveError(state, actionError);
-  const needsUpdate = state?.rotationRequired || state?.updatePending;
   return (
     <CompactSection>
       <CompactRow
@@ -443,17 +443,6 @@ export function E2eeEncryptionStatus({
         label={t('e2ee.security.current')}
         helper={t('e2ee.security.aboutHelp')}
       />
-      {state && !needsUpdate && (
-        <CompactRow
-          leading={
-            <Glyph>
-              <KeyRound size={16} />
-            </Glyph>
-          }
-          label={t('e2ee.security.key')}
-          helper={t('e2ee.security.keyCurrent')}
-        />
-      )}
       <E2eeAttentionRows
         state={state}
         busy={busy}

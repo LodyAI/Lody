@@ -289,6 +289,12 @@ import {
 } from '../../style/theme-scale.stylex';
 
 const landingStyles = stylex.create({
+  e2eeNotices: {
+    display: { default: 'flex', ':empty': 'none' },
+    flexDirection: 'column',
+    gap: themeSpace[3],
+    marginBottom: themeSpace[3],
+  },
   inlineValue: {
     display: 'flex',
     minWidth: 0,
@@ -1006,7 +1012,8 @@ function WorkspaceChatLanding({
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
   const localAgentEnabled = useAtomValue(localAgentEnabledAtom);
-  const nativeE2ee = usePlatform().e2eeWorkspaces?.runtime;
+  const e2eeWorkspacesPort = usePlatform().e2eeWorkspaces;
+  const nativeE2ee = e2eeWorkspacesPort?.runtime;
   const scanToJoin = useScanToJoinEntry();
   const { state: localCliState } = useElectronCliDaemon();
   const workspaceRuntime = useAtomValue(runtimeAtom);
@@ -8026,6 +8033,7 @@ function WorkspaceChatLanding({
             workspaceId={runtime.workspaceId}
             accountId={runtime.accountId}
             runtime={nativeE2ee}
+            memberProfiles={e2eeWorkspacesPort?.memberProfiles}
             onReview={() => openSettings('encryption', { encryptionSection: 'devices' })}
           />
         ) : null}
@@ -8065,8 +8073,14 @@ function WorkspaceChatLanding({
             disabled={submitting}
           />
         ) : null}
-        {e2eeLocalAgentNode}
-        {e2eeRecoveryNoticeNode}
+        {/* Encrypted-workspace prompts are cards: keep them apart and off the composer's
+            selectors. The stack collapses while every prompt is still deciding to show. */}
+        {e2eeLocalAgentNode || e2eeRecoveryNoticeNode ? (
+          <div {...stylex.props(landingStyles.e2eeNotices)}>
+            {e2eeLocalAgentNode}
+            {e2eeRecoveryNoticeNode}
+          </div>
+        ) : null}
         {landingSharingReviewNoticeNode}
         {sessionLimitNoticeNode}
       </>

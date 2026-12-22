@@ -69,24 +69,29 @@ export function newE2eeDeviceAlerts(
   workspaceId: string,
   devices: E2eeManagementState['devices']
 ): NewDeviceAlert[] {
-  const admitted = devices.filter(
+  const selfUser = devices.find((device) => device.self)?.cryptoUserId;
+  const ownDevice = (device: Device) => selfUser !== undefined && device.cryptoUserId === selfUser;
+  const known = devices.filter(
     (device): device is Device & { deviceId: string } =>
       device.deviceId !== undefined && device.kind !== 'recovery'
   );
+  // Another member's device concerns only a viewer who can remove it; anyone else could
+  // neither confirm it nor act on it, so the alert would be noise. Such a device is still
+  // recorded as seen, so a later promotion does not raise alerts for old devices.
+  const admitted = known.filter((device) => ownDevice(device) || device.mayRevoke);
   const key = seenKey(accountId, workspaceId);
   const seenResult = readSet(storage, key);
   const approvedResult = readSet(storage, approvedKey(workspaceId));
   const approved = approvedResult.status === 'ok' ? approvedResult.values : new Set<string>();
-  const selfUser = devices.find((device) => device.self)?.cryptoUserId;
   const toAlert = (d: Device & { deviceId: string }): NewDeviceAlert => ({
     deviceId: d.deviceId,
-    own: selfUser !== undefined && d.cryptoUserId === selfUser,
+    own: ownDevice(d),
   });
   if (seenResult.status === 'absent') {
     const saved = addToSet(
       storage,
       key,
-      admitted.map((device) => device.deviceId)
+      known.map((device) => device.deviceId)
     );
     if (saved) return [];
     return admitted.filter((d) => !d.self && !approved.has(d.deviceId)).map(toAlert);
@@ -94,6 +99,13 @@ export function newE2eeDeviceAlerts(
   if (seenResult.status === 'error') {
     return admitted.filter((d) => !d.self && !approved.has(d.deviceId)).map(toAlert);
   }
+  const quiet = known.filter((d) => !admitted.includes(d) && !seenResult.values.has(d.deviceId));
+  if (quiet.length > 0)
+    addToSet(
+      storage,
+      key,
+      quiet.map((device) => device.deviceId)
+    );
   return admitted
     .filter((d) => !d.self && !seenResult.values.has(d.deviceId) && !approved.has(d.deviceId))
     .map(toAlert);
