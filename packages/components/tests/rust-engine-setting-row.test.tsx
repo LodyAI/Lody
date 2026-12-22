@@ -78,7 +78,7 @@ const nightlyOff: CutoverView = {
   restartRequired: false,
 };
 
-const LABEL = 'Lody Rust Engine (experimental)';
+const LABEL = 'Use Rust engine (experimental)';
 
 describe('the Lody Rust Engine setting in Beta features', () => {
   let container: HTMLDivElement;
