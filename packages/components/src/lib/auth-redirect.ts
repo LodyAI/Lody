@@ -22,8 +22,8 @@ export type SafeAuthRedirectOptions = {
  * Allowed:
  *   - Same-origin URLs (supports localhost dev + the app's own host), except a
  *     caller-specified forbidden pathname on that same origin.
- *   - `https://lody.ai` and `https://*.lody.ai` subdomains, for the shared-auth
- *     handoff to `feedback.lody.ai` and any future sibling properties.
+ *   - `https://lody.ai` and `https://*.lody.ai` subdomains, for shared-auth
+ *     handoff across sibling properties.
  *
  * Rejected:
  *   - `http:` lody.ai URLs (requires https for shared-auth cookies).

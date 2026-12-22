@@ -204,6 +204,13 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
             }
             "e2eeRefresh" => {
                 self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(ws_id) = params.get("workspaceId").and_then(Value::as_str) {
+                    let ws = WorkspaceId(ws_id.to_string());
+                    let mut states = self.states.lock();
+                    if matches!(states.get(&ws), Some(E2eeStateV2::AwaitingKeys { .. })) {
+                        states.insert(ws.clone(), unlocked_state(&ws));
+                    }
+                }
                 Ok(json!({ "ok": true }))
             }
             _ => Err(PortError::capability_unavailable("e2ee_engine")),
@@ -328,6 +335,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                         pushed_frames: 1,
                                         pulled_frames: 0,
                                         blocked_rooms: 0,
+                                        receiving_held: false,
                                     },
                                 }
                             }
@@ -340,6 +348,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     pushed_frames: 0,
                                     pulled_frames: 0,
                                     blocked_rooms: 1,
+                                    receiving_held: false,
                                 },
                             },
                             WireSyncScenario::ReceiveHalted => ServerMessage::Err {
@@ -372,6 +381,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                                     pushed_frames: if sync_calls >= 2 { 1 } else { 0 },
                                     pulled_frames: 0,
                                     blocked_rooms: if sync_calls >= 2 { 0 } else { 1 },
+                                    receiving_held: false,
                                 },
                             },
                         }
@@ -628,6 +638,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                             data: RpcResult::Ack {
                                 tx_id: TxId(tx),
                                 room_tx_id: TxId(tx),
+                                receiving_held: false,
                             },
                         }
                     }
@@ -1562,6 +1573,7 @@ async fn atomic_write_and_seal_roost_turn_extracts_sealed_hash_fresh_replay_and_
                             data: RpcResult::Ack {
                                 tx_id: TxId(tx),
                                 room_tx_id: TxId(tx),
+                                receiving_held: false,
                             },
                         }
                     }
@@ -1739,6 +1751,7 @@ async fn publish_roost_latest_user_msg_cas_exhausts_8_retries_and_preserves_unkn
                                 data: RpcResult::Ack {
                                     tx_id: TxId(tx),
                                     room_tx_id: TxId(tx),
+                                    receiving_held: false,
                                 },
                             }
                         }
@@ -1792,6 +1805,7 @@ async fn publish_roost_latest_user_msg_cas_exhausts_8_retries_and_preserves_unkn
                             data: RpcResult::Ack {
                                 tx_id: TxId(tx),
                                 room_tx_id: TxId(tx),
+                                receiving_held: false,
                             },
                         }
                     }
@@ -1883,4 +1897,108 @@ async fn publish_roost_latest_user_msg_cas_exhausts_8_retries_and_preserves_unkn
         ops_str.contains("5000"),
         "lastUserActivityAt must keep monotonic max(5000, 2000): {ops_str}"
     );
+}
+
+/// Regression: `confirm_room_upload_bounded(..., remote_configured = false, ...)` MUST evaluate
+/// `ReceiveHalted`, `Stopped`, `OfflineLocalOnly`, live E2EE custody, and `ReadOnlyRole` strictly
+/// BEFORE `!runtime.remote_streams_configured()` so stopped/offline/read-only/halted states fail
+/// closed instead of falsely returning `Confirmed`.
+#[tokio::test]
+async fn pr3b1_p1_1_confirm_room_upload_bounded_fails_closed_on_offline_stopped_readonly_and_halted()
+ {
+    let ws = WorkspaceId("ws-upload-local-gates".to_string());
+    let sid = SessionId("sid-upload-local-gates".to_string());
+    let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &sid));
+    let target_rooms = [roost_room];
+    let dir = make_temp_dir("upload-local-gates");
+
+    let (client_io, _server_io) = duplex(16 * 1024);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ConfigurableE2eeEngine::new());
+    e2ee.verify_and_pin_mode(&ws, &WorkspaceSecurityMode::Plaintext)
+        .expect("pin plaintext");
+    let runtime = LodyClientRuntime::new(
+        Arc::clone(&repo_client),
+        Arc::new(TestBackend {
+            profile: test_profile(false),
+        }),
+        Arc::new(TestHostBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    let ns = repo_client.namespace(&ws.0, loro_repo_client::NamespaceConfig::default());
+
+    // 1. Stopped runtime (not started yet) -> fails closed (`client_stopped`), NOT Confirmed.
+    let stopped =
+        confirm_room_upload_bounded(&runtime, &ns, &ws, &sid, &target_rooms, false, 500).await;
+    assert_eq!(
+        stopped,
+        RoostUploadOutcome::OfflineOrTimeout {
+            reason: Some("client_stopped".to_string())
+        }
+    );
+
+    // 2. OfflineLocalOnly runtime -> fails closed (`offline`), NOT Confirmed.
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(false),
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .expect("start offline");
+    let offline =
+        confirm_room_upload_bounded(&runtime, &ns, &ws, &sid, &target_rooms, false, 500).await;
+    assert_eq!(
+        offline,
+        RoostUploadOutcome::OfflineOrTimeout {
+            reason: Some("offline".to_string())
+        }
+    );
+
+    // 3. Running local-only writable runtime with ReadOnlyRole -> WriteBlocked(workspace_read_only).
+    runtime.stop().await.expect("stop offline");
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(false),
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start local-only");
+    runtime.set_workspace_read_only_for(&ws, true);
+    let ro = confirm_room_upload_bounded(&runtime, &ns, &ws, &sid, &target_rooms, false, 500).await;
+    assert_eq!(
+        ro,
+        RoostUploadOutcome::WriteBlocked {
+            reason: "workspace_read_only".to_string(),
+            http_status: Some(403),
+        }
+    );
+
+    // 4. ReceiveHalted outranks ReadOnlyRole and local-only -> Terminal(e2ee_upgrade_required).
+    ns.set_receive_halted(true);
+    let halted =
+        confirm_room_upload_bounded(&runtime, &ns, &ws, &sid, &target_rooms, false, 500).await;
+    assert_eq!(
+        halted,
+        RoostUploadOutcome::Terminal {
+            reason: "e2ee_upgrade_required".to_string()
+        }
+    );
+    ns.set_receive_halted(false);
+
+    // 5. Running local-only writable runtime with no remote configured -> Confirmed.
+    runtime.set_workspace_read_only_for(&ws, false);
+    let local_ok =
+        confirm_room_upload_bounded(&runtime, &ns, &ws, &sid, &target_rooms, false, 500).await;
+    assert_eq!(local_ok, RoostUploadOutcome::Confirmed);
+
+    runtime.stop().await.expect("stop");
+    drop(std::fs::remove_dir_all(&dir));
 }

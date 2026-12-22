@@ -151,7 +151,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'pinned-sections-deleted-section-and-hidden-counts',
     description:
-      'Default section first, then sections by key; keyed rows by key, unkeyed by activity; a row naming a deleted section shows in the default one; an opened row follows its pinned opener; scope-hidden counts fold unknown sections into the default.',
+      'Default section first, then sections by key; keyed rows by key, unkeyed by activity; a deleted section releases its row to Focus; an opened row has its own placement; deleted sections do not count toward the default.',
     input: layoutInput(
       [
         session('pin-keyed', { isPinned: true, orderKey: K2 }),
@@ -203,9 +203,9 @@ export const LAYOUT_CASES: LayoutCase[] = [
     ),
   },
   {
-    name: 'pinned-root-carries-opened-rows-at-any-depth',
+    name: 'pinned-root-leaves-opened-rows-independent',
     description:
-      'A row opened by a row the pinned root opened follows the root into its section and nests under it, like the direct child.',
+      'A child in Focus remains a root there with its own child when its parent is placed elsewhere.',
     input: layoutInput(
       [
         session('root', { isPinned: true, pinSectionId: 'work', orderKey: K1 }),
@@ -397,9 +397,8 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'move', sessionId: 'f2', to: { area: 'focus' }, beforeId: 'gone' },
   },
   {
-    name: 'move-later-row-into-focus-restores-opened',
-    description:
-      'Dropping a Later row into Focus restores it and its opened sub-conversations; only the dropped row gets a key.',
+    name: 'move-later-row-into-focus-alone',
+    description: 'Dropping a Later row into Focus restores only that row.',
     state: state(focusList),
     command: { type: 'move', sessionId: 'later-row', to: { area: 'focus' }, beforeId: 'f1' },
   },
@@ -492,9 +491,8 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'move', sessionId: 'f1', to: { area: 'focus' }, beforeId: 'zero' },
   },
   {
-    name: 'pin-lands-above-a-pin-whose-section-was-deleted',
-    description:
-      'A pin naming a deleted section shows in the default section, so a new pin is keyed above it too.',
+    name: 'pin-ignores-rows-from-deleted-sections',
+    description: 'A deleted section no longer affects default pin ordering.',
     state: state(
       [
         session('orphan', { isPinned: true, pinSectionId: 'deleted', orderKey: K1 }),
@@ -694,7 +692,12 @@ export const COMMAND_CASES: CommandCase[] = [
     state: state(
       [
         session('pin-work', { isPinned: true, pinSectionId: 'work', orderKey: K1 }),
-        session('carried-child', { openedById: 'pin-work' }),
+        session('focus-child', { openedById: 'pin-work' }),
+        session('same-section-child', {
+          openedById: 'pin-work',
+          isPinned: true,
+          pinSectionId: 'work',
+        }),
         session('other-section-child', {
           isPinned: true,
           pinSectionId: 'home',

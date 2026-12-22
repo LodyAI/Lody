@@ -43,9 +43,11 @@ it('keeps the selected block and its local input alive through 20 transcript del
         <TranscriptMarkdown
           target={{ session: session as never }}
           turnId="turn"
-          ordinal={0}
+          ordinal={() => 2}
           streaming={!closed}
-          text={'```report\n' + 'x'.repeat(i) + (closed ? '\n```' : '')}
+          text={
+            '~~~unsupported\nignored\n~~~\n```report\n' + 'x'.repeat(i) + (closed ? '\n```' : '')
+          }
           render={(s) => s}
         />
       )
@@ -56,7 +58,7 @@ it('keeps the selected block and its local input alive through 20 transcript del
     act(() => button.click());
     for (let i = 1; i <= 20; i++) {
       draw(i);
-      expect(button.textContent).toBe(`turn:block:0|true|true|${'x'.repeat(i)}`);
+      expect(button.textContent).toBe(`turn:block:3|true|true|${'x'.repeat(i)}`);
     }
     draw(20, true);
     expect(container.querySelector('[data-report]')).toBe(button);
@@ -646,6 +648,13 @@ it('keeps the InstaBox settings page usable when switching to an offline, disabl
       root.render(withTestI18n(<PluginInstallationSettings entry={entry} />, i18n))
     );
     expect(container.textContent).toContain('DESKTOP-ONLINE');
+    const advancedToggle = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.includes('Advanced options')
+    )!;
+    expect(advancedToggle).toBeDefined();
+    await act(async () => {
+      advancedToggle.click();
+    });
     expect(
       container.querySelector<HTMLInputElement>(
         'input[aria-labelledby="plugin-config-instabox-templateId"]'
@@ -679,6 +688,168 @@ it('keeps the InstaBox settings page usable when switching to an offline, disabl
     expect(container.textContent).toContain(
       'Configure this extension directly on the selected machine.'
     );
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});
+
+it('deduplicates InstaBox templates and adopts m_ sandbox ids with immediate status update', async () => {
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { PluginInstallationSettings } = await import('../src/plugins/shell-surfaces');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const workspace = 'ws-instabox-ui-test';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-ui');
+  const reads = new WorkspacePluginReads(workspace);
+  const i18n = createTestI18n();
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+    .IS_REACT_ACT_ENVIRONMENT;
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const adoptInputs: unknown[] = [];
+  let adopted: { sandboxId: string; name: string; state: 'running' } | null = null;
+  try {
+    const builtins = builtinClientCatalog(workspace, 'm-online', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    const instaboxManifest = builtins.find((item) => item.pluginId === 'instabox')!.dev.manifest;
+    const onlineMachineHalf = {
+      workspaceId: workspace,
+      sourceKey: 'machine:m-online' as const,
+      machineId: 'm-online',
+      pluginId: 'instabox',
+      digest: '',
+      enabled: true,
+      inspection: { preferences: { templateId: 'agent-browser' }, configured: ['apiKey'] },
+      setSecret: async () => {},
+      control: async () => {},
+      machinePort: {
+        call: async (_method: string, descriptorId: string, _target: unknown, input: unknown) => {
+          if (descriptorId === 'templates') {
+            return {
+              configured: true,
+              configuredTemplateId: 'agent-browser',
+              templates: [
+                { id: 'agent-browser', creatable: false },
+                { id: 'agent-browser', creatable: true, default: true },
+                { id: 'agent-browser', creatable: true },
+                { id: 'android', creatable: false },
+                { id: 'android', creatable: true },
+              ],
+            };
+          }
+          if (descriptorId === 'adopt') {
+            adoptInputs.push(input);
+            adopted = {
+              sandboxId: 'm_0123456789abcdefghjkmnpqrs',
+              name: 'lody-ddd034',
+              state: 'running',
+            };
+            return { configured: true, sandbox: adopted };
+          }
+          return { configured: true, sandbox: adopted };
+        },
+      },
+      dev: {
+        workspaceId: workspace,
+        machineId: 'm-online',
+        owner: true,
+        manifest: instaboxManifest,
+      },
+      registry: () => ({}) as never,
+    };
+    owner.setOnlineMachines(['m-online']);
+    await owner.update([...builtins, onlineMachineHalf as never]);
+    reads.publish({
+      machines: [
+        {
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+          name: 'DESKTOP-ONLINE',
+          presence: 'online',
+          agentConfigs: [],
+        },
+      ],
+      plugins: [
+        {
+          pluginId: 'instabox',
+          title: 'InstaBox sandboxes',
+          version: '0.1.1',
+          enabled: true,
+          state: 'running',
+          clientDigest: '',
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+        },
+      ],
+    });
+
+    const entry = owner
+      .installations()
+      .find((item) => item.pluginId === 'instabox' && item.sourceKey === 'workspace')!;
+    await act(async () =>
+      root.render(withTestI18n(<PluginInstallationSettings entry={entry} />, i18n))
+    );
+
+    const templateTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Template"]'
+    )!;
+    expect(templateTrigger).not.toBeNull();
+    await act(async () => {
+      templateTrigger.click();
+    });
+    const optionTexts = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map((el) =>
+      el.textContent?.trim()
+    );
+    expect(optionTexts).toEqual(['agent-browser', 'android']);
+    await act(async () => {
+      templateTrigger.click();
+    });
+
+    const adoptInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="sandbox id or name"]'
+    )!;
+    expect(adoptInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(adoptInput, 'm_0123456789abcdefghjkmnpqrs');
+      adoptInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const confirmButton = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.trim() === 'Attach'
+    )!;
+    expect(confirmButton).toBeDefined();
+    await act(async () => {
+      confirmButton.click();
+    });
+    expect(adoptInputs).toEqual([{ sandboxId: 'm_0123456789abcdefghjkmnpqrs' }]);
+    expect(container.textContent).toContain('lody-ddd034');
+    expect(container.textContent).toContain('Running');
+
+    // Open the record menu and click Delete: opens a confirmation AlertDialog.
+    const menuTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="lody-ddd034"]'
+    )!;
+    expect(menuTrigger).not.toBeNull();
+    await act(async () => {
+      menuTrigger.click();
+    });
+    const deleteItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.trim() === 'Delete'
+    )!;
+    expect(deleteItem).toBeDefined();
+    await act(async () => {
+      deleteItem.click();
+    });
+    expect(document.body.textContent).toContain('Delete sandbox lody-ddd034?');
   } finally {
     await act(async () => root.unmount());
     container.remove();

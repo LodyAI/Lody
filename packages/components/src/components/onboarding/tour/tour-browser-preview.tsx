@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { useTranslation } from 'react-i18next';
 
 import type { PreviewVisualComment } from '@lody/shared/preview-comment-types';
 import { VisualAnnotationCommentsOverlay } from '@/components/preview/visual-annotation-comments-overlay';
@@ -13,7 +14,6 @@ import { browserPreviewSurface } from './browser-preview-surface';
 // driven by scripted data just like the rest of the tour.
 
 const COMMENT_ID = 'onboarding-tour-comment';
-const TARGET_LABEL = 'div "Nothing here yet"';
 const EMPTY_VIEWPORT = { width: 0, height: 0 };
 const ignore = () => undefined;
 
@@ -32,6 +32,8 @@ export function TourBrowserPreview({
   annotation: number;
   commentBody: string;
 }): React.JSX.Element {
+  const { t } = useTranslation();
+  const emptyStateText = t('onboarding.tour.previewEmptyState', 'Nothing here yet');
   const previewRef = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState(EMPTY_VIEWPORT);
   const clicked = annotation > 0.15;
@@ -48,11 +50,11 @@ export function TourBrowserPreview({
       body: commentBody,
       anchor: TOUR_ANNOTATION_ANCHOR,
       authorId: 'onboarding-tour-user',
-      authorName: 'You',
+      authorName: t('onboarding.tour.you', 'You'),
       createdAt: 1,
       updatedAt: 1,
     }),
-    [commentBody]
+    [commentBody, t]
   );
 
   useLayoutEffect(() => {
@@ -95,13 +97,13 @@ export function TourBrowserPreview({
               clicked ? browserPreviewSurface.targetActive : browserPreviewSurface.targetIdle
             )}
           >
-            <span {...stylex.props(browserPreviewSurface.targetLabel)}>Nothing here yet</span>
+            <span {...stylex.props(browserPreviewSurface.targetLabel)}>{emptyStateText}</span>
           </div>
         </div>
 
         {clicked && !submitted ? (
           <VisualAnnotationDraftComposer
-            targetLabel={TARGET_LABEL}
+            targetLabel={`div "${emptyStateText}"`}
             value={typed}
             onChange={ignore}
             onCancel={ignore}

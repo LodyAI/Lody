@@ -728,6 +728,24 @@ impl MobileTodayState {
         }
     }
 
+    pub(crate) fn attach_repo_client(
+        &self,
+        repo_client: Arc<RepoClient>,
+        e2ee_engine: Option<Arc<dyn ClientE2eeEngine>>,
+        remote_id: Option<String>,
+    ) {
+        if let Some(ref meta) = self.repo_meta {
+            meta.attach_repo_client(Arc::clone(&repo_client));
+            meta.attach_e2ee_engine(e2ee_engine.clone());
+            meta.attach_remote_id(remote_id.clone());
+        }
+        if let Some(ref resolver) = self.title_resolver {
+            resolver.attach_repo_client(Arc::clone(&repo_client));
+        }
+        self.manager
+            .attach_repo_client(repo_client, e2ee_engine, remote_id);
+    }
+
     pub(crate) fn attach_runtime(
         &self,
         repo_client: Arc<RepoClient>,
@@ -736,16 +754,13 @@ impl MobileTodayState {
         runtime: &Arc<LodyClientRuntime>,
     ) {
         if let Some(ref meta) = self.repo_meta {
-            meta.attach_e2ee_engine(e2ee_engine.clone());
-            meta.attach_remote_id(remote_id.clone());
             meta.attach_runtime(runtime);
         }
         if let Some(ref resolver) = self.title_resolver {
             resolver.attach_runtime(runtime);
         }
         self.manager.attach_runtime(runtime);
-        self.manager
-            .attach_repo_client(repo_client, e2ee_engine, remote_id);
+        self.attach_repo_client(repo_client, e2ee_engine, remote_id);
         self.manager.start_meta_watcher();
     }
 

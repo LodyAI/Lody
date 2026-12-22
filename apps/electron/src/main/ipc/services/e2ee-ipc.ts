@@ -21,6 +21,7 @@ import {
 import { Effect, Exit, Layer, Result } from 'effect'
 import { z } from 'zod'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
+import { translateAppText } from '../../app-language'
 import type { E2eeRefreshKeyMode, E2eeRefreshOptions, E2eeWorkspaceRuntime } from '@lody/platform'
 import { LedgerJoinSource, LedgerLogError, type RecoveryVaultStore } from '@lody/e2ee-core/services'
 import { Bytes, deviceIdOf, type JoinAnchor } from '@lody/e2ee-core/protocol'
@@ -103,9 +104,15 @@ import {
   type VaultReplacementUnlock
 } from '../../services/e2ee-recovery-vault.mjs'
 
-const RECOVERY_OPEN_FILE_FILTERS = [
-  { name: 'Lody recovery file', extensions: ['lodyrecovery', 'lodykey', 'json'] }
-]
+// Built when the dialog opens so the filter name follows the current language.
+function recoveryOpenFileFilters() {
+  return [
+    {
+      name: translateAppText('desktop.fileFilter.recoveryFile'),
+      extensions: ['lodyrecovery', 'lodykey', 'json']
+    }
+  ]
+}
 type RecoveryUnlockMethod = 'file' | 'passkey' | 'password'
 type RecoveryUnlockOptions = { readonly password?: string }
 import { desktopPasskeyPort } from '../../services/e2ee-passkey-macos.mjs'
@@ -3697,7 +3704,9 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       defaultPath: 'lody-recovery.lodyrecovery',
-      filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      filters: [
+        { name: translateAppText('desktop.fileFilter.recoveryFile'), extensions: ['lodyrecovery'] }
+      ]
     }
     const target = owner
       ? await dialog.showSaveDialog(owner, options)
@@ -3735,7 +3744,9 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const dialogOptions = {
       defaultPath: 'lody-recovery.lodyrecovery',
-      filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      filters: [
+        { name: translateAppText('desktop.fileFilter.recoveryFile'), extensions: ['lodyrecovery'] }
+      ]
     }
     const target = owner
       ? await dialog.showSaveDialog(owner, dialogOptions)
@@ -3881,7 +3892,9 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       defaultPath: 'lody-recovery.lodyrecovery',
-      filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      filters: [
+        { name: translateAppText('desktop.fileFilter.recoveryFile'), extensions: ['lodyrecovery'] }
+      ]
     }
     const target = owner
       ? await dialog.showSaveDialog(owner, options)
@@ -3941,7 +3954,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       properties: ['openFile' as const],
-      filters: RECOVERY_OPEN_FILE_FILTERS
+      filters: recoveryOpenFileFilters()
     }
     const chosen = owner
       ? await dialog.showOpenDialog(owner, options)
@@ -4038,7 +4051,12 @@ export class E2eeIpc extends ProductWindowIpcService {
       const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
       const options = {
         defaultPath: 'lody-recovery.lodyrecovery',
-        filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+        filters: [
+          {
+            name: translateAppText('desktop.fileFilter.recoveryFile'),
+            extensions: ['lodyrecovery']
+          }
+        ]
       }
       const target = owner
         ? await dialog.showSaveDialog(owner, options)
@@ -4460,7 +4478,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       properties: ['openFile' as const],
-      filters: RECOVERY_OPEN_FILE_FILTERS
+      filters: recoveryOpenFileFilters()
     }
     const chosen = owner
       ? await dialog.showOpenDialog(owner, options)

@@ -3,6 +3,7 @@ import { createSessionControlPlaneMirror } from '@lody/shared/session-control-pl
 import { cloudOperations } from '../src/lib/cloud-api-operations';
 import { buildVisibleMachineIndex } from '../src/lib/visible-machine-index';
 import { statusViewSessionFromMeta } from '../src/lib/status-view-state';
+import { sessionHasUnreadMessages } from '../src/lib/session-read-receipt';
 import { useVisibleSessionMetas } from '../src/hooks/use-visible-session-metas';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { userAtom } from '../src/atoms';
@@ -2086,6 +2087,64 @@ describe('useSessionActions', () => {
     expect(tree.metaRepo.getSession(root.id)?.lastReadAt).toBeGreaterThanOrEqual(wokeAt);
   });
 
+  it('reading a Tab that finished after the wake-up clears the woken mark', async () => {
+    const tree = createOpenedSubTree('read-tab-after-wake');
+    const base = Date.now() - 60 * 60_000;
+    const root = {
+      ...tree.rootSession,
+      lastMessageAt: base + 2_500,
+      unreadMessageAt: base + 1_000,
+      lastReadAt: base + 1_000,
+      snoozedUntil: base + 2_000,
+    };
+    const tab = { ...tree.tabSession, lastMessageAt: base + 2_500, unreadMessageAt: base + 2_500 };
+    tree.metaRepo.setMeta(getSessionRoomId(root.id), root);
+    tree.metaRepo.setMeta(getSessionRoomId(tab.id), tab);
+    const actions = await renderActions(createRuntime({ repo: tree.metaRepo.repo }), {
+      sessionMetaCache: { [getSessionRoomId(root.id)]: root, [getSessionRoomId(tab.id)]: tab },
+    });
+
+    await actions.markSessionRead(tab.id, tab.lastMessageAt);
+
+    expect(sessionHasUnreadMessages(tree.metaRepo.getSession(root.id)!)).toBe(false);
+  });
+
+  it("reading a contained Tab keeps the main tab's own unread output", async () => {
+    const tree = createOpenedSubTree('read-tab-keeps-main');
+    const base = Date.now() - 60 * 60_000;
+    const root = {
+      ...tree.rootSession,
+      lastMessageAt: base + 3_000,
+      unreadMessageAt: base + 1_500,
+      lastReadAt: base + 1_000,
+    };
+    const tab = { ...tree.tabSession, lastMessageAt: base + 2_000, unreadMessageAt: base + 2_000 };
+    tree.metaRepo.setMeta(getSessionRoomId(root.id), root);
+    tree.metaRepo.setMeta(getSessionRoomId(tab.id), tab);
+    const actions = await renderActions(createRuntime({ repo: tree.metaRepo.repo }), {
+      sessionMetaCache: { [getSessionRoomId(root.id)]: root, [getSessionRoomId(tab.id)]: tab },
+    });
+
+    await actions.markSessionRead(tab.id, tab.lastMessageAt);
+
+    expect(sessionHasUnreadMessages(tree.metaRepo.getSession(tab.id)!)).toBe(false);
+    expect(sessionHasUnreadMessages(tree.metaRepo.getSession(root.id)!)).toBe(true);
+  });
+
+  it('a send in a contained Tab does not mark a read main tab unread', async () => {
+    const tree = createOpenedSubTree('send-tab-main-read');
+    const readAt = Date.now() - 60 * 60_000;
+    const root = { ...tree.rootSession, lastMessageAt: readAt, lastReadAt: readAt };
+    tree.metaRepo.setMeta(getSessionRoomId(root.id), root);
+    const actions = await renderActions(createRuntime({ repo: tree.metaRepo.repo }));
+
+    await actions.touchSessionActivity(tree.tabSession.id);
+
+    const after = tree.metaRepo.getSession(root.id)!;
+    expect(after.lastMessageAt).toBeGreaterThan(readAt);
+    expect(sessionHasUnreadMessages(after)).toBe(false);
+  });
+
   it('plugin create signs and activates exactly the reserved initial turn and fails closed without its device signer', async () => {
     const { bindClientSessionCreate } = await import('../src/plugins/client-session-create');
     const { encryptedDispatchSigner } = await import('./helpers/encrypted-dispatch-signer');
@@ -2283,7 +2342,7 @@ describe('useSessionActions', () => {
     expect(tree.metaRepo.getSession(tree.archivedOpened.id)?.snoozedUntil).toBeUndefined();
   });
 
-  it('restores opened sub-conversations when the parent row is dragged into Focus', async () => {
+  it('preserves child state when only the parent is dragged into Focus', async () => {
     const tree = createOpenedSubTree('drag-focus');
     tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
       ...tree.openedSession,
@@ -2312,11 +2371,10 @@ describe('useSessionActions', () => {
     expect(isPinOrderKey(root?.orderKey)).toBe(true);
     expect(root?.settledAt).toBeUndefined();
     expect(root?.focusRestoredAt).toBeGreaterThan(0);
-    // The dropped parent's opened sub-conversations restore without order keys.
+    expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBeGreaterThan(0);
     for (const session of [tree.openedSession, tree.openedFromTabSession]) {
       const meta = tree.metaRepo.getSession(session.id);
-      expect(meta?.focusRestoredAt).toBeGreaterThan(0);
-      expect(meta?.snoozedUntil).toBeUndefined();
+      expect(meta?.focusRestoredAt).toBeUndefined();
       expect(meta?.orderKey).toBeUndefined();
     }
     // Contained Tabs are never status targets.

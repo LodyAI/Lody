@@ -22,6 +22,7 @@ import {
   describeDesktopHostConflict,
   type DesktopExecutionHost
 } from './services/desktop-execution-host'
+import { prepareAppLanguage, translateAppText } from './app-language'
 
 declare const __LODY_BUILD_ENDPOINTS__: Readonly<Record<string, string>>
 
@@ -81,14 +82,14 @@ async function start(): Promise<void> {
         app.quit()
         return
       }
+      // No renderer has run yet: speak the last chosen language, else the OS's.
+      await prepareAppLanguage()
       await dialog.showMessageBox({
         type: 'info',
         title: desktopInstallationProfile.desktopProductName,
-        message: 'Please quit the other Lody application first.',
-        detail:
-          'Lody and Lody Nightly cannot run together. Quit the running application and try again. ' +
-          'If neither is running, another process may be using local port 17790.',
-        buttons: ['OK']
+        message: translateAppText('desktop.startup.otherAppRunning.message'),
+        detail: translateAppText('desktop.startup.otherAppRunning.detail', { port: 17790 }),
+        buttons: [translateAppText('desktop.dialog.ok')]
       })
       app.quit()
       return
@@ -106,11 +107,12 @@ async function start(): Promise<void> {
     if (result.status === 'occupied') {
       launchAdmission.markRejected()
       await app.whenReady()
+      await prepareAppLanguage()
       await dialog.showMessageBox({
         type: 'info',
         title: desktopInstallationProfile.desktopProductName,
         ...describeDesktopHostConflict(result.record, result.accessDenied),
-        buttons: ['OK']
+        buttons: [translateAppText('desktop.dialog.ok')]
       })
       app.quit()
       return
@@ -134,9 +136,10 @@ void start().catch(async (error: unknown) => {
   launchAdmission.markRejected()
   console.error('[Electron] Desktop startup failed', error)
   await app.whenReady()
+  await prepareAppLanguage().catch(() => {})
   dialog.showErrorBox(
     desktopInstallationProfile.desktopProductName,
-    'Lody could not acquire its startup resources. Close other Lody applications and try again.'
+    translateAppText('desktop.startup.resourcesUnavailable')
   )
   app.exit(1)
 })

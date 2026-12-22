@@ -244,6 +244,10 @@ pub trait ClientE2eeEngine: Send + Sync {
     fn set_content_remote_ready(&self, _workspace: &WorkspaceId, _ready: bool) {}
     fn clear_content_remotes(&self) {}
 
+    /// Best-effort teardown scrubbing in-memory E2EE keys, host keyring entries, and
+    /// at-rest keys when a client runtime stops. Continues across all workspaces.
+    async fn clear_runtime_secrets(&self) {}
+
     /// Mint a scoped grant without exposing the device credential to RepoClient.
     async fn content_grant(
         &self,

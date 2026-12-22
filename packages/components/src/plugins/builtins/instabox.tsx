@@ -1,6 +1,17 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import i18next from 'i18next';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
+import {
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  MoreHorizontal,
+  RefreshCw,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   PluginConfigForm,
   defineClientPlugin,
@@ -16,9 +27,10 @@ import {
 import { defineMutation, defineQuery } from '@lody/plugin-sdk';
 import { Alert, Badge, Button } from '@lody/ui';
 import { Input } from '@lody/ui/input';
+import { Menu } from '@lody/ui/menu';
 import { Select } from '@lody/ui/select';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   InstaboxAdoptInputSchema,
   InstaboxAwakeResultSchema,
@@ -29,7 +41,10 @@ import {
   InstaboxTemplatesResultSchema,
   INSTABOX_DESCRIPTOR_IDS,
   type InstaboxSandboxState,
+  type InstaboxStatusResult,
+  type InstaboxTemplate,
 } from '@lody/shared/plugins/instabox';
+import { AlertDialog } from '@/ui/dialog';
 import { CompactRow, CompactSection } from '../../components/settings/compact-layout';
 
 /**
@@ -38,6 +53,8 @@ import { CompactRow, CompactSection } from '../../components/settings/compact-la
  * machine half on the daemon that holds the API key, so the renderer never needs
  * the key or a CORS exception.
  */
+
+const WIDE = '@media (min-width: 640px)';
 
 const statusDescriptor = defineQuery('machine', INSTABOX_DESCRIPTOR_IDS.status, {
   input: InstaboxEmptyInputSchema,
@@ -73,18 +90,126 @@ const destroyDescriptor = defineMutation('machine', INSTABOX_DESCRIPTOR_IDS.dest
 });
 
 const styles = stylex.create({
-  /** A field's well inside a row: the row's control column hugs its content. */
-  field: { width: '240px', maxWidth: '100%' },
-  /** The daemon's install output is a line of the sandbox group, read at the rows' inset. */
-  outputLine: { paddingInline: space[4], paddingBlock: space[2] },
+  inlineControl: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    width: { default: '100%', [WIDE]: 'auto' },
+    maxWidth: '100%',
+  },
+  adoptControl: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    width: { default: '100%', [WIDE]: '240px' },
+    maxWidth: '100%',
+  },
+  adoptInput: { flexGrow: 1, flexShrink: 1, minWidth: 0 },
+  statusLine: {
+    display: 'inline-flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontVariantNumeric: 'tabular-nums',
+  },
+  statusDot: {
+    width: '6px',
+    height: '6px',
+    borderRadius: radius.full,
+    flexShrink: 0,
+    backgroundColor: colors.tertiaryLabel,
+  },
+  statusDotRunning: { backgroundColor: colors.success },
+  statusDotWarning: { backgroundColor: colors.warning },
+  statusDotDanger: { backgroundColor: colors.destructive },
+  helperTabular: {
+    fontVariantNumeric: 'tabular-nums',
+    overflowWrap: 'break-word',
+  },
+  alertRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  alertMessage: {
+    minWidth: 0,
+    flexGrow: 1,
+    overflowWrap: 'break-word',
+  },
+  advancedToggle: {
+    alignSelf: 'flex-start',
+    margin: 0,
+    paddingBlock: space[1],
+    paddingInline: space[1],
+    marginInlineStart: `calc(-1 * ${space[1]})`,
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': {
+        ':hover': `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+      },
+    },
+    color: colors.secondaryLabel,
+    fontFamily: 'inherit',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 500,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1],
+    cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
+    transitionProperty: 'background-color, color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+  },
+  outputLine: {
+    paddingInline: space[4],
+    paddingBlock: space[2],
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
+  },
+  outputHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+  },
   output: {
     margin: 0,
+    padding: space[3],
     maxHeight: '160px',
     overflow: 'auto',
-    fontSize: text.footnoteSize,
+    overscrollBehavior: 'contain',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.wellBackground,
+    boxShadow: {
+      default: shadow.inset,
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}, ${shadow.inset}`,
+    },
+    outline: 'none',
+    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+    fontSize: text.captionSize,
     lineHeight: 1.5,
-    color: colors.secondaryLabel,
+    color: colors.label,
     whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
   },
 });
 
@@ -104,6 +229,64 @@ const STATE_TONE: Readonly<
   error: 'danger',
 };
 
+const STATE_FALLBACK_LABEL: Readonly<Record<InstaboxSandboxState, string>> = {
+  creating: 'Creating',
+  starting: 'Starting',
+  running: 'Running',
+  stopping: 'Stopping',
+  stopped: 'Stopped',
+  suspending: 'Suspending',
+  suspended: 'Suspended',
+  resuming: 'Resuming',
+  deleting: 'Deleting',
+  deleted: 'Deleted',
+  error: 'Error',
+};
+
+const TRANSITIONAL_STATES: ReadonlySet<InstaboxSandboxState> = new Set([
+  'creating',
+  'starting',
+  'resuming',
+  'stopping',
+  'suspending',
+  'deleting',
+]);
+
+const TRANSITIONAL_POLL_MS = 3_000;
+
+/**
+ * Defense-in-depth deduplication in case an older daemon forwards raw per-version
+ * rows from `GET /v1/templates`. Keeps one creatable row per unique template `id`.
+ */
+function deduplicateTemplates(rows: readonly InstaboxTemplate[]): InstaboxTemplate[] {
+  const byId = new Map<string, InstaboxTemplate>();
+  for (const row of rows) {
+    if (row.hidden === true || row.creatable === false) continue;
+    const prior = byId.get(row.id);
+    if (!prior || row.default === true || !prior.default) {
+      byId.set(row.id, row);
+    }
+  }
+  return [...byId.values()];
+}
+
+function isSandboxIdInput(value: string): boolean {
+  return /^(?:m_|sbx_)/u.test(value);
+}
+
+function formatTemplateHelper(template: InstaboxTemplate | undefined): string | null {
+  if (!template) return null;
+  const parts: string[] = [];
+  if (template.vcpus) parts.push(`${template.vcpus} vCPU`);
+  if (template.memMib) {
+    const gib = template.memMib / 1024;
+    parts.push(Number.isInteger(gib) ? `${gib} GiB` : `${template.memMib} MiB`);
+  }
+  const spec = parts.join(' · ');
+  if (spec && template.description) return `${spec} · ${template.description}`;
+  return template.description ?? (spec || null);
+}
+
 /**
  * What the status chip last read for the sandbox this extension owns. Event
  * handlers are not render contexts, so the wake path reads this snapshot instead
@@ -112,10 +295,9 @@ const STATE_TONE: Readonly<
 let managerSnapshot: { machine: MachineRef; state: InstaboxSandboxState } | null = null;
 
 /**
- * The Lody machine that is this sandbox. The InstaBox sandbox name is the
- * sandbox's hostname, and the Lody daemon registers under its hostname, so the
- * machines list carries the same string: matching it is a fact, not a guess, and
- * it keeps matching after the sandbox is recreated.
+ * The Lody machine that is this sandbox. InstaBox sets the guest hostname to
+ * `instabox-<name>` (or `<name>`), and the Lody daemon registers under its
+ * hostname, so matching either maps the sandbox to its Lody machine.
  */
 let sandboxMachineId: string | null = null;
 
@@ -125,8 +307,12 @@ function sandboxMachineFor(
   machines: ReadonlyArray<{ name: string; machine: MachineRef }>
 ): MachineRef | null {
   if (!sandboxName) return null;
-  return machines.find((item) => item.name === sandboxName)?.machine ?? null;
+  const prefixed = 'instabox-' + sandboxName;
+  return (
+    machines.find((item) => item.name === sandboxName || item.name === prefixed)?.machine ?? null
+  );
 }
+
 /**
  * A draft has to stay non-empty this long before a wake is worth it: opening a
  * Session, or typing a word and deleting it, must not start a sandbox.
@@ -138,6 +324,7 @@ const SETTLED_AWAKE: ReadonlySet<InstaboxSandboxState> = new Set([
   'running',
   'starting',
   'resuming',
+  'creating',
 ]);
 
 function cancelDraftSettle(): void {
@@ -153,10 +340,6 @@ function wakeIfAsleep(lody: ClientPluginRegistry, targetMachineId?: string): voi
   void lody.mutate(snapshot.machine, ensureAwakeDescriptor, {}).catch((error: unknown) => {
     console.warn('[instabox] sandbox wake failed', error);
   });
-}
-
-function describeResultError(result: { status: string; message?: string }): string | null {
-  return result.status === 'error' ? (result.message ?? 'Unavailable') : null;
 }
 
 function instaboxMachineInstallations(
@@ -185,6 +368,7 @@ function instaboxMachineInstallations(
 
 function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine'>) {
   const { t } = useTranslation();
+  const machineLabelId = useId();
   const machines = useLodyQuery(workspace, lodyQueries.machines);
   const installed = useLodyQuery(workspace, lodyQueries.plugins);
   const rows = machines.status === 'ready' ? machines.data.items : [];
@@ -227,16 +411,17 @@ function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine
   }));
   return (
     <>
-      <CompactSection boxed>
-        <CompactRow
-          label={t('extensions.instabox.machine', 'Machine')}
-          helper={t(
-            'extensions.instabox.machineHint',
-            'The API key, template and sandbox settings are stored on {{name}}.',
-            { name: targetRow.name }
-          )}
-        >
-          {rows.length > 1 ? (
+      {rows.length > 1 ? (
+        <CompactSection boxed>
+          <CompactRow
+            label={t('extensions.instabox.machine', 'Machine')}
+            labelId={machineLabelId}
+            helper={t(
+              'extensions.instabox.machineHint',
+              'The API key, template and sandbox settings are stored on {{name}}.',
+              { name: targetRow.name }
+            )}
+          >
             <Select.Root
               items={machineItems}
               value={targetRow.machine.machineId}
@@ -244,7 +429,10 @@ function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine
                 if (next) setChosenMachine(next);
               }}
             >
-              <Select.Trigger aria-label={t('extensions.instabox.machine', 'Machine')}>
+              <Select.Trigger
+                aria-label={t('extensions.instabox.machine', 'Machine')}
+                aria-labelledby={machineLabelId}
+              >
                 <Select.Value />
               </Select.Trigger>
               <Select.Content>
@@ -255,9 +443,9 @@ function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine
                 ))}
               </Select.Content>
             </Select.Root>
-          ) : null}
-        </CompactRow>
-      </CompactSection>
+          </CompactRow>
+        </CompactSection>
+      ) : null}
 
       {targetRow.presence !== 'online' ? (
         <Alert.Root tone="warning">
@@ -283,9 +471,11 @@ function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine
 }
 
 /**
- * The InstaBox settings page is workspace-bound, so it picks the machine that holds the
- * API key itself: the key, the template and the sandbox all belong to one daemon, and
- * every call below runs on that machine.
+ * Uses Lody's native CompactSection/CompactRow + record Menu grammar:
+ * - Sandbox section: 1 row when active (name + live state, power button + `…` menu),
+ *   or 2 rows when empty (Create with template picker, Attach existing).
+ * - Configuration: API key + pairing token in one clean card, with infrequent
+ *   parameters collapsed under Advanced options.
  */
 function InstaboxMachinePanel({
   machine,
@@ -299,6 +489,8 @@ function InstaboxMachinePanel({
   machineEnabled: boolean;
 }) {
   const { t } = useTranslation();
+  const adoptLabelId = useId();
+  const adoptHelperId = useId();
   const status = useQuery(machine, statusDescriptor, {});
   const templates = useQuery(machine, templatesDescriptor, {});
   const provision = useMutation(machine, provisionDescriptor);
@@ -311,16 +503,66 @@ function InstaboxMachinePanel({
   const [chosenTemplate, setChosenTemplate] = useState<string | null>(null);
   const [adoptTarget, setAdoptTarget] = useState('');
   const [installOutput, setInstallOutput] = useState<string | null>(null);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [lastReadyStatus, setLastReadyStatus] = useState<InstaboxStatusResult | null>(null);
 
-  const templateRows = templates.status === 'ready' ? templates.data.templates : [];
+  useEffect(() => {
+    if (status.status === 'ready') setLastReadyStatus(status.data);
+  }, [status]);
+
+  const statusRefreshRef = useRef<(() => void) | null>(null);
+  statusRefreshRef.current = 'refresh' in status ? status.refresh : null;
+  const templatesRefreshRef = useRef<(() => void) | null>(null);
+  templatesRefreshRef.current = 'refresh' in templates ? templates.refresh : null;
+
+  const statusData = status.status === 'ready' ? status.data : lastReadyStatus;
+  const sandbox = statusData?.sandbox ?? null;
+  const configured = statusData?.configured ?? false;
+
+  const isTransitioning = Boolean(
+    sandbox &&
+    (TRANSITIONAL_STATES.has(sandbox.state) ||
+      (sandbox.state === 'running' && sandbox.ready === false))
+  );
+
+  useEffect(() => {
+    if (!isTransitioning) return;
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      statusRefreshRef.current?.();
+    }, TRANSITIONAL_POLL_MS);
+    return () => clearInterval(timer);
+  }, [isTransitioning]);
+
+  const templateRows = useMemo(
+    () => (templates.status === 'ready' ? deduplicateTemplates(templates.data.templates) : []),
+    [templates]
+  );
+  const configuredTemplateId =
+    templates.status === 'ready' ? templates.data.configuredTemplateId : undefined;
+
   const selectedTemplate = useMemo(() => {
-    if (chosenTemplate) return chosenTemplate;
+    if (chosenTemplate && templateRows.some((row) => row.id === chosenTemplate)) {
+      return chosenTemplate;
+    }
+    if (configuredTemplateId && templateRows.some((row) => row.id === configuredTemplateId)) {
+      return configuredTemplateId;
+    }
     const preferred = templateRows.find((row) => row.default && row.creatable !== false);
-    return preferred?.id ?? templateRows.find((row) => row.creatable !== false)?.id ?? null;
-  }, [chosenTemplate, templateRows]);
+    return (
+      preferred?.id ??
+      templateRows.find((row) => row.creatable !== false)?.id ??
+      configuredTemplateId ??
+      null
+    );
+  }, [chosenTemplate, configuredTemplateId, templateRows]);
 
-  const sandbox = status.status === 'ready' ? status.data.sandbox : null;
-  const configured = status.status === 'ready' ? status.data.configured : false;
+  const selectedTemplateEntry = useMemo(
+    () => templateRows.find((row) => row.id === selectedTemplate),
+    [selectedTemplate, templateRows]
+  );
+
   const busy =
     provision.pending ||
     ensureAwake.pending ||
@@ -329,35 +571,366 @@ function InstaboxMachinePanel({
     sleep.pending ||
     destroy.pending;
 
-  const run = (action: () => Promise<unknown>) => {
+  const run = (action: () => Promise<unknown>, { refreshStatus = true } = {}) => {
     setFailure(null);
-    void action().catch((error: unknown) => {
-      setFailure(error instanceof Error ? error.message : String(error));
-    });
+    void action()
+      .catch((error: unknown) => {
+        setFailure(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        if (refreshStatus) statusRefreshRef.current?.();
+      });
   };
 
-  const templateItems = templateRows.map((row) => ({ value: row.id, label: row.id }));
+  const templateItems = useMemo(
+    () => templateRows.map((row) => ({ value: row.id, label: row.id })),
+    [templateRows]
+  );
+
+  const stateLabel = (state: InstaboxSandboxState) =>
+    t(`extensions.instabox.state.${state}`, STATE_FALLBACK_LABEL[state]);
+
+  const idleLabel = (seconds: number | null | undefined): string | null => {
+    if (!seconds) return null;
+    if (seconds % 60 === 0) {
+      return t('extensions.instabox.idleMinutes', 'Suspends after {{minutes}} min idle', {
+        minutes: seconds / 60,
+      });
+    }
+    return t('extensions.instabox.idle', 'suspends after {{seconds}}s idle', { seconds });
+  };
+
+  const canInstallDaemon = Boolean(
+    sandbox && sandbox.state === 'running' && sandbox.ready !== false
+  );
+  const canWake = Boolean(
+    sandbox &&
+    (sandbox.state === 'suspended' || sandbox.state === 'stopped' || sandbox.state === 'error')
+  );
+  const canSuspend = Boolean(sandbox && sandbox.state === 'running');
+  const canDelete = Boolean(sandbox && sandbox.state !== 'deleting' && sandbox.state !== 'deleted');
+  const sandboxDisplayName = sandbox ? (sandbox.name ?? sandbox.sandboxId) : '';
+  const selectedTemplateHelper = formatTemplateHelper(selectedTemplateEntry);
+  const unavailableFallback = t(
+    'extensions.instabox.unavailable',
+    'Could not load sandbox status. Check that the machine is online and try again.'
+  );
+
+  const statusDotStyle = (() => {
+    if (!sandbox) return null;
+    const tone = STATE_TONE[sandbox.state];
+    if (tone === 'running') return styles.statusDotRunning;
+    if (tone === 'warning') return styles.statusDotWarning;
+    if (tone === 'danger') return styles.statusDotDanger;
+    return null;
+  })();
+
+  const handleCopyId = () => {
+    if (!sandbox?.sandboxId || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(sandbox.sandboxId).catch(() => {});
+  };
+
+  if (!machineEnabled) {
+    return (
+      <>
+        {machineInstalled ? (
+          <Alert.Root tone="warning">
+            <Alert.Description>
+              {t(
+                'extensions.instabox.machineDisabled',
+                'Enable InstaBox sandboxes on {{name}} under Machine Workflows to manage sandboxes.',
+                { name: machineName }
+              )}
+            </Alert.Description>
+          </Alert.Root>
+        ) : null}
+        <PluginConfigForm scope="machine" target={machine} />
+      </>
+    );
+  }
 
   return (
     <>
-      <PluginConfigForm scope="machine" target={machine} />
-
-      {machineInstalled && !machineEnabled ? (
-        <Alert.Root tone="warning">
+      {status.status === 'error' ? (
+        <Alert.Root role="alert" tone="danger">
           <Alert.Description>
-            {t(
-              'extensions.instabox.machineDisabled',
-              'Enable InstaBox sandboxes on {{name}} under Machine Workflows to manage sandboxes.',
-              { name: machineName }
-            )}
+            <span {...stylex.props(styles.alertRow)}>
+              <span {...stylex.props(styles.alertMessage)}>
+                {status.message ?? unavailableFallback}
+              </span>
+              <Button size="small" variant="secondary" onClick={() => statusRefreshRef.current?.()}>
+                {t('extensions.instabox.retry', 'Retry')}
+              </Button>
+            </span>
           </Alert.Description>
         </Alert.Root>
-      ) : machineEnabled && status.status === 'error' ? (
-        <Alert.Root tone="danger">
-          <Alert.Description>{describeResultError(status)}</Alert.Description>
+      ) : null}
+
+      {configured && templates.status === 'error' ? (
+        <Alert.Root role="alert" tone="danger">
+          <Alert.Description>
+            <span {...stylex.props(styles.alertRow)}>
+              <span {...stylex.props(styles.alertMessage)}>
+                {templates.message ?? unavailableFallback}
+              </span>
+              <Button
+                size="small"
+                variant="secondary"
+                onClick={() => templatesRefreshRef.current?.()}
+              >
+                {t('extensions.instabox.retry', 'Retry')}
+              </Button>
+            </span>
+          </Alert.Description>
         </Alert.Root>
       ) : null}
-      {status.status === 'ready' && !configured && (
+
+      {failure ? (
+        <Alert.Root role="alert" tone="danger">
+          <Alert.Description>
+            <span {...stylex.props(styles.alertMessage)}>{failure}</span>
+          </Alert.Description>
+        </Alert.Root>
+      ) : null}
+
+      {statusData && configured ? (
+        <CompactSection boxed title={t('extensions.instabox.sandbox', 'Sandbox')}>
+          {sandbox ? (
+            <CompactRow
+              label={sandboxDisplayName}
+              helper={
+                <span role="status" {...stylex.props(styles.statusLine)}>
+                  <span aria-hidden="true" {...stylex.props(styles.statusDot, statusDotStyle)} />
+                  <span>{stateLabel(sandbox.state)}</span>
+                  {idleLabel(sandbox.autoSuspendSeconds) ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{idleLabel(sandbox.autoSuspendSeconds)}</span>
+                    </>
+                  ) : null}
+                </span>
+              }
+            >
+              <div {...stylex.props(styles.inlineControl)}>
+                {canWake ? (
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    disabled={busy}
+                    onClick={() =>
+                      run(async () => {
+                        const next = await ensureAwake.mutate({});
+                        setLastReadyStatus({ configured: true, sandbox: next.sandbox });
+                      })
+                    }
+                  >
+                    {t('extensions.instabox.wake', 'Wake')}
+                  </Button>
+                ) : (
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    disabled={busy || !canSuspend}
+                    onClick={() =>
+                      run(async () => {
+                        const next = await sleep.mutate({});
+                        setLastReadyStatus(next);
+                      })
+                    }
+                  >
+                    {t('extensions.instabox.suspend', 'Suspend')}
+                  </Button>
+                )}
+
+                <Menu.Root>
+                  <Menu.Trigger
+                    render={
+                      <Button
+                        size="small"
+                        variant="ghost"
+                        icon
+                        disabled={busy}
+                        aria-label={sandboxDisplayName}
+                      >
+                        <MoreHorizontal size={15} strokeWidth={1.75} absoluteStrokeWidth />
+                      </Button>
+                    }
+                  />
+                  <Menu.Content align="end" width="compact">
+                    <Menu.Item
+                      icon={RefreshCw}
+                      disabled={status.status === 'loading'}
+                      onClick={() => statusRefreshRef.current?.()}
+                    >
+                      {t('extensions.instabox.refresh', 'Refresh sandbox status')}
+                    </Menu.Item>
+                    <Menu.Item
+                      icon={Terminal}
+                      disabled={!canInstallDaemon}
+                      onClick={() =>
+                        run(
+                          async () => {
+                            const result = await installDaemon.mutate({});
+                            setInstallOutput(
+                              result.output ||
+                                (result.exitCode === null ? '' : 'exit ' + String(result.exitCode))
+                            );
+                          },
+                          { refreshStatus: false }
+                        )
+                      }
+                    >
+                      {t('extensions.instabox.reinstallDaemon', 'Reinstall daemon')}
+                    </Menu.Item>
+                    <Menu.Item icon={Copy} onClick={handleCopyId}>
+                      {t('extensions.instabox.copyId', 'Copy sandbox ID')}
+                    </Menu.Item>
+                    <Menu.Separator />
+                    <Menu.Item
+                      icon={Trash2}
+                      tone="destructive"
+                      disabled={!canDelete}
+                      onClick={() => setConfirmDeleteOpen(true)}
+                    >
+                      {t('extensions.instabox.delete', 'Delete')}
+                    </Menu.Item>
+                  </Menu.Content>
+                </Menu.Root>
+              </div>
+            </CompactRow>
+          ) : (
+            <>
+              <CompactRow
+                label={t('extensions.instabox.create', 'Create sandbox')}
+                helper={
+                  selectedTemplateHelper ? (
+                    <span {...stylex.props(styles.helperTabular)}>{selectedTemplateHelper}</span>
+                  ) : undefined
+                }
+              >
+                <div {...stylex.props(styles.inlineControl)}>
+                  {templateRows.length > 0 ? (
+                    <Select.Root
+                      items={templateItems}
+                      value={selectedTemplate ?? ''}
+                      onValueChange={(next) => setChosenTemplate(next)}
+                    >
+                      <Select.Trigger
+                        size="small"
+                        aria-label={t('extensions.instabox.template', 'Template')}
+                      >
+                        <Select.Value />
+                      </Select.Trigger>
+                      <Select.Content>
+                        {templateRows.map((row) => (
+                          <Select.Item
+                            key={row.id}
+                            value={row.id}
+                            disabled={row.creatable === false}
+                          >
+                            {row.id}
+                          </Select.Item>
+                        ))}
+                      </Select.Content>
+                    </Select.Root>
+                  ) : null}
+                  <Button
+                    variant="primary"
+                    size="small"
+                    disabled={busy || !selectedTemplate}
+                    onClick={() =>
+                      run(async () => {
+                        const next = await provision.mutate(
+                          selectedTemplate ? { templateId: selectedTemplate } : {}
+                        );
+                        setLastReadyStatus(next);
+                      })
+                    }
+                  >
+                    {t('common.create', 'Create')}
+                  </Button>
+                </div>
+              </CompactRow>
+
+              <CompactRow
+                label={t('extensions.instabox.adopt', 'Take over an existing sandbox')}
+                labelId={adoptLabelId}
+                helper={t(
+                  'extensions.instabox.adoptHint',
+                  'Attach an existing sandbox by ID (m_…) or name.'
+                )}
+                helperId={adoptHelperId}
+              >
+                <div {...stylex.props(styles.adoptControl)}>
+                  <div {...stylex.props(styles.adoptInput)}>
+                    <Input
+                      aria-label={t('extensions.instabox.adoptPlaceholder', 'sandbox id or name')}
+                      aria-labelledby={adoptLabelId}
+                      aria-describedby={adoptHelperId}
+                      placeholder="lody-a1b2c3"
+                      value={adoptTarget}
+                      onChange={(event) => setAdoptTarget(event.currentTarget.value)}
+                    />
+                  </div>
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    disabled={busy || adoptTarget.trim().length === 0}
+                    onClick={() => {
+                      const target = adoptTarget.trim();
+                      run(async () => {
+                        const next = await adopt.mutate(
+                          isSandboxIdInput(target) ? { sandboxId: target } : { name: target }
+                        );
+                        setInstallOutput(null);
+                        setAdoptTarget('');
+                        setLastReadyStatus(next);
+                      });
+                    }}
+                  >
+                    {t('extensions.instabox.adoptAction', 'Attach')}
+                  </Button>
+                </div>
+              </CompactRow>
+            </>
+          )}
+
+          {installOutput ? (
+            <div {...stylex.props(styles.outputLine)}>
+              <div {...stylex.props(styles.outputHeader)}>
+                <span>
+                  {t('extensions.instabox.installOutputLabel', 'Daemon installation output')}
+                </span>
+                <Button
+                  size="mini"
+                  variant="ghost"
+                  icon
+                  aria-label={t('extensions.instabox.dismissOutput', 'Hide output')}
+                  onClick={() => setInstallOutput(null)}
+                >
+                  <X size={12} strokeWidth={1.75} absoluteStrokeWidth aria-hidden="true" />
+                </Button>
+              </div>
+              <pre
+                tabIndex={0}
+                role="region"
+                aria-label={t(
+                  'extensions.instabox.installOutputLabel',
+                  'Daemon installation output'
+                )}
+                data-text-selectable=""
+                {...stylex.props(styles.output)}
+              >
+                {installOutput}
+              </pre>
+            </div>
+          ) : null}
+        </CompactSection>
+      ) : null}
+
+      <PluginConfigForm scope="machine" target={machine} fields={['apiKey', 'registrationToken']} />
+
+      {statusData && !configured ? (
         <Alert.Root tone="warning">
           <Alert.Description>
             {t(
@@ -366,167 +939,76 @@ function InstaboxMachinePanel({
             )}
           </Alert.Description>
         </Alert.Root>
-      )}
-      {failure && (
-        <Alert.Root tone="danger">
-          <Alert.Description>{failure}</Alert.Description>
-        </Alert.Root>
-      )}
+      ) : null}
 
-      {status.status === 'ready' ? (
-        <CompactSection boxed title={t('extensions.instabox.sandbox', 'Sandbox')}>
-        {sandbox ? (
-          <CompactRow
-            label={sandbox.name ?? sandbox.sandboxId}
-            helper={
-              sandbox.autoSuspendSeconds
-                ? t('extensions.instabox.idle', 'suspends after {{seconds}}s idle', {
-                    seconds: sandbox.autoSuspendSeconds,
-                  })
-                : undefined
-            }
-          >
-            <Badge tone={STATE_TONE[sandbox.state]}>{sandbox.state}</Badge>
-          </CompactRow>
+      <button
+        type="button"
+        aria-expanded={advancedOpen}
+        onClick={() => setAdvancedOpen((open) => !open)}
+        {...stylex.props(styles.advancedToggle)}
+      >
+        {advancedOpen ? (
+          <ChevronDown size={14} strokeWidth={1.75} absoluteStrokeWidth aria-hidden="true" />
         ) : (
-          <CompactRow
-            label={t('extensions.instabox.sandbox', 'Sandbox')}
-            helper={t(
-              'extensions.instabox.none',
-              'No sandbox has been created from this machine yet.'
-            )}
-          />
+          <ChevronRight size={14} strokeWidth={1.75} absoluteStrokeWidth aria-hidden="true" />
         )}
+        <span>{t('extensions.instabox.advancedToggle', 'Advanced options')}</span>
+      </button>
 
-        {!sandbox && templateRows.length > 0 ? (
-          <CompactRow label={t('extensions.instabox.template', 'Template')}>
-            <Select.Root
-              items={templateItems}
-              value={selectedTemplate ?? ''}
-              onValueChange={(next) => setChosenTemplate(next)}
-            >
-              <Select.Trigger aria-label={t('extensions.instabox.template', 'Template')}>
-                <Select.Value />
-              </Select.Trigger>
-              <Select.Content>
-                {templateRows.map((row) => (
-                  <Select.Item key={row.id} value={row.id} disabled={row.creatable === false}>
-                    {row.id}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
-          </CompactRow>
-        ) : null}
+      {advancedOpen ? (
+        <PluginConfigForm
+          scope="machine"
+          target={machine}
+          fields={[
+            'templateId',
+            'autoSuspendSeconds',
+            'deleteAfterHours',
+            'bootstrapCommand',
+            'daemonStartCommand',
+          ]}
+        />
+      ) : null}
 
-        {!sandbox ? (
-          <CompactRow label={t('extensions.instabox.create', 'Create sandbox')}>
-            <Button
-              variant="primary"
-              size="small"
-              disabled={busy || !configured || !selectedTemplate}
-              onClick={() =>
-                run(() =>
-                  provision.mutate(selectedTemplate ? { templateId: selectedTemplate } : {})
-                )
-              }
-            >
-              {t('common.create', 'Create')}
-            </Button>
-          </CompactRow>
-        ) : null}
-
-        {!sandbox ? (
-          <CompactRow
-            label={t('extensions.instabox.adopt', 'Take over an existing sandbox')}
-            helper={t('extensions.instabox.adoptPlaceholder', 'sandbox id or name')}
-          >
-            <div {...stylex.props(styles.field)}>
-              <Input
-                aria-label={t('extensions.instabox.adoptPlaceholder', 'sandbox id or name')}
-                value={adoptTarget}
-                onChange={(event) => setAdoptTarget(event.currentTarget.value)}
-              />
-            </div>
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={busy || adoptTarget.trim().length === 0}
-              onClick={() => {
-                const target = adoptTarget.trim();
-                run(() =>
-                  adopt.mutate(target.startsWith('sbx_') ? { sandboxId: target } : { name: target })
-                );
-              }}
-            >
-              {t('common.confirm', 'Confirm')}
-            </Button>
-          </CompactRow>
-        ) : null}
-
-        {sandbox ? (
-          <CompactRow label={t('extensions.instabox.install', 'Install or repair the Lody daemon')}>
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={busy}
-              onClick={() =>
-                run(async () => {
-                  const result = await installDaemon.mutate({});
-                  setInstallOutput(result.output || 'exit ' + String(result.exitCode));
-                })
-              }
-            >
-              {t('extensions.instabox.install', 'Install or repair the Lody daemon')}
-            </Button>
-          </CompactRow>
-        ) : null}
-
-        {installOutput ? (
-          <div {...stylex.props(styles.outputLine)}>
-            <pre data-text-selectable="" {...stylex.props(styles.output)}>
-              {installOutput}
-            </pre>
-          </div>
-        ) : null}
-
-        {sandbox ? (
-          <CompactRow label={t('extensions.instabox.wake', 'Wake')}>
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={busy}
-              onClick={() => run(() => ensureAwake.mutate({}))}
-            >
-              {t('extensions.instabox.wake', 'Wake')}
-            </Button>
-          </CompactRow>
-        ) : null}
-        {sandbox ? (
-          <CompactRow label={t('extensions.instabox.suspend', 'Suspend')}>
-            <Button
-              size="small"
-              variant="secondary"
-              disabled={busy}
-              onClick={() => run(() => sleep.mutate({}))}
-            >
-              {t('extensions.instabox.suspend', 'Suspend')}
-            </Button>
-          </CompactRow>
-        ) : null}
-        {sandbox ? (
-          <CompactRow label={t('extensions.instabox.delete', 'Delete')}>
-            <Button
-              tone="destructive"
-              size="small"
-              disabled={busy}
-              onClick={() => run(() => destroy.mutate({}))}
-            >
-              {t('extensions.instabox.delete', 'Delete')}
-            </Button>
-          </CompactRow>
-        ) : null}
-        </CompactSection>
+      {sandbox ? (
+        <AlertDialog.Root
+          open={confirmDeleteOpen}
+          onOpenChange={(open) => {
+            if (!open && !destroy.pending) setConfirmDeleteOpen(false);
+          }}
+        >
+          <AlertDialog.Content>
+            <AlertDialog.Title>
+              {t('extensions.instabox.deleteConfirmTitle', 'Delete sandbox {{name}}?', {
+                name: sandboxDisplayName,
+              })}
+            </AlertDialog.Title>
+            <AlertDialog.Description>
+              {t(
+                'extensions.instabox.deleteConfirmBody',
+                'This permanently deletes the sandbox, its running programs, and all files stored on it. This cannot be undone.'
+              )}
+            </AlertDialog.Description>
+            <AlertDialog.Footer>
+              <AlertDialog.Cancel disabled={destroy.pending}>
+                {t('common.cancel', 'Cancel')}
+              </AlertDialog.Cancel>
+              <Button
+                variant="destructive"
+                disabled={destroy.pending}
+                onClick={() => {
+                  setConfirmDeleteOpen(false);
+                  run(async () => {
+                    const next = await destroy.mutate({});
+                    setInstallOutput(null);
+                    setLastReadyStatus(next);
+                  });
+                }}
+              >
+                {t('extensions.instabox.deleteConfirmAction', 'Delete sandbox')}
+              </Button>
+            </AlertDialog.Footer>
+          </AlertDialog.Content>
+        </AlertDialog.Root>
       ) : null}
     </>
   );
@@ -540,6 +1022,7 @@ function InstaboxStatusChip({
   machine: MachineRef;
   workspace: SidebarItemProps['workspace'];
 }) {
+  const { t } = useTranslation();
   const status = useQuery(machine, statusDescriptor, {});
   const machines = useLodyQuery(workspace, lodyQueries.machines);
   const sandbox = status.status === 'ready' ? status.data.sandbox : null;
@@ -566,7 +1049,15 @@ function InstaboxStatusChip({
     sandboxMachineId = sandboxMachine?.machineId ?? null;
   }, [sandbox, sandboxMachine]);
   if (!sandbox) return null;
-  return <Badge tone={STATE_TONE[sandbox.state]}>{'sandbox: ' + sandbox.state}</Badge>;
+  const localizedState = t(
+    `extensions.instabox.state.${sandbox.state}`,
+    STATE_FALLBACK_LABEL[sandbox.state]
+  );
+  return (
+    <Badge role="status" tone={STATE_TONE[sandbox.state]}>
+      {t('extensions.instabox.statusChip', 'Sandbox: {{state}}', { state: localizedState })}
+    </Badge>
+  );
 }
 
 /**
@@ -604,7 +1095,7 @@ export default defineClientPlugin((lody) => {
   });
   lody.settings.pages.add({
     id: 'instabox',
-    title: 'InstaBox sandbox',
+    title: i18next.t('extensions.instabox.settingsTitle', 'InstaBox sandbox'),
     binding: 'workspace',
     Component: InstaboxSettingsPage,
   });

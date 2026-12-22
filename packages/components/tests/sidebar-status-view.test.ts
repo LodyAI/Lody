@@ -479,12 +479,18 @@ describe('Status view row actions', () => {
     expect(onArchiveItem).not.toHaveBeenCalled();
   });
 
-  it('keeps the Archive hover button outside the Status view', () => {
-    renderList({ grouping: 'recency', collapsedBuckets: undefined });
-
+  it('offers one-click Settle in the Updated view', () => {
+    const onSettleItem = vi.fn();
+    renderList({
+      grouping: 'recency',
+      collapsedBuckets: undefined,
+      onSettleItem,
+      onArchiveItem: vi.fn(),
+    });
     const row = rowOf('focus-row');
-    expect(row.querySelector('button[aria-label="Archive session"]')).not.toBeNull();
-    expect(row.querySelector('button[aria-label="Settle"]')).toBeNull();
+    expect(row.querySelector('button[aria-label="Archive session"]')).toBeNull();
+    row.querySelector<HTMLButtonElement>('button[aria-label="Settle"]')!.click();
+    expect(onSettleItem).toHaveBeenCalledWith('focus-row');
   });
 
   it('gives the Updated list a collapsed Settled section with the Settled row actions', () => {

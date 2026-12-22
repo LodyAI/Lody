@@ -1,9 +1,10 @@
+import { assistantItemIndex, assistantSource, activityEdits } from '../../lib/assistant-item-index';
+import { displayItemHints, displayRevision } from '@lody/shared';
 import type { MessageContent } from '@lody/shared';
 import {
   buildAssistantMessageRenderItems,
   type AssistantMessageRenderItem,
 } from './assistant-message-render-items';
-import { shouldCollapseAssistantMessageItem } from './message-copy';
 
 type ToolCallMessage = Extract<MessageContent, { type: 'tool_call' }>;
 type ThoughtMessage = Extract<MessageContent, { type: 'thought' }>;
@@ -17,6 +18,9 @@ export type AssistantThoughtRenderItem = Omit<AssistantMessageRenderItem, 'conte
 };
 
 export type AssistantActivityRenderItem = AssistantToolCallRenderItem | AssistantThoughtRenderItem;
+
+export const isVisibleActivity = (entry: AssistantActivityRenderItem) =>
+  entry.content.type === 'thought' || entry.content.kind !== 'think';
 
 export type AssistantActivitySummary = {
   hasThought: boolean;
@@ -38,6 +42,7 @@ export type AssistantTurnRenderBlock =
       kind: 'activity_group';
       key: string;
       entries: AssistantActivityRenderItem[];
+      hasVisibleEntries: boolean;
       summary: AssistantActivitySummary;
     };
 
@@ -61,6 +66,8 @@ export type AssistantTurnRenderSegment = {
 };
 
 export type AssistantTurnRenderLayout = {
+  /** Only these groups changed relative to the exact prior display revision. */
+  changedGroups?: readonly number[];
   blocks: AssistantTurnRenderBlock[];
   segments: readonly AssistantTurnRenderSegment[];
   workBlockKeys: ReadonlySet<string>;
@@ -73,8 +80,9 @@ const getToolFilePaths = (toolCall: ToolCallMessage): string[] => {
   for (const location of toolCall.locations ?? []) {
     if (location.path) paths.add(location.path);
   }
-  for (const block of toolCall.content ?? []) {
-    if (block.type === 'diff' && block.path) paths.add(block.path);
+  for (const block of displayItemHints(toolCall)?.toolBlocks?.() ?? toolCall.content ?? []) {
+    if (block.type === 'diff' && typeof block.path === 'string' && block.path)
+      paths.add(block.path);
   }
   return [...paths];
 };
@@ -107,7 +115,11 @@ export const isCommandToolCall = (toolCall: ToolCallMessage): boolean => {
     default:
       break;
   }
-  return Boolean(toolCall.content?.some((block) => block.type === 'terminal_command'));
+  return Boolean(
+    (displayItemHints(toolCall)?.toolBlocks?.() ?? toolCall.content)?.some(
+      (block) => block.type === 'terminal_command'
+    )
+  );
 };
 
 export const summarizeAssistantActivity = (
@@ -130,29 +142,33 @@ export const summarizeAssistantActivity = (
       continue;
     }
     const toolCall = content;
-    const paths = getToolFilePaths(toolCall);
+
     switch (toolCall.kind) {
       case 'execute':
       case 'bash':
         commandCount += 1;
         break;
-      case 'read':
+      case 'read': {
+        const paths = getToolFilePaths(toolCall);
         if (paths.length === 0) {
           readCallsWithoutPaths += 1;
         } else {
           for (const path of paths) readPaths.add(path);
         }
         break;
+      }
       case 'edit':
       case 'write':
       case 'delete':
-      case 'move':
+      case 'move': {
+        const paths = getToolFilePaths(toolCall);
         if (paths.length === 0) {
           editCallsWithoutPaths += 1;
         } else {
           for (const path of paths) editPaths.add(path);
         }
         break;
+      }
       case 'search':
         searchCount += 1;
         break;
@@ -207,6 +223,7 @@ const buildAssistantTurnRenderBlocksFromEntries = (
       kind: 'activity_group',
       key: buildActivityGroupKey(messageId, first),
       entries: pendingActivityEntries,
+      hasVisibleEntries: pendingActivityEntries.some(isVisibleActivity),
       summary: summarizeAssistantActivity(pendingActivityEntries),
     });
     pendingActivityEntries = [];
@@ -276,24 +293,195 @@ const buildSegmentBlockRanges = (
   return ranges.length > 0 ? ranges : [[0, blocks.length]];
 };
 
-const collectSegmentEntries = (
+/**
+ * Items that are never folded into a turn's work region: attachments the agent
+ * produced, the plan surfaces, the goal marker, and the "Exited Plan Mode"
+ * switch that closes a plan turn.
+ *
+ * ONE list, used for both questions it answers — "does this item fold?" and
+ * "is this item part of the tail that trails the answer?". They were two lists
+ * (the tail one held only `image_group` and `switch_mode`), so a turn ending in
+ * a `file` or a `proposed_plan` found no trailing tail, reported no visible
+ * answer text, and folded the answer itself into "Worked for …". Attachments
+ * now sort BELOW the plan, which puts a `file` last far more often, so the two
+ * lists have to agree.
+ */
+const isNeverCollapsedAssistantItem = (content: MessageContent | undefined): boolean =>
+  content?.type === 'image_group' ||
+  content?.type === 'image' ||
+  content?.type === 'file' ||
+  content?.type === 'plan' ||
+  content?.type === 'goal' ||
+  content?.type === 'proposed_plan' ||
+  // A warning/failure the stream folded back onto its emitting turn trails the
+  // answer the same way an attachment does. Left out, a turn that ends in one
+  // reports no visible answer and folds its own reply into "Worked for …".
+  content?.type === 'system_notice' ||
+  (content?.type === 'tool_call' && content.kind === 'switch_mode');
+
+// Find the final contiguous answer once per segment. An activity group
+// always interrupts text, so its individual entries never need flattening.
+const answerStart = (
   blocks: readonly AssistantTurnRenderBlock[],
   [start, end]: readonly [number, number]
-): AssistantMessageRenderItem[] => {
-  const entries: AssistantMessageRenderItem[] = [];
-  for (let index = start; index < end; index += 1) {
-    const block = blocks[index];
-    if (!block) continue;
-    if (block.kind === 'content') {
-      entries.push(block.entry);
-    } else {
-      entries.push(...block.entries);
-    }
+) => {
+  let index = end;
+  while (index > start) {
+    const block = blocks[index - 1];
+    if (block?.kind !== 'content' || !isNeverCollapsedAssistantItem(block.entry.content)) break;
+    index--;
   }
-  return entries;
+  while (index > start) {
+    const block = blocks[index - 1];
+    if (block?.kind !== 'content' || block.entry.content.type !== 'text') break;
+    index--;
+  }
+  return index;
 };
 
+const liveLayouts = new WeakMap<readonly unknown[], AssistantTurnRenderLayout>();
+
+// In a live, unsorted turn, inline groups are ordered by source index.
+// Task previews live outside the groups. A tool update can affect the
+// whole group's summary (e.g. duplicate paths), but no other group.
+function updateActivities(
+  messageId: string,
+  items: readonly MessageContent[],
+  prior: AssistantTurnRenderLayout,
+  changes: readonly number[]
+): AssistantTurnRenderLayout | undefined {
+  if (prior.segments.length !== 1 || prior.segments[0]?.key !== `segment:${messageId}:0`) return;
+  const groups = new Set<number>();
+  let entries: AssistantMessageRenderItem[] | undefined;
+  for (const index of changes) {
+    const content = items[index]!;
+    if (content.type === 'subagent_task') continue;
+    let low = 0,
+      high = prior.blocks.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      const block = prior.blocks[mid]!;
+      const last = block.kind === 'content' ? block.entry : block.entries.at(-1)!;
+      if (last.itemIndex < index) low = mid + 1;
+      else high = mid;
+    }
+    const group = prior.blocks[low];
+    if (group?.kind !== 'activity_group') return;
+    const old = group.entries.find((entry) => entry.itemIndex === index);
+    if (!old) return;
+    entries ??= prior.entries.slice();
+    entries[old.displayIndex] = { ...old, content };
+    groups.add(low);
+  }
+  if (!entries) return { ...prior, changedGroups: [] };
+  const blocks = prior.blocks.slice();
+  for (const index of groups) {
+    const group = blocks[index]!;
+    if (group.kind !== 'activity_group') return;
+    const updated = group.entries.map(
+      (entry) => entries[entry.displayIndex] as AssistantActivityRenderItem
+    );
+    blocks[index] = { ...group, entries: updated, summary: summarizeAssistantActivity(updated) };
+  }
+  return { ...prior, blocks, entries, changedGroups: [...groups] };
+}
+
+// A rendered segment without a plan has source order. Only the last
+// activity group can absorb an appended tool. Rebuild that boundary and
+// the changed suffix, sharing earlier blocks without mutating old rows.
+function extendLiveLayout(
+  messageId: string,
+  items: readonly MessageContent[],
+  prior: AssistantTurnRenderLayout,
+  start: number
+): AssistantTurnRenderLayout | undefined {
+  const segment = prior.segments[0];
+  if (prior.segments.length !== 1 || segment?.key !== `segment:${messageId}:0`) return;
+  let entryEnd = prior.entries.length;
+  let blockEnd = prior.blocks.length;
+  while (entryEnd > 0 && prior.entries[entryEnd - 1]!.itemIndex >= start) entryEnd--;
+  while (blockEnd > 0) {
+    const block = prior.blocks[blockEnd - 1]!;
+    const first = block.kind === 'content' ? block.entry : block.entries[0]!;
+    if (first.itemIndex < start) break;
+    blockEnd--;
+  }
+  const suffix = buildAssistantMessageRenderItems(items.slice(start)).map((entry) => ({
+    ...entry,
+    itemIndex: start + entry.itemIndex,
+    displayIndex: entryEnd + entry.displayIndex,
+  }));
+  const entries = prior.entries.slice(0, entryEnd);
+  for (const entry of suffix) entries.push(entry);
+  const boundary = prior.blocks[blockEnd - 1];
+  const firstVisible = suffix.find((entry) => entry.content.type !== 'available_commands');
+  let rebuildFrom = entryEnd;
+  if (
+    boundary?.kind === 'activity_group' &&
+    (boundary.entries.at(-1)!.itemIndex >= start ||
+      (firstVisible && isActivityGroupEntry(firstVisible)))
+  ) {
+    rebuildFrom = boundary.entries[0]!.displayIndex;
+    blockEnd--;
+  }
+  const blocks = prior.blocks.slice(0, blockEnd);
+  const tail = buildAssistantTurnRenderBlocksFromEntries(messageId, entries.slice(rebuildFrom));
+  for (const block of tail) blocks.push(block);
+  const removed = prior.blocks
+    .slice(blockEnd)
+    .filter((block) => segment.workBlockKeys.has(block.key));
+  const added = tail.filter(
+    (block) =>
+      block.kind === 'activity_group' ||
+      (block.entry.content.type === 'text' && block.entry.content.messagePhase === 'commentary')
+  );
+  let workBlockKeys = segment.workBlockKeys;
+  if (removed.length !== added.length || added.some((block, i) => block.key !== removed[i]?.key)) {
+    const keys = new Set(workBlockKeys);
+    for (const block of removed) keys.delete(block.key);
+    for (const block of added) keys.add(block.key);
+    workBlockKeys = keys;
+  }
+  const firstWorkBlockIndex =
+    segment.firstWorkBlockIndex >= 0 && segment.firstWorkBlockIndex < blockEnd
+      ? segment.firstWorkBlockIndex
+      : added[0]
+        ? blockEnd + tail.indexOf(added[0])
+        : -1;
+  return {
+    entries,
+    blocks,
+    workBlockKeys,
+    firstWorkBlockIndex,
+    segments: [
+      { key: segment.key, blockRange: [0, blocks.length], workBlockKeys, firstWorkBlockIndex },
+    ],
+  };
+}
+
 export const buildAssistantTurnRenderLayout = (
+  messageId: string,
+  items: readonly MessageContent[],
+  isTurnFinished: boolean
+): AssistantTurnRenderLayout => {
+  const source = assistantSource(items);
+  const revision = !isTurnFinished && displayRevision(source);
+  if (!revision || assistantItemIndex(items)?.hasPlanSurface)
+    return fullTurnLayout(messageId, items, isTurnFinished);
+  const previous = revision.previous?.deref();
+  const prior = previous && liveLayouts.get(previous);
+  const edits = prior && activityEdits(source);
+  const result =
+    (prior && edits ? updateActivities(messageId, items, prior, edits) : undefined) ??
+    (prior && previous && revision.unchanged >= previous.length - 1
+      ? extendLiveLayout(messageId, items, prior, revision.unchanged)
+      : undefined) ??
+    fullTurnLayout(messageId, items, false);
+  liveLayouts.set(source, result);
+  return result;
+};
+
+const fullTurnLayout = (
   messageId: string,
   items: readonly MessageContent[],
   isTurnFinished: boolean
@@ -305,22 +493,10 @@ export const buildAssistantTurnRenderLayout = (
   const segments: AssistantTurnRenderSegment[] = ranges.map((blockRange, segmentIndex) => {
     const key = `segment:${messageId}:${segmentIndex}`;
 
-    const collapsibleItemIndexes = new Set<number>();
-    if (isTurnFinished) {
-      const segmentEntries = collectSegmentEntries(blocks, blockRange);
-      const segmentContents = segmentEntries.map((entry) => entry.content);
-      segmentEntries.forEach((entry, index) => {
-        if (
-          shouldCollapseAssistantMessageItem({
-            content: entry.content,
-            index,
-            items: segmentContents,
-            isTurnFinished,
-          })
-        )
-          collapsibleItemIndexes.add(entry.itemIndex);
-      });
-    }
+    // Keep the last content block visible even when the reply has no final prose.
+    const visibleFrom = isTurnFinished
+      ? Math.min(answerStart(blocks, blockRange), blockRange[1] - 1)
+      : blockRange[0];
     const segmentWorkBlockKeys = new Set<string>();
     let firstWorkBlockIndex = -1;
     for (let index = blockRange[0]; index < blockRange[1]; index += 1) {
@@ -334,7 +510,7 @@ export const buildAssistantTurnRenderLayout = (
       if (
         block.kind !== 'activity_group' &&
         !isLiveCommentary &&
-        !collapsibleItemIndexes.has(block.entry.itemIndex)
+        (index >= visibleFrom || isNeverCollapsedAssistantItem(block.entry.content))
       )
         continue;
       segmentWorkBlockKeys.add(block.key);
@@ -345,6 +521,16 @@ export const buildAssistantTurnRenderLayout = (
     return { key, blockRange, workBlockKeys: segmentWorkBlockKeys, firstWorkBlockIndex };
   });
 
+  const first = segments[0];
+  if (segments.length === 1 && first) {
+    return {
+      blocks,
+      segments,
+      workBlockKeys: first.workBlockKeys,
+      firstWorkBlockIndex: first.firstWorkBlockIndex,
+      entries,
+    };
+  }
   const workBlockKeys = new Set<string>();
   for (const segment of segments) {
     for (const key of segment.workBlockKeys) {

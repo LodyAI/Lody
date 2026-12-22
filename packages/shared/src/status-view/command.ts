@@ -14,6 +14,7 @@ import {
 import { FractionalIndex, type JitterOptions } from '../vendor/loro-fractional-index';
 import {
   buildStatusViewLayout,
+  statusViewPinnedIds,
   statusViewVisibleChildIds,
   type StatusViewLayoutInput,
   type StatusViewSession,
@@ -121,16 +122,34 @@ const sessionWrite = (
  * An expired snooze is kept, so the restored row stays unread until it is read;
  * `focusRestoredAt` marks it placed, so it does not float.
  */
-const restorePatch = (session: StatusViewSession, nowMs: number): StatusViewSessionPatch =>
-  expiredSnoozeTimestamp(session.snoozedUntil, nowMs) === null
-    ? { snoozedUntil: null, settledAt: null, focusRestoredAt: nowMs }
-    : { settledAt: null, focusRestoredAt: nowMs };
+const leaveSection = (session: StatusViewSession) =>
+  session.isPinned ? { isPinned: false, pinSectionId: null } : {};
+
+const restorePatch = (session: StatusViewSession, nowMs: number): StatusViewSessionPatch => ({
+  ...leaveSection(session),
+  ...(expiredSnoozeTimestamp(session.snoozedUntil, nowMs) === null ? { snoozedUntil: null } : {}),
+  settledAt: null,
+  focusRestoredAt: nowMs,
+});
+
+// A preference alone must never grant permission to edit a session's status.
+function enterSection(session: StatusViewSession): StatusViewSessionPatch {
+  return {
+    ...(session.settledAt != null ? { settledAt: null } : {}),
+    ...(session.snoozedUntil != null ? { snoozedUntil: null } : {}),
+  };
+}
 
 const allowed = (pool: Pool, writes: StatusViewWrite[]): StatusViewWrite[] =>
   writes.every((write) => {
     if (write.type !== 'session') return true;
     const session = pool.get(write.sessionId);
-    return session ? (write.access === 'manage' ? session.canManage : session.canPrefer) : false;
+    if (!session) return false;
+    if (write.access === 'manage') return session.canManage;
+    return (
+      session.canPrefer &&
+      (session.canManage || !('settledAt' in write.patch || 'snoozedUntil' in write.patch))
+    );
   })
     ? writes
     : [];
@@ -200,7 +219,7 @@ function indexBefore(ids: readonly string[], beforeId: string | null): number {
  * woken row records `focusRestoredAt` at its wake-up and keeps the expired
  * `snoozedUntil`, so it stops floating but stays unread until it is read. A row
  * dropped in from Later, Settled or the Pinned area (unpinned) is restored
- * together with its opened sub-conversations, which get no keys of their own.
+ * independently. Only an explicit includeOpened command moves other rows.
  */
 function planFocusMove(
   state: StatusViewState,
@@ -237,7 +256,7 @@ function planFocusMove(
     keyed.set(write.sessionId, write.orderKey);
   }
 
-  const restored = new Set(wasInFocus ? [] : openedTree(pool, sessionId));
+  const restored = new Set(wasInFocus ? [] : [sessionId]);
   const writes: StatusViewWrite[] = [];
   for (const [id, orderKey] of keyed) {
     const session = pool.get(id)!;
@@ -259,8 +278,7 @@ function planFocusMove(
 }
 
 /**
- * Plans against the pinned rows themselves; carried opened rows never move
- * alone. Rows naming a section not read yet are held back, as the layout holds them.
+ * Plan against each explicitly placed row. Rows naming a section not read yet are held back, as the layout holds them.
  */
 function planPinnedMove(
   state: StatusViewState,
@@ -272,8 +290,9 @@ function planPinnedMove(
   jitter: JitterOptions
 ): StatusViewWrite[] {
   if (!pool.has(sessionId)) return [];
+  const eligible = statusViewPinnedIds(state.sessions, state);
   const placements = state.sessions
-    .filter((session) => session.isPinned)
+    .filter((session) => eligible.has(session.id))
     .map((session) => ({
       id: session.id,
       pinSectionId: session.pinSectionId,
@@ -295,6 +314,7 @@ function planPinnedMove(
     jitter
   ).map((write) =>
     sessionWrite(write.sessionId, 'prefer', {
+      ...(write.sessionId === sessionId ? enterSection(pool.get(sessionId)!) : {}),
       isPinned: true,
       pinSectionId: write.pinSectionId ?? null,
       orderKey: write.orderKey,
@@ -328,7 +348,11 @@ export function planStatusViewCommand(
       return allowed(
         pool,
         targets.map((session) =>
-          sessionWrite(session.id, 'manage', { snoozedUntil: command.until, settledAt: null })
+          sessionWrite(session.id, 'manage', {
+            ...leaveSection(session),
+            snoozedUntil: command.until,
+            settledAt: null,
+          })
         )
       );
     }
@@ -347,7 +371,7 @@ export function planStatusViewCommand(
           sessionWrite(session.id, 'manage', {
             settledAt: Math.max(nowMs, session.lastMessageAt ?? 0, session.activityAt ?? 0),
             snoozedUntil: null,
-            ...(session.isPinned ? { isPinned: false, pinSectionId: null } : {}),
+            ...leaveSection(session),
           })
         )
       );
@@ -361,15 +385,18 @@ export function planStatusViewCommand(
       );
     }
     case 'setPinned': {
-      if (!pool.has(command.sessionId)) return [];
+      const current = pool.get(command.sessionId);
+      if (!current) return [];
       if (!command.pinned) {
         return allowed(pool, [
-          sessionWrite(command.sessionId, 'prefer', { isPinned: false, pinSectionId: null }),
+          sessionWrite(command.sessionId, 'prefer', {
+            ...enterSection(current),
+            isPinned: false,
+            pinSectionId: null,
+          }),
         ]);
       }
-      const sectionIds = new Set(state.sections.map((section) => section.id));
-      const inDefaultSection = (session: StatusViewSession) =>
-        !session.pinSectionId || (state.sectionsLoaded && !sectionIds.has(session.pinSectionId));
+      const inDefaultSection = (session: StatusViewSession) => !session.pinSectionId;
       const defaultPins = [...pool.values()]
         .filter(
           (session) =>
@@ -386,7 +413,12 @@ export function planStatusViewCommand(
         jitter
       );
       return allowed(pool, [
-        sessionWrite(command.sessionId, 'prefer', { isPinned: true, pinSectionId: null, orderKey }),
+        sessionWrite(command.sessionId, 'prefer', {
+          ...enterSection(current),
+          isPinned: true,
+          pinSectionId: null,
+          orderKey,
+        }),
       ]);
     }
     case 'move':

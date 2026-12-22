@@ -26,7 +26,7 @@ impl From<&ServerState> for MachineRpcHost {
         Self {
             service: Arc::clone(&st.service),
             machine_id: st.machine_id.clone(),
-            local_user_id: st.local_user_id.clone(),
+            local_user_id: st.current_local_user_id(),
         }
     }
 }
@@ -216,7 +216,7 @@ async fn handle_rpc_preview_status(
                         port: cand.port,
                         path: cand.path,
                     }),
-                    approved_by_user_id: Some(st.local_user_id.clone()),
+                    approved_by_user_id: Some(st.current_local_user_id()),
                 }
             }),
         _ => None,
@@ -245,7 +245,7 @@ async fn handle_rpc_preview_revoke(
     let sid_str = parse_nonempty_str(params, "sessionId")?;
     assert_owner_session_matches(owner_session_id, &sid_str)?;
     let requested_by = parse_nonempty_str(params, "requestedByUserId")?;
-    if requested_by != st.local_user_id {
+    if requested_by != st.current_local_user_id() {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "requestedByUserId does not match local machine owner",
@@ -644,7 +644,7 @@ pub(crate) async fn dispatch_machine_rpc_op(
                     assert_owner_session_matches(owner_session_id, &sid)?;
                     if params["requestedByUserId"]
                         .as_str()
-                        .is_some_and(|u| u != st.local_user_id)
+                        .is_some_and(|u| u != st.current_local_user_id())
                     {
                         return Err(PortError::new(
                             PortErrorKind::Forbidden,
@@ -868,30 +868,36 @@ type ProviderCheckFn = Arc<
 
 pub(crate) fn build_remote_provider_check(
     rt_handle: tokio::runtime::Handle,
-    service: Arc<dyn lody_app::ApplicationService>,
+    service: std::sync::Weak<dyn lody_app::ApplicationService>,
     data_dir: std::path::PathBuf,
     home_dir: String,
     machine_id: String,
     local_user_id: String,
     host: std::collections::BTreeMap<String, String>,
 ) -> ProviderCheckFn {
-    let project_host = crate::project_ipc::ProjectControlHost {
-        service: Arc::clone(&service),
-        data_dir,
-        home_dir,
-        machine_id: machine_id.clone(),
-    };
-    let rpc_host = MachineRpcHost {
-        service: Arc::clone(&service),
-        machine_id: machine_id.clone(),
-        local_user_id,
-    };
     Arc::new(move |ws, method, params, emit| {
+        let Some(service) = service.upgrade() else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "daemon stopping",
+            ));
+        };
         if is_plaintext_streams_machine_rpc(method) {
+            let project_host = crate::project_ipc::ProjectControlHost {
+                service: Arc::clone(&service),
+                data_dir: data_dir.clone(),
+                home_dir: home_dir.clone(),
+                machine_id: machine_id.clone(),
+            };
+            let rpc_host = MachineRpcHost {
+                service,
+                machine_id: machine_id.clone(),
+                local_user_id: local_user_id.clone(),
+            };
             return dispatch_plaintext_streams_rpc(
                 &rt_handle,
-                project_host.clone(),
-                rpc_host.clone(),
+                project_host,
+                rpc_host,
                 ws,
                 method,
                 params,

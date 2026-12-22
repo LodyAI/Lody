@@ -294,7 +294,9 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                                                     )
                                                   : id === '../../services/e2ee-open-key-round.mjs'
                                                     ? { makeDesktopOpenKeyRound }
-                                                    : requireFromSource(id)
+                                                    : id === '../../app-language'
+                                                      ? { translateAppText: (key) => key }
+                                                      : requireFromSource(id)
   })
   return exports
 }

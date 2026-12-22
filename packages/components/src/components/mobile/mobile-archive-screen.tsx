@@ -164,7 +164,9 @@ export function MobileArchiveScreen({
             <>
               <Button variant="ghost" size="large" icon onClick={onOpenMobileDrawer}>
                 <PanelLeft {...stylex.props(styles.icon)} />
-                <span {...stylex.props(styles.srOnly)}>Open sidebar</span>
+                <span {...stylex.props(styles.srOnly)}>
+                  {t('sidebar.mobile.open', 'Open sidebar')}
+                </span>
               </Button>
               <div {...stylex.props(styles.titleGroup)}>
                 <Archive {...stylex.props(styles.iconMuted)} />

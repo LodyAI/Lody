@@ -1,3 +1,4 @@
+import { assistantItemIndex } from '../../lib/assistant-item-index';
 import type { MessageContent, SessionHistory, SessionHistoryParsed, SessionId } from '@lody/shared';
 import {
   loadedStart,
@@ -39,6 +40,7 @@ const EMPTY_CHAT_STREAM_ITEM: ChatStreamItem = { type: 'empty' };
 
 /** Local-worktree base notices describe where the conversation starts, not a turn. */
 const isLocalWorktreeBaseMessage = (message: SessionHistoryParsed): boolean =>
+  assistantItemIndex(message.items)?.hasNotices !== false &&
   message.items.some(
     (item) =>
       item.type === 'system_notice' &&
@@ -48,6 +50,7 @@ const isLocalWorktreeBaseMessage = (message: SessionHistoryParsed): boolean =>
 
 const parseHistoryItemsForRender = (rawItems: unknown): MessageContent[] => {
   if (!Array.isArray(rawItems)) return [];
+  if (assistantItemIndex(rawItems)?.normalized) return rawItems;
   return rawItems
     .map((item) => normalizeMessageContent(item))
     .filter((item): item is MessageContent => item !== null);

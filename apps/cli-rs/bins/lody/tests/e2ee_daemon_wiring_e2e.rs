@@ -76,6 +76,21 @@ struct MockCloudState {
     request_poll: Option<(String, Arc<tokio::sync::Notify>)>,
 }
 
+impl MockCloudState {
+    fn frame(&self, stream: &str, id: &str) -> Option<Vec<u8>> {
+        let slot = self
+            .streams
+            .get(&("lody-ec".to_string(), stream.to_string()))?;
+        slot.items.iter().find_map(|(_, _, payload)| {
+            let envelope: Value = serde_json::from_slice(payload).ok()?;
+            if envelope.get("id")?.as_str()? != id {
+                return None;
+            }
+            hex::decode(envelope.get("frame")?.as_str()?).ok()
+        })
+    }
+}
+
 impl Default for MockCloudState {
     fn default() -> Self {
         let (notify, _rx) = watch::channel(0_u64);
@@ -678,6 +693,7 @@ impl RunningDaemon {
                     exit_on_stdin_eof: false,
                     shutdown_budget: None,
                     external_shutdown: Some(ext_shutdown),
+                    ..Default::default()
                 },
             )
             .await
@@ -976,20 +992,7 @@ async fn encrypted_rpc_call(
     }
 
     let response_frame = loop {
-        let frame = {
-            let state = context.cloud.lock();
-            state
-                .streams
-                .get(&("lody-ec".to_string(), res_stream.clone()))
-                .and_then(|slot| {
-                    slot.items.iter().find_map(|(_, _, payload)| {
-                        let envelope: Value = serde_json::from_slice(payload).ok()?;
-                        (envelope.get("id")?.as_str()? == req_id_hex)
-                            .then(|| hex::decode(envelope.get("frame")?.as_str()?).ok())
-                            .flatten()
-                    })
-                })
-        };
+        let frame = context.cloud.lock().frame(&res_stream, &req_id_hex);
         if let Some(frame) = frame {
             break frame;
         }
@@ -2012,7 +2015,7 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
     assert_eq!(caps["codeCollabV3E2eeDiffList"], 1);
     assert_eq!(caps["codeCollabV3E2eeFiles"], 1);
     assert_eq!(caps["codeCollabV3E2eeDiff"], 1);
-    assert!(caps.get("codeCollabV3E2eeSave").is_none());
+    assert_eq!(caps["codeCollabV3E2eeSave"], 1);
 
     // Register local project & session in the daemon's real Flock project store.
     use lody_ports::ProjectStorePort as _;
@@ -2269,7 +2272,7 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
         );
     }
 
-    // 3. LocalOnly `code-collab/v3-context` and forbidden `code-collab/v3-save` are both dropped
+    // 3. LocalOnly `code-collab/v3-context` is dropped
     // with no response on E2EE Streams.
     let v3_context_id = hex::encode([0x54_u8; 16]);
     let _ = encrypted_rpc_call(
@@ -2281,8 +2284,9 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
         false,
     )
     .await;
-    let v3_save_id = hex::encode([0x5B_u8; 16]);
-    let _ = encrypted_rpc_call(
+    let draft = b"saved\n";
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(draft)));
+    let (ok, saved) = encrypted_rpc_call(
         &rpc_ctx,
         0x5B,
         "code-collab/v3-save",
@@ -2291,17 +2295,49 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
             "rootId": "main",
             "hostInstance": snapshot.host_instance,
             "capabilityGeneration": 1,
-            "op": "status",
+            "op": "single",
+            "path": "README.md",
+            "baseVersion": file_res["file"]["version"],
+            "baseDigest": file_res["file"]["digest"],
+            "newDigest": digest,
+            "rawBytes": draft.len(),
+            "data": "c2F2ZWQK",
             "saveId": "0123456789abcdef0123456789abcdef",
         }),
         None,
-        false,
+        true,
     )
     .await;
+    assert!(ok, "{saved}");
+    assert_eq!(saved["status"], "ok", "{saved}");
+    assert_eq!(saved["digest"], digest);
+    assert_eq!(std::fs::read(repo_dir.join("README.md")).unwrap(), draft);
+    let save_key = lody_sqlite::RealtimeJournalKey::from_genesis_bytes(
+        ws.clone(),
+        &owner.genesis_hash,
+        machine_id.clone(),
+        hex::encode([0x5B_u8; 16]),
+    );
+    let record = journal_db
+        .load(&save_key)
+        .unwrap()
+        .expect("durable write claim");
+    let req_stream = e2ee_rpc_req_stream_id(ws_id, &machine_id).expect("req stream");
+    {
+        let state = cloud.lock();
+        let id = hex::encode([0x5B_u8; 16]);
+        assert_eq!(
+            record.sealed_request_bytes,
+            state.frame(&req_stream, &id).unwrap()
+        );
+        assert_eq!(
+            record.sealed_response_bytes.unwrap(),
+            state.frame(&res_stream, &id).unwrap()
+        );
+    }
 
     // 4. Raw inbound envelope padded with whitespace > 262,144 bytes (compact < 1 KiB) AND
     // multi-chunk (`part_count = 2`) v3 request are both intercepted before execution.
-    let req_stream = e2ee_rpc_req_stream_id(ws_id, &machine_id).expect("req stream");
     let resource = rpc_resource_id(&machine_id);
     let owner_p384 = derive_device_p384_key(
         &owner.owner_secrets.signature_seed,
@@ -2429,10 +2465,6 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
             assert_ne!(
                 id, v3_context_id,
                 "LocalOnly v3-context must be rejected with no response"
-            );
-            assert_ne!(
-                id, v3_save_id,
-                "Forbidden v3-save must be rejected with no response"
             );
             assert_ne!(
                 id, padded_id,

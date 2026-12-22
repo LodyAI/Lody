@@ -410,6 +410,36 @@ describe('WorkspaceGitService', () => {
     });
   });
 
+  it('keeps a member branch when its directory was left unmaterialized inside the parent checkout', async () => {
+    await withRepo(async (cwd, git) => {
+      await git([
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.com',
+        'commit',
+        '--allow-empty',
+        '-m',
+        'fixture',
+      ]);
+      const run = projectRun();
+      for (const member of Object.values(run.members)) {
+        member.branch = `topic-${member.path}`;
+        await mkdir(join(cwd, member.path));
+      }
+      const { service, meta } = fixture();
+      meta.set(owner, { projectRun: run });
+      await service.syncSession(owner, {
+        getWorkdir: () => cwd,
+        exec: async (command, args, workdir) =>
+          (await exec(command, args, { cwd: workdir })).stdout,
+      });
+      expect(
+        Object.values(meta.get(owner)?.projectRun?.members ?? {}).map((member) => member.branch)
+      ).toEqual(['topic-web', 'topic-api']);
+    });
+  });
+
   it('does not invent a branch for non-Git folders or overwrite a known branch after a probe failure', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'lody-nongit-'));
     try {

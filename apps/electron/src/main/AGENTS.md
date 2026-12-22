@@ -25,6 +25,10 @@ for subsequent E2EE calls. Identity observers run only after confirmed auth chan
 transport uncertainty neither clears the binding nor publishes sign-out. Ordinary
 renderer bootstrap snapshots retain their existing seven-day lifetime.
 
+User-facing main text (menus, tray, dialogs, file filters) uses `app-language.ts`
+over `locales/*.json`; `check-i18n` scans it. It stays free of stores so `index.ts`
+startup dialogs can use the persisted renderer choice.
+
 ## Diagnostics
 
 Resource links use `lody://` in every channel; startup never replaces an existing

@@ -11,7 +11,7 @@ const nativeState = vi.hoisted(() => ({
 }));
 // Resolve Electron from its owning app; components does not depend on Electron at runtime.
 vi.mock('../../../apps/electron/node_modules/electron', () => ({
-  app: { focus() {} },
+  app: { focus() {}, isReady: () => false },
   dialog: {
     showMessageBox: () => {
       nativeState.unloadPrompts += 1;

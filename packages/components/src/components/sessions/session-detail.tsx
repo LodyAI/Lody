@@ -29,6 +29,7 @@ import {
   resolveSidebarLogicalParentRowId,
 } from './session-list-rows';
 import { MobileLaterSheet } from '../mobile/mobile-later-sheet';
+import { isDefaultSessionPin } from '@/lib/sidebar-status-group';
 import {
   useCanManageSessionStatus,
   useMobileStatusActions,
@@ -207,6 +208,7 @@ import {
   createSidePanelInstance,
   DetachedPanelWindowPortal,
   formatDetachedPanelWindowTitle,
+  formatPrTabDisplayTitle,
   getEffectiveSidePanelTabSplit,
   getSidePanelTabCloseFallback,
   getSidePanelTabSelection,
@@ -217,6 +219,8 @@ import {
   isPersistableSidePanelSelection,
   isSingletonSidePanelKind,
   isViewerTabId,
+  isWorkspacePersistentDetachedKind,
+  normalizeSidePanelInstance,
   orderSidePanelTabs,
   parseSidePanelKindFromId,
   parseSideSessionPanelTabId,
@@ -224,15 +228,25 @@ import {
   renameSidePanelTabIdInOrder,
   reorderSidePanelTabIds,
   SIDE_PANEL_REGISTRY,
-  useDetachedPanelWindows,
-  type DetachedPanelWindowEntry,
+  useSessionDetachedPanels,
+  workspaceDetachedPanelsStore,
+  type ActiveSessionDetachedBridge,
+  type PendingSessionRedockRequest,
   type PersistablePanelInstanceKind,
+  type SessionDetachedPanelWindowEntry,
+  type SessionScopedDetachedKind,
   type SidePanelInstance,
   type SidePanelKind,
   type SidePanelTabSplit,
   type SingletonSidePanelKind,
   type SplittableSidePanelKind,
+  type ViewerTab,
+  type WorkspaceDetachedPanelPayload,
 } from './side-panel';
+import {
+  clearFileViewerScrollTop,
+  clearFileViewerUnsavedDraft,
+} from './side-panel/file-viewer-view-state-cache';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { getSessionTabCloseTarget, type SessionTabFocusRegion } from './session-tab-close-target';
 import {
@@ -484,16 +498,16 @@ type DetachedPanelWindowBridge = {
   popDrill: (windowTabId: string) => void;
   dockBack: (tabId: string) => void;
   renderBody: (
-    entry: DetachedPanelWindowEntry,
-    kind: SidePanelKind,
+    entry: SessionDetachedPanelWindowEntry,
+    kind: SessionScopedDetachedKind,
     displayedViewerTab: ViewerTab | null,
     handlers: DetachedPanelBodyHandlers
   ) => ReactNode;
 };
 
 type DetachedSidePanelItemProps = {
-  entry: DetachedPanelWindowEntry;
-  kind: SidePanelKind;
+  entry: SessionDetachedPanelWindowEntry;
+  kind: SessionScopedDetachedKind;
   displayedViewerTab: ViewerTab | null;
   headerTitle: string;
   windowTitle: string;
@@ -652,40 +666,6 @@ const DetachedSidePanelItem = memo(function DetachedSidePanelItem({
     </DetachedPanelWindowPortal>
   );
 }, areDetachedSidePanelItemPropsEqual);
-
-type ViewerTab =
-  | {
-      id: string;
-      type: 'file';
-      filePath: string;
-      fileId?: string;
-      label: string;
-      startLine?: number;
-      endLine?: number;
-      focusRequestSeq?: number;
-      /** One-shot request to enter the executable HTML preview after opening. */
-      htmlPreviewRequestSeq?: number;
-    }
-  | {
-      id: string;
-      type: 'diff';
-      turnId: string;
-      filePaths: string[];
-      focusFilePath: string | null;
-      focusComment?: DiffCommentFocusTarget | null;
-      focusRequestSeq: number;
-      mode?: 'conversation' | 'base';
-      label: string;
-    }
-  | {
-      /** A message attachment: bytes come from the attachment store, not a workspace path. */
-      id: string;
-      type: 'attachment';
-      file: SessionFilePayload;
-      /** The Session whose message carried it; `file.storageSessionId` wins when set. */
-      sessionId: SessionId;
-      label: string;
-    };
 
 const getViewerTabAnalyticsType = (tabId: string): 'file' | 'diff' | 'attachment' =>
   tabId.startsWith('file:') ? 'file' : tabId.startsWith('attachment:') ? 'attachment' : 'diff';
@@ -1477,12 +1457,23 @@ const SessionDetail = ({
   const [activeViewerTabId, setActiveViewerTabId] = useState<string | null>(
     () => getInitialTabState().activeViewerTabId
   );
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const detachedWorkspaceId = currentWorkspaceId ?? runtime?.workspaceId ?? null;
   const activeSidebarTabKind = activeSidebarTab ? parseSidePanelKindFromId(activeSidebarTab) : null;
-  const detachedCloseHandlerRef = useRef<(tabId: string, kind: SidePanelKind) => void>(() => {});
-  const detachedPanels = useDetachedPanelWindows({
-    resetKey: sessionId,
-    onUserClosedDetachedWindow: (tabId, kind) => detachedCloseHandlerRef.current(tabId, kind),
+  const detachedCloseHandlerRef = useRef<
+    (tabId: string, kind: SessionScopedDetachedKind) => void
+  >(() => {});
+  const activeSessionDetachedBridgeRef = useRef<ActiveSessionDetachedBridge | null>(null);
+  const consumePendingRedockRef = useRef<(request: PendingSessionRedockRequest) => void>(() => {});
+  const detachedPanels = useSessionDetachedPanels({
+    workspaceId: isMobile ? null : detachedWorkspaceId,
+    rootSessionId: sessionId,
+    bridgeRef: activeSessionDetachedBridgeRef,
+    onConsumePendingRedock: (request) => consumePendingRedockRef.current(request),
+    onUserClosedSessionScopedWindow: (tabId, kind) => detachedCloseHandlerRef.current(tabId, kind),
   });
+  const { workspaceDetachedTabIds } = detachedPanels;
   const setDynamicSidePanelLabel = useCallback((tabId: string, label: string | null) => {
     setDynamicSidePanelLabels((current) => {
       const normalized = label?.trim() || null;
@@ -1614,7 +1605,6 @@ const SessionDetail = ({
   const routeTargetWorkspaceSlug = useWorkspaceRouteTargetSlug();
   const atomWorkspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const workspaceSlug = routeTargetWorkspaceSlug ?? atomWorkspaceSlug;
-  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
   const pendingSessionLink = useAtomValue(pendingSessionLinkAtom);
   const clearPendingSessionLink = useSetAtom(pendingSessionLinkAtom);
   // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
@@ -1622,7 +1612,6 @@ const SessionDetail = ({
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const exportAllowed = useWorkspaceFeature('export');
   const previewAllowed = useWorkspaceFeature('remote-preview');
-  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const runtimeInitializing = useAtomValue(runtimeInitializingAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localHomeDir = useAtomValue(localHomeDirAtom);
@@ -1723,29 +1712,26 @@ const SessionDetail = ({
     () =>
       viewerTabs.some(
         (tab) =>
+          !workspaceDetachedTabIds.has(tab.id) &&
           (tab.type === 'file' || tab.type === 'diff') &&
           (!isMobile || tab.id === activeViewerTabId)
       ),
-    [activeViewerTabId, isMobile, viewerTabs]
+    [activeViewerTabId, isMobile, viewerTabs, workspaceDetachedTabIds]
   );
   const hasLiveDiffViewerTabs = useMemo(
     () =>
       viewerTabs.some(
         (tab) =>
+          !workspaceDetachedTabIds.has(tab.id) &&
           tab.type === 'diff' &&
           (tab.mode === 'base' || tab.turnId === 'all-changes') &&
           (!isMobile || tab.id === activeViewerTabId)
       ),
-    [activeViewerTabId, isMobile, viewerTabs]
+    [activeViewerTabId, isMobile, viewerTabs, workspaceDetachedTabIds]
   );
-  const isChangesDetached = detachedPanels.detachedTabIds.has('changes');
-  const isFilesDetached = detachedPanels.detachedTabIds.has('files');
-  const isChangesSidebarActive =
-    isChangesDetached || (isSidebarVisible && activeSidebarTabKind === 'changes');
+  const isChangesSidebarActive = isSidebarVisible && activeSidebarTabKind === 'changes';
   const isFileProviderSidebarActive =
-    isChangesSidebarActive ||
-    isFilesDetached ||
-    (isSidebarVisible && activeSidebarTabKind === 'files');
+    isChangesSidebarActive || (isSidebarVisible && activeSidebarTabKind === 'files');
   const isSessionStateCurrent = localStateSessionId === sessionId;
   const activeSessionFileProviderRequested = Boolean(
     activeSession &&
@@ -1762,9 +1748,7 @@ const SessionDetail = ({
       fileProviderRequestedByInteraction)
   );
   const activeSessionNeedsFilesBrowse = Boolean(
-    isFilesDetached ||
-    (isSidebarVisible && activeSidebarTabKind === 'files') ||
-    mobileFilesBrowserOpen
+    (isSidebarVisible && activeSidebarTabKind === 'files') || mobileFilesBrowserOpen
   );
   const activeSessionNeedsChangesDiff = Boolean(
     isChangesSidebarActive ||
@@ -2462,10 +2446,13 @@ const SessionDetail = ({
   ]);
 
   // Reflect the active session's status in the favicon (web) or dock badge (electron).
-  // Priority: waiting > working > unread > idle.
+  // Priority: waiting > working > unread > idle. Unread is per tab, so any tab counts.
   const tabStatus = useMemo<TabStatus>(() => {
     if (!activeSession) return null;
-    const hasUnread = sessionHasUnreadMessages(activeSession);
+    const hasUnread =
+      sessionHasUnreadMessages(activeSession) ||
+      visibleChildSessions.some((child) => sessionHasUnreadMessages(child)) ||
+      visibleSideSessions.some((child) => sessionHasUnreadMessages(child));
     const isWaiting = activeSessionLiveStatus?.type === 'requestPermission';
     // CLI-reported presence is the fact source for "working"; persistent goal
     // state and meta dispatch pointers do not imply a prompt is running.
@@ -2474,7 +2461,7 @@ const SessionDetail = ({
     if (isWorking) return 'working';
     if (hasUnread) return 'unread';
     return 'idle';
-  }, [activeSession, activeSessionLiveStatus]);
+  }, [activeSession, activeSessionLiveStatus, visibleChildSessions, visibleSideSessions]);
   useTabStatus(tabStatus);
   // The Repositories panel in the conversation selects a Member; the PR tab,
   // URL target and header must describe that same repository.
@@ -4750,7 +4737,7 @@ const SessionDetail = ({
       if (!target) {
         const ownerWindow =
           destination.kind === 'detached'
-            ? detachedPanels.detachedWindows.find(
+            ? detachedPanels.sessionDetachedWindows.find(
                 (entry) => entry.tabId === destination.windowTabId
               )?.popup
             : undefined;
@@ -4969,7 +4956,12 @@ const SessionDetail = ({
           return mutated ? next : current;
         });
         for (const [fromId, toId] of nextIdByPreviousId) {
-          detachedPanels.renameDetachedTabId(fromId, toId);
+          const updated = nextTabByPreviousId.get(fromId);
+          detachedPanels.renameDetachedTabId(
+            fromId,
+            toId,
+            updated?.type === 'file' ? updated : undefined
+          );
         }
       }
     })();
@@ -5560,16 +5552,37 @@ const SessionDetail = ({
   );
 
   const teardownClosedSidePanelTabs = useCallback(
-    (closingIds: ReadonlySet<string>) => {
+    (
+      closingIds: ReadonlySet<string>,
+      options: { readonly alreadyReleasedDetachedResources?: boolean } = {}
+    ) => {
       if (closingIds.size === 0) return;
       for (const id of closingIds) {
-        if (detachedPanels.detachedTabIds.has(id)) detachedPanels.dockTab(id);
+        const wasWorkspaceDetached = workspaceDetachedTabIds.has(id);
+        if (!options.alreadyReleasedDetachedResources && detachedPanels.detachedTabIds.has(id)) {
+          detachedPanels.closeDetachedTab(id);
+        }
         clearDetachedDrillStack(id);
         setDynamicSidePanelLabel(id, null);
-        if (parseSidePanelKindFromId(id) === 'browser' && activeBrowserSession) {
+        // Workspace-detached browsers are destroyed by `workspaceDetachedPanelsStore`
+        // using the record's `subjectSessionId`; only destroy docked ones here.
+        if (
+          !options.alreadyReleasedDetachedResources &&
+          !wasWorkspaceDetached &&
+          parseSidePanelKindFromId(id) === 'browser' &&
+          activeBrowserSession
+        ) {
           void getPublicBrowserBridge()
             ?.destroy(toPublicBrowserId(activeBrowserSession.id, id))
             .catch(() => {});
+        }
+      }
+      if (!options.alreadyReleasedDetachedResources && activeSession) {
+        for (const tab of viewerTabs) {
+          if (tab.type === 'file' && closingIds.has(tab.id)) {
+            clearFileViewerScrollTop(activeSession.id, tab.filePath);
+            clearFileViewerUnsavedDraft(activeSession.id, tab.filePath);
+          }
         }
       }
       if (closingIds.has('pr')) {
@@ -5617,11 +5630,14 @@ const SessionDetail = ({
     [
       activeBrowserSession,
       activePrTab?.isAssociated,
+      activeSession,
       clearDetachedDrillStack,
       detachedPanels,
       mobileFileViewerTabId,
       replaceSessionUrlPr,
       setDynamicSidePanelLabel,
+      viewerTabs,
+      workspaceDetachedTabIds,
     ]
   );
 
@@ -5836,10 +5852,12 @@ const SessionDetail = ({
     if (!targetSession || targetSession.isArchived) {
       return;
     }
-    void setSessionPinned(targetSession.id, !targetSession.isPinned).catch((error: unknown) => {
-      console.error('Failed to update session pin state', error);
-      toast.error(t('sessions.pin.updateFailed', 'Failed to update pinned state'));
-    });
+    void setSessionPinned(targetSession.id, !isDefaultSessionPin(targetSession)).catch(
+      (error: unknown) => {
+        console.error('Failed to update session pin state', error);
+        toast.error(t('sessions.pin.updateFailed', 'Failed to update pinned state'));
+      }
+    );
   }, [activeDraftTab, activeTabSession, setSessionPinned, t]);
 
   const handleSwitchSessionTab = useCallback(
@@ -6255,12 +6273,7 @@ const SessionDetail = ({
   const resolveDetachedWindowTitle = useCallback(
     (kind: SidePanelKind, panelTitle: string, detail?: string | null): string => {
       const resolvedDetail =
-        detail ??
-        (kind === 'pr' && activePrTab
-          ? activePrTab.provider === 'gitlab'
-            ? `!${activePrTab.prNumber}`
-            : `#${activePrTab.prNumber}`
-          : null);
+        detail ?? (kind === 'pr' && activePrTab ? formatPrTabDisplayTitle(activePrTab) : null);
       const resolvedRepo =
         kind === 'pr' && activePrTab ? activePrTab.repoFullName : sessionWindowRepoName;
       return formatDetachedPanelWindowTitle({
@@ -6287,7 +6300,7 @@ const SessionDetail = ({
       const kind = tab?.kind ?? parseSidePanelKindFromId(tabId);
       if (!kind) return;
       const title = resolveDetachedWindowTitle(kind, tab?.label ?? tabId);
-      void detachedPanels.detachTab(tabId, kind, title, coords).then((opened) => {
+      const afterDetachOpened = (opened: boolean) => {
         if (!opened) return;
         const sideSessionId = parseSideSessionPanelTabId(tabId);
         if (sideSessionId) {
@@ -6306,9 +6319,97 @@ const SessionDetail = ({
         if (activeSidePanelTabIdRef.current === tabId) {
           selectSidePanelTab(fallbackTabId);
         }
-      });
+      };
+
+      if (isWorkspacePersistentDetachedKind(kind)) {
+        if (!detachedWorkspaceId || !runtime || !workspaceSlug) return;
+        let payload: WorkspaceDetachedPanelPayload | null = null;
+        let subjectSessionId: SessionId = activeSession?.id ?? sessionId;
+        if (kind === 'file' || kind === 'diff' || kind === 'attachment') {
+          const viewerTab = viewerTabs.find((candidate) => candidate.id === tabId);
+          if (!viewerTab) return;
+          if (viewerTab.type === 'file') {
+            payload = { kind: 'file', tab: viewerTab };
+          } else if (viewerTab.type === 'diff') {
+            payload = { kind: 'diff', tab: viewerTab };
+            if ((viewerTab.mode ?? 'conversation') === 'conversation' && activeSessionTabId) {
+              subjectSessionId = activeSessionTabId;
+            }
+          } else {
+            payload = { kind: 'attachment', tab: viewerTab };
+            subjectSessionId = viewerTab.sessionId;
+          }
+        } else if (kind === 'pr') {
+          if (!activePrTab) return;
+          payload = {
+            kind: 'pr',
+            prTab: activePrTab,
+            prSessionId,
+            actionSessionId: activeSessionTabId,
+          };
+        } else if (kind === 'files') {
+          payload = { kind: 'files' };
+        } else if (kind === 'changes') {
+          payload = { kind: 'changes' };
+        } else if (kind === 'browser') {
+          if (!activeBrowserSession || !previewAllowed) return;
+          subjectSessionId = activeBrowserSession.id;
+          payload = { kind: 'browser' };
+        } else if (kind === 'ios-simulator') {
+          if (!activeIosSimulatorSession) return;
+          subjectSessionId = activeIosSimulatorSession.id;
+          payload = { kind: 'ios-simulator', isPrimary: tabId === primaryIosSimulatorTabId };
+        } else if (kind === 'android-emulator') {
+          if (!activeAndroidEmulatorSession) return;
+          subjectSessionId = activeAndroidEmulatorSession.id;
+          payload = { kind: 'android-emulator', isPrimary: tabId === primaryAndroidEmulatorTabId };
+        }
+        if (!payload) return;
+        void workspaceDetachedPanelsStore
+          .openPanel({
+            workspaceId: detachedWorkspaceId,
+            workspaceSlug,
+            runtime,
+            rootSessionId: sessionId,
+            subjectSessionId,
+            tabId,
+            title,
+            rootLabel: tab?.label ?? tabId,
+            sessionTitle: sessionWindowContextTitle,
+            repoName:
+              kind === 'pr' && activePrTab ? activePrTab.repoFullName : sessionWindowRepoName,
+            payload,
+            coords,
+          })
+          .then(afterDetachOpened);
+        return;
+      }
+
+      void detachedPanels.detachSessionScopedTab(tabId, kind, title, coords).then(afterDetachOpened);
     },
-    [allSidePanelTabById, detachedPanels, resolveDetachedWindowTitle, selectSidePanelTab]
+    [
+      activeAndroidEmulatorSession,
+      activeBrowserSession,
+      activeIosSimulatorSession,
+      activePrTab,
+      activeSession?.id,
+      activeSessionTabId,
+      allSidePanelTabById,
+      detachedPanels,
+      detachedWorkspaceId,
+      prSessionId,
+      previewAllowed,
+      primaryAndroidEmulatorTabId,
+      primaryIosSimulatorTabId,
+      resolveDetachedWindowTitle,
+      runtime,
+      selectSidePanelTab,
+      sessionId,
+      sessionWindowContextTitle,
+      sessionWindowRepoName,
+      viewerTabs,
+      workspaceSlug,
+    ]
   );
 
   // Promote any dirty file drilled inside a detached window into docked viewerTabs
@@ -6362,8 +6463,7 @@ const SessionDetail = ({
 
   detachedCloseHandlerRef.current = (tabId, kind) => {
     const promotedDirtyId = promoteDirtyDrillFiles(tabId);
-    const isDirtyFile = kind === 'file' && viewerTabSaveStates[tabId]?.dirty === true;
-    if (SIDE_PANEL_REGISTRY[kind].redockOnDetachedClose || isDirtyFile || promotedDirtyId) {
+    if (SIDE_PANEL_REGISTRY[kind].redockOnDetachedClose || promotedDirtyId) {
       ensureSidePanelTabOrderIncludes(tabId);
       revealRightSidebar();
       selectSidePanelTab(promotedDirtyId ?? tabId);
@@ -6371,6 +6471,97 @@ const SessionDetail = ({
     }
     handleSidePanelTabClose(tabId);
   };
+
+  const applyWorkspaceDetachedRedock = useCallback(
+    (params: {
+      readonly tabId: string;
+      readonly kind: SidePanelKind;
+      readonly selectTabId: string;
+      readonly viewerTabsToUpsert: readonly ViewerTab[];
+      readonly prTab?: SelectedPrTab;
+    }) => {
+      if (params.viewerTabsToUpsert.length > 0) {
+        setViewerTabs((current) => {
+          const next = [...current];
+          for (const incoming of params.viewerTabsToUpsert) {
+            const idx = next.findIndex((existing) => existing.id === incoming.id);
+            if (idx >= 0) next[idx] = incoming;
+            else next.push(incoming);
+          }
+          return next;
+        });
+      }
+      if (isPersistablePanelInstanceKind(params.kind)) {
+        const instance = normalizeSidePanelInstance(params.kind, params.tabId);
+        if (!openedPanelInstancesRef.current.some((item) => item.id === instance.id)) {
+          openedPanelInstancesRef.current = [...openedPanelInstancesRef.current, instance];
+        }
+        setOpenedPanelInstances((current) =>
+          current.some((item) => item.id === instance.id) ? current : [...current, instance]
+        );
+      }
+      if (params.prTab) {
+        setSelectedPrTab({ ...params.prTab, sessionId });
+      }
+      setSidePanelTabOrder((current) => {
+        const next = [...current];
+        for (const id of [
+          params.tabId,
+          ...params.viewerTabsToUpsert.map((tab) => tab.id),
+          params.selectTabId,
+        ]) {
+          if (!next.includes(id)) next.push(id);
+        }
+        return next;
+      });
+      revealRightSidebar();
+      selectSidePanelTab(params.selectTabId);
+      semanticRouterRef.current?.activate('side-panel');
+    },
+    [revealRightSidebar, selectSidePanelTab, sessionId]
+  );
+
+  consumePendingRedockRef.current = (pending) => {
+    applyWorkspaceDetachedRedock({
+      tabId: pending.ensureTabId,
+      kind: pending.kind,
+      selectTabId: pending.selectTabId,
+      viewerTabsToUpsert: pending.viewerTabsToUpsert,
+      ...(pending.prTab ? { prTab: pending.prTab } : {}),
+    });
+  };
+
+  activeSessionDetachedBridgeRef.current = detachedWorkspaceId
+    ? {
+        workspaceId: detachedWorkspaceId,
+        rootSessionId: sessionId,
+        dockTab: applyWorkspaceDetachedRedock,
+        onUserClosedCleanTab: (tabId) => {
+          teardownClosedSidePanelTabs(new Set([tabId]), {
+            alreadyReleasedDetachedResources: true,
+          });
+        },
+        onUserClosedDirtyTab: applyWorkspaceDetachedRedock,
+        addDocumentSelection: (selection) => {
+          if (!activeSession || activeSession.isArchived) return false;
+          const chat = chatRefsMap.current.get(activeSession.id);
+          return !closedConversationIds.has(activeSession.id) &&
+            chat &&
+            'addDocumentSelection' in chat
+            ? chat.addDocumentSelection(selection)
+            : false;
+        },
+        addCommentReference: handleAddCommentReferenceToActiveChatInput,
+        addVisualAnnotationReference: (reference) =>
+          activeSession ? handleAddPreviewAnnotationToChat(activeSession.id, reference) : false,
+        toggleVisualAnnotationReference: (reference) =>
+          activeSession ? handleTogglePreviewAnnotationInChat(activeSession.id, reference) : false,
+        attachSimulatorScreenshot: handleAttachSimulatorScreenshot,
+        openPrTab: handleOpenPrTab,
+        syncSaveState: handleViewerTabSaveStateChange,
+        setDynamicLabel: setDynamicSidePanelLabel,
+      }
+    : null;
   const resolveFocusedTabCloseTarget = useCallback(
     () =>
       getSessionTabCloseTarget({
@@ -6511,7 +6702,7 @@ const SessionDetail = ({
   const conversationLiveStatusMap = useAtomValue(conversationLiveStatusAtom);
   /** The conversation's tier, from the same Tab roll-up the home list classifies with. */
   const activeStatusTier = useMemo(() => {
-    if (!activeSession || activeSession.isArchived || activeSession.isPinned) return null;
+    if (!activeSession || activeSession.isArchived) return null;
     const live = new Map<string, SessionStatus>();
     for (const [id, status] of Object.entries(conversationLiveStatusMap))
       if (status) live.set(id, status);
@@ -7340,7 +7531,10 @@ const SessionDetail = ({
             onClick: () => mobileStatusActions.settle(statusSessionId),
           });
         }
-        if (activeStatusTier !== 'focus') {
+        if (
+          activeStatusTier !== 'focus' ||
+          (activeSession.isPinned && activeSession.pinSectionId)
+        ) {
           mobileMenuActions.push({
             id: 'move-to-focus',
             icon: <Focus {...stylex.props(detailStyles.icon14)} />,
@@ -8651,7 +8845,10 @@ const SessionDetail = ({
       ? openedBrowserInstances.map((instance) => instance.id)
       : (cachedBrowserInstanceIdsRef.current.get(browserSession.id) ?? ['browser']);
     return instanceIdsToRender.map((instanceId) => {
-      if (isCurrentSession && detachedPanels.detachedTabIds.has(instanceId)) {
+      if (
+        (isCurrentSession && detachedPanels.detachedTabIds.has(instanceId)) ||
+        detachedPanels.detachedBrowserIds.has(toPublicBrowserId(browserSession.id, instanceId))
+      ) {
         return null;
       }
       const isCurrentBrowserActive =
@@ -8685,7 +8882,7 @@ const SessionDetail = ({
     openTurnDiff: openTurnDiffWithDestination,
     popDrill: popDetachedDrillTab,
     dockBack: handleSidePanelTabDockBack,
-    renderBody: (entry, kind, displayedViewerTab, handlers) => {
+    renderBody: (entry, _kind, displayedViewerTab, handlers) => {
       if (displayedViewerTab) {
         return renderViewerTabContent(
           displayedViewerTab,
@@ -8694,56 +8891,29 @@ const SessionDetail = ({
           { onOpenFile: handlers.openInThisWindow }
         );
       }
-      switch (kind) {
-        case 'files':
-          return renderSingletonPanelContent('files', true, {
-            onOpenFile: handlers.openCanonicalInThisWindow,
-          });
-        case 'changes':
-          return renderSingletonPanelContent('changes', true, {
-            onOpenChangesDiff: handlers.openChangesDiffInThisWindow,
-          });
-        case 'pr':
-          return renderSingletonPanelContent('pr', true);
-        case 'browser':
-          return activeBrowserSession && previewAllowed
-            ? renderBrowserSurface(activeBrowserSession, entry.tabId, true, true)
-            : null;
-        case 'ios-simulator':
-        case 'android-emulator':
-          return renderDevicePreviewSurface(kind, entry.tabId, true);
-        case 'session': {
-          const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
-          const sideSession = sideSessionId
-            ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
-            : undefined;
-          if (!sideSession) return null;
-          return (
-            <SessionChatSurface
-              {...getSharedChatSurfaceProps(sideSession, true, true)}
-              onFilePathClick={handlers.openInThisWindow}
-              onOpenHtmlFile={handlers.openHtmlInThisWindow}
-              onFileDiffClick={handlers.openTurnDiffInThisWindow}
-              isChildTab
-            />
-          );
-        }
-        default:
-          return null;
-      }
+      const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
+      const sideSession = sideSessionId
+        ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
+        : undefined;
+      if (!sideSession) return null;
+      return (
+        <SessionChatSurface
+          {...getSharedChatSurfaceProps(sideSession, true, true)}
+          onFilePathClick={handlers.openInThisWindow}
+          onOpenHtmlFile={handlers.openHtmlInThisWindow}
+          onFileDiffClick={handlers.openTurnDiffInThisWindow}
+          isChildTab
+        />
+      );
     },
   };
 
-  const detachedPanelPortals = detachedPanels.detachedWindows.map((entry) => {
+  const detachedPanelPortals = detachedPanels.sessionDetachedWindows.map((entry) => {
     const tabMeta = allSidePanelTabById.get(entry.tabId);
-    const kind = tabMeta?.kind ?? entry.kind;
+    const kind = entry.kind;
     const drillStack = detachedDrillStacks[entry.tabId] ?? [];
     const activeDrillTab = drillStack[drillStack.length - 1] ?? null;
-    const displayedViewerTab =
-      activeDrillTab ??
-      (kind === 'file' || kind === 'diff' || kind === 'attachment'
-        ? (viewerTabs.find((candidate) => candidate.id === entry.tabId) ?? null)
-        : null);
+    const displayedViewerTab = activeDrillTab;
 
     let contentDeps: readonly unknown[];
     if (displayedViewerTab) {
@@ -8779,79 +8949,17 @@ const SessionDetail = ({
         ];
       }
     } else {
-      switch (kind) {
-        case 'files':
-          contentDeps = [
-            activeSession,
-            activeSessionFileProvider,
-            activeSessionDiffOrTreePending,
-            activeSessionFileProviderMessage,
-            activeSessionFileActions.menuItems,
-            changeFilePaths,
-            visibleFileRefreshTrigger,
-          ];
-          break;
-        case 'changes':
-          contentDeps = [
-            changesReady,
-            changesSynced,
-            changesUnavailableMessage,
-            changesHasMore,
-            changesLoadingMore,
-            changesIncomplete,
-            loadMoreChanges,
-            refreshChangesNow,
-            changeEntries,
-            changeFilePaths,
-          ];
-          break;
-        case 'pr':
-          contentDeps = [activePrTab, prSessionId, activeSessionTabId];
-          break;
-        case 'browser': {
-          const matchesCandidateRequest =
-            activeBrowserSession &&
-            browserCandidateNavigationRequest?.sessionId === activeBrowserSession.id &&
-            (browserCandidateNavigationRequest.tabId === null ||
-              browserCandidateNavigationRequest.tabId === entry.tabId);
-          contentDeps = [
-            activeBrowserSession,
-            previewAllowed,
-            matchesCandidateRequest ? browserCandidateNavigationRequest.id : 0,
-            activeBrowserSession
-              ? visualAnnotationReferenceKeysBySession[activeBrowserSession.id]
-              : undefined,
-          ];
-          break;
-        }
-        case 'ios-simulator':
-        case 'android-emulator': {
-          const isIos = kind === 'ios-simulator';
-          contentDeps = [
-            isIos ? activeIosSimulatorSession : activeAndroidEmulatorSession,
-            isIos
-              ? entry.tabId === primaryIosSimulatorTabId
-              : entry.tabId === primaryAndroidEmulatorTabId,
-          ];
-          break;
-        }
-        case 'session': {
-          const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
-          const sideSession = sideSessionId
-            ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
-            : undefined;
-          contentDeps = [
-            sideSession,
-            activeSession,
-            sideSession ? forkController.isOptimisticFork(sideSession.id) : false,
-            sideSession ? forkController.getForkingTurnId(sideSession.id) : undefined,
-            previewAllowed,
-          ];
-          break;
-        }
-        default:
-          contentDeps = [];
-      }
+      const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
+      const sideSession = sideSessionId
+        ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
+        : undefined;
+      contentDeps = [
+        sideSession,
+        activeSession,
+        sideSession ? forkController.isOptimisticFork(sideSession.id) : false,
+        sideSession ? forkController.getForkingTurnId(sideSession.id) : undefined,
+        previewAllowed,
+      ];
     }
 
     const rootLabel = tabMeta?.label ?? entry.tabId;
@@ -8861,9 +8969,7 @@ const SessionDetail = ({
       ? activeDrillTab.type === 'diff' && activeDrillTab.focusFilePath
         ? getBasename(activeDrillTab.focusFilePath)
         : activeDrillTab.label
-      : kind === 'pr' && activePrTab
-        ? `${rootLabel} #${activePrTab.prNumber}`
-        : rootLabel;
+      : rootLabel;
     const windowTitle = resolveDetachedWindowTitle(
       kind,
       rootLabel,

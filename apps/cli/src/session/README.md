@@ -86,7 +86,7 @@ Execution publishes typed terminal facts using the frozen invocation requester a
 input turn identity. Input author provenance determines result audience; Session
 containment does not. `onTurnOutcome` is attempted once, even on failure; its consumer
 publishes the latest desktop projection and submits mobile independently (skipped while the
-recipient has a focused desktop). Installing
+recipient has a Lody desktop app open). Installing
 this consumer disables the legacy execution completion sender. Older embedders retain
 that callback. No notification journal, retry or replay. See [notification ownership rules](../lib/notifications/AGENTS.md).
 A notification failure cannot replay Agent execution.
@@ -570,6 +570,23 @@ which a `Data.TaggedError` without a message getter produces. Only Error and str
 are described. Classifiers keep using `formatErrorMessage`, whose output does not change.
 See the
 [decision](../../../../.agents/notes/implemented/bug-fix/2026-10-16-session-start-failure-attribution.md).
+
+A resume never stops on its repositories. When the working directory of an existing
+conversation cannot be prepared (a missing branch, submodule, project folder or failed setup
+script) or no longer exists, `prepareSessionWorkdir` emits a `sessionWorkspaceResumeDegraded`
+agent warning and continues in a directory the conversation verifiably owned: its Project
+group or worktree directory only while it still resolves to exactly its managed path under
+`<data dir>/repos`, and the user's project folder only for a conversation that worked there
+directly, never for a worktree conversation. Otherwise it uses the Session's default
+directory. A local project no longer registered on this machine reaches the same path instead
+of halting the turn. Credential preparation tolerates the same unresolved Project group members
+on a resume and enrolls managed credentials, ACP initialization skips (with the same warning)
+a Project group directory Member that is unavailable, and the optional `worktreeProject`
+identity is omitted when the local project folder is gone, so the native thread keeps the
+identity it recorded. Group observation skips a member directory whose Git
+top level is not that directory, so an unmaterialized member never records its parent's
+branch. Authorization failures, cancellation and temporary OS errors still fail the start,
+and a new Session still fails on any preparation error.
 
 `startWithTransientRetry` in the execution service starts again after a temporary OS
 failure (`EAGAIN`, `EMFILE`, `ENFILE` or `ENOMEM` anywhere in the cause chain), up to three

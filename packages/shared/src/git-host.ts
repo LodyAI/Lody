@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { createRpcSecretEnvelopeV2Schema } from './rpc-secret';
 import type {
+  GitHostEnvironmentDeployment,
   GitHubCheckRunsSummary,
   GitHubIssueComment,
   GitHubMergeMethod,
@@ -593,6 +594,7 @@ export type GitHostMrDetailsPayload = {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  environments?: GitHostEnvironmentDeployment[];
   approvedByViewer?: boolean;
   approvalsCount?: number;
   branchExists?: boolean | null;

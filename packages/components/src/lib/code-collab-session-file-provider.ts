@@ -481,7 +481,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     const client = this.v3Runtime?.client;
     return Boolean(
       client?.hasFeature('save') &&
-      (client.getPlane() !== 'streams' || this.role === 'write' || this.role === 'host')
+      (client.getPlane() === 'local' || this.role === 'write' || this.role === 'host')
     );
   }
   get supportsOnDemandQueries(): boolean {
@@ -2360,7 +2360,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     });
     if (
       this.v3Runtime !== startV3 ||
-      (startV3.client.getPlane() === 'streams' &&
+      (startV3.client.getPlane() !== 'local' &&
         (startEpoch !== startV3.client.getContextEpoch() || !this.supportsV3Save))
     ) {
       return unavailable(entry, 'transient-io', 'Code Collab context changed.');
@@ -2667,7 +2667,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     });
     if (
       this.v3Runtime !== startV3 ||
-      (startV3.client.getPlane() === 'streams' &&
+      (startV3.client.getPlane() !== 'local' &&
         (startEpoch !== startV3.client.getContextEpoch() || !this.supportsV3Save))
     ) {
       throw new Error('Code Collab context changed.');
@@ -3004,13 +3004,20 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         startV3.client.getContextEpoch() !== startEpoch ||
         !startV3.client.hasFeature('diff')
       ) {
-        return { status: 'unavailable', path, reason: 'transient-io', message: 'Context changed.' };
+        return {
+          status: 'unavailable',
+          path,
+          reason: 'transient-io',
+          messageCode: 'context-changed',
+          message: 'Context changed.',
+        };
       }
       if (!opened) {
         return {
           status: 'unavailable',
           path,
           reason: 'transient-io',
+          messageCode: 'request-timed-out',
           message: 'Diff request timed out.',
         };
       }
@@ -3042,6 +3049,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         status: 'unavailable',
         path,
         reason: 'transient-io',
+        messageCode: 'diff-unavailable',
         message: 'Diff is unavailable.',
       };
     }
@@ -3050,6 +3058,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         status: 'unavailable',
         path,
         reason: 'metadata-only',
+        messageCode: 'no-changed-content',
         message: 'No changed content is available.',
       };
     }
@@ -3160,6 +3169,8 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
           status: 'unavailable',
           path,
           reason: activeDetail.patch.status === 'too_large' ? 'text-too-large' : 'transient-io',
+          messageCode:
+            activeDetail.patch.status === 'too_large' ? 'diff-too-large' : 'diff-unavailable',
           message:
             activeDetail.patch.status === 'too_large'
               ? 'Diff patch exceeds size budget.'
@@ -3191,6 +3202,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
           status: 'unavailable',
           path,
           reason: this.v3ErrorCodeToContentReason(seg0Check.code),
+          messageCode: 'invalid-diff-data',
           message: `Invalid diff patch segment 0 (${seg0Check.code}).`,
         };
       }
@@ -3208,13 +3220,20 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         startV3.client.getContextEpoch() !== startEpoch ||
         !startV3.client.hasFeature('diff')
       ) {
-        return { status: 'unavailable', path, reason: 'transient-io', message: 'Context changed.' };
+        return {
+          status: 'unavailable',
+          path,
+          reason: 'transient-io',
+          messageCode: 'context-changed',
+          message: 'Context changed.',
+        };
       }
       if (!segBytes) {
         return {
           status: 'unavailable',
           path,
           reason: 'transient-io',
+          messageCode: 'request-timed-out',
           message: 'Diff patch read timed out.',
         };
       }
@@ -3254,6 +3273,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               status: 'unavailable',
               path,
               reason: 'transient-io',
+              messageCode: 'context-changed',
               message: 'Diff context changed. Reload to continue.',
             };
           }
@@ -3263,6 +3283,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 status: 'unavailable',
                 path,
                 reason: 'transient-io',
+                messageCode: 'diff-unavailable',
                 message: 'Remaining diff patch segments are unavailable.',
               };
             }
@@ -3288,6 +3309,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 status: 'unavailable',
                 path,
                 reason: 'transient-io',
+                messageCode: 'context-changed',
                 message: 'Diff context changed. Reload to continue.',
               };
             }
@@ -3296,6 +3318,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 status: 'unavailable',
                 path,
                 reason: 'transient-io',
+                messageCode: 'request-timed-out',
                 message: 'Diff continuation timed out.',
               };
             }
@@ -3321,6 +3344,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 status: 'unavailable',
                 path,
                 reason: 'transient-io',
+                messageCode: 'changed-across-pages',
                 message: 'Diff changed across pages. Reload to view updated changes.',
               };
             }
@@ -3334,6 +3358,8 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 path,
                 reason:
                   cont.detail.patch?.status === 'too_large' ? 'text-too-large' : 'transient-io',
+                messageCode:
+                  cont.detail.patch?.status === 'too_large' ? 'diff-too-large' : 'diff-unavailable',
                 message:
                   cont.detail.patch?.status === 'too_large'
                     ? 'Diff continuation exceeds budget.'
@@ -3346,6 +3372,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
                 status: 'unavailable',
                 path,
                 reason: 'transient-io',
+                messageCode: 'invalid-diff-data',
                 message: 'Diff continuation cursor did not advance.',
               };
             }
@@ -3364,6 +3391,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               status: 'unavailable',
               path,
               reason: this.v3ErrorCodeToContentReason(segCheck.code),
+              messageCode: 'invalid-diff-data',
               message: `Invalid diff patch segment ${loadedSegments} (${segCheck.code}).`,
             };
           }
@@ -3386,6 +3414,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               status: 'unavailable',
               path,
               reason: 'transient-io',
+              messageCode: 'context-changed',
               message: 'Diff context changed. Reload to continue.',
             };
           }
@@ -3394,6 +3423,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               status: 'unavailable',
               path,
               reason: 'transient-io',
+              messageCode: 'request-timed-out',
               message: 'Diff segment read timed out.',
             };
           }
@@ -3424,6 +3454,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
               status: 'unavailable',
               path,
               reason: 'transient-io',
+              messageCode: 'invalid-diff-data',
               message: 'Unable to parse continued diff patch.',
             };
           }
@@ -3558,6 +3589,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         status: 'unavailable',
         path,
         reason: 'transient-io',
+        messageCode: 'request-timed-out',
         message: 'Code Collab current diff request timed out.',
       };
     }
@@ -3803,6 +3835,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         status: 'unavailable',
         path,
         reason: 'transient-io',
+        messageCode: 'request-timed-out',
         message: 'Code Collab turn diff request timed out.',
       };
     }
@@ -4120,6 +4153,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         return {
           status: 'unavailable',
           reason: 'transient-io',
+          messageCode: 'context-changed',
           message: 'Code Collab diff context changed.',
         };
       }
@@ -4137,6 +4171,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         return {
           status: 'unavailable',
           reason: 'transient-io',
+          messageCode: 'context-changed',
           message: 'Code Collab diff context changed.',
         };
       }
@@ -4148,6 +4183,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
         return {
           status: 'unavailable',
           reason: 'transient-io',
+          messageCode: 'request-aborted',
           message: 'Diff request aborted.',
         };
       }
@@ -4164,7 +4200,12 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
             for (const listener of this.changedFileSubscribers) listener();
           }
         }
-        return { status: 'unavailable', reason: 'transient-io', message };
+        return {
+          status: 'unavailable',
+          reason: 'transient-io',
+          messageCode: 'request-timed-out',
+          message,
+        };
       }
 
       if (response.status === 'unchanged') {
@@ -4319,6 +4360,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
       return {
         status: 'unavailable',
         reason: 'transient-io',
+        messageCode: 'request-timed-out',
         message: 'Code Collab All Changes diff request timed out.',
       };
     }

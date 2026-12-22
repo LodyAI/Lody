@@ -681,15 +681,25 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                 .await
             {
                 Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
+                    ns.set_receive_halted(true);
                     return Err(RoostReadError::ReceiveHalted);
                 }
                 Err(raw) => {
                     let is_http_403 = is_streams_http_403_client_err(&raw);
                     let mapped = map_client_err(raw);
                     if is_http_403 || mapped.kind == PortErrorKind::Forbidden {
+                        if ns.is_receive_halted() {
+                            return Err(RoostReadError::ReceiveHalted);
+                        }
+                        let reason = super::roost_access::resolve_read_forbidden_reason(
+                            runtime,
+                            ws,
+                            &mapped.message,
+                        )
+                        .await;
                         return Err(RoostReadError::Port(PortError::new(
                             PortErrorKind::Forbidden,
-                            mapped.message,
+                            reason,
                         )));
                     }
                     if attempt < 2 {
@@ -701,6 +711,9 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                     )));
                 }
                 Ok(report) if report.blocked_rooms > 0 => {
+                    if ns.is_receive_halted() {
+                        return Err(RoostReadError::ReceiveHalted);
+                    }
                     let statuses = ns
                         .remote_status(Some(DEFAULT_REMOTE_ID))
                         .await
@@ -712,6 +725,14 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                     .await
                     {
                         super::roost_access::CustodyVerdict::Plaintext => None,
+                        super::roost_access::CustodyVerdict::Active(
+                            crate::e2ee::E2eeStateV2::AwaitingKeys { .. },
+                        ) => {
+                            return Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "e2ee_workspace_locked",
+                            )));
+                        }
                         super::roost_access::CustodyVerdict::Active(state) => Some(state),
                         super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
                             return Err(RoostReadError::Port(PortError::new(
@@ -732,9 +753,16 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                         report.blocked_rooms,
                         false,
                     ) {
-                        RoostBlockedSyncDecision::Terminal { reason, .. } => Err(
-                            RoostReadError::Port(PortError::new(PortErrorKind::Forbidden, reason)),
-                        ),
+                        RoostBlockedSyncDecision::Terminal { reason, .. } => {
+                            let canonical = super::roost_access::resolve_read_forbidden_reason(
+                                runtime, ws, &reason,
+                            )
+                            .await;
+                            Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Forbidden,
+                                canonical,
+                            )))
+                        }
                         RoostBlockedSyncDecision::TransientRetrying { reason, .. } => {
                             Err(RoostReadError::Port(PortError::new(
                                 PortErrorKind::Unavailable,
@@ -746,6 +774,35 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                     };
                 }
                 Ok(_) => {
+                    if ns.is_receive_halted() {
+                        return Err(RoostReadError::ReceiveHalted);
+                    }
+                    // Fail closed on locked/halted/AwaitingKeys E2EE custody even when `sync_rooms`
+                    // observed 0 new remote frames (so `open_with_protector` never ran). Unlocked
+                    // `SealingHeld` / Guest readers stay allowed on reads.
+                    match super::roost_access::resolve_e2ee_custody_state(
+                        runtime.e2ee_engine().as_ref(),
+                        ws,
+                    )
+                    .await
+                    {
+                        super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
+                            return Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Forbidden,
+                                reason,
+                            )));
+                        }
+                        super::roost_access::CustodyVerdict::Active(
+                            crate::e2ee::E2eeStateV2::AwaitingKeys { .. },
+                        ) => {
+                            return Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "e2ee_workspace_locked",
+                            )));
+                        }
+                        super::roost_access::CustodyVerdict::Plaintext
+                        | super::roost_access::CustodyVerdict::Active(_) => {}
+                    }
                     // `sync_rooms(..., pull_only: true)` skips pulling and still returns
                     // `Ok(blocked_rooms: 0)` when the remote is `Paused`, and workspace-wide
                     // `AuthRequired` or empty-list `ProtectionBlocked` also prevents trusting

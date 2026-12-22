@@ -347,13 +347,16 @@ describe('SessionHeaderMenu', () => {
     expect(onOpenSession).not.toHaveBeenCalled();
   });
 
-  it('offers Settle alongside Move to Focus for a snoozed (Later) session', async () => {
+  it.each([
+    ['Later', { snoozedUntil: Date.now() + 60 * 60 * 1000 }],
+    ['named section', { isPinned: true, pinSectionId: 'work' }],
+  ] as const)('offers Settle alongside Move to Focus for a session in %s', async (_, placement) => {
     const onSettle = vi.fn();
     const onMoveToFocus = vi.fn();
     await act(async () => {
       root?.render(
         <SessionHeaderMenu
-          session={{ ...session, snoozedUntil: Date.now() + 60 * 60 * 1000 }}
+          session={{ ...session, ...placement }}
           onCopyUrl={() => {}}
           onSettle={onSettle}
           onMoveToFocus={onMoveToFocus}

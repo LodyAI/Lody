@@ -77,12 +77,9 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Cache Rust dependencies and build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: apps/cli-rs
-          # Only main writes so PR runs do not evict shared caches from the 10 GB quota.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Actions cache: this repository is public, so a fork PR can restore
+      # anything main saves, and this workspace compiles private loro-dev crates.
+      # Only crates.io's registry may be cached (see workflow-security.md).
 
       # Pre-existing formatting drift exists in lody-ports, lody-wire, lody-kernel
       # (including crates/kernel/src/loro_runner_fsm.rs), lody-entry, lody-sqlite,
@@ -138,41 +135,6 @@ jobs:
       # apps/cli-rs/AGENTS.md); CI keeps only fast static and architecture gates.
       - name: Architecture DAG gate
         run: cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-arch-check
-
-      # Sole writer of the prebuilt e2ee_xcheck binary cache consumed read-only by
-      # `Tests (rest)` in ci.yml. Only main writes so PRs and merge_group share one
-      # exact-hash entry instead of compiling 248 crates and polluting the 10 GB quota.
-      - name: Check e2ee_xcheck binary cache
-        id: e2ee-xcheck-cache
-        if: github.ref == 'refs/heads/main'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/e2ee-xcheck-bin
-          key: e2ee-xcheck-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/cli-rs/Cargo.lock', 'apps/cli-rs/Cargo.toml', 'apps/cli-rs/.cargo/config.toml', 'apps/cli-rs/crates/lody-core/**', 'apps/cli-rs/crates/ports/**', 'apps/cli-rs/crates/telemetry/**') }}
-          lookup-only: true
-
-      - name: Build e2ee_xcheck binaries for main cache
-        if: github.ref == 'refs/heads/main' && steps.e2ee-xcheck-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          cargo build --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-core --features loro-e2ee-core/content --example e2ee_xcheck
-          test_bin="$(
-            cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-core --test e2ee_xcheck --no-run --message-format=json \
-              | jq -r 'select(.reason == "compiler-artifact" and .target.name == "e2ee_xcheck" and (.target.kind | index("test")) and .executable != null) | .executable' \
-              | tail -n 1
-          )"
-          test -x apps/cli-rs/target/debug/examples/e2ee_xcheck
-          test -x "$test_bin"
-          mkdir -p "$RUNNER_TEMP/e2ee-xcheck-bin"
-          cp apps/cli-rs/target/debug/examples/e2ee_xcheck "$RUNNER_TEMP/e2ee-xcheck-bin/e2ee_xcheck"
-          cp "$test_bin" "$RUNNER_TEMP/e2ee-xcheck-bin/e2ee_xcheck_test"
-
-      - name: Save e2ee_xcheck binaries to main cache
-        if: github.ref == 'refs/heads/main' && steps.e2ee-xcheck-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/e2ee-xcheck-bin
-          key: e2ee-xcheck-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/cli-rs/Cargo.lock', 'apps/cli-rs/Cargo.toml', 'apps/cli-rs/.cargo/config.toml', 'apps/cli-rs/crates/lody-core/**', 'apps/cli-rs/crates/ports/**', 'apps/cli-rs/crates/telemetry/**') }}
 
       - name: Clean up git credential rewrite
         if: always()

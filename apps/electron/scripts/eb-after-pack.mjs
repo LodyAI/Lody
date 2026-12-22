@@ -20,6 +20,11 @@ import {
   sparkleInfoPlistPath
 } from './sparkle-packaging.mjs'
 import {
+  assertPackagedAppServerBinary,
+  isAppServerPackagingRequired,
+  resolveBuilderReleaseChannel
+} from './app-server-packaging.mjs'
+import {
   assertPackagedRustCliBinary,
   defaultInheritEntitlementsPath,
   isRustCliPackagingRequired,
@@ -36,7 +41,8 @@ export function prepareAndVerifyPackagedRustCli({
   hostPlatform = process.platform,
   env = process.env,
   fsImpl = fs,
-  spawn = spawnSync
+  spawn = spawnSync,
+  warn
 }) {
   const rustCheck = assertPackagedRustCliBinary({
     packedCliDir,
@@ -46,7 +52,8 @@ export function prepareAndVerifyPackagedRustCli({
     required: isRustCliPackagingRequired(env),
     hostPlatform,
     fsImpl,
-    spawn
+    spawn,
+    warn
   })
   if (rustCheck.present) {
     console.log(`[rust-cli] verified packaged binary at ${rustCheck.binaryPath}`)
@@ -69,6 +76,57 @@ export function prepareAndVerifyPackagedRustCli({
     )
   }
   return rustCheck
+}
+
+/**
+ * `lody-app-server` rides along in Nightly/Canary builds only. Verify it where it ships,
+ * sign it like the bundled `lody`, and fail when any other build carries a copy.
+ */
+export function prepareAndVerifyPackagedAppServer({
+  packedCliDir,
+  resourcesDir,
+  platform,
+  archName,
+  channel,
+  entitlementsPath = defaultInheritEntitlementsPath,
+  hasSigningCredentials = hasCodeSigningCredentials(process.env),
+  hostPlatform = process.platform,
+  env = process.env,
+  fsImpl = fs,
+  spawn = spawnSync
+}) {
+  const appServerCheck = assertPackagedAppServerBinary({
+    packedCliDir,
+    resourcesDir,
+    platform,
+    arch: archName,
+    channel,
+    required: isAppServerPackagingRequired(env),
+    hostPlatform,
+    fsImpl,
+    spawn
+  })
+  if (appServerCheck.present) {
+    console.log(`[app-server] verified packaged binary at ${appServerCheck.binaryPath}`)
+    if ((platform === 'darwin' || platform === 'mas') && hostPlatform === 'darwin') {
+      const signInfo = signMacPackagedRustCliBinary({
+        binaryPath: appServerCheck.binaryPath,
+        entitlementsPath,
+        hasSigningCredentials,
+        env,
+        fsImpl,
+        spawn
+      })
+      console.log(
+        `[app-server] codesigned macOS binary with hardened runtime (identity=${signInfo.identity})`
+      )
+    }
+  } else if (appServerCheck.shipped) {
+    console.log(
+      `[app-server] skipped lody-app-server verification for ${platform}-${archName} (not staged and LODY_REQUIRE_APP_SERVER is not set)`
+    )
+  }
+  return appServerCheck
 }
 
 const ARCH_NAMES = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64', 4: 'universal' }
@@ -240,6 +298,13 @@ export default async function afterPack(context) {
     platform,
     archName
   })
+  const appServerCheck = prepareAndVerifyPackagedAppServer({
+    packedCliDir,
+    resourcesDir,
+    platform,
+    archName,
+    channel: resolveBuilderReleaseChannel(context.packager.config)
+  })
 
   if (
     shouldAdHocSignSparkleApp({
@@ -260,6 +325,18 @@ export default async function afterPack(context) {
       if (postAdHocVerify.error || postAdHocVerify.status !== 0) {
         throw new Error(
           `[rust-cli] codesign verification failed after ad-hoc app signing: ${postAdHocVerify.error?.message ?? postAdHocVerify.stderr}`
+        )
+      }
+    }
+    if (appServerCheck.present && process.platform === 'darwin') {
+      const postAdHocVerify = spawnSync(
+        'codesign',
+        ['--verify', '--strict', appServerCheck.binaryPath],
+        { encoding: 'utf8' }
+      )
+      if (postAdHocVerify.error || postAdHocVerify.status !== 0) {
+        throw new Error(
+          `[app-server] codesign verification failed after ad-hoc app signing: ${postAdHocVerify.error?.message ?? postAdHocVerify.stderr}`
         )
       }
     }
@@ -337,6 +414,27 @@ export default async function afterPack(context) {
       )
     }
     console.log(`[rust-cli-smoke] packaged Rust CLI --version OK (${rustSmoke.stdout.trim()})`)
+  }
+
+  if (appServerCheck.present) {
+    const appServerSmoke = spawnSync(appServerCheck.binaryPath, ['--version'], {
+      env: { ...process.env, LODY_DISABLE_SHELL_ENV: '1' },
+      encoding: 'utf8',
+      timeout: SMOKE_TIMEOUT_MS,
+      windowsHide: true
+    })
+    if (appServerSmoke.error || appServerSmoke.status !== 0) {
+      const detail = [appServerSmoke.error?.message, appServerSmoke.stderr, appServerSmoke.stdout]
+        .filter(Boolean)
+        .join('\n')
+        .slice(-4000)
+      throw new Error(
+        `[app-server-smoke] packaged lody-app-server failed --version (exit ${String(appServerSmoke.status)}).\n${detail}`
+      )
+    }
+    console.log(
+      `[app-server-smoke] packaged lody-app-server --version OK (${appServerSmoke.stdout.trim()})`
+    )
   }
 
   const roostProbe = spawnSync(

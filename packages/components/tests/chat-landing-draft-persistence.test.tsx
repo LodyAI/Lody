@@ -73,6 +73,7 @@ vi.mock('../src/lib/posthog-analytics', () => ({ capturePostHogEvent: vi.fn() })
 
 vi.mock('../src/lib/session-image-upload', () => ({
   validateSessionImageFile: () => null,
+  validateSessionImageDraftFile: () => null,
   uploadSessionImage: ({ signal }: { signal?: AbortSignal }) => {
     uploadMocks.imageUpload = deferred<unknown>();
     const upload = uploadMocks.imageUpload;

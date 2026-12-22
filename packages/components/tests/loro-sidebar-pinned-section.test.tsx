@@ -1614,7 +1614,7 @@ describe('LoroSidebar pinned section', () => {
       return Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
     };
 
-    it('replaces hover Archive with one-click Settle and adds menu Settle for custom pin section rows only', async () => {
+    it('replaces hover Archive with one-click Settle and adds menu Settle for all writable sections', async () => {
       const onSettleUpdatedItem = vi.fn();
       const onArchiveUpdatedItem = vi.fn();
       const defaultRow = makeRow('default-pinned', { isPinned: true });
@@ -1677,8 +1677,8 @@ describe('LoroSidebar pinned section', () => {
 
       for (const id of ['default-pinned', 'carried-child']) {
         const row = rowOf(id);
-        expect(row.querySelector('button[aria-label="Archive session"]')).not.toBeNull();
-        expect(row.querySelector('button[aria-label="Settle"]')).toBeNull();
+        expect(row.querySelector('button[aria-label="Settle"]')).not.toBeNull();
+        expect(row.querySelector('button[aria-label="Archive session"]')).toBeNull();
       }
 
       const readOnlyRow = rowOf('custom-readonly');
@@ -1704,7 +1704,7 @@ describe('LoroSidebar pinned section', () => {
 
       await flushFrame();
       const defaultMenuItems = await openRowContextMenu('default-pinned');
-      expect(defaultMenuItems.map((entry) => entry.textContent)).not.toContain('Settle');
+      expect(defaultMenuItems.map((entry) => entry.textContent)).toContain('Settle');
       expect(defaultMenuItems.map((entry) => entry.textContent)).toContain('Archive Session');
 
       flushSync(() => {
@@ -1712,11 +1712,29 @@ describe('LoroSidebar pinned section', () => {
       });
       await flushFrame();
       const carriedMenuItems = await openRowContextMenu('carried-child');
-      expect(carriedMenuItems.map((entry) => entry.textContent)).not.toContain('Settle');
+      expect(carriedMenuItems.map((entry) => entry.textContent)).toContain('Settle');
       expect(carriedMenuItems.map((entry) => entry.textContent)).toContain('Archive Session');
     });
 
-    it('keeps Archive when settle handler is absent, outside Status view, or on mobile', async () => {
+    it('lets a named section return a row to Focus in workspace mode without pinning it', async () => {
+      const row = makeRow('named', { isPinned: true });
+      renderSidebar({
+        organizeMode: 'workspace',
+        pinnedItems: [row],
+        pinnedSections: [{ id: 'work', name: 'Work', items: [row] }],
+        onToggleUpdatedItemPinned: vi.fn(),
+        onMoveUpdatedItemToFocus: vi.fn(),
+        onSnoozeUpdatedItem: vi.fn(),
+        onSettleUpdatedItem: vi.fn(),
+      });
+      const labels = (await openRowContextMenu('named')).map((entry) => entry.textContent);
+      expect(labels).toEqual(
+        expect.arrayContaining(['Move to Focus', 'Later', 'Settle', 'Pin Session'])
+      );
+      expect(labels).not.toContain('Unpin Session');
+    });
+
+    it('uses Settle across views and hides hover actions on mobile', async () => {
       const customRow = makeRow('custom-row', { isPinned: true });
       const sharedProps: Partial<LoroSidebarProps> = {
         statusNow: new Date(nowMs),
@@ -1745,12 +1763,12 @@ describe('LoroSidebar pinned section', () => {
             />
           );
         });
+        expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).not.toBeNull();
         expect(
           rowOf('custom-row').querySelector('button[aria-label="Archive session"]')
-        ).not.toBeNull();
-        expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
+        ).toBeNull();
         const menuItems = await openRowContextMenu('custom-row');
-        expect(menuItems.map((entry) => entry.textContent)).not.toContain('Settle');
+        expect(menuItems.map((entry) => entry.textContent)).toContain('Settle');
         flushSync(() => {
           document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         });

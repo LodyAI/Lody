@@ -25,7 +25,7 @@ use lody_core::{
     WellKnownDiscoveryDoc,
 };
 use lody_ports::{ClockPort, IdGeneratorPort, PortError, PortErrorKind, PortResult, WorkspaceId};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -39,12 +39,28 @@ use zeroize::Zeroizing;
 /// backed by reverse JSON-RPC requests to the active `DesktopHost` connection.
 pub struct RemoteDesktopHostBridge {
     coordinator: Arc<DesktopHostCoordinator>,
+    default_target_origin: RwLock<Option<String>>,
 }
 
 impl RemoteDesktopHostBridge {
     /// Constructs a host bridge routing custody/passkey/auth requests to `coordinator`.
     pub fn new(coordinator: Arc<DesktopHostCoordinator>) -> Self {
-        Self { coordinator }
+        Self {
+            coordinator,
+            default_target_origin: RwLock::new(None),
+        }
+    }
+
+    /// Sets the default canonical origin attached to `host/auth-token` requests that do not pass
+    /// an explicit `target_origin`.
+    pub fn with_default_target_origin(self, origin: Option<String>) -> Self {
+        *self.default_target_origin.write() = origin;
+        self
+    }
+
+    /// Updates the default target origin (e.g. after `profile/switch`).
+    pub fn set_default_target_origin(&self, origin: Option<String>) {
+        *self.default_target_origin.write() = origin;
     }
 
     /// Sends a direct `host/kek-wrap` reverse request to `DesktopHost`.
@@ -249,13 +265,77 @@ impl PasskeyAssertionPort for RemoteDesktopHostBridge {
 #[async_trait]
 impl ClientHostBridge for RemoteDesktopHostBridge {
     async fn current_auth_token(&self, server_id: &ServerId) -> PortResult<Option<String>> {
+        let fallback_origin = self.default_target_origin.read().clone();
+        self.current_auth_token_for_origin(server_id, fallback_origin.as_deref())
+            .await
+    }
+
+    async fn current_auth_token_for_origin(
+        &self,
+        server_id: &ServerId,
+        target_origin: Option<&str>,
+    ) -> PortResult<Option<String>> {
+        let resolved_origin = target_origin
+            .map(str::to_string)
+            .or_else(|| self.default_target_origin.read().clone());
         let res = self
             .auth_token(HostAuthTokenParams {
                 server_id: server_id.as_str().to_string(),
                 force_refresh: false,
+                target_origin: resolved_origin,
+                credential_kind: None,
             })
             .await?;
         Ok(res.token)
+    }
+
+    async fn current_daemon_cli_credential(
+        &self,
+        server_id: &ServerId,
+        target_origin: &str,
+        force_refresh: bool,
+    ) -> PortResult<Option<(String, Option<String>)>> {
+        let res = self
+            .auth_token(HostAuthTokenParams {
+                server_id: server_id.as_str().to_string(),
+                force_refresh,
+                target_origin: Some(target_origin.to_string()),
+                credential_kind: Some("cli_api_key".to_string()),
+            })
+            .await?;
+        Ok(res
+            .token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(|token| (token, res.user_id)))
+    }
+
+    async fn current_account_identity(
+        &self,
+        server_id: &ServerId,
+        target_origin: Option<&str>,
+    ) -> PortResult<Option<String>> {
+        let resolved_origin = target_origin
+            .map(str::to_string)
+            .or_else(|| self.default_target_origin.read().clone());
+        let res = self
+            .auth_token(HostAuthTokenParams {
+                server_id: server_id.as_str().to_string(),
+                force_refresh: false,
+                target_origin: resolved_origin,
+                credential_kind: None,
+            })
+            .await?;
+        // Only reuse the client when DesktopHost confirms a verified userId;
+        // an unverified fallback token (no userId) must fail closed.
+        if let Some(uid) = res
+            .user_id
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+        {
+            return Ok(Some(format!("user:{uid}")));
+        }
+        Ok(None)
     }
 
     fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
@@ -596,15 +676,24 @@ pub trait HostControlPort: Send + Sync {
 pub struct DefaultHostControlPort {
     base_data_dir: PathBuf,
     client_port: Arc<dyn LodyClientPort>,
+    host_bridge: Option<Arc<dyn ClientHostBridge>>,
     state: Mutex<HostControlState>,
     transition_lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveAccountKey {
+    Local,
+    Known(String),
 }
 
 struct HostControlState {
     profile: Option<ServerProfile>,
     running: bool,
+    read_only_offline: bool,
     active_server_id: String,
     active_workspace_id: Option<WorkspaceId>,
+    active_account_key: Option<ActiveAccountKey>,
 }
 
 impl DefaultHostControlPort {
@@ -613,11 +702,14 @@ impl DefaultHostControlPort {
         Self {
             base_data_dir,
             client_port,
+            host_bridge: None,
             state: Mutex::new(HostControlState {
                 profile: None,
                 running: false,
+                read_only_offline: false,
                 active_server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
                 active_workspace_id: None,
+                active_account_key: None,
             }),
             transition_lock: tokio::sync::Mutex::new(()),
         }
@@ -630,6 +722,45 @@ impl DefaultHostControlPort {
             state.profile = Some(profile);
         }
         self
+    }
+
+    pub(crate) fn with_host_bridge(
+        mut self,
+        host_bridge: Option<Arc<dyn ClientHostBridge>>,
+    ) -> Self {
+        self.host_bridge = host_bridge;
+        self
+    }
+
+    async fn resolve_account_key(&self, profile: &ServerProfile) -> Option<ActiveAccountKey> {
+        if !profile.supports(lody_ports::PlatformCapability::CloudSync) {
+            return Some(ActiveAccountKey::Local);
+        }
+        let Some(bridge) = &self.host_bridge else {
+            return Some(ActiveAccountKey::Local);
+        };
+        let target_origin = profile
+            .discovery
+            .site_origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                let s = profile.discovery.auth_issuer_url.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            })
+            .or_else(|| {
+                let s = profile.discovery.control_api_url.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            });
+        match bridge
+            .current_account_identity(&profile.server_id, target_origin.as_deref())
+            .await
+        {
+            Ok(Some(id)) if !id.trim().is_empty() => Some(ActiveAccountKey::Known(id)),
+            Ok(_) | Err(_) => None,
+        }
     }
 
     fn build_profile(&self, params: &ProfileSwitchParams) -> PortResult<ServerProfile> {
@@ -679,6 +810,7 @@ impl HostControlPort for DefaultHostControlPort {
         let scoped_dir = profile.scoped_data_dir(&self.base_data_dir);
         let server_id_str = profile.server_id.as_str().to_string();
         let initial_ws = params.initial_workspace_id.clone();
+        let current_account_key = self.resolve_account_key(&profile).await;
 
         self.client_port
             .start(ClientStartConfig {
@@ -692,9 +824,11 @@ impl HostControlPort for DefaultHostControlPort {
         {
             let mut guard = self.state.lock();
             guard.running = true;
+            guard.read_only_offline = params.read_only_offline;
             guard.active_server_id = server_id_str.clone();
             guard.profile = Some(profile);
             guard.active_workspace_id = initial_ws.clone();
+            guard.active_account_key = current_account_key;
         }
 
         Ok(ProfileSwitchResult {
@@ -710,32 +844,73 @@ impl HostControlPort for DefaultHostControlPort {
         epoch: u64,
     ) -> PortResult<DaemonStatusResult> {
         let _guard = self.transition_lock.lock().await;
-        let profile = match self.state.lock().profile.clone() {
-            Some(profile) => profile,
-            None => self.build_profile(&ProfileSwitchParams {
-                server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
-                server_origin: None,
-                discovery_json: None,
-                initial_workspace_id: params.workspace_id.clone(),
-                read_only_offline: params.read_only_offline,
-            })?,
+        let profile = {
+            let guard = self.state.lock();
+            match guard.profile.clone() {
+                Some(profile) => profile,
+                None => self.build_profile(&ProfileSwitchParams {
+                    server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
+                    server_origin: None,
+                    discovery_json: None,
+                    initial_workspace_id: params.workspace_id.clone(),
+                    read_only_offline: params.read_only_offline,
+                })?,
+            }
         };
-        self.client_port
-            .start(ClientStartConfig {
-                server_profile: profile,
-                base_data_dir: self.base_data_dir.clone(),
-                initial_workspace_id: params.workspace_id.clone(),
-                read_only_offline: params.read_only_offline,
-            })
-            .await?;
+        let current_account_key = if !profile.supports(lody_ports::PlatformCapability::CloudSync) {
+            Some(ActiveAccountKey::Local)
+        } else if let Some(raw_account_id) = params.account_id.as_deref() {
+            let trimmed = raw_account_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(ActiveAccountKey::Known(format!("user:{trimmed}")))
+            }
+        } else {
+            self.resolve_account_key(&profile).await
+        };
+        let already_running_same_config = {
+            let guard = self.state.lock();
+            let same_account = matches!(
+                (&guard.active_account_key, &current_account_key),
+                (Some(prev), Some(curr)) if prev == curr
+            );
+            guard.running
+                && same_account
+                && guard.profile.as_ref() == Some(&profile)
+                && guard.read_only_offline == params.read_only_offline
+                && (params.workspace_id.is_none()
+                    || guard.active_workspace_id == params.workspace_id)
+        };
+        // Keep `daemon/start` idempotent when `lody-client` is already running with the same
+        // profile, account, and mode so same-account agent toggles never tear down open doc
+        // subscriptions via `doc_bridge.close_all()`.
+        if !already_running_same_config {
+            self.client_port
+                .start(ClientStartConfig {
+                    server_profile: profile.clone(),
+                    base_data_dir: self.base_data_dir.clone(),
+                    initial_workspace_id: params.workspace_id.clone(),
+                    read_only_offline: params.read_only_offline,
+                })
+                .await?;
+        }
 
-        let active_server_id = {
+        let (active_server_id, active_workspace_id) = {
             let mut guard = self.state.lock();
             guard.running = true;
-            if params.workspace_id.is_some() {
+            guard.read_only_offline = params.read_only_offline;
+            guard.active_account_key = current_account_key;
+            if guard.profile.is_none() {
+                guard.profile = Some(profile);
+            }
+            if !already_running_same_config || params.workspace_id.is_some() {
                 guard.active_workspace_id = params.workspace_id.clone();
             }
-            guard.active_server_id.clone()
+            (
+                guard.active_server_id.clone(),
+                guard.active_workspace_id.clone(),
+            )
         };
 
         Ok(DaemonStatusResult {
@@ -743,7 +918,7 @@ impl HostControlPort for DefaultHostControlPort {
             state: "running".to_string(),
             connection_epoch: epoch,
             active_server_id: Some(active_server_id),
-            active_workspace_id: params.workspace_id,
+            active_workspace_id,
             pid: Some(std::process::id()),
             active_agent_turns: 0,
             server_version: crate::APP_SERVER_VERSION.to_string(),
@@ -754,7 +929,12 @@ impl HostControlPort for DefaultHostControlPort {
     async fn stop_daemon(&self, _params: DaemonStopParams) -> PortResult<DaemonStopResult> {
         let _guard = self.transition_lock.lock().await;
         self.client_port.stop().await?;
-        self.state.lock().running = false;
+        {
+            let mut guard = self.state.lock();
+            guard.running = false;
+            guard.active_workspace_id = None;
+            guard.active_account_key = None;
+        }
         Ok(DaemonStopResult {
             stopped: true,
             message: Some("stopped".to_string()),

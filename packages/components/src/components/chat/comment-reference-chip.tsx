@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import type { CommentReferencePayload } from '@lody/shared';
@@ -116,6 +117,7 @@ export function CommentReferenceChip({
   revealRemoveOnClick = false,
   className,
 }: CommentReferenceChipProps) {
+  const { t } = useTranslation();
   const { reference } = item;
   const fileName = getFileNameFromPath(reference.path);
   const preview = truncateCommentBody(reference.commentBody, 40);
@@ -157,7 +159,7 @@ export function CommentReferenceChip({
             }}
             className={removeClassName}
             style={removeStyle.style}
-            aria-label="Remove comment reference"
+            aria-label={t('chat.references.removeComment', 'Remove comment reference')}
           >
             <X className={stylex.props(styles.removeGlyph).className} />
           </button>

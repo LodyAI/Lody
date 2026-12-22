@@ -191,18 +191,21 @@ export const createListLayout = (
     $snapshot: () =>
       keys ? [sizes.slice(), defaultItemSize, keys.slice()] : [sizes.slice(), defaultItemSize],
     $setKeys: (nextKeys) => {
-      if (keys && keys.length === nextKeys.length && keys.every((key, i) => key === nextKeys[i])) {
-        return false;
+      // Engine: keep measured heights and cumulative offsets before the
+      // first changed key, including on insertion before a trailing footer.
+      let prefix = 0;
+      if (keys) {
+        const limit = min(keys.length, nextKeys.length);
+        while (prefix < limit && keys[prefix] === nextKeys[prefix]) prefix++;
+        if (prefix === keys.length && prefix === nextKeys.length) return false;
       }
       keys = nextKeys.slice();
       length = keys.length;
-      sizes.length = 0;
-      for (const key of keys) sizes.push(knownSizes.get(key) ?? UNCACHED);
-      offsets.length = 0;
-      fill(offsets, length + 1);
-      // Every offset may have moved.
-      computedOffsetIndex = -1;
-      prevStartIndex = 0;
+      sizes.length = prefix;
+      for (let i = prefix; i < length; i++) sizes.push(knownSizes.get(keys[i]!) ?? UNCACHED);
+      offsets.length = length + 1;
+      computedOffsetIndex = min(computedOffsetIndex, prefix);
+      if (!prefix) prevStartIndex = 0;
       return true;
     },
     $invalidate: () => {

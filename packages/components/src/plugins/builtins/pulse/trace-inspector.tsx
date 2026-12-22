@@ -478,8 +478,9 @@ export function TraceInspector({
         turns,
         childSessions,
         nowMs,
+        labels: copy.modelLabels,
       }),
-    [childSessions, nowMs, summary, turns]
+    [childSessions, copy.modelLabels, nowMs, summary, turns]
   );
 
   const visibleSteps = useMemo(() => {
@@ -529,7 +530,10 @@ export function TraceInspector({
         ).trim()
       : summary?.status === 'busy'
         ? copy.activeFleet.runningBadge
-        : summary?.lastModel?.name || summary?.lastModel?.modelId || summary?.agentType || 'Idle';
+        : summary?.lastModel?.name ||
+          summary?.lastModel?.modelId ||
+          summary?.agentType ||
+          copy.trace.idleBadge;
 
   return (
     <div {...stylex.props(styles.root)} data-testid="pulse-trace-inspector">
@@ -712,7 +716,11 @@ export function TraceInspector({
               </div>
             ) : null}
 
-            <div {...stylex.props(styles.stepsList)} role="listbox" aria-label="Execution steps">
+            <div
+              {...stylex.props(styles.stepsList)}
+              role="listbox"
+              aria-label={copy.trace.stepsListLabel}
+            >
               {visibleSteps.map((step) => {
                 const isSelected = selectedStep?.id === step.id;
                 const Icon =

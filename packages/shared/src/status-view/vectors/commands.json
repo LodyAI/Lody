@@ -1879,8 +1879,8 @@
       ]
     },
     {
-      "name": "move-later-row-into-focus-restores-opened",
-      "description": "Dropping a Later row into Focus restores it and its opened sub-conversations; only the dropped row gets a key.",
+      "name": "move-later-row-into-focus-alone",
+      "description": "Dropping a Later row into Focus restores only that row.",
       "state": {
         "sessions": [
           {
@@ -2083,16 +2083,6 @@
           "access": "manage",
           "patch": {
             "orderKey": "7E8180112233",
-            "snoozedUntil": null,
-            "settledAt": null,
-            "focusRestoredAt": 1795219200000
-          }
-        },
-        {
-          "type": "session",
-          "sessionId": "later-child",
-          "access": "manage",
-          "patch": {
             "snoozedUntil": null,
             "settledAt": null,
             "focusRestoredAt": 1795219200000
@@ -2305,11 +2295,11 @@
           "access": "manage",
           "patch": {
             "orderKey": "7F8180112233",
+            "isPinned": false,
+            "pinSectionId": null,
             "snoozedUntil": null,
             "settledAt": null,
-            "focusRestoredAt": 1795219200000,
-            "isPinned": false,
-            "pinSectionId": null
+            "focusRestoredAt": 1795219200000
           }
         }
       ]
@@ -2689,10 +2679,10 @@
           "access": "manage",
           "patch": {
             "orderKey": "7F8180112233",
-            "settledAt": null,
-            "focusRestoredAt": 1795219200000,
             "isPinned": false,
-            "pinSectionId": null
+            "pinSectionId": null,
+            "settledAt": null,
+            "focusRestoredAt": 1795219200000
           }
         }
       ]
@@ -2782,8 +2772,7 @@
           "access": "manage",
           "patch": {
             "orderKey": "7E80112233",
-            "settledAt": null,
-            "focusRestoredAt": 1795219200000
+            "focusRestoredAt": 1795215600000
           }
         },
         {
@@ -3047,8 +3036,8 @@
       ]
     },
     {
-      "name": "pin-lands-above-a-pin-whose-section-was-deleted",
-      "description": "A pin naming a deleted section shows in the default section, so a new pin is keyed above it too.",
+      "name": "pin-ignores-rows-from-deleted-sections",
+      "description": "A deleted section no longer affects default pin ordering.",
       "state": {
         "sessions": [
           {
@@ -3135,7 +3124,7 @@
           "patch": {
             "isPinned": true,
             "pinSectionId": null,
-            "orderKey": "7E80112233"
+            "orderKey": "7F80112233"
           }
         }
       ]
@@ -5698,12 +5687,29 @@
             "canPrefer": true
           },
           {
-            "id": "carried-child",
-            "title": "carried-child",
+            "id": "focus-child",
+            "title": "focus-child",
             "lastMessageAt": 1795215600000,
             "lastReadAt": 1795215600000,
             "isPinned": false,
             "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "pin-work",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "same-section-child",
+            "title": "same-section-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": true,
+            "pinSectionId": "work",
             "orderKey": null,
             "snoozedUntil": null,
             "settledAt": null,
@@ -5775,11 +5781,13 @@
         },
         {
           "type": "session",
-          "sessionId": "carried-child",
+          "sessionId": "same-section-child",
           "access": "manage",
           "patch": {
             "settledAt": 1795219200000,
-            "snoozedUntil": null
+            "snoozedUntil": null,
+            "isPinned": false,
+            "pinSectionId": null
           }
         }
       ]

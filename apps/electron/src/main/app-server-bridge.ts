@@ -1065,6 +1065,13 @@ export function startAppServerBridgeRuntime(
     let writeOk = true
 
     try {
+      const binaryCorrId =
+        msg.type === 'binary' &&
+        typeof msg.header?.correlationId === 'string' &&
+        msg.header.correlationId.length > 0
+          ? msg.header.correlationId
+          : null
+
       if (
         entry.scope.accountEpoch !== currentAccountEpoch ||
         entry.scope.workspaceEpoch !== currentWorkspaceEpoch
@@ -1073,6 +1080,12 @@ export function startAppServerBridgeRuntime(
           postToWindowWithBackpressure(entry, {
             type: 'rpc-response',
             id: msg.id,
+            error: { code: -32004, message: 'Access fence invalidated' }
+          })
+        } else if (binaryCorrId) {
+          postToWindowWithBackpressure(entry, {
+            type: 'rpc-response',
+            id: binaryCorrId,
             error: { code: -32004, message: 'Access fence invalidated' }
           })
         }
@@ -1084,6 +1097,12 @@ export function startAppServerBridgeRuntime(
           postToWindowWithBackpressure(entry, {
             type: 'rpc-response',
             id: msg.id,
+            error: { code: -32005, message: 'App server bridge is not connected' }
+          })
+        } else if (binaryCorrId) {
+          postToWindowWithBackpressure(entry, {
+            type: 'rpc-response',
+            id: binaryCorrId,
             error: { code: -32005, message: 'App server bridge is not connected' }
           })
         }
@@ -1211,26 +1230,77 @@ export function startAppServerBridgeRuntime(
       if (msg.type === 'binary') {
         const wsId = msg.header?.workspaceId
         if (!isWorkspaceAuthorizedForScope(entry.scope, wsId)) {
+          const message = `Window scope forbids workspace '${wsId ?? '*'}'`
           postToWindowWithBackpressure(entry, {
             type: 'error',
             code: 'forbidden',
-            message: `Window scope forbids workspace '${wsId ?? '*'}'`
+            message
           })
+          if (binaryCorrId) {
+            postToWindowWithBackpressure(entry, {
+              type: 'rpc-response',
+              id: binaryCorrId,
+              error: { code: -32002, message }
+            })
+          }
           return
         }
         const payload = new Uint8Array(msg.payload.byteLength)
         payload.set(msg.payload)
         const streamId =
           payload.byteLength > 64 * 1024 ? msg.streamId || allocateStreamId() : (msg.streamId ?? 0)
-        const frames = splitIntoWireChunks({
-          kind: msg.kind,
-          streamId,
-          ackId: seqAck.lastReceivedSeqId,
-          header: msg.header,
-          payload,
-          nextSeq: allocateSeq
-        })
+
+        let bridgeId: string | null = null
+        let wireHeader = msg.header
+        if (binaryCorrId) {
+          bridgeId = `w${entry.windowId}:${nextRpcSeq++}`
+          wireHeader = { ...(msg.header ?? {}), correlationId: bridgeId }
+          pendingRpcs.set(bridgeId, {
+            bridgeId,
+            originalId: binaryCorrId,
+            windowId: entry.windowId,
+            portLeaseId: entry.portLeaseId,
+            method: msg.kind,
+            docId: msg.header?.streamKey,
+            accountEpoch: currentAccountEpoch,
+            workspaceEpoch: currentWorkspaceEpoch
+          })
+        }
+
+        let frames: WireFrame[]
+        try {
+          frames = splitIntoWireChunks({
+            kind: msg.kind,
+            streamId,
+            ackId: seqAck.lastReceivedSeqId,
+            header: wireHeader,
+            payload,
+            nextSeq: allocateSeq
+          })
+        } catch (err) {
+          if (bridgeId && binaryCorrId) {
+            pendingRpcs.delete(bridgeId)
+            postToWindowWithBackpressure(entry, {
+              type: 'rpc-response',
+              id: binaryCorrId,
+              error: {
+                code: -32602,
+                message: err instanceof Error ? err.message : String(err)
+              }
+            })
+          }
+          return
+        }
+
         const res = writeWireFramesToSocket(frames, entry, inboundCost)
+        if (!res.wrote && bridgeId && binaryCorrId) {
+          pendingRpcs.delete(bridgeId)
+          postToWindowWithBackpressure(entry, {
+            type: 'rpc-response',
+            id: binaryCorrId,
+            error: { code: -32005, message: 'App server bridge socket unavailable' }
+          })
+        }
         wroteToSocket = res.wrote
         writeOk = res.allOk
       }

@@ -20,7 +20,7 @@ impl RuntimeCodeCollabRpc {
         if !validate_v3_save_request(req) {
             return Ok(error(CodeCollabV3ErrorCode::InvalidRequest));
         }
-        let (session_id, root_id, instance, generation, save_id) = req.routing();
+        let (session_id, root_id, instance, generation, _) = req.routing();
         let resolved = match self
             .authorize_and_resolve_v3_streams(caller, session_id, root_id, instance, generation)?
         {
@@ -40,13 +40,28 @@ impl RuntimeCodeCollabRpc {
             Err(code) => return Ok(error(code)),
         };
 
+        let admitted =
+            || guard() && self.runtime.deps.clock.now_epoch_ms().as_u64() < caller.expires_at_ms;
+        self.execute_remote_save(resolved, req, budget, &admitted)
+    }
+
+    /// Both remote planes use the same path policy, receipt isolation and replacement checks.
+    pub(crate) fn execute_remote_save(
+        &self,
+        resolved: ResolvedV3Session,
+        req: &CodeCollabV3SaveRequest,
+        budget: CodeCollabV3MessageBudget,
+        admitted: &(dyn Fn() -> bool + Sync),
+    ) -> PortResult<CodeCollabV3SaveResponse> {
+        let error = CodeCollabV3SaveResponse::error;
+        let save_id = req.routing().4;
         // The wire saveId is caller-controlled. Never let it alias another authority's
         // transient state, tombstones or durable receipts (including local IPC).
         // Keep the key stable across daemon restarts. Physical root is rechecked
         // against the upload/receipt instead of making a rebind look like a new save.
         let key = Sha256::digest(
             json!([
-                caller.machine_id,
+                self.runtime.deps.machine_id.0,
                 resolved.principal_key,
                 resolved.workspace_id.0,
                 resolved.session_id.0,
@@ -71,8 +86,6 @@ impl RuntimeCodeCollabRpc {
                 .get(&scoped_id)
                 .map(|up| up.rel_path.clone()),
         };
-        let admitted =
-            || guard() && self.runtime.deps.clock.now_epoch_ms().as_u64() < caller.expires_at_ms;
         let path_allowed = || {
             !target
                 .as_deref()
