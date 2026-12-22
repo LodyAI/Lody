@@ -1,0 +1,226 @@
+---
+title: CLI Reference
+description: Complete Lody CLI hub covering installation, authentication, Daemon Mode, upgrades, uninstalling, workspace bundles, desktop recovery, and diagnostics across all 28 commands.
+---
+
+# CLI Reference
+
+The `lody` CLI serves two roles: a **background daemon** (`lody daemon start`) that connects a machine to Lody desktop, web, and mobile clients, and a **scriptable one-shot CLI** for managing workspaces, sessions, projects, AI Providers, MCP servers, Today notes, schedules, and automations.
+
+<Cards>
+  <Card href="/docs/cli-sessions" title="CLI: Sessions, Projects & Git">
+    `session`, `project`, `machine` (`restore-id`), `github`, `git-host`, and `git-identity`.
+  </Card>
+  <Card href="/docs/cli-automation" title="CLI: Agents, MCP, Today & Automations">
+    `agent-config`, `agent-role`, `mcp`, `today`, `schedule`, `automation`, `dsh`, and `operation`.
+  </Card>
+  <Card href="/docs/lody-skills" title="Lody Skills (lody-cli)">
+    Install `LodyAI/skills` so external agents and bots (Grok Bot, Muse, etc.) can dispatch tasks with `lody`.
+  </Card>
+</Cards>
+
+## Installation
+
+### Standalone installer (recommended)
+
+The official installer bundles its own Node.js runtime, verifies downloads, signs the machine in, starts the daemon, and registers login autostart:
+
+<Tabs items={['macOS / Linux', 'Windows (PowerShell)']}>
+<Tab value="macOS / Linux">
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+</Tab>
+<Tab value="Windows (PowerShell)">
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
+
+</Tab>
+</Tabs>
+
+Useful installer flags (also prefilled by **Settings → Machines → Add machine**):
+
+| Flag | Purpose |
+| --- | --- |
+| `--channel <stable\|next\|nightly>` | Select release channel (`-Channel` on Windows) |
+| `--auth <token>` | Authenticate non-interactively with a pairing token or CLI API key |
+| `--no-modify-path` | Install `lody` without editing shell profile files |
+| `--uninstall` | Run the uninstaller even if the local `lody` shim is broken (`-Uninstall` on Windows) |
+
+### npm / npx alternative
+
+If you prefer Node's package manager (requires **Node.js `22.23.4+`**, **`24.22.1+`**, or **`26.12.1+`**):
+
+```bash
+npm install -g lody
+# or one-off execution:
+npx lody --help
+```
+
+Standalone installs on macOS and Linux support seamless daemon self-upgrades via `lody upgrade`; npm installs upgrade through your package manager, and `npx` runs are not self-upgraded.
+
+## Complete 28-Command Overview
+
+Run `lody <command> --help` or `lody <command> <subcommand> --help` anytime for exact flags.
+
+| Command | Purpose | Reference |
+| --- | --- | --- |
+| `login` | Sign in interactively or with `--auth <token>` | [Core Auth & Foreground](#core-auth--foreground-runtime) |
+| `logout` | Clear saved credentials on this machine | [Core Auth & Foreground](#core-auth--foreground-runtime) |
+| `start` | Run the agent service in the foreground for debugging | [Core Auth & Foreground](#core-auth--foreground-runtime) |
+| `daemon` | Start, stop, inspect, install, and upgrade the background daemon | [Daemon Mode](#daemon-mode) |
+| `upgrade` | Upgrade the CLI in place and roll a running daemon onto it | [Upgrading & Uninstalling](#upgrading--uninstalling) |
+| `uninstall` | Remove Lody from this machine (keeps data unless `--purge`) | [Upgrading & Uninstalling](#upgrading--uninstalling) |
+| `app` | Open Lody Desktop in a directory, or reset a stuck desktop cache | [Desktop App Commands](#desktop-app-commands) |
+| `workspace` | List workspaces, set default, inspect members, export/import bundles | [Workspace Commands](#workspace-commands) |
+| `doctor` | Analyze or export local sync logs and runtime health | [Diagnostics & Data Utilities](#diagnostics--data-utilities) |
+| `sync` | Sync workspace data to the local cache | [Diagnostics & Data Utilities](#diagnostics--data-utilities) |
+| `export` | Export human-readable workspace sessions and Today notes | [Diagnostics & Data Utilities](#diagnostics--data-utilities) |
+| `migrate` | Import a frozen local OSS snapshot into a cloud workspace | [Diagnostics & Data Utilities](#diagnostics--data-utilities) |
+| `review` | Render a `.review.md` into self-contained HTML and open it | [Diagnostics & Data Utilities](#diagnostics--data-utilities) |
+| `feedback` | Send product feedback with account and OS/CLI diagnostics | [Diagnostics & Data Utilities](#diagnostics--data-utilities) |
+| `session` | Create, chat, cancel, list, observe, history, archive, and inbox deliver | [CLI: Sessions, Projects & Git](/docs/cli-sessions#lody-session) |
+| `project` | Register, list, and delete local projects (or browse workspace catalog) | [CLI: Sessions, Projects & Git](/docs/cli-sessions#lody-project) |
+| `machine` | List workspace machines or restore a local machine ID | [CLI: Sessions, Projects & Git](/docs/cli-sessions#lody-machine) |
+| `github` | List GitHub repositories linked to a workspace | [CLI: Sessions, Projects & Git](/docs/cli-sessions#lody-github) |
+| `git-host` | Discover, add, test, and remove machine-scoped GitLab hosts | [CLI: Sessions, Projects & Git](/docs/cli-sessions#lody-git-host) |
+| `git-identity` | Inspect or set your Git author/committer identity per workspace | [CLI: Sessions, Projects & Git](/docs/cli-sessions#lody-git-identity) |
+| `agent-config` | Manage AI Providers, refresh capabilities, and Magpie import | [CLI: Agents, MCP, Today & Automations](/docs/cli-automation#lody-agent-config) |
+| `agent-role` | List, inspect, and propose creating or updating Agent Roles | [CLI: Agents, MCP, Today & Automations](/docs/cli-automation#lody-agent-role) |
+| `mcp` | Browse official catalog, manage MCP servers, and authorize OAuth/tokens | [CLI: Agents, MCP, Today & Automations](/docs/cli-automation#lody-mcp) |
+| `dsh` | Manage DeepSeek Harness plugins inside a local provider profile | [CLI: Agents, MCP, Today & Automations](/docs/cli-automation#lody-dsh) |
+| `today` | Read, search, add, edit, table-cell, image, export, and open Today notes | [CLI: Agents, MCP, Today & Automations](/docs/cli-automation#lody-today) |
+| `schedule` | List, create, edit, pause, resume, run, and delete scheduled tasks | [CLI: Agents, MCP, Today & Automations](/docs/cli-automation#lody-schedule) |
+| `automation` | Register JS condition waits, run monitored commands, and inspect activities | [CLI: Agents, MCP, Today & Automations](/docs/cli-automation#lody-automation) |
+| `operation` | List coordinated multi-session operations owned on this machine | [CLI: Agents, MCP, Today & Automations](/docs/cli-automation#lody-operation) |
+
+## Core Auth & Foreground Runtime
+
+```bash
+lody login                         # interactive browser device authorization
+lody login --auth <cli-token>      # headless login (CI, SSH, containers)
+lody start --auth <cli-token>      # sign in and run foreground runtime in one step
+lody logout                        # clear local credentials on this machine
+```
+
+- Generate a headless CLI token under **Settings → Account → CLI Token** (shown once; revoking immediately disables any CLI using it). Pass `--machine-name <name>` to override the default hostname.
+- Commands that execute locally (`session create`, `session chat`, `session cancel`, `agent-config refresh-capabilities`) require either `lody daemon start` or foreground `lody start`.
+- **Usage sharing control:** Cloud CLI usage telemetry respects your account-level **Settings → About → Share app usage data** toggle. Set `LODY_DISABLE_USAGE_SHARING=1` or `DO_NOT_TRACK=1` in the environment as a local hard override. Credentials, URLs, paths, repository/branch names, and command arguments are never uploaded.
+
+## Daemon Mode
+
+`lody daemon` runs Lody continuously in the background so desktop, web, and mobile clients can reach this machine without keeping a terminal open. Before detaching, `daemon start` checks connectivity and authentication (use `--auth <token>` on headless hosts or `--skip-auth-check` to bypass preflight).
+
+| Subcommand | Purpose |
+| --- | --- |
+| `lody daemon start` | Start the background daemon (`--auth`, `--machine-name`, `--skip-auth-check`) |
+| `lody daemon stop` | Gracefully drain and stop the running daemon |
+| `lody daemon status` | Show daemon PID, machine identity, version, and connection state |
+| `lody daemon logs` | Print recent daemon logs from `~/.lody/logs` (`-n, --lines <count>`, default `50`) |
+| `lody daemon restart` | Stop and restart the daemon reusing its saved start options |
+| `lody daemon install` | Install the standalone binary as the managed service entry (`--auth`, `--start`, `--autostart`, `--replace`, `--no-modify-path`) |
+| `lody daemon upgrade` | Queue a managed daemon upgrade (`--target-version`, `--channel`, `--immediate`, `--allow-channel-change`, `--allow-downgrade`) |
+| `lody daemon update-status` | Check the status of a queued managed upgrade (`--request-id <id>`) |
+
+```bash
+lody daemon start
+lody daemon status
+lody daemon logs --lines 100
+lody daemon restart
+lody daemon stop
+```
+
+## Upgrading & Uninstalling
+
+### `lody upgrade`
+
+Upgrades the CLI in place and rolls a running daemon onto the new release (standalone macOS/Linux daemons download, verify, switch once active tasks finish, and roll back automatically if unhealthy; on Windows standalone installs, re-run `install.ps1`):
+
+```bash
+lody upgrade                                           # latest on current channel
+lody upgrade --immediate                               # do not wait for running tasks
+lody upgrade --no-daemon                               # upgrade CLI binary only
+lody upgrade --channel nightly --allow-channel-change  # switch npm install channel
+lody upgrade --target-version 1.2.3 --allow-downgrade  # install an exact older version
+```
+
+### `lody uninstall`
+
+Stops the daemon and removes the autostart service, bundled runtime, `lody` command shim, PATH additions, and local sign-in while **preserving logs, local sync cache, and worktrees** by default:
+
+```bash
+lody uninstall                        # interactive; keeps local data
+lody uninstall --remove-from-account  # also revoke and remove machine from your account
+lody uninstall --purge                # interactive only; deletes all Lody data & keys
+```
+
+Non-interactive terminals require `--yes` and refuse `--purge`. Remove npm global installs with `npm uninstall -g lody`.
+
+## Desktop App Commands
+
+| Command | Purpose |
+| --- | --- |
+| `lody app [path]` | Open Lody Desktop on a new chat with `path` selected (registers the local project if needed) |
+| `lody app reset-cache` | Arm a local cache reset on next desktop launch (keeps sign-in & drafts; expires after 24 hours) |
+
+```bash
+lody app .                    # open current repo in Lody Desktop
+lody app reset-cache          # recover a frozen window while staying signed in
+lody app reset-cache --hard   # also erase local preferences and sign out
+lody app reset-cache --cancel # cancel a pending reset before relaunching
+```
+
+## Workspace Commands
+
+| Command | Purpose |
+| --- | --- |
+| `lody workspace list` | List accessible workspaces (`ID`, `Name`, `Slug`; `*` marks default) |
+| `lody workspace use [idOrSlug]` | Set, inspect, or clear (`--clear`) the default CLI workspace |
+| `lody workspace members` | List workspace members (helpful for `lody today --member`) |
+| `lody workspace export --out <file>` | Export a re-importable workspace bundle (owners & admins; `--offline` supported) |
+| `lody workspace import <file>` | Merge a workspace bundle into a workspace (`--dry-run`, `--yes`) |
+| `lody workspace reset-identity` | Reset local workspace identity (`--reset-id <uuid>` for safe retries) |
+
+```bash
+lody workspace list
+lody workspace use my-team
+lody workspace members --workspace my-team
+lody workspace export --workspace my-team --out ./backup.lody-bundle
+lody workspace import ./backup.lody-bundle --workspace my-team --dry-run
+```
+
+## Project & Git Commands
+
+Session execution, local project registration, machine pairing/ID restoration, GitHub repository listing, machine-scoped GitLab hosts, and Git commit identity live in [CLI: Sessions, Projects & Git](/docs/cli-sessions).
+
+## Diagnostics & Data Utilities
+
+| Command | Usage & Key Flags |
+| --- | --- |
+| **`lody doctor`** | Diagnose runtime health or analyze/export sync logs: `lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
+| **`lody sync`** | Sync workspace data into local cache: `lody sync [--workspace <id> \| --all-workspace] [--json \| --jsonl]` |
+| **`lody export`** | Export user-facing session transcripts & Today notes to Markdown/files: `lody export [outputDir] [--workspace <id> \| --all-workspace] [--no-images] [--no-today] [--offline]` |
+| **`lody migrate`** | Import a frozen local OSS snapshot into an existing cloud workspace *(cloud CLI only)*: `lody migrate --from-oss [--source ~/.lody-oss] --workspace <id> [--yes]` |
+| **`lody review`** | Render a `.review.md` into standalone HTML and open in browser: `lody review [file] [-r/--repo <dir>] [-o/--output <html>] [--no-open]` (also `lody review prompt` to print the authoring prompt) |
+| **`lody feedback`** | Send product feedback with account & basic CLI/OS diagnostics: `lody feedback "message"` or `echo "..." \| lody feedback --stdin` |
+
+## Next
+
+<Cards>
+  <Card href="/docs/cli-sessions" title="CLI: Sessions, Projects & Git">
+    Full reference for `session`, `project`, `machine`, `github`, `git-host`, and `git-identity`.
+  </Card>
+  <Card href="/docs/cli-automation" title="CLI: Agents, MCP, Today & Automations">
+    Full reference for `agent-config`, `agent-role`, `mcp`, `today`, `schedule`, `automation`, `dsh`, and `operation`.
+  </Card>
+  <Card href="/docs/lody-skills" title="Lody Skills (lody-cli)">
+    Install the official `lody-cli` skill so external agents and bots can dispatch and track Lody tasks safely.
+  </Card>
+  <Card href="/docs/machines" title="Machines & Connections">
+    Understand how local daemons, remote Linux servers, and shared machines work together.
+  </Card>
+</Cards>

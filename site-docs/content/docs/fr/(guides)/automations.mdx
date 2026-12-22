@@ -1,0 +1,176 @@
+---
+title: Automations
+description: Permettez à vos sessions Lody de réagir automatiquement à tout changement d'état réel — services HTTP, commandes locales, builds longs, groupes de sessions, reprise de quota et Auto Delivery intégré pour PR/MR.
+---
+
+# Automations
+
+Les **Automations** Lody permettent à une session d'observer des changements d'état réels et de réveiller automatiquement l'agent dès qu'une condition est remplie — même après la fin du tour courant, la mise en veille d'une session ou un redémarrage du daemon local.
+
+Plus besoin de surveiller un terminal ou un tableau de bord : demandez simplement à l'agent dans le chat (par exemple *« attends que `/health` en préproduction renvoie 200 puis lance les tests smoke »*) ou configurez vos automatisations via le menu de session ou la CLI `lody automation`. Toutes s'exécutent sur le **daemon de la machine propriétaire** et respectent chaque garde-fou, y compris **Stop**.
+
+<Callout type="info" title="Automations vs Tâches planifiées">
+  **Automations** attend des **changements d'état** (service disponible, fin d'une commande longue, déploiement prêt, retour de quota, fin de CI). Les déclenchements **horaires ou récurrents** (*« chaque jour ouvré à 9h00 »*) relèvent des [Tâches planifiées](/fr/docs/scheduled-tasks).
+</Callout>
+
+## Ce que permettent les Automations
+
+| Scénario | Réponse d'Automations | Primitive |
+| --- | --- | --- |
+| **Attendre un déploiement, aperçu ou API** | Interroge un endpoint HTTP/HTTPS local, interne ou public jusqu'au statut sain ou `ready`, puis réveille la session pour tester | `register` + `ctx.fetch` |
+| **Surveiller des outils locaux, conteneurs ou fichiers** | Exécute des commandes sans shell (`kubectl`, `docker`, `gh`, `glab`, scripts projet) dans le dossier de session pour suivre déploiements ou artefacts | `register` + `ctx.exec` |
+| **Lancer builds longs, suites E2E ou migrations** | Confie la commande au daemon local au-delà du tour en cours et réveille la session à la fin avec code de sortie et journaux | `run` |
+| **Synchroniser onglets et sous-sessions** | Observe la stabilisation de `session.group` ou les événements `events`, puis réveille la session coordinatrice pour synthétiser | `register` + `ctx.read` |
+| **Reprise de quota et entretien du contexte** | Reprend après épuisement de quota ou surcharge Codex, compacte le contexte au repos ou archive après fusion | Politiques `configure` |
+| **Livraison automatique PR / MR** | Une application intégrée d'Automations pour GitHub PR et GitLab MR : sortie de brouillon, correction CI/conflits, Merge Queue et fusion | **Auto Delivery** intégré |
+
+## 1. Attentes conditionnelles personnalisées (`register`)
+
+L'attente conditionnelle est la primitive la plus polyvalente. Une session enregistre une fonction JavaScript sans état `async ({ ctx }) => false | { resumeText, payload? }` évaluée par le daemon local à intervalle régulier (**30 s** par défaut, minimum **1 s**, échéance `--expires-at` optionnelle).
+
+Chaque vérification combine trois capacités d'observation :
+
+<Tabs items={['HTTP & services (ctx.fetch)', 'Commandes locales & infra (ctx.exec)', 'État interne Lody (ctx.read)']}>
+<Tab value="HTTP & services (ctx.fetch)">
+
+Observe tout endpoint HTTP ou HTTPS accessible depuis la machine (`GET`/`HEAD`, corps ≤ 64 KiB, redirections refusées) :
+
+```js
+async ({ ctx }) => {
+  const res = await ctx.fetch('https://staging.example.com/health');
+  if (!res.ok) return false;
+  const data = await res.json();
+  if (data.status !== 'ready') return false;
+  return {
+    resumeText: 'La préproduction est prête sur le nouveau build. Lance les tests smoke.',
+    payload: data,
+  };
+};
+```
+
+</Tab>
+<Tab value="Commandes locales & infra (ctx.exec)">
+
+Exécute un binaire local dans le répertoire de travail de la session (sans interpolation shell) pour vérifier un déploiement Kubernetes, Docker, un artefact ou un script dédié :
+
+```js
+async ({ ctx }) => {
+  const res = await ctx.exec({
+    command: 'kubectl',
+    args: ['rollout', 'status', 'deployment/api', '--timeout=5s'],
+  });
+  if (res.exitCode !== 0) return false;
+  return {
+    resumeText: 'Le déploiement API est terminé. Vérifie les métriques et mets à jour les notes.',
+    payload: { stdout: res.stdout.trim() },
+  };
+};
+```
+
+</Tab>
+<Tab value="État interne Lody (ctx.read)">
+
+Lit les instantanés fiables maintenus par le daemon local Lody :
+
+| Ressource | Données observées |
+| --- | --- |
+| `session` | Identifiants d'entrée et drapeaux `stopped` / `archived` de la session |
+| `session.group` | Stabilisation complète du groupe de sessions et onglets enfants (`yes`, `no`, `unknown`) |
+| `github.pullRequests` | Cycle de vie et observations horodatées des PR liées |
+| `github.workflowRuns` | Exécutions GitHub Actions vérifiées pour le HEAD courant de la PR |
+| `provider.capacity` | Fenêtres de quota assainies et disponibilité du fournisseur actif |
+| `events` | Faits persistés de la session (`since` et `limit` disponibles) |
+
+```js
+async ({ ctx }) => {
+  const { value: group } = await ctx.read('session.group');
+  if (group.value !== 'yes') return false;
+  return {
+    resumeText: 'Toutes les tâches liées de ce groupe sont terminées. Fais la synthèse.',
+  };
+};
+```
+
+</Tab>
+</Tabs>
+
+Demandez directement à l'agent dans le chat (`lody_automation`) ou utilisez la CLI :
+
+```bash
+lody automation register --file wait-deploy.js --key deploy --reason "Attendre le déploiement"
+lody automation list
+lody automation show <automation-id>
+lody automation cancel <automation-id>
+```
+
+### Garanties de fiabilité
+
+- **Observation réelle obligatoire :** retourner un résultat sans appel `ctx.read`, `ctx.fetch` ou `ctx.exec` échoue immédiatement (utilisez les [Tâches planifiées](/fr/docs/scheduled-tasks) pour un minuteur).
+- **Déclenchement unique et atomique :** dès que `{ resumeText, payload? }` est retourné, le résultat est validé et le script ne s'exécute plus.
+- **Emplacements `key` sans doublons :** réenregistrer sur le même emplacement remplace atomiquement l'attente en cours ; des clés distinctes permettent plusieurs suivis parallèles.
+- **Échecs visibles :** en cas d'erreurs répétées ou d'appel `ctx` invalide, Lody réveille la session une fois avec l'erreur figée.
+- **Respect de Stop :** cliquer sur **Stop** bloque proprement les continuations en attente jusqu'à reprise explicite.
+
+## 2. Exécutions longues gérées par le daemon (`run`)
+
+Une session inactive peut être libérée et couper les sous-processus classiques. **`run`** confie la commande au daemon local afin qu'elle se poursuive après le tour courant et réveille la session à sa fin :
+
+```bash
+lody automation run --reason "Suite E2E complète" -- pnpm test:e2e
+```
+
+- **Journaux capturés :** stdout/stderr enregistrés dans un log du daemon (**16 MiB** max, purge automatique après 7 jours).
+- **Réveil factuel :** à la sortie, transmet commande, code de sortie ou signal, durée, chemin du log et fin de sortie.
+- **Annulation propre et sûre :** l'annulation termine toute l'arborescence de processus ; un redémarrage du daemon signale l'interruption (avec PID) sans jamais relancer silencieusement une commande à effets de bord.
+
+## 3. Politiques intégrées de session (sans script)
+
+Ouvrez **Paramètres d'automatisation** dans le menu de session (ou `lody automation configure`) pour activer les politiques intégrées par session (désactivées par défaut) :
+
+| Politique | Action automatisée |
+| --- | --- |
+| **Reprise après limite de capacité** (`recoverCapacity`) | Reprend un tour mis en pause par épuisement de quota ou surcharge Codex (jusqu'à 3 essais) dès qu'une disponibilité réelle est observée. |
+| **Archiver après fusion** (`archiveAfterMerge`) | Archive automatiquement la session et nettoie le worktree après fusion de la PR/MR et stabilisation du groupe. |
+| **Compacter au repos** (`compactWhenIdle`) | Lance la compaction du contexte au repos au-delà de votre seuil ou à l'approche de l'expiration du cache. |
+| **Auto Delivery** (`autoDeliver`) | Flux intégré de livraison PR/MR (ci-dessous). |
+
+### Exemple intégré : Auto Delivery pour PR / MR
+
+**Auto Delivery** est une application intégrée d'Automations dédiée aux pull requests [GitHub](/fr/docs/github) et merge requests [GitLab](/fr/docs/gitlab). Activez-le via le menu **`⋯`** de la barre de session, **Paramètres d'automatisation**, **`/auto-delivery`** ou dans le chat.
+
+<SessionActionSpotlightPreview locale="fr" target="auto-delivery" />
+
+Sélectionnez les étapes autorisées (toutes trois actives par défaut) :
+
+- **Corriger la CI :** demande à l'agent d'analyser et corriger les échecs (jusqu'à **3 tentatives** ; 5 minutes de grâce si aucune vérification n'est remontée).
+- **Résoudre les conflits :** demande la résolution des conflits de fusion (jusqu'à **3 tentatives**).
+- **Fusionner :** demande la fusion une fois les contrôles verts (`Default`, `Squash`, `Merge` ou `Rebase` ; au plus **1 demande** par commit HEAD).
+
+Gère aussi le passage de brouillon à prêt pour revue (1 fois par activation), la **GitHub Merge Queue**, la livraison séquentielle de plusieurs PR/MR et se met en pause avec un motif explicite si une approbation humaine manque. Le daemon ne modifie jamais GitHub ni GitLab directement.
+
+<Callout type="info" title="Périmètre d'Auto Delivery">
+  Auto Delivery cible les sessions mono-dépôt de pull requests [GitHub](/fr/docs/github) et de merge requests [GitLab](/fr/docs/gitlab).
+</Callout>
+
+## Piloter depuis le chat, l'interface ou la CLI
+
+- **Dans le chat :** décrivez votre besoin ; l'agent utilise l'outil MCP `lody_automation` (`register`, `run`, `configure`, `list`, `show`, `cancel`, `activities`, `settings`).
+- **Dans l'interface :** consultez ou annulez les attentes depuis **Paramètres d'automatisation**.
+- **En CLI :** options et schémas complets dans [Automatisation et scripts CLI](/fr/docs/cli-automation).
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/scheduled-tasks" title="Tâches planifiées">
+    Exécutez des prompts selon un calendrier cron ou envoyez un message différé.
+  </Card>
+  <Card href="/fr/docs/cli-automation" title="Automatisation et scripts CLI">
+    Référence complète pour `lody automation`, `lody schedule`, `lody today` et `lody agent-role`.
+  </Card>
+  <Card href="/fr/docs/agent-collaboration" title="Collaboration multi-agents">
+    Combinez sous-sessions et délégation avec Automations.
+  </Card>
+  <Card href="/fr/docs/github" title="Intégration GitHub">
+    Configurez dépôts, revues de PR, Merge Queue et vérifications Actions.
+  </Card>
+</Cards>

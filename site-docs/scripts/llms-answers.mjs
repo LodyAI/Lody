@@ -38,8 +38,8 @@ export const LLMS_ANSWERS = [
       'Members pick a config per session. The team workspace, session list, and sharing rules stay the same across those runtimes.',
     ].join('\n\n'),
     links: [
-      { title: 'Quick Start', sitePath: '/docs/quickstart' },
-      { title: 'CLI Runtime Types', sitePath: '/docs/cli-runtimes' },
+      { title: 'AI Providers', sitePath: '/docs/ai-providers' },
+      { title: 'ACP Feature Support', sitePath: '/docs/acp-feature-support' },
       { title: 'Team Features', sitePath: '/docs/team' },
     ],
   },
@@ -52,7 +52,7 @@ export const LLMS_ANSWERS = [
     links: [
       { title: 'Share Link vs Live Handoff', sitePath: '/docs/compare/share-link-vs-live-handoff' },
       { title: 'Share a Coding Agent Session', sitePath: '/docs/session-handoff' },
-      { title: 'Copy Conversations', sitePath: '/docs/copy-md' },
+      { title: 'Sessions & Tabs', sitePath: '/docs/session' },
     ],
   },
 ];

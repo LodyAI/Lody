@@ -1,0 +1,83 @@
+---
+title: ACP Feature Support
+description: Compare standard ACP capabilities and Lody extension features across built-in providers interactively, with protocol details for adapter authors.
+---
+
+# ACP Feature Support
+
+Lody is an [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) client. When a session starts, Lody launches the provider's ACP adapter, negotiates capabilities during `initialize`, and adapts the conversation UI to exactly what that runtime supports.
+
+Every built-in provider shares the same **ACP baseline**: text prompts, streaming updates, tool calls, interactive permission requests, cancellation, and Lody's filesystem and terminal callbacks. Optional ACP features and Lody extensions vary by provider.
+
+## Interactive capability comparison
+
+Select any combination of providers below and filter between **ACP** standard features and **Lody Extensions** (`_meta.lody`):
+
+<AcpSupportMatrixPreview locale="en" />
+
+### All 11 built-in providers & adapter repositories
+
+- **In the matrix above (10 providers):**
+  - Lody-maintained adapters & compatibility proxies: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh), and [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code) (wraps the local `mcode` CLI).
+  - External ACP servers launched by Lody: [Bub](https://github.com/bubbuild/bub) and [Dimcode](https://github.com/arcships/dimcode).
+- **Additional built-in provider (1 provider):**
+  - **Antigravity**: Lody-managed runtime whose capabilities (including image input, context, and subscription quotas) are negotiated dynamically at `initialize`.
+
+For an independent, versioned comparison of standard ACP implementations across the ecosystem, see [ACP Wall](https://github.com/wibus-wee/acp-wall).
+
+## Capability notes
+
+- **Background vs. scheduled tasks:** **Claude Code, Codex, Kimi Code, and DeepSeek Harness** declare **background tasks**; **Grok** declares **scheduled tasks**. No built-in provider declares both. See [Advanced Session Capabilities](/docs/claude-codex-capabilities#background-tasks--follow-up-suggestions).
+- **Subagent controls (`◐`):** **Claude Code** and **Codex** report subagent lifecycle events only, without list, cancel, or output queries. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Dimcode**, and **MiniMax Code** expose full subagent controls.
+- **Kimi Code session titles:** Advertised only when the installed Kimi engine supports native title generation; otherwise Lody generates the session title itself.
+- **DeepSeek Harness image input (`◐`):** Model-dependent—enabled automatically only when the selected model declares image input support.
+- **MCP transports:** `stdio` MCP is part of the standard ACP baseline for every provider except **Dimcode**, which advertises Streamable HTTP and SSE while reporting `stdio` MCP as unsupported. For custom servers configured in Lody itself, see [MCP Servers](/docs/mcp).
+- **Proxy vs. external servers:** For **Devin**, **Grok**, and **MiniMax Code**, standard ACP capabilities reflect their upstream runtimes while Lody extension rows reflect what Lody's compatibility proxy adds. **Bub** and **Dimcode** implement their declared Lody extensions directly.
+
+Because Lody reads the negotiated capability response on every session start, upgrading a provider runtime can unlock new UI features immediately without waiting for a docs update.
+
+## Wire protocol details for adapter authors
+
+<Accordions>
+  <Accordion title="How _meta.lody negotiation works (acp-extension-core)">
+
+Lody's provider-neutral extension contract is published in [`acp-extension-core`](https://github.com/LodyAI/acp-extension-core) on top of ACP v1. Each feature is versioned and advertised independently under `_meta.lody`:
+
+- The **agent** declares supported features on `InitializeResponse.agentCapabilities._meta.lody`.
+- The **client** declares supported features on `InitializeRequest.clientCapabilities._meta.lody`.
+- A missing key means unsupported; advertising one extension never implies another.
+
+Any custom ACP or Registry agent can implement these exact keys to unlock the same native Lody UI controls. See the [`acp-extension-core` capability catalog](https://github.com/LodyAI/acp-extension-core#capability-catalog) for exact JSON-RPC schemas.
+
+  </Accordion>
+  <Accordion title="Lody extension methods & notification keys">
+
+| Extension feature | Wire method / metadata key |
+| --- | --- |
+| **Subagent events** | Streams child-agent snapshots, progress, and output on `_lody/subagents/event` |
+| **Session title** | Standard `session_info_update` tagged with `_meta.lody.titleSource` |
+| **Usage** | Context and per-model token totals on standard `usage_update` |
+| **Rate limits** | Quota snapshots on `_lody/rate_limits/update` and optional `_lody/rate_limits/get` query |
+| **Fork at turn** | `session/fork` naming an earlier completed turn to branch from |
+| **Steering** | Mid-turn guidance injected via `_lody/session/steer` or `_meta.lody.steer` |
+| **Tasks** | Background or scheduled task metadata carried on tool-call lifecycle via `_meta.lody.task` |
+| **Subagents** | Subagent lifecycle plus optional list, cancel, and output RPCs |
+| **Goal** | Durable cross-turn goal state with set, pause, resume, and clear actions |
+| **Compaction** | Context compaction and retry progress reported on tool lifecycle via `_meta.lody.activity` |
+
+  </Accordion>
+</Accordions>
+
+## Next
+
+<Cards>
+  <Card href="/docs/ai-providers" title="AI Providers">
+    Configure built-in providers, managed runtimes, presets, and custom ACP commands.
+  </Card>
+  <Card href="/docs/claude-codex-capabilities" title="Advanced Session Capabilities">
+    Learn how Steer, AskUserQuestion, Fast/Ultrafast mode, Goals, and task panels work in practice.
+  </Card>
+  <Card href="/docs/from-codex-claude-code" title="Coming from Codex or Claude Code">
+    Bring your existing Claude Code or Codex subscriptions and history into Lody.
+  </Card>
+</Cards>

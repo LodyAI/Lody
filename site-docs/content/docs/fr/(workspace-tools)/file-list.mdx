@@ -1,0 +1,67 @@
+---
+title: Fichiers et éditeur en direct
+description: Parcourez les fichiers du projet et de la session, recherchez et ouvrez rapidement le code source, prévisualisez Markdown, SVG, CSV, PDF, Office et médias, envoyez des extraits de documents au chat et éditez en direct.
+---
+
+# Fichiers et éditeur en direct
+
+Lody vous permet d'inspecter et d'éditer vos fichiers juste à côté de la conversation depuis deux surfaces :
+
+- **Fichiers de session** affiche le worktree ou le répertoire de projet de la session active, en mettant en évidence les fichiers modifiés pendant la session.
+- **Fichiers de projet** permet de parcourir directement un projet local ou un dépôt connecté (y compris depuis mobile) sans devoir démarrer une session au préalable.
+
+## Parcourir Fichiers et Modifications
+
+Appuyez sur `Cmd/Ctrl+Alt+B` (ou cliquez sur le bouton de barre latérale en haut à droite d'une session) pour ouvrir la barre latérale droite d'exploration :
+
+- **Fichiers :** Parcourez toute l'arborescence de la session. Les fichiers modifiés durant la session sont mis en évidence pour être repérés d'un coup d'œil.
+- **Modifications :** Accédez directement à la liste des fichiers modifiés et ouvrez leurs diffs (voir [Visionneuse de diffs et commentaires de ligne](/fr/docs/diff-viewer)).
+
+<SessionFilesPreview locale="fr" />
+
+## Ouverture rapide et recherche
+
+- **Ouverture rapide :** Utilisez le champ de recherche de la visionneuse de fichiers de session pour trouver par recherche approximative les fichiers indexés par nom ou chemin, sans déplier manuellement les dossiers.
+- **Recherche dans le fichier :** Lorsqu'un fichier texte est ouvert, cliquez sur l'icône de recherche dans la barre d'outils pour chercher dans le fichier. Les lignes longues passent automatiquement à la ligne afin que les journaux et bundles compacts restent lisibles.
+
+## Aperçus rendus et sélection dans les documents
+
+Lody affiche directement des types de fichiers riches dans l'onglet de session :
+
+- **Markdown et SVG :** S'ouvrent en mode source par défaut. Cliquez sur l'**icône œil** dans la barre d'outils du fichier pour basculer entre l'aperçu rendu et la source brute.
+- **CSV et TSV :** S'affichent automatiquement sous forme de tableau structuré pour parcourir facilement les jeux de données larges.
+- **PDF, Office et Médias :** Ouvrez des PDF, documents Office (`DOCX`, `XLSX`, `PPTX`), images, enregistrements audio et vidéos directement depuis l'arborescence de session.
+- **Sélection dans un document :** Lors de la prévisualisation d'un **PDF, d'un document Office ou d'une Image**, sélectionnez un passage de texte ou tracez une zone pour envoyer cet extrait exact directement dans le compositeur comme contexte pour l'agent.
+
+### Limites de taille pour les aperçus binaires distants
+
+| Catégorie de fichier / Offre | Taille max d'aperçu | Remarques |
+| --- | --- | --- |
+| Binaire distant en espace gratuit | **2 Mio** | S'applique aux aperçus de fichiers binaires distants sur les offres gratuites. |
+| Seuil de téléchargement fragmenté | **5 Mio** | Les fichiers de plus de 5 Mio nécessitent un hôte disposant d'une version CLI prenant en charge les téléchargements par morceaux. |
+| Documents Office (`DOCX`, `XLSX`, `PPTX`) | **25 Mio** | Pris en charge sur web et bureau. |
+| Médias et PDF en espace payant (Image, Audio, Vidéo, PDF) | **100 Mio** | Attendez la fin du transfert avant de lire l'audio ou la vidéo ; fermer l'aperçu annule un transfert en cours. |
+
+## Édition en temps réel
+
+Lorsque vous ouvrez un fichier texte dans une session active et que votre rôle d'espace de travail dispose des droits d'écriture pendant que la machine propriétaire est en ligne, la visionneuse passe en éditeur en direct :
+
+- Appuyez sur `Cmd/Ctrl+S` pour enregistrer les modifications directement dans le worktree de la session.
+- Les éditions se synchronisent en temps réel vers les collaborateurs consultant le même fichier de session.
+- Les fichiers en lecture seule, historiques, trop volumineux ou binaires — ainsi que les fichiers dont la machine hôte est hors ligne — restent protégés en lecture seule, avec leur disponibilité indiquée dans la barre d'état du fichier.
+
+Sur les sessions locales sur ordinateur, vous pouvez aussi cliquer sur **Ouvrir dans** dans l'en-tête de session pour lancer le worktree dans VS Code, Zed, Xcode, Sublime Text ou un éditeur personnalisé configuré dans **Paramètres → Préférences**.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/diff-viewer" title="Visionneuse de diffs et commentaires de ligne">
+    Inspectez les diffs par tour et globaux et synchronisez les commentaires de ligne avec GitHub ou GitLab.
+  </Card>
+  <Card href="/fr/docs/terminal" title="Terminal intégré">
+    Exécutez tests, commandes Git et outils de build dans le worktree de la session sur ordinateur.
+  </Card>
+  <Card href="/fr/docs/mention" title="Mentions (@ et $)">
+    Injectez des chemins de fichiers exacts dans vos prompts grâce aux mentions @.
+  </Card>
+</Cards>

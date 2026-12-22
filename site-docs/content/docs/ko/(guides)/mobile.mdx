@@ -1,62 +1,85 @@
 ---
-title: "모바일 액세스"
-description: "네이티브 Lody 모바일 앱을 설치해 코딩 에이전트 알림을 받고, 진행 상황을 모니터링하며, diff를 검토하고 변경 사항을 승인할 수 있습니다."
+title: 모바일 액세스
+description: 100% 네이티브 iOS(Swift) 및 Android(Kotlin/Compose) 앱을 설치해 휴대폰과 태블릿에서 세션 실행, Diff 리뷰, GenUI 상호작용, PR·자동화 관리, Today 편집, 워크스페이스 설정을 처리하세요.
 ---
 
 # 모바일 액세스
 
-Lody는 이동 중에도 계속 코딩할 수 있도록 네이티브 iOS 및 Android 앱을 제공합니다.
+Lody의 **iOS**와 **Android** 클라이언트는 **100% 네이티브 앱**입니다. iOS는 Swift(UIKit & SwiftUI)로 iPhone·iPad에, Android는 Kotlin(Jetpack Compose)으로 휴대폰·태블릿에 맞춰 제작되었습니다. 단순 모니터링을 넘어 세션 시작과 제어, Diff 리뷰, 네이티브 GenUI 카드 상호작용, PR 및 자동화 관리, Today 노트 편집, 워크스페이스 설정까지 모바일에서 그대로 수행할 수 있습니다.
 
-## 앱 설치
+## 설치 및 플랫폼 주요 기능
 
-### iOS
+<Tabs items={['iOS', 'Android']}>
+<Tab value="iOS">
 
-iPhone 또는 iPad에 Lody를 설치하세요:
+- **설치:** iPhone·iPad용으로 [App Store에서 다운로드](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)하거나 [TestFlight](https://testflight.apple.com/join/unptfXM3)에 참여해 사전 빌드를 먼저 사용해 볼 수 있습니다.
+- **실시간 현황 & Dynamic Island:** 잠금 화면과 Dynamic Island에서 실행 중인 에이전트 상태를 확인하고, 앱을 다시 열지 않고도 알림에서 바로 권한 요청을 승인하거나 거절할 수 있습니다.
+- **공유 확장 및 Universal Links:** 다른 iOS 앱의 텍스트·URL·스크린샷·파일을 Lody로 바로 공유할 수 있으며(오프라인 상태에서도 로컬 공유 수신함에 보관), `https://lody.ai/<workspace>/sessions/<id>` 링크를 탭하면 해당 세션과 탭으로 바로 이동합니다.
+- **네이티브 iOS / iPadOS 사용성:** Liquid Glass 내비게이션, 적응형 iPad 레이아웃, 보관된 대화 목록에서 두 손가락 드래그 다중 선택, **소리 내어 읽기**(**Settings → Preferences → Read-aloud language**), 사용자 지정 앱 아이콘(**Settings → Preferences**).
 
-- [App Store에서 다운로드](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)
+</Tab>
+<Tab value="Android">
 
-### Android
+- **설치:** [Google Play에서 설치](https://play.google.com/store/apps/details?id=ai.lody.android)하거나 [다운로드 페이지](/ko/download)에서 최신 서명 APK를 받고, [Lody Nightly](/ko/download/nightly)에서 사전 기능을 체험할 수 있습니다.
+- **Android 16 Live Updates 및 바로 응답 알림:** 알림 창에서 에이전트 진행 상황을 실시간으로 추적하고 권한 요청을 즉시 승인·거절합니다.
+- **시스템 공유 시트 및 App Links:** 다른 앱의 텍스트·URL·스크린샷을 Lody로 바로 공유하고, `https://lody.ai/<workspace>/sessions/<id>` 대화 링크를 네이티브 앱에서 즉시 엽니다.
+- **네이티브 Compose 및 태블릿 UI:** 네이티브 글래스 메뉴와 탭 바 렌즈, 대화 내 전체 텍스트 검색, 태블릿 적응형 모달 설정, 엣지 투 엣지 키보드 처리.
 
-[다운로드 페이지](/ko/download)에서 최신 서명된 APK를 다운로드하세요.
+</Tab>
+</Tabs>
 
-## 기능
+## 네이티브 모바일에서 할 수 있는 작업
 
-### iOS 실시간 현황(Live Activities)
+### 대화 시작, 제어 및 관리
 
-iPhone에서는 Lody가 잠금 화면과 Dynamic Island에 실행 중인 에이전트 상태를 표시할 수 있습니다. 앱을 다시 열지 않고도 진행 상황을 추적할 수 있습니다.
+- **세션 시작 및 원격 폴더 추가:** 온라인 머신 어디에서나 새 대화를 시작하고 저장된 [에이전트 역할](/ko/docs/agent-roles)을 선택할 수 있으며, 새 채팅 프로젝트 선택기에서 원격 컴퓨터의 로컬 폴더를 직접 탐색해 추가할 수 있습니다.
+- **대화 탭, Fork 및 중간 에이전트 전환:** 대화 안에서 **탭(Tabs)**을 전환·스와이프 닫기·복원할 수 있고, 입력창의 에이전트 아이콘을 눌러 같은 머신에서 다른 프로바이더로 중간 전환할 수 있습니다. 어시스턴트 응답에서 새 탭 또는 격리된 Git 워크트리로 **Fork**(미지원 시 **컨텍스트를 Markdown으로 복사**)할 수 있습니다.
+- **프롬프트 제안 및 메시지 인용:** 입력창의 고스트 텍스트 후속 제안을 **Apply**로 한 번에 적용하거나, 에이전트 응답에서 텍스트를 선택해 **Quote**로 코멘트와 함께 인용 답장할 수 있습니다.
+- **대기열 메시지 패널:** 에이전트가 작업 중일 때 후속 프롬프트를 대기열에 쌓고, 입력창 위의 접이식 대기열 패널에서 **Steer / 지금 전송**, 메인 입력창 **편집**, 순서 변경, 삭제를 수행할 수 있습니다.
+- **권한 승인 및 질문 응답:** 네이티브 시트에서 언제든 대기 중인 에이전트의 권한 요청과 질문에 응답합니다.
 
-에이전트가 권한을 요청할 때 Lody는 iOS에서 바로 응답할 수 있는 실행 가능한 실시간 현황(Live Activity) 알림도 보낼 수 있습니다.
+### 코드, 미디어, PR 및 자동화 검토
 
-### 푸시 알림
+- **Diff 리뷰, 줄 단위 코멘트 및 프로젝트 파일 탐색:** 라운드별 [Diff](/ko/docs/diff-viewer)를 검토하고 줄 단위 코멘트를 남기며, 세션을 시작하지 않고도 **Projects → Files**에서 디렉터리 트리와 코드·텍스트 파일을 미리 볼 수 있습니다.
+- **네이티브 GenUI 카드:** [GenUI](/ko/docs/genui) 계산기, 차트, 다이어그램, 액션 버튼을 대화 안에서 iOS·Android 네이티브 컨트롤로 직접 조작할 수 있습니다.
+- **이미지 스택, 네이티브 동영상 재생 및 이미지로 공유:** 묶인 에이전트 이미지를 스와이프해 넘기고 전체 화면 핀치 줌과 원본 복사·저장·공유를 지원합니다. 로컬 동영상은 네이티브 플레이어로 재생하고 대용량 원격 파일은 분할 다운로드하며, 원하는 턴을 선택해 스타일된 **이미지로 공유(Share as image)** PNG 카드로 내보낼 수 있습니다.
+- **PR, 원격 실시간 프리뷰 및 자동화:** 연결된 GitHub·GitLab PR(**Merge Queue `Queued`** 상태, Merge, Ready for review, 코멘트, 연결 해제)을 확인하고, Quick Tunnel 원격 [실시간 프리뷰](/ko/docs/preview)를 앱 안에서 열며, 대화 내에서 [자동 전달 및 자동화](/ko/docs/automations) 대기를 모니터링·재개할 수 있습니다.
 
-다음과 같은 경우에 알림을 받을 수 있습니다:
+### Today, 예약 작업 및 워크스페이스 설정 관리
 
-- 작업이 완료된 경우
-- 에이전트의 승인이 필요한 경우
-- PR 검토가 준비된 경우
+- **Today 및 예약 작업:** 홈 상단 바에서 [Today](/ko/docs/today)를 열어 일일 아웃라인을 편집하고 `@` 멘션과 **작업으로 변환**을 실행할 수 있으며, [예약 작업](/ko/docs/scheduled-tasks)을 조회·생성·일시중지·편집할 수 있습니다.
+- **데스크톱과 동일한 수준의 설정:** **워크스페이스 일반 및 멤버**, **머신(Machines)**(온라인 상태, 팀 공유, 실시간 지연 시간 **Ping**), **프로젝트(Projects)**(워크트리 Setup/Cleanup 스크립트, 프로젝트 기본 MCP 재정의, 로컬 기록 동기화·가져오기), **Git 연동**(GitHub 및 GitLab), **AI 프로바이더**(실시간 할당량 표시줄, 모델 새로고침, ACP 로그인), **에이전트 역할**(멀티 머신 대상 및 모델·추론 설정 편집), **프롬프트**, **AI 사용량**을 휴대폰에서 바로 관리합니다. *(워크스페이스 MCP 서버 정의 추가·편집은 데스크톱·웹·CLI에서 제공되며, 대화별·프로젝트별 MCP 토글은 모바일에서 직접 제어할 수 있습니다.)*
+- **팀 작업 보기, 오프라인 읽기 및 자동 재연결:** **내 작업**과 **팀 작업**(팀원별 필터 포함)을 전환하고, 보관된 세션을 일괄 삭제하며, 오프라인에서도 캐시된 대화와 Diff를 읽고 포그라운드 복귀 시 수동 새로고침 없이 자동 동기화합니다.
 
-설정 > 환경설정에서 알림을 활성화하세요.
+## 푸시 알림
 
-### 진행 상황 모니터링
+**Settings → Preferences → Notifications**에서 푸시 알림을 켜면 턴 완료, 권한 승인 요청, PR 준비 상태를 바로 받아볼 수 있습니다. 전체 알림 규칙은 [알림](/ko/docs/notification)을 참고하세요.
 
-에이전트의 작업 과정을 실시간으로 확인할 수 있습니다:
+<NotificationPreview locale="ko" variant="mobile" />
 
-- 실시간 터미널 출력
-- 파일 변경 사항
-- 세션 diff 및 리뷰 코멘트
-- 이미지 미리보기(길게 눌러 공유 및 저장 가능)
+## 진단 및 Nightly 충돌 보고
 
-### 프로젝트 파일 탐색
+iOS와 Android 모두 **Settings → Diagnostics**에서 언제든 민감 정보가 제거된 로컬 진단 로그를 내보낼 수 있습니다.
 
-모바일 **프로젝트** 탭에서 프로젝트를 연 다음 **파일**로 전환하면 디렉터리 트리를 탐색하고 텍스트 파일을 미리 볼 수 있습니다. 먼저 대화를 생성할 필요가 없습니다.
+<Accordions>
+  <Accordion title="Android Nightly 충돌 보고">
+    **Android Nightly** 빌드에서 **Settings → Preferences → Share app usage data**가 켜져 있으면, 앱을 다시 열어 동일 계정을 검증한 뒤 충돌 보고서가 Firebase Crashlytics에 업로드됩니다(예외 메시지, 파일 경로, 기기 정보가 포함될 수 있음). 스위치를 끄면 이후 전송이 중단됩니다(SDK에 이전 로컬 기록이 남을 수 있음). **Settings → Diagnostics**의 로컬 진단 내보내기는 별도로 동작합니다.
+  </Accordion>
+</Accordions>
 
-소유 머신이나 저장소 제공자를 사용할 수 있는 경우 로컬 프로젝트와 GitHub 저장소 모두에서 프로젝트 파일 탐색이 작동합니다. 현재 실시간 파일 편집은 데스크톱에서 지원되며, 모바일 편집 기능은 곧 제공될 예정입니다.
+## 다음 단계
 
-## 오프라인 지원
-
-Lody 모바일 앱은 오프라인 상태에서도 다음 기능을 지원합니다:
-
-- 캐시된 대화 보기
-- 저장된 diff 검토
-
-다시 온라인 상태가 되면 변경 사항이 자동으로 동기화됩니다.
+<Cards>
+  <Card href="/ko/docs/notification" title="알림">
+    작업 완료 및 승인 요청에 대한 데스크톱·브라우저·모바일 푸시 알림을 설정합니다.
+  </Card>
+  <Card href="/ko/docs/today" title="Today (데일리 노트)">
+    데스크톱, 웹, 모바일에서 메모를 작성하고 아웃라인 항목을 에이전트 작업으로 변환합니다.
+  </Card>
+  <Card href="/ko/docs/agent-roles" title="에이전트 역할">
+    모바일에서 원탭으로 세션을 시작할 수 있는 역할 프리셋을 구성합니다.
+  </Card>
+  <Card href="/ko/docs/machines" title="머신 및 연결">
+    데스크톱, 원격 서버, 팀 공유 머신이 모바일 세션을 실행하는 구조를 이해합니다.
+  </Card>
+</Cards>

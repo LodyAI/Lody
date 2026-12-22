@@ -1,0 +1,147 @@
+---
+title: 机器与连接
+description: 了解 Lody 的 3 类执行机器（桌面端内置 Daemon、远程服务器 CLI 与团队共享机器），并在「设置 → 机器」中统一管理设备。
+---
+
+# 机器与连接
+
+**机器（Machine）** 是 Coding Agent 真正执行代码的地方——负责读写文件、跑编译与测试、维护[工作树](/zh/docs/worktrees)以及启动[预览服务](/zh/docs/preview)。Lody 将控制界面（桌面端、Web、移动端）与执行机器解耦，让你可以在任意设备上指挥任意一台在线机器完成开发任务。
+
+## 3 类执行机器
+
+| 类型 | 运行位置 | 适用场景 | 接入方式 |
+| --- | --- | --- | --- |
+| **桌面端内置 Daemon** | 你自己的电脑或工作站 | 日常本机开发 | 启动 Lody 桌面端后自动上线 |
+| **独立远程服务器 CLI** | Linux / macOS / Windows 服务器或虚拟机 | 高算力构建、常驻开发机、无界面 SSH 服务器 | 一键脚本配合 30 分钟有效期的 `--auth` 令牌 |
+| **团队共享机器** | 同事接入的电脑或团队构建机 | 共享算力或协作非 GitHub 本地项目 | 拥有者开启**是否分享机器** |
+
+## 选择你的安装命令
+
+<QuickstartInstallPreview locale="zh" />
+
+## 1. 桌面端内置 Daemon
+
+<SettingsSpotlightPreview locale="zh" target="this-computer" />
+
+登录 Lody 桌面端后，客户端会自动在后台启动内置本地 Daemon，当前电脑会立刻出现在 **设置 → 机器** 中，无需再单独安装 CLI。
+
+<Callout type="info" title="把桌面端当作纯远程控制端">
+  如果你只想用桌面端控制远程服务器或团队共享机器，不想在本机跑 Agent，打开 **设置 → 偏好设置 → 本机**，关闭 **运行本机 Agent** 即可。关闭后仍可正常操作工作区内的其他机器。
+</Callout>
+
+## 2. 独立远程服务器 CLI
+
+对于无界面的 Linux 服务器、远程 macOS 构建机或 Windows 主机，可以直接使用独立 CLI 脚本接入，无需安装桌面端。
+
+<Steps>
+<Step>
+
+### 生成配对命令
+
+<SettingsSpotlightPreview locale="zh" target="machines" />
+
+在 Lody 中打开 **设置 → 机器 → 添加机器 → 命令行**，复制生成的一键安装命令。命令中会自动附带一次性 `--auth` 配对令牌。
+
+<Callout type="warn" title="配对令牌 30 分钟后过期">
+  生成的 `--auth` 令牌仅在 **30 分钟内有效**。请勿将其发送到不受信任的机器；如果超时失效，在同一弹窗重新生成即可。
+</Callout>
+
+</Step>
+<Step>
+
+### 在目标机器上执行安装脚本
+
+<Tabs items={['macOS / Linux', 'Windows（PowerShell）']}>
+<Tab value="macOS / Linux">
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable' --auth '<配对令牌>'
+```
+
+在使用 `systemd` 的无界面 Linux 服务器上，建议开启用户驻留（linger），防止断开 SSH 后守护进程退出：
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+</Tab>
+<Tab value="Windows（PowerShell）">
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable' -Auth '<配对令牌>'
+```
+
+</Tab>
+</Tabs>
+
+脚本会自动校验安装包完整性、将 `lody` 安装到 `~/.local/bin`、完成机器配对、启动后台守护进程（`lody daemon start`）并配置开机自启。更多 `npm`/`npx` 安装方式与守护进程参数见 [CLI 命令参考](/zh/docs/cli)。
+
+</Step>
+</Steps>
+
+## 3. 团队共享机器
+
+<SettingsSpotlightPreview locale="zh" target="machines-share" />
+
+你接入的每一台个人电脑或远程服务器**默认均为私密**——即使处于多人工作区中，其他成员也看不到它，也不能在上面发起会话。
+
+- **开启共享**：机器拥有者可在 **设置 → 机器** 中选中目标机器并开启 **是否分享机器**（或在会话共享菜单点击 **将设备共享给团队…**）。开启后，团队成员即可在该机器上对工作区授权的 Git 仓库及已共享文件夹发起会话。
+- **私密文件夹仍然保密**：共享机器不会暴露你本机的私密目录。每个本地目录默认私密，只有你单独在[本地项目](/zh/docs/local-project)中开启共享后，队友才能看到。
+
+工作区成员权限与可见性规则详见[团队与权限](/zh/docs/team)。
+
+## 在「设置 → 机器」中管理机群
+
+打开 **设置 → 机器**，即可一站式查看并运维工作区内的所有机器：
+
+- **搜索与筛选**：通过顶部搜索框按机器名称、所有者或操作系统过滤（`搜索名称、所有者或系统…`），多机协作也能快速定位。
+- **批量升级**：点击 **更新我的所有机器**，按每台机器各自的发布渠道批量升级到最新版本；新版本若无法正常启动会自动回滚。
+- **实时资源监控**：随时查看各机器的 CPU、内存占用与常驻会话数，详见[设备资源监控](/zh/docs/device-resource-monitoring)。
+
+### 单台机器操作一览
+
+| 操作 | 作用 |
+| --- | --- |
+| **Ping** | 实时检测 Lody 与该机器 Daemon 之间的连通性与往返延迟。 |
+| **重启 daemon** | 远程重启目标机器上的 `lody` 守护进程，无需手动 SSH 登录。 |
+| **空闲后更新** | 等待当前所有运行中的会话轮次结束后，再自动执行升级并重启。 |
+| **立即更新** | 立刻中断当前运行中的对话并执行升级（升级后可在原会话继续）。 |
+| **原地重命名** | 在机器详情页顶栏直接修改名称（例如改为 `mac-studio` 或 `cn-build-01`）。 |
+| **恢复旧机器身份（Restore ID）** | 重装系统或丢失本地状态后，将新守护进程重新绑定回旧的离线机器 ID 以接续原有会话；离线终端也可执行 `lody machine restore-id <machineId>`。 |
+| **撤销机器访问权限** | 立即让该机器退出**所有**工作区，之后需要重新配对才能上线。 |
+| **从工作区移除** | 将一台离线机器从当前工作区列表移除，不会删除该机器磁盘上的文件。 |
+
+<Callout type="info" title="何时使用「恢复旧机器身份」">
+  仅当你重装了系统或清空了 `~/.lody` 本地状态、且确认没有其他机器仍在使用旧 ID 时，再使用 **恢复旧机器身份**（或 CLI `lody machine restore-id <machineId>`）。它会重新关联历史会话，但不会恢复已删除的本地文件或 Agent 配置。
+</Callout>
+
+## 常见问题
+
+### 在 Mac 或 Windows 电脑上安装了桌面端，还需要再装 CLI 吗？
+
+不需要。Lody 桌面端已内置并自动管理本地 Daemon。只有在无界面服务器或未安装桌面端的机器上，才需要运行独立 CLI 安装脚本。
+
+### 把机器共享给团队后，同事能看到我电脑上的所有本地文件吗？
+
+不能。开启 **是否分享机器** 只允许队友在该机器上运行工作区已授权的 Git 仓库会话，以及你**明确设为共享**的本地项目；其余未共享的本地文件夹对队友完全不可见。
+
+### 远程升级 Daemon 失败会导致机器彻底失联吗？
+
+不会。托管升级会先校验新版 Daemon 能否正常启动；如果启动失败或超时，Lody 会自动回滚并恢复旧版 Daemon。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/device-resource-monitoring" title="设备资源监控">
+    实时掌握每台机器的 CPU、内存与常驻 Agent 会话。
+  </Card>
+  <Card href="/zh/docs/ai-providers" title="AI Providers">
+    为每台已连接的机器配置 Claude Code、Codex 与自定义 ACP 运行时。
+  </Card>
+  <Card href="/zh/docs/team" title="团队与权限">
+    了解机器共享开关、本地项目可见性与团队权限边界。
+  </Card>
+  <Card href="/zh/docs/cli" title="CLI 命令参考">
+    查看完整安装脚本参数、守护进程控制与服务器运维命令。
+  </Card>
+</Cards>

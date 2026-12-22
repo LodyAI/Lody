@@ -1,0 +1,87 @@
+---
+title: Notifications
+description: Configurez les notifications bureau, navigateur et push mobile de Lody pour les tours terminés, approbations, questions et erreurs — ainsi que la mise en pause automatique sur téléphone lorsque vous travaillez sur ordinateur.
+---
+
+# Notifications
+
+Lody vous alerte sur ordinateur, navigateur et mobile lorsqu'un agent de code termine un tour, demande une permission ou une réponse, ou rencontre une erreur — afin de lancer des tâches longues en arrière-plan sans surveiller la fenêtre.
+
+## Configurer les notifications dans Lody
+
+<SettingsSpotlightPreview locale="fr" target="notifications" />
+
+Dans l'**application de bureau** comme dans le **navigateur sur ordinateur**, ouvrez **Paramètres → Préférences → Conversations** :
+
+- **Activer les notifications :** Active les alertes bureau ou navigateur pour les mises à jour de session.
+- **Mettre en pause les notifications téléphone pendant l'utilisation de cet ordinateur :** Lorsqu'elle est activée sur ordinateur, cette option masque sur votre téléphone les notifications push de fin de tâche tant que Lody Desktop est au premier plan — tout en **continuant d'alerter votre téléphone pour les demandes d'approbation et questions** qui bloquent l'agent.
+
+Sur l'**application mobile**, [installez Lody sur iOS ou Android](/fr/docs/mobile) et activez les notifications push dans **Paramètres → Préférences**.
+
+## Matrice de déclenchement des notifications
+
+| Événement | Bureau au premier plan | Bureau en arrière-plan | Push mobile |
+| --- | --- | --- | --- |
+| **Tour terminé** | Discret (visible dans la fenêtre) | Notification bureau / navigateur | Alerte push (mise en pause si **Mettre en pause les notifications téléphone pendant l'utilisation de cet ordinateur** est activé et que le bureau est actif) |
+| **Approbation requise** | Invite d'approbation intégrée | Notification bureau / navigateur | Alerte push (jamais masquée par le focus bureau) |
+| **Question de l'agent** | Invite de question intégrée | Notification bureau / navigateur | Alerte push (jamais masquée par le focus bureau) |
+| **Échec / erreur** | Avis d'erreur intégré | Notification bureau / navigateur | Alerte push |
+
+## Configuration des permissions par plateforme
+
+Si les notifications n'apparaissent pas après les avoir activées dans Lody, vérifiez les permissions du système d'exploitation ou du navigateur pour votre plateforme :
+
+<Tabs items={['macOS', 'Windows / Linux', 'Navigateur', 'iOS / Android']}>
+<Tab value="macOS">
+
+1. Dans Lody, ouvrez **Paramètres → Préférences → Conversations** et activez les notifications de bureau.
+2. Si vous avez précédemment refusé l'invite système, macOS ne redemandera pas automatiquement. Ouvrez **Réglages Système → Notifications**, sélectionnez **Lody** ou **Lody Nightly** et activez **Autoriser les notifications**.
+3. **Lody** et **Lody Nightly** disposent de permissions de notification macOS distinctes — activez celle que vous utilisez.
+
+</Tab>
+<Tab value="Windows / Linux">
+
+1. Dans Lody, ouvrez **Paramètres → Préférences → Conversations** et activez les notifications de bureau.
+2. Sur **Windows**, ouvrez **Paramètres → Système → Notifications**, vérifiez que les notifications sont activées et autorisez **Lody** (et vérifiez que **Ne pas déranger** / Assistant de concentration ne masque pas les bannières).
+3. Sur **Linux**, vérifiez que le service de notifications de votre environnement de bureau est actif et non mis en sourdine en mode Ne pas déranger.
+
+</Tab>
+<Tab value="Navigateur">
+
+1. Ouvrez **Paramètres → Préférences → Conversations** et activez les notifications.
+2. Lorsque votre navigateur affiche la demande d'autorisation, cliquez sur **Autoriser**.
+3. Si les notifications ont été bloquées auparavant pour le site, cliquez sur l'icône des paramètres du site dans la barre d'adresse et passez **Notifications** sur **Autoriser**.
+
+</Tab>
+<Tab value="iOS / Android">
+
+1. Installez l'[application mobile Lody](/fr/docs/mobile) et connectez-vous à votre espace de travail.
+2. Ouvrez **Paramètres → Préférences** dans l'application et activez les notifications push.
+3. Vérifiez que les notifications sont autorisées pour **Lody** dans iOS **Réglages → Notifications** ou Android **Infos sur l'appli → Notifications**.
+
+</Tab>
+</Tabs>
+
+## Aperçu des notifications
+
+### Notification navigateur sur ordinateur
+
+<NotificationPreview locale="fr" variant="browser" />
+
+### Bannière push mobile
+
+<NotificationPreview locale="fr" variant="mobile" />
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/mobile" title="Application mobile">
+    Approuvez des actions, relisez les diffs et répondez aux questions des agents depuis iOS et Android.
+  </Card>
+  <Card href="/fr/docs/automations" title="Automatisations">
+    Laissez Auto Delivery gérer les PR brouillons et les correctifs CI pendant que vous vous absentez.
+  </Card>
+  <Card href="/fr/docs/scheduled-tasks" title="Tâches planifiées">
+    Exécutez des tâches d'agent récurrentes selon un calendrier et soyez averti dès l'arrivée des résultats.
+  </Card>
+</Cards>

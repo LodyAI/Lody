@@ -1,0 +1,135 @@
+---
+title: AI Providers
+description: 各マシン上で 11 種類の組み込み AI Providers、3 種類の Claude 互換プリセット、分離されたマルチアカウントプロファイル、ACP Registry ランタイム、Custom ACP 起動コマンドを構成します。
+---
+
+# AI Providers
+
+**Settings → AI Providers** を開いてマシンを選択すると、そのマシン上で実行できるコーディングエージェントを構成できます。すべてのプロバイダー設定は、サインイン認証情報や環境変数を含め、実際にそれを実行するマシン上に保存されます。
+
+<CliRuntimePreview locale="ja" />
+
+## 組み込みプロバイダー（11 種類）
+
+Lody は、2 つのランタイム管理モデルにわたる 11 種類の組み込みプロバイダーをファーストクラスでサポートしています。
+
+| プロバイダー | ランタイム管理 | 補足 |
+| --- | --- | --- |
+| **Codex** | Lody 管理 | Lody が自動でダウンロード・更新。分離されたマルチアカウントプロファイルに対応 |
+| **Claude** | Lody 管理 | Lody が自動でダウンロード・更新。分離されたマルチアカウントプロファイルに対応 |
+| **Antigravity** | Lody 管理 | Lody が自動でダウンロード・更新。マシン既定のログインのみ対応 |
+| **Grok** | Lody 管理 | Lody が自動でダウンロード・更新。分離されたマルチアカウントプロファイルに対応 |
+| **Pi** | Lody 管理 | Lody が自動でダウンロード・更新 |
+| **Kimi Code** | Lody 管理 | Lody が自動でダウンロード・更新。マシン既定のログインのみ対応 |
+| **Devin** | Lody 管理 | Lody が自動でダウンロード・更新 |
+| **DeepSeek Harness** | 同梱 / ローカル（`lody dsh`） | `lody dsh` で実行。[`lody dsh plugin`](/ja/docs/cli-automation#lody-dsh) でプラグインを管理 |
+| **Bub** | ローカル CLI（`bub acp`） | ホストマシンにインストールされた `bub` CLI と ACP プラグインを使用 |
+| **Dimcode** | ローカル CLI（`dimcode acp`） | ホストマシンにインストールされた `dimcode` バイナリを使用 |
+| **MiniMax Code** | ローカル CLI（`mcode`） | Lody の互換プロキシ経由でユーザー導入の `mcode` CLI を使用。分離プロファイル対応 |
+
+### Lody 管理ランタイムの更新
+
+Lody 管理の 7 プロバイダーについては、**Settings → AI Providers** の各項目にインストール済みバージョンが表示されます。
+
+- 初回導入は **Download**、新しい対応バージョンがある場合は **Update to**、ネットワークエラー後は **Retry download** をクリックします。
+- 同じマシン上で同一の管理ランタイムを使う複数の設定は、1 つの検証済みダウンロードを共有します。
+- すでに稼働中のセッションは現在のランタイムバージョンを維持し、次回の起動から自動で新バージョンへ切り替わります。
+- カスタム実行ファイルパスを指定している場合、そのバイナリの更新はユーザー自身の管理となります。
+
+## Claude Code 経由の組み込みプリセット
+
+Lody には、環境変数を手書きせずにサードパーティの Anthropic 互換エンドポイントを管理版 Claude Code ランタイム経由で使える 3 つのワンクリックプリセットが用意されています。
+
+| プリセット | エンドポイント / キー形式 |
+| --- | --- |
+| **GLM over Claude Code** | Zhipu / Z.AI API キーで `bigmodel.cn` または `z.ai` へ接続 |
+| **MiMo over Claude Code** | 従量課金キー（`sk-…`）および Token Plan キー（`tp-…`）の双方に対応 |
+| **MiniMax over Claude Code** | MiniMax の Anthropic 互換エンドポイントへ直接接続 |
+
+**Settings → AI Providers** でプロバイダー追加時にプリセットを選び、API キーを貼り付けて **Test** をクリックするとモデル検出を確認できます。
+
+## マルチアカウント分離プロファイル
+
+仕事用と個人用のアカウントを分けたい場合や、OAuth サブスクリプションと API キーを併用したい場合、同じマシン上に分離されたプロファイルを作成して認証情報とランタイム状態の衝突を防げます。
+
+- **Codex：** **Machine default**、分離された **ChatGPT** OAuth プロファイル、または分離された **Custom API** プロファイルを選択可能。
+- **Claude**、**Grok**、**MiniMax Code：** 同一マシン上で複数の分離認証プロファイルに対応。
+- **ホスト資産の共有（任意）：** サインイン認証情報を分離したまま、ホスト単位の指示ファイルやスキルを再利用する設定をオプトイン可能。
+- **リンクコピーでのサインイン：** 既定ブラウザーを直接開く代わりに OAuth URL をコピーできるため、別のブラウザープロファイルやコンテナタブでサインインを完了できます。
+
+<Callout type="info" title="Antigravity と Kimi Code がマシン既定ログインのみである理由">
+Antigravity と Kimi Code は各ベンダーの利用規約上、マルチアカウント認証分離を制限しています。そのため Lody では両プロバイダーについて意図的にマシン単一の既定サインインのみを使用しています。
+</Callout>
+
+## 環境変数、テスト、リフレッシュ
+
+<SettingsSpotlightPreview locale="ja" target="ai-providers" />
+
+- **カスタム環境変数：** 任意のプロバイダー設定にキーと値のペア（カスタム Base URL、API キー、`CODEX_ACP_PROMPT_SUGGESTIONS=false` のようなアダプターフラグなど）を追加できます。保存された値は**書き込み専用**として所有マシン上に留まり、保存済みのシークレットを再表示することはありません（上書きや削除はいつでも可能です）。
+- **Test：** 保存前に対象マシンでプロバイダーを起動し、Lody が機能・モード・モデルをネゴシエーションできるか検証します。
+- **Refresh：** CLI のアップグレードや認証情報変更後に、利用可能なモデル、ランタイムモード、管理ランタイムメタデータを再取得します。ターミナルからは所有マシンで `lody agent-config refresh-capabilities <idOrName>` を実行します。
+
+## ACP Registry
+
+Lody はアップストリームの [ACP Registry](https://agentclientprotocol.com/get-started/registry)（現在 **39 種類のエージェントを表示**）を読み込み、**Settings → AI Providers → Add** からコミュニティおよびベンダー製の ACP エージェントを直接追加できます。
+
+レジストリエージェントを起動する際、Lody は次の決定的な優先順で実行ファイルを解決します。
+
+```text
+local > npx > uvx > binary
+```
+
+対象マシンにそのエージェントが要求するログイン認証情報および前提ランタイム（`npx` 用の Node.js や `uvx` 用の `uv` など）が整っていることを確認してください。
+
+## Custom ACP エージェント
+
+`stdio` 経由で ACP に対応するもののレジストリに未掲載のコーディングエージェントも追加できます。
+
+<Steps>
+<Step>
+
+**Settings → AI Providers** を開いてマシンを選択し、**Add** から **Custom ACP** を選びます。
+
+</Step>
+<Step>
+
+名前を入力し、**Launch command** に直接の実行ファイルと引数を設定します。例：
+
+```bash
+npx -y my-acp-agent --stdio
+```
+
+</Step>
+<Step>
+
+必要なトークンやフラグを **Environment Variables** に追加し、**Test** で機能検出を確認してから保存します。
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="起動コマンドではシェル評価を行いません">
+Lody は **Launch command** をバイナリと引数リストに分割して直接起動します。スペースを含む引用符付き引数はサポートされますが、パイプ（`|`）、リダイレクト（`>`）、グロブワイルドカード（`*`）、`$VAR` 展開といったシェル構文は評価**されません**。シークレットや環境変数は必ずプロバイダーの **Environment Variables** セクションから渡してください。
+</Callout>
+
+## チーム共有とシークレット境界
+
+- **マシン所有の設定：** プロバイダーの追加・編集・サインイン・削除を行えるのはそのマシンの所有者のみであり、マシンがオンラインかつ最新の Lody バージョンで稼働している必要があります。
+- **チームメンバーとの共有：** マシンをワークスペースと共有すると、メンバーはそのマシンに設定済みのプロバイダーを選んでセッションを開始できます（表示されるのはプロバイダー名、種類、利用可能モデル、デフォルト設定です）。
+- **シークレットはローカルに留まる：** API キー、OAuth トークン、カスタム環境変数がエージェントを実行するマシンの外へ出ることはありません。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/acp-feature-support" title="ACP 機能サポート一覧">
+    組み込みプロバイダーごとの標準 ACP と Lody 拡張の対応状況を比較します。
+  </Card>
+  <Card href="/ja/docs/agent-roles" title="Agent Roles">
+    `@role` メンション向けにマシン＋プロバイダー＋モデル＋権限の再利用プリセットを保存します。
+  </Card>
+  <Card href="/ja/docs/magpie" title="Magpie を接続する">
+    ローカルの Magpie モデルゲートウェイのエンドポイントを複数プロバイダーへ一括インポートします。
+  </Card>
+  <Card href="/ja/docs/mcp" title="MCP サーバー">
+    公式ワンクリック MCP 連携またはカスタム stdio / Streamable HTTP サーバーを接続します。
+  </Card>
+</Cards>

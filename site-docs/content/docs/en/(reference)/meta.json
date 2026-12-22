@@ -1,4 +1,8 @@
 {
-  "title": "Feature List",
-  "pages": ["(conversation)", "(agents-and-runtimes)", "(team-and-usage)", "(settings-and-cli)"]
+  "title": "Reference",
+  "pages": [
+    "(agents-and-extensions)",
+    "(usage-and-ops)",
+    "(cli)"
+  ]
 }

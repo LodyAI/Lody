@@ -1,9 +1,8 @@
 {
-  "title": "Lista de funcionalidades",
+  "title": "Referencia",
   "pages": [
-    "(conversation)",
-    "(agents-and-runtimes)",
-    "(team-and-usage)",
-    "(settings-and-cli)"
+    "(agents-and-extensions)",
+    "(usage-and-ops)",
+    "(cli)"
   ]
 }

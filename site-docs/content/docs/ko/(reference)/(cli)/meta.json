@@ -1,0 +1,8 @@
+{
+  "title": "CLI 레퍼런스",
+  "pages": [
+    "cli",
+    "cli-sessions",
+    "cli-automation"
+  ]
+}

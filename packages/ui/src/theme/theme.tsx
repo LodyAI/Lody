@@ -33,7 +33,7 @@ export type ThemeMode = 'system' | 'light' | 'dark';
  * re-declared on the element carrying a forced palette so they resolve against
  * it; a group declared only at the document root keeps the root palette.
  */
-const componentPaletteThemes = [
+export const componentPaletteThemes = [
   avatarPaletteTheme,
   badgePaletteTheme,
   buttonPaletteTheme,

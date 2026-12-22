@@ -1,0 +1,87 @@
+---
+title: Diff Viewer & Line Comments
+description: Review per-round and full-session diffs in Unified or Split view, add Markdown line comments, send threads back to chat, and sync reviews with GitHub PRs and GitLab MRs.
+---
+
+# Diff Viewer & Line Comments
+
+Lody tracks every file change your coding agent makes so you can inspect single-turn edits, audit the entire session's **Changes** panel, leave line-level review comments, and send feedback straight back into the chat or out to GitHub and GitLab.
+
+## Per-round diffs
+
+At the end of every agent turn that modifies files, Lody compares the before-and-after state and displays a compact summary of changed files and line counts right beneath the assistant reply.
+
+<ConversationDiffPreview locale="en" />
+
+Click any file in the summary to open its diff tab directly at the modified hunks. Use the context expand controls inside the diff to inspect unchanged lines above or below a hunk.
+
+## Full-session `Changes` panel
+
+To inspect every change across the whole session — not just the latest turn — open the right explorer sidebar (`Cmd/Ctrl+Alt+B`, or click the sidebar button in the top-right corner) and switch to the **Changes** tab.
+
+Switch between **Unified** and **Split** diff views in the diff viewer toolbar depending on whether you prefer stacked hunks or side-by-side comparison.
+
+<DiffViewerPreview locale="en" />
+
+## Line comments
+
+Line comments let you anchor review feedback directly to the exact line that changed — either for teammate review or to ask the agent to explain or revise a specific block.
+
+<Steps>
+<Step>
+
+### 1. Open a comment box
+
+Hover over any commentable line number in a diff and click the `+` button (on mobile, tap the line).
+
+</Step>
+<Step>
+
+### 2. Write and post
+
+Enter your feedback (Markdown is supported) and click **Comment**, or press `Cmd/Ctrl+Enter`.
+
+</Step>
+<Step>
+
+### 3. Reply, resolve, or send to chat
+
+Each line hosts a collapsible thread where you can:
+
+- reply in the same thread, or edit and delete your own comments
+- click **Resolve** when addressed, or **Unresolve** to reopen
+- click **Send to chat** to insert the thread (with file path, line context, and discussion) straight into the composer so the agent can fix or explain it
+
+</Step>
+</Steps>
+
+### `Outdated` comments
+
+If later turns modify or shift the lines a comment was anchored to, Lody marks the thread as **Outdated** instead of silently deleting it. You can still read the original context, verify the fix, and resolve the thread.
+
+## GitHub PR & GitLab MR review sync
+
+- **GitHub Pull Requests:** On a session linked to a GitHub PR, enable **Sync to GitHub** to publish your Lody line comments as GitHub PR review comments. Existing GitHub PR review threads also load directly into Lody's diff viewer so you can read and reply in place. See [GitHub Integration](/docs/github).
+- **GitLab Merge Requests:** Sessions linked to a GitLab MR support the same line-comment review workflow, keeping inline MR discussions synchronized with your diff. See [GitLab Integration](/docs/gitlab).
+- **Standalone HTML reports:** Need a portable review artifact you can inspect offline without signing in? Generate a self-contained report with [Lody Review](/docs/lody-review).
+
+## Remote review
+
+When the session's owning machine is online, desktop, web, and mobile clients load changed files and diffs on demand. If a diff is still syncing or the host machine is offline, Lody shows the exact loading or unavailable state rather than displaying stale data.
+
+## Next
+
+<Cards>
+  <Card href="/docs/file-list" title="Files & Live Editor">
+    Browse the full session file tree, preview Markdown/SVG/PDF/Office files, and edit live.
+  </Card>
+  <Card href="/docs/lody-review" title="Lody Review">
+    Render standalone offline HTML code review reports from .review.md files.
+  </Card>
+  <Card href="/docs/github" title="GitHub Integration">
+    Connect repositories for worktrees, PR syncing, and CI check visibility.
+  </Card>
+  <Card href="/docs/gitlab" title="GitLab Integration">
+    Use GitLab.com or self-hosted GitLab with MR review parity.
+  </Card>
+</Cards>

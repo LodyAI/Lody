@@ -1,105 +1,141 @@
 ---
-title: Scheduled tasks
-description: Have your machine start a chat with a chosen Agent on a schedule or on demand — or let an Agent propose one from the conversation.
+title: Scheduled Tasks
+description: Run recurring or on-demand coding-agent tasks on your machine's daemon, let agents propose or pause schedules safely, and send one-off timed messages.
 ---
 
-# Scheduled tasks
+# Scheduled Tasks
 
-A **scheduled task** sends a prompt at the times you choose, with the Agent, model, permission mode and project you picked. Every run is an ordinary chat: open it, keep talking, or stop it whenever you like.
+A **Scheduled Task** sends a saved prompt on a schedule — or on demand — using the [Agent Role](/docs/agent-roles), provider, model, project, and MCP servers you choose. Every run creates or appends to a real Lody session that you can inspect, steer, or stop at any time.
 
-Typical uses: summarize yesterday's merged commits every morning, check dependency advisories every weekday, draft the weekly report on Friday — or keep a manual task you run with one click when you need it.
+Typical uses include summarizing yesterday's merged PRs every morning, auditing dependency advisories every weekday, generating a Friday release summary, or saving a reusable manual prompt for one-click runs.
 
-## Where it runs
+## Where schedules run
 
-Scheduled tasks do not run in the cloud. **One of your own machines** owns each one:
+<Callout type="info" title="Owned and executed by your machine's local daemon">
+  - **No cloud execution:** each scheduled task belongs to **one of your own machines** running the [Lody CLI](/docs/cli) (automatically started by the desktop app).
+  - **Machine local time zone:** times are evaluated in that machine's local time zone (for example, *"Weekdays at 9:00"* runs at 9:00 on that machine).
+  - **Sleeping computers do not wake:** if the machine is off, asleep, or disconnected at trigger time, nothing runs then. When it reconnects, Lody catches up **once** for the most recent missed slot (not once per missed slot). If a previous run is still active when the next slot arrives, at most one run queues behind it.
+</Callout>
 
-- That machine runs the [Lody CLI](/docs/cli) (the desktop app starts it for you), on a version with schedule support.
-- Times are read on **that machine's local time zone**; there is no zone picker. "Every day at 9:00" means 9:00 on that machine.
-- If the machine is off, asleep, or the CLI is not running, nothing runs at that time. See [missed runs](#missed-runs) for what happens afterwards.
+You can view and manage your schedules from Desktop, Web, or [Mobile](/docs/mobile), while execution always stays on the owning machine.
 
-You can view and manage scheduled tasks on the web, desktop and phone, but only the owning machine executes them.
+## Create and manage scheduled tasks
 
-## Schedule a message from a conversation
+<Steps>
+<Step>
 
-In an existing conversation, choose **+ → Schedule send…**, pick a future date and time on the target machine's clock, then press the composer's scheduled-send button. This entry sends once and is unavailable on the new-chat page.
+### 1. Open the schedule editor
 
-Text, images, files and references are saved together after attachment preparation succeeds. The info bar keeps one scheduled-message icon. Click it to see the send time and the Edit pill. Edit opens the date/time controls, with 30-minute, 1-hour and 5-hour presets; Remove time returns to ordinary sending without losing the draft. Failed saves also keep the draft.
+Open **Schedules** in the left sidebar and click **New schedule** (or search *New Schedule* in the command palette).
 
-The pending-message summary above the composer opens Schedule details, where you can edit the message and time or cancel it. Cancellation waits for the owning machine's confirmation; if dispatch already committed, the message shows as sent. Sent means handed to the conversation, independently of the Agent's eventual result.
+</Step>
+<Step>
 
-Use your own machine with a CLI that supports complete messages. If it is asleep or offline at the requested time, it sends one catch-up when it returns. A busy conversation finishes its current work first. Model, permission, MCP and Role settings are frozen at acceptance.
+### 2. Configure prompt, role, project, and MCP servers
 
-## Continue after a Claude quota reset
+- **Name & prompt:** what the agent should do on each run.
+- **Agent Role or run config:** pick a saved [Agent Role](/docs/agent-roles) or select a machine, provider, model, reasoning level, and permission mode directly (for providers with a permission selector such as Pi, **Ask** requires approval while **Full Access** runs tools unattended).
+- **Project & worktree (optional):** attach a [GitHub](/docs/github) repo, [GitLab](/docs/gitlab) project, or [Local Project](/docs/local-project) (with optional worktree isolation), or leave blank for a plain chat.
+- **Per-schedule MCP servers:** choose which [MCP servers](/docs/mcp) are enabled specifically for this task's runs.
 
-When Claude reports a session limit and its 5-hour quota is exhausted, a **Send continue after reset** shortcut appears above the composer if a future reset time is available. Click once to schedule the literal message `continue` one second after that reset, in this conversation, using the failed turn's run settings. Your current composer draft stays intact.
+</Step>
+<Step>
 
-The shortcut uses the provider's quota timestamp, not the clock text in the error. It does not infer dates or treat a weekly limit as a 5-hour limit. A still-exhausted longer quota also prevents the shortcut. After saving, **View scheduled continue** opens the existing message details for changes or cancellation. No continuation is scheduled until you click.
+### 3. Pick a trigger and delivery target
 
-## Create a scheduled task
+- **Triggers:**
+  - **On a schedule:** daily, weekdays, weekly (chosen days), monthly (chosen dates), **every N minutes or hours**, once (specific date & time), or a **cron** expression (via CLI / agent proposal). The editor previews upcoming **Next runs**.
+  - **Manual:** never triggers automatically; runs only when you click **Run now**.
+- **Delivery target (`Send to`):**
 
-Open **Schedules** in the sidebar and choose **New schedule** (or search "New Schedule" in the command palette). The editor is shaped like the composer:
+| Target | Behavior | Best for |
+| --- | --- | --- |
+| **New chat each run** (default) | Starts a fresh session on every trigger | Clean daily reports, independent audits, isolated PR checks |
+| **One chat for this task** | Appends every run to one dedicated session (click **Start a new chat** anytime to rotate) | Ongoing logs or tasks that build on prior runs' context |
+| **An existing chat** | Appends directly to a specific session you choose (uses that session's agent and project) | Periodic check-ins inside an active long-running conversation |
 
-1. **Name and prompt** — what the Agent should do on each run.
-2. **Agent, model and permission** — the same controls as the bottom of the composer. A new task starts with the machine and Agent you last used on the chat landing, and that Agent's remembered settings. The displayed defaults are ready to use; no extra permission selection is required. When Pi offers a permission selector, **Ask** (the default) requires approval for actions such as file changes and shell commands. **Full Access** lets tools run without approval. Providers without a selector use their own execution policy.
-3. **Machine, project, worktree** — the project is optional; without one, each run is a plain chat with the Agent and no repository is checked out.
-4. **Send to** and **Trigger** — see below.
+</Step>
+<Step>
 
-Anything missing is marked with an exclamation mark next to the control that fixes it. Saving returns you to the list.
+### 4. Manage runs from the Schedules view
 
-## Triggers
+Each row shows its name, frequency, next trigger, and target configuration:
 
-- **On a schedule** — pick a rule under **Repeat**, then the time:
-  - every day, every weekday, every week (choose days), every month (choose dates)
-  - every few hours, every few minutes
-  - once (a date and time)
-- **Manual** — never runs by itself; it runs only when you press **Run now**. Handy for a prompt you reuse.
+- Toggle **Pause** / **Resume** or click **Run now** directly on the row, or right-click to jump to **Last run** or delete.
+- Click a row to slide out details and **Run history** on the right.
+- Only the schedule's creator can edit, pause, or delete it. Pausing stops future triggers without cancelling sessions already running.
 
-The editor lists the **Next runs** so you can check the rule. Times and dates are typed in.
+</Step>
+</Steps>
 
-## Where runs go
+## Let an agent propose or pause schedules
 
-- **New chat each run** (default) — every run starts its own chat.
-- **One chat for this task** — every run is appended to the same chat, for tasks that build on earlier context. The chat is created on the first run; **Start a new chat** moves later runs to a fresh one.
-- **An existing chat** — runs are appended to a chat you pick. That chat's Agent is used, and no separate project is chosen.
+Ask an agent in any conversation to set up or refine a recurring task — for example, *"summarize yesterday's merged PRs every weekday at 9am using `@reviewer`."*
 
-## Manage scheduled tasks
+<ScheduledTaskPreview locale="en" />
 
-Each row in the list shows the name, frequency, next run and what it runs with:
+Lody enforces a clear human-consent boundary for `lody_schedule`:
 
-- Timed rows have **Pause** / **Resume** right on the row; manual rows have **Run now**.
-- Right-click a row to open it, run it now, pause or resume, open the **Last run**, or delete it (deleting asks first).
-- Clicking a row slides its details in from the right: pause, run now and delete at the top, **Run history** at the bottom. Drag the divider to resize; click empty space in the list to close.
+- **Propose creation or edits:** agents can call `lody_schedule` (`propose` or `propose_edit`) to render a confirmation card showing the exact title, prompt diff, schedule rule, role/agent, and project. Click **Edit** to tweak fields inline, then **Create** / **Apply** to save (or **Ignore** to discard).
+- **Pause an existing schedule:** an agent can **`pause`** an existing schedule that you own (for example, when a migration finishes and nightly checks are no longer needed).
+- **Human required to create, edit, or resume:** an agent can never silently create, modify, or resume a paused schedule — resuming always requires your explicit action in Lody or via [CLI](/docs/cli-automation).
 
-Only the creator can edit, pause or delete a scheduled task. Pausing stops future runs; chats already started must be cancelled on their own.
+## One-off timed messages & quota reset resume
 
-## Let an Agent set it up
+Need to delay a single message inside an existing conversation instead of creating a recurring schedule?
 
-Tell the Agent something like "check for dependency updates every weekday at 9am" and it drafts the name, prompt and rule, then shows a **Schedule this task?** card in the chat.
+<Tabs items={['Schedule a Single Message', 'Continue After Claude Quota Reset']}>
+<Tab value="Schedule a Single Message">
 
-- The card uses the current conversation's Agent, permission mode, machine and project, and lists exactly what will be created.
-- **Edit** lets you change the name, prompt and time rule right on the card.
-- **Create** creates it; **Ignore** drops it. Once created the card can no longer be edited — change the task from the Schedules page.
+In any existing conversation, click **`+ → Schedule send…`**, choose a future date and time (or pick the **30 min**, **1 hour**, or **5 hour** presets), and send.
 
-To revise a task you already have, ask the Agent to change it, for example "add a rule to the nightly review prompt". It shows an **Update this scheduled task?** card with the current and proposed name and time rule, and the changed lines of the prompt. **Apply** saves the change and **Ignore** drops it; everything the card does not show stays as it is. If you edit the task after the proposal, the card no longer applies: ask the Agent for a new proposal.
+- **Full drafts preserved:** text, images, files, and `@` mentions save together once attachment preparation completes. Model, permission, Role, and MCP settings freeze at acceptance.
+- **Edit or cancel anytime:** click the scheduled-message icon in the info bar or the pending banner above the composer to reschedule, switch back to immediate sending (**Remove time**), or cancel (cancellation waits for the owning machine's confirmation).
+- **Safe delivery:** catches up once if the machine was offline at the target time, and waits for a busy conversation to finish its current turn rather than interrupting it.
 
-An Agent can only propose a scheduled task or a change to one; it can never create or change one itself.
+</Tab>
+<Tab value="Continue After Claude Quota Reset">
 
-## Missed runs
+When Claude hits a 5-hour session quota limit and reports a verified future reset timestamp (with no longer quota still exhausted), Lody shows a **Send continue after reset** shortcut above the composer.
 
-If the machine was offline at the scheduled time, it runs **once** when it comes back, for the most recent missed time — not once per missed slot.
+- Clicking once schedules a single `continue` message one second after the provider's verified reset timestamp, reusing the failed turn's run settings while keeping your current composer draft untouched.
+- Nothing is scheduled until you click; after saving, **View scheduled continue** lets you edit or cancel it.
+- For fully automatic recovery across quota and overload limits on a session, turn on **Recover from capacity limits** under [Automations](/docs/automations).
 
-If the previous run is still going when the next one is due, the new run waits and starts once the previous one finishes; at most one run waits.
+</Tab>
+</Tabs>
 
 ## FAQ
 
-### A task says "Waiting for the schedule configuration to finish syncing"?
+### Why does a task say "Waiting for the schedule configuration to finish syncing"?
 
-The owning machine has not received the latest configuration yet; for a few seconds after saving this is normal. If it stays, check that the machine is online and its CLI is up to date.
+The owning machine's daemon has not pulled the latest update yet. A few seconds after saving is normal; if it persists, verify that the machine is online and running an up-to-date [Lody CLI](/docs/cli).
 
-### Why can't I pick a machine?
+### Why can't I select one of my machines?
 
-Scheduled tasks run only on your own machines with a CLI that supports them. Update the Lody CLI on that machine.
+Scheduled tasks run only on your own machines whose CLI version supports schedules. Update Lody CLI on that machine and refresh.
 
-### Will my computer wake up to run a task?
+### Will my laptop wake from sleep to run a schedule?
 
-No. The CLI checks and runs tasks while the machine is awake; it does not wake a sleeping computer. After waking it catches up once, as described in [missed runs](#missed-runs).
+No. Schedules run only while the machine is awake and the daemon is active. When the machine wakes up, Lody runs **one** catch-up for the most recent missed slot.
+
+### Should I use a Scheduled Task or an Automation?
+
+Use a **Scheduled Task** for clock-based triggers (daily, weekly, cron, or a specific future timestamp). Use [Automations](/docs/automations) when you want to wait on an event such as CI completion, a background build exiting, or capacity recovery.
+
+## Next
+
+<Cards>
+  <Card href="/docs/automations" title="Automations & Auto Delivery">
+    React to CI checks, conflicts, Merge Queue failures, and long background commands.
+  </Card>
+  <Card href="/docs/agent-roles" title="Agent Roles">
+    Standardize prompts, models, permissions, and Memory for your scheduled tasks.
+  </Card>
+  <Card href="/docs/cli-automation" title="CLI Automation & Scripting">
+    Manage `lody schedule` from the terminal or scripts with cron syntax and JSON drafts.
+  </Card>
+  <Card href="/docs/mcp" title="MCP Servers">
+    Configure tool servers you can selectively attach per scheduled task.
+  </Card>
+</Cards>

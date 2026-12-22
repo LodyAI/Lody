@@ -1,0 +1,226 @@
+---
+title: CLI リファレンス
+description: インストール、認証、デーモンモード、アップグレード、アンインストール、ワークスペースバンドル、デスクトップ復旧、診断ツールまで、全 28 コマンドを網羅する Lody CLI ハブです。
+---
+
+# CLI リファレンス
+
+`lody` CLI は 2 つの役割を担います。1 つはマシンを Lody のデスクトップ・Web・モバイルクライアントへ接続する**バックグラウンドデーモン**（`lody daemon start`）、もう 1 つはワークスペース、セッション、プロジェクト、AI Providers、MCP サーバー、Today ノート、スケジュール、オートメーションを操作する**スクリプト実行可能なワンショット CLI** です。
+
+<Cards>
+  <Card href="/ja/docs/cli-sessions" title="CLI：セッション・プロジェクト・Git">
+    `session`、`project`、`machine`（`restore-id`）、`github`、`git-host`、`git-identity`。
+  </Card>
+  <Card href="/ja/docs/cli-automation" title="CLI：エージェント・MCP・Today・オートメーション">
+    `agent-config`、`agent-role`、`mcp`、`today`、`schedule`、`automation`、`dsh`、`operation`。
+  </Card>
+  <Card href="/ja/docs/lody-skills" title="Lody Skills（lody-cli）">
+    `LodyAI/skills` を導入し、Grok Bot や Muse などの外部エージェントから `lody` CLI でタスクを委譲します。
+  </Card>
+</Cards>
+
+## インストール
+
+### スタンドアロンインストーラー（推奨）
+
+公式インストーラーは専用の Node.js ランタイムを同梱し、ダウンロード検証、マシンサインイン、デーモン起動、ログイン時の自動起動登録までをまとめて完了します。
+
+<Tabs items={['macOS / Linux', 'Windows (PowerShell)']}>
+<Tab value="macOS / Linux">
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
+```
+
+</Tab>
+<Tab value="Windows (PowerShell)">
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
+
+</Tab>
+</Tabs>
+
+主なインストーラーオプション（**Settings → Machines → Add machine** でも自動入力されます）：
+
+| フラグ | 用途 |
+| --- | --- |
+| `--channel <stable\|next\|nightly>` | リリースチャンネルを選択（Windows では `-Channel`） |
+| `--auth <token>` | ペアリングトークンまたは CLI API キーで非対話認証 |
+| `--no-modify-path` | シェル設定ファイルを変更せずに `lody` をインストール |
+| `--uninstall` | ローカルの `lody` シムが破損していてもアンインストーラーを実行（Windows では `-Uninstall`） |
+
+### npm / npx による代替インストール
+
+Node のパッケージマネージャーを使う場合（**Node.js `22.23.4+`**、**`24.22.1+`**、または **`26.12.1+`** が必要）：
+
+```bash
+npm install -g lody
+# またはワンショット実行：
+npx lody --help
+```
+
+macOS と Linux のスタンドアロンインストールでは `lody upgrade` によるシームレスなデーモン自己アップグレードに対応します。npm インストールはパッケージマネージャー経由で更新し、`npx` 実行は自己アップグレードの対象外です。
+
+## 全 28 コマンド一覧
+
+正確なフラグはいつでも `lody <command> --help` または `lody <command> <subcommand> --help` で確認できます。
+
+| コマンド | 用途 | リファレンス |
+| --- | --- | --- |
+| `login` | 対話形式または `--auth <token>` でサインイン | [コア認証とフォアグラウンド実行](#コア認証とフォアグラウンド実行) |
+| `logout` | このマシンに保存された認証情報を消去 | [コア認証とフォアグラウンド実行](#コア認証とフォアグラウンド実行) |
+| `start` | デバッグ用にエージェントサービスをフォアグラウンド実行 | [コア認証とフォアグラウンド実行](#コア認証とフォアグラウンド実行) |
+| `daemon` | バックグラウンドデーモンの起動・停止・確認・インストール・更新 | [デーモンモード](#デーモンモード) |
+| `upgrade` | CLI をインプレース更新し、稼働中デーモンを新バージョンへ切替 | [アップグレードとアンインストール](#アップグレードとアンインストール) |
+| `uninstall` | このマシンから Lody を削除（`--purge` なしではデータを保持） | [アップグレードとアンインストール](#アップグレードとアンインストール) |
+| `app` | 指定ディレクトリで Lody デスクトップを起動、またはキャッシュをリセット | [デスクトップアプリコマンド](#デスクトップアプリコマンド) |
+| `workspace` | ワークスペース一覧、既定設定、メンバー確認、バンドルのエクスポート / インポート | [ワークスペースコマンド](#ワークスペースコマンド) |
+| `doctor` | ローカル同期ログの解析・エクスポートとランタイム診断 | [診断とデータユーティリティ](#診断とデータユーティリティ) |
+| `sync` | ワークスペースデータをローカルキャッシュへ同期 | [診断とデータユーティリティ](#診断とデータユーティリティ) |
+| `export` | 人間が読める形式でセッション履歴と Today ノートをエクスポート | [診断とデータユーティリティ](#診断とデータユーティリティ) |
+| `migrate` | 凍結したローカル OSS スナップショットをクラウドワークスペースへ移行 | [診断とデータユーティリティ](#診断とデータユーティリティ) |
+| `review` | `.review.md` を自己完結型 HTML へ変換して表示 | [診断とデータユーティリティ](#診断とデータユーティリティ) |
+| `feedback` | アカウントおよび基本的な OS / CLI 診断付きでフィードバック送信 | [診断とデータユーティリティ](#診断とデータユーティリティ) |
+| `session` | 作成、チャット、キャンセル、一覧、監視、履歴、アーカイブ、インボックス配信 | [CLI：セッション・プロジェクト・Git](/ja/docs/cli-sessions#lody-session) |
+| `project` | ローカルプロジェクトの登録・一覧・削除、またはワークスペースカタログ参照 | [CLI：セッション・プロジェクト・Git](/ja/docs/cli-sessions#lody-project) |
+| `machine` | ワークスペースマシン一覧またはローカルマシン ID の復元 | [CLI：セッション・プロジェクト・Git](/ja/docs/cli-sessions#lody-machine) |
+| `github` | ワークスペースに連携済みの GitHub リポジトリ一覧 | [CLI：セッション・プロジェクト・Git](/ja/docs/cli-sessions#lody-github) |
+| `git-host` | マシン単位の GitLab ホストの検出・追加・テスト・削除 | [CLI：セッション・プロジェクト・Git](/ja/docs/cli-sessions#lody-git-host) |
+| `git-identity` | ワークスペースごとの Git 作成者 / コミッターアイデンティティの確認・設定 | [CLI：セッション・プロジェクト・Git](/ja/docs/cli-sessions#lody-git-identity) |
+| `agent-config` | AI Providers 管理、機能リフレッシュ、Magpie インポート | [CLI：エージェント・MCP・Today・オートメーション](/ja/docs/cli-automation#lody-agent-config) |
+| `agent-role` | Agent Roles の一覧・詳細確認・作成 / 更新提案 | [CLI：エージェント・MCP・Today・オートメーション](/ja/docs/cli-automation#lody-agent-role) |
+| `mcp` | 公式カタログ閲覧、MCP サーバー管理、OAuth / トークン認証 | [CLI：エージェント・MCP・Today・オートメーション](/ja/docs/cli-automation#lody-mcp) |
+| `dsh` | ローカルプロバイダープロファイル内の DeepSeek Harness プラグイン管理 | [CLI：エージェント・MCP・Today・オートメーション](/ja/docs/cli-automation#lody-dsh) |
+| `today` | Today ノートの読み取り・検索・追加・編集・表セル・画像・エクスポート・表示 | [CLI：エージェント・MCP・Today・オートメーション](/ja/docs/cli-automation#lody-today) |
+| `schedule` | スケジュールタスクの一覧・作成・編集・一時停止・再開・即時実行・削除 | [CLI：エージェント・MCP・Today・オートメーション](/ja/docs/cli-automation#lody-schedule) |
+| `automation` | JS 条件待機の登録、監視付きコマンド実行、アクティビティ確認 | [CLI：エージェント・MCP・Today・オートメーション](/ja/docs/cli-automation#lody-automation) |
+| `operation` | このマシンが所有する複数セッション連携操作の一覧表示 | [CLI：エージェント・MCP・Today・オートメーション](/ja/docs/cli-automation#lody-operation) |
+
+## コア認証とフォアグラウンド実行
+
+```bash
+lody login                         # 対話型のブラウザーデバイス認可
+lody login --auth <cli-token>      # ヘッドレスログイン（CI、SSH、コンテナ）
+lody start --auth <cli-token>      # サインインとフォアグラウンド起動を 1 ステップで実行
+lody logout                        # このマシンのローカル認証情報を消去
+```
+
+- ヘッドレス CLI トークンは **Settings → Account → CLI Token** で発行できます（一度だけ表示され、失効させると即座にそのトークンを使う CLI が無効になります）。既定のホスト名を上書きするには `--machine-name <name>` を指定します。
+- ローカルで実行されるコマンド（`session create`、`session chat`、`session cancel`、`agent-config refresh-capabilities`）には、`lody daemon start` またはフォアグラウンドの `lody start` が必要です。
+- **使用状況共有の制御：** クラウド CLI の使用状況テレメトリはアカウント設定の **Settings → About → Share app usage data** に従います。ローカルで強制無効化するには環境変数 `LODY_DISABLE_USAGE_SHARING=1` または `DO_NOT_TRACK=1` を設定してください。認証情報、URL、パス、リポジトリ / ブランチ名、コマンド引数がアップロードされることはありません。
+
+## デーモンモード
+
+`lody daemon` は Lody をバックグラウンドで常駐させ、ターミナルを開いたままにしなくてもデスクトップ・Web・モバイルクライアントからこのマシンへ接続できるようにします。デタッチ前に `daemon start` が接続性と認証を検証します（ヘッドレスホストでは `--auth <token>`、事前検証を飛ばすには `--skip-auth-check` を指定）。
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `lody daemon start` | バックグラウンドデーモンを起動（`--auth`、`--machine-name`、`--skip-auth-check`） |
+| `lody daemon stop` | 稼働中デーモンを安全にドレインして停止 |
+| `lody daemon status` | デーモン PID、マシン ID、バージョン、接続状態を表示 |
+| `lody daemon logs` | `~/.lody/logs` から直近のデーモンログを表示（`-n, --lines <count>`、デフォルト `50`） |
+| `lody daemon restart` | 保存された起動オプションを再利用してデーモンを再起動 |
+| `lody daemon install` | スタンドアロンバイナリを管理サービスとしてインストール（`--auth`、`--start`、`--autostart`、`--replace`、`--no-modify-path`） |
+| `lody daemon upgrade` | 管理デーモンのアップグレードを予約（`--target-version`、`--channel`、`--immediate`、`--allow-channel-change`、`--allow-downgrade`） |
+| `lody daemon update-status` | 予約済み管理アップグレードの状態を確認（`--request-id <id>`） |
+
+```bash
+lody daemon start
+lody daemon status
+lody daemon logs --lines 100
+lody daemon restart
+lody daemon stop
+```
+
+## アップグレードとアンインストール
+
+### `lody upgrade`
+
+CLI をインプレース更新し、稼働中のデーモンを新リリースへ切り替えます（macOS / Linux のスタンドアロンデーモンはダウンロード・検証後、実行中タスク完了を待って切り替え、起動異常時は自動ロールバックします。Windows のスタンドアロンインストールでは `install.ps1` を再実行してください）。
+
+```bash
+lody upgrade                                           # 現在のチャンネルの最新版
+lody upgrade --immediate                               # 実行中タスクの完了を待たずに更新
+lody upgrade --no-daemon                               # CLI バイナリのみ更新
+lody upgrade --channel nightly --allow-channel-change  # npm インストールのチャンネル変更
+lody upgrade --target-version 1.2.3 --allow-downgrade  # 特定の旧バージョンをインストール
+```
+
+### `lody uninstall`
+
+デーモンを停止し、自動起動サービス、同梱ランタイム、`lody` シム、PATH 設定、ローカルサインインを削除します。デフォルトでは**ログ、ローカル同期キャッシュ、Worktree は保持**されます。
+
+```bash
+lody uninstall                        # 対話式（ローカルデータは保持）
+lody uninstall --remove-from-account  # アカウントからのマシン失効・削除も実行
+lody uninstall --purge                # 対話式のみ（Lody の全データと鍵を削除）
+```
+
+非対話ターミナルでは `--yes` が必要となり、`--purge` は拒否されます。npm グローバルインストールは `npm uninstall -g lody` で削除します。
+
+## デスクトップアプリコマンド
+
+| コマンド | 用途 |
+| --- | --- |
+| `lody app [path]` | `path` を選択した新規チャットで Lody デスクトップを起動（必要に応じてローカルプロジェクトも自動登録） |
+| `lody app reset-cache` | 次回デスクトップ起動時にローカルキャッシュをリセット予約（サインインと下書きは維持、24 時間で失効） |
+
+```bash
+lody app .                    # 現在のリポジトリを Lody デスクトップで開く
+lody app reset-cache          # サインインを保ったままフリーズしたウィンドウを復旧
+lody app reset-cache --hard   # ローカル設定も消去してサインアウト
+lody app reset-cache --cancel # 再起動前に予約済みリセットを取り消し
+```
+
+## ワークスペースコマンド
+
+| コマンド | 用途 |
+| --- | --- |
+| `lody workspace list` | アクセス可能なワークスペース一覧を表示（`ID`、`Name`、`Slug`、既定に `*`） |
+| `lody workspace use [idOrSlug]` | 既定の CLI ワークスペースを設定・確認・解除（`--clear`） |
+| `lody workspace members` | ワークスペースメンバーを一覧表示（`lody today --member` 等に有用） |
+| `lody workspace export --out <file>` | 再インポート可能なワークスペースバンドルをエクスポート（Owner / Admin 向け、`--offline` 対応） |
+| `lody workspace import <file>` | ワークスペースバンドルをマージインポート（`--dry-run`、`--yes`） |
+| `lody workspace reset-identity` | ローカルのワークスペースアイデンティティをリセット（安全なリトライ用 `--reset-id <uuid>`） |
+
+```bash
+lody workspace list
+lody workspace use my-team
+lody workspace members --workspace my-team
+lody workspace export --workspace my-team --out ./backup.lody-bundle
+lody workspace import ./backup.lody-bundle --workspace my-team --dry-run
+```
+
+## プロジェクト・Git コマンド
+
+セッション実行、ローカルプロジェクト登録、マシンのペアリング / ID 復元、GitHub リポジトリ一覧、マシン単位の GitLab ホスト、Git コミットアイデンティティについては [CLI：セッション・プロジェクト・Git](/ja/docs/cli-sessions) をご覧ください。
+
+## 診断とデータユーティリティ
+
+| コマンド | 使い方と主なフラグ |
+| --- | --- |
+| **`lody doctor`** | ランタイム健全性診断、または同期ログの解析・エクスポート：`lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
+| **`lody sync`** | ワークスペースデータをローカルキャッシュへ同期：`lody sync [--workspace <id> \| --all-workspace] [--json \| --jsonl]` |
+| **`lody export`** | ユーザー向けセッション履歴と Today ノートを Markdown / ファイル形式でエクスポート：`lody export [outputDir] [--workspace <id> \| --all-workspace] [--no-images] [--no-today] [--offline]` |
+| **`lody migrate`** | 凍結したローカル OSS スナップショットを既存のクラウドワークスペースへインポート *（クラウド CLI 限定）*：`lody migrate --from-oss [--source ~/.lody-oss] --workspace <id> [--yes]` |
+| **`lody review`** | `.review.md` を単体 HTML へレンダリングしてブラウザーで開く：`lody review [file] [-r/--repo <dir>] [-o/--output <html>] [--no-open]`（作成プロンプト出力は `lody review prompt`） |
+| **`lody feedback`** | アカウントおよび基本的な CLI / OS 診断情報付きで製品フィードバックを送信：`lody feedback "message"` または `echo "..." \| lody feedback --stdin` |
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/cli-sessions" title="CLI：セッション・プロジェクト・Git">
+    `session`、`project`、`machine`、`github`、`git-host`、`git-identity` の完全リファレンスです。
+  </Card>
+  <Card href="/ja/docs/cli-automation" title="CLI：エージェント・MCP・Today・オートメーション">
+    `agent-config`、`agent-role`、`mcp`、`today`、`schedule`、`automation`、`dsh`、`operation` の完全リファレンスです。
+  </Card>
+  <Card href="/ja/docs/lody-skills" title="Lody Skills（lody-cli）">
+    公式 `lody-cli` スキルを導入し、外部エージェントやボットから安全に Lody タスクを委譲・追跡します。
+  </Card>
+  <Card href="/ja/docs/machines" title="マシンと接続">
+    ローカルデーモン、リモート Linux サーバー、共有マシンの連携を理解します。
+  </Card>
+</Cards>
