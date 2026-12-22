@@ -11,31 +11,13 @@ import type { AuthIdentitySource } from './app-server-runtime'
 export interface DesktopDaemonCredentialStore {
   readonly inMemory: Map<string, SealedDaemonCredentialRecord>
   readonly inFlight: Map<string, Promise<Record<string, unknown>>>
-  readonly blockedAuthGenerations: Map<string, number>
-  signOutEpoch: number
-  isBlocked(userId: string, generation: number): boolean
-  markSigningOut(userId: string, generation: number): void
 }
 
 export function createDesktopDaemonCredentialStore(): DesktopDaemonCredentialStore {
-  const store: DesktopDaemonCredentialStore = {
+  return {
     inMemory: new Map(),
-    inFlight: new Map(),
-    blockedAuthGenerations: new Map(),
-    signOutEpoch: 0,
-    isBlocked(userId: string, generation: number): boolean {
-      const blockedGen = this.blockedAuthGenerations.get(userId)
-      return blockedGen !== undefined && generation <= blockedGen
-    },
-    markSigningOut(userId: string, generation: number): void {
-      this.signOutEpoch += 1
-      const prev = this.blockedAuthGenerations.get(userId)
-      if (prev === undefined || generation > prev) {
-        this.blockedAuthGenerations.set(userId, generation)
-      }
-    }
+    inFlight: new Map()
   }
-  return store
 }
 
 interface HostOptions {
@@ -290,13 +272,6 @@ export async function revokeDesktopDaemonCredential(options: HostOptions): Promi
   const expectedServerId = serverId(options.selfhostOrigin)
   const dir = hostStorageDir(options)
   const before = source.getCachedSessionIdentity()
-  // Immediately block further minting for this account and invalidate any in-flight mint
-  // BEFORE awaiting async session lookup so a racing mint cannot seal or publish.
-  if (before.userId) {
-    store?.markSigningOut(before.userId, before.generation)
-  } else if (store) {
-    store.signOutEpoch += 1
-  }
   let sessionToken: string | null = null
   if (source.getBootstrapSession) {
     const bootstrap = await source.getBootstrapSession().catch(() => null)
@@ -311,7 +286,6 @@ export async function revokeDesktopDaemonCredential(options: HostOptions): Promi
   const after = source.getCachedSessionIdentity()
   const userId = after.userId ?? before.userId
   if (!userId) return
-  store?.markSigningOut(userId, after.generation)
   const slotKey = `${expectedServerId}\0${expectedAuthSiteOrigin}\0${userId}`
   const memCached = store?.inMemory.get(slotKey) ?? null
   store?.inMemory.delete(slotKey)
@@ -566,30 +540,12 @@ export function createHostRequestHandlers(
       }
 
       const before = source.getCachedSessionIdentity()
-      if (
-        credentialKind === 'cli_api_key' &&
-        before.userId &&
-        store.isBlocked(before.userId, before.generation)
-      ) {
-        return {}
-      }
       let token: string | null = null
       let verifiedUserId: string | null = null
-      let canMintNewCliKey = true
       if (source.getBootstrapSession) {
         const bootstrap = await source.getBootstrapSession()
         token = bootstrap?.token ?? null
-        const onlineVerifiedUserId = bootstrap?.userId ?? null
-        // When online verification is unavailable (503 / offline cold start), accept
-        // the returned cookie only if it directly matches its own persisted account
-        // binding. Existing sealed/in-memory keys can be reused; minting still requires
-        // online verification.
-        const offlineCookieUserId =
-          !onlineVerifiedUserId && token && source.readOfflineIdentityForToken
-            ? source.readOfflineIdentityForToken(token)
-            : null
-        verifiedUserId = onlineVerifiedUserId ?? offlineCookieUserId
-        canMintNewCliKey = Boolean(onlineVerifiedUserId)
+        verifiedUserId = bootstrap?.userId ?? null
       } else if (source.getSessionToken) {
         token = await source.getSessionToken()
         verifiedUserId = source.getCachedSessionIdentity().userId
@@ -608,9 +564,6 @@ export function createHostRequestHandlers(
 
       const authSiteOrigin = expectedAuthSiteOrigin!
       const userId = verifiedUserId
-      if (store.isBlocked(userId, after.generation)) {
-        return {}
-      }
       const slotKey = `${expectedServerId}\0${authSiteOrigin}\0${userId}`
       // If sealing was unavailable or failed earlier in this run, keep reusing the single
       // in-memory key for this run and never mint a second permanent key.
@@ -629,29 +582,6 @@ export function createHostRequestHandlers(
       if (existingInFlight) return await existingInFlight
 
       const work = (async (): Promise<Record<string, unknown>> => {
-        const signOutEpochBefore = store.signOutEpoch
-        const hasSignOutRaced = (): boolean => {
-          const current = source.getCachedSessionIdentity()
-          return (
-            store.signOutEpoch !== signOutEpochBefore ||
-            store.isBlocked(userId, before.generation) ||
-            current.generation !== before.generation ||
-            current.userId !== userId
-          )
-        }
-        if (hasSignOutRaced()) return {}
-        const memRecheck = store.inMemory.get(slotKey)
-        if (
-          memRecheck &&
-          memRecheck.userId === userId &&
-          memRecheck.serverId === expectedServerId &&
-          memRecheck.authSiteOrigin === authSiteOrigin
-        ) {
-          return hasSignOutRaced() ? {} : { token: memRecheck.apiKey, userId }
-        }
-
-        // Check safeStorage availability BEFORE minting so we know whether we are on the
-        // sealed-persistence path or the single-key-per-run in-memory path.
         const canSeal = await isDaemonCredentialSealingAvailable(options)
         let cached: SealedDaemonCredentialRecord | null = null
         if (canSeal) {
@@ -667,21 +597,19 @@ export function createHostRequestHandlers(
             cached.serverId === expectedServerId &&
             cached.authSiteOrigin === authSiteOrigin
           ) {
-            return hasSignOutRaced() ? {} : { token: cached.apiKey, userId }
+            return { token: cached.apiKey, userId }
           }
         }
 
-        if (!canMintNewCliKey) return {}
-        if (hasSignOutRaced()) return {}
         const fetchImpl = await resolveDefaultFetch(options)
         if (p.forceRefresh && canSeal && cached?.apiKeyId) {
           await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, cached.apiKeyId)
         }
-        if (hasSignOutRaced()) return {}
         const minted = await mintCliApiKey(fetchImpl, authSiteOrigin, token)
         if (!minted || !minted.apiKey) return {}
 
-        if (hasSignOutRaced()) {
+        const current = source.getCachedSessionIdentity()
+        if (current.generation !== before.generation || current.userId !== userId) {
           if (minted.apiKeyId) {
             await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, minted.apiKeyId)
           }
@@ -699,43 +627,13 @@ export function createHostRequestHandlers(
         if (canSeal) {
           try {
             await writeSealedDaemonCredential(dir, options, aad, record)
-            if (hasSignOutRaced()) {
-              await unlink(daemonCredentialPath(dir, aad)).catch(() => {})
-              if (record.apiKeyId) {
-                await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
-              }
-              return {}
-            }
           } catch {
-            if (hasSignOutRaced()) {
-              await unlink(daemonCredentialPath(dir, aad)).catch(() => {})
-              if (record.apiKeyId) {
-                await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
-              }
-              return {}
-            }
             // Sealing failed after mint: retain this single key in memory for the run so
             // restarts never mint additional permanent keys, and revoke it on sign-out/quit.
             store.inMemory.set(slotKey, record)
           }
         } else {
-          if (hasSignOutRaced()) {
-            if (record.apiKeyId) {
-              await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
-            }
-            return {}
-          }
           store.inMemory.set(slotKey, record)
-        }
-        if (hasSignOutRaced()) {
-          store.inMemory.delete(slotKey)
-          if (canSeal) {
-            await unlink(daemonCredentialPath(dir, aad)).catch(() => {})
-          }
-          if (record.apiKeyId) {
-            await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
-          }
-          return {}
         }
         return { token: minted.apiKey, userId }
       })()

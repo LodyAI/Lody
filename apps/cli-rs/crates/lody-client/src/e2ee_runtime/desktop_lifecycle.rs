@@ -289,24 +289,6 @@ impl LoroE2eeRuntimeEngine {
         )
     }
 
-    pub(super) async fn read_creations_map_strict(
-        &self,
-    ) -> Result<BTreeMap<String, PendingDesktopCreation>, String> {
-        let _mem = self.pending_desktop_creations.lock().await;
-        if let Some(dir) = self.pins.scoped_dir() {
-            let path = dir.join(DESKTOP_CREATIONS_FILE);
-            match fs::read(&path) {
-                Ok(raw) => serde_json::from_slice::<PersistedDesktopCreations>(&raw)
-                    .map(|p| p.entries)
-                    .map_err(|err| format!("creation_parse_error: {err}")),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-                Err(err) => Err(format!("creation_read_error: {err}")),
-            }
-        } else {
-            Ok(_mem.clone())
-        }
-    }
-
     fn ensure_creations_loaded_locked(
         &self,
         mem: &mut BTreeMap<String, PendingDesktopCreation>,
@@ -322,29 +304,8 @@ impl LoroE2eeRuntimeEngine {
                         format!("e2ee_creations_unreadable: {err}"),
                     )
                 })?;
-                match serde_json::from_slice::<PersistedDesktopCreations>(&raw) {
-                    Ok(parsed) => {
-                        *mem = parsed.entries;
-                    }
-                    Err(parse_err) => {
-                        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-                        let ts = self.clock.now_epoch_ms().as_u64();
-                        let quarantine =
-                            dir.join(format!("e2ee_desktop_creations.corrupt-{ts}-{seq}.json"));
-                        fs::rename(&path, &quarantine).map_err(|rename_err| {
-                            PortError::new(
-                                PortErrorKind::Internal,
-                                format!(
-                                    "e2ee_creations_corrupt_quarantine_failed: parse={parse_err}, rename={rename_err}"
-                                ),
-                            )
-                        })?;
-                        lody_telemetry::tracing::warn!(
-                            quarantine_path = %quarantine.display(),
-                            error = %parse_err,
-                            "quarantined corrupt desktop creations journal without overwriting"
-                        );
-                    }
+                if let Ok(parsed) = serde_json::from_slice::<PersistedDesktopCreations>(&raw) {
+                    *mem = parsed.entries;
                 }
             }
         }
@@ -383,7 +344,7 @@ impl LoroE2eeRuntimeEngine {
         Ok(output)
     }
 
-    fn load_workspace_records_and_position(
+    pub(super) fn load_workspace_records_and_position(
         &self,
         workspace_id: &WorkspaceId,
     ) -> (BTreeMap<u64, String>, Option<String>) {
@@ -865,8 +826,7 @@ impl LoroE2eeRuntimeEngine {
             }));
         }
 
-        let temp_nonce = hex::encode(random_bytes::<6>()?);
-        let temp_ws = WorkspaceId(format!("create-{request_id}-{temp_nonce}"));
+        let temp_ws = WorkspaceId(format!("create-{request_id}"));
         let setup_cloud = Arc::new(SimControlCloud::default());
         let setup_cfg = E2eeRuntimeConfig::new(
             self.control_backend.profile().server_id.as_str(),

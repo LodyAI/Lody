@@ -1708,16 +1708,8 @@ async fn p0_1_desktop_reset_scopes_to_current_account_archives_full_keys_and_ret
     assert!(archive_path.exists(), "archive directory must exist");
 
     // Archive MUST contain A's complete key material (`custodyBlob` matching original bytes)
-    let ws_a_prefix = format!("workspace-{}-", hex::encode(ws_a.0.as_bytes()));
-    let ws_a_archive = std::fs::read_dir(&archive_path)
-        .expect("read archive dir")
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&ws_a_prefix) && n.ends_with(".json"))
-        })
-        .expect("archived A file must exist");
+    let ws_a_archive = archive_path.join(format!("ws-{}.json", hex::encode(ws_a.0.as_bytes())));
+    assert!(ws_a_archive.exists(), "archived A file must exist");
     let archived_json: Value =
         serde_json::from_slice(&std::fs::read(&ws_a_archive).expect("read archived A")).unwrap();
     assert_eq!(
@@ -1861,16 +1853,8 @@ async fn p0_1_desktop_reset_scopes_to_current_account_archives_full_keys_and_ret
         panic!("json");
     };
     let single_arch = std::path::PathBuf::from(single_res["archive"].as_str().unwrap());
-    let ws_a2_prefix = format!("workspace-{}-", hex::encode(ws_a2.0.as_bytes()));
-    let ws_a2_file = std::fs::read_dir(&single_arch)
-        .expect("read single archive dir")
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&ws_a2_prefix) && n.ends_with(".json"))
-        })
-        .expect("archived A2 file must exist");
+    let ws_a2_file = single_arch.join(format!("ws-{}.json", hex::encode(ws_a2.0.as_bytes())));
+    assert!(ws_a2_file.exists(), "archived A2 file must exist");
     let ws_a2_archive: Value =
         serde_json::from_slice(&std::fs::read(&ws_a2_file).expect("read archived A2")).unwrap();
     assert_eq!(
@@ -1887,8 +1871,6 @@ async fn p0_1_desktop_reset_scopes_to_current_account_archives_full_keys_and_ret
 async fn p0_2_and_p2_mid_creation_crash_recovery_corrupt_creations_preservation_and_transient_unwrap()
  {
     use crate::ClientReply;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = std::env::temp_dir().join(format!(
         "lody-desktop-e2ee-p0-2-{}",
@@ -2106,76 +2088,6 @@ async fn p0_2_and_p2_mid_creation_crash_recovery_corrupt_creations_preservation_
         .expect("open2 must succeed");
     srv3.abort();
 
-    // --- P2: corrupt e2ee_desktop_creations.json must be moved aside, never overwritten ---
-    let creations_path = dir.join("e2ee_desktop_creations.json");
-    let corrupt_bytes = b"{definitely-not-valid-json-preserve-me";
-    std::fs::write(&creations_path, corrupt_bytes).unwrap();
-    let (engine4, srv4) = make_engine();
-    engine4
-        .execute_e2ee_command(
-            &WorkspaceId("__account__".to_string()),
-            "desktop_prepare_creation",
-            json!({
-                "accountId": account_id,
-                "requestId": "req_p2_after_corrupt1",
-                "name": "After Corrupt",
-                "slug": "after-corrupt",
-            }),
-        )
-        .await
-        .expect("prepare after moving corrupt creations aside");
-    let preserved: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("e2ee_desktop_creations.corrupt-")
-        })
-        .collect();
-    assert_eq!(
-        preserved.len(),
-        1,
-        "corrupt e2ee_desktop_creations.json must be moved aside instead of overwritten"
-    );
-    assert_eq!(
-        std::fs::read(preserved[0].path()).unwrap(),
-        corrupt_bytes,
-        "moved-aside corrupt file must retain exact original bytes"
-    );
-    srv4.abort();
-
-    // Unreadable e2ee_desktop_creations.json (mode 0000) must fail without overwriting!
-    #[cfg(unix)]
-    {
-        let valid_bytes = std::fs::read(&creations_path).unwrap();
-        std::fs::set_permissions(&creations_path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let (engine5, srv5) = make_engine();
-        let unread_res = engine5
-            .execute_e2ee_command(
-                &WorkspaceId("__account__".to_string()),
-                "desktop_prepare_creation",
-                json!({
-                    "accountId": account_id,
-                    "requestId": "req_p2_unreadable_001",
-                    "name": "Unreadable Check",
-                    "slug": "unreadable-check",
-                }),
-            )
-            .await;
-        std::fs::set_permissions(&creations_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(
-            unread_res.is_err(),
-            "unreadable creations file must fail instead of silently treating as empty"
-        );
-        assert_eq!(
-            std::fs::read(&creations_path).unwrap(),
-            valid_bytes,
-            "unreadable creations file must never be overwritten"
-        );
-        srv5.abort();
-    }
-
     drop(std::fs::remove_dir_all(&dir));
 }
 
@@ -2291,37 +2203,6 @@ async fn p1_1_clear_runtime_secrets_clears_desktop_readers_and_status_verifies_c
     drop(std::fs::remove_dir_all(&dir));
 }
 
-/// E2eeStore wrapper with an after-delete hook for testing interrupted reset recovery (P0-1).
-struct HookedE2eeStore {
-    inner: Arc<MemE2eeStore>,
-    on_after_delete: SyncMutex<Option<Box<dyn Fn() + Send + Sync>>>,
-}
-
-#[async_trait]
-impl loro_e2ee::E2eeStore for HookedE2eeStore {
-    async fn load(
-        &self,
-        scope: &loro_e2ee::CustodyScope,
-    ) -> Result<Option<loro_e2ee::GroupLocalState>, loro_e2ee::StoreError> {
-        self.inner.load(scope).await
-    }
-    async fn save_atomic(
-        &self,
-        scope: &loro_e2ee::CustodyScope,
-        expected_rev: Option<u64>,
-        state: &loro_e2ee::GroupLocalState,
-    ) -> Result<u64, loro_e2ee::StoreError> {
-        self.inner.save_atomic(scope, expected_rev, state).await
-    }
-    async fn delete(&self, scope: &loro_e2ee::CustodyScope) -> Result<(), loro_e2ee::StoreError> {
-        self.inner.delete(scope).await?;
-        if let Some(hook) = self.on_after_delete.lock().take() {
-            hook();
-        }
-        Ok(())
-    }
-}
-
 /// Control backend whose `current_user_id()` can inject transient network errors (P0-2).
 struct FlakyAccountBackend {
     profile: ServerProfile,
@@ -2382,291 +2263,6 @@ impl LodyControlBackend for FlakyAccountBackend {
     fn streams_tokens(&self) -> &dyn StreamsTokenPort {
         self
     }
-}
-
-#[tokio::test]
-async fn p0_1_r2_interrupted_reset_retry_preserves_original_archive_and_resumes_deletes() {
-    use crate::ClientReply;
-    use loro_e2ee::E2eeStore;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = std::env::temp_dir().join(format!(
-        "lody-desktop-e2ee-p0-1-r2-{}",
-        hex::encode(crate::util::random_bytes::<8>().unwrap())
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let (wire, wire_srv) = spawn_dummy_wire();
-    let active_user = Arc::new(parking_lot::RwLock::new(Some("acct-a".to_string())));
-    let backend = Arc::new(SwitchableAccountBackend {
-        profile: test_profile(),
-        current_user: Arc::clone(&active_user),
-    });
-    let kek = Arc::new(TestKekPort::default());
-    let bridge = Arc::new(OfferTestBridge {
-        kek: Arc::clone(&kek),
-    });
-    let inner_store = Arc::new(MemE2eeStore::new());
-    let store = Arc::new(HookedE2eeStore {
-        inner: Arc::clone(&inner_store),
-        on_after_delete: SyncMutex::new(None),
-    });
-    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
-    let sim_cloud = Arc::new(SimControlCloud::default());
-    let server_id = test_profile().server_id.as_str().to_string();
-    let engine = LoroE2eeRuntimeEngine::new(
-        wire,
-        backend,
-        bridge,
-        Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
-        clock,
-    )
-    .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>);
-    engine
-        .pins
-        .load_and_bind(&dir, &server_id)
-        .expect("bind pins");
-
-    // 1. Failure after store.delete(), before pin removal
-    let ws1 = WorkspaceId("ws-reset-int-1".to_string());
-    let ClientReply::Json { data: prep1, .. } = engine
-        .execute_e2ee_command(
-            &WorkspaceId("__account__".to_string()),
-            "desktop_prepare_creation",
-            json!({
-                "accountId": "acct-a",
-                "requestId": "req_r2_p0_1_int_0001",
-                "name": "Reset Int 1",
-                "slug": "reset-int-1",
-            }),
-        )
-        .await
-        .expect("prepare1")
-    else {
-        panic!("json");
-    };
-    let gh1 = prep1["genesisHashHex"].as_str().unwrap().to_string();
-    engine
-        .execute_e2ee_command(
-            &ws1,
-            "desktop_record_created",
-            json!({
-                "workspaceId": ws1.0,
-                "genesisHash": gh1,
-                "requestId": "req_r2_p0_1_int_0001",
-            }),
-        )
-        .await
-        .expect("record1");
-    let gid1 = crate::util::decode_hex_32(&gh1, "gh1").unwrap();
-    let orig1 = inner_store
-        .load(&loro_e2ee::CustodyScope {
-            server_id: server_id.clone(),
-            group_id: gid1,
-        })
-        .await
-        .unwrap()
-        .expect("orig1");
-    let orig1_custody_hex = hex::encode(&orig1.custody_blob);
-    let orig1_ckpt_hex = hex::encode(&orig1.ledger_checkpoint_cbor);
-
-    #[cfg(unix)]
-    {
-        let dir_for_hook = dir.clone();
-        *store.on_after_delete.lock() = Some(Box::new(move || {
-            std::fs::set_permissions(&dir_for_hook, std::fs::Permissions::from_mode(0o500))
-                .expect("chmod dir read-only");
-        }));
-        let reset_id_1 = "aaaa1111-2222-4333-8444-555555555551";
-        let first_attempt = engine
-            .execute_e2ee_command(
-                &ws1,
-                "desktop_reset_identity",
-                json!({
-                    "workspaceId": ws1.0,
-                    "resetId": reset_id_1,
-                    "confirm": true,
-                    "expectedAccountId": "acct-a",
-                }),
-            )
-            .await;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(
-            first_attempt.is_err(),
-            "first reset attempt must fail at pin removal"
-        );
-        assert!(
-            inner_store
-                .load(&loro_e2ee::CustodyScope {
-                    server_id: server_id.clone(),
-                    group_id: gid1,
-                })
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(engine.pinned_mode(&ws1).is_some());
-
-        let ClientReply::Json { data: retry1, .. } = engine
-            .execute_e2ee_command(
-                &ws1,
-                "desktop_reset_identity",
-                json!({
-                    "workspaceId": ws1.0,
-                    "resetId": reset_id_1,
-                    "confirm": true,
-                    "expectedAccountId": "acct-a",
-                }),
-            )
-            .await
-            .expect("retry after pin failure must succeed")
-        else {
-            panic!("json");
-        };
-        assert!(
-            engine.pinned_mode(&ws1).is_none(),
-            "pin must now be removed"
-        );
-        let arch1 = std::path::PathBuf::from(retry1["archive"].as_str().expect("archive path"));
-        let ws1_prefix = format!("workspace-{}-", hex::encode(ws1.0.as_bytes()));
-        let ws1_file = std::fs::read_dir(&arch1)
-            .expect("read arch1 dir")
-            .filter_map(|e| e.ok().map(|entry| entry.path()))
-            .find(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&ws1_prefix) && n.ends_with(".json"))
-            })
-            .expect("archived ws1 file must exist");
-        let ws1_arch: Value =
-            serde_json::from_slice(&std::fs::read(&ws1_file).expect("read ws1 archive")).unwrap();
-        assert_eq!(
-            ws1_arch["custodyBlobHex"].as_str(),
-            Some(orig1_custody_hex.as_str()),
-            "retried reset must NEVER overwrite archived custodyBlobHex with null"
-        );
-        assert_eq!(
-            ws1_arch["ledgerCheckpointCborHex"].as_str(),
-            Some(orig1_ckpt_hex.as_str()),
-            "retried reset must NEVER overwrite archived ledgerCheckpointCborHex with null"
-        );
-    }
-
-    // 2. Failure after pin removal, at ledger-record file deletion
-    let ws2 = WorkspaceId("ws-reset-int-2".to_string());
-    let ClientReply::Json { data: prep2, .. } = engine
-        .execute_e2ee_command(
-            &WorkspaceId("__account__".to_string()),
-            "desktop_prepare_creation",
-            json!({
-                "accountId": "acct-a",
-                "requestId": "req_r2_p0_1_int_0002",
-                "name": "Reset Int 2",
-                "slug": "reset-int-2",
-            }),
-        )
-        .await
-        .expect("prepare2")
-    else {
-        panic!("json");
-    };
-    let gh2 = prep2["genesisHashHex"].as_str().unwrap().to_string();
-    engine
-        .execute_e2ee_command(
-            &ws2,
-            "desktop_record_created",
-            json!({
-                "workspaceId": ws2.0,
-                "genesisHash": gh2,
-                "requestId": "req_r2_p0_1_int_0002",
-            }),
-        )
-        .await
-        .expect("record2");
-    let gid2 = crate::util::decode_hex_32(&gh2, "gh2").unwrap();
-    let orig2 = inner_store
-        .load(&loro_e2ee::CustodyScope {
-            server_id: server_id.clone(),
-            group_id: gid2,
-        })
-        .await
-        .unwrap()
-        .expect("orig2");
-    let orig2_custody_hex = hex::encode(&orig2.custody_blob);
-    let orig2_ckpt_hex = hex::encode(&orig2.ledger_checkpoint_cbor);
-
-    #[cfg(unix)]
-    {
-        let rec_dir = dir.join("e2ee_ledger_records");
-        let rec_file = rec_dir.join(format!("{}.json", hex::encode(ws2.0.as_bytes())));
-        assert!(rec_file.exists());
-        std::fs::set_permissions(&rec_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let reset_id_2 = "aaaa1111-2222-4333-8444-555555555552";
-        let attempt2 = engine
-            .execute_e2ee_command(
-                &ws2,
-                "desktop_reset_identity",
-                json!({
-                    "workspaceId": ws2.0,
-                    "resetId": reset_id_2,
-                    "confirm": true,
-                    "expectedAccountId": "acct-a",
-                }),
-            )
-            .await;
-        std::fs::set_permissions(&rec_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(
-            attempt2.is_err(),
-            "reset must report error when deleting active ledger record fails"
-        );
-        assert!(
-            rec_file.exists(),
-            "ledger record still on disk before retry"
-        );
-
-        let ClientReply::Json { data: retry2, .. } = engine
-            .execute_e2ee_command(
-                &ws2,
-                "desktop_reset_identity",
-                json!({
-                    "workspaceId": ws2.0,
-                    "resetId": reset_id_2,
-                    "confirm": true,
-                    "expectedAccountId": "acct-a",
-                }),
-            )
-            .await
-            .expect("retry after ledger record delete failure must succeed")
-        else {
-            panic!("json");
-        };
-        assert!(!rec_file.exists(), "ledger record must be deleted on retry");
-        let arch2 = std::path::PathBuf::from(retry2["archive"].as_str().expect("archive2"));
-        let ws2_prefix = format!("workspace-{}-", hex::encode(ws2.0.as_bytes()));
-        let ws2_file = std::fs::read_dir(&arch2)
-            .expect("read arch2 dir")
-            .filter_map(|e| e.ok().map(|entry| entry.path()))
-            .find(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&ws2_prefix) && n.ends_with(".json"))
-            })
-            .expect("archived ws2 file must exist");
-        let ws2_arch: Value =
-            serde_json::from_slice(&std::fs::read(&ws2_file).expect("read ws2 archive")).unwrap();
-        assert_eq!(
-            ws2_arch["custodyBlobHex"].as_str(),
-            Some(orig2_custody_hex.as_str())
-        );
-        assert_eq!(
-            ws2_arch["ledgerCheckpointCborHex"].as_str(),
-            Some(orig2_ckpt_hex.as_str())
-        );
-    }
-
-    wire_srv.abort();
-    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[tokio::test]
