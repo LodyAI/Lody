@@ -502,6 +502,7 @@ export function E2eeDevicesPanel({
   notes,
   localLabel,
   machines,
+  workspaceId,
   workspaceName,
   busy,
   error,
@@ -519,6 +520,8 @@ export function E2eeDevicesPanel({
   localLabel?: string;
   /** Workspace machine directory keyed by machine ID, used only for machine rows. */
   machines?: ReadonlyMap<string, E2eeDeviceMachineLabel>;
+  /** Fallback target to confirm irreversible last-device revocation when name is empty. */
+  workspaceId?: string;
   /** Workspace display name required to confirm irreversible last-device revocation. */
   workspaceName?: string;
   onRevoke: (key: string, confirmation?: { confirmedRecoveryOnly: true }) => void | Promise<void>;
@@ -541,9 +544,8 @@ export function E2eeDevicesPanel({
   const lastPersonalWithoutRecovery = Boolean(
     confirmDevice?.requiresRecoveryConfirmation && confirmDevice.recoveryDeviceAvailable !== true
   );
-  const trimmedWorkspaceName = (workspaceName ?? '').trim();
-  const workspaceNameMatches =
-    trimmedWorkspaceName.length > 0 && typedWorkspaceName === trimmedWorkspaceName;
+  const confirmTarget = (workspaceName ?? '').trim() || (workspaceId ?? '').trim();
+  const workspaceNameMatches = confirmTarget.length > 0 && typedWorkspaceName === confirmTarget;
   const noteOf = (device: E2eeManagementState['devices'][number]) =>
     device.deviceId ? notes?.get(device.deviceId) : undefined;
   const labelOf = (device: E2eeManagementState['devices'][number]) =>
@@ -744,7 +746,7 @@ export function E2eeDevicesPanel({
               <div {...stylex.props(styles.confirmField)}>
                 <UiField.Label htmlFor="e2ee-last-personal-workspace-name">
                   {t('e2ee.security.lastPersonalTypeToConfirm', {
-                    workspace: trimmedWorkspaceName,
+                    workspace: confirmTarget,
                   })}
                 </UiField.Label>
                 <Input

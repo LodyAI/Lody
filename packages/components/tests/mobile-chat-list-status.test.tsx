@@ -427,9 +427,9 @@ describe('phone Status grouping', () => {
       Array.from(
         rowElement('row').querySelectorAll<HTMLButtonElement>('[data-status-swipe-action]')
       ).map((button) => button.getAttribute('aria-label'));
-    expect(actionsOf()).toEqual(['Pin', 'Archive']);
+    expect(actionsOf()).toEqual(['Pin']);
     render({ chats: [item({ id: 'row' })], sections: [] }, { writable: false, preferable: false });
-    expect(actionsOf()).toEqual(['Archive']);
+    expect(actionsOf()).toEqual([]);
   });
 
   it('does not spin on a wake-up past the timer limit, which browsers fire at once', () => {
@@ -641,19 +641,48 @@ describe('Settled in every grouping', () => {
   for (const groupBy of ['project', 'date', 'none'] as const) {
     it(`gathers settled conversations at the end of the ${groupBy} list, collapsed`, () => {
       render({ chats: projectChats(), sections: [] }, { groupBy });
-      expect(listed()).toEqual(expect.arrayContaining(['pinned-done', 'alpha-open', 'beta-quiet']));
+      expect(listed()).toEqual(expect.arrayContaining(['alpha-open', 'beta-quiet']));
       expect(listed()).not.toContain('alpha-done');
       expect(listed()).not.toContain('beta-done');
       const toggle = heading('Settled');
       expect(toggle.getAttribute('aria-expanded')).toBe('false');
-      expect(toggle.textContent).toContain('Settled2');
+      expect(toggle.textContent).toContain('Settled3');
       act(() => toggle.click());
       // Newest settle first, after every other section.
-      expect(listed().slice(-2)).toEqual(['beta-done', 'alpha-done']);
+      expect(listed().slice(-3)).toEqual(['pinned-done', 'beta-done', 'alpha-done']);
       // The section mixes projects, so its rows name theirs (the in-project list has one).
       if (groupBy !== 'none') expect(rowElement('beta-done').textContent).toContain('Beta');
     });
   }
+
+  it.each(['project', 'date', 'none', 'status'] as const)(
+    'keeps the active child visible and offers Settle in %s',
+    (groupBy) => {
+      render(
+        {
+          chats: [
+            item({ id: 'parent', settledAt: NOW }),
+            item({ id: 'child', openedBySessionId: 'parent', openedByRowSessionId: 'parent' }),
+          ],
+          sections: [],
+        },
+        { groupBy }
+      );
+      expect(listed()).toEqual(['child']);
+      const settle = container.querySelector<HTMLButtonElement>(
+        '[data-chat-row-id="child"] [aria-label="Settle"]'
+      )!;
+      act(() => settle.click());
+      expect(heading('Settled').textContent).toContain('Settled2');
+      act(() => heading('Settled').click());
+      const done = container.querySelectorAll('[data-status-area="settled"][data-status-row-id]');
+      expect(Array.from(done, (row) => row.getAttribute('data-status-row-id'))).toEqual([
+        'parent',
+        'child',
+      ]);
+      expect(done[1]?.querySelector('[aria-label="Archive"]')).not.toBeNull();
+    }
+  );
 
   it('offers the Status grouping Settled actions there', () => {
     render({ chats: projectChats(), sections: [] }, { groupBy: 'project' });
@@ -669,7 +698,7 @@ describe('Settled in every grouping', () => {
     clickSheet('Move to Focus');
     // Back in its project's section; Settled keeps only the other one.
     expect(currentHost.chats.find((chat) => chat.id === 'alpha-done')?.focusRestoredAt).toBe(NOW);
-    expect(heading('Settled').textContent).toContain('Settled1');
+    expect(heading('Settled').textContent).toContain('Settled2');
     expect(
       container.querySelector('[data-chat-row-id="alpha-done"]:not([data-status-row-id])')
     ).not.toBeNull();
@@ -690,7 +719,28 @@ describe('pinned rows, parents and nested drags', () => {
     ).not.toBeNull();
   });
 
-  it('swipes Settle in a named pin section and Archive in the default one', () => {
+  it('lets a child leave a named section without pinning it or moving its parent', () => {
+    render({
+      chats: [
+        item({ id: 'parent', isPinned: true, pinSectionId: 'work' }),
+        item({ id: 'child', isPinned: true, pinSectionId: 'work', openedByRowSessionId: 'parent' }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+    });
+    expect(rowElement('child').querySelector('[aria-label="pinned"]')).toBeNull();
+    longPress('child');
+    expect(sheetButtons()).toEqual(
+      expect.arrayContaining(['Later', 'Move to Focus', 'Pin Session'])
+    );
+    clickSheet('Move to Focus');
+    expect(currentHost.chats.find((chat) => chat.id === 'child')?.isPinned).toBe(false);
+    expect(
+      container.querySelector('[data-status-area="focus"][data-status-row-id="child"]')
+    ).not.toBeNull();
+    expect(rowElement('parent').getAttribute('data-status-section')).toBe('work');
+  });
+
+  it('swipes Settle in both named and default sections', () => {
     render({
       chats: [
         item({ id: 'default-pin', isPinned: true }),
@@ -702,8 +752,8 @@ describe('pinned rows, parents and nested drags', () => {
       Array.from(
         rowElement(id).querySelectorAll<HTMLButtonElement>('[data-status-swipe-action]')
       ).map((button) => button.getAttribute('aria-label'));
-    expect(actionsOf('default-pin')).toEqual(['Unpin', 'Archive']);
-    expect(actionsOf('named-pin')).toEqual(['Unpin', 'Settle']);
+    expect(actionsOf('default-pin')).toEqual(['Unpin', 'Settle']);
+    expect(actionsOf('named-pin')).toEqual(['Pin', 'Settle']);
   });
 
   it('sets, changes and detaches a parent from the row menu', () => {

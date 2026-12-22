@@ -1116,9 +1116,9 @@ function PlaygroundInner({
       </div>
 
       <SidebarSectionHeader
-        label="GitHub Worktrees"
+        label="Repositories"
         collapsed={githubSectionCollapsed}
-        toggleLabel="Toggle GitHub Worktrees"
+        toggleLabel="Toggle Repositories"
         onToggleCollapsed={onToggleGithubSectionCollapsed}
       />
     </div>

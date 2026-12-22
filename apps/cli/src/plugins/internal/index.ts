@@ -23,7 +23,7 @@ export const internalExtensions = new Map<string, InternalExtension>([
       roles: {},
       manifest: {
         id: 'instabox',
-        version: '0.1.0',
+        version: '0.1.1',
         title: 'InstaBox sandboxes',
         author: '@wibus',
         stage: 'internal',

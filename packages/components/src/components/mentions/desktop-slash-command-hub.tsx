@@ -16,6 +16,7 @@ import {
 import { summarizeMachineResources } from '@/components/shared/machine-resource-summary';
 import type { MentionCategorySources } from '@/components/mentions/mention-registry';
 import { scoreFuzzy } from '@/components/mentions/vscode-fuzzy-score';
+import type { PreparedMention } from '@/ui/mention/index';
 import {
   detectSlashHubTrigger,
   getScopeSlashToken,
@@ -401,7 +402,10 @@ function MicroBarStat({
         />
       </span>
       <span
-        {...stylex.props(tone === 'warning' && styles.toneWarn, tone === 'critical' && styles.toneCrit)}
+        {...stylex.props(
+          tone === 'warning' && styles.toneWarn,
+          tone === 'critical' && styles.toneCrit
+        )}
       >
         {valueText}
       </span>
@@ -437,7 +441,7 @@ function MachineMicroBars({
       />
       {summary.disk ? (
         <MicroBarStat
-          label="Disk"
+          label={t('chat.machineSelector.diskLabel', 'Disk')}
           percent={summary.disk.usedPct}
           tone={summary.disk.tone}
           valueText={`${summary.disk.freeText} ${t('chat.machineSelector.diskFreeSuffix', 'free')}`}
@@ -512,8 +516,22 @@ export type DesktopSlashCommandHubProps = {
   /** Reactive committed mention ranges from the composer (including pre-hydration persisted ranges). */
   committedMentionRanges?: ReadonlyArray<{ start: number; end: number }>;
   promptShortcutSource?: MentionCategorySources['promptShortcut'];
-  onInsertAgentRoleMention?: (item: SlashHubRoleItem, replaceStart: number, replaceEnd: number) => boolean;
-  onInsertCommandMention?: (commandToken: string, replaceStart: number, replaceEnd: number) => boolean;
+  onInsertAgentRoleMention?: (
+    item: SlashHubRoleItem,
+    replaceStart: number,
+    replaceEnd: number
+  ) => boolean;
+  onInsertCommandMention?: (
+    commandToken: string,
+    replaceStart: number,
+    replaceEnd: number
+  ) => boolean;
+  /** Writes a prepared Prompt body with its mention ranges; false falls back to plain text. */
+  onInsertPreparedPrompt?: (
+    prepared: PreparedMention,
+    replaceStart: number,
+    replaceEnd: number
+  ) => boolean;
   disabled?: boolean;
 };
 
@@ -587,6 +605,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
     promptShortcutSource,
     onInsertAgentRoleMention,
     onInsertCommandMention,
+    onInsertPreparedPrompt,
     disabled = false,
   },
   forwardedRef
@@ -610,10 +629,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       prevPromptValueRef.current = promptValue;
       prepareAbortRef.current?.abort();
       prepareAbortRef.current = null;
-      if (
-        lastConfigUndoRef.current &&
-        lastConfigUndoRef.current.expectedText !== promptValue
-      ) {
+      if (lastConfigUndoRef.current && lastConfigUndoRef.current.expectedText !== promptValue) {
         lastConfigUndoRef.current = null;
       }
     }
@@ -756,7 +772,12 @@ export const DesktopSlashCommandHub = React.forwardRef<
   const zeroMatchStartLenRef = React.useRef<number | null>(null);
   const zeroMatchTriggerKeyRef = React.useRef<string | null>(null);
   let consecutiveZeroMatchChars = 0;
-  if (!triggerMatch || effectiveScope !== null || view.items.length > 0 || effectiveQuery.length === 0) {
+  if (
+    !triggerMatch ||
+    effectiveScope !== null ||
+    view.items.length > 0 ||
+    effectiveQuery.length === 0
+  ) {
     zeroMatchStartLenRef.current = null;
     zeroMatchTriggerKeyRef.current = triggerKey;
   } else {
@@ -837,7 +858,13 @@ export const DesktopSlashCommandHub = React.forwardRef<
       if (!triggerMatch || item.disabled) return;
 
       if (options?.altMention && item.kind === 'role') {
-        if (onInsertAgentRoleMention?.(item.roleItem, triggerMatch.triggerIndex, triggerMatch.replaceEnd)) {
+        if (
+          onInsertAgentRoleMention?.(
+            item.roleItem,
+            triggerMatch.triggerIndex,
+            triggerMatch.replaceEnd
+          )
+        ) {
           setActiveScope(null);
           setOpenedViaShortcut(false);
           return;
@@ -888,14 +915,15 @@ export const DesktopSlashCommandHub = React.forwardRef<
               if (prepareAbortRef.current === controllerAbort) {
                 prepareAbortRef.current = null;
               }
+              setActiveScope(null);
+              setOpenedViaShortcut(false);
+              if (onInsertPreparedPrompt?.(prepared, capturedStart, capturedEnd)) return;
               const { nextValue, nextCaret } = replaceSlashTriggerSpan(
                 capturedPrompt,
                 capturedStart,
                 capturedEnd,
                 prepared.text
               );
-              setActiveScope(null);
-              setOpenedViaShortcut(false);
               applyRewrite(nextValue, nextCaret);
             })
             .catch(() => {});
@@ -987,6 +1015,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       enterScope,
       onInsertAgentRoleMention,
       onInsertCommandMention,
+      onInsertPreparedPrompt,
       promptValue,
       t,
       triggerMatch,
@@ -1043,11 +1072,15 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
       setHighlightedIndex((current) => {
         if (current === -1) {
-          return direction === 'next' ? enabledIndices[0]! : enabledIndices[enabledIndices.length - 1]!;
+          return direction === 'next'
+            ? enabledIndices[0]!
+            : enabledIndices[enabledIndices.length - 1]!;
         }
         const pos = enabledIndices.indexOf(current);
         if (pos === -1) {
-          return direction === 'next' ? enabledIndices[0]! : enabledIndices[enabledIndices.length - 1]!;
+          return direction === 'next'
+            ? enabledIndices[0]!
+            : enabledIndices[enabledIndices.length - 1]!;
         }
         const nextPos =
           direction === 'next'
@@ -1065,7 +1098,9 @@ export const DesktopSlashCommandHub = React.forwardRef<
     const sel = promptElement
       ? getComposerSelection(promptElement)
       : { start: currentText.length, end: currentText.length };
-    const isFocused = Boolean(promptElement && promptElement.ownerDocument?.activeElement === promptElement);
+    const isFocused = Boolean(
+      promptElement && promptElement.ownerDocument?.activeElement === promptElement
+    );
     const insertAtStart = isFocused ? sel.start : currentText.length;
     const insertAtEnd = isFocused ? sel.end : currentText.length;
     const before = currentText.slice(0, insertAtStart);
@@ -1180,7 +1215,13 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return true;
       }
 
-      if (event.key === 'Tab' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if (
+        event.key === 'Tab' &&
+        !event.shiftKey &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey
+      ) {
         event.preventDefault();
         if (!highlightedItem || highlightedItem.disabled) return true;
         if (highlightedItem.kind === 'scope') {
@@ -1208,7 +1249,13 @@ export const DesktopSlashCommandHub = React.forwardRef<
           return false;
         }
 
-        if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && highlightedItem.kind === 'role') {
+        if (
+          event.altKey &&
+          !event.metaKey &&
+          !event.ctrlKey &&
+          !event.shiftKey &&
+          highlightedItem.kind === 'role'
+        ) {
           event.preventDefault();
           executeItem(highlightedItem, { altMention: true });
           return true;
@@ -1336,7 +1383,9 @@ export const DesktopSlashCommandHub = React.forwardRef<
       setHasBottomFade(false);
       return;
     }
-    setHasBottomFade(el.scrollHeight > el.clientHeight + 2 && el.scrollTop + el.clientHeight < el.scrollHeight - 2);
+    setHasBottomFade(
+      el.scrollHeight > el.clientHeight + 2 && el.scrollTop + el.clientHeight < el.scrollHeight - 2
+    );
   }, []);
 
   React.useLayoutEffect(() => {
@@ -1353,9 +1402,13 @@ export const DesktopSlashCommandHub = React.forwardRef<
   const portalTarget =
     promptElement?.closest<HTMLElement>('[data-lody-dialog-content]') ?? document.body;
 
-  const openAbove = !frameBox || frameBox.roomAbove >= 140 || frameBox.roomAbove >= frameBox.roomBelow;
+  const openAbove =
+    !frameBox || frameBox.roomAbove >= 140 || frameBox.roomAbove >= frameBox.roomBelow;
   const maxListHeight = frameBox
-    ? Math.max(96, Math.min(MENU_MAX_HEIGHT_PX, (openAbove ? frameBox.roomAbove : frameBox.roomBelow) - 44))
+    ? Math.max(
+        96,
+        Math.min(MENU_MAX_HEIGHT_PX, (openAbove ? frameBox.roomAbove : frameBox.roomBelow) - 44)
+      )
     : MENU_MAX_HEIGHT_PX;
 
   const positionStyle: React.CSSProperties = frameBox
@@ -1383,10 +1436,15 @@ export const DesktopSlashCommandHub = React.forwardRef<
     hoverAgentOption && frameBox
       ? (() => {
           const vw = window.innerWidth;
-          const fitsRight = frameBox.left + frameBox.width + HOVER_CARD_GAP_PX + HOVER_CARD_WIDTH_PX <= vw - VIEWPORT_PADDING_PX;
+          const fitsRight =
+            frameBox.left + frameBox.width + HOVER_CARD_GAP_PX + HOVER_CARD_WIDTH_PX <=
+            vw - VIEWPORT_PADDING_PX;
           const left = fitsRight
             ? frameBox.left + frameBox.width + HOVER_CARD_GAP_PX
-            : Math.max(VIEWPORT_PADDING_PX, frameBox.left - HOVER_CARD_WIDTH_PX - HOVER_CARD_GAP_PX);
+            : Math.max(
+                VIEWPORT_PADDING_PX,
+                frameBox.left - HOVER_CARD_WIDTH_PX - HOVER_CARD_GAP_PX
+              );
           return openAbove
             ? { left: `${left}px`, bottom: `${window.innerHeight - frameBox.top + MENU_GAP_PX}px` }
             : { left: `${left}px`, top: `${frameBox.bottom + MENU_GAP_PX}px` };

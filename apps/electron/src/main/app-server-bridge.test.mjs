@@ -303,6 +303,10 @@ function makeFakeUdsServer(options = {}) {
             sendRpcResponse(parsed.id, { enabled: !parsed.params?.readOnlyOffline })
             continue
           }
+          if (parsed.method === 'agentSubsystem/disable') {
+            sendRpcResponse(parsed.id, { enabled: false, state: 'stopped' })
+            continue
+          }
           if (parsed.method === METHOD_DAEMON_STOP) {
             sendRpcResponse(parsed.id, { stopped: true })
             continue
@@ -314,6 +318,7 @@ function makeFakeUdsServer(options = {}) {
           })
         } else {
           receivedBinary.push(msg)
+          options.onBinary?.(msg, sendRpcResponse)
         }
       }
     })
@@ -1288,4 +1293,84 @@ void test('AppServerBridgeClient withdraws unsent queued RPC when RPC timeout fi
     false
   )
   client.close('test_done')
+})
+
+void test('real UDS app-server-bridge routes correlated doc_local_update binary receipts and errors back to renderer', async (t) => {
+  const server = makeFakeUdsServer({
+    onBinary(frame, sendRpcResponse) {
+      if (frame.kind !== 'doc_local_update') return
+      const corrId = frame.header?.correlationId
+      if (!corrId) return
+      if (frame.header?.streamKey === 'doc-err') {
+        sendRpcResponse(corrId, undefined, { code: -32010, message: 'disk_full' })
+        return
+      }
+      sendRpcResponse(corrId, {
+        workspaceId: frame.header.workspaceId,
+        docId: frame.header.streamKey,
+        appliedBytes: frame.payload.byteLength
+      })
+    }
+  })
+  await server.start()
+  t.after(() => server.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: server.sockPath,
+    uiToken: 'tok-bin-ack',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready', 2000)
+
+  const pair = new MockPortPair()
+  const client = new AppServerBridgeClient()
+  t.after(() => client.close('test_done'))
+  client.attachPort(pair.port1)
+  const readyPromise = new Promise((resolve) => client.onReady(() => resolve()))
+
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 1,
+      scope: { accountId: 'acc-1', accountEpoch: 1, workspaceEpoch: 1, workspaceIds: ['ws-1'] }
+    },
+    [pair.port2]
+  )
+  await readyPromise
+
+  const okReceipt = await client.sendBinaryWithAck(
+    'doc_local_update',
+    new Uint8Array([10, 20, 30, 40]),
+    { workspaceId: 'ws-1', streamKey: 'doc-ok' }
+  )
+  assert.deepEqual(okReceipt, {
+    workspaceId: 'ws-1',
+    docId: 'doc-ok',
+    appliedBytes: 4
+  })
+
+  await assert.rejects(
+    () =>
+      client.sendBinaryWithAck('doc_local_update', new Uint8Array([1, 2]), {
+        workspaceId: 'ws-1',
+        streamKey: 'doc-err'
+      }),
+    /disk_full/
+  )
+
+  await assert.rejects(
+    () =>
+      client.sendBinaryWithAck('doc_local_update', new Uint8Array([1]), {
+        workspaceId: 'ws-forbidden',
+        streamKey: 'doc-ok'
+      }),
+    /forbids workspace/i
+  )
 })

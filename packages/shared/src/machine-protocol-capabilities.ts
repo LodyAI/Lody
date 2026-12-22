@@ -171,6 +171,8 @@ export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
 export const SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION = 3;
 /** Host settings carry optional `locale` (nullable in updates to clear to system locale); older daemons reject it. */
 export const SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION = 4;
+/** Get/update carry the `tools` execution policy (read/search/edit); older daemons reject the field and `includeTools`. */
+export const SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION = 5;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
 /** `sorbet/plugins-{scan,config-get,config-update,entry-configure}` over Local Machine RPC. */

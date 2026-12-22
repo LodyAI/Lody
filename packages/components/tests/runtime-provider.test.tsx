@@ -584,8 +584,21 @@ describe('RuntimeProvider warm workspace preparation', () => {
       await act(async () => {
         latestList.resolve([view(1)]);
       });
-      expect(container.textContent).toContain('ready read a1.ts');
       const current = () => provider!;
+      // Access can be ready while the root directory query is still in flight.
+      async function expectRootPage(path: string) {
+        const loaded = Promise.withResolvers<void>();
+        const unsubscribe = current().subscribeFiles!((files) => {
+          if (files.length > 0) loaded.resolve();
+        });
+        try {
+          await act(async () => loaded.promise);
+          expect(container.textContent).toContain(`ready read ${path}`);
+        } finally {
+          unsubscribe();
+        }
+      }
+      await expectRootPage('a1.ts');
       const first = current();
       expect(first.getDirectoryPagingState?.('.')).toMatchObject({ hasMore: true });
       await act(async () => {
@@ -615,7 +628,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
       });
       finishRead.resolve();
       expect(await obsolete).toMatchObject({ status: 'unavailable' });
-      expect(container.textContent).toContain('ready read a2.ts');
+      await expectRootPage('a2.ts');
       expect(container.textContent).not.toContain('z.txt');
       expect(await first.listFiles()).toEqual([]);
       expect(await first.openFile('z.txt')).toMatchObject({
@@ -632,7 +645,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
         rows = Promise.resolve([view(2)]);
         changed();
       });
-      expect(container.textContent).toContain('ready read a2.ts');
+      await expectRootPage('a2.ts');
       await act(async () => {
         rows = Promise.resolve([]);
         changed();
@@ -643,7 +656,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
         rows = Promise.resolve([view(3)]);
         changed();
       });
-      expect(container.textContent).toContain('ready read a3.ts');
+      await expectRootPage('a3.ts');
       for (const revoked of [
         { ...view(3), canManage: false },
         { ...view(3), codeCollabV3StreamsContext: undefined },
@@ -659,14 +672,14 @@ describe('RuntimeProvider warm workspace preparation', () => {
           rows = Promise.resolve([view(3)]);
           changed();
         });
-        expect(container.textContent).toContain('ready read a3.ts');
+        await expectRootPage('a3.ts');
       }
       await act(async () => {
         environment.session.set({ status: 'loading' });
       });
       expect(provider).toBeNull();
       await resume();
-      expect(container.textContent).toContain('ready read a3.ts');
+      await expectRootPage('a3.ts');
     } finally {
       finishRead.resolve();
       start.mockRestore();

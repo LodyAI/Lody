@@ -1491,8 +1491,8 @@ export async function saveV3Text(input: {
   const target = resolveV3FileTarget(input.filePath, input.mounts);
   const saveId = input.saveId ?? generateCodeCollabV3SaveId();
   const startEpoch = input.client.getContextEpoch();
-  const streamsContextChanged = () =>
-    input.client.getPlane() === 'streams' &&
+  const remoteContextChanged = () =>
+    input.client.getPlane() !== 'local' &&
     (input.client.getContextEpoch() !== startEpoch || !input.client.hasFeature('save'));
   const rawBytesBuffer = encodeV3TextBytes(input.text, input.format);
   const rawBytes = rawBytesBuffer.byteLength;
@@ -1500,7 +1500,7 @@ export async function saveV3Text(input: {
     return { status: 'error', code: 'too_large', saveId };
   }
   const newDigest = await sha256V3Digest(rawBytesBuffer);
-  if (streamsContextChanged()) return { status: 'error', code: 'context_mismatch', saveId };
+  if (remoteContextChanged()) return { status: 'error', code: 'context_mismatch', saveId };
   const envelopeOverhead =
     input.outerEnvelopeOverheadBytes ?? CODE_COLLAB_V3_DEFAULT_OUTER_ENVELOPE_OVERHEAD_BYTES;
   const maxPayloadBytes = CODE_COLLAB_V3_MAX_MESSAGE_BYTES - envelopeOverhead;
@@ -1554,7 +1554,7 @@ export async function saveV3Text(input: {
         const start = blockIndex * blockBytes;
         const slice = rawBytesBuffer.subarray(start, Math.min(rawBytes, start + blockBytes));
         const blockDigest = await sha256V3Digest(slice);
-        if (streamsContextChanged()) {
+        if (remoteContextChanged()) {
           needsReconcile = true;
           return;
         }
@@ -1709,10 +1709,10 @@ export async function saveV3Text(input: {
         ) {
           continue;
         }
-        // A Streams timeout can surface as an authenticated busy/unavailable reply
+        // A remote timeout can surface as an authenticated busy/unavailable reply
         // or a transport error. Neither proves that a lost commit did not land.
         if (
-          input.client.getPlane() === 'streams' &&
+          input.client.getPlane() !== 'local' &&
           (statusRes.code === 'busy' ||
             statusRes.code === 'unavailable' ||
             statusRes.code === 'context_mismatch')
@@ -1725,7 +1725,7 @@ export async function saveV3Text(input: {
         continue;
       }
       if (statusRes.status === 'uploading') {
-        if (!allowResumeUpload || streamsContextChanged()) {
+        if (!allowResumeUpload || remoteContextChanged()) {
           return { status: 'unknown', saveId };
         }
         if (
@@ -1874,7 +1874,7 @@ export async function saveV3Text(input: {
     return await reconcile(true);
   }
 
-  if (streamsContextChanged()) return { status: 'unknown', saveId };
+  if (remoteContextChanged()) return { status: 'unknown', saveId };
   activeUploadId = beginRes.uploadId;
   activeBlockBytes = beginRes.blockBytes;
   const uploadEpoch = input.client.getContextEpoch();

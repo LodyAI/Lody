@@ -2057,6 +2057,7 @@ mod tests {
                             pushed_frames: 0,
                             pulled_frames: 0,
                             blocked_rooms: 0,
+                            receiving_held: false,
                         }
                     }
                     ClientRequest::FlockScan { .. } => RpcResult::FlockEntries {
@@ -2081,6 +2082,7 @@ mod tests {
                     _ => RpcResult::Ack {
                         tx_id: TxId(0),
                         room_tx_id: TxId(0),
+                        receiving_held: false,
                     },
                 };
                 let msg = ServerMessage::Ok {
@@ -2403,14 +2405,14 @@ mod tests {
                                         } else {
                                             apply_ops(&mut st.meta, &ops);
                                             st.meta_tx = TxId(st.meta_tx.0 + 1);
-                                            ServerMessage::Ok { req_id: env.req_id, data: RpcResult::Ack { tx_id: st.meta_tx, room_tx_id: st.meta_tx } }
+                                            ServerMessage::Ok { req_id: env.req_id, data: RpcResult::Ack { tx_id: st.meta_tx, room_tx_id: st.meta_tx, receiving_held: false } }
                                         }
                                     } else {
                                         apply_ops(&mut st.ws, &ops);
-                                        ServerMessage::Ok { req_id: env.req_id, data: RpcResult::Ack { tx_id: TxId(3), room_tx_id: TxId(3) } }
+                                        ServerMessage::Ok { req_id: env.req_id, data: RpcResult::Ack { tx_id: TxId(3), room_tx_id: TxId(3), receiving_held: false } }
                                     }
                                 }
-                                _ => ServerMessage::Ok { req_id: env.req_id, data: RpcResult::Ack { tx_id: TxId(1), room_tx_id: TxId(1) } },
+                                _ => ServerMessage::Ok { req_id: env.req_id, data: RpcResult::Ack { tx_id: TxId(1), room_tx_id: TxId(1), receiving_held: false } },
                             };
                             for m in std::iter::once(msg).chain(extras) {
                                 if let Ok(f) = encode_length_prefixed(&m) { drop(writer.write_all(&f).await); }

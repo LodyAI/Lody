@@ -1,9 +1,5 @@
 import { buildPinnedSectionLayout, type PinSection, sortByManualOrder } from '../pinned-sections';
-import {
-  buildOpenedBySessionTree,
-  getPinnedSessionTreeIds,
-  type OpenedBySessionTreeNode,
-} from './opened-by-tree';
+import { buildOpenedBySessionTree, type OpenedBySessionTreeNode } from './opened-by-tree';
 import {
   statusViewIdle,
   statusViewWokenAt,
@@ -60,7 +56,7 @@ export type StatusViewLayoutInput = {
   /** May create, rename, reorder and delete pin sections. */
   canManageSections: boolean;
   /**
-   * Pinned rows the scope hid, by the `pinSectionId` of their pinned root
+   * Pinned rows the scope hid, by their own `pinSectionId`
    * (`""` for the default section). Unknown sections count under the default.
    */
   scopeHiddenCounts?: Record<string, number>;
@@ -126,41 +122,23 @@ const TREE_ACCESSORS = {
   getOpenedBySessionId: (session: StatusViewSession) => session.openedById,
 } as const;
 
-/** Ids in the Pinned area: pinned rows plus the visible rows they opened. */
-export function statusViewPinnedIds(sessions: readonly StatusViewSession[]): Set<string> {
-  return getPinnedSessionTreeIds(sessions, {
-    ...TREE_ACCESSORS,
-    isPinned: (session) => session.isPinned,
-  });
-}
-
-/** The pinned row an opened row is carried by, however many openers up. */
-function pinnedOwner(
-  session: StatusViewSession,
-  byId: ReadonlyMap<string, StatusViewSession>
-): StatusViewSession | undefined {
-  const seen = new Set<string>();
-  let cursor: StatusViewSession | undefined = session;
-  while (cursor && !cursor.isPinned && !seen.has(cursor.id)) {
-    seen.add(cursor.id);
-    cursor = cursor.openedById ? byId.get(cursor.openedById) : undefined;
-  }
-  return cursor?.isPinned ? cursor : undefined;
-}
-
-/** Where a row in the Pinned area sits: an opened row follows its pinned opener. */
-export function statusViewPinPlacement(
-  session: StatusViewSession,
-  byId: ReadonlyMap<string, StatusViewSession>,
-  nowMs: number
-) {
-  const owner = pinnedOwner(session, byId);
-  return {
-    id: session.id,
-    pinSectionId: owner?.isPinned ? owner.pinSectionId : null,
-    orderKey: owner?.isPinned ? owner.orderKey : null,
-    recency: rowActivity(session, nowMs),
-  };
+// A named section shares the legacy wire format with Pin. Only an explicit
+// placement belongs here. A deleted section releases its rows into Focus.
+export function statusViewPinnedIds(
+  sessions: readonly StatusViewSession[],
+  catalog?: Pick<StatusViewLayoutInput, 'sections' | 'sectionsLoaded' | 'nowMs'>
+): Set<string> {
+  const known = catalog?.sectionsLoaded ? new Set(catalog.sections.map((s) => s.id)) : null;
+  return new Set(
+    sessions
+      .filter(
+        (session) =>
+          session.isPinned &&
+          (!known || !session.pinSectionId || known.has(session.pinSectionId)) &&
+          (!catalog || statusViewTier(tierInput(session, catalog.nowMs), catalog.nowMs) === 'focus')
+      )
+      .map((session) => session.id)
+  );
 }
 
 /** Focus: expired snoozes first (latest wake-up first), then manual order. */
@@ -258,14 +236,18 @@ export function buildStatusViewTiers(
 
 export function buildStatusViewLayout(input: StatusViewLayoutInput): StatusViewLayout {
   const { nowMs } = input;
-  const byId = new Map(input.sessions.map((session) => [session.id, session]));
-  const pinnedIds = statusViewPinnedIds(input.sessions);
+  const pinnedIds = statusViewPinnedIds(input.sessions, input);
   const pinnedSessions = input.sessions.filter((session) => pinnedIds.has(session.id));
 
   const sectionLayout = buildPinnedSectionLayout(
     pinnedSessions,
     input.sections,
-    (session) => statusViewPinPlacement(session, byId, nowMs),
+    (session) => ({
+      id: session.id,
+      pinSectionId: session.pinSectionId,
+      orderKey: session.orderKey,
+      recency: rowActivity(session, nowMs),
+    }),
     { sectionsLoaded: input.sectionsLoaded }
   );
 
@@ -274,8 +256,8 @@ export function buildStatusViewLayout(input: StatusViewLayoutInput): StatusViewL
   if (input.sectionsLoaded) {
     for (const [key, count] of Object.entries(input.scopeHiddenCounts ?? {})) {
       if (!Number.isFinite(count) || count <= 0) continue;
-      const sectionId =
-        key !== STATUS_VIEW_DEFAULT_SECTION_COUNT_KEY && knownSectionIds.has(key) ? key : null;
+      if (key !== STATUS_VIEW_DEFAULT_SECTION_COUNT_KEY && !knownSectionIds.has(key)) continue;
+      const sectionId = key || null;
       hidden.set(sectionId, (hidden.get(sectionId) ?? 0) + count);
     }
   }

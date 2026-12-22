@@ -920,6 +920,51 @@ impl MemberDerivationQuota {
         }
     }
 
+    /// Resolves and verifies a caller-supplied `rootTurnId` through [`ContinuationProvenancePort`].
+    ///
+    /// Returns `Forbidden` if the turn cannot be resolved to a verified human execution root
+    /// matching `workspace_id`, `genesis`, `requester`, and `local_machine_id`.
+    pub fn resolve_verified_root(
+        &self,
+        workspace_id: &WorkspaceId,
+        genesis: [u8; 32],
+        requester: &UserId,
+        session_id: &str,
+        turn_id: &str,
+        local_project_id: Option<&str>,
+    ) -> PortResult<HumanExecutionRoot> {
+        let source = ContinuationSourceTurn {
+            session_id: session_id.to_string(),
+            turn_id: turn_id.to_string(),
+        };
+        let Some(root) = self.provenance.resolve_human_root(workspace_id, &source)? else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_unverified: caller-supplied rootTurnId is not a verified human execution root",
+            ));
+        };
+        if root.workspace_id != *workspace_id
+            || root.genesis != genesis
+            || root.requester != *requester
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_mismatch: resolved human execution root does not match requester or workspace",
+            ));
+        }
+        self.validate_root_target(&root, &self.local_machine_id)?;
+        if !self
+            .provenance
+            .authorize_local_project(&root, local_project_id)?
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_project_denied: resolved root does not authorize the local project",
+            ));
+        }
+        Ok(root)
+    }
+
     /// Reserves one same-machine derived input; Owners remain unbounded.
     pub fn reserve(
         &self,

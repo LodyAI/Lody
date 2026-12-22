@@ -4,6 +4,7 @@ import { GITHUB_REPO_URL } from '@site/lib/github';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 
 import { GithubMark } from './github-mark';
+import { cookiePreferencesLabel } from './cookie-consent-banner';
 import { X_HANDLE, X_HREF, XIcon } from './x-mark';
 
 const DISCORD_HREF = 'https://discord.gg/E8mZtMu38s';
@@ -121,6 +122,9 @@ export function SiteFooter({
             <SiteAnchor href={localizeSitePath('/terms', locale)}>{t.terms}</SiteAnchor>
             <SiteAnchor href={localizeSitePath('/privacy', locale)}>{t.privacy}</SiteAnchor>
           </span>
+          <SiteAnchor href={localizeSitePath('/privacy', locale) + '#cookie-preferences'}>
+            {cookiePreferencesLabel(locale)}
+          </SiteAnchor>
         </span>
         <span className="site-footer__community">
           <SiteAnchor

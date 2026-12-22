@@ -5,7 +5,11 @@ import { getLodyCLIVersion } from '@/utils';
 import { syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
 import { clearCliAnalyticsBuffer } from '@/lib/analytics/posthog';
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas';
-import { StreamsClient } from '@loro-dev/streams-client';
+import {
+  StreamsClient,
+  configureLodyStreamsRoutes,
+  releaseLodyStreamsRoutes,
+} from '@loro-dev/streams-client';
 import {
   CloudE2eeMemberRemoved,
   CloudE2eeDeviceRevoked,
@@ -432,6 +436,7 @@ export function createCloudE2eePort(
     bucketId: z.string().min(1),
     gatewayBaseUrl: z.string().url(),
     shardHostSuffix: z.string().min(1).max(253).optional(),
+    routeCandidates: z.array(z.string().max(32)).max(8).optional(),
     expiresIn: z.number().int().positive().max(900),
     expiresAt: z.number().int().positive(),
   });
@@ -552,26 +557,37 @@ export function createCloudE2eePort(
         signal
       );
       const streamId = getLoroStreamIdForDocId(input.workspaceId as WorkspaceId, input.docId);
-      const streams = new StreamsClient({
-        url: `${getLoroStreamsBaseUrl(token.gatewayBaseUrl)}/ds/${encodeURIComponent(token.bucketId)}/${encodeURIComponent(streamId)}`,
-        fetch: createStreamsAttribution(cliStreamsHost, {
-          target: token.gatewayBaseUrl,
-          fetch: fetchImpl,
-        }).fetch as typeof fetch,
-        auth: token.token,
-      });
-      const result = await streams.readBackwardMessages({
-        before: input.before,
-        pageBytes: 256 * 1024,
-        maxMessageBytes: 64 * 1024 * 1024,
-        signal,
-      });
-      if (!result.ok) throw result.result;
-      return {
-        messages: result.result.messages,
-        before: result.result.startOffset,
-        atStart: result.result.atRetainedStart,
-      };
+      // This read holds its own grant: the process-wide route selector must not
+      // route it beyond what this grant offers.
+      const routeOwner = {};
+      configureLodyStreamsRoutes(
+        { ...token, expiresAtMs: Date.now() + token.expiresIn * 1000 },
+        routeOwner
+      );
+      try {
+        const streams = new StreamsClient({
+          url: `${getLoroStreamsBaseUrl(token.gatewayBaseUrl)}/ds/${encodeURIComponent(token.bucketId)}/${encodeURIComponent(streamId)}`,
+          fetch: createStreamsAttribution(cliStreamsHost, {
+            target: token.gatewayBaseUrl,
+            fetch: fetchImpl,
+          }).fetch as typeof fetch,
+          auth: token.token,
+        });
+        const result = await streams.readBackwardMessages({
+          before: input.before,
+          pageBytes: 256 * 1024,
+          maxMessageBytes: 64 * 1024 * 1024,
+          signal,
+        });
+        if (!result.ok) throw result.result;
+        return {
+          messages: result.result.messages,
+          before: result.result.startOffset,
+          atStart: result.result.atRetainedStart,
+        };
+      } finally {
+        releaseLodyStreamsRoutes(routeOwner);
+      }
     },
     getHistory: async (input, signal) => {
       let status: number | undefined;
@@ -1455,6 +1471,46 @@ export function createCloudRemoteMachinePairingClaim(options: {
       throw Object.assign(new Error(code), { status: response.status });
     }
     return response.json();
+  };
+}
+
+/**
+ * Best-effort pre-claim lookup of workspace name and account email for terminal display.
+ * Returns `null` on any transport, HTTP, or schema failure so older relays never block pairing.
+ */
+export function createCloudRemoteMachinePairingDescribe(options: {
+  ingressUrl: string;
+  logger: Logger;
+}) {
+  if (getCliPlatformKind() !== 'cloud') throw new Error('e2ee_unavailable');
+  const endpoint = new URL('/api/e2ee/machine-pairing/describe', options.ingressUrl);
+  const transport = getCliHttpFetch({ logger: options.logger });
+  return async (
+    body: string,
+    signal: AbortSignal
+  ): Promise<{
+    pairingSessionId: string;
+    accountEmail: string | null;
+    workspaceName: string | null;
+  } | null> => {
+    try {
+      const response = await transport(endpoint, {
+        method: 'POST',
+        redirect: 'error',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+      });
+      if (!response.ok) return null;
+      const parsed = await response.json().catch(() => null);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const { RemoteMachineDescribeResponseSchema } =
+        await import('@lody/shared/e2ee-remote-pairing');
+      const checked = RemoteMachineDescribeResponseSchema.safeParse(parsed);
+      return checked.success ? checked.data : null;
+    } catch {
+      return null;
+    }
   };
 }
 

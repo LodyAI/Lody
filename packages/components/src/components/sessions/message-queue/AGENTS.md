@@ -59,7 +59,8 @@ held save renews it from the runtime until it lands. A vanished row turns the ed
 into a draft. Untouched saves cancel and preserve any external author; real changes clear `author` so the editor becomes the author and
 keep a frozen Role revision when the run config is unchanged. Local writes never
 wait for remote synchronization. One row is edited at a time, and the edited row
-offers no drag, steer, move or delete.
+offers no drag, steer, move or delete. The composer confirms deletion by row id,
+keeps the lock through removal and restores the previous draft on success.
 [Decision](../../../../../../.agents/notes/implemented/feature/2026-11-27-queued-message-composer-edit.md).
 
 Details show the full message and frozen run config. External-origin rows show their source tag and details origin without a human sender avatar. Avatars appear only when

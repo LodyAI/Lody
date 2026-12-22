@@ -22,8 +22,9 @@ import type {
   SessionMeta,
   SessionStatus,
 } from '@lody/shared';
-import { resolveProjectRepoLabel, resolveSessionHistoryBackendKind } from '@lody/shared';
+import { resolveSessionHistoryBackendKind } from '@lody/shared';
 import type { SessionListRow, SessionListRowOwner } from '@/components/session-list';
+import { resolveSessionRepoIdentity } from '@/lib/session-repo';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
 import {
   buildSidebarParentLookup,
@@ -292,7 +293,7 @@ function resolveSessionReadWatermark(session: SessionMeta, nowMs: number): numbe
 
 /**
  * Builds per-row read-receipt chains for "Mark all as read" across every
- * sidebar organize mode (Chats, GitHub Worktrees, Project groups, Local
+ * sidebar organize mode (Chats, Repositories, Project groups, Local
  * Projects, Pinned, Updated, and Status).
  *
  * Each returned chain belongs to one unread sidebar row, ordering any unread
@@ -405,7 +406,7 @@ export function mapSessionMetaToSessionListRow(
   // Align with the info bar (`getSessionGitHubState`): the repository identity
   // lives on `session.project` for current writes (GitHub, GitLab, or local
   // linked remote); legacy top-level `repoFullName` is only a fallback.
-  const repoFullNameRaw = resolveProjectRepoLabel(session.project, session.repoFullName) ?? '';
+  const repoIdentity = resolveSessionRepoIdentity(session.project, session.repoFullName);
   const branchName = normalizeString(session.branchName);
   const latestMessageAt =
     typeof session.lastMessageAt === 'number'
@@ -439,7 +440,8 @@ export function mapSessionMetaToSessionListRow(
     openedByRowSessionId: resolveSidebarLogicalParentRowId(session, parentLookup),
     machineId: session.machineId,
     historyBackend: resolveSessionHistoryBackendKind(session),
-    repoFullName: repoFullNameRaw ? repoFullNameRaw : null,
+    repoFullName: repoIdentity?.fullName ?? null,
+    repoProvider: repoIdentity?.provider ?? null,
     branchName,
     prUrl: prInfo.url,
     prNumber: prInfo.number,
@@ -598,6 +600,42 @@ export function buildSessionListRows(
     .map((session) => mapAndAggregate(session, getOwner(session.userId)));
 }
 
+/**
+ * Splits Workspace-mode repository rows between machine groups and the
+ * cross-machine Repositories section. A row goes where the top of its opener
+ * tree runs, so one tree is never split across groups. Order is preserved.
+ */
+export function partitionRepoSessionsByMachine(
+  rows: readonly SessionListRow[],
+  machineHasGroup: (machineId: MachineId) => boolean
+): { byMachine: Map<MachineId, SessionListRow[]>; rest: SessionListRow[] } {
+  const byId = new Map(rows.map((row) => [row.sessionId, row]));
+  const treeTop = (row: SessionListRow): SessionListRow => {
+    const seen = new Set([row.sessionId]);
+    let top = row;
+    for (;;) {
+      const parentId = resolveSidebarRowParentId(top);
+      const parent = parentId ? byId.get(parentId) : undefined;
+      if (!parent || seen.has(parent.sessionId)) return top;
+      seen.add(parent.sessionId);
+      top = parent;
+    }
+  };
+  const byMachine = new Map<MachineId, SessionListRow[]>();
+  const rest: SessionListRow[] = [];
+  for (const row of rows) {
+    const machineId = treeTop(row).machineId;
+    if (!machineId || !machineHasGroup(machineId)) {
+      rest.push(row);
+      continue;
+    }
+    const list = byMachine.get(machineId);
+    if (list) list.push(row);
+    else byMachine.set(machineId, [row]);
+  }
+  return { byMachine, rest };
+}
+
 /** The unpinned rows each Workspace-mode sidebar group renders. */
 export type WorkspaceSidebarGroups = {
   chatSessions: SessionListRow[];
@@ -631,13 +669,17 @@ export function placeWorkspaceSessionsWithOpeners(
 ): WorkspaceSidebarGroups {
   const groupBySessionId = new Map<string, string>();
   const openerRowBySessionId = new Map<string, string | null>();
-  const taskGroupFields = new Map<string, Pick<SessionListRow, 'repoFullName' | 'projectGroup'>>();
+  const taskGroupFields = new Map<
+    string,
+    Pick<SessionListRow, 'repoFullName' | 'repoProvider' | 'projectGroup'>
+  >();
   const addTask = (task: SessionListRow, groupKey: string) => {
     groupBySessionId.set(task.sessionId, groupKey);
     openerRowBySessionId.set(task.sessionId, resolveSidebarRowParentId(task));
     if (!taskGroupFields.has(groupKey)) {
       taskGroupFields.set(groupKey, {
         repoFullName: task.repoFullName ?? null,
+        repoProvider: task.repoProvider ?? null,
         projectGroup: task.projectGroup ?? null,
       });
     }

@@ -214,11 +214,11 @@ export function BugReportDialog({
                 {state.withLogs
                   ? t(
                       'bugReport.successDescription',
-                      'The machine logs and your description were uploaded. Share this bug report ID with the Lody team:'
+                      'The machine logs and your description were uploaded. You can track its status in Settings → Feedback, or share this ID with the Lody team:'
                     )
                   : t(
                       'bugReport.successDescriptionNoLogs',
-                      'Your description was uploaded. Share this bug report ID with the Lody team:'
+                      'Your description was uploaded. You can track its status in Settings → Feedback, or share this ID with the Lody team:'
                     )}
               </Dialog.Description>
             </Dialog.Header>

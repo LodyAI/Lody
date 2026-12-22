@@ -281,7 +281,7 @@ export interface ChatLandingViewProps {
   /** Inline composer status, used for validation and local context errors. */
   composerStatusMessage?: ReactNode;
   composerStatusTone?: 'error' | 'warning' | 'info';
-  /** Context switch (Local Projects / GitHub Worktrees) shown below the title */
+  /** Context switch (Local Projects / GitHub repositories) shown below the title */
   contextSwitch?: ReactNode;
   /** Shown under the desktop greeting; the mobile landing ignores it. */
   ambient?: ReactNode;

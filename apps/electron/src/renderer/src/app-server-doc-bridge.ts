@@ -2,7 +2,6 @@ import {
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
   METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-  METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE,
   METHOD_DOC_BRIDGE_CLOSE,
   METHOD_DOC_BRIDGE_OPEN,
   METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES
@@ -33,12 +32,70 @@ export interface RendererExternalDocBridgePort {
   commit(docId: string, updates: readonly Uint8Array[]): Promise<void>
 }
 
-export interface AppServerClientCommand {
-  readonly domain: string
-  readonly action: string
-  readonly workspaceId?: string
-  readonly [key: string]: unknown
-}
+export type AppServerClientCommand =
+  | { readonly domain: 'auth'; readonly action: string; readonly payload?: unknown }
+  | {
+      readonly domain: 'workspace'
+      readonly action: string
+      readonly workspace_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'session'
+      readonly action: string
+      readonly workspace_id: string
+      readonly session_id?: string
+      readonly turn_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'history'
+      readonly action: string
+      readonly workspace_id: string
+      readonly session_id: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'project'
+      readonly action: string
+      readonly workspace_id: string
+      readonly local_project_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'schedule'
+      readonly action: string
+      readonly workspace_id: string
+      readonly schedule_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'automation'
+      readonly action: string
+      readonly workspace_id: string
+      readonly automation_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'machine'
+      readonly action: string
+      readonly workspace_id?: string
+      readonly machine_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'e2ee'
+      readonly action: string
+      readonly workspace_id: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'extended'
+      readonly namespace: string
+      readonly action: string
+      readonly schema_version: number
+      readonly payload: unknown
+    }
 
 export interface AppServerCutoverRoutingState {
   readonly enabled: boolean
@@ -65,7 +122,7 @@ export interface AppServerDocBridgeAdapterOptions {
       onUpdate: (update: Uint8Array) => void
     ) => Promise<RendererDocOpenResult>
     applyLocalUpdate?: (
-      params: { workspaceId?: string; docId: string },
+      params: { workspaceId: string; docId: string },
       updates: readonly Uint8Array[]
     ) => Promise<void>
     requestRpc?: <TResult = unknown>(method: string, params?: unknown) => Promise<TResult>
@@ -165,35 +222,35 @@ export class AppServerDocBridgeAdapter {
   }
 
   async applyLocalUpdate(
-    params: { workspaceId?: string; docId: string },
+    params: { workspaceId: string; docId: string },
     updates: Uint8Array | readonly Uint8Array[]
   ): Promise<void> {
+    const workspaceId = typeof params?.workspaceId === 'string' ? params.workspaceId.trim() : ''
+    if (workspaceId.length === 0) {
+      throw new Error('doc_bridge_missing_workspace_id')
+    }
+    const docId = typeof params?.docId === 'string' ? params.docId.trim() : ''
+    if (docId.length === 0) {
+      throw new Error('doc_bridge_missing_doc_id')
+    }
     const list = updates instanceof Uint8Array ? [updates] : updates
     if (!this.isBridgeActive) {
       if (this.fallback?.applyLocalUpdate) {
-        await this.fallback.applyLocalUpdate(params, list)
+        await this.fallback.applyLocalUpdate({ workspaceId, docId }, list)
         return
       }
       throw new Error('app_server_doc_bridge_inactive')
     }
 
-    let totalBytes = 0
     for (const update of list) {
       const view = toUint8ArrayView(update)
-      totalBytes += view.byteLength
-      this.client.sendBinary('doc_local_update', view, {
-        streamKey: params.docId,
-        ...(params.workspaceId ? { workspaceId: params.workspaceId } : {})
+      const receipt = await this.client.sendBinaryWithAck<unknown>('doc_local_update', view, {
+        streamKey: docId,
+        workspaceId
       })
-    }
-
-    const receipt = await this.client.request<unknown>(METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, {
-      docId: params.docId,
-      ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
-      updateCount: list.length,
-      byteLength: totalBytes
-    })
-    if (receipt && typeof receipt === 'object' && !Array.isArray(receipt)) {
+      if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+        throw new Error('doc_bridge_missing_receipt')
+      }
       const record = receipt as Record<string, unknown>
       if (record.ok === false || record.committed === false) {
         const reason =
@@ -204,14 +261,26 @@ export class AppServerDocBridgeAdapter {
               : 'doc_bridge_commit_rejected'
         throw new Error(reason)
       }
-      if (typeof record.updateCount === 'number' && record.updateCount !== list.length) {
+      if (typeof record.appliedBytes !== 'number') {
+        throw new Error('doc_bridge_missing_receipt')
+      }
+      if (record.appliedBytes !== view.byteLength) {
         throw new Error(
-          `doc_bridge_commit_count_mismatch: expected ${list.length}, got ${record.updateCount}`
+          `doc_bridge_commit_bytes_mismatch: expected ${view.byteLength}, got ${record.appliedBytes}`
         )
       }
-      if (typeof record.byteLength === 'number' && record.byteLength !== totalBytes) {
+      if (typeof record.docId !== 'string' || record.docId.length === 0) {
+        throw new Error('doc_bridge_missing_receipt')
+      }
+      if (record.docId !== docId) {
+        throw new Error(`doc_bridge_commit_doc_mismatch: expected ${docId}, got ${record.docId}`)
+      }
+      if (typeof record.workspaceId !== 'string' || record.workspaceId.length === 0) {
+        throw new Error('doc_bridge_missing_receipt')
+      }
+      if (record.workspaceId !== workspaceId) {
         throw new Error(
-          `doc_bridge_commit_bytes_mismatch: expected ${totalBytes}, got ${record.byteLength}`
+          `doc_bridge_commit_workspace_mismatch: expected ${workspaceId}, got ${record.workspaceId}`
         )
       }
     }
@@ -302,6 +371,7 @@ const TODAY_BRIDGE_METHODS = new Set([
   'ownsTodayPages',
   'openDoc',
   'commitDoc',
+  'legacyDocState',
   'needsLegacyDoc',
   'importLegacyDoc',
   'syncShortcutRoom'
@@ -334,19 +404,94 @@ export function resolveCutoverModuleForIpcChannel(channel: string): AppServerCut
   return null
 }
 
+function extractWorkspaceIdArg(arg: unknown): string | undefined {
+  if (typeof arg === 'string') {
+    const trimmed = arg.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  if (arg && typeof arg === 'object' && !Array.isArray(arg)) {
+    const record = arg as Record<string, unknown>
+    const raw = record.workspaceId ?? record.workspace_id
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim()
+      return trimmed.length > 0 ? trimmed : undefined
+    }
+  }
+  return undefined
+}
+
 /**
- * Module-gated Renderer router: sends enabled Step 1–3 channels over the
- * Mojo `MessagePort` (`AppServerBridgeClient`) when `app-server` mode is active,
- * and falls back transparently to existing Main IPC otherwise.
+ * Module-gated Renderer router: sends enabled Step 1–3 channels that have a
+ * compatible `lody-app-server` wire handler over the Mojo `MessagePort`
+ * (`AppServerBridgeClient`), and keeps channels lacking a Rust handler on
+ * Electron Main IPC fallback so unknown `ClientCommandDto` domains or missing
+ * required fields are never emitted.
  */
 export function createAppServerIpcRouter(options: {
   readonly docBridge: AppServerDocBridgeAdapter
   readonly fallbackIpc: RendererIpcFallback
   readonly getCutoverState: () => AppServerCutoverRoutingState
 }): RendererIpcFallback {
-  const mainWorkspaces = new Set<string>()
+  const workspaceDocOwners = new Map<string, 'main' | 'app-server'>()
+  const mainLegacyDocs = new Set<string>()
+  const openDocBackends = new Map<
+    string,
+    { backend: 'main' | 'app-server'; observations: Set<string>; anonCount: number }
+  >()
+  const observationDocs = new Map<string, string>()
   const activeDocSessions = new Map<string, () => Promise<void>>()
   const docChannelListeners = new Set<(payload: unknown) => void>()
+
+  const docOwnerKey = (workspaceId: string, docId: string): string => `${workspaceId}\0${docId}`
+
+  const resolveDocBackend = (workspaceId: string, docId: string): 'main' | 'app-server' => {
+    const key = docOwnerKey(workspaceId, docId)
+    const active = openDocBackends.get(key)
+    if (active) return active.backend
+    const owner = workspaceDocOwners.get(workspaceId)
+    if (owner !== 'app-server' || mainLegacyDocs.has(key)) {
+      if (owner === undefined) workspaceDocOwners.set(workspaceId, 'main')
+      return 'main'
+    }
+    return 'app-server'
+  }
+
+  const trackOpenDoc = (
+    key: string,
+    backend: 'main' | 'app-server',
+    observationId?: string
+  ): void => {
+    let entry = openDocBackends.get(key)
+    if (!entry) {
+      entry = { backend, observations: new Set(), anonCount: 0 }
+      openDocBackends.set(key, entry)
+    }
+    if (observationId) {
+      entry.observations.add(observationId)
+      observationDocs.set(observationId, key)
+    } else {
+      entry.anonCount += 1
+    }
+  }
+
+  const untrackOpenDoc = (key: string, observationId?: string): void => {
+    const entry = openDocBackends.get(key)
+    if (!entry) return
+    if (observationId) {
+      entry.observations.delete(observationId)
+      observationDocs.delete(observationId)
+    } else if (entry.anonCount > 0) {
+      entry.anonCount -= 1
+    }
+    if (entry.observations.size === 0 && entry.anonCount === 0) {
+      openDocBackends.delete(key)
+    }
+  }
+
+  const untrackObservation = (observationId: string): void => {
+    const key = observationDocs.get(observationId)
+    if (key) untrackOpenDoc(key, observationId)
+  }
 
   const emitDocChannelEvent = (payload: unknown): void => {
     for (const listener of [...docChannelListeners]) {
@@ -356,12 +501,9 @@ export function createAppServerIpcRouter(options: {
 
   return {
     get nativeWorkspaceMeta(): boolean {
-      const cutover = options.getCutoverState()
-      const bridgeHandlesMetaOrToday =
-        cutover.enabled &&
-        options.docBridge.isBridgeActive &&
-        (cutover.modules.workspaceMeta || cutover.modules.todayBridge)
-      return Boolean(bridgeHandlesMetaOrToday || options.fallbackIpc.nativeWorkspaceMeta)
+      // Metadata, Flock, Roost, and Today helpers still rely on Electron Main's
+      // native IPC. Report unavailable unless Main exposes native workspace meta.
+      return Boolean(options.fallbackIpc.nativeWorkspaceMeta)
     },
     async invoke(channel: string, ...args: unknown[]): Promise<unknown> {
       const cutover = options.getCutoverState()
@@ -370,49 +512,93 @@ export function createAppServerIpcRouter(options: {
         return await options.fallbackIpc.invoke(channel, ...args)
       }
 
-      // A UI-only attachment can coexist with Main's native reader. The Rust
-      // client has no document lease for an inactive workspace. Choose the owner
-      // at admission and keep its Flock, Roost and Today operations together.
-      if (channel.startsWith('nativeWorkspaceMeta.') && options.fallbackIpc.nativeWorkspaceMeta) {
-        const input = args[0] as { workspaceId?: string } | undefined
-        const workspaceId = input?.workspaceId
-        if (workspaceId && channel === 'nativeWorkspaceMeta.available') {
-          const status = (await options.fallbackIpc.invoke('app.getAppServerBridgeStatus')) as {
-            ownership: string
-            hostControlActive: boolean
-          }
-          mainWorkspaces.delete(workspaceId)
-          if (status.ownership === 'attached' && !status.hostControlActive) {
-            const { reply } = await options.docBridge.executeCommand<{
-              reply: { data: { workspaceId: string; activeWorkspace: string | null } }
-            }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
-            if (reply.data.workspaceId !== workspaceId)
-              throw new Error('app_server_workspace_mismatch')
-            if (reply.data.activeWorkspace !== workspaceId) {
-              const available = await options.fallbackIpc.invoke(channel, ...args)
-              if (available === true) mainWorkspaces.add(workspaceId)
-              return available
-            }
-          }
+      if (channel === 'nativeWorkspaceMeta.available') {
+        if (!options.fallbackIpc.nativeWorkspaceMeta) {
+          return false
         }
-        if (workspaceId && mainWorkspaces.has(workspaceId)) {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
+        const { reply } = await options.docBridge.executeCommand<{
+          reply: { data: { workspaceId: string; activeWorkspace: string | null } }
+        }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
+        if (reply.data.workspaceId !== workspaceId) {
+          throw new Error('app_server_workspace_mismatch')
+        }
+        const available = await options.fallbackIpc.invoke(channel, ...args)
+        if (available === true && !workspaceDocOwners.has(workspaceId)) {
+          workspaceDocOwners.set(
+            workspaceId,
+            reply.data.activeWorkspace === workspaceId ? 'app-server' : 'main'
+          )
+        }
+        return available
+      }
+
+      if (channel === 'nativeWorkspaceMeta.legacyDocState') {
+        const input = (args[0] ?? {}) as { workspaceId?: string; docId?: string }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        const state = await options.fallbackIpc.invoke(channel, ...args)
+        if ((state === 'needs-import' || state === 'already-imported') && workspaceId && docId) {
+          mainLegacyDocs.add(docOwnerKey(workspaceId, docId))
+        }
+        return state
+      }
+
+      if (channel === 'nativeWorkspaceMeta.needsLegacyDoc') {
+        const input = (args[0] ?? {}) as { workspaceId?: string; docId?: string }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        const state = await options.fallbackIpc.invoke(
+          'nativeWorkspaceMeta.legacyDocState',
+          ...args
+        )
+        if ((state === 'needs-import' || state === 'already-imported') && workspaceId && docId) {
+          mainLegacyDocs.add(docOwnerKey(workspaceId, docId))
+        }
+        return state === 'needs-import'
+      }
+
+      if (channel === 'nativeWorkspaceMeta.importLegacyDoc') {
+        const input = (args[0] ?? {}) as { workspaceId?: string; docId?: string }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        const result = await options.fallbackIpc.invoke(channel, ...args)
+        if (result === 'imported' && workspaceId && docId) {
+          mainLegacyDocs.add(docOwnerKey(workspaceId, docId))
+        }
+        return result
       }
 
       if (channel === 'nativeWorkspaceMeta.openDoc') {
         const input = (args[0] ?? {}) as {
           workspaceId?: string
-          docId: string
+          docId?: string
           observationId?: string
           since?: Record<string, number>
+        }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        if (!workspaceId || !docId) {
+          return await options.fallbackIpc.invoke(channel, ...args)
+        }
+        const key = docOwnerKey(workspaceId, docId)
+        const backend = resolveDocBackend(workspaceId, docId)
+        if (backend === 'main') {
+          const result = await options.fallbackIpc.invoke(channel, ...args)
+          if (input.observationId) {
+            trackOpenDoc(key, 'main', input.observationId)
+          }
+          return result
         }
         const queuedUpdates: Uint8Array[] = []
         let snapshotEmitted = false
         const handle = await options.docBridge.openDoc(
           {
-            workspaceId: input.workspaceId,
-            docId: input.docId,
+            workspaceId,
+            docId,
             since: input.since
           },
           (update) => {
@@ -427,8 +613,16 @@ export function createAppServerIpcRouter(options: {
             })
           }
         )
+        let closed = false
+        const close = async (): Promise<void> => {
+          if (closed) return
+          closed = true
+          untrackOpenDoc(key, input.observationId)
+          await handle.close()
+        }
+        trackOpenDoc(key, 'app-server', input.observationId)
         if (input.observationId) {
-          activeDocSessions.set(input.observationId, handle.close)
+          activeDocSessions.set(input.observationId, close)
           const initialFile = handle.snapshot ?? handle.update ?? new Uint8Array(0)
           emitDocChannelEvent({
             observationId: input.observationId,
@@ -442,19 +636,24 @@ export function createAppServerIpcRouter(options: {
             })
           }
         }
-        return handle
+        return { ...handle, close }
       }
 
       if (channel === 'nativeWorkspaceMeta.commitDoc') {
         const input = (args[0] ?? {}) as {
           workspaceId?: string
-          docId: string
-          updates: readonly Uint8Array[]
+          docId?: string
+          updates?: readonly Uint8Array[]
         }
-        await options.docBridge.applyLocalUpdate(
-          { workspaceId: input.workspaceId, docId: input.docId },
-          input.updates
-        )
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        if (!workspaceId || !docId || !input.updates) {
+          return await options.fallbackIpc.invoke(channel, ...args)
+        }
+        if (resolveDocBackend(workspaceId, docId) === 'main') {
+          return await options.fallbackIpc.invoke(channel, ...args)
+        }
+        await options.docBridge.applyLocalUpdate({ workspaceId, docId }, input.updates)
         return { ok: true }
       }
 
@@ -466,20 +665,21 @@ export function createAppServerIpcRouter(options: {
           await closer()
           return
         }
-        return await options.fallbackIpc.invoke(channel, ...args)
+        try {
+          return await options.fallbackIpc.invoke(channel, ...args)
+        } finally {
+          if (input.observationId) untrackObservation(input.observationId)
+        }
       }
 
-      const [domainRaw, action] = channel.split('.')
-      const payload =
-        args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])
-          ? (args[0] as Record<string, unknown>)
-          : { args }
-      const domain = domainRaw === 'nativeWorkspaceMeta' ? mod : domainRaw!
-      return await options.docBridge.executeCommand({
-        domain,
-        action: action ?? '',
-        ...payload
-      })
+      // All remaining `nativeWorkspaceMeta.*` observation/Flock/Roost/Today helper
+      // channels and the five `e2ee.*` read channels stay on Electron Main IPC
+      // fallback rather than emitting unsupported domains/actions or mismatched
+      // DTOs (`lody-app-server` lacks handlers for `refresh`, `ledgerView`,
+      // `managementState`, and `recentAccountSecurityEvents`, and its
+      // `e2ee/status` returns app-server projection JSON rather than Desktop
+      // `E2eeRuntimeStatus` against a separate custody store).
+      return await options.fallbackIpc.invoke(channel, ...args)
     },
     on: (channel, listener) => {
       if (channel === NATIVE_DOC_IPC_CHANNEL) {

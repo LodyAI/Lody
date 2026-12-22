@@ -96,9 +96,13 @@ export const recoveryVaultLocator = (siteUrl: string | undefined): string => {
 /** A canonical vault-v1 file is about 150 bytes; anything larger is not one. */
 export const MAX_RECOVERY_FILE_BYTES = 4096
 
+/** Bounded read cap for detecting an iOS/mobile v2 JSON recovery bundle before CBOR parsing. */
+export const MAX_RECOVERY_BUNDLE_INSPECT_BYTES = 256 * 1024
+
 const publicCodes = new Set([
   'disabled',
   'invalid-input',
+  'mobile-bundle',
   'exists',
   'replacing',
   'authentication',
@@ -1096,6 +1100,57 @@ export const restoreAccountWorkspaces = (
     }).pipe(Effect.provide(vaults(io)))
   )
 
+const MOBILE_RECOVERY_BUNDLE_KIND = 'lody-e2ee-recovery-bundle'
+
+/** Detect an iOS/mobile v2 JSON recovery bundle before CBOR `parseRecoveryFile`. */
+export function isMobileRecoveryBundleJson(bytes: Uint8Array): boolean {
+  if (bytes.length === 0 || bytes.length > MAX_RECOVERY_BUNDLE_INSPECT_BYTES) return false
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trimStart()
+  if (!text.startsWith('{')) return false
+  try {
+    const parsed: unknown = JSON.parse(text)
+    return (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).kind === MOBILE_RECOVERY_BUNDLE_KIND
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Read a user-selected recovery file with bounded inspection for larger mobile JSON
+ * bundles before enforcing the desktop CBOR recovery file size limit.
+ */
+export async function readRecoveryFile(path: string): Promise<Uint8Array> {
+  const handle = await open(path, 'r')
+  try {
+    const buffer = new Uint8Array(MAX_RECOVERY_BUNDLE_INSPECT_BYTES + 1)
+    let offset = 0
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    const slice = buffer.subarray(0, offset)
+    if (offset <= MAX_RECOVERY_BUNDLE_INSPECT_BYTES && isMobileRecoveryBundleJson(slice)) {
+      buffer.fill(0)
+      throw new Error('e2ee_recovery_mobile-bundle')
+    }
+    if (offset > MAX_RECOVERY_FILE_BYTES) {
+      buffer.fill(0)
+      throw new Error('e2ee_recovery_invalid-input')
+    }
+    const copy = slice.slice()
+    buffer.fill(0)
+    return copy
+  } finally {
+    await handle.close()
+  }
+}
+
 /**
  * Open a vault from a user-supplied recovery file and authenticate its index.
  * This proves the file and the service ciphertext still unlock together; it does
@@ -1109,6 +1164,7 @@ export const inspectRecoveryFile = (
     (file) =>
       Effect.scoped(
         Effect.gen(function* () {
+          if (isMobileRecoveryBundleJson(file)) return yield* Effect.fail({ code: 'mobile-bundle' })
           if (file.length === 0 || file.length > MAX_RECOVERY_FILE_BYTES)
             return yield* Effect.fail({ code: 'invalid-input' })
           const vault = yield* (yield* RecoveryVaults).open({

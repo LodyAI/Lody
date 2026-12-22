@@ -12,6 +12,9 @@ pub mod automation_runner;
 mod cloud_provider;
 mod code_collab_rpc;
 pub(crate) mod delivery_runner;
+#[cfg(test)]
+#[path = "delivery_runner_tests.rs"]
+mod delivery_runner_tests;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
@@ -57,6 +60,9 @@ pub mod sorbet_bridge;
 mod startup_supervisors;
 pub mod system_effects;
 pub mod task_scope;
+#[cfg(test)]
+#[path = "test_support.rs"]
+mod test_support;
 mod text;
 mod title_generator;
 pub mod tonbo_hold;
@@ -2448,8 +2454,11 @@ impl DaemonRuntime {
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
+        *self.push_sink_slot.write() = None;
+        self.roost_history.clear_push_sink();
         self.e2ee_gateway.stop_machine_sharing();
         if let Some(runner) = &self.loro_runner {
+            runner.clear_push_sink();
             drop(tokio::time::timeout(budget, runner.shutdown()).await);
         }
         self.deps.pty.close_all_terminals();

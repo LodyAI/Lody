@@ -318,10 +318,22 @@ impl RealtimeJournal {
         validate_request(&request)?;
         self.store.receive(request.clone())?;
 
-        enum Next {
+        struct ActiveFlightGuard<'a> {
+            active: &'a Mutex<BTreeMap<RealtimeRequestKey, ActiveExecution>>,
+            key: RealtimeRequestKey,
+        }
+
+        impl Drop for ActiveFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.active.lock().remove(&self.key);
+            }
+        }
+
+        enum Next<'a> {
             Owner(
                 RealtimeClaimPermit,
                 watch::Sender<Option<PortResult<Vec<u8>>>>,
+                ActiveFlightGuard<'a>,
             ),
             Wait(watch::Receiver<Option<PortResult<Vec<u8>>>>),
             Return(PortResult<Vec<u8>>),
@@ -347,7 +359,14 @@ impl RealtimeJournal {
                                 result: sender.clone(),
                             },
                         );
-                        Next::Owner(permit, sender)
+                        Next::Owner(
+                            permit,
+                            sender,
+                            ActiveFlightGuard {
+                                active: &self.active,
+                                key: request.key.clone(),
+                            },
+                        )
                     }
                     RealtimeClaimResult::Expired(record) => Next::Return(Err(journal_error(
                         PortErrorKind::Conflict,
@@ -386,7 +405,7 @@ impl RealtimeJournal {
                     ));
                 }
             },
-            Next::Owner(permit, sender) => {
+            Next::Owner(permit, sender, _guard) => {
                 let result = match execute().await {
                     Ok(outcome) => match self.store.finish(&permit, outcome) {
                         Ok(RealtimeJournalRecord {
@@ -402,7 +421,7 @@ impl RealtimeJournal {
                     Err(error) => Err(error),
                 };
                 sender.send_replace(Some(result.clone()));
-                self.active.lock().remove(&request.key);
+                drop(_guard);
                 result
             }
         }

@@ -125,7 +125,7 @@ corepack pnpm exec vitest run tests/roost-session-backend-contract.test.ts tests
 ```
 
 Use the package's `corepack pnpm typecheck` for static validation. The CLI selects
-`tsgo --noEmit -p tsconfig.typecheck.json`; a raw `tsc -p tsconfig.json` also includes
+`tsrs --noEmit --fast -p tsconfig.typecheck.json`; a raw `tsc -p tsconfig.json` also includes
 test/renderer declarations outside that configured check and is not its substitute.
 
 Run SDK history suites from Roost's `ts` after building. On a constrained host,

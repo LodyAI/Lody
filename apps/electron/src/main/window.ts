@@ -34,6 +34,7 @@ import { formatUnknownError, normalizeExternalHttpUrl } from './utils'
 import { describeDeepLinkForAuthDebug } from './auth-debug'
 import { captureElectronMainException } from './posthog-error-reporting'
 import { createRendererProcessGoneHandling } from './renderer-process-gone'
+import { translateAppText } from './app-language'
 import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
 import { installTodayEmbedReferrer } from './embed-frames'
@@ -302,13 +303,16 @@ function attachMainWindowDiagnostics(window: BrowserWindow, recoveryTarget: Relo
     showDialog: async () => {
       const { response } = await dialog.showMessageBox(window, {
         type: 'warning',
-        buttons: ['Wait', 'Reload window', 'Force quit'],
+        buttons: [
+          translateAppText('desktop.hang.wait'),
+          translateAppText('desktop.hang.reload'),
+          translateAppText('desktop.hang.forceQuit')
+        ],
         defaultId: 0,
         cancelId: 0,
-        title: 'Lody is unresponsive',
-        message: 'Lody is not responding.',
-        detail:
-          'You can keep waiting, reload the window (your in-progress edits in this window will be lost), or force-quit the app.'
+        title: translateAppText('desktop.hang.title'),
+        message: translateAppText('desktop.hang.message'),
+        detail: translateAppText('desktop.hang.detail')
       })
       return response
     },
@@ -335,7 +339,7 @@ function attachMainWindowDiagnostics(window: BrowserWindow, recoveryTarget: Relo
     if (details.errorCode === -3) return
     if (isInRecovery(window)) return
     showRecovery({
-      message: 'Lody could not load its window.',
+      message: translateAppText('desktop.recovery.loadFailed'),
       details: formatLoadFailure(details),
       source: 'did-fail-load'
     })
@@ -352,7 +356,7 @@ function attachMainWindowDiagnostics(window: BrowserWindow, recoveryTarget: Relo
     console.error('[Electron] Main window preload failed', { preloadPath, error: formatted })
     if (isInRecovery(window)) return
     showRecovery({
-      message: 'Lody preload script failed to initialize.',
+      message: translateAppText('desktop.recovery.preloadFailed'),
       details: `Preload: ${preloadPath}\n${formatted}`,
       source: 'preload-error'
     })
@@ -372,7 +376,7 @@ function attachMainWindowDiagnostics(window: BrowserWindow, recoveryTarget: Relo
       exitCode: details.exitCode
     })
     if (isInRecovery(window)) return
-    const handling = createRendererProcessGoneHandling(details)
+    const handling = createRendererProcessGoneHandling(details, translateAppText)
     if (!handling) return
 
     // This executes in main because the crashing renderer cannot finish its own
@@ -548,7 +552,7 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
 
 type OpenMainWindowOptions = {
   icon: string
-  initialPath?: '/' | '/onboarding'
+  initialPath?: `/${string}`
   hideWindowOnAutoLaunch?: boolean
 }
 

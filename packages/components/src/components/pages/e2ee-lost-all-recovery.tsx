@@ -111,17 +111,19 @@ const failureKey = (code: string, method: Method) => {
   if (actionable) return actionable;
   return code.includes('e2ee_recovery_missing')
     ? 'e2ee.lostAll.missing'
-    : code.includes('e2ee_recovery_prf-unavailable')
-      ? 'e2ee.recovery.passkeyUnsupported'
-      : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
-        ? method === 'password'
-          ? 'e2ee.recovery.wrongPassword'
-          : method === 'passkey'
-            ? 'e2ee.recovery.wrongPasskey'
-            : 'e2ee.recovery.wrongFile'
-        : code.includes('e2ee_recovery_disabled')
-          ? 'e2ee.recovery.disabled'
-          : 'e2ee.lostAll.failed';
+    : code.includes('e2ee_recovery_mobile-bundle')
+      ? 'e2ee.recovery.mobileBundle'
+      : code.includes('e2ee_recovery_prf-unavailable')
+        ? 'e2ee.recovery.passkeyUnsupported'
+        : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
+          ? method === 'password'
+            ? 'e2ee.recovery.wrongPassword'
+            : method === 'passkey'
+              ? 'e2ee.recovery.wrongPasskey'
+              : 'e2ee.recovery.wrongFile'
+          : code.includes('e2ee_recovery_disabled')
+            ? 'e2ee.recovery.disabled'
+            : 'e2ee.lostAll.failed';
 };
 
 const MIN_PASSWORD_CHARS = 12;

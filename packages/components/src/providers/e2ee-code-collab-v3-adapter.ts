@@ -3,7 +3,9 @@ import type { MachineId, MachineMeta } from '@lody/shared';
 import {
   CODE_COLLAB_V3_E2EE_CAPABILITIES,
   parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta,
-  restrictCodeCollabV3E2eeReadSnapshot,
+  resolveSupportedCodeCollabV3E2eeCapabilities,
+  E2eeCodeCollabV3ContextSnapshotSchema,
+  e2eeRpcPolicy,
   type E2eeCodeCollabV3ContextSnapshot,
 } from '@lody/shared/e2ee-rpc';
 import type {
@@ -14,21 +16,22 @@ import type {
   CodeCollabV3ContextResponse,
   CodeCollabV3DiffReadRequest,
   CodeCollabV3DiffRequest,
-  CodeCollabV3ErrorResponse,
   CodeCollabV3QueryRequest,
   CodeCollabV3ReadRequest,
+  CodeCollabV3SaveRequest,
 } from '@lody/shared/code-collab-v3';
 import type { CodeCollabV3RemotePlaneAdapter } from './workspace-machine-rpc-facade';
 
 export type VerifiedE2eeMemberRole = 'owner' | 'admin' | 'member' | 'guest' | null;
 
-export type E2eeCodeCollabV3ReadAdapterDeps = {
+export type E2eeCodeCollabV3AdapterDeps = {
   readonly workspaceId: string;
+  readonly canWrite: () => boolean;
   /**
    * Host-verified ledger member role for this account in this workspace.
-   * - `owner`: eligible for `Browse`, `Files` (`machineRead`), `DiffList`, and `Diff` (`sessionRead`).
-   * - `admin` | `member`: eligible for `DiffList` and `Diff` (`sessionRead`) ONLY (`Browse`/`Files` filtered out).
-   * - `guest` | `null` (unknown): E2EE v3 disabled so existing paths remain intact.
+   * - `owner`: eligible for machine reads, session diffs and authorized saves.
+   * - `admin` | `member` | `guest`: eligible for `DiffList` and `Diff` (`sessionRead`) ONLY (`Browse`/`Files` filtered out).
+   * - `null` (unknown): E2EE v3 disabled so existing paths remain intact.
    */
   readonly getMemberRole: () => VerifiedE2eeMemberRole;
   readonly requestEncryptedFeature: (
@@ -47,48 +50,26 @@ export type E2eeCodeCollabV3ReadAdapterDeps = {
   >;
 };
 
-export type E2eeCodeCollabV3ReadAdapter = CodeCollabV3RemotePlaneAdapter & {
+export type E2eeCodeCollabV3Adapter = CodeCollabV3RemotePlaneAdapter & {
   readonly invalidateMachine: (machineId: MachineId) => void;
   readonly clear: () => void;
 };
 
-const E2EE_READ_CAPABILITY_KEYS = [
-  CODE_COLLAB_V3_E2EE_CAPABILITIES.browse,
-  CODE_COLLAB_V3_E2EE_CAPABILITIES.files,
-  CODE_COLLAB_V3_E2EE_CAPABILITIES.diffList,
-  CODE_COLLAB_V3_E2EE_CAPABILITIES.diff,
-] as const;
-
+// Machine metadata and inline context updates must expose the same role-filtered capabilities.
 function filterSnapshotByVerifiedRole(
   snapshot: E2eeCodeCollabV3ContextSnapshot | null | undefined,
-  role: VerifiedE2eeMemberRole
+  role: VerifiedE2eeMemberRole,
+  canWrite: boolean
 ): E2eeCodeCollabV3ContextSnapshot | null {
-  if (role !== 'owner' && role !== 'admin' && role !== 'member') {
-    return null;
+  if (!snapshot || !role) return null;
+  const capabilities = resolveSupportedCodeCollabV3E2eeCapabilities(snapshot.capabilities, {
+    saveExecutionReady: role === 'owner' && canWrite,
+  });
+  if (role !== 'owner') {
+    delete capabilities.codeCollabV3E2eeBrowse;
+    delete capabilities.codeCollabV3E2eeFiles;
   }
-  const readOnly = restrictCodeCollabV3E2eeReadSnapshot(snapshot);
-  if (!readOnly) return null;
-  const filteredCaps: Record<string, number> = {};
-  if (role === 'owner') {
-    if (readOnly.capabilities[CODE_COLLAB_V3_E2EE_CAPABILITIES.browse] === 1) {
-      filteredCaps[CODE_COLLAB_V3_E2EE_CAPABILITIES.browse] = 1;
-    }
-    if (readOnly.capabilities[CODE_COLLAB_V3_E2EE_CAPABILITIES.files] === 1) {
-      filteredCaps[CODE_COLLAB_V3_E2EE_CAPABILITIES.files] = 1;
-    }
-  }
-  if (readOnly.capabilities[CODE_COLLAB_V3_E2EE_CAPABILITIES.diffList] === 1) {
-    filteredCaps[CODE_COLLAB_V3_E2EE_CAPABILITIES.diffList] = 1;
-  }
-  if (readOnly.capabilities[CODE_COLLAB_V3_E2EE_CAPABILITIES.diff] === 1) {
-    filteredCaps[CODE_COLLAB_V3_E2EE_CAPABILITIES.diff] = 1;
-  }
-  if (Object.keys(filteredCaps).length === 0) return null;
-  return {
-    hostInstance: readOnly.hostInstance,
-    capabilityGeneration: readOnly.capabilityGeneration,
-    capabilities: filteredCaps,
-  };
+  return Object.keys(capabilities).length ? { ...snapshot, capabilities } : null;
 }
 
 function intersectSnapshots(
@@ -96,7 +77,7 @@ function intersectSnapshots(
   fromMeta: E2eeCodeCollabV3ContextSnapshot
 ): E2eeCodeCollabV3ContextSnapshot | null {
   const intersected: Record<string, number> = {};
-  for (const key of E2EE_READ_CAPABILITY_KEYS) {
+  for (const key of Object.values(CODE_COLLAB_V3_E2EE_CAPABILITIES)) {
     if (verified.capabilities[key] === 1 && fromMeta.capabilities[key] === 1) {
       intersected[key] = 1;
     }
@@ -109,67 +90,9 @@ function intersectSnapshots(
   };
 }
 
-function extractContextMismatch(
-  response: unknown,
-  role: VerifiedE2eeMemberRole
-): E2eeCodeCollabV3ContextSnapshot | null {
-  if (!response || typeof response !== 'object') return null;
-  const err = response as Partial<CodeCollabV3ErrorResponse>;
-  if (
-    err.status !== 'error' ||
-    err.code !== 'context_mismatch' ||
-    err.hostInstance === undefined ||
-    err.capabilityGeneration === undefined ||
-    err.capabilities === undefined
-  ) {
-    return null;
-  }
-  return filterSnapshotByVerifiedRole(
-    {
-      hostInstance: err.hostInstance,
-      capabilityGeneration: err.capabilityGeneration,
-      capabilities: err.capabilities,
-    },
-    role
-  );
-}
-
-function sanitizeMismatchResponse<T extends { readonly status: string }>(
-  response: T | null,
-  role: VerifiedE2eeMemberRole
-): T | null {
-  if (!response || response.status !== 'error') return response;
-  const err = response as unknown as CodeCollabV3ErrorResponse;
-  if (
-    err.code !== 'context_mismatch' ||
-    err.hostInstance === undefined ||
-    err.capabilityGeneration === undefined ||
-    err.capabilities === undefined
-  ) {
-    return response;
-  }
-  const filtered = filterSnapshotByVerifiedRole(
-    {
-      hostInstance: err.hostInstance,
-      capabilityGeneration: err.capabilityGeneration,
-      capabilities: err.capabilities,
-    },
-    role
-  );
-  if (!filtered) {
-    return { status: 'error', code: 'context_mismatch' } as unknown as T;
-  }
-  return {
-    ...err,
-    hostInstance: filtered.hostInstance,
-    capabilityGeneration: filtered.capabilityGeneration,
-    capabilities: filtered.capabilities,
-  } as unknown as T;
-}
-
-export function createE2eeCodeCollabV3ReadAdapter(
-  deps: E2eeCodeCollabV3ReadAdapterDeps
-): E2eeCodeCollabV3ReadAdapter {
+export function createE2eeCodeCollabV3Adapter(
+  deps: E2eeCodeCollabV3AdapterDeps
+): E2eeCodeCollabV3Adapter {
   const verifiedMismatchCache = new Map<MachineId, E2eeCodeCollabV3ContextSnapshot>();
   const machineEpochs = new Map<MachineId, number>();
   let globalEpoch = 0;
@@ -182,16 +105,19 @@ export function createE2eeCodeCollabV3ReadAdapter(
       globalEpoch += 1;
       verifiedMismatchCache.clear();
     }
-    return currentRole;
+    return currentRole === 'owner' ||
+      currentRole === 'admin' ||
+      currentRole === 'member' ||
+      currentRole === 'guest'
+      ? currentRole
+      : null;
   };
 
-  const resolveReadContext = async (
+  const resolveContext = async (
     machineId: MachineId
   ): Promise<E2eeCodeCollabV3ContextSnapshot | null> => {
     const role = syncRoleEpoch();
-    if (role !== 'owner' && role !== 'admin' && role !== 'member') {
-      return null;
-    }
+    if (!role) return null;
     const startGlobalEpoch = globalEpoch;
     const startMachineEpoch = machineEpochs.get(machineId) ?? 0;
 
@@ -205,9 +131,13 @@ export function createE2eeCodeCollabV3ReadAdapter(
       return null;
     }
 
+    const canWrite = deps.canWrite();
     const fromMeta = filterSnapshotByVerifiedRole(
-      parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta(meta, { saveExecutionReady: false }),
-      currentRole
+      parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta(meta, {
+        saveExecutionReady: canWrite,
+      }),
+      currentRole,
+      canWrite
     );
     if (!fromMeta) {
       verifiedMismatchCache.delete(machineId);
@@ -216,7 +146,8 @@ export function createE2eeCodeCollabV3ReadAdapter(
 
     const verified = filterSnapshotByVerifiedRole(
       verifiedMismatchCache.get(machineId),
-      currentRole
+      currentRole,
+      canWrite
     );
     if (verified) {
       if (
@@ -239,85 +170,70 @@ export function createE2eeCodeCollabV3ReadAdapter(
   const client = createE2eeCodeCollabV3Client({
     workspaceId: deps.workspaceId,
     requestEncryptedFeature: deps.requestEncryptedFeature,
-    getTrustedContext: (machineId) => resolveReadContext(machineId as MachineId),
+    isSaveReady: async () => syncRoleEpoch() === 'owner' && deps.canWrite(),
+    getTrustedContext: (machineId) => resolveContext(machineId as MachineId),
   });
-
-  const settleResponse = <T extends { readonly status: string }>(
-    machineId: MachineId,
-    response: T | null,
-    reqGlobalEpoch: number,
-    reqMachineEpoch: number,
-    reqRole: VerifiedE2eeMemberRole
-  ): T | CodeCollabV3ErrorResponse | null => {
-    const currentRole = syncRoleEpoch();
-    if (currentRole !== reqRole || globalEpoch !== reqGlobalEpoch) {
-      return { status: 'error', code: 'permission_denied', retryable: false };
-    }
-    if ((machineEpochs.get(machineId) ?? 0) !== reqMachineEpoch) {
-      return { status: 'error', code: 'context_mismatch', retryable: false };
-    }
-    const updated = extractContextMismatch(response, currentRole);
-    if (updated) {
-      verifiedMismatchCache.set(machineId, updated);
-    } else if (
-      response &&
-      typeof response === 'object' &&
-      (response as Partial<CodeCollabV3ErrorResponse>).code === 'context_mismatch'
-    ) {
-      verifiedMismatchCache.delete(machineId);
-    }
-    return sanitizeMismatchResponse(response, currentRole);
-  };
 
   return {
     async getVerifiedContext({ machineId }): Promise<CodeCollabV3ContextResponse | null> {
-      const snap = await resolveReadContext(machineId);
+      const snap = await resolveContext(machineId);
       if (!snap) return null;
-      return {
-        status: 'ok',
-        hostInstance: snap.hostInstance,
-        capabilityGeneration: snap.capabilityGeneration,
-        capabilities: snap.capabilities,
-      };
+      return { status: 'ok', ...snap };
     },
     async sendRequest({ machineId, method, params, options }): Promise<unknown> {
       const reqRole = syncRoleEpoch();
-      if (reqRole !== 'owner' && reqRole !== 'admin' && reqRole !== 'member') {
+      if (!reqRole || (reqRole !== 'owner' && e2eeRpcPolicy(method)?.scope !== 'session-read'))
         return null;
-      }
-      if (
-        (method === 'code-collab/v3-query' || method === 'code-collab/v3-read') &&
-        reqRole !== 'owner'
-      ) {
-        return null;
-      }
       const reqGlobalEpoch = globalEpoch;
       const reqMachineEpoch = machineEpochs.get(machineId) ?? 0;
-      const callOptions = {
-        ...(options?.ownerSessionId ? { ownerSessionId: options.ownerSessionId } : {}),
-      };
+      let response;
+      switch (method) {
+        case 'code-collab/v3-query':
+          response = await client.query(machineId, params as CodeCollabV3QueryRequest, options);
+          break;
+        case 'code-collab/v3-read':
+          response = await client.read(machineId, params as CodeCollabV3ReadRequest, options);
+          break;
+        case 'code-collab/v3-save':
+          response = await client.save(machineId, params as CodeCollabV3SaveRequest, options);
+          break;
+        case 'code-collab/v3-diff':
+          response = await client.diff(machineId, params as CodeCollabV3DiffRequest, options);
+          break;
+        case 'code-collab/v3-diff-read':
+          response = await client.diffRead(
+            machineId,
+            params as CodeCollabV3DiffReadRequest,
+            options
+          );
+          break;
+      }
+      const currentRole = syncRoleEpoch();
+      if (
+        currentRole !== reqRole ||
+        globalEpoch !== reqGlobalEpoch ||
+        (method === 'code-collab/v3-save' && !deps.canWrite())
+      ) {
+        return { status: 'error', code: 'permission_denied', retryable: false };
+      }
+      if ((machineEpochs.get(machineId) ?? 0) !== reqMachineEpoch) {
+        return { status: 'error', code: 'context_mismatch', retryable: false };
+      }
+      if (response?.status !== 'error' || response.code !== 'context_mismatch') return response;
 
-      if (method === 'code-collab/v3-query') {
-        const res = await client.query(machineId, params as CodeCollabV3QueryRequest, callOptions);
-        return settleResponse(machineId, res, reqGlobalEpoch, reqMachineEpoch, reqRole);
+      const { hostInstance, capabilityGeneration, capabilities } = response;
+      const parsed = E2eeCodeCollabV3ContextSnapshotSchema.safeParse({
+        hostInstance,
+        capabilityGeneration,
+        capabilities,
+      });
+      const updated = filterSnapshotByVerifiedRole(parsed.data, currentRole, deps.canWrite());
+      if (!updated) {
+        verifiedMismatchCache.delete(machineId);
+        return { status: 'error', code: 'context_mismatch' };
       }
-      if (method === 'code-collab/v3-read') {
-        const res = await client.read(machineId, params as CodeCollabV3ReadRequest, callOptions);
-        return settleResponse(machineId, res, reqGlobalEpoch, reqMachineEpoch, reqRole);
-      }
-      if (method === 'code-collab/v3-diff') {
-        const res = await client.diff(machineId, params as CodeCollabV3DiffRequest, callOptions);
-        return settleResponse(machineId, res, reqGlobalEpoch, reqMachineEpoch, reqRole);
-      }
-      if (method === 'code-collab/v3-diff-read') {
-        const res = await client.diffRead(
-          machineId,
-          params as CodeCollabV3DiffReadRequest,
-          callOptions
-        );
-        return settleResponse(machineId, res, reqGlobalEpoch, reqMachineEpoch, reqRole);
-      }
-      return null;
+      verifiedMismatchCache.set(machineId, updated);
+      return { ...response, ...updated };
     },
     invalidateMachine(machineId) {
       machineEpochs.set(machineId, (machineEpochs.get(machineId) ?? 0) + 1);

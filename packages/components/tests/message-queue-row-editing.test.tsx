@@ -1043,6 +1043,50 @@ describe('composer edit of a queued message', () => {
     });
   });
 
+  it('deletes by identity after reorder and restores the draft even if the snapshot arrives first', async () => {
+    const item = makeItem();
+    const other = { ...item, $cid: 'cid-1', task: 'Keep this' };
+    await render([item, other]);
+    await act(async () => current!.start(item));
+    let rows = [other, locked(item)];
+    await render(rows);
+    writes = [];
+    let resolve!: (success: boolean) => void;
+    const result = new Promise<boolean>((done) => {
+      resolve = done;
+    });
+    let pending!: Promise<void>;
+    await act(async () => {
+      pending = current!.remove((cid) => {
+        rows = rows.filter((row) => row.$cid !== cid);
+        return result;
+      });
+    });
+    await render(rows);
+    expect(rows).toEqual([other]);
+    expect(finished).toEqual([]);
+    await act(async () => {
+      resolve(true);
+      await pending;
+    });
+    expect(finished).toEqual(['restore']);
+    expect(current!.edit).toBeUndefined();
+    expect(writes).toEqual([]);
+    expect(saves).toEqual([]);
+  });
+
+  it('keeps the locked edit on deletion failure', async () => {
+    const item = makeItem();
+    await render([item]);
+    await act(async () => current!.start(item));
+    await render([locked(item)]);
+    writes = [];
+    await act(async () => current!.remove(async () => false));
+    expect(current!.edit?.cid).toBe(item.$cid);
+    expect(finished).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+
   it('keeps the edit as a draft when its row ran or was removed meanwhile', async () => {
     const item = makeItem();
     await render([item]);

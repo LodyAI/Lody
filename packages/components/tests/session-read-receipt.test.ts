@@ -715,7 +715,7 @@ describe('session-activity', () => {
   }
 
   describe('touchSessionActivityMeta', () => {
-    it('rolls child tab activity up to the parent session', async () => {
+    it('rolls child tab activity, not unread or read receipts, up to the parent session', async () => {
       const parentId = 'parent-session' as SessionId;
       const childId = 'child-session' as SessionId;
       const parentRoomId = getSessionRoomId(parentId);
@@ -753,9 +753,11 @@ describe('session-activity', () => {
         lastMessageAt: 200,
         lastReadAt: 200,
       });
+      // The parent's unread watermark stays at its own output (100), so the
+      // parent's earlier unread remains and the child's turn never lights it.
       expect(runtime.writer.upsertDocMeta).toHaveBeenCalledWith(parentRoomId, {
         lastMessageAt: 200,
-        lastReadAt: 200,
+        unreadMessageAt: 100,
       });
     });
 
@@ -803,7 +805,7 @@ describe('session-activity', () => {
       );
     });
 
-    it('records lastSeenFailedUserMsgId on the child tab without rolling it up to the parent', async () => {
+    it('records a child read receipt and lastSeenFailedUserMsgId without touching the parent', async () => {
       const parentId = 'parent-session' as SessionId;
       const childId = 'child-session' as SessionId;
       const parentRoomId = getSessionRoomId(parentId);
@@ -845,9 +847,10 @@ describe('session-activity', () => {
         lastReadAt: 200,
         lastSeenFailedUserMsgId: 'child-fail',
       });
-      expect(runtime.writer.upsertDocMeta).toHaveBeenCalledWith(parentRoomId, {
-        lastReadAt: 200,
-      });
+      expect(runtime.writer.upsertDocMeta).not.toHaveBeenCalledWith(
+        parentRoomId,
+        expect.anything()
+      );
     });
   });
 

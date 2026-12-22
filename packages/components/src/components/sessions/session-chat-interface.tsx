@@ -127,7 +127,11 @@ import {
   resolveSessionPresenceLastOutputAtMs,
   resolveSessionPullRequests,
 } from '@lody/shared';
-import { buildLocalizedSnoozePresets, resolveSessionStatusGroup } from '@/lib/sidebar-status-group';
+import {
+  buildLocalizedSnoozePresets,
+  isDefaultSessionPin,
+  resolveSessionStatusGroup,
+} from '@/lib/sidebar-status-group';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { useOrganization } from '@/hooks/useOrganization';
 import { CustomSnoozeDialog, type CustomSnoozeDialogTarget } from '../sidebar-status-snooze-dialog';
@@ -167,7 +171,11 @@ import {
   type ScheduledQueueItem,
   useHasPendingQueueRecords,
 } from './message-queue';
-import { prepareUserTurnWrite, type HistorySendDelivery } from '@/lib/session-send-delivery';
+import {
+  e2eeSendErrorKey,
+  prepareUserTurnWrite,
+  type HistorySendDelivery,
+} from '@/lib/session-send-delivery';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import type {
@@ -249,7 +257,10 @@ import {
   isAcpPlanModeConfigOption,
   resolveSessionPullRequestLinkList,
 } from '@lody/shared';
-import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
+import {
+  encryptedRemoteEditAndResendAvailable,
+  encryptedRemoteSteerAvailable,
+} from '../../lib/encrypted-machine-controls';
 import type { SessionTurnAgentOverride } from '../../lib/session-agent-switch';
 import { useSessionAgentSwitch } from '@/hooks/use-session-agent-switch';
 import { useIsMobile } from '../../hooks/use-mobile';
@@ -3273,8 +3284,18 @@ export const SessionChatInterface = memo(
     const steerCapability = effectiveAgentConfigId
       ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(effectiveAgentConfigId)]
       : undefined;
+    // Encrypted remote machines cannot take ordinary RPC, but `session/steer`
+    // rides the signed feature channel once this host has encrypted RPC ready
+    // and the machine advertises `e2eeRemoteControl`.
+    const steerRpcReason = encryptedRemoteSteerAvailable({
+      contentMode: runtime?.contentMode,
+      protectedRpcAvailable: runtime?.protectedRpcAvailable,
+      machine: sessionMachine,
+    })
+      ? undefined
+      : rpcReason;
     const nativeSteerSupport =
-      !switchesCommittedAgent && !rpcReason
+      !switchesCommittedAgent && !steerRpcReason
         ? resolveNativeSteerSupport(capabilityAuthority, steerCapability)
         : 'unknown';
     const nativeSteerAvailable = nativeSteerSupport === 'supported';
@@ -4418,6 +4439,7 @@ export const SessionChatInterface = memo(
       () =>
         queuedMessageEdit.edit
           ? {
+              cid: queuedMessageEdit.edit.cid,
               position: queuedMessageEdit.position,
               keptBlocks: queuedMessageEdit.edit.keptBlocks,
               onRemoveKeptBlock: queuedMessageEdit.removeKeptBlock,
@@ -5868,7 +5890,10 @@ export const SessionChatInterface = memo(
               // composer stays locked until DISPATCHING_TIMEOUT_MS expires.
               directDispatchInFlightRef.current = false;
               setInputActionState('ready');
-              toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
+              const sendErrorKey = e2eeSendErrorKey(err);
+              toast.error(t('sessions.sendError'), {
+                description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(err),
+              });
             });
           } else if (delivery.kind === 'guide') {
             void guideHistoryEntry(userTurnId, delivery.expectedTurnId)
@@ -5880,7 +5905,10 @@ export const SessionChatInterface = memo(
               })
               .catch((error: unknown) => {
                 console.error('Failed to apply guide message', error);
-                toast.error(t('sessions.sendError'), { description: getErrorMessage(error) });
+                const sendErrorKey = e2eeSendErrorKey(error);
+                toast.error(t('sessions.sendError'), {
+                  description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(error),
+                });
               });
           }
 
@@ -5893,7 +5921,10 @@ export const SessionChatInterface = memo(
             error_name: err instanceof Error ? err.name : typeof err,
             error_message: getErrorMessage(err),
           });
-          toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
+          const sendErrorKey = e2eeSendErrorKey(err);
+          toast.error(t('sessions.sendError'), {
+            description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(err),
+          });
           return false;
         }
       },
@@ -8180,13 +8211,14 @@ export const SessionChatInterface = memo(
       [captureSessionEvent, reorderMessageQueueItem, t]
     );
 
-    const handleRemoveQueueItem = useCallback(
+    const tryRemoveQueueItem = useCallback(
       async (itemId: string) => {
         try {
           await removeMessageQueueItem(itemId);
           captureSessionEvent('session/queue_item_removed', {
             queue_item_id: itemId,
           });
+          return true;
         } catch (error) {
           console.error('Failed to remove queued message', error);
           captureSessionEvent('session/queue_item_remove_failed', {
@@ -8197,9 +8229,17 @@ export const SessionChatInterface = memo(
           toast.error(t('sessions.queueRemoveError', 'Failed to remove message'), {
             description: getErrorMessage(error),
           });
+          return false;
         }
       },
       [captureSessionEvent, removeMessageQueueItem, t]
+    );
+
+    const handleRemoveQueueItem = useCallback(
+      async (cid: string) => {
+        await tryRemoveQueueItem(cid);
+      },
+      [tryRemoveQueueItem]
     );
 
     const shouldHideHeader = hideHeader;
@@ -9062,9 +9102,9 @@ export const SessionChatInterface = memo(
         },
         pin: sessionStatusHandlers
           ? {
-              enabled: session.isPinned === true,
+              enabled: isDefaultSessionPin(session),
               onToggle: () =>
-                setSessionPinned(session.id, !(session.isPinned === true)).catch(
+                setSessionPinned(session.id, !isDefaultSessionPin(session)).catch(
                   reportStatusActionError
                 ),
             }
@@ -10054,6 +10094,7 @@ export const SessionChatInterface = memo(
                               void handleStop();
                             }}
                             onRemoveQueueItem={handleRemoveQueueItem}
+                            onQueueEditDelete={() => queuedMessageEdit.remove(tryRemoveQueueItem)}
                             composerAgent={composerAgent}
                             onNavigateToComment={onNavigateToComment}
                             onCommentReferencesChange={onCommentReferencesChange}

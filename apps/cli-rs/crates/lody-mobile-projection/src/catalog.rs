@@ -2449,51 +2449,6 @@ fn tree_rows(
     roots
 }
 
-fn pinned_tree_ids(sessions: &[StatusViewSessionInput]) -> HashSet<&str> {
-    let by_id: HashMap<&str, &StatusViewSessionInput> =
-        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
-    let mut pinned = HashSet::new();
-    for s in sessions {
-        let mut cursor = Some(s);
-        let mut seen = HashSet::new();
-        while let Some(c) = cursor {
-            if c.is_pinned {
-                pinned.insert(s.id.as_str());
-                break;
-            }
-            if !seen.insert(c.id.as_str()) {
-                break;
-            }
-            cursor = c
-                .opened_by_id
-                .as_deref()
-                .and_then(|pid| by_id.get(pid).copied());
-        }
-    }
-    pinned
-}
-
-fn pinned_owner<'a>(
-    session: &'a StatusViewSessionInput,
-    by_id: &HashMap<&str, &'a StatusViewSessionInput>,
-) -> Option<&'a StatusViewSessionInput> {
-    let mut cursor = Some(session);
-    let mut seen = HashSet::new();
-    while let Some(c) = cursor {
-        if c.is_pinned {
-            return Some(c);
-        }
-        if !seen.insert(c.id.as_str()) {
-            return None;
-        }
-        cursor = c
-            .opened_by_id
-            .as_deref()
-            .and_then(|pid| by_id.get(pid).copied());
-    }
-    None
-}
-
 fn build_status_view_layout_for_scope(
     sessions: &[StatusViewSessionInput],
     sections: &[PinSection],
@@ -2502,9 +2457,7 @@ fn build_status_view_layout_for_scope(
     scope_hidden_counts: &BTreeMap<String, usize>,
     now_ms: f64,
 ) -> StatusViewLayout {
-    let by_id: HashMap<&str, &StatusViewSessionInput> =
-        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
-    let pinned_ids = pinned_tree_ids(sessions);
+    let mut pinned_ids = HashSet::new();
     let mut ordered_sections: Vec<&PinSection> = sections.iter().collect();
     ordered_sections.sort_by(|a, b| {
         compare_fractional_indices(&a.order_key, &b.order_key).then_with(|| a.id.cmp(&b.id))
@@ -2524,18 +2477,19 @@ fn build_status_view_layout_for_scope(
     }
 
     for s in sessions {
-        if !pinned_ids.contains(s.id.as_str()) {
+        // Resolve each row before nesting, just like the shared phone planner.
+        if !s.is_pinned || !matches!(sv_tier(s, now_ms), RawTier::Focus) {
             continue;
         }
-        let owner = pinned_owner(s, &by_id);
-        let raw_sec = owner.and_then(|o| o.pin_section_id.as_deref());
-        if !sections_loaded && raw_sec.is_some() {
+        let resolved_sec = s.pin_section_id.as_deref();
+        if sections_loaded && resolved_sec.is_some_and(|id| !known_section_ids.contains(id)) {
             continue;
         }
-        let resolved_sec = raw_sec.filter(|sid| known_section_ids.contains(*sid));
-        let order_key = owner
-            .and_then(|o| o.order_key.as_deref())
-            .filter(|k| is_pin_order_key(k));
+        pinned_ids.insert(s.id.as_str());
+        if !sections_loaded && resolved_sec.is_some() {
+            continue;
+        }
+        let order_key = s.order_key.as_deref().filter(|k| is_pin_order_key(k));
         let recency = sv_row_activity(s, now_ms);
         buckets
             .entry(resolved_sec)
@@ -2546,7 +2500,7 @@ fn build_status_view_layout_for_scope(
     let mut hidden: HashMap<Option<&str>, usize> = HashMap::new();
     if sections_loaded {
         for (key, count) in scope_hidden_counts {
-            if *count == 0 {
+            if *count == 0 || (!key.is_empty() && !known_section_ids.contains(key.as_str())) {
                 continue;
             }
             let sec_key = if !key.is_empty() && known_section_ids.contains(key.as_str()) {
@@ -2770,7 +2724,9 @@ pub fn build_catalog_status_view(
         };
         if is_mine {
             mine_inputs.push(row_input.clone());
-        } else if row_input.is_pinned {
+        } else if row_input.is_pinned
+            && matches!(sv_tier(&row_input, ctx.now_ms as f64), RawTier::Focus)
+        {
             let key = row_input.pin_section_id.clone().unwrap_or_default();
             *scope_hidden_counts.entry(key).or_insert(0) += 1;
         }

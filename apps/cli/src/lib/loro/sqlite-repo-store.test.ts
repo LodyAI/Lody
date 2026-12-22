@@ -1,3 +1,4 @@
+import { leaseMetaPeer, destroyWorkspaceRepo } from '@lody/shared/meta-peer-lease';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -37,6 +38,7 @@ import { useTestDataDirectory } from '../../../tests/temporary-installation';
 import {
   AliasedRemoteCursorStore,
   createCliSqliteRepoStore,
+  cliMetaPeers,
   createSqliteRepoMaintenanceStore,
 } from './sqlite-repo-store';
 import { makeSqliteRepoMaintenance, SqliteRepoMaintenanceLegacy } from './sqlite-repo-maintenance';
@@ -91,6 +93,36 @@ afterEach(async () => {
 });
 
 describe('SQLite Loro repo store', () => {
+  it('reuses a Meta peer across SQLite command owners, but never while checked out', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-meta-'));
+    createdPaths.add(root);
+    const open = async () => {
+      const store = await createCliSqliteRepoStore('lease' as WorkspaceId, undefined, root);
+      const repo = await LoroRepo.create({
+        storageAdapter: store.storageAdapter,
+        metaDebounceCommitMs: 0,
+      });
+      await leaseMetaPeer(repo, cliMetaPeers(store.dbPath, root));
+      return repo;
+    };
+    const seen = new Set<string>();
+    for (let i = 0; i < 20; i++) {
+      const repo = await open();
+      const meta = repo.getMeta();
+      seen.add(meta.peerId());
+      meta.set(['m', 'session-' + i, 'title'], 'test', 100 - i);
+      expect(meta.getEntry(['m', 'session-' + i, 'title'])?.clock.logicalCounter).toBe(i);
+      await destroyWorkspaceRepo(repo);
+      expect(seen.has(meta.peerId())).toBe(false);
+    }
+    expect(seen.size).toBe(1);
+    const [a, b] = await Promise.all([open(), open()]);
+    expect(a.getMeta().peerId()).not.toBe(b.getMeta().peerId());
+    expect([a, b].filter((r) => seen.has(r.getMeta().peerId()))).toHaveLength(1);
+    expect(a.getMeta().scan({ prefix: ['m'] })).toHaveLength(20);
+    await Promise.all([a, b].map(destroyWorkspaceRepo));
+  });
+
   it.each(['esm', 'cjs'] as const)(
     'keeps %s write failures unchanged across nested storage capabilities',
     async (entry) => {

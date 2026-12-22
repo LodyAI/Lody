@@ -14,6 +14,7 @@ import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useAtomValue } from 'jotai';
 import {
+  BookOpen,
   Globe,
   HardDrive,
   Lock,
@@ -22,6 +23,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   ShieldCheck,
   Trash2,
   X,
@@ -34,7 +36,10 @@ import {
   type MachineId,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
-import type { SorbetScannedPluginEntry } from '@lody/shared/local-machine-rpc';
+import type {
+  SorbetHostSettingsUpdate,
+  SorbetScannedPluginEntry,
+} from '@lody/shared/local-machine-rpc';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { SearchableSelect } from '@/components/shared/searchable-select';
@@ -2752,6 +2757,340 @@ export function PermissionsPanel() {
         ))}
       </div>
       */}
+    </div>
+  );
+}
+
+/* ── tools ──────────────────────────────────────────────────────────────── */
+
+type ToolPolicy = NonNullable<SorbetHostSettingsUpdate['tools']>;
+
+/** Control replaces the whole `tools` object, so every edit carries the rest of it. */
+function mergePlainObjects(
+  current: unknown,
+  patch: Record<string, unknown>
+): Record<string, unknown> {
+  const next: Record<string, unknown> =
+    current && typeof current === 'object' && !Array.isArray(current)
+      ? { ...(current as Record<string, unknown>) }
+      : {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    next[key] =
+      value !== null && typeof value === 'object' && !Array.isArray(value)
+        ? mergePlainObjects(next[key], value as Record<string, unknown>)
+        : value;
+  }
+  return next;
+}
+
+export function ToolsPanel() {
+  const { t } = useTranslation();
+  const host = useHostSettings();
+  const [hostError, setHostError] = useState<string | null>(null);
+
+  const runHostUpdate = (patch: SorbetHostSettingsUpdate) => {
+    setHostError(null);
+    void host.update(patch).catch(() => {
+      setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+    });
+  };
+
+  const tools = host.settings?.tools;
+  const updateTools = (patch: ToolPolicy) => {
+    runHostUpdate({
+      tools: mergePlainObjects(
+        tools,
+        patch as unknown as Record<string, unknown>
+      ) as unknown as ToolPolicy,
+    });
+  };
+  const toolsUnavailable = !host.toolsSupported;
+  const disabled = toolsUnavailable || !host.settings;
+  const unsupportedBadge =
+    toolsUnavailable && host.status !== 'loading' ? <Unsupported /> : undefined;
+
+  const read = tools?.read;
+  const search = tools?.search;
+  const edit = tools?.edit;
+
+  return (
+    <div {...stylex.props(parts.panel)}>
+      {hostError ? (
+        <NoticeBanner tone="danger" role="alert">
+          {hostError}
+        </NoticeBanner>
+      ) : null}
+
+      <div {...stylex.props(ps.sub)}>
+        <span>{t('harness.tools.readTitle', 'Reading')}</span>
+      </div>
+      <div {...stylex.props(parts.rows)}>
+        <Row
+          title={
+            <>
+              <BookOpen size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+              {t('harness.tools.summarizeTitle', 'Summarize large files')}
+            </>
+          }
+          hint={t(
+            'harness.tools.summarizeHint',
+            'Send a structural outline instead of the whole file when a source file is very large.'
+          )}
+          badge={unsupportedBadge}
+        >
+          <Switch
+            label={t('harness.tools.summarizeTitle', 'Summarize large files')}
+            checked={read?.summarize?.enabled ?? true}
+            disabled={disabled}
+            onChange={(enabled) => updateTools({ read: { summarize: { enabled } } })}
+          />
+        </Row>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <BookOpen size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.stripAnsiTitle', 'Strip terminal formatting')}
+              </>
+            }
+            hint={t(
+              'harness.tools.stripAnsiHint',
+              'Remove ANSI color and escape sequences from file reads.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.stripAnsiTitle', 'Strip terminal formatting')}
+              checked={read?.stripAnsi ?? true}
+              disabled={disabled}
+              onChange={(stripAnsi) => updateTools({ read: { stripAnsi } })}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <BookOpen size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.selectorGrammarTitle', 'Strict range selectors')}
+              </>
+            }
+            hint={t(
+              'harness.tools.selectorGrammarHint',
+              'Reject malformed line-range selectors instead of reading the whole file.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.selectorGrammarTitle', 'Strict range selectors')}
+              checked={read?.selectorGrammar ?? true}
+              disabled={disabled}
+              onChange={(selectorGrammar) => updateTools({ read: { selectorGrammar } })}
+            />
+          </Row>
+        </div>
+      </div>
+
+      <div {...stylex.props(ps.sub)}>
+        <span>{t('harness.tools.searchTitle', 'Search')}</span>
+      </div>
+      <div {...stylex.props(parts.rows)}>
+        <Row
+          title={
+            <>
+              <Search size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+              {t('harness.tools.backendTitle', 'Search backend')}
+            </>
+          }
+          hint={t(
+            'harness.tools.backendHint',
+            'Auto uses ripgrep when the workspace allows it and falls back to the built-in walker.'
+          )}
+          badge={unsupportedBadge}
+        >
+          <Segmented
+            label={t('harness.tools.backendTitle', 'Search backend')}
+            value={search?.backend ?? 'auto'}
+            disabled={disabled}
+            onChange={(backend) =>
+              updateTools({ search: { backend: backend as 'auto' | 'walk' | 'ripgrep' } })
+            }
+            options={[
+              { id: 'auto', label: t('harness.tools.backendAuto', 'Auto') },
+              { id: 'walk', label: t('harness.tools.backendWalk', 'Built-in') },
+              { id: 'ripgrep', label: t('harness.tools.backendRipgrep', 'ripgrep') },
+            ]}
+          />
+        </Row>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Search size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.gitignoreTitle', 'Respect .gitignore')}
+              </>
+            }
+            hint={t(
+              'harness.tools.gitignoreHint',
+              'Hide ignored and dot files from search results.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.gitignoreTitle', 'Respect .gitignore')}
+              checked={search?.respectGitignore ?? true}
+              disabled={disabled}
+              onChange={(respectGitignore) => updateTools({ search: { respectGitignore } })}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Search size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.directoryCacheTitle', 'Directory cache')}
+              </>
+            }
+            hint={t(
+              'harness.tools.directoryCacheHint',
+              'Reuse recent directory listings between searches for faster results.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.directoryCacheTitle', 'Directory cache')}
+              checked={search?.directoryCache?.enabled ?? true}
+              disabled={disabled}
+              onChange={(enabled) => updateTools({ search: { directoryCache: { enabled } } })}
+            />
+          </Row>
+        </div>
+      </div>
+
+      <div {...stylex.props(ps.sub)}>
+        <span>{t('harness.tools.editTitle', 'Editing')}</span>
+      </div>
+      <div {...stylex.props(parts.rows)}>
+        <Row
+          title={
+            <>
+              <Pencil size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+              {t('harness.tools.editModeTitle', 'Edit mode')}
+            </>
+          }
+          hint={t(
+            'harness.tools.editModeHint',
+            'Anchored edits use snapshot tags to verify the file has not changed since it was read.'
+          )}
+          badge={unsupportedBadge}
+        >
+          <Segmented
+            label={t('harness.tools.editModeTitle', 'Edit mode')}
+            value={edit?.mode ?? 'exact'}
+            disabled={disabled}
+            onChange={(mode) => updateTools({ edit: { mode: mode as 'exact' | 'anchored' } })}
+            options={[
+              { id: 'exact', label: t('harness.tools.editModeExact', 'Exact text') },
+              { id: 'anchored', label: t('harness.tools.editModeAnchored', 'Anchored') },
+            ]}
+          />
+        </Row>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Pencil size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.seenLinesTitle', 'Seen-lines guard')}
+              </>
+            }
+            hint={t(
+              'harness.tools.seenLinesHint',
+              'Require the agent to read lines before editing them.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.seenLinesTitle', 'Seen-lines guard')}
+              checked={edit?.seenLines?.enabled ?? true}
+              disabled={disabled}
+              onChange={(enabled) => updateTools({ edit: { seenLines: { enabled } } })}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Pencil size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.recoveryTitle', 'Recover stale edits')}
+              </>
+            }
+            hint={t(
+              'harness.tools.recoveryHint',
+              'When a read is out of date, try to map the edit onto the changed file.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.recoveryTitle', 'Recover stale edits')}
+              checked={edit?.recovery?.enabled ?? true}
+              disabled={disabled}
+              onChange={(enabled) => updateTools({ edit: { recovery: { enabled } } })}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Pencil size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.syntaxCheckTitle', 'Syntax check')}
+              </>
+            }
+            hint={t(
+              'harness.tools.syntaxCheckHint',
+              'Check edited source files parse before committing the change.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.syntaxCheckTitle', 'Syntax check')}
+              checked={edit?.recovery?.syntaxCheck ?? true}
+              disabled={disabled || edit?.recovery?.enabled === false}
+              onChange={(syntaxCheck) => updateTools({ edit: { recovery: { syntaxCheck } } })}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Pencil size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.rejectTruncatedWriteBackTitle', 'Reject truncated write-back')}
+              </>
+            }
+            hint={t(
+              'harness.tools.rejectTruncatedWriteBackHint',
+              'Refuse to write back a file whose read output was truncated.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t(
+                'harness.tools.rejectTruncatedWriteBackTitle',
+                'Reject truncated write-back'
+              )}
+              checked={edit?.rejectTruncatedWriteBack ?? true}
+              disabled={disabled}
+              onChange={(rejectTruncatedWriteBack) =>
+                updateTools({ edit: { rejectTruncatedWriteBack } })
+              }
+            />
+          </Row>
+        </div>
+      </div>
     </div>
   );
 }

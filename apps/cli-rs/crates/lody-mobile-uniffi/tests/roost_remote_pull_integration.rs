@@ -1356,6 +1356,7 @@ fn legacy_session_command_propagates_meta_receive_halted_instead_of_swallowing()
                         data: RpcResult::Ack {
                             tx_id: TxId(1),
                             room_tx_id: TxId(1),
+                            receiving_held: false,
                         },
                     },
                 };

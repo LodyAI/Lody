@@ -2,6 +2,7 @@
 
 Status: implemented
 Translation: current
+Archived: 2026-12-21
 PR: https://github.com/LodyAI/Lody/pull/3226
 
 English | [中文](2026-11-23-ci-typecheck-tsgo.zh.md)

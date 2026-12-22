@@ -160,7 +160,24 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     // A new top-level conversation lands at the top of Status Focus. Sessions
     // opened by another conversation and child Tabs render nested under their
     // opener, so they keep no key and never reorder the root row.
-    if (!payload.parentSessionId && !payload.openedBySessionId && !payload.openedByRootSessionId) {
+    const parentId =
+      payload.parentConversationId === null
+        ? undefined
+        : (payload.parentConversationId ??
+          payload.openedByRootSessionId ??
+          payload.openedBySessionId);
+    if (payload.openedBySessionId) result.sessionMeta.openedBySessionId = payload.openedBySessionId;
+    if (payload.openedByRootSessionId)
+      result.sessionMeta.openedByRootSessionId = payload.openedByRootSessionId;
+    if (payload.parentConversationId !== undefined)
+      result.sessionMeta.parentConversationId = payload.parentConversationId;
+    if (!payload.parentSessionId && parentId) {
+      const parent = readSessionMeta(parentId);
+      if (parent?.isPinned && parent.pinSectionId && !parent.isArchived) {
+        result.sessionMeta.isPinned = true;
+        result.sessionMeta.pinSectionId = parent.pinSectionId;
+      }
+    } else if (!payload.parentSessionId) {
       const orderKey = payload.orderKey ?? planNewSessionOrderKey?.();
       if (orderKey) result.sessionMeta.orderKey = orderKey;
       if (payload.isPinned === true) {

@@ -2850,3 +2850,193 @@ void test('makeSqliteDesktopKeyDeliveryStore scopes workspace removal to account
   makeSqliteDesktopKeyDeliveryStore(() => missingDb).removeWorkspace('team', 'C')
   assert.equal(existsSync(missingDb), false)
 })
+
+void test('makeDesktopKeyDelivery blocks same-process re-hydration after e2ee_restart-required and resumes on fresh instance', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeDesktopKeyDelivery, makeSqliteDesktopKeyDeliveryStore } =
+    await import('./e2ee-key-delivery.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-delivery-restart-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'key-delivery.sqlite')
+  const requestId = 'ee'.repeat(16)
+  const device = 'ff'.repeat(32)
+  let rounds = 0
+  let failRestartRequired = true
+  const createDelivery = (generation) => {
+    const clock = fakeKeyDeliveryTimers()
+    const store = makeSqliteDesktopKeyDeliveryStore(() => dbPath)
+    t.after(() => store.close())
+    return makeDesktopKeyDelivery({
+      identity: () => ({ userId: 'A', generation }),
+      now: () => 1_000,
+      timers: () => clock.timers,
+      remember: () => {},
+      code: (err) => (err instanceof Error ? err.message : 'e2ee_network'),
+      scope: () => (work) =>
+        Effect.runPromise(
+          work({
+            accountId: 'A',
+            readers: new Map(),
+            bootstrap: { deviceCredential: () => Effect.succeed('cred') },
+            host: {
+              open: () => Effect.void,
+              beginCloseWorkspace: () => Effect.succeed(Effect.void),
+              status: () => Effect.succeed({ hasCurrentKey: true, position: 'p1' }),
+              keyDeliveryTarget: () => Effect.succeed(true),
+              distributeKeys: () => {
+                rounds += 1
+                return failRestartRequired
+                  ? Effect.fail(new Error('e2ee_restart-required'))
+                  : Effect.void
+              },
+              keyDeliveryEvidence: () => Effect.succeed('delivered')
+            }
+          })
+        ),
+      cloud: async () => ({
+        accountId: 'A',
+        client: {
+          mailbox: () => ({}),
+          staging: () => ({}),
+          history: () => Effect.succeed({ recordsHex: [], nextCursor: null })
+        }
+      }),
+      run: (_account, effect) => Effect.runPromise(effect),
+      store
+    })
+  }
+
+  const first = createDelivery(1)
+  first.track('A', 'team', requestId, device)
+  await first.idle('A', 'team')
+  assert.equal(rounds, 1)
+
+  // Subsequent polls on the same process instance must not re-hydrate or loop.
+  assert.deepEqual(first.list('A', 'team'), [])
+  first.retryDue('A', 'team')
+  await first.idle('A', 'team')
+  assert.equal(first.retryNow('A', 'team', requestId), null)
+  assert.equal(rounds, 1)
+
+  // A fresh instance backed by the same SQLite row resumes delivery after restart.
+  failRestartRequired = false
+  const restarted = createDelivery(2)
+  const hydrated = restarted.list('A', 'team')
+  assert.equal(hydrated.length, 1)
+  assert.equal(hydrated[0].requestId, requestId)
+  await restarted.idle('A', 'team')
+  assert.equal(rounds, 2)
+  assert.deepEqual(restarted.list('A', 'team'), [{ requestId, state: 'delivered' }])
+
+  // dropWorkspace clears the per-process block so a later persisted row can hydrate again.
+  first.dropWorkspace('team', 'A')
+  assert.deepEqual(first.list('A', 'team'), [])
+})
+
+void test('makeSqliteDesktopKeyDeliveryStore.close closes handles and track eviction removes undelivered rows', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeDesktopKeyDelivery, makeSqliteDesktopKeyDeliveryStore } =
+    await import('./e2ee-key-delivery.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-delivery-evict-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'key-delivery.sqlite')
+  const store = makeSqliteDesktopKeyDeliveryStore(() => dbPath)
+  const evictedId = '00'.padStart(32, '0')
+  store.upsert('A', 'team', {
+    requestId: evictedId,
+    device: 'aa'.repeat(32),
+    state: 'pending',
+    attempts: 0,
+    retryAt: 0
+  })
+  // close() is idempotent and releases the open handle while preserving persisted rows.
+  store.close()
+  store.close()
+  assert.deepEqual(
+    store.list('A', 'team').map((r) => r.requestId),
+    [evictedId]
+  )
+
+  const clock = fakeKeyDeliveryTimers()
+  const delivery = makeDesktopKeyDelivery({
+    identity: () => ({ userId: 'A', generation: 1 }),
+    now: () => 1_000,
+    timers: () => clock.timers,
+    remember: () => {},
+    code: () => 'e2ee_network',
+    scope: () => (work) =>
+      Effect.runPromise(
+        work({
+          accountId: 'A',
+          readers: new Map(),
+          bootstrap: { deviceCredential: () => Effect.succeed('cred') },
+          host: {
+            open: () => Effect.void,
+            beginCloseWorkspace: () => Effect.succeed(Effect.void),
+            status: () => Effect.succeed({ hasCurrentKey: true, position: 'p1' }),
+            keyDeliveryTarget: () => Effect.succeed(true),
+            distributeKeys: () => Effect.fail(new Error('e2ee_network')),
+            keyDeliveryEvidence: () => Effect.succeed('delivered')
+          }
+        })
+      ),
+    cloud: async () => ({
+      accountId: 'A',
+      client: {
+        mailbox: () => ({}),
+        staging: () => ({}),
+        history: () => Effect.succeed({ recordsHex: [], nextCursor: null })
+      }
+    }),
+    run: (_account, effect) => Effect.runPromise(effect),
+    store
+  })
+  for (let index = 1; index <= 32; index += 1) {
+    delivery.track('A', 'team', index.toString(16).padStart(32, '0'), 'bb'.repeat(32))
+  }
+  await delivery.idle('A', 'team')
+  const persisted = store.list('A', 'team').map((r) => r.requestId)
+  assert.equal(persisted.length, 32)
+  assert.equal(persisted.includes(evictedId), false)
+  store.close()
+})
+
+void test(
+  'a failed initial memberSubmit marks pendingMemberJoin unsubmitted and retries idempotently',
+  { timeout: 30_000 },
+  async (t) => {
+    let failSubmit = true
+    const f = await twoDeviceMemberJoin(t, {
+      latency: (name) =>
+        failSubmit && name === 'memberSubmit' ? Effect.fail(new Error('e2ee_network')) : Effect.void
+    })
+    await f.approver.open('team')
+    const linkSecret = Buffer.alloc(16, 0xaa).toString('base64url')
+    await assert.rejects(f.joiner.prepareMemberJoin(f.offer, { linkSecret }), /e2ee_network/)
+    const unsubmitted = await f.joiner.pendingMemberJoin('team')
+    assert.ok(unsubmitted?.requestId)
+    assert.equal(unsubmitted.submitted, false)
+
+    // Network recovers and the link is reopened without #s= (linkSecret omitted):
+    // retrying prepareMemberJoin must reuse the persisted requestMac and exact saved request.
+    failSubmit = false
+    const submitted = await f.submit()
+    assert.equal(submitted.requestId, unsubmitted.requestId)
+    assert.match(submitted.requestMac ?? '', /^[0-9a-f]{64}$/)
+    const afterSubmit = await f.joiner.pendingMemberJoin('team')
+    assert.equal(afterSubmit?.requestId, unsubmitted.requestId)
+    assert.equal(afterSubmit?.submitted, undefined)
+
+    await f.approver.memberJoinRequests('team')
+    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+    let claimed = await f.joiner.claimMemberJoin('team', submitted.requestId)
+    for (let attempt = 0; !claimed.ready && attempt < 3; attempt++)
+      claimed = await f.joiner.claimMemberJoin('team', submitted.requestId)
+    assert.equal(claimed.ready, true)
+  }
+)

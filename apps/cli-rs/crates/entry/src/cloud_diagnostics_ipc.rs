@@ -49,7 +49,7 @@ pub(crate) async fn handle_probe_state(
         phase: "running".to_string(),
         startup_stage: "ready".to_string(),
         machine_id: st.machine_id.clone(),
-        user_id: st.local_user_id.clone(),
+        user_id: st.current_local_user_id(),
         pid: std::process::id(),
         updated_at_ms,
         mounted_workspaces,

@@ -124,14 +124,14 @@ uuid = { version = "=1.29.3", features = ["v4"] }
 zeroize = { version = "=1.9.2", features = ["alloc", "derive"] }
 zstd = "=0.14.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-loro = "=1.21.0"
+loro = "=1.21.2"
 flock-rs = { git = "https://github.com/loro-dev/flock", rev = "928f7f95b2ebb71e2e701d13daea05438888fbcd" }
-loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae", default-features = false }
-loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae", features = ["content"] }
-loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae", default-features = false }
-loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae" }
-loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae" }
-loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae" }
+loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "abedba0ff211f00896c697c354b83c07ce1d5aa6", default-features = false }
+loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "abedba0ff211f00896c697c354b83c07ce1d5aa6", features = ["content"] }
+loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "abedba0ff211f00896c697c354b83c07ce1d5aa6", default-features = false }
+loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "abedba0ff211f00896c697c354b83c07ce1d5aa6" }
+loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "abedba0ff211f00896c697c354b83c07ce1d5aa6" }
+loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "abedba0ff211f00896c697c354b83c07ce1d5aa6" }
 zip = { version = "=9.9.0", default-features = false }
 
 # Optimize external dependencies (crypto, CRDT, Roost/Flock, compression, SQLite)

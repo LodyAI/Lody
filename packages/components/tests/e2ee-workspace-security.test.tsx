@@ -1527,6 +1527,88 @@ describe('recovery vault settings actions', () => {
       revokedView.done();
     }
   });
+
+  it('keeps password inputs intact when async submit fails and clears them on close or success', async () => {
+    let failReplace = true;
+    const view = await mount(
+      {
+        hasVault: true,
+        replaceable: true,
+        replacing: false,
+        methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+        covered: [workspace('a', { kind: 'verified', update: 1 })],
+        uncovered: [],
+      },
+      {
+        'e2ee.replaceRecoveryVault': () => {
+          if (failReplace) throw new Error('e2ee_recovery_unavailable');
+          return { outcome: 'Committed' };
+        },
+      }
+    );
+    try {
+      await view.click('e2ee.recovery.passwordSet');
+      const replaceRadio = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="e2ee-recovery-choice-replace"]'
+      )!;
+      await act(async () => replaceRadio.click());
+      await typeInput('e2ee-recovery-new-password', 'keep-this-password-1');
+      await typeInput('e2ee-recovery-confirm-password', 'keep-this-password-1');
+      await act(async () => dialogButton('e2ee.recovery.switchReplaceSubmit')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+      expect(
+        document.body.querySelector<HTMLInputElement>('[data-testid="e2ee-recovery-new-password"]')
+          ?.value
+      ).toBe('keep-this-password-1');
+      expect(
+        document.body.querySelector<HTMLInputElement>(
+          '[data-testid="e2ee-recovery-confirm-password"]'
+        )?.value
+      ).toBe('keep-this-password-1');
+
+      failReplace = false;
+      await act(async () => dialogButton('e2ee.recovery.switchReplaceSubmit')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+      expect(document.body.querySelector('[data-testid="e2ee-recovery-new-password"]')).toBeNull();
+    } finally {
+      view.done();
+    }
+
+    let failCreate = true;
+    const createView = await mount(
+      {
+        hasVault: false,
+        replaceable: true,
+        replacing: false,
+        covered: [],
+        uncovered: [],
+      },
+      {
+        'e2ee.createRecoveryVault': () => {
+          if (failCreate) throw new Error('e2ee_recovery_unavailable');
+          return { outcome: 'created', vaultId: 'a'.repeat(32) };
+        },
+      }
+    );
+    try {
+      await createView.click('e2ee.recovery.createWithPassword');
+      await typeInput('e2ee-recovery-new-password', 'create-password-1234');
+      await typeInput('e2ee-recovery-confirm-password', 'create-password-1234');
+      await act(async () => dialogButton('e2ee.recovery.createWithPassword')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+      expect(
+        document.body.querySelector<HTMLInputElement>('[data-testid="e2ee-recovery-new-password"]')
+          ?.value
+      ).toBe('create-password-1234');
+
+      failCreate = false;
+      await act(async () => dialogButton('e2ee.recovery.createWithPassword')!.click());
+      for (let tick = 0; tick < 10; tick++) await act(async () => {});
+      expect(document.body.querySelector('[data-testid="e2ee-recovery-new-password"]')).toBeNull();
+    } finally {
+      createView.done();
+    }
+  });
 });
 
 describe('encrypted workspace settings entry failures', () => {
@@ -2589,6 +2671,27 @@ describe('encrypted workspace settings', () => {
     expect(container.textContent).toBe('ordinary settings');
     expect(container.querySelector('[role=status]')).toBeNull();
   });
+  it('redirects plaintext workspaces away from /settings/encryption to workspace settings', async () => {
+    navigation.target = null;
+    store.set(currentWorkspaceSlugAtom, 'plain-team');
+    store.set(workspaceContentModeAtom, {
+      accountId: 'account',
+      workspaceSlug: 'plain-team',
+      workspaceId: 'plain-id',
+      descriptor: {
+        workspaceId: 'plain-id',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      },
+    } as never);
+    await render('encryption');
+    expect(navigation.target).toEqual({
+      to: '/$workspaceName/settings/workspace',
+      params: { workspaceName: 'plain-team' },
+      replace: true,
+    });
+    expect(container.textContent).toContain('ordinary settings');
+  });
 });
 
 it.each([true, false, undefined])(
@@ -2801,6 +2904,71 @@ describe('authorized device identities', () => {
       expect(detail.querySelector('span > span')).toBeNull();
       await act(async () => detail.click());
       expect(container.textContent).toContain(device.deviceId);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('falls back to workspaceId when workspaceName is empty for irreversible last-personal revocation', async () => {
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const revoked: { key: string; confirmed: boolean }[] = [];
+    try {
+      await act(async () =>
+        root.render(
+          <E2eeDevicesPanel
+            workspaceId="ws-fallback-id"
+            workspaceName="   "
+            state={{
+              epoch: 1,
+              rotationRequired: false,
+              mayRotate: true,
+              updatePending: false,
+              devices: [
+                {
+                  key: 'ab'.repeat(32),
+                  kind: 'personal',
+                  machineId: null,
+                  self: true,
+                  mayRevoke: true,
+                  requiresRecoveryConfirmation: true,
+                  recoveryDeviceAvailable: false,
+                },
+              ],
+            }}
+            onRetry={() => {}}
+            onRevoke={(key, confirmation) => {
+              revoked.push({ key, confirmed: confirmation?.confirmedRecoveryOnly === true });
+            }}
+          />
+        )
+      );
+      await act(async () =>
+        (container.querySelector('[data-testid="e2ee-device-revoke"]') as HTMLButtonElement).click()
+      );
+      await act(async () =>
+        (
+          document.querySelector('[data-testid="e2ee-last-personal-proceed"]') as HTMLButtonElement
+        ).click()
+      );
+      const revokeBtn = document.querySelector(
+        '[data-testid="e2ee-last-personal-revoke"]'
+      ) as HTMLButtonElement;
+      const input = document.querySelector(
+        '[data-testid="e2ee-last-personal-workspace-input"]'
+      ) as HTMLInputElement;
+      expect(revokeBtn.disabled).toBe(true);
+      const setInputValue = (value: string) => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        setter.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      await act(async () => setInputValue('wrong-id'));
+      expect(revokeBtn.disabled).toBe(true);
+      await act(async () => setInputValue('ws-fallback-id'));
+      expect(revokeBtn.disabled).toBe(false);
+      await act(async () => revokeBtn.click());
+      expect(revoked).toEqual([{ key: 'ab'.repeat(32), confirmed: true }]);
     } finally {
       await act(async () => root.unmount());
     }

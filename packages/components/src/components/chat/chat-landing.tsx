@@ -3139,7 +3139,12 @@ function WorkspaceChatLanding({
         }
         if (!response.success) {
           throw new Error(
-            response.message?.trim() || response.error || fastPathError || fallbackMessage
+            response.error === 'unsupported_protocol'
+              ? t(
+                  'chat.localBranchesUnsupported',
+                  'Update Lody on this machine to load branches in an encrypted workspace.'
+                )
+              : response.message?.trim() || response.error || fastPathError || fallbackMessage
           );
         }
 
@@ -6214,6 +6219,19 @@ function WorkspaceChatLanding({
      mobile home row: the freshest message timestamp across the project's
      sessions (semantic age label) and the count of sessions with
      unread messages (badge). */
+  const mobileChildSessionsByParent = useMemo(
+    () => (isMobile ? buildChildSessionsByParent(visibleAllActiveSessions) : new Map()),
+    [isMobile, visibleAllActiveSessions]
+  );
+  /** A conversation is unread when any of its tabs is. */
+  const mobileConversationHasUnread = useCallback(
+    (session: (typeof visibleSessions)[number]) =>
+      sessionHasUnreadMessages(session) ||
+      (mobileChildSessionsByParent.get(session.id) ?? []).some(
+        (child: (typeof visibleAllActiveSessions)[number]) => sessionHasUnreadMessages(child)
+      ),
+    [mobileChildSessionsByParent]
+  );
   const localProjectActivity = useMemo(() => {
     const latest = new Map<string, number>();
     const unread = new Map<string, number>();
@@ -6224,12 +6242,12 @@ function WorkspaceChatLanding({
       if (typeof session.lastMessageAt === 'number' && Number.isFinite(session.lastMessageAt)) {
         const prev = latest.get(key) ?? 0;
         if (session.lastMessageAt > prev) latest.set(key, session.lastMessageAt);
-        const isUnread = sessionHasUnreadMessages(session);
+        const isUnread = mobileConversationHasUnread(session);
         if (isUnread) unread.set(key, (unread.get(key) ?? 0) + 1);
       }
     }
     return { latest, unread };
-  }, [isMobile, visibleSessions]);
+  }, [isMobile, mobileConversationHasUnread, visibleSessions]);
   const mobileHomeLocalProjects = useMemo<MobileHomeLocalProject[]>(() => {
     if (!isMobile) return [];
     const availableProjects = Array.from(visibleLocalProjectMap.values()).map((entry) => {
@@ -6310,11 +6328,11 @@ function WorkspaceChatLanding({
     for (const session of visibleSessions) {
       const repoFullName = getSessionGitHubRepoFullName(session);
       if (!repoFullName) continue;
-      if (!sessionHasUnreadMessages(session)) continue;
+      if (!mobileConversationHasUnread(session)) continue;
       unread.set(repoFullName, (unread.get(repoFullName) ?? 0) + 1);
     }
     return unread;
-  }, [isMobile, visibleSessions]);
+  }, [isMobile, mobileConversationHasUnread, visibleSessions]);
   const mobileHomeGitHubRepositories = useMemo<MobileHomeGitHubRepository[]>(() => {
     if (!isMobile) return [];
     /* Flat list sorted newest-first by latest message; repos with no
@@ -6483,10 +6501,6 @@ function WorkspaceChatLanding({
     }
     return map;
   }, [activeOrganization?.members, chatScope]);
-  const mobileChildSessionsByParent = useMemo(
-    () => (isMobile ? buildChildSessionsByParent(visibleAllActiveSessions) : new Map()),
-    [isMobile, visibleAllActiveSessions]
-  );
   /* Relation records for the LIST ROW a conversation nests under: the same
      active list the desktop sidebar reads (child Tabs included, so a Session a
      Tab opened nests under the Tab's owner) plus the archived records, so an
@@ -8565,7 +8579,6 @@ function WorkspaceChatLanding({
       <>
         {scanToJoin.dialog}
         <MobileHomeScreen
-          onScanToJoin={scanToJoin.open}
           workspace={mobileHomeWorkspace}
           workspaceOptions={mobileHomeWorkspaceOptions}
           machines={mobileHomeMachines}
@@ -8593,7 +8606,6 @@ function WorkspaceChatLanding({
           onClearChatFilters={handleClearChatFilters}
           labels={{
             switchWorkspace: t('organization.switchWorkspace', 'Switch workspace'),
-            scanToJoin: t('e2ee.scanJoin.action'),
             connectionBanner: {
               loading: t('chat.mobileHome.connectionBanner.loading', '连接中…'),
               reconnecting: t('chat.mobileHome.connectionBanner.reconnecting', '正在重连…'),
@@ -8888,6 +8900,7 @@ function WorkspaceChatLanding({
               userEmail={currentUser?.email ?? null}
               workspaces={mobileHomeWorkspaceOptions}
               onSelect={handleMobileHomeWorkspaceSelect}
+              onScanToJoin={scanToJoin.open}
               /* "Create Workspace" pops the dedicated mobile create sheet
                  below — it's a 2-field form (name + slug), so a focused
                  bottom-sheet beats a full-screen settings detour. The
@@ -8907,6 +8920,7 @@ function WorkspaceChatLanding({
               labels={{
                 title: t('organization.switchWorkspace', '切换工作空间'),
                 workspacesHeading: t('organization.workspaces', 'Workspaces'),
+                scanToJoin: t('e2ee.scanJoin.action'),
                 createWorkspace: t('organization.createNew', 'Create Workspace'),
                 inviteMembers: t('organization.inviteMembers', 'Invite members'),
               }}

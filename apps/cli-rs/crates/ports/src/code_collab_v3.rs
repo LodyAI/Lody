@@ -308,6 +308,8 @@ pub struct CodeCollabV3Capabilities {
     pub code_collab_v3_e2ee_files: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_collab_v3_e2ee_diff: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_collab_v3_e2ee_save: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_collab_v3_local_files: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,6 +345,14 @@ impl CodeCollabV3Capabilities {
             code_collab_v3_e2ee_files: Some(1),
             code_collab_v3_e2ee_diff: Some(1),
             ..Self::default()
+        }
+    }
+
+    /// Signed owner writes require the full encrypted read plane.
+    pub fn e2ee_save_plane() -> Self {
+        Self {
+            code_collab_v3_e2ee_save: Some(1),
+            ..Self::e2ee_body_read_plane()
         }
     }
 

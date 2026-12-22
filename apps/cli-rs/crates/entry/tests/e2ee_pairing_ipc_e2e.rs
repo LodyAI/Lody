@@ -5,8 +5,8 @@ use lody_app::{
     VerifiedPrincipal,
 };
 use lody_entry::{
-    DaemonRunMetadata, DispatchPlan, LocalDaemonOptions, execute_offline_oneshot, parse_cli_args,
-    serve_local_daemon_with_options,
+    DaemonRunMetadata, DispatchPlan, LocalDaemonOptions, OneShotAction, execute_offline_oneshot,
+    parse_cli_args, serve_local_daemon_with_options,
 };
 use lody_ports::MachineId;
 use serde_json::{Value, json};
@@ -311,12 +311,13 @@ fn parse(args: &[&str]) -> PortResult<DispatchPlan> {
 fn e2ee_pair_confirmation_preserves_all_groups_and_escapes_machine_controls() {
     let summary = "bd2d520c d651d76b 90c30c3e 98930a2d 64109b44 e7ba7c87 d751b076 057eafce";
     let machine = "machine\n\x1b[2J";
+    let workspace = "workspace\n\x1b[2J";
     let render = |json| {
         let mut output = Vec::new();
         lody_entry::PairArgs::write_confirmation(
             &mut output,
             json,
-            "workspace",
+            workspace,
             machine,
             "os-keystore",
             summary,
@@ -325,21 +326,63 @@ fn e2ee_pair_confirmation_preserves_all_groups_and_escapes_machine_controls() {
         String::from_utf8(output).unwrap()
     };
     let human = render(false);
-    assert!(human.contains("Waiting for approval"));
-    assert!(human.contains("Workspace: workspace"));
-    assert!(human.contains("Protection: os-keystore"));
+    assert!(human.contains("[ NOT CONNECTED ]  Waiting for approval in Lody"));
+    assert!(human.contains("Verification Code"));
+    assert!(human.contains("workspace\\n\\x1b[2J"));
+    assert!(human.contains("os-keystore"));
     assert!(!human.contains('\x1b'));
-    assert!(human.contains("machine\\n"));
-    assert_eq!(human.lines().last(), Some(summary));
+    assert!(human.contains("bd2d520c   d651d76b   90c30c3e   98930a2d"));
+    assert!(human.contains("64109b44   e7ba7c87   d751b076   057eafce"));
     let progress = render(true);
     assert_eq!(progress.lines().count(), 1);
     assert_eq!(
         serde_json::from_str::<Value>(&progress).unwrap(),
         json!({
-            "status": "waitingForApproval", "machineId": machine, "workspaceId": "workspace",
+            "status": "waitingForApproval", "machineId": machine, "workspaceId": workspace,
             "protection": "os-keystore", "confirmationSummary": summary,
         })
     );
+}
+
+/// `--start` rides on the same one-shot pairing plan. The library path never starts a daemon
+/// itself (the one-shot runtime still holds the storage lease), so it refuses the flag instead of
+/// pairing and silently skipping the start.
+#[test]
+fn pair_start_parses_to_the_pairing_plan_and_is_not_honored_by_the_library_path() {
+    let plain = parse(&["pair", "--offer", SYNTHETIC_SECRET, "--json"]).unwrap();
+    let started = parse(&["pair", "--offer", SYNTHETIC_SECRET, "--start", "--json"]).unwrap();
+    assert_ne!(plain, started);
+    assert_eq!(
+        started,
+        parse(&[
+            "machine",
+            "pair",
+            "--e2ee-offer",
+            SYNTHETIC_SECRET,
+            "--json",
+            "--start"
+        ])
+        .unwrap()
+    );
+    assert!(!format!("{started:?}").contains(SYNTHETIC_SECRET));
+    let DispatchPlan::OneShot(OneShotAction::Pair(args)) = started else {
+        panic!("expected the pairing one-shot")
+    };
+    assert!(args.start_requested());
+    let DispatchPlan::OneShot(OneShotAction::Pair(args)) = plain else {
+        panic!("expected the pairing one-shot")
+    };
+    assert!(!args.start_requested());
+    assert!(parse(&["pair", "--offer", SYNTHETIC_SECRET, "--start=yes"]).is_err());
+
+    let DispatchPlan::OneShot(action) =
+        parse(&["pair", "--offer", SYNTHETIC_SECRET, "--start"]).unwrap()
+    else {
+        panic!("expected a one-shot command")
+    };
+    let err = execute_offline_oneshot(&PairingService, action).unwrap_err();
+    assert!(err.message().contains("--start"));
+    assert!(!err.message().contains(SYNTHETIC_SECRET));
 }
 
 #[test]

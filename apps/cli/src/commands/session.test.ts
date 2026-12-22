@@ -29,10 +29,13 @@ import { LoroRepo } from 'loro-repo';
 import { FlockSyncTimeoutError } from '@/lib/loro/timeout-utils';
 
 import {
+  buildStatusViewLayout,
   getMachineFlockDocId,
+  isPinOrderKey,
   machineFlockKeys,
   getWorkspaceFlockDocId,
   getProjectMcpKey,
+  statusViewSessionsFromMetas,
   writeWorkspaceMcpServerToFlock,
   workspaceFlockKeys,
   ACP_CAPABILITY_CACHE_VERSION,
@@ -1686,41 +1689,36 @@ describe('session command helpers', () => {
     );
   });
 
-  it('rolls CLI child session activity timestamps up to the parent session', async () => {
+  it('rolls CLI child activity, not read receipts or unread, up to the parent session', async () => {
     const parentId = 'parent-session' as SessionId;
     const childId = 'child-session' as SessionId;
     const parentRoomId = getSessionRoomId(parentId);
     const childRoomId = getSessionRoomId(childId);
-    const upsertDocMeta = vi.fn(async () => undefined);
+    // The parent tab has its own unread output at 100 that nobody has read yet.
+    const metaByRoom = new Map<string, Partial<SessionMeta>>([
+      [childRoomId, { parentSessionId: parentId }],
+      [parentRoomId, { lastMessageAt: 100, unreadMessageAt: 100, lastReadAt: 90 }],
+    ]);
 
     await updateSessionActivityTimestamps(
       {
         repo: {
-          getDocMeta: vi.fn(async (roomId: string) => {
-            if (roomId === childRoomId) {
-              return { meta: { parentSessionId: parentId } };
-            }
-            if (roomId === parentRoomId) {
-              return { meta: { lastMessageAt: 100, lastReadAt: 90 } };
-            }
-            return undefined;
+          getDocMeta: vi.fn(async (roomId: string) => ({ meta: metaByRoom.get(roomId) })),
+          upsertDocMeta: vi.fn(async (roomId: string, patch: Partial<SessionMeta>) => {
+            metaByRoom.set(roomId, { ...metaByRoom.get(roomId), ...patch });
           }),
-          upsertDocMeta,
         },
       },
       childId
     );
 
-    const childPatch = upsertDocMeta.mock.calls[0]?.[1] as Partial<SessionMeta> | undefined;
-    const nowMs = childPatch?.lastMessageAt;
+    const nowMs = metaByRoom.get(childRoomId)?.lastMessageAt;
     expect(typeof nowMs).toBe('number');
-    expect(upsertDocMeta).toHaveBeenCalledWith(childRoomId, {
+    expect(metaByRoom.get(childRoomId)).toMatchObject({ lastMessageAt: nowMs, lastReadAt: nowMs });
+    expect(metaByRoom.get(parentRoomId)).toEqual({
       lastMessageAt: nowMs,
-      lastReadAt: nowMs,
-    });
-    expect(upsertDocMeta).toHaveBeenCalledWith(parentRoomId, {
-      lastMessageAt: nowMs,
-      lastReadAt: nowMs,
+      unreadMessageAt: 100,
+      lastReadAt: 90,
     });
   });
 
@@ -2820,16 +2818,24 @@ describe('prepared command attachment inputs', () => {
     ).rejects.toThrow('missing Agent source identity');
   });
 
-  it('keeps raw input in history and preserves attachments beside composed execution text', async () => {
-    // Preparation must not write metadata/history or start execution.
-    const manager = new Proxy(
-      {},
+  const readOnlyManager = () => ({
+    repo: new Proxy(
       {
-        get: () => {
-          throw new Error('Unexpected side effect during preparation');
+        metadataMode: 'legacy' as const,
+        getMeta: () => undefined,
+      },
+      {
+        get: (target, prop, receiver) => {
+          if (prop in target) return Reflect.get(target, prop, receiver);
+          throw new Error(`Unexpected side effect during preparation: repo.${String(prop)}`);
         },
       }
-    );
+    ),
+  });
+
+  it('keeps raw input in history and preserves attachments beside composed execution text', async () => {
+    // Preparation must not write metadata/history or start execution.
+    const manager = readOnlyManager();
     const prepared = await prepareSessionInput(
       auth,
       workspace,
@@ -2897,14 +2903,7 @@ describe('prepared command attachment inputs', () => {
   });
 
   it('prepares an attachment-only first turn and rejects an empty message before publication', async () => {
-    const manager = new Proxy(
-      {},
-      {
-        get: () => {
-          throw new Error('Unexpected side effect during preparation');
-        },
-      }
-    );
+    const manager = readOnlyManager();
     const prepared = await prepareSessionInput(
       auth,
       workspace,
@@ -3440,5 +3439,334 @@ describe('paired machine billing entitlement while offline', () => {
       vi.useRealTimers();
       vi.unstubAllEnvs();
     }
+  });
+});
+
+describe('Focus orderKey placement during CLI session creation', () => {
+  const originalAuthUrl = process.env.LODY_AUTH_URL;
+  const workspaceId = 'workspace-focus-order' as WorkspaceId;
+  const workspace = { id: workspaceId, name: 'Workspace', slug: 'workspace', role: 'owner' };
+  const auth = {
+    machineId: 'machine-1' as MachineId,
+    userId: 'user-1',
+    token: '',
+    userName: 'User',
+    userEmail: 'user@example.test',
+    machineName: 'Local',
+  };
+  const baseMachine: MachineMeta = {
+    id: auth.machineId,
+    ownerUserId: auth.userId,
+    name: 'Local',
+    platform: 'darwin',
+    arch: 'arm64',
+    lastSeen: 1_800_000_000_000,
+    isOnline: true,
+    protocolCapabilities: {},
+  } as unknown as MachineMeta;
+  const baseAgent: AgentConfigMeta = {
+    id: 'agent-1' as AgentConfigMeta['id'],
+    machineId: auth.machineId,
+    cliType: 'custom',
+    agentType: 'claude',
+    name: 'Claude',
+    env: {},
+  } as unknown as AgentConfigMeta;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    if (originalAuthUrl === undefined) delete process.env.LODY_AUTH_URL;
+    else process.env.LODY_AUTH_URL = originalAuthUrl;
+    loadEnv();
+  });
+
+  async function createFocusOrderFixture(existingSessions: SessionMeta[]) {
+    vi.stubEnv('LODY_SESSION_ID', '');
+    process.env.LODY_AUTH_URL = 'https://convex.example.test';
+    loadEnv();
+    vi.spyOn(ConvexHttpClient.prototype, 'query').mockResolvedValue({
+      allowed: true,
+      requesterUserId: auth.userId,
+    });
+    const repo = await LoroRepo.create({});
+    await repo.upsertDocMeta(getMachineRoomId(auth.machineId), baseMachine);
+    const flockDoc = await repo.openFlockDoc(
+      getMachineFlockDocId(workspaceId, auth.machineId),
+      true
+    );
+    expect(writeAgentConfigToFlock(flockDoc.flock, baseAgent)).toBe(true);
+    flockDoc.flock.commit();
+    for (const session of existingSessions) {
+      await repo.upsertDocMeta(getSessionRoomId(session.id), session);
+    }
+    const manager = {
+      repo,
+      syncMetaOrThrow: async () => {},
+      syncFlockDocOrThrow: async () => {},
+      isEncryptedWorkspace: () => false,
+      getMachinePresenceView: async () => ({
+        online: new Set<MachineId>([auth.machineId]),
+        synced: true,
+      }),
+    } as unknown as Parameters<typeof prepareSessionInput>[2];
+    return { repo, manager };
+  }
+
+  const makeSessionMeta = (id: string, overrides: Partial<SessionMeta> = {}): SessionMeta =>
+    ({
+      id: id as SessionId,
+      machineId: auth.machineId,
+      userId: auth.userId,
+      createdAt: '2026-12-21T00:00:00.000Z',
+      lastMessageAt: 1_800_000_000_000,
+      status: { type: 'idle' },
+      isArchived: false,
+      cliType: 'claude',
+      agentType: 'claude',
+      historyBackend: 'loro',
+      agentConfigId: baseAgent.id,
+      ...overrides,
+    }) as SessionMeta;
+
+  it('places standalone CLI and standalone MCP sessions at the top of Status Focus', async () => {
+    const keyedTop = makeSessionMeta('22222222-0000-4000-8000-000000000001', {
+      orderKey: '7F0001',
+    });
+    const keyedSecond = makeSessionMeta('33333333-0000-4000-8000-000000000002', {
+      orderKey: '800001',
+    });
+    const unkeyedLowUuid = makeSessionMeta('00000000-0000-4000-8000-000000000000');
+    const archivedLower = makeSessionMeta('11111111-0000-4000-8000-000000000003', {
+      isArchived: true,
+      orderKey: '400001',
+    });
+    const existing = [keyedTop, keyedSecond, unkeyedLowUuid, archivedLower];
+    const { repo, manager } = await createFocusOrderFixture(existing);
+
+    // 1. External CLI standalone create (high UUID would sink without an orderKey).
+    const cliSessionId = 'ffffffff-0000-4000-8000-000000000001' as SessionId;
+    const cliPrepared = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Standalone CLI work',
+      {
+        sessionId: cliSessionId,
+        workspaceMetaPrewriteSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] },
+      { targetMachine: baseMachine, agentConfig: baseAgent }
+    );
+
+    expect(isPinOrderKey(cliPrepared.meta.orderKey)).toBe(true);
+    const layoutAfterCli = buildStatusViewLayout({
+      sessions: statusViewSessionsFromMetas([...existing, cliPrepared.meta]),
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: 1_800_000_001_000,
+    });
+    expect(layoutAfterCli.focus.map((row) => row.id)).toEqual([
+      cliSessionId,
+      keyedTop.id,
+      keyedSecond.id,
+      unkeyedLowUuid.id,
+    ]);
+
+    // Persist the CLI session so a subsequent MCP standalone session stacks above it.
+    await repo.upsertDocMeta(getSessionRoomId(cliSessionId), cliPrepared.meta);
+
+    // 2. MCP standalone=true create from inside another session (keeps openedBySessionId,
+    // sets parentConversationId: null) also lands at the top of Focus.
+    const mcpStandaloneId = 'ffffffff-0000-4000-8000-000000000002' as SessionId;
+    const mcpStandalone = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Standalone MCP work',
+      {
+        sessionId: mcpStandaloneId,
+        currentSessionId: keyedSecond.id,
+        conversationPlacement: { kind: 'standalone' },
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+
+    expect(mcpStandalone.meta.openedBySessionId).toBe(keyedSecond.id);
+    expect(mcpStandalone.meta.parentConversationId).toBeNull();
+    expect(isPinOrderKey(mcpStandalone.meta.orderKey)).toBe(true);
+    const layoutAfterMcp = buildStatusViewLayout({
+      sessions: statusViewSessionsFromMetas([...existing, cliPrepared.meta, mcpStandalone.meta]),
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: 1_800_000_002_000,
+    });
+    expect(layoutAfterMcp.focus.map((row) => row.id)).toEqual([
+      mcpStandaloneId,
+      cliSessionId,
+      keyedTop.id,
+      keyedSecond.id,
+      unkeyedLowUuid.id,
+    ]);
+  });
+
+  it.each([
+    ['work', 'work'],
+    [undefined, undefined],
+  ])('copies only a named section from the opener (%s)', async (section, expected) => {
+    const opener = makeSessionMeta('33333333-0000-4000-8000-000000000002', {
+      isPinned: true,
+      pinSectionId: section,
+    });
+    const { manager } = await createFocusOrderFixture([opener]);
+    const child = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Child',
+      {
+        sessionId: 'child-section' as SessionId,
+        currentSessionId: opener.id,
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+    expect(child.meta.pinSectionId).toBe(expected);
+    expect(Boolean(child.meta.isPinned)).toBe(Boolean(expected));
+    expect(child.meta.orderKey).toBeUndefined();
+  });
+
+  it('omits orderKey for opened-by sub-conversations, explicit parentConversationId children, and child Tabs', async () => {
+    const parentTop = makeSessionMeta('22222222-0000-4000-8000-000000000001', {
+      orderKey: '7F0001',
+    });
+    const parentSecond = makeSessionMeta('33333333-0000-4000-8000-000000000002', {
+      orderKey: '800001',
+    });
+    const existing = [parentTop, parentSecond];
+    const { manager } = await createFocusOrderFixture(existing);
+
+    const openedByChild = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Nested child',
+      {
+        sessionId: 'child-opened-by' as SessionId,
+        currentSessionId: parentSecond.id,
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+    expect(openedByChild.meta.openedBySessionId).toBe(parentSecond.id);
+    expect(openedByChild.meta.orderKey).toBeUndefined();
+
+    const explicitSubconv = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Explicit parent child',
+      {
+        sessionId: 'child-explicit-parent' as SessionId,
+        conversationPlacement: { kind: 'subconversation', parentConversationId: parentSecond.id },
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+    expect(explicitSubconv.meta.parentConversationId).toBe(parentSecond.id);
+    expect(explicitSubconv.meta.orderKey).toBeUndefined();
+
+    const childTab = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Child tab',
+      {
+        sessionId: 'child-tab' as SessionId,
+        parent: parentSecond.id,
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+    expect(childTab.meta.parentSessionId).toBe(parentSecond.id);
+    expect(childTab.meta.orderKey).toBeUndefined();
+
+    // Parent ordering stays untouched and nested children render indented under parentSecond.
+    const layout = buildStatusViewLayout({
+      sessions: statusViewSessionsFromMetas([
+        ...existing,
+        openedByChild.meta,
+        explicitSubconv.meta,
+        childTab.meta,
+      ]),
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: 1_800_000_003_000,
+    });
+    expect(layout.focus.map((row) => row.id)).toEqual([parentTop.id, parentSecond.id]);
+    expect(layout.focus[1]?.children.map((row) => row.id)).toEqual([
+      'child-explicit-parent',
+      'child-opened-by',
+    ]);
+  });
+
+  it('preserves existing orderKey state across retries for already-materialized sessions', async () => {
+    const existingKeyed = makeSessionMeta('existing-keyed', { orderKey: '7E0001' });
+    const existingLegacy = makeSessionMeta('existing-legacy');
+    const otherTop = makeSessionMeta('other-top', { orderKey: '7F0001' });
+    const { manager } = await createFocusOrderFixture([existingKeyed, existingLegacy, otherTop]);
+
+    const replayedKeyed = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Replay keyed',
+      {
+        sessionId: existingKeyed.id,
+        workspaceMetaPrewriteSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] },
+      { targetMachine: baseMachine, agentConfig: baseAgent }
+    );
+    expect(replayedKeyed.meta.orderKey).toBe('7E0001');
+
+    const replayedLegacy = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Replay legacy',
+      {
+        sessionId: existingLegacy.id,
+        workspaceMetaPrewriteSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] },
+      { targetMachine: baseMachine, agentConfig: baseAgent }
+    );
+    expect(replayedLegacy.meta.orderKey).toBeUndefined();
   });
 });

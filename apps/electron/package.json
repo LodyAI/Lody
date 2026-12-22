@@ -11,8 +11,8 @@
   "scripts": {
     "format": "oxfmt",
     "test": "node scripts/run-tests.mjs && pnpm run test:release",
-    "typecheck:node": "tsgo --noEmit -p tsconfig.node.json --composite false",
-    "typecheck:web": "tsgo --noEmit -p tsconfig.web.json --composite false",
+    "typecheck:node": "tsrs --noEmit --fast -p tsconfig.node.json --composite false",
+    "typecheck:web": "tsrs --noEmit --fast -p tsconfig.web.json --composite false",
     "typecheck": "node scripts/run-typecheck.mjs",
     "start:local": "node scripts/start-local.mjs",
     "dev:local": "node scripts/dev-local.mjs",
@@ -111,6 +111,7 @@
     "@lody/e2ee-client": "workspace:*",
     "@tanstack/react-router": "catalog:",
     "jotai": "catalog:",
+    "react-i18next": "^15.6.0",
     "semver": "^7.7.4",
     "yaml": "2.8.2",
     "fast-xml-parser": "5.11.1"

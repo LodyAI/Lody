@@ -899,22 +899,37 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
     )
   }
 
-  /** Whether this window's legacy replica of a document still needs importing. */
+  /**
+   * Classifies a document's legacy import state in Main's native store:
+   * - `'not-needed'`: cloud workspace where legacy renderer import is refused
+   * - `'already-imported'`: previously published into Main's native store
+   * - `'needs-import'`: local workspace document not yet imported
+   */
   @IpcMethod()
-  async needsLegacyDoc(input: unknown) {
+  async legacyDocState(
+    input: unknown
+  ): Promise<'needs-import' | 'already-imported' | 'not-needed'> {
     const { workspaceId, docId, source } = NativeDocLegacyCheckSchema.parse(input)
     const { isAlive } = viewOwner(workspaceId)
     return views.fenced(
       workspaceId,
       async (check) => {
-        if (await admit(workspaceId)) return false
+        if (await admit(workspaceId)) return 'not-needed'
         check()
         const { client } = await connect()
         check()
-        return !(await isLegacyDocPublished(client, workspaceId, docId, source))
+        return (await isLegacyDocPublished(client, workspaceId, docId, source))
+          ? 'already-imported'
+          : 'needs-import'
       },
       isAlive
     )
+  }
+
+  /** Whether this window's legacy replica of a document still needs importing. */
+  @IpcMethod()
+  async needsLegacyDoc(input: unknown) {
+    return (await this.legacyDocState(input)) === 'needs-import'
   }
 
   @IpcMethod()

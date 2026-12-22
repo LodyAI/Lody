@@ -82,7 +82,8 @@ impl LoroEngineHub {
     ) -> PortResult<Arc<lody_ports::E2eeCodeCollabV3ContextSnapshot>> {
         if (snapshot.capabilities != lody_ports::CodeCollabV3Capabilities::e2ee_list_plane()
             && snapshot.capabilities
-                != lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane())
+                != lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane()
+            && snapshot.capabilities != lody_ports::CodeCollabV3Capabilities::e2ee_save_plane())
             || !matches!(
                 self.workspace_security_mode(workspace_id),
                 WorkspaceSecurityMode::Encrypted { .. }
@@ -101,7 +102,7 @@ impl LoroEngineHub {
 
         let mut active = self.active_v3_contexts.lock();
         active.retain(|_, value| value.strong_count() > 0);
-        let protocol_caps = e2ee_read_capabilities(snapshot);
+        let protocol_caps = e2ee_capabilities(snapshot);
         let ops = vec![
             FlockOp::Put {
                 key: flock_key(&["m", &machine_room_id, "codeCollabV3E2eeContext"]),
@@ -337,11 +338,14 @@ fn plan_acp_option_writes(
 
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
 
-fn e2ee_read_capabilities(snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot) -> Value {
+fn e2ee_capabilities(snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot) -> Value {
     let mut caps = default_machine_protocol_capabilities();
     caps["codeCollabV3E2eeBrowse"] = json!(1);
     caps["codeCollabV3E2eeDiffList"] = json!(1);
-    if snapshot.capabilities == lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane() {
+    if snapshot.capabilities.code_collab_v3_e2ee_save == Some(1) {
+        caps["codeCollabV3E2eeSave"] = json!(1);
+    }
+    if snapshot.capabilities.code_collab_v3_e2ee_files == Some(1) {
         caps["codeCollabV3E2eeFiles"] = json!(1);
         caps["codeCollabV3E2eeDiff"] = json!(1);
     }
@@ -978,6 +982,7 @@ impl LoroEngineHub {
                 if let RpcResult::Ack {
                     tx_id: ns_tx_after,
                     room_tx_id: room_tx_after,
+                    ..
                 } = res
                 {
                     self.flock_sync_cache.record_import(
@@ -1125,6 +1130,7 @@ impl LoroEngineHub {
                     && let RpcResult::Ack {
                         tx_id: ns_tx_after,
                         room_tx_id: room_tx_after,
+                        ..
                     } = res
                 {
                     self.flock_sync_cache.record_import(
@@ -1286,6 +1292,10 @@ fn stream_flock_replica_to_json_chunks(
 impl DataPlaneSyncPort for LoroEngineHub {
     fn set_push_sink(&self, sink: std::sync::Arc<dyn DataPlanePushSink>) {
         LoroEngineHub::set_push_sink(self, sink);
+    }
+
+    fn clear_push_sink(&self) {
+        LoroEngineHub::clear_push_sink(self);
     }
 
     fn stream_room_delta_wire_chunks(
@@ -1695,7 +1705,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
             .and_then(std::sync::Weak::upgrade)
             .filter(|_| encrypted);
         let protocol_capabilities = if let Some(ctx) = snapshot.as_ref() {
-            e2ee_read_capabilities(ctx)
+            e2ee_capabilities(ctx)
         } else {
             default_machine_protocol_capabilities()
         };
@@ -1928,6 +1938,15 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
         self.update_acp_rows(workspace_id, &room, || {
             let (tx, previous) = self.read_acp_capability_row(workspace_id, &room, config_id)?;
+            // An empty catalog from the same launch is a failed read (network blip, auth
+            // lag), not the agent's real catalog: keep the usable row and write nothing.
+            if let Some(previous) = &previous
+                && previous.get("sourceVersion") == entry.get("sourceVersion")
+                && lody_ports::is_empty_acp_capability_catalog(entry)
+                && !lody_ports::is_empty_acp_capability_catalog(previous)
+            {
+                return Ok((tx, Vec::new()));
+            }
             let mut next = entry.clone();
             if let Some(previous) = previous
                 && next.get("authMethods").is_none()

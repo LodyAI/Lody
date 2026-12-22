@@ -381,6 +381,128 @@ jobs:
         with:
           bun-version: 1.4.4
         if: steps.cached.outputs.id == '0'
+      # The Lody Rust Engine switch needs lody-app-server in Nightly desktop packages on macOS and
+      # Linux; Stable and Next never build or package it. Availability comes first: none of these
+      # steps can fail the job, and a platform whose build failed ships without the binary (so
+      # without the switch) and says so on the run. There is deliberately no Rust cache here: the
+      # loro-dev dependencies are private, and a cache would store their sources where pull-request
+      # runs can restore them.
+      - name: Detect lody-app-server packaging support
+        id: appserver
+        if: steps.cached.outputs.id == '0' && matrix.target != 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # An emergency rollback may check out a candidate older than this support. It packages
+          # exactly as it always did.
+          if [ -f apps/electron/scripts/app-server-packaging.mjs ]; then
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+            echo "LODY_APP_SERVER_STAGE_DIR=${RUNNER_TEMP}/lody-app-server" >> "$GITHUB_ENV"
+          else
+            echo "supported=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=lody-app-server::This candidate predates lody-app-server packaging and is packaged without it."
+          fi
+      - name: Check loro-dev App credential availability (lody-app-server)
+        id: loro-app-creds
+        if: steps.appserver.outputs.supported == 'true'
+        env:
+          APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint read-only token for loro-dev git dependencies
+        id: loro-app-token
+        if: steps.appserver.outputs.supported == 'true' && steps.loro-app-creds.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+          owner: loro-dev
+          permission-contents: read
+      - name: Set up the lody-app-server toolchain
+        id: appserver-toolchain
+        if: steps.appserver.outputs.supported == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+          if [[ "${TARGET}" == linux* ]]; then
+            python3 -m venv "$RUNNER_TEMP/zig-toolchain"
+            "$RUNNER_TEMP/zig-toolchain/bin/pip" install --require-hashes -r apps/electron/scripts/linux-zig-toolchain.txt
+            echo "$RUNNER_TEMP/zig-toolchain/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Fetch lody-app-server Rust dependencies
+        id: appserver-fetch
+        if: steps.appserver-toolchain.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 15
+        # The loro-dev token reaches git config for this step only, so build scripts in the step
+        # after it cannot read it; that build runs offline.
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          remove_git_credentials() {
+            while IFS= read -r key; do
+              [ -n "$key" ] && git config --global --unset-all "$key" || true
+            done < <(git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' || true)
+          }
+          trap remove_git_credentials EXIT
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+          fi
+          cargo fetch --locked --manifest-path apps/cli-rs/Cargo.toml
+      - name: Build and stage lody-app-server (--features connected)
+        id: appserver-build
+        if: steps.appserver-fetch.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 45
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "${LODY_APP_SERVER_STAGE_DIR}"
+          node apps/electron/scripts/app-server-packaging.mjs build-stage \
+            --target "${{ matrix.target }}" \
+            --stage-dir "${LODY_APP_SERVER_STAGE_DIR}"
+      - name: Keep lody-app-server staged only from a successful build
+        if: ${{ !cancelled() && steps.appserver.outputs.supported == 'true' }}
+        env:
+          TARGET: ${{ matrix.target }}
+          TOOLCHAIN: ${{ steps.appserver-toolchain.outcome }}
+          FETCH: ${{ steps.appserver-fetch.outcome }}
+          BUILD: ${{ steps.appserver-build.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A failed or killed build can leave a partial binary, which would fail afterPack and
+          # block this platform's release. Only a build that succeeded keeps its staged file; the
+          # script clears the stage and warns otherwise. If it cannot run, clear the stage here.
+          if ! node apps/electron/scripts/app-server-packaging.mjs finalize \
+            --target "${TARGET}" \
+            --stage-dir "${LODY_APP_SERVER_STAGE_DIR}" \
+            --toolchain "${TOOLCHAIN}" \
+            --fetch "${FETCH}" \
+            --build "${BUILD}"; then
+            rm -rf -- "${LODY_APP_SERVER_STAGE_DIR}"
+            echo "::warning title=lody-app-server not built::${TARGET} ships without lody-app-server and its Lody Rust Engine switch (the stage check could not run)"
+          fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || startsWith(matrix.target, 'mac'))
         with:
@@ -630,6 +752,9 @@ jobs:
         env:
           PUSH_ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.PUSH_ANDROID_GOOGLE_SERVICES_JSON }}
         run: node .github/scripts/android-native-firebase-props.mjs
+      - name: Fetch pinned Rust SDK (arm64-v8a only)
+        if: steps.cached.outputs.id == '0'
+        run: node .github/scripts/android-rust-sdk.mjs stage apps/mobile/android "${RUNNER_TEMP}/android-rust-sdk"
       - name: Build signed Nightly APK
         if: steps.cached.outputs.id == '0'
         shell: bash
@@ -640,7 +765,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          for key in CONVEX_URL CONVEX_SITE_URL CF_WORKER_URL LODY_ONESIGNAL_APP_ID ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+          for key in CONVEX_URL CONVEX_SITE_URL CF_WORKER_URL LODY_ONESIGNAL_APP_ID LODY_RELEASE_RUST_SDK ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
             test -n "${!key}" || { echo "Missing ${key}" >&2; exit 1; }
           done
           umask 077
@@ -648,9 +773,10 @@ jobs:
           trap 'rm -f "${ANDROID_KEYSTORE_PATH}"' EXIT
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | sed -e 's/\\n//g' -e 's/\\r//g' | tr -d '[:space:]' | openssl base64 -A -d > "${ANDROID_KEYSTORE_PATH}"
           unset ANDROID_KEYSTORE_BASE64
-          (cd apps/mobile/android && ./gradlew --no-daemon :app:assembleRelease -Plody.crashlytics=true -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}")
+          (cd apps/mobile/android && ./gradlew --no-daemon :app:assembleRelease -Plody.crashlytics=true -Plody.releaseRustSdk="${LODY_RELEASE_RUST_SDK}" -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}")
           apk_path="apps/mobile/android/app/build/outputs/apk/release/app-release.apk"
           test -f "${apk_path}" || { echo "Missing signed native Android APK: ${apk_path}" >&2; exit 1; }
+          node .github/scripts/android-rust-sdk.mjs verify-apk "${apk_path}"
           APKANALYZER="$(command -v apkanalyzer || find "${ANDROID_HOME}/cmdline-tools" -name apkanalyzer -type f | sort | tail -n 1)"
           test -n "${APKANALYZER}" || { echo "Missing apkanalyzer" >&2; exit 1; }
           export APKANALYZER
@@ -664,6 +790,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The pinned Rust SDK stays outside src/main/jniLibs: its libraries carry no GNU build ID, so
+          # Crashlytics could not match their symbols. Only unstripped libraries in src/main/jniLibs are uploaded.
           if compgen -G 'app/src/main/jniLibs/*/*.so' > /dev/null; then
             ./gradlew --no-daemon :app:uploadCrashlyticsSymbolFileRelease -Plody.crashlytics=true -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}"
           fi
@@ -940,6 +1068,20 @@ jobs:
       channel: nightly
       version: ${{ needs.prepare.outputs.version }}
       target-environment: cloud-nightly
+    secrets: inherit
+  # Experimental and independent: no job waits for it and its jobs set continue-on-error, so a Rust
+  # daemon failure cannot hold back, gate or fail the release.
+  publish-daemon-rs:
+    permissions:
+      contents: read
+    needs:
+      - candidate
+      - prepare
+    if: needs.prepare.outputs.publish == 'true'
+    uses: ./.github/workflows/publish-daemon-rs.yml
+    with:
+      source-sha: ${{ needs.candidate.outputs.private-sha }}
+      version: ${{ needs.prepare.outputs.version }}
     secrets: inherit
   tag-release:
     needs:

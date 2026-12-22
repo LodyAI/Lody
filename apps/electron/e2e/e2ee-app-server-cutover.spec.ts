@@ -22,6 +22,7 @@ const binary =
   process.env.LODY_APP_SERVER_BIN ?? resolve(__dirname, '../../cli-rs/target/debug/lody-app-server')
 test.setTimeout(120000)
 test.beforeAll(async () => {
+  if (process.env.LODY_E2E_DESKTOP_PREBUILT === '1') return
   test.setTimeout(600000)
   ;(await fixture()).buildDesktop()
 })
@@ -386,15 +387,45 @@ test('Step 3 creates, syncs and reopens an encrypted Today page through the rend
           expect(walBytes).toBeGreaterThan(0)
           console.log({ bytes, walBytes, liveFiles: live.length })
         }
-        expect(await invoke('cli.getState')).toMatchObject({ phase: 'stopped' })
+        expect(await invoke('cli.getState')).toMatchObject({
+          phase: 'running',
+          runtimeOwnership: 'owned',
+          runtime: { pid }
+        })
         expect(await status()).toMatchObject({ hostControlActive: true, daemonPid: pid })
       } finally {
         const daemon = await readDaemonInfo(dataDir).catch(() => null)
+        const enginePath = join(dataDir, 'native-repo', 'v1', 'engine.json')
+        const readEngine = () =>
+          readFile(enginePath, 'utf8')
+            .then((raw) => JSON.parse(raw) as { pid: number; run_id: string })
+            .catch(() => null)
+        const host = await readEngine()
         try {
           await closeDesktopApp(app)
         } finally {
           for (const id of new Set([electronPid, pid, daemon?.pid]))
             if (id) await expect(async () => assertProcessGone(id)).toPass({ timeout: 15000 })
+          // With workspaceMeta falling back to Electron Main IPC, the native
+          // host may start during cold-restart UI mount and intentionally
+          // outlive the last Electron connection for a minute. Drain this
+          // sandbox's host before checkLocks() inspects dataDir.
+          if (host) {
+            const current = await readEngine()
+            if (
+              current &&
+              host.run_id &&
+              current.run_id === host.run_id &&
+              current.pid === host.pid
+            ) {
+              try {
+                process.kill(host.pid, 'SIGTERM')
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+              }
+            }
+            await expect(async () => assertProcessGone(host.pid)).toPass({ timeout: 15000 })
+          }
         }
       }
       const events = (await readFile(log, 'utf8'))
@@ -477,8 +508,12 @@ test('Step 3 Electron DesktopHost serves KEKs and the current Better Auth sessio
       .poll(() => d.invoke('app.getAppServerBridgeStatus'), { timeout: 25000 })
       .toMatchObject({ hostControlActive: true, bridgeReady: true, ownership: 'attached' })
     const serverId = selfhostServerId(d.server.readyInfo.convexUrl)
-    const bearer = async () => {
-      const reply = await peer.request('host/auth-token', { serverId, forceRefresh: true })
+    const bearer = async (targetOrigin = d.server.readyInfo.convexUrl) => {
+      const reply = await peer.request('host/auth-token', {
+        serverId,
+        targetOrigin,
+        forceRefresh: true
+      })
       expect(reply.error === undefined).toBe(true)
       return reply.result.token
     }
@@ -490,6 +525,7 @@ test('Step 3 Electron DesktopHost serves KEKs and the current Better Auth sessio
       rememberMe: true
     })
     expect(Boolean(login.data.token) && (await bearer()) === login.data.token).toBe(true)
+    expect((await bearer('https://evil.example')) === undefined).toBe(true)
     await d.invoke('auth.signOut')
     expect((await bearer()) === undefined).toBe(true)
     const scope = { namespace: randomUUID(), keyId: 'host-kek' }

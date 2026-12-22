@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Alert } from '@lody/ui/alert';
@@ -106,7 +106,7 @@ export interface RecoverySwitchAddDialogProps {
     method: RecoveryUnlockMethod;
     password?: string;
     label?: string;
-  }) => void;
+  }) => void | boolean | Promise<void | boolean>;
 }
 
 export function RecoverySwitchAddDialog({
@@ -147,13 +147,15 @@ export function RecoverySwitchAddDialog({
     }
   }, [open, targetMethod, allowAdd, defaultChoice, defaultPasskeyLabel]);
 
-  useEffect(
-    () => () => {
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       setPassword('');
       setConfirmPassword('');
-    },
-    []
-  );
+    };
+  }, []);
 
   const passwordLabels = {
     show: t('e2ee.recovery.passwordShow'),
@@ -210,14 +212,26 @@ export function RecoverySwitchAddDialog({
             if (!canSubmit || !targetMethod) return;
             const chosenPassword = password;
             const chosenLabel = label.trim();
-            setPassword('');
-            setConfirmPassword('');
-            onSubmit({
+            const result = onSubmit({
               choice: effectiveChoice,
               method: targetMethod,
               ...(targetMethod === 'password' ? { password: chosenPassword } : {}),
               ...(targetMethod === 'passkey' ? { label: chosenLabel } : {}),
             });
+            if (result === true) {
+              setPassword('');
+              setConfirmPassword('');
+            } else if (result && typeof result === 'object' && 'then' in result) {
+              void result.then(
+                (ok) => {
+                  if (ok && mountedRef.current) {
+                    setPassword('');
+                    setConfirmPassword('');
+                  }
+                },
+                () => undefined
+              );
+            }
           }}
         >
           <AlertDialog.Header>

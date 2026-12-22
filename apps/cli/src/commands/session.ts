@@ -91,6 +91,7 @@ import {
   matchesSessionDiscovery,
   type SessionDiscoveryFilters,
 } from '@/lib/discovery-query';
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -119,8 +120,11 @@ import {
   getReadableAcpCapabilityCacheEntry,
   getReadableAcpCapabilityCacheEntryForRuntimeOverrides,
   getMachineFlockDocId,
+  planStatusViewCommand,
   readMachineFlockRowsFromFlock,
   resolveActiveAssistantTurnId,
+  resolveLogicalParentRowId,
+  statusViewSessionsFromMetas,
   getServerNow,
   getSessionRoomId,
   getSessionIdFromRoomId,
@@ -2909,18 +2913,9 @@ export async function updateSessionActivityTimestamps(
   const parentExisting = await manager.repo.getDocMeta(parentRoomId);
   if (isLoroRepoDocDeleted(parentExisting)) return;
   const parentMeta = parentExisting?.meta as SessionMeta | undefined;
-  const parentPatch = computeActivityWatermarkPatch(parentMeta, nowMs, {
-    alertUser: options?.alertUser,
-  });
-  if (!options?.skipReadReceipt) {
-    const parentLastReadAt =
-      typeof parentMeta?.lastReadAt === 'number' && Number.isFinite(parentMeta.lastReadAt)
-        ? parentMeta.lastReadAt
-        : null;
-    if (parentLastReadAt === null || nowMs > parentLastReadAt) {
-      parentPatch.lastReadAt = nowMs;
-    }
-  }
+  // Activity only: unread and read receipts stay per tab, so a child's turn
+  // neither lights nor clears the main tab's own output.
+  const parentPatch = computeActivityWatermarkPatch(parentMeta, nowMs, { alertUser: false });
   if (Object.keys(parentPatch).length > 0) {
     await manager.repo.upsertDocMeta(parentRoomId, parentPatch);
   }
@@ -4597,6 +4592,34 @@ export function buildSessionRestoreMetaPatch(): Partial<SessionMeta> {
   };
 }
 
+async function planNewTopLevelSessionOrderKey(
+  manager: LoroDocumentManager,
+  meta: Pick<SessionMeta, 'id' | 'parentSessionId' | 'parentConversationId' | 'openedBySessionId'>
+): Promise<string | undefined> {
+  if (meta.parentSessionId || resolveLogicalParentRowId(meta) !== undefined) {
+    return undefined;
+  }
+  const existingMetas = await listSessionMetasForWorkspace(manager);
+  const existing = existingMetas.find((entry) => entry.id === meta.id);
+  if (existing) {
+    return existing.orderKey;
+  }
+  const nowMs = getServerNow();
+  const write = planStatusViewCommand(
+    {
+      sessions: [],
+      sections: [],
+      sectionsLoaded: false,
+      canManageSections: true,
+      nowMs,
+      related: statusViewSessionsFromMetas(existingMetas),
+    },
+    { type: 'newSessionOrder', sessionId: meta.id },
+    { nowMs, randomByte: () => randomBytes(1)[0]! }
+  )[0];
+  return write?.type === 'session' ? write.patch.orderKey : undefined;
+}
+
 /** Resolve once, then persist this JSON before retryable Session materialization. */
 export async function prepareSessionInput(
   auth: AuthContext,
@@ -4772,6 +4795,28 @@ export async function prepareSessionInput(
     : options.conversationPlacement?.kind === 'standalone'
       ? null
       : options.conversationPlacement?.parentConversationId;
+  const orderKey = await planNewTopLevelSessionOrderKey(manager, {
+    id: sessionId,
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(openedBySessionId ? { openedBySessionId } : {}),
+    ...(logicalParentConversationId !== undefined
+      ? { parentConversationId: logicalParentConversationId }
+      : {}),
+  });
+  // Copy a named section once, when creating an independent conversation.
+  // A Tab belongs to its owner and an explicit standalone placement wins.
+  const parentId =
+    parentSessionId || logicalParentConversationId === null
+      ? undefined
+      : (logicalParentConversationId ?? openedByRootSessionId ?? openedBySessionId);
+  const parentDoc = parentId
+    ? await manager.repo.getDocMeta(getSessionRoomId(parentId))
+    : undefined;
+  const parent =
+    parentDoc && !isLoroRepoDocDeleted(parentDoc)
+      ? (parentDoc.meta as SessionMeta | undefined)
+      : undefined;
+  const inheritedSection = parent?.isPinned && !parent.isArchived ? parent.pinSectionId : undefined;
   const meta = {
     id: sessionId,
     machineId: targetMachine.id,
@@ -4788,6 +4833,8 @@ export async function prepareSessionInput(
       requested: options.historyBackend,
     }),
     agentConfigId: agentConfig.id,
+    ...(orderKey ? { orderKey } : {}),
+    ...(inheritedSection ? { isPinned: true, pinSectionId: inheritedSection } : {}),
     ...(title ? { title, titleSource: 'user' as const } : {}),
     ...(draftTitle ? { title: draftTitle, titleSource: 'draft' as const } : {}),
     ...(project ? { project } : {}),

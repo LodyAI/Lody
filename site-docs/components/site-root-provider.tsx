@@ -191,7 +191,9 @@ export function SiteRootProvider({ children }: { children: ReactNode }) {
       }}
     >
       {children}
-      <CookieConsentBanner locale={locale} />
+      {pathname.replace(/\/$/u, '') !== localizeSitePath('/privacy', locale) && (
+        <CookieConsentBanner locale={locale} />
+      )}
     </RootProvider>
   );
 }

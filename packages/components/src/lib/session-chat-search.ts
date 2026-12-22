@@ -101,15 +101,14 @@ const markdownNodeText = (node: SearchMarkdownNode): string => {
 export const getSearchableMarkdownText = (value: string): string =>
   markdownNodeText(searchMarkdownParser.parse(normalizeNewlines(value))).trim();
 
-const pushBlock = (
-  blocks: SessionSearchBlock[],
+const searchBlock = (
   block: Omit<SessionSearchBlock, 'text'> & { text: string | null | undefined }
 ) => {
   const text = normalizeNewlines(block.text ?? '').trim();
   if (!text) {
     return;
   }
-  blocks.push({ ...block, text });
+  return { ...block, text };
 };
 
 export const getMessageItemPrefix = (messageId: string, itemIndex: number) =>
@@ -135,50 +134,59 @@ export const extractSearchBlocksForMessage = (
   const blocks: SessionSearchBlock[] = [];
   const rawItems = Array.isArray(message.items) ? message.items : [];
   rawItems.forEach((item, itemIndex) => {
-    if (!isRecord(item) || typeof item.type !== 'string') {
-      return;
-    }
-
-    switch (item.type) {
-      case 'text':
-        pushBlock(blocks, {
-          blockId: getTextSearchBlockId(message.id, itemIndex),
-          messageId: message.id,
-          messageIndex,
-          itemIndex,
-          blockType: message.role === 'user' ? 'user_text' : 'assistant_markdown',
-          text:
-            message.role === 'user'
-              ? getString(item.text)
-              : getSearchableMarkdownText(getString(item.text) ?? ''),
-        });
-        return;
-      case 'thought':
-        pushBlock(blocks, {
-          blockId: getThoughtSearchBlockId(message.id, itemIndex),
-          messageId: message.id,
-          messageIndex,
-          itemIndex,
-          blockType: 'thought',
-          text: getSearchableMarkdownText(getString(item.text) ?? ''),
-        });
-        return;
-      case 'proposed_plan':
-        pushBlock(blocks, {
-          blockId: getProposedPlanSearchBlockId(message.id, itemIndex),
-          messageId: message.id,
-          messageIndex,
-          itemIndex,
-          blockType: 'assistant_markdown',
-          text: getSearchableMarkdownText(getString(item.markdown) ?? ''),
-        });
-        return;
-      default:
-        return;
-    }
+    const block = searchBlockForItem(message, messageIndex, item, itemIndex);
+    if (block) blocks.push(block);
   });
   return blocks;
 };
+
+// The index always refers to the original turn, even when a search scans
+// it in chunks or a work group is hidden.
+export function searchBlockForItem(
+  message: SessionHistory,
+  messageIndex: number,
+  item: unknown,
+  itemIndex: number
+): SessionSearchBlock | undefined {
+  if (!isRecord(item) || typeof item.type !== 'string') {
+    return;
+  }
+
+  switch (item.type) {
+    case 'text':
+      return searchBlock({
+        blockId: getTextSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: message.role === 'user' ? 'user_text' : 'assistant_markdown',
+        text:
+          message.role === 'user'
+            ? getString(item.text)
+            : getSearchableMarkdownText(getString(item.text) ?? ''),
+      });
+    case 'thought':
+      return searchBlock({
+        blockId: getThoughtSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: 'thought',
+        text: getSearchableMarkdownText(getString(item.text) ?? ''),
+      });
+    case 'proposed_plan':
+      return searchBlock({
+        blockId: getProposedPlanSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: 'assistant_markdown',
+        text: getSearchableMarkdownText(getString(item.markdown) ?? ''),
+      });
+    default:
+      return;
+  }
+}
 
 export const extractSessionSearchBlocks = (
   history: readonly SessionHistory[] | undefined

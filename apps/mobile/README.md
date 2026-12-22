@@ -24,12 +24,15 @@ it hides after scrolling and interaction stop. An opaque capsule keeps the icons
 legible over conversation rows. Time/status grouping, search, and conversation
 pages keep their existing scrolling.
 
-iOS keeps application icon selection under Settings → Preferences. Android's
-settings home follows iOS's account, personal, workspace, conversation and
-additional sections; unfinished detail pages remain explicitly unavailable.
-Neither native client exposes a standalone Machines entry, MCP server management,
-Memory, or a separate Appearance page in settings. Agents keeps machine selection
-inside its own page, above the selected machine's provider list.
+iOS keeps application icon selection under Settings → Preferences. Both native
+settings homes follow the desktop and Web groups in their order: the account,
+headerless Preferences, Workspace (General, Members, encryption, Machines,
+Projects, Git integrations), Agent (AI Providers, Roles, Prompts), Usage & billing
+(AI Usage), then headerless About and Diagnostics. Neither native client exposes
+MCP server management, Memory, Billing, or a separate Appearance page in settings
+yet. AI Providers keeps machine selection inside its own page, above the selected
+machine's provider list, and follows the desktop account modes: Machine default or
+an isolated account for Codex, Claude, Grok and MiniMax.
 Developer Mode is the last switch on the Settings home. With it on, a Roost
 switch appears directly below it; both clients then use Roost for new
 conversations when the selected machine supports it. Existing conversations retain

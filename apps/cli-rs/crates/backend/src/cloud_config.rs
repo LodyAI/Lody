@@ -513,6 +513,18 @@ impl CloudSessionConfig {
         let Some(credentials) = read_cloud_credentials(effective_data_dir) else {
             return Ok(None);
         };
+        Self::from_profile_and_credentials(profile, env, credentials).map(Some)
+    }
+
+    /// Builds a cloud sync session strictly from an explicit [`ServerProfile`] and in-memory
+    /// credentials without reading or writing `credentials.json`.
+    pub fn from_profile_and_credentials(
+        profile: &ServerProfile,
+        env: &CloudEnvConfig,
+        credentials: CloudCredentials,
+    ) -> PortResult<Self> {
+        profile.validate()?;
+        Self::check_profile_env_conflicts(profile, env)?;
         let convex_base_url = clean_opt(Some(profile.discovery.control_api_url.clone()))
             .ok_or_else(|| {
                 PortError::new(
@@ -536,14 +548,14 @@ impl CloudSessionConfig {
         if network.connect_timeout_ms.is_none() {
             network.connect_timeout_ms = Some(10_000);
         }
-        Ok(Some(Self {
+        Ok(Self {
             auth_base_url,
             convex_base_url,
             api_base_url,
             ws_enabled: env.loro_streams_ws_enabled,
             credentials,
             network,
-        }))
+        })
     }
 
     pub(crate) fn with_credentials(&self, credentials: CloudCredentials) -> Self {
@@ -661,11 +673,16 @@ impl CloudSessionConfig {
         Ok(Some(self.with_credentials(loaded.credentials)))
     }
 
-    pub fn resolve(env: &CloudEnvConfig, data_dir: &Path) -> Option<Self> {
+    /// Builds a cloud sync session from `HostEnv` and in-memory credentials without reading or
+    /// writing `credentials.json`.
+    pub fn from_env_and_credentials(
+        env: &CloudEnvConfig,
+        credentials: CloudCredentials,
+        custom_ca_bundle_path: Option<std::path::PathBuf>,
+    ) -> Option<Self> {
         if !env.is_cloud_platform {
             return None;
         }
-        let credentials = read_cloud_credentials(data_dir)?;
         let auth_url = clean_opt(env.auth_url.clone());
         let auth_site_url = clean_opt(env.auth_site_url.clone());
         let server_url = clean_opt(env.server_url.clone());
@@ -685,7 +702,7 @@ impl CloudSessionConfig {
             .unwrap_or_else(|| crate::cloud_auth::derive_convex_site_url(&convex_base_url));
 
         let network = BackendNetworkPolicy {
-            custom_ca_bundle_path: None,
+            custom_ca_bundle_path,
             https_proxy: env.https_proxy.clone(),
             no_proxy: env.no_proxy.clone(),
             connect_timeout_ms: Some(10_000),
@@ -699,6 +716,14 @@ impl CloudSessionConfig {
             credentials,
             network,
         })
+    }
+
+    pub fn resolve(env: &CloudEnvConfig, data_dir: &Path) -> Option<Self> {
+        if !env.is_cloud_platform {
+            return None;
+        }
+        let credentials = read_cloud_credentials(data_dir)?;
+        Self::from_env_and_credentials(env, credentials, None)
     }
 }
 
@@ -724,22 +749,100 @@ fn redact_secrets(raw: &str, secrets: &[&str]) -> String {
         .fold(raw.to_string(), |acc, s| acc.replace(s, "[redacted]"))
 }
 
-/// Mints a CLI credential from the Better Auth session token Electron passes in
-/// `LODY_ELECTRON_SESSION_TOKEN` when the scoped data dir has no `credentials.json` yet, matching
-/// TS `AuthClient.bootstrapFromSessionToken` (`POST {site}/api/cli/api-key/create` with
-/// `{ "source": "auto" }`, then `deviceAuth:validateCliToken`). Existing credentials always win, so
-/// a stale desktop session can never overwrite a working CLI login. Neither the session token nor
-/// the minted key appears in returned error messages.
-pub fn bootstrap_credentials_from_electron_session_blocking(
+/// Mints and validates an in-memory CLI credential from a Better Auth session token supplied by
+/// DesktopHost (`host/auth-token`) without writing `credentials.json` to disk.
+pub fn mint_in_memory_credentials_from_electron_session_blocking(
     endpoints: &crate::cloud_auth::CloudAuthEndpoints,
     session_token: &str,
     machine_id: &str,
     machine_name: &str,
-    clock: &dyn lody_ports::ClockPort,
-) -> PortResult<ElectronSessionBootstrap> {
-    if read_cloud_credentials(&endpoints.effective_data_dir).is_some() {
-        return Ok(ElectronSessionBootstrap::AlreadyPresent);
+) -> PortResult<CloudCredentials> {
+    let (api_key, user_id, _user) =
+        exchange_and_validate_electron_session_blocking(endpoints, session_token)?;
+    Ok(CloudCredentials {
+        token: api_key,
+        user_id: Some(user_id),
+        machine_id: Some(machine_id.to_string()),
+        machine_name: Some(machine_name.to_string()),
+    })
+}
+
+/// Parses `raw` as an `http://` or `https://` URL and returns its canonical `scheme://host[:port]` origin.
+pub fn canonical_http_origin(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => Some(parsed.origin().ascii_serialization()),
+        _ => None,
     }
+}
+
+/// Validates a DesktopHost-supplied CLI API key against the configured cloud endpoints without
+/// writing `credentials.json` to disk. Rejects account mismatches or revoked keys (`Unauthorized`)
+/// so the caller can trigger a single `force_refresh` retry; when the backend is transiently
+/// unreachable and DesktopHost supplied a verified `expected_user_id`, allows offline bootstrap so
+/// `CloudSyncBridge` can reconnect once network returns.
+pub fn validate_in_memory_cli_api_key_blocking(
+    endpoints: &crate::cloud_auth::CloudAuthEndpoints,
+    api_key: &str,
+    expected_user_id: Option<&str>,
+    machine_id: &str,
+    machine_name: &str,
+) -> PortResult<CloudCredentials> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            "empty CLI API key",
+        ));
+    }
+    match crate::cloud_auth::validate_cli_token_blocking(endpoints, key) {
+        crate::cloud_auth::ValidateCliTokenOutcome::Valid { user_id, .. } => {
+            if let Some(expected) = expected_user_id.map(str::trim).filter(|s| !s.is_empty())
+                && expected != user_id
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "CLI API key account mismatch with DesktopHost identity",
+                ));
+            }
+            Ok(CloudCredentials {
+                token: key.to_string(),
+                user_id: Some(user_id),
+                machine_id: Some(machine_id.to_string()),
+                machine_name: Some(machine_name.to_string()),
+            })
+        }
+        crate::cloud_auth::ValidateCliTokenOutcome::Invalid { reason } => Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            format!(
+                "DesktopHost CLI API key rejected: {}",
+                redact_secrets(&reason, &[key])
+            ),
+        )),
+        crate::cloud_auth::ValidateCliTokenOutcome::Unreachable { error_code, reason } => {
+            if let Some(expected) = expected_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+                return Ok(CloudCredentials {
+                    token: key.to_string(),
+                    user_id: Some(expected.to_string()),
+                    machine_id: Some(machine_id.to_string()),
+                    machine_name: Some(machine_name.to_string()),
+                });
+            }
+            Err(PortError::with_code(
+                error_code,
+                format!(
+                    "cannot reach Lody backend to validate CLI API key: {}",
+                    redact_secrets(&reason, &[key])
+                ),
+            ))
+        }
+    }
+}
+
+fn exchange_and_validate_electron_session_blocking(
+    endpoints: &crate::cloud_auth::CloudAuthEndpoints,
+    session_token: &str,
+) -> PortResult<(String, String, crate::cloud_auth::ValidatedUser)> {
     let session = session_token.trim();
     if session.is_empty() {
         return Err(PortError::new(
@@ -787,16 +890,7 @@ pub fn bootstrap_credentials_from_electron_session_blocking(
         })?;
     match crate::cloud_auth::validate_cli_token_blocking(endpoints, &api_key) {
         crate::cloud_auth::ValidateCliTokenOutcome::Valid { user_id, user } => {
-            crate::cloud_auth::write_credentials_v3(
-                &endpoints.effective_data_dir,
-                endpoints.server_profile.as_ref(),
-                &api_key,
-                &user,
-                machine_id,
-                machine_name,
-                clock,
-            )?;
-            Ok(ElectronSessionBootstrap::Bootstrapped { user_id })
+            Ok((api_key, user_id, user))
         }
         crate::cloud_auth::ValidateCliTokenOutcome::Invalid { reason } => Err(PortError::new(
             PortErrorKind::Unauthorized,
@@ -815,6 +909,36 @@ pub fn bootstrap_credentials_from_electron_session_blocking(
             ))
         }
     }
+}
+
+/// Mints a CLI credential from the Better Auth session token Electron passes in
+/// `LODY_ELECTRON_SESSION_TOKEN` when the scoped data dir has no `credentials.json` yet, matching
+/// TS `AuthClient.bootstrapFromSessionToken` (`POST {site}/api/cli/api-key/create` with
+/// `{ "source": "auto" }`, then `deviceAuth:validateCliToken`). Existing credentials always win, so
+/// a stale desktop session can never overwrite a working CLI login. Neither the session token nor
+/// the minted key appears in returned error messages.
+pub fn bootstrap_credentials_from_electron_session_blocking(
+    endpoints: &crate::cloud_auth::CloudAuthEndpoints,
+    session_token: &str,
+    machine_id: &str,
+    machine_name: &str,
+    clock: &dyn lody_ports::ClockPort,
+) -> PortResult<ElectronSessionBootstrap> {
+    if read_cloud_credentials(&endpoints.effective_data_dir).is_some() {
+        return Ok(ElectronSessionBootstrap::AlreadyPresent);
+    }
+    let (api_key, user_id, user) =
+        exchange_and_validate_electron_session_blocking(endpoints, session_token)?;
+    crate::cloud_auth::write_credentials_v3(
+        &endpoints.effective_data_dir,
+        endpoints.server_profile.as_ref(),
+        &api_key,
+        &user,
+        machine_id,
+        machine_name,
+        clock,
+    )?;
+    Ok(ElectronSessionBootstrap::Bootstrapped { user_id })
 }
 
 #[cfg(test)]

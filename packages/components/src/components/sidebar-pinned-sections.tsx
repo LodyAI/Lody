@@ -153,7 +153,7 @@ export type SidebarPinnedSectionsProps = {
   /**
    * Status view: custom pin sections (`section.id !== null`) replace the desktop
    * hover Archive button with one-click Settle and include Settle in the row menu.
-   * The default "Pinned" section keeps Archive.
+   * This includes the default section.
    */
   onSettleSectionItem?: (sessionId: string) => void;
   listProps: SharedListProps;
@@ -597,7 +597,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
             const menu = sectionMenuFor(section);
             const action = index === 0 ? headerAction : undefined;
             const hiddenCount = collapsed ? 0 : (hiddenCounts?.[sectionKey] ?? 0);
-            const settleSectionItem = !isDefault ? onSettleSectionItem : undefined;
+            const settleSectionItem = onSettleSectionItem;
             const sectionSelectedItemId =
               listProps.selectedItemId && items.some((item) => item.id === listProps.selectedItemId)
                 ? listProps.selectedItemId

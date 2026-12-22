@@ -109,17 +109,3 @@ test('local main and preload bundle every workspace dependency', async () => {
     }
   }
 })
-
-test('the explicit cloud pilot flag reaches the renderer and embedded CLI host', async (t) => {
-  const old = { ...process.env }
-  t.after(() => {
-    process.env = old
-  })
-  for (const flag of ['0', '1']) {
-    Object.assign(process.env, cloudEnv, { LODY_STREAMS_PILOT: flag })
-    const built = await config('production')
-    for (const target of [built.main, built.renderer]) {
-      assert.equal(target.define['import.meta.env.VITE_LODY_STREAMS_PILOT'], JSON.stringify(flag))
-    }
-  }
-})

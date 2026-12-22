@@ -608,7 +608,7 @@ These metadata operations do not require machine presence or start execution.
 `SESSION_MANAGEMENT_DENIED` is nonretryable. A session-only read grant permits history
 reading, not these management operations.
 
-## Hierarchy, standalone creates, and proactive settle
+## Hierarchy, standalone creates, and explicit settle
 
 `lody_session_create` maps `standalone: true`, `parentConversationId`, and
 `useCurrentSessionAsParent: true` onto a mutually exclusive `SessionCreatePlacement`
@@ -630,8 +630,7 @@ running turn). After `upsertDocMeta` succeeds, `settle` best-effort records a
 (coalescing consecutive calls from the same invoking turn at the tail and recording
 `deferred: true` when a non-self target has an active local turn) and a
 `sourceSession`-attributed `session_settled` notice in each settled child
-conversation without modifying `lastMessageAt` or `unreadMessageAt`. Product-owner-approved one-sentence standing guidance in
-`lody-mcp-server.ts` (`SESSION_CREATE_EFFECTS_GUIDANCE`,
-`SESSION_COLLABORATION_GUIDANCE`) notes preferring native subagents for quick read-only
-research and settling finished sub-conversations
+conversation without modifying `lastMessageAt` or `unreadMessageAt`.
+MCP guidance keeps completion receipts separate from settling so users can see
+finished work in Focus
 ([decision](../../../../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md)).

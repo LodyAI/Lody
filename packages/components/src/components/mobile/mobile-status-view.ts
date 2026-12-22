@@ -197,17 +197,21 @@ export function applyStatusViewMove(layout: StatusViewLayout, move: MoveCommand)
   const from = findStatusViewEntry(layout, move.sessionId);
   if (!from) return layout;
   const tier = move.to.area === 'focus' ? 'focus' : 'pinned';
-  // A nested row leaves its opener alone and lands as a row of its own.
+  const source = from.place.area;
+  const keepChildren =
+    source.area === move.to.area &&
+    (source.area !== 'pinned' ||
+      (move.to.area === 'pinned' && source.sectionId === move.to.sectionId));
   const landed: StatusViewRow = {
     ...from.row,
-    ...(from.nested ? { children: [] } : {}),
+    children: keepChildren ? from.row.children : [],
     tier,
     snoozedUntil: null,
     woken: false,
   };
   const remove = (rows: readonly StatusViewRow[]) =>
     rows
-      .filter((row) => row.id !== move.sessionId)
+      .flatMap((row) => (row.id !== move.sessionId ? [row] : keepChildren ? [] : row.children))
       .map((row) =>
         row.children.some((child) => child.id === move.sessionId)
           ? { ...row, children: row.children.filter((child) => child.id !== move.sessionId) }

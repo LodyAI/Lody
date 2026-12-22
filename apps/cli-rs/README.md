@@ -72,7 +72,13 @@ owner access. Session read access covers retained turn diffs and current diffs o
 session-exclusive roots. Shared roots also require machine read access for
 current diffs. Each request and reply fits one frame, including the hex-encoded
 JSON envelope within 256 KiB. A continuation rechecks the caller, root and
-underlying comparison before returning blocks. E2EE v3 Save remains disabled. See the [protocol proposal](../../specs/code-collab-v3.md) for rollout requirements.
+underlying comparison before returning blocks.
+
+The worker advertises Save when the execution journal and receipt ledger are ready. Each
+owner-only save operation uses a signed, encrypted Feature RPC with its own
+execution claim. Upload blocks stay in memory until commit or expiry. The
+daemon rechecks access and the target under the replacement lock. If a reply
+is lost, query the original save ID. See the [protocol](../../specs/code-collab-v3.md).
 
 ### Native mobile reads
 
@@ -134,6 +140,24 @@ The worker uses the CLI PreviewService for loopback probes, the authenticated
 local proxy and Quick Tunnels. Remote process termination and encrypted workspace
 preview control are outside this integration. Without the worker bundle, the
 standalone binary retains the legacy local candidate interface.
+
+## Pairing and starting an encrypted-workspace machine
+
+`lody pair --offer <token> --start` pairs this machine to an encrypted workspace and then
+starts the daemon detached for the paired workspace, the same as
+`lody daemon start --paired-workspace <reference>`. The daemon starts even when the receipt
+reports that the workspace key is not installed yet: the daemon's periodic sync is what
+receives the key once a desktop delivers it. If pairing succeeds but the daemon does not
+start, the receipt is still printed (`daemonStarted: false` with `--json`), the error goes to
+stderr, and the exit code is non-zero. Only the `lody` binary honors `--start`. After a reboot
+run `lody daemon start`; nothing starts the daemon at boot.
+
+Internal testers install the nightly single-file binary on macOS or Linux with
+`curl -fsSL <installer url> | sh -s -- --channel nightly --runtime rust [--e2ee-offer <token>]`
+(see [SEA.md](../cli/SEA.md#experimental-rust-daemon)). A standalone install has no deployment
+environment, so release builds set `LODY_BUILD_PLATFORM`, `LODY_BUILD_AUTH_URL`,
+`LODY_BUILD_AUTH_SITE_URL` and `LODY_BUILD_SERVER_URL` at compile time. `lody-env` applies them
+only to variables the environment leaves unset; an ordinary build sets none of them.
 
 ## GitHub session worktrees
 

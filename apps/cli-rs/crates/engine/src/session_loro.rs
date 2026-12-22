@@ -446,7 +446,8 @@ pub(crate) fn read_session_meta_entry(
 
 pub(crate) use meta_scan::{
     list_diff_children, list_machine_pr_poll_sessions, list_machine_sessions_needing_dispatch,
-    list_session_meta_snapshots_paged, meta_fields_to_snapshot, scan_machine_session_lifecycle,
+    list_session_meta_snapshots_paged, meta_fields_to_snapshot, resolve_session_pull_request_links,
+    scan_machine_session_lifecycle,
 };
 
 pub(crate) fn read_local_project_root(
