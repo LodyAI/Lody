@@ -278,7 +278,8 @@ export const planVaultReplacement = <W extends { readonly id: string }>(
 });
 
 export type VaultReplacementResult =
-  | { readonly outcome: 'Committed' }
+  /** `unconfirmed`: abandoned where this device cannot tell whether a new R remains active. */
+  | { readonly outcome: 'Committed'; readonly unconfirmed?: true }
   /** Stopped at this workspace. Rerunning resumes; nothing is signed twice. */
   | { readonly outcome: 'Pending'; readonly step: 'setup' | 'revoke'; readonly workspace: string };
 
@@ -339,16 +340,20 @@ export const replaceAccountVault = Effect.fnUntraced(function* (input: {
   return { outcome: 'Committed' } satisfies VaultReplacementResult as VaultReplacementResult;
 });
 
+export type OwnRecoveryRevocation = { readonly outcome: string; readonly unconfirmed?: true };
+
 /** Give up an unfinished replacement on the device that started it: only its journal
- * tells a new R from an old one. The older vault is untouched. */
+ * tells a new R from an old one. Another device can still retire the vault, but the result
+ * is then `unconfirmed`. The older vault is untouched. */
 export const abandonVaultReplacement = Effect.fnUntraced(function* (input: {
   readonly workspaces: readonly {
     readonly name: string;
-    readonly revokeOwnRecoveryDevice: () => Effect.Effect<{ readonly outcome: string }, unknown>;
+    readonly revokeOwnRecoveryDevice: () => Effect.Effect<OwnRecoveryRevocation, unknown>;
   }[];
   /** Retire the unfinished vault. Runs once every new R is revoked. */
   readonly abandon: () => Effect.Effect<void, unknown>;
 }) {
+  let unconfirmed = false;
   for (const workspace of input.workspaces) {
     const attempt = yield* Effect.result(workspace.revokeOwnRecoveryDevice());
     if (Result.isFailure(attempt)) {
@@ -361,9 +366,13 @@ export const abandonVaultReplacement = Effect.fnUntraced(function* (input: {
         step: 'revoke',
         workspace: workspace.name,
       } satisfies VaultReplacementResult as VaultReplacementResult;
+    if (attempt.success.unconfirmed) unconfirmed = true;
   }
   yield* input.abandon();
-  return { outcome: 'Committed' } satisfies VaultReplacementResult as VaultReplacementResult;
+  return {
+    outcome: 'Committed',
+    ...(unconfirmed ? { unconfirmed } : {}),
+  } satisfies VaultReplacementResult as VaultReplacementResult;
 });
 
 const normalizePasskeyLabel = (label: string) => {
@@ -579,7 +588,7 @@ export const abandonAccountVaultReplacementWorkflow = Effect.fnUntraced(function
   ) => Effect.Effect<
     readonly {
       readonly name: string;
-      readonly revokeOwnRecoveryDevice: () => Effect.Effect<{ readonly outcome: string }, unknown>;
+      readonly revokeOwnRecoveryDevice: () => Effect.Effect<OwnRecoveryRevocation, unknown>;
     }[],
     unknown,
     Scope.Scope

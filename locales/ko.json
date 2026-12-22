@@ -7194,6 +7194,7 @@
   "e2ee.recovery.replaceFinish": "교체 완료…",
   "e2ee.recovery.replaceBegun": "새 복구 파일이 저장되었어요. 교체가 완료될 때까지 기존 파일도 계속 작동해요.",
   "e2ee.recovery.replaceAbandoned": "교체를 취소했습니다. '백업됨'으로 표시된 워크스페이스에서는 이전 파일을 계속 사용할 수 있습니다.",
+  "e2ee.recovery.replaceAbandonedUnconfirmed": "교체를 취소했지만, 새 복구 방법이 차단되었는지 이 기기에서 확인할 수 없어요. 다른 기기에서 교체를 시작했다면 여기에서 백업을 다시 교체하세요. 완료되면 이전 방법은 모두 차단돼요.",
   "e2ee.recovery.replacingElsewhere": "이 계정에 대해 이미 교체가 진행 중이에요.",
   "e2ee.recovery.replacingOtherDevice": "복구 파일 교체가 진행 중이에요. 교체를 시작한 기기에서 완료하거나 중단하세요.",
   "e2ee.recovery.replaceFinished": "복구 파일이 교체되었어요. 새 파일을 잘 보관하세요. 기존 파일로는 교체된 워크스페이스에 더 이상 기기를 추가할 수 없어요.",

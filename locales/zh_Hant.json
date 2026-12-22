@@ -7476,6 +7476,7 @@
   "e2ee.recovery.replaceFinish": "完成更換…",
   "e2ee.recovery.replaceBegun": "已儲存新的復原檔案。在更換作業完成前，你的舊檔案仍可正常使用。",
   "e2ee.recovery.replaceAbandoned": "已放棄更換。對顯示為「已備份」的工作區，你的舊檔案仍可正常使用。",
+  "e2ee.recovery.replaceAbandonedUnconfirmed": "已放棄更換，但此裝置無法確認新的復原方式已失效。如果更換是在另一台裝置上開始的，請在這裡重新更換一次備份；完成後，先前的所有復原方式都會失效。",
   "e2ee.recovery.replacingElsewhere": "此帳號已有另一項更換作業正在進行中。",
   "e2ee.recovery.replacingOtherDevice": "復原檔案的更換作業正在進行中。請在發起更換的裝置上完成或放棄此作業。",
   "e2ee.recovery.replaceFinished": "復原檔案已更換完成。請妥善保存新檔案；舊檔案將無法再為已更換的工作區新增裝置。",
