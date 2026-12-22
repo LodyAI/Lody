@@ -15,7 +15,10 @@ import {
   persistOffSessionDetachedRedock,
   persistOffSessionDetachedRename,
 } from '@/lib/session-draft-tabs';
-import { toPublicBrowserId } from '../session-browser-panel';
+import {
+  toPublicBrowserId,
+  type SessionBrowserUrlNavigationRequest,
+} from '../session-browser-panel';
 import {
   clearDevicePreviewForScope,
   clearDevicePreviewOutsideWorkspace,
@@ -64,7 +67,10 @@ export type WorkspaceDetachedPanelPayload =
     }
   | { readonly kind: 'files' }
   | { readonly kind: 'changes' }
-  | { readonly kind: 'browser' }
+  | {
+      readonly kind: 'browser';
+      readonly urlNavigationRequest?: SessionBrowserUrlNavigationRequest | null;
+    }
   | { readonly kind: 'ios-simulator'; readonly isPrimary: boolean }
   | { readonly kind: 'android-emulator'; readonly isPrimary: boolean };
 
@@ -101,6 +107,12 @@ export type DetachedPanelScopeKey = {
   readonly workspaceId: WorkspaceId;
   readonly rootSessionId: SessionId;
   readonly tabId: string;
+};
+
+export type DetachedBrowserUrlNavigationParams = {
+  readonly subjectSessionId: SessionId;
+  readonly url: string;
+  readonly fromPage?: boolean;
 };
 
 export type PendingSessionRedockRequest = {
@@ -261,6 +273,7 @@ class WorkspaceDetachedPanelsStore {
   private readonly openingKeys = new Set<string>();
   private readonly closingKeys = new Set<string>();
   private readonly sessionEpochs = new Map<string, number>();
+  private browserUrlNavigationSeq = 0;
   private workspaceScope: WorkspaceScopeState = { kind: 'none', epoch: 0 };
 
   subscribe = (listener: Listener): (() => void) => {
@@ -667,8 +680,7 @@ class WorkspaceDetachedPanelsStore {
             viewerTabsToUpsert.push(dirtyFile);
           }
         }
-        const selectTabId =
-          dirtyDrilledFiles[dirtyDrilledFiles.length - 1]?.id ?? record.tabId;
+        const selectTabId = dirtyDrilledFiles[dirtyDrilledFiles.length - 1]?.id ?? record.tabId;
         const bridge = this.getActiveBridge(record.workspaceId, record.rootSessionId);
         if (bridge) {
           bridge.onUserClosedDirtyTab({
@@ -749,7 +761,11 @@ class WorkspaceDetachedPanelsStore {
     if (changed) this.emit();
   }
 
-  setSaveState(scope: DetachedPanelScopeKey, targetTabId: string, state: SessionFileSaveViewState): void {
+  setSaveState(
+    scope: DetachedPanelScopeKey,
+    targetTabId: string,
+    state: SessionFileSaveViewState
+  ): void {
     const key = recordKeyOf(scope);
     let changed = false;
     this.records = this.records.map((record) => {
@@ -780,6 +796,64 @@ class WorkspaceDetachedPanelsStore {
       if (record.key !== key || record.dynamicLabel === label) return record;
       changed = true;
       return { ...record, dynamicLabel: label };
+    });
+    if (changed) this.emit();
+  }
+
+  focusAndRequestBrowserUrlNavigation(
+    workspaceId: WorkspaceId,
+    rootSessionId: SessionId,
+    params: DetachedBrowserUrlNavigationParams
+  ): string | null {
+    const match = this.records.find(
+      (record) =>
+        record.workspaceId === workspaceId &&
+        record.rootSessionId === rootSessionId &&
+        record.kind === 'browser' &&
+        record.subjectSessionId === params.subjectSessionId &&
+        !record.popup.closed &&
+        !this.closingKeys.has(record.key)
+    );
+    if (!match) return null;
+    focusDetachedPopup(match);
+    const nextRequest: SessionBrowserUrlNavigationRequest = {
+      id: ++this.browserUrlNavigationSeq,
+      url: params.url,
+      fromPage: params.fromPage ?? true,
+    };
+    this.records = this.records.map((record): WorkspaceDetachedPanelRecord => {
+      if (record.key !== match.key || record.kind !== 'browser') return record;
+      return {
+        ...record,
+        payload: {
+          ...record.payload,
+          urlNavigationRequest: nextRequest,
+        },
+      };
+    });
+    this.emit();
+    return match.tabId;
+  }
+
+  clearBrowserUrlNavigationRequest(scope: DetachedPanelScopeKey, requestId: number): void {
+    const key = recordKeyOf(scope);
+    let changed = false;
+    this.records = this.records.map((record): WorkspaceDetachedPanelRecord => {
+      if (
+        record.key !== key ||
+        record.kind !== 'browser' ||
+        record.payload.urlNavigationRequest?.id !== requestId
+      ) {
+        return record;
+      }
+      changed = true;
+      return {
+        ...record,
+        payload: {
+          ...record.payload,
+          urlNavigationRequest: null,
+        },
+      };
     });
     if (changed) this.emit();
   }
@@ -838,6 +912,7 @@ class WorkspaceDetachedPanelsStore {
     this.openingKeys.clear();
     this.closingKeys.clear();
     this.sessionEpochs.clear();
+    this.browserUrlNavigationSeq = 0;
     this.workspaceScope = { kind: 'none', epoch: 0 };
     this.emit();
   }
@@ -926,8 +1001,7 @@ export function useSessionDetachedPanels(options: {
       workspaceId,
       rootSessionId,
       dockTab: (params) => bridgeRef.current?.dockTab(params),
-      onUserClosedCleanTab: (tabId, kind) =>
-        bridgeRef.current?.onUserClosedCleanTab(tabId, kind),
+      onUserClosedCleanTab: (tabId, kind) => bridgeRef.current?.onUserClosedCleanTab(tabId, kind),
       onUserClosedDirtyTab: (params) => bridgeRef.current?.onUserClosedDirtyTab(params),
       addDocumentSelection: (selection) =>
         bridgeRef.current?.addDocumentSelection?.(selection) ?? false,
@@ -992,7 +1066,10 @@ export function useSessionDetachedPanels(options: {
     (tabId: string): boolean => {
       const sessionEntry = sessionEntriesRef.current.find((entry) => entry.tabId === tabId);
       if (sessionEntry && focusDetachedPopup(sessionEntry)) return true;
-      if (workspaceId && workspaceDetachedPanelsStore.focusTab({ workspaceId, rootSessionId, tabId })) {
+      if (
+        workspaceId &&
+        workspaceDetachedPanelsStore.focusTab({ workspaceId, rootSessionId, tabId })
+      ) {
         return true;
       }
       return false;
@@ -1081,6 +1158,18 @@ export function useSessionDetachedPanels(options: {
     [rootSessionId, workspaceId]
   );
 
+  const focusAndRequestBrowserUrlNavigation = useCallback(
+    (params: DetachedBrowserUrlNavigationParams): string | null => {
+      if (!workspaceId) return null;
+      return workspaceDetachedPanelsStore.focusAndRequestBrowserUrlNavigation(
+        workspaceId,
+        rootSessionId,
+        params
+      );
+    },
+    [rootSessionId, workspaceId]
+  );
+
   return useMemo(
     () => ({
       sessionDetachedWindows: sessionEntries,
@@ -1089,6 +1178,7 @@ export function useSessionDetachedPanels(options: {
       detachedBrowserIds,
       detachSessionScopedTab,
       focusDetachedTab,
+      focusAndRequestBrowserUrlNavigation,
       dockTab: (tabId: string) => dockOrCloseTab(tabId, 'dock-back'),
       closeDetachedTab: (tabId: string) => dockOrCloseTab(tabId, 'session-tab-close'),
       renameDetachedTabId,
@@ -1100,6 +1190,7 @@ export function useSessionDetachedPanels(options: {
       detachedBrowserIds,
       detachedTabIds,
       dockOrCloseTab,
+      focusAndRequestBrowserUrlNavigation,
       focusDetachedTab,
       renameDetachedTabId,
       sessionEntries,

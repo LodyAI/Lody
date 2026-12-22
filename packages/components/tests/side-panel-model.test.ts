@@ -674,4 +674,88 @@ describe('workspace-detached panel lifecycle, caches, and scope invariants', () 
     clearDevicePreviewOutsideWorkspace(WS_A);
     expect(readDevicePreviewSnapshot(androidKey)).toBeNull();
   });
+
+  it('routes one-shot browser URL navigation requests only to live matching detached browser records', async () => {
+    const { fake: rootBrowserWin } = await openDetached({
+      tabId: 'browser',
+      subjectSessionId: SESSION_A,
+      payload: { kind: 'browser' },
+    });
+    const { fake: childBrowserWin } = await openDetached({
+      tabId: 'browser:2',
+      subjectSessionId: CHILD_SESSION_A,
+      payload: { kind: 'browser' },
+    });
+    await openDetached({
+      tabId: 'files',
+      subjectSessionId: SESSION_A,
+      payload: { kind: 'files' },
+    });
+
+    const rootFocusSpy = vi.spyOn(rootBrowserWin.popup, 'focus');
+    const childFocusSpy = vi.spyOn(childBrowserWin.popup, 'focus');
+    const childBrowserScope = { workspaceId: WS_A, rootSessionId: SESSION_A, tabId: 'browser:2' };
+
+    // Routing for CHILD_SESSION_A skips SESSION_A's detached browser without stealing focus,
+    // and routes directly to CHILD_SESSION_A's live detached browser:2.
+    expect(
+      workspaceDetachedPanelsStore.focusAndRequestBrowserUrlNavigation(WS_A, SESSION_A, {
+        subjectSessionId: CHILD_SESSION_A,
+        url: 'https://example.com/first',
+        fromPage: true,
+      })
+    ).toBe('browser:2');
+    expect(rootFocusSpy).not.toHaveBeenCalled();
+    expect(childFocusSpy).toHaveBeenCalledTimes(1);
+
+    const firstRecord = workspaceDetachedPanelsStore.getRecord(childBrowserScope);
+    expect(
+      firstRecord?.payload.kind === 'browser' ? firstRecord.payload.urlNavigationRequest : null
+    ).toEqual({
+      id: 1,
+      url: 'https://example.com/first',
+      fromPage: true,
+    });
+
+    // Superseding request bumps id; clearing stale id leaves the newer request intact.
+    expect(
+      workspaceDetachedPanelsStore.focusAndRequestBrowserUrlNavigation(WS_A, SESSION_A, {
+        subjectSessionId: CHILD_SESSION_A,
+        url: 'https://example.com/second',
+        fromPage: true,
+      })
+    ).toBe('browser:2');
+    workspaceDetachedPanelsStore.clearBrowserUrlNavigationRequest(childBrowserScope, 1);
+    const afterStaleClear = workspaceDetachedPanelsStore.getRecord(childBrowserScope);
+    expect(
+      afterStaleClear?.payload.kind === 'browser'
+        ? afterStaleClear.payload.urlNavigationRequest
+        : null
+    ).toEqual({
+      id: 2,
+      url: 'https://example.com/second',
+      fromPage: true,
+    });
+
+    // Clearing the matching id consumes the request.
+    workspaceDetachedPanelsStore.clearBrowserUrlNavigationRequest(childBrowserScope, 2);
+    const afterClear = workspaceDetachedPanelsStore.getRecord(childBrowserScope);
+    expect(
+      afterClear?.payload.kind === 'browser' ? afterClear.payload.urlNavigationRequest : undefined
+    ).toBeNull();
+
+    // A closed popup whose record has not been pruned yet must return null without mutating it.
+    Object.defineProperty(childBrowserWin.popup, 'closed', { value: true, configurable: true });
+    expect(
+      workspaceDetachedPanelsStore.focusAndRequestBrowserUrlNavigation(WS_A, SESSION_A, {
+        subjectSessionId: CHILD_SESSION_A,
+        url: 'https://example.com/after-close',
+        fromPage: true,
+      })
+    ).toBeNull();
+    const deadRecord = workspaceDetachedPanelsStore.getRecord(childBrowserScope);
+    expect(
+      deadRecord?.payload.kind === 'browser' ? deadRecord.payload.urlNavigationRequest : undefined
+    ).toBeNull();
+  });
 });
