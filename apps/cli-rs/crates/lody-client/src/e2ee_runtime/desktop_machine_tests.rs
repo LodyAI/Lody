@@ -15,10 +15,21 @@ use sha2::{Digest, Sha256};
 pub(crate) struct MachineRelay {
     /// pairing session id -> the relay's status reply
     pairings: BTreeMap<String, Value>,
-    /// (machine, owner membership, generation) -> committed originals
-    sharing: BTreeMap<(String, String, String), Vec<Value>>,
+    /// The request's sharing scope -> committed originals
+    sharing: BTreeMap<[String; 4], Vec<Value>>,
     lose_next_commit_reply: bool,
     lose_next_admission_reply: bool,
+}
+
+/// The contract's `E2eeMachineSharingScope`: the backend finds a policy by all of it.
+fn sharing_scope(args: &Value) -> [String; 4] {
+    [
+        "genesisHash",
+        "machineId",
+        "ownerMembershipId",
+        "generation",
+    ]
+    .map(|key| args[key].as_str().unwrap_or_default().to_string())
 }
 
 impl MachineRelay {
@@ -59,14 +70,9 @@ impl MachineRelay {
                 self.pairings.get_mut(&pairing_session_id).unwrap()["status"] = json!("cancelled");
                 Ok(self.pairings[&pairing_session_id].clone())
             }
-            E2eeConvexEndpoint::E2eeMachineSharingReadHead {
-                machine_id,
-                owner_membership_id,
-                generation,
-                ..
-            } => Ok(self
+            read @ E2eeConvexEndpoint::E2eeMachineSharingReadHead { .. } => Ok(self
                 .sharing
-                .get(&(machine_id, owner_membership_id, generation))
+                .get(&sharing_scope(&read.into_args()?))
                 .and_then(|versions| versions.last())
                 .map_or(Value::Null, |version| {
                     json!({
@@ -76,28 +82,19 @@ impl MachineRelay {
                         "version": version,
                     })
                 })),
-            E2eeConvexEndpoint::E2eeMachineSharingCommit {
-                machine_id,
-                owner_membership_id,
-                generation,
-                revision,
-                previous_digest,
-                request_id,
-                frame_hex,
-                ..
-            } => {
-                let versions = self
-                    .sharing
-                    .entry((machine_id, owner_membership_id, generation))
-                    .or_default();
+            commit @ E2eeConvexEndpoint::E2eeMachineSharingCommit { .. } => {
+                let args = commit.into_args()?;
+                let versions = self.sharing.entry(sharing_scope(&args)).or_default();
+                let revision = args["revision"].as_u64().unwrap_or_default();
+                let frame_hex = args["frameHex"].as_str().unwrap_or_default();
                 if revision != versions.len() as u64 + 1 {
                     return Ok(json!({ "status": "conflict", "head": null }));
                 }
                 let version = json!({
                     "revision": revision,
-                    "digest": hex::encode(Sha256::digest(hex::decode(&frame_hex).unwrap())),
-                    "previousDigest": previous_digest,
-                    "requestId": request_id,
+                    "digest": hex::encode(Sha256::digest(hex::decode(frame_hex).unwrap())),
+                    "previousDigest": args["previousDigest"],
+                    "requestId": args["requestId"],
                     "frameHex": frame_hex,
                 });
                 versions.push(version.clone());

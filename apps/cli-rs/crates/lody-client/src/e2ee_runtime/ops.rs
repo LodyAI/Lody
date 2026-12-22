@@ -2042,6 +2042,7 @@ pub(super) async fn read_sharing_head(
     let read = |include_version| E2eeConvexEndpoint::E2eeMachineSharingReadHead {
         workspace_id: scope.workspace_id.0.clone(),
         credential: custody.credential_hex.clone(),
+        genesis_hash: scope.genesis_hash.clone(),
         machine_id: scope.machine_id.0.clone(),
         owner_membership_id: scope.owner_membership_id.clone(),
         generation: scope.generation.clone(),
@@ -2075,6 +2076,7 @@ pub(super) async fn open_sharing_policy(
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadVersion {
                 workspace_id: scope.workspace_id.0.clone(),
                 credential: custody.credential_hex.clone(),
+                genesis_hash: scope.genesis_hash.clone(),
                 machine_id: scope.machine_id.0.clone(),
                 owner_membership_id: scope.owner_membership_id.clone(),
                 generation: scope.generation.clone(),
@@ -2333,6 +2335,7 @@ async fn s5_machine_sharing_update(
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachineSharingReadHead {
             workspace_id: p.workspace_id.clone(),
             credential: custody.credential_hex.clone(),
+            genesis_hash: custody.genesis_hash.clone(),
             machine_id: p.machine_id.clone(),
             owner_membership_id: owner_membership_id.clone(),
             generation: generation.clone(),
