@@ -7397,3 +7397,355 @@ async fn p1_r8_genesis_conflict_between_two_workspaces_keeps_both_intact_on_sqli
         "non-conflicting sibling W3 must still be deleted"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_r9_unbound_genesis_linked_delete_step_matrix_recovers_with_same_and_new_reset_id_on_sqlite()
+ {
+    use async_trait::async_trait;
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use lody_core::ServerId;
+    use lody_ports::WorkspaceSecurityMode;
+    use loro_e2ee::{CustodyScope, E2eeStore, GroupLocalState, SqliteE2eeStore, StoreError};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct R9HookedStore {
+        inner: Arc<SqliteE2eeStore>,
+        save_count: AtomicUsize,
+        delete_count: AtomicUsize,
+        fail_on_delete_n: AtomicUsize,
+        after_save_n_dir_swap: parking_lot::Mutex<Option<(usize, PathBuf, PathBuf)>>,
+        after_delete_n_chmod: parking_lot::Mutex<Option<(usize, PathBuf, u32)>>,
+    }
+
+    impl R9HookedStore {
+        fn new(inner: Arc<SqliteE2eeStore>) -> Self {
+            Self {
+                inner,
+                save_count: AtomicUsize::new(0),
+                delete_count: AtomicUsize::new(0),
+                fail_on_delete_n: AtomicUsize::new(0),
+                after_save_n_dir_swap: parking_lot::Mutex::new(None),
+                after_delete_n_chmod: parking_lot::Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl E2eeStore for R9HookedStore {
+        async fn load(&self, scope: &CustodyScope) -> Result<Option<GroupLocalState>, StoreError> {
+            self.inner.load(scope).await
+        }
+
+        async fn save_atomic(
+            &self,
+            scope: &CustodyScope,
+            expected_rev: Option<u64>,
+            state: &GroupLocalState,
+        ) -> Result<u64, StoreError> {
+            let res = self.inner.save_atomic(scope, expected_rev, state).await;
+            let n = self.save_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if res.is_ok()
+                && let Some((target_n, target_file, backup_file)) =
+                    self.after_save_n_dir_swap.lock().clone()
+                && n == target_n
+            {
+                std::fs::rename(&target_file, &backup_file).expect("backup file");
+                std::fs::create_dir(&target_file).expect("place dir at file");
+            }
+            res
+        }
+
+        async fn delete(&self, scope: &CustodyScope) -> Result<(), StoreError> {
+            let n = self.delete_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_on_delete_n.load(Ordering::SeqCst) == n {
+                return Err(StoreError::Storage(format!("injected delete failure #{n}")));
+            }
+            let res = self.inner.delete(scope).await;
+            if res.is_ok()
+                && let Some((target_n, dir_path, mode)) = self.after_delete_n_chmod.lock().clone()
+                && n == target_n
+            {
+                drop(std::fs::set_permissions(
+                    &dir_path,
+                    std::fs::Permissions::from_mode(mode),
+                ));
+            }
+            res
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum UnboundSubStep {
+        CreationWriteNoLedger,
+        CreationWriteWithLedger,
+        CustodyDelete,
+        LedgerDelete,
+        PinDelete,
+        ReceiptWrite,
+    }
+
+    let cases = [
+        UnboundSubStep::CreationWriteNoLedger,
+        UnboundSubStep::CreationWriteWithLedger,
+        UnboundSubStep::CustodyDelete,
+        UnboundSubStep::LedgerDelete,
+        UnboundSubStep::PinDelete,
+        UnboundSubStep::ReceiptWrite,
+    ];
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let acct_hash = hex::encode(Sha256::digest(b"acct-a"));
+    let server_id = ServerId::official_cloud().as_str().to_string();
+
+    for (case_idx, substep) in cases.into_iter().enumerate() {
+        for retry_with_new_id in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sqlite = Arc::new(
+                SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("open sqlite"),
+            );
+            let hooked = Arc::new(R9HookedStore::new(Arc::clone(&sqlite)));
+            let kek = Arc::new(PauseHookDiskKekPort::new(dir.path().join("r9_kek.json")));
+            let ws = WorkspaceId("ws-r9-unbound".to_string());
+            let req_id = "req_r9_unbound_00001";
+            let orig_reset_id = format!(
+                "aaaa9999-2222-4333-8444-55555555{:02x}{:02x}",
+                case_idx + 1,
+                usize::from(retry_with_new_id)
+            );
+            let retry_reset_id = if retry_with_new_id {
+                format!(
+                    "bbbb9999-2222-4333-8444-55555555{:02x}{:02x}",
+                    case_idx + 1,
+                    usize::from(retry_with_new_id)
+                )
+            } else {
+                orig_reset_id.clone()
+            };
+
+            let gh = {
+                let (_hub1, engine1) = build_r7_sqlite_e2ee_engine(
+                    dir.path(),
+                    "hub-r9-1",
+                    "acct-a",
+                    Arc::clone(&hooked) as Arc<dyn E2eeStore>,
+                    Arc::clone(&kek),
+                );
+                // 1. Prepare R -> G (unbound `Prepared`), pin W -> G (no `record_created`).
+                let ClientReply::Json { data: prep, .. } = engine1
+                    .execute_e2ee_command(
+                        &acct_ws,
+                        "desktop_prepare_creation",
+                        json!({
+                            "accountId": "acct-a",
+                            "requestId": req_id,
+                            "name": "Unbound Matrix Vault",
+                            "slug": "unbound-matrix-vault",
+                        }),
+                    )
+                    .await
+                    .expect("prepare R")
+                else {
+                    panic!("expected json");
+                };
+                let gh = prep["genesisHashHex"].as_str().unwrap().to_string();
+                let genesis_hex = prep["genesisRecordHex"].as_str().unwrap().to_string();
+                engine1
+                    .seed_pin(
+                        ws.clone(),
+                        WorkspaceSecurityMode::Encrypted {
+                            genesis_hash: gh.clone(),
+                        },
+                    )
+                    .expect("pin W to G");
+
+                // Optionally seed a matching ledger record file for W (all cases except NoLedger).
+                let ledger_dir = dir.path().join("e2ee_ledger_records");
+                let ledger_file = ledger_dir.join(format!("{}.json", hex::encode(ws.0.as_bytes())));
+                if !matches!(substep, UnboundSubStep::CreationWriteNoLedger) {
+                    std::fs::create_dir_all(&ledger_dir).expect("mkdir ledger dir");
+                    std::fs::write(
+                        &ledger_file,
+                        serde_json::to_vec(&json!({
+                            "v": 1,
+                            "records": { "0": genesis_hex },
+                            "position": "0",
+                        }))
+                        .unwrap(),
+                    )
+                    .expect("seed ledger file");
+                }
+
+                // Reset counters right before injecting the delete sub-step failure.
+                hooked.save_count.store(0, Ordering::SeqCst);
+                hooked.delete_count.store(0, Ordering::SeqCst);
+
+                let creations_file = dir.path().join("e2ee_desktop_creations.json");
+                let creations_bak = dir.path().join("e2ee_desktop_creations.json.bak");
+                let receipts_dir = dir.path().join("e2ee_reset_receipts").join(&acct_hash);
+                let mut restore_perms: Vec<(PathBuf, u32)> = Vec::new();
+                let mut restore_dir_swap = false;
+
+                match substep {
+                    UnboundSubStep::CreationWriteNoLedger
+                    | UnboundSubStep::CreationWriteWithLedger => {
+                        *hooked.after_save_n_dir_swap.lock() =
+                            Some((1, creations_file.clone(), creations_bak.clone()));
+                        restore_dir_swap = true;
+                    }
+                    UnboundSubStep::CustodyDelete => {
+                        hooked.fail_on_delete_n.store(1, Ordering::SeqCst);
+                    }
+                    UnboundSubStep::LedgerDelete => {
+                        std::fs::set_permissions(
+                            &ledger_dir,
+                            std::fs::Permissions::from_mode(0o500),
+                        )
+                        .unwrap();
+                        restore_perms.push((ledger_dir.clone(), 0o700));
+                    }
+                    UnboundSubStep::PinDelete => {
+                        *hooked.after_delete_n_chmod.lock() =
+                            Some((1, dir.path().to_path_buf(), 0o500));
+                        restore_perms.push((dir.path().to_path_buf(), 0o700));
+                    }
+                    UnboundSubStep::ReceiptWrite => {
+                        std::fs::create_dir_all(&receipts_dir).unwrap();
+                        std::fs::set_permissions(
+                            &receipts_dir,
+                            std::fs::Permissions::from_mode(0o500),
+                        )
+                        .unwrap();
+                        restore_perms.push((receipts_dir.clone(), 0o700));
+                    }
+                }
+
+                let first_res = engine1
+                    .execute_e2ee_command(
+                        &ws,
+                        "desktop_reset_identity",
+                        json!({
+                            "workspaceId": ws.0,
+                            "resetId": orig_reset_id,
+                            "confirm": true,
+                            "expectedAccountId": "acct-a",
+                        }),
+                    )
+                    .await;
+                for (p, mode) in &restore_perms {
+                    drop(std::fs::set_permissions(
+                        p,
+                        std::fs::Permissions::from_mode(*mode),
+                    ));
+                }
+                if restore_dir_swap && creations_file.is_dir() {
+                    std::fs::remove_dir(&creations_file).expect("remove dir at creations");
+                    std::fs::rename(&creations_bak, &creations_file).expect("restore creations");
+                }
+                assert!(
+                    first_res.is_err(),
+                    "case {substep:?} (new_id={retry_with_new_id}): first attempt must fail"
+                );
+                gh
+            };
+
+            // 2. Restart engine and retry single-workspace reset of W with either the SAME or a
+            //    NEW resetId.
+            let (_hub2, engine2) = build_r7_sqlite_e2ee_engine(
+                dir.path(),
+                "hub-r9-2",
+                "acct-a",
+                Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+                Arc::clone(&kek),
+            );
+            let ClientReply::Json {
+                data: retry_res, ..
+            } = engine2
+                .execute_e2ee_command(
+                    &ws,
+                    "desktop_reset_identity",
+                    json!({
+                        "workspaceId": ws.0,
+                        "resetId": retry_reset_id,
+                        "confirm": true,
+                        "expectedAccountId": "acct-a",
+                    }),
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "case {substep:?} (new_id={retry_with_new_id}): retry reset must succeed: {e:?}"
+                    )
+                })
+            else {
+                panic!("expected json");
+            };
+            assert_eq!(
+                retry_res["skipped"],
+                json!([]),
+                "case {substep:?} (new_id={retry_with_new_id}): nothing should be skipped"
+            );
+
+            // 3. Custody, pin, ledger AND unbound creation record R MUST ALL be gone, so
+            //    re-preparing R succeeds cleanly with a fresh genesis (NOT e2ee_incomplete-local)!
+            let gid: [u8; 32] = hex::decode(&gh).unwrap().try_into().unwrap();
+            assert!(
+                sqlite
+                    .load(&CustodyScope {
+                        server_id: server_id.clone(),
+                        group_id: gid,
+                    })
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "case {substep:?} (new_id={retry_with_new_id}): custody must be deleted"
+            );
+            let ledger_file = dir
+                .path()
+                .join("e2ee_ledger_records")
+                .join(format!("{}.json", hex::encode(ws.0.as_bytes())));
+            assert!(
+                !ledger_file.exists(),
+                "case {substep:?} (new_id={retry_with_new_id}): ledger file must not be stranded"
+            );
+            assert!(
+                engine2
+                    .execute_e2ee_command(
+                        &ws,
+                        "desktop_open",
+                        json!({ "expectedAccountId": "acct-a" }),
+                    )
+                    .await
+                    .is_err(),
+                "case {substep:?} (new_id={retry_with_new_id}): pin must be deleted"
+            );
+            let ClientReply::Json { data: reprep, .. } = engine2
+                .execute_e2ee_command(
+                    &acct_ws,
+                    "desktop_prepare_creation",
+                    json!({
+                        "accountId": "acct-a",
+                        "requestId": req_id,
+                        "name": "Unbound Matrix Vault",
+                        "slug": "unbound-matrix-vault",
+                    }),
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "case {substep:?} (new_id={retry_with_new_id}): re-prepare MUST NOT return e2ee_incomplete-local: {e:?}"
+                    )
+                })
+            else {
+                panic!("expected json");
+            };
+            assert_ne!(
+                reprep["genesisHashHex"],
+                json!(gh),
+                "case {substep:?} (new_id={retry_with_new_id}): old unbound creation R must not be stranded"
+            );
+        }
+    }
+}

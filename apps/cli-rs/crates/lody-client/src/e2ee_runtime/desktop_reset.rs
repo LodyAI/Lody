@@ -1084,64 +1084,34 @@ impl LoroE2eeRuntimeEngine {
                 }
             }
 
-            if let (Some(s), Some(row)) = (scope.as_ref(), current_row.as_ref()) {
-                if !is_resuming_tombstone {
-                    let tombstone = GroupLocalState {
-                        rev: row.rev,
-                        upgrade_required: false,
-                        custody_blob: Vec::new(),
-                        ledger_checkpoint_cbor: Vec::new(),
-                        member_id: None,
-                        safety_flags: Default::default(),
-                    };
-                    match self.store.save_atomic(s, Some(row.rev), &tombstone).await {
-                        Ok(_) => {}
-                        Err(loro_e2ee::StoreError::Conflict { .. }) => {
-                            skip_group("custody_version_mismatch".to_string());
-                            continue;
-                        }
-                        Err(err) => {
-                            return Err(PortError::new(
-                                PortErrorKind::Internal,
-                                format!("conditional custody delete fence failed: {err}"),
-                            ));
-                        }
+            // 1. Conditional SQLite CAS fence first: on `Conflict`, zero state is touched.
+            if let (Some(s), Some(row)) = (scope.as_ref(), current_row.as_ref())
+                && !is_resuming_tombstone
+            {
+                let tombstone = GroupLocalState {
+                    rev: row.rev,
+                    upgrade_required: false,
+                    custody_blob: Vec::new(),
+                    ledger_checkpoint_cbor: Vec::new(),
+                    member_id: None,
+                    safety_flags: Default::default(),
+                };
+                match self.store.save_atomic(s, Some(row.rev), &tombstone).await {
+                    Ok(_) => {}
+                    Err(loro_e2ee::StoreError::Conflict { .. }) => {
+                        skip_group("custody_version_mismatch".to_string());
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            format!("conditional custody delete fence failed: {err}"),
+                        ));
                     }
                 }
-                if let Err(err) = self.store.delete(s).await {
-                    return Err(PortError::new(
-                        PortErrorKind::Internal,
-                        format!("delete custody failed: {err}"),
-                    ));
-                }
             }
 
-            self.desktop_readers.write().remove(&ws);
-            let slot = self.workspaces.write().remove(&ws);
-            if let Some(WorkspaceE2eeSlot::Encrypted(enc)) = slot {
-                drop(enc.runtime.lock().await);
-            }
-
-            if pin_belongs_to_intent {
-                let _removed_pin = self.pins.remove_pin_if_matches_for_explicit_reset(
-                    &intent.server_id,
-                    &ws,
-                    target.genesis_hash.as_deref(),
-                )?;
-            }
-
-            self.desktop_ledger_records.write().remove(&ws);
-            self.desktop_ledger_positions.write().remove(&ws);
-            if ledger_should_delete
-                && let Err(err) = fs::remove_file(&rec_path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Internal,
-                    format!("remove ledger records failed: {err}"),
-                ));
-            }
-
+            // 2. Delete linked creation records while the workspace pin still links them to W.
             if !linked_creations.is_empty() {
                 let linked_owned: Vec<ResetIntentCreation> =
                     linked_creations.iter().map(|c| (*c).clone()).collect();
@@ -1157,6 +1127,44 @@ impl LoroE2eeRuntimeEngine {
                     Ok(())
                 })
                 .await?;
+            }
+
+            // 3. Delete custody row, readers/runtime, and ledger records.
+            if let (Some(s), Some(_)) = (scope.as_ref(), current_row.as_ref())
+                && let Err(err) = self.store.delete(s).await
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    format!("delete custody failed: {err}"),
+                ));
+            }
+
+            self.desktop_readers.write().remove(&ws);
+            let slot = self.workspaces.write().remove(&ws);
+            if let Some(WorkspaceE2eeSlot::Encrypted(enc)) = slot {
+                drop(enc.runtime.lock().await);
+            }
+
+            self.desktop_ledger_records.write().remove(&ws);
+            self.desktop_ledger_positions.write().remove(&ws);
+            if ledger_should_delete
+                && let Err(err) = fs::remove_file(&rec_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    format!("remove ledger records failed: {err}"),
+                ));
+            }
+
+            // 4. Remove the workspace pin LAST so any mid-delete interrupt leaves W pinned to G
+            //    and recoverable under both the original resetId and a new resetId after restart.
+            if pin_belongs_to_intent {
+                let _removed_pin = self.pins.remove_pin_if_matches_for_explicit_reset(
+                    &intent.server_id,
+                    &ws,
+                    target.genesis_hash.as_deref(),
+                )?;
             }
         }
 
