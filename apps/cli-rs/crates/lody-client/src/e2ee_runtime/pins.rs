@@ -233,110 +233,22 @@ impl WorkspaceModePins {
         self.pins.read().is_empty()
     }
 
-    /// Strict read of all persisted pins distinguishing confirmed absence (`NotFound`)
-    /// from any I/O, parse, or per-workspace isolation error.
-    pub(super) fn read_all_pins_strict(
+    /// Removes a workspace's pin during an explicit identity reset (no-op if already absent).
+    pub(super) fn remove_pin_for_reset(
         &self,
         expected_server_id: &str,
         workspace_id: &WorkspaceId,
-    ) -> Result<BTreeMap<WorkspaceId, WorkspaceSecurityMode>, String> {
-        {
-            let iso = self.isolation.read();
-            if iso.whole_file_error.is_some() {
-                return Err("pin_store_corrupt".to_string());
-            }
-            if iso.corrupt_entries.contains_key(workspace_id) {
-                return Err("pin_entry_corrupt".to_string());
-            }
-        }
-        let path_opt = self.pin_store_path.read().clone();
-        if let Some(path) = path_opt {
-            match fs::read(&path) {
-                Ok(raw) => {
-                    let (disk_pins, disk_iso) = parse_disk_pins(&raw, &path, expected_server_id);
-                    if disk_iso.whole_file_error.is_some() {
-                        return Err("pin_store_corrupt".to_string());
-                    }
-                    if disk_iso.corrupt_entries.contains_key(workspace_id) {
-                        return Err("pin_entry_corrupt".to_string());
-                    }
-                    return Ok(disk_pins);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(BTreeMap::new());
-                }
-                Err(err) => {
-                    return Err(format!("pin_read_error: {err}"));
-                }
-            }
-        }
-        Ok(self.pins.read().clone())
-    }
-
-    /// Strict read of a single workspace's pin distinguishing confirmed absence (`NotFound`)
-    /// from any I/O, parse, or isolation error.
-    pub(super) fn read_pin_strict(
-        &self,
-        expected_server_id: &str,
-        workspace_id: &WorkspaceId,
-    ) -> Result<Option<WorkspaceSecurityMode>, String> {
-        self.read_all_pins_strict(expected_server_id, workspace_id)
-            .map(|pins| pins.get(workspace_id).cloned())
-    }
-
-    /// Atomically removes a single workspace's pin under the pin write lock ONLY if both the
-    /// in-memory pin and the persisted pin on disk (when bound) still match `expected_genesis`.
-    /// Never removes a pin that has been replaced by a newer genesis.
-    pub(super) fn remove_pin_if_matches_for_explicit_reset(
-        &self,
-        expected_server_id: &str,
-        workspace_id: &WorkspaceId,
-        expected_genesis: Option<&str>,
-    ) -> PortResult<bool> {
+    ) -> PortResult<()> {
         let mut guard = self.pins.write();
-        let iso = self.isolation.read();
-        if iso.whole_file_error.is_some() || iso.corrupt_entries.contains_key(workspace_id) {
-            return Ok(false);
+        if guard.remove(workspace_id).is_none() {
+            return Ok(());
         }
         let path_opt = self.pin_store_path.read().clone();
-        let mut next_map = if let Some(ref path) = path_opt {
-            match fs::read(path) {
-                Ok(raw) => {
-                    let (disk_pins, disk_iso) = parse_disk_pins(&raw, path, expected_server_id);
-                    if disk_iso.whole_file_error.is_some()
-                        || disk_iso.corrupt_entries.contains_key(workspace_id)
-                    {
-                        return Ok(false);
-                    }
-                    disk_pins
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => guard.clone(),
-                Err(err) => {
-                    return Err(PortError::new(
-                        PortErrorKind::Internal,
-                        format!("read pins before reset remove failed: {err}"),
-                    ));
-                }
-            }
-        } else {
-            guard.clone()
-        };
-        let matches = match (next_map.get(workspace_id), expected_genesis) {
-            (Some(WorkspaceSecurityMode::Encrypted { genesis_hash }), Some(exp)) => {
-                genesis_hash == exp
-            }
-            (Some(WorkspaceSecurityMode::Encrypted { .. }), None) => true,
-            _ => false,
-        };
-        if !matches {
-            return Ok(false);
-        }
-        next_map.remove(workspace_id);
         if let Some(ref path) = path_opt {
-            persist_pins_atomically(path, expected_server_id, &next_map, &iso.corrupt_entries)?;
+            let iso = self.isolation.read();
+            persist_pins_atomically(path, expected_server_id, &guard, &iso.corrupt_entries)?;
         }
-        *guard = next_map;
-        Ok(true)
+        Ok(())
     }
 }
 

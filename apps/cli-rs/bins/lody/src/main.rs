@@ -995,11 +995,7 @@ fn main() -> ExitCode {
             }
         }
         DispatchPlan::StopDaemon => {
-            match stop_running_daemon(
-                &effective_data_dir,
-                &host_env.locks_dir(&effective_data_dir),
-                clock.as_ref(),
-            ) {
+            match stop_running_daemon(&effective_data_dir, clock.as_ref()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("{err}");

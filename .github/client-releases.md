@@ -214,10 +214,9 @@ so the Lody Rust Engine switch works; `beforePack` copies it beside `lody`, and 
 Next and Windows builds neither build nor package it. The build must never block a
 Nightly release: its steps continue on error, a platform whose build failed ships
 without the binary (the settings switch then stays hidden) and the run shows a
-`::warning::`, and a candidate commit that predates the script is packaged as before.
-Only a binary from a build step that succeeded stays staged: a failed or killed build
-can leave a partial file that would fail afterPack, so `finalize` clears the stage.
-The build has no Rust cache, because Actions caches are readable by pull-request runs
+`::warning::`; a candidate commit that predates the script is packaged without it the
+same way. The script stages the binary only after the build, glibc check and strip
+all succeed. The build has no Rust cache, because Actions caches are readable by pull-request runs
 and the loro-dev git dependencies are private. The loro-dev token is written to git
 config only in the `cargo fetch --locked` step; the build then runs offline.
 

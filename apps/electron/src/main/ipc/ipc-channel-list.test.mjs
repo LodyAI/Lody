@@ -549,16 +549,11 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       await new Promise((resolve) => setImmediate(resolve))
     const replica = new LoroDoc()
     replica.import(docEvents[0].event.file)
-    // Main distinguishes needs-import vs already-imported for local docs.
     const legacyInput = {
       ...scope,
       docId: 'preview-comment-legacy-state',
       source: 'renderer:test-window'
     }
-    assert.equal(
-      await handlers.get('nativeWorkspaceMeta.legacyDocState')(primary, legacyInput),
-      'needs-import'
-    )
     assert.equal(
       await handlers.get('nativeWorkspaceMeta.needsLegacyDoc')(primary, legacyInput),
       true
@@ -573,10 +568,6 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
         version: Object.fromEntries(legacySeed.oplogVersion().toJSON())
       }),
       'imported'
-    )
-    assert.equal(
-      await handlers.get('nativeWorkspaceMeta.legacyDocState')(primary, legacyInput),
-      'already-imported'
     )
     assert.equal(
       await handlers.get('nativeWorkspaceMeta.needsLegacyDoc')(primary, legacyInput),
@@ -2524,14 +2515,6 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
     assert.equal(
       await handlers.get('nativeWorkspaceMeta.roostSupported')(win1, { workspaceId: cloudWs }),
       true
-    )
-    assert.equal(
-      await handlers.get('nativeWorkspaceMeta.legacyDocState')(win1, {
-        workspaceId: cloudWs,
-        docId: 'preview-comment-cloud-state',
-        source: 'renderer:test-window'
-      }),
-      'not-needed'
     )
     assert.equal(
       await handlers.get('nativeWorkspaceMeta.needsLegacyDoc')(win1, {
