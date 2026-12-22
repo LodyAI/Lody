@@ -58,7 +58,12 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   `recovery-desktop-port.ts`. Never call IPC directly. The port returns outcomes only:
   the host owns unlocks, file pickers, passkey ceremonies and Argon2id password derivation.
   First-time vault creation recommends Passkey when supported, falling back to Password;
-  when both Passkey and Password are active, nudge removing the password wrap.
+  when both Passkey and Password are active, nudge removing the password wrap. Creating
+  with a passkey from This workspace passes that workspace to `createWithPasskey`; a host
+  that returns `backup` set it up from the vault it just opened, so the person sees two
+  passkey prompts instead of three, and the section skips its own setup. Web, mobile and
+  desktop main all do this; a `Failed` backup leaves This workspace to back up. The naming
+  dialog says how many passkey confirmations follow before any system sheet appears.
 - A host that cannot create, check or replace a recovery file sets that operation to
   null, and the section hides the action rather than offering one that dead-ends. A
   replacement such a host cannot continue is shown as one to finish on the device that

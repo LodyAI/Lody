@@ -214,10 +214,38 @@ export function recoveryWorkspacesPort(host: RecoveryWorkspacesPortHost) {
             return { outcome: 'created' as const, vaultId: created.vaultId };
           })
       : null,
+    /** With `backupWorkspaceId`, the new vault also backs up that workspace before it
+     * closes, so the person sees two passkey prompts instead of three. */
     createWithPasskey: host.saveFile
-      ? async (label?: string) => {
+      ? async (label?: string, backupWorkspaceId?: string) => {
           try {
             const name = label ?? (await host.defaultLabel());
+            if (backupWorkspaceId !== undefined) {
+              const engine = await host.engine();
+              let vaultId = '';
+              let rows: RecoveryWorkspaceResult[];
+              try {
+                rows = await batch((observe) =>
+                  engine.createWithPasskeyAndSetup(name, [backupWorkspaceId], observe, (id) => {
+                    vaultId = id;
+                  })
+                );
+              } catch (error) {
+                // Once the vault exists the creation stands: a failure after it (reading the
+                // workspace list, the backup itself) leaves This workspace to back up.
+                if (!vaultId) throw error;
+                return {
+                  outcome: 'created' as const,
+                  vaultId,
+                  backup: setupResult(undefined),
+                };
+              }
+              return {
+                outcome: 'created' as const,
+                vaultId,
+                backup: setupResult(rows.find((row) => row.workspaceId === backupWorkspaceId)),
+              };
+            }
             const created = await read((engine) => engine.createWithPasskey(name));
             return { outcome: 'created' as const, vaultId: created.vaultId };
           } catch (error) {

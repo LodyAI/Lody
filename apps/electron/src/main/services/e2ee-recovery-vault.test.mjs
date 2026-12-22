@@ -2035,6 +2035,69 @@ for (const missingReadEntries of [false, true]) {
   })
 }
 
+void test('creates a passkey vault and backs up this workspace with only two passkey prompts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-recovery-vault-'))
+  try {
+    const service = syntheticService()
+    const port = syntheticAuthenticator()
+    const prompts = []
+    const counted = {
+      ...port,
+      register: async (request) => {
+        prompts.push('register')
+        return port.register(request)
+      },
+      authenticate: async (request) => {
+        prompts.push('authenticate')
+        return port.authenticate(request)
+      }
+    }
+    const log = []
+    const created = await withClient(service, (store) =>
+      Effect.runPromise(
+        createAccountRecoveryVaultWithPasskey({
+          journalPath: join(dir, 'recovery-vault.sqlite'),
+          store,
+          exists: Effect.succeed(false),
+          locator: SITE,
+          port: counted,
+          label: 'Work Mac',
+          targets: [{ ...fakeTarget(log), id: 'here' }]
+        })
+      )
+    )
+    // Register once and assert once to prove the PRF secret; the setup reuses that open
+    // vault instead of asking for a third passkey prompt.
+    assert.deepEqual(prompts, ['register', 'authenticate'])
+    assert.deepEqual(created.results, [
+      { workspaceId: 'here', outcome: 'Committed', recoverable: true }
+    ])
+    assert.deepEqual(log, ['setup'])
+    // A target that cannot be set up is reported; the vault still exists.
+    const failed = await withClient(syntheticService(), (store) =>
+      Effect.runPromise(
+        createAccountRecoveryVaultWithPasskey({
+          journalPath: join(dir, 'second.sqlite'),
+          store,
+          exists: Effect.succeed(false),
+          locator: SITE,
+          port: syntheticAuthenticator(),
+          label: 'Work Mac',
+          targets: [
+            { ...fakeTarget([]), id: 'broken', owner: () => Effect.fail({ code: 'missing' }) }
+          ]
+        })
+      )
+    )
+    assert.equal(typeof failed.vaultId, 'string')
+    assert.deepEqual(failed.results, [
+      { workspaceId: 'broken', outcome: 'Failed', recoverable: false }
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 void test('creates a passkey-first vault, saves an offline recovery file later, and rotates a password', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lody-recovery-vault-'))
   try {
