@@ -71,6 +71,13 @@ export class LRUCache<K, V> {
   }
 
   /**
+   * Iterate over all cached keys without affecting recency order.
+   */
+  keys(): IterableIterator<K> {
+    return this.cache.keys();
+  }
+
+  /**
    * Iterate over all cached values without affecting recency order.
    */
   values(): IterableIterator<V> {

@@ -3873,6 +3873,8 @@
   "sessions.sidebar.newPanelInstance": "新建{{panel}}",
   "sessions.sidebar.pinWindow": "窗口置顶",
   "sessions.sidebar.unpinWindow": "取消置顶",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebar": "{{fileName}} 中未保存的更改已放回会话侧边栏。",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebarGeneric": "未保存的更改已放回会话侧边栏。",
   "sessions.sidebar.dockBack": "放回侧边栏",
   "sessions.sidebar.hide": "隐藏侧边栏",
   "sessions.sidebar.my": "我的任务",

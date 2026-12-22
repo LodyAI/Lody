@@ -3710,6 +3710,8 @@
   "sessions.sidebar.newPanelInstance": "Новый {{panel}}",
   "sessions.sidebar.pinWindow": "Закрепить поверх всех окон",
   "sessions.sidebar.unpinWindow": "Открепить сверху",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebar": "Несохранённые изменения в {{fileName}} возвращены на боковую панель сессии.",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebarGeneric": "Несохранённые изменения возвращены на боковую панель сессии.",
   "sessions.sidebar.dockBack": "Вернуть на боковую панель",
   "sessions.sidebar.hide": "Скрыть боковую панель",
   "sessions.sidebar.my": "Мои задачи",

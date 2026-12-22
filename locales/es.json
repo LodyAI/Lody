@@ -3708,6 +3708,8 @@
   "sessions.sidebar.newPanelInstance": "Nuevo {{panel}}",
   "sessions.sidebar.pinWindow": "Mantener ventana encima",
   "sessions.sidebar.unpinWindow": "Dejar de fijar encima",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebar": "Los cambios sin guardar de {{fileName}} se devolvieron a la barra lateral de la sesión.",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebarGeneric": "Los cambios sin guardar se devolvieron a la barra lateral de la sesión.",
   "sessions.sidebar.dockBack": "Acoplar a la barra lateral",
   "sessions.sidebar.hide": "Ocultar barra lateral",
   "sessions.sidebar.my": "Mis tareas",

@@ -3990,6 +3990,8 @@
   "sessions.sidebar.newPanelInstance": "新增{{panel}}",
   "sessions.sidebar.pinWindow": "視窗置頂",
   "sessions.sidebar.unpinWindow": "取消置頂",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebar": "{{fileName}} 中未儲存的變更已放回工作階段側邊欄。",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebarGeneric": "未儲存的變更已放回工作階段側邊欄。",
   "sessions.sidebar.dockBack": "放回側邊欄",
   "sessions.sidebar.hide": "隱藏側邊欄",
   "sessions.sidebar.my": "我的任務",
