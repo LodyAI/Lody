@@ -2514,3 +2514,465 @@ void test('createAppServerIpcRouter admits multiple attached workspaces concurre
     client.close('test_done')
   }
 })
+
+void test('createAppServerIpcRouter auto-attaches verified cold-start workspaces and falls back safely on unverified or failed attach', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  const attachedSet = new Set()
+  const modes = new Map([
+    ['ws-plain', { mode: 'plaintext' }],
+    ['ws-e2ee', { mode: 'encrypted', genesis_hash: 'aa'.repeat(32) }],
+    ['ws-unknown', { mode: 'unknown' }],
+    ['ws-attach-fail', { mode: 'encrypted', genesis_hash: 'bb'.repeat(32) }],
+    ['ws-denied', { mode: 'plaintext' }]
+  ])
+  const attachCommands = []
+  const bridgeOpenedDocs = []
+  const bridgeCommittedDocs = []
+
+  port2.on('message', ({ data }) => {
+    if (data.type === 'binary' && data.kind === 'doc_local_update' && data.header?.correlationId) {
+      bridgeCommittedDocs.push({
+        workspaceId: data.header.workspaceId,
+        docId: data.header.streamKey,
+        bytes: data.payload.byteLength
+      })
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.header.correlationId,
+        result: {
+          workspaceId: data.header.workspaceId,
+          docId: data.header.streamKey,
+          appliedBytes: data.payload.byteLength
+        }
+      })
+      return
+    }
+    if (data.type !== 'rpc-request') return
+    if (data.method === METHOD_CLIENT_EXECUTE && data.params.command.domain === 'workspace') {
+      const cmd = data.params.command
+      const wsId = cmd.workspace_id
+      if (cmd.action === 'status') {
+        port2.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            reply: {
+              kind: 'json',
+              schema_version: 1,
+              data: {
+                workspaceId: wsId,
+                securityMode: modes.get(wsId) ?? { mode: 'unknown' },
+                attached: attachedSet.has(wsId),
+                attachedWorkspaces: [...attachedSet],
+                activeWorkspace: null
+              }
+            }
+          }
+        })
+        return
+      }
+      if (cmd.action === 'attach') {
+        attachCommands.push(cmd)
+        if (wsId === 'ws-attach-fail') {
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            error: { code: -32001, message: 'e2ee_locked' }
+          })
+          return
+        }
+        attachedSet.add(wsId)
+        port2.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            reply: {
+              kind: 'json',
+              schema_version: 1,
+              data: {
+                workspaceId: wsId,
+                securityMode: modes.get(wsId),
+                attached: true
+              }
+            }
+          }
+        })
+        return
+      }
+    }
+    if (data.method === METHOD_DOC_BRIDGE_OPEN) {
+      bridgeOpenedDocs.push({
+        workspaceId: data.params.workspaceId,
+        docId: data.params.docId
+      })
+      port2.postMessage({
+        type: 'binary',
+        kind: 'doc_open_snapshot',
+        header: { streamKey: data.params.docId, workspaceId: data.params.workspaceId },
+        payload: new Uint8Array([9, 8]),
+        streamId: 1,
+        seqId: 1
+      })
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { ok: true } })
+      return
+    }
+    if (
+      data.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES ||
+      data.method === METHOD_DOC_BRIDGE_CLOSE
+    ) {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { ok: true } })
+    }
+  })
+
+  const router = createAppServerIpcRouter({
+    docBridge: new AppServerDocBridgeAdapter({ client }),
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: false }
+    }),
+    fallbackIpc: {
+      nativeWorkspaceMeta: true,
+      async invoke(channel, input) {
+        if (channel === 'nativeWorkspaceMeta.available') {
+          return input?.workspaceId !== 'ws-denied'
+        }
+        return { via: 'fallback', channel, workspaceId: input?.workspaceId }
+      },
+      on: () => () => {},
+      send: () => {}
+    }
+  })
+
+  try {
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-plain' }),
+      true
+    )
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-e2ee' }),
+      true
+    )
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-unknown' }),
+      true
+    )
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-attach-fail' }),
+      true
+    )
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-denied' }),
+      false
+    )
+
+    // Only Main-admitted workspaces with verified securityMode trigger workspace/attach,
+    // and never with a Renderer-supplied mode override payload.
+    assert.deepEqual(
+      attachCommands.map((cmd) => ({ workspaceId: cmd.workspace_id, payload: cmd.payload })),
+      [
+        { workspaceId: 'ws-plain', payload: undefined },
+        { workspaceId: 'ws-e2ee', payload: undefined },
+        { workspaceId: 'ws-attach-fail', payload: undefined }
+      ]
+    )
+
+    // Both cold-start workspaces route docs through Rust docBridge concurrently.
+    await router.invoke('nativeWorkspaceMeta.openDoc', {
+      workspaceId: 'ws-plain',
+      docId: 'today-1',
+      observationId: 'obs-plain'
+    })
+    await router.invoke('nativeWorkspaceMeta.openDoc', {
+      workspaceId: 'ws-e2ee',
+      docId: 'today-1',
+      observationId: 'obs-e2ee'
+    })
+    await router.invoke('nativeWorkspaceMeta.commitDoc', {
+      workspaceId: 'ws-e2ee',
+      docId: 'today-1',
+      updates: [new Uint8Array([4, 5])]
+    })
+    assert.deepEqual(bridgeOpenedDocs, [
+      { workspaceId: 'ws-plain', docId: 'today-1' },
+      { workspaceId: 'ws-e2ee', docId: 'today-1' }
+    ])
+    assert.deepEqual(bridgeCommittedDocs, [{ workspaceId: 'ws-e2ee', docId: 'today-1', bytes: 2 }])
+
+    // Unverified and attach-failed workspaces stay on Main IPC fallback.
+    assert.deepEqual(
+      await router.invoke('nativeWorkspaceMeta.openDoc', {
+        workspaceId: 'ws-unknown',
+        docId: 'today-1',
+        observationId: 'obs-unknown'
+      }),
+      { via: 'fallback', channel: 'nativeWorkspaceMeta.openDoc', workspaceId: 'ws-unknown' }
+    )
+    assert.deepEqual(
+      await router.invoke('nativeWorkspaceMeta.openDoc', {
+        workspaceId: 'ws-attach-fail',
+        docId: 'today-1',
+        observationId: 'obs-fail'
+      }),
+      { via: 'fallback', channel: 'nativeWorkspaceMeta.openDoc', workspaceId: 'ws-attach-fail' }
+    )
+  } finally {
+    client.close('test_done')
+  }
+})
+
+void test('fence updates release open binary listeners, re-subscribe valid docs on ready, and never switch Rust docs to Main IPC', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  const attachedSet = new Set(['ws-b', 'ws-revoked'])
+  const availableSet = new Set(['ws-b', 'ws-revoked'])
+  const openCount = new Map()
+  const closedDocs = []
+  const committedDocs = []
+  let nextSeq = 1
+
+  port2.on('message', ({ data }) => {
+    if (data.type === 'binary' && data.kind === 'doc_local_update' && data.header?.correlationId) {
+      committedDocs.push({
+        workspaceId: data.header.workspaceId,
+        docId: data.header.streamKey,
+        bytes: data.payload.byteLength
+      })
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.header.correlationId,
+        result: {
+          workspaceId: data.header.workspaceId,
+          docId: data.header.streamKey,
+          appliedBytes: data.payload.byteLength
+        }
+      })
+      return
+    }
+    if (data.type !== 'rpc-request') return
+    if (data.method === METHOD_CLIENT_EXECUTE && data.params.command.domain === 'workspace') {
+      const wsId = data.params.command.workspace_id
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          reply: {
+            kind: 'json',
+            schema_version: 1,
+            data: {
+              workspaceId: wsId,
+              securityMode: { mode: 'plaintext' },
+              attached: attachedSet.has(wsId),
+              attachedWorkspaces: [...attachedSet],
+              activeWorkspace: 'ws-a'
+            }
+          }
+        }
+      })
+      return
+    }
+    if (data.method === METHOD_DOC_BRIDGE_OPEN) {
+      const key = `${data.params.workspaceId}:${data.params.docId}`
+      const count = (openCount.get(key) ?? 0) + 1
+      openCount.set(key, count)
+      port2.postMessage({
+        type: 'binary',
+        kind: 'doc_open_snapshot',
+        header: { streamKey: data.params.docId, workspaceId: data.params.workspaceId },
+        payload: new Uint8Array([count, 10]),
+        streamId: 1,
+        seqId: nextSeq++
+      })
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { ok: true } })
+      return
+    }
+    if (data.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES) {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { ok: true } })
+      return
+    }
+    if (data.method === METHOD_DOC_BRIDGE_CLOSE) {
+      closedDocs.push({ workspaceId: data.params.workspaceId, docId: data.params.docId })
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { ok: true } })
+    }
+  })
+
+  const fallbackCalls = []
+  const router = createAppServerIpcRouter({
+    docBridge: new AppServerDocBridgeAdapter({ client }),
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: false }
+    }),
+    fallbackIpc: {
+      nativeWorkspaceMeta: true,
+      async invoke(channel, input) {
+        fallbackCalls.push({ channel, input })
+        if (channel === 'nativeWorkspaceMeta.available') {
+          return availableSet.has(input?.workspaceId)
+        }
+        return { via: 'fallback', channel, input }
+      },
+      on: () => () => {},
+      send: () => {}
+    }
+  })
+
+  const docEvents = []
+  const offDoc = router.on(NATIVE_DOC_IPC_CHANNEL, (payload) => docEvents.push(payload))
+
+  try {
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-b' }),
+      true
+    )
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-revoked' }),
+      true
+    )
+
+    await router.invoke('nativeWorkspaceMeta.openDoc', {
+      workspaceId: 'ws-b',
+      docId: 'today-release',
+      observationId: 'obs-release'
+    })
+    await router.invoke('nativeWorkspaceMeta.openDoc', {
+      workspaceId: 'ws-b',
+      docId: 'today-live',
+      observationId: 'obs-live'
+    })
+    await router.invoke('nativeWorkspaceMeta.openDoc', {
+      workspaceId: 'ws-revoked',
+      docId: 'today-revoked',
+      observationId: 'obs-revoked'
+    })
+    assert.equal(client.binaryEmitter.listeners.size, 3)
+
+    // 1. Fence update (e.g. another workspace changed) immediately releases all binary listeners.
+    availableSet.delete('ws-revoked')
+    attachedSet.delete('ws-revoked')
+    const fenceObserved = new Promise((resolve) => {
+      const offFence = client.onFenceUpdated(() => {
+        offFence()
+        resolve()
+      })
+    })
+    port2.postMessage({
+      type: 'fence-updated',
+      accountEpoch: 1,
+      workspaceEpoch: 2,
+      reason: 'workspace_access_changed'
+    })
+    await fenceObserved
+    assert.equal(client.binaryEmitter.listeners.size, 0)
+
+    const eventsBeforeStale = docEvents.length
+    const staleDelivered = new Promise((resolve) => {
+      const offProbe = client.onBinary(() => {
+        offProbe()
+        resolve()
+      })
+    })
+    port2.postMessage({
+      type: 'binary',
+      kind: 'doc_remote_update',
+      header: { streamKey: 'today-release', workspaceId: 'ws-b' },
+      payload: new Uint8Array([99]),
+      streamId: 2,
+      seqId: nextSeq++
+    })
+    await staleDelivered
+    assert.equal(docEvents.length, eventsBeforeStale)
+    assert.equal(client.binaryEmitter.listeners.size, 0)
+
+    // 2. Releasing a fenced doc cleans up locally without falling back to Main IPC.
+    fallbackCalls.length = 0
+    await router.invoke('nativeWorkspaceMeta.release', { observationId: 'obs-release' })
+    assert.equal(fallbackCalls.filter((c) => c.channel === 'nativeWorkspaceMeta.release').length, 0)
+
+    // 3. Port reissue `ready` re-subscribes still-valid `obs-live`, delivering fresh snapshot & live updates.
+    const liveRecovered = new Promise((resolve) => {
+      const offWait = router.on(NATIVE_DOC_IPC_CHANNEL, (ev) => {
+        if (
+          ev.observationId === 'obs-live' &&
+          ev.event.kind === 'snapshot' &&
+          ev.event.file[0] === 2
+        ) {
+          offWait()
+          resolve()
+        }
+      })
+    })
+    port2.postMessage({
+      type: 'ready',
+      connectionEpoch: 2,
+      accountEpoch: 1,
+      workspaceEpoch: 2
+    })
+    await liveRecovered
+
+    assert.equal(openCount.get('ws-b:today-live'), 2)
+    assert.equal(openCount.get('ws-b:today-release'), 1)
+    assert.equal(openCount.get('ws-revoked:today-revoked'), 1)
+    assert.equal(client.binaryEmitter.listeners.size, 1)
+
+    const liveChangeDelivered = new Promise((resolve) => {
+      const offWait = router.on(NATIVE_DOC_IPC_CHANNEL, (ev) => {
+        if (
+          ev.observationId === 'obs-live' &&
+          ev.event.kind === 'changes' &&
+          ev.event.updates[0][0] === 42
+        ) {
+          offWait()
+          resolve()
+        }
+      })
+    })
+    port2.postMessage({
+      type: 'binary',
+      kind: 'doc_remote_update',
+      header: { streamKey: 'today-live', workspaceId: 'ws-b' },
+      payload: new Uint8Array([42, 43]),
+      streamId: 3,
+      seqId: nextSeq++
+    })
+    await liveChangeDelivered
+
+    // 4. Writes on recovered `obs-live` stay on Rust; writes on revoked `obs-revoked` reject
+    //    instead of silently switching to Main IPC.
+    fallbackCalls.length = 0
+    const liveCommit = await router.invoke('nativeWorkspaceMeta.commitDoc', {
+      workspaceId: 'ws-b',
+      docId: 'today-live',
+      updates: [new Uint8Array([7, 8, 9])]
+    })
+    assert.equal(liveCommit.ok, true)
+    assert.deepEqual(committedDocs, [{ workspaceId: 'ws-b', docId: 'today-live', bytes: 3 }])
+
+    await assert.rejects(
+      router.invoke('nativeWorkspaceMeta.commitDoc', {
+        workspaceId: 'ws-revoked',
+        docId: 'today-revoked',
+        updates: [new Uint8Array([5, 6])]
+      }),
+      /app_server_workspace_fenced/
+    )
+    assert.equal(
+      fallbackCalls.filter((c) => c.channel === 'nativeWorkspaceMeta.commitDoc').length,
+      0
+    )
+
+    // 5. Releasing both remaining docs leaves zero binary listeners and no fallback release calls.
+    await router.invoke('nativeWorkspaceMeta.release', { observationId: 'obs-live' })
+    await router.invoke('nativeWorkspaceMeta.release', { observationId: 'obs-revoked' })
+    assert.equal(client.binaryEmitter.listeners.size, 0)
+    assert.deepEqual(closedDocs, [{ workspaceId: 'ws-b', docId: 'today-live' }])
+    assert.equal(fallbackCalls.filter((c) => c.channel === 'nativeWorkspaceMeta.release').length, 0)
+  } finally {
+    offDoc()
+    client.close('test_done')
+  }
+})
