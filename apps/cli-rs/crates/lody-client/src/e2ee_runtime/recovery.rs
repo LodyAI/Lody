@@ -149,7 +149,7 @@ fn int_e(m: impl Into<String>) -> PortError {
     PortError::new(PortErrorKind::Internal, m)
 }
 
-fn resolve_locator(
+pub(super) fn resolve_locator(
     engine: &LoroE2eeRuntimeEngine,
     explicit: Option<&str>,
     fallback: Option<&str>,
@@ -204,7 +204,7 @@ fn decode_vault_ct(val: Value, label: &str) -> PortResult<Option<VaultCiphertext
         .map_err(|e| forb(format!("invalid vault ciphertext: {e}")))
 }
 
-async fn load_password_slots(
+pub(super) async fn load_password_slots(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
 ) -> PortResult<Vec<Option<VaultCiphertext>>> {
@@ -229,7 +229,10 @@ async fn assert_passkey_prf(
     validate_typed_assertion(&assertion)
 }
 
-async fn has_installed_custody(engine: &LoroE2eeRuntimeEngine, gid: GroupId) -> PortResult<bool> {
+pub(super) async fn has_installed_custody(
+    engine: &LoroE2eeRuntimeEngine,
+    gid: GroupId,
+) -> PortResult<bool> {
     let st = engine
         .store
         .load(&custody_scope(engine, gid))
@@ -1148,7 +1151,7 @@ type ProvisionedVault = (
     Option<VerifiedPasskeyPrf>,
 );
 
-async fn cloud_put_and_optional_cas(
+pub(super) async fn cloud_put_and_optional_cas(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vid: &str,
     ct: &VaultCiphertext,
@@ -1482,7 +1485,7 @@ async fn persist_vault_state(
     Ok(())
 }
 
-async fn cloud_read_entry(
+pub(super) async fn cloud_read_entry(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
     entry_id: &str,
@@ -1497,7 +1500,7 @@ async fn cloud_read_entry(
     )
 }
 
-async fn cloud_read_index(
+pub(super) async fn cloud_read_index(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
 ) -> PortResult<Option<VaultCiphertext>> {
@@ -1509,7 +1512,7 @@ async fn cloud_read_index(
     decode_vault_ct(val, "e2eeRecoveryVault:readIndex")
 }
 
-async fn cloud_put_entry(
+pub(super) async fn cloud_put_entry(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
     ct: &VaultCiphertext,
@@ -1525,7 +1528,7 @@ async fn cloud_put_entry(
     Ok(())
 }
 
-async fn cloud_cas_index(
+pub(super) async fn cloud_cas_index(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
     update: &IndexUpdate,
@@ -1555,7 +1558,7 @@ async fn cloud_cas_index(
     Ok(())
 }
 
-async fn cloud_has_account_vault(cloud: &Arc<dyn E2eeCloudRpcPort>) -> PortResult<bool> {
+pub(super) async fn cloud_has_account_vault(cloud: &Arc<dyn E2eeCloudRpcPort>) -> PortResult<bool> {
     let reply = cloud
         .call_e2ee_endpoint(Ep::E2eeRecoveryVaultHasAccountVault)
         .await?;
@@ -1565,7 +1568,7 @@ async fn cloud_has_account_vault(cloud: &Arc<dyn E2eeCloudRpcPort>) -> PortResul
         .ok_or_else(|| unavail("missing boolean 'exists' field"))
 }
 
-async fn cloud_replacement_state(
+pub(super) async fn cloud_replacement_state(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
 ) -> PortResult<(Option<String>, Option<String>)> {
     let reply = cloud
@@ -1816,7 +1819,7 @@ async fn collect_unlocked_encrypted_workspaces(
     Ok(out)
 }
 
-async fn resolve_genesis_record_bytes(
+pub(super) async fn resolve_genesis_record_bytes(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     ws: &WorkspaceId,
     genesis_hash: &str,
@@ -2247,7 +2250,7 @@ async fn unlock_runtime_with_cred(
     }
 }
 
-async fn revoke_prior_recovery_devices(
+pub(super) async fn revoke_prior_recovery_devices(
     engine: &LoroE2eeRuntimeEngine,
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     ws: &WorkspaceId,

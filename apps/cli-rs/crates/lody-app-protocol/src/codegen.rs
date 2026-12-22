@@ -686,6 +686,16 @@ export interface HostPasskeyAssertResult {{
   assertionB64: string;
 }}
 
+export interface HostRecoveryFileDialogParams {{
+  mode: string;
+  defaultPath?: string;
+}}
+
+export interface HostRecoveryFileDialogResult {{
+  canceled: boolean;
+  filePath?: string;
+}}
+
 export interface HostAuthTokenParams {{
   serverId: string;
   forceRefresh?: boolean;
@@ -1122,7 +1132,8 @@ import type {{
   DaemonStartParams, DaemonStatusParams, DaemonStatusResult, DaemonStopParams, DaemonStopResult,
   HostAuthTokenParams, HostAuthTokenResult, HostKekUnwrapParams, HostKekUnwrapResult,
   HostKekWrapParams, HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult,
-  HostPreemptedNotification, ProfileSwitchParams, ProfileSwitchResult,
+  HostPreemptedNotification, HostRecoveryFileDialogParams, HostRecoveryFileDialogResult,
+  ProfileSwitchParams, ProfileSwitchResult,
   RecentDiagnosticEvent, RunnerMintTokenParams, RunnerMintTokenResult,
   ServerShutdownParams, ServerShutdownResult, SyncLogFileEntry,
   UiMintTokenParams, UiMintTokenResult,
@@ -1676,6 +1687,20 @@ fn host_defs() -> Map<String, Value> {
     m.insert(
         "HostPasskeyAssertResult".to_string(),
         obj_schema(vec![("assertionB64", str_schema())], vec!["assertionB64"]),
+    );
+    m.insert(
+        "HostRecoveryFileDialogParams".to_string(),
+        obj_schema(
+            vec![("mode", str_schema()), ("defaultPath", str_schema())],
+            vec!["mode"],
+        ),
+    );
+    m.insert(
+        "HostRecoveryFileDialogResult".to_string(),
+        obj_schema(
+            vec![("canceled", bool_schema()), ("filePath", str_schema())],
+            vec!["canceled"],
+        ),
     );
     m.insert(
         "HostAuthTokenParams".to_string(),

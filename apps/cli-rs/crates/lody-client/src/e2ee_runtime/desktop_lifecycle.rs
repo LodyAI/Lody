@@ -2025,6 +2025,37 @@ impl LoroE2eeRuntimeEngine {
             "desktop_member_key_deliveries" => {
                 Box::pin(self.handle_desktop_member_key_deliveries(workspace_id)).await
             }
+            "desktop_recovery_replacement_plan" => {
+                self.handle_desktop_recovery_replacement_plan().await
+            }
+            "desktop_recent_account_security_events" => {
+                self.handle_desktop_recent_account_security_events().await
+            }
+            "desktop_create_recovery_vault" => {
+                self.handle_desktop_create_recovery_vault(payload).await
+            }
+            "desktop_save_recovery_vault_file" => {
+                self.handle_desktop_save_recovery_vault_file(payload).await
+            }
+            "desktop_set_recovery_password" => {
+                self.handle_desktop_set_recovery_password(payload).await
+            }
+            "desktop_remove_recovery_password" => {
+                self.handle_desktop_remove_recovery_password(payload).await
+            }
+            "desktop_setup_workspace_recovery" => {
+                self.handle_desktop_setup_workspace_recovery(workspace_id, payload)
+                    .await
+            }
+            "desktop_setup_recovery_for_workspaces" => {
+                self.handle_desktop_setup_recovery_for_workspaces(payload)
+                    .await
+            }
+            "desktop_inspect_recovery_file" => self.handle_desktop_inspect_recovery_file().await,
+            "desktop_restore_from_recovery_file" => {
+                self.handle_desktop_restore_from_recovery_file(payload)
+                    .await
+            }
             other => Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 format!("unsupported e2ee action '{other}'"),
@@ -2044,3 +2075,7 @@ mod desktop_content_rpc_tests;
 #[cfg(test)]
 #[path = "desktop_pairing_management_tests.rs"]
 mod desktop_pairing_management_tests;
+
+#[cfg(test)]
+#[path = "desktop_recovery_tests.rs"]
+mod desktop_recovery_tests;

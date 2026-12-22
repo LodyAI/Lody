@@ -8,6 +8,17 @@ import type { DesktopSafeStorage } from '../e2ee-custody.mjs'
 import type { HostControlRequestHandler } from './app-server-host-control'
 import type { AuthIdentitySource } from './app-server-runtime'
 
+export interface DesktopRecoveryFileDialogPort {
+  showSaveDialog(options: {
+    defaultPath: string
+    filters: { name: string; extensions: string[] }[]
+  }): Promise<{ canceled: boolean; filePath?: string }>
+  showOpenDialog(options: {
+    properties: 'openFile'[]
+    filters: { name: string; extensions: string[] }[]
+  }): Promise<{ canceled: boolean; filePaths: string[] }>
+}
+
 export interface DesktopDaemonCredentialStore {
   readonly inMemory: Map<string, SealedDaemonCredentialRecord>
   readonly inFlight: Map<string, Promise<Record<string, unknown>>>
@@ -31,6 +42,7 @@ interface HostOptions {
   controlApiOrigin?: string
   fetchFn?: typeof fetch
   credentialStore?: DesktopDaemonCredentialStore
+  recoveryFileDialog?: DesktopRecoveryFileDialogPort
 }
 
 const scope = { namespace: z.string().min(1), keyId: z.string().min(1) }
@@ -42,6 +54,33 @@ const auth = z.strictObject({
   targetOrigin: z.string().min(1).optional(),
   credentialKind: z.enum(['session', 'cli_api_key']).optional()
 })
+const recoveryFileDialogParams = z.strictObject({
+  mode: z.enum(['save', 'open']),
+  defaultPath: z.string().min(1).optional()
+})
+
+async function resolveDefaultRecoveryFileDialog(
+  options: HostOptions
+): Promise<DesktopRecoveryFileDialogPort> {
+  if (options.recoveryFileDialog) return options.recoveryFileDialog
+  const electron = await import('electron')
+  return {
+    showSaveDialog: async (dialogOptions) => {
+      const win =
+        electron.BrowserWindow.getFocusedWindow() ?? electron.BrowserWindow.getAllWindows()[0]
+      return win
+        ? await electron.dialog.showSaveDialog(win, dialogOptions)
+        : await electron.dialog.showSaveDialog(dialogOptions)
+    },
+    showOpenDialog: async (dialogOptions) => {
+      const win =
+        electron.BrowserWindow.getFocusedWindow() ?? electron.BrowserWindow.getAllWindows()[0]
+      return win
+        ? await electron.dialog.showOpenDialog(win, dialogOptions)
+        : await electron.dialog.showOpenDialog(dialogOptions)
+    }
+  }
+}
 
 interface SealedDaemonCredentialRecord {
   userId: string
@@ -651,6 +690,29 @@ export function createHostRequestHandlers(
           store.inFlight.delete(slotKey)
         }
       }
+    }),
+    'host/recovery-file-dialog': guarded(async (params) => {
+      const p = recoveryFileDialogParams.safeParse(params).data ?? invalid()
+      const fileDialog = await resolveDefaultRecoveryFileDialog(options)
+      if (p.mode === 'save') {
+        const res = await fileDialog.showSaveDialog({
+          defaultPath: p.defaultPath ?? 'lody-recovery.lodyrecovery',
+          filters: [{ name: 'Lody Recovery File', extensions: ['lodyrecovery'] }]
+        })
+        if (res.canceled || !res.filePath) {
+          return { canceled: true }
+        }
+        return { canceled: false, filePath: res.filePath }
+      }
+      const res = await fileDialog.showOpenDialog({
+        properties: ['openFile'],
+        filters: [{ name: 'Lody Recovery File', extensions: ['lodyrecovery', 'json'] }]
+      })
+      const filePath = res.filePaths[0]
+      if (res.canceled || !filePath) {
+        return { canceled: true }
+      }
+      return { canceled: false, filePath }
     })
   }
 }

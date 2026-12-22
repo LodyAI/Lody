@@ -7240,6 +7240,154 @@ async fn ui_client_authorizes_desktop_e2ee_lifecycle_actions_and_blocks_key_expo
     srv_task.await.expect("srv join").expect("srv ok");
 }
 
+#[tokio::test]
+async fn recovery_file_dialog_waits_without_fixed_timeout_and_does_not_block_other_host_calls() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("dialog-timeout.sock");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(200));
+    // Very short reverse_rpc_timeout so any ordinary host call expires immediately.
+    let state = build_default_server_state(
+        dir.path().to_path_buf(),
+        "host-dialog-sec".to_string(),
+        None,
+        clock,
+        ids,
+        Duration::from_millis(60),
+    )
+    .expect("build state");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start server");
+
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-dialog-sec",
+        None,
+        "dialog-host",
+    )
+    .await;
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_DAEMON_STATUS,
+        Some(json!({})),
+    ))
+    .await;
+    let status_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("status_resp");
+    assert!(status_resp.error.is_none());
+
+    let dialog_seen = Arc::new(tokio::sync::Notify::new());
+    let release_dialog = Arc::new(tokio::sync::Notify::new());
+    let dialog_seen_bg = Arc::clone(&dialog_seen);
+    let release_dialog_bg = Arc::clone(&release_dialog);
+    let (auth_release_tx, mut auth_release_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+    // Simulated DesktopHost loop:
+    // - holds `host/recovery-file-dialog` open until `release_dialog` is notified;
+    // - answers `host/auth-token` with `forceRefresh=false` immediately even while the dialog is open;
+    // - intentionally withholds `host/auth-token` with `forceRefresh=true` so ordinary reverse RPC timeout is exercised.
+    let host_task = tokio::spawn(async move {
+        let mut held_dialog_id: Option<RequestId> = None;
+        loop {
+            tokio::select! {
+                _ = release_dialog_bg.notified(), if held_dialog_id.is_some() => {
+                    let id = held_dialog_id.take().expect("held dialog id");
+                    host.send_json(&JsonRpcResponse::ok(
+                        id,
+                        json!({ "canceled": false, "filePath": "/tmp/chosen.lodyrecovery" }),
+                    ))
+                    .await;
+                    break;
+                }
+                _ = auth_release_rx.recv() => {}
+                msg = host.recv_text_json() => {
+                    let req: JsonRpcRequest = serde_json::from_value(msg).expect("host reverse request");
+                    match req.method.as_str() {
+                        lody_app_protocol::METHOD_HOST_RECOVERY_FILE_DIALOG => {
+                            held_dialog_id = Some(req.id);
+                            dialog_seen_bg.notify_one();
+                        }
+                        lody_app_protocol::METHOD_HOST_AUTH_TOKEN => {
+                            let force = req
+                                .params
+                                .as_ref()
+                                .and_then(|p| p.get("forceRefresh"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if !force {
+                                host.send_json(&JsonRpcResponse::ok(
+                                    req.id,
+                                    json!({ "token": "live-token-while-dialog-open" }),
+                                ))
+                                .await;
+                            }
+                        }
+                        other => panic!("unexpected reverse method {other}"),
+                    }
+                }
+            }
+        }
+        host
+    });
+
+    let bridge = RemoteDesktopHostBridge::new(Arc::clone(&state.coordinator));
+    let dialog_bridge = RemoteDesktopHostBridge::new(Arc::clone(&state.coordinator));
+    let dialog_fut = tokio::spawn(async move {
+        dialog_bridge
+            .recovery_file_dialog(lody_app_protocol::HostRecoveryFileDialogParams {
+                mode: "save".to_string(),
+                default_path: Some("lody-recovery.lodyrecovery".to_string()),
+            })
+            .await
+    });
+
+    // Wait until DesktopHost has actually received and is holding the dialog open.
+    dialog_seen.notified().await;
+
+    // 1. Another host request (`host/auth-token`) is answered immediately while the dialog is open.
+    let token_res = bridge
+        .auth_token(HostAuthTokenParams {
+            server_id: "lody-cloud".to_string(),
+            force_refresh: false,
+            ..Default::default()
+        })
+        .await
+        .expect("auth-token must succeed while file dialog is open");
+    assert_eq!(
+        token_res.token.as_deref(),
+        Some("live-token-while-dialog-open")
+    );
+
+    // 2. An ordinary host call that is withheld still times out at `reverse_rpc_timeout` (60 ms).
+    //    This also deterministically advances wall time past `reverse_rpc_timeout` without sleeping.
+    let ordinary_err = bridge
+        .auth_token(HostAuthTokenParams {
+            server_id: "lody-cloud".to_string(),
+            force_refresh: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("ordinary host call must still time out");
+    assert_eq!(ordinary_err.kind, PortErrorKind::Timeout);
+
+    // 3. Releasing the dialog AFTER `reverse_rpc_timeout` has elapsed must still complete cleanly.
+    drop(auth_release_tx);
+    release_dialog.notify_one();
+    let dialog_res = dialog_fut
+        .await
+        .expect("dialog join")
+        .expect("recovery file dialog must not time out at reverse_rpc_timeout");
+    assert!(!dialog_res.canceled);
+    assert_eq!(
+        dialog_res.file_path.as_deref(),
+        Some("/tmp/chosen.lodyrecovery")
+    );
+
+    let _host = host_task.await.expect("host task join");
+    server.shutdown().await;
+}
+
 #[path = "app_server_e2e/reverse_rpc_dispatch.rs"]
 mod reverse_rpc_dispatch;
 
