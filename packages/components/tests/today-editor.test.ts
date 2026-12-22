@@ -3853,10 +3853,15 @@ describe('Today images in the editor', () => {
     await until(() => calls.length === 2);
     expect(list().map((upload) => upload.phase)).toEqual(['uploading', 'uploading']);
     expect(ctx.controller.uploads.count).toBe(2);
+    // Each image's digest runs on the thread pool, so the stores can start in either
+    // order; find the upload this call drives instead of assuming it is the first.
     calls[0]!.progress(0.426);
-    expect(list()[0]!.progress).toBe(0.42);
+    const driven = list().findIndex((upload) => upload.progress === 0.42);
+    expect(driven).not.toBe(-1);
+    expect(list()[1 - driven]!.progress).toBe(0);
+    const inPageOrder = driven === 0 ? [calls[0]!, calls[1]!] : [calls[1]!, calls[0]!];
     calls[0]!.succeed();
-    await until(() => list()[0]!.phase === 'stored');
+    await until(() => list()[driven]!.phase === 'stored');
     // The batch waits for its other image: still nothing in the page.
     expect(ctx.rows()).toHaveLength(1);
     expect(ctx.store.outline.getAllNodes().some((node) => node.image)).toBe(false);
@@ -3864,8 +3869,8 @@ describe('Today images in the editor', () => {
     await pending;
     expect(ctx.rows().map((row) => row.image?.assetId)).toEqual([
       undefined,
-      calls[0]!.assetId,
-      calls[1]!.assetId,
+      inPageOrder[0]!.assetId,
+      inPageOrder[1]!.assetId,
     ]);
     expect(list()).toEqual([]);
     expect(ctx.controller.uploads.count).toBe(0);
