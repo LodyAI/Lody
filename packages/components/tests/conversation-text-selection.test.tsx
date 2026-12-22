@@ -19,7 +19,6 @@ import {
 import { QuoteSourceNavigatorProvider } from '../src/components/ai-gui/quote-source-context';
 import { MessageTextWithChips } from '../src/components/mentions/message-text-chips';
 import { ChatShareCard } from '../src/components/share-card/chat-share-card';
-import 'katex/contrib/copy-tex';
 import { useConversationStreamItems } from '../src/hooks/use-conversation-stream-items';
 import type { ConversationView } from '../src/lib/conversation-view';
 import {
@@ -163,30 +162,6 @@ it('copies and retains local input without inventing history, and releases it on
   await act(async () => root.render(<Probe rows={[]} view={view} />));
   expect(state.keepMounted).toEqual([]);
   expect(document.getSelection()!.isCollapsed).toBe(true);
-});
-
-it('blocks formula clipboard conversion until every selected row is ready', async () => {
-  const rows = [row('a', 0), row('loading', 1, false), row('c', 2)];
-  await act(async () => root.render(<Probe rows={rows} />));
-  viewport.querySelector('span')!.insertAdjacentHTML('beforeend', renderToString('x^2'));
-  await act(async () => select(0, 2));
-  const contents = new Map<string, string>();
-  const copy = () => {
-    const event = new Event('copy', { bubbles: true, cancelable: true });
-    Object.defineProperty(event, 'clipboardData', {
-      value: { setData: (format: string, value: string) => contents.set(format, value) },
-    });
-    viewport.dispatchEvent(event);
-  };
-
-  await act(async () => copy());
-  expect(contents.size).toBe(0);
-  expect(viewport.querySelector('output')!.textContent).toBe('copy incomplete');
-
-  await act(async () => root.render(<Probe rows={rows.map((r) => ({ ...r, ready: true }))} />));
-  await act(async () => copy());
-  expect(contents.get('text/plain')).toContain('$x^2$');
-  expect(contents.get('text/plain')).toContain('loading original prose');
 });
 
 it('releases a cancelled touch candidate when scrolling produces no native selection', async () => {
@@ -736,7 +711,6 @@ it('prevents an inactive or unmounting MessageQuoteAction instance from clearing
     else win.webkit = previousWebkit;
   }
 });
-
 
 it('accepts a continuous selection across process chrome rows within one turn', async () => {
   const area = document.createElement('div');

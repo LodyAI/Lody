@@ -54,14 +54,25 @@ the reasoning behind those rules.
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold
   sentences ending in punctuation can touch subsequent prose without exposing
   their markers; see [CJK emphasis](../../../../../specs/markdown-cjk-emphasis.md).
-  After mounting in the browser, the renderer loads KaTeX's bundled Copy-tex
-  extension through `markdown-math-copy.ts`, keeping Node imports free of DOM
-  access. The extension converts selected rendered formulas to LaTeX
-  in the clipboard's plain text (`$...$` inline, `$$...$$` display), including
-  selections mixed with prose; the selected HTML is preserved. Partial formula
-  selections expand to the complete formula. The native selection guard stops
-  incomplete copy events before the extension can write clipboard data; see the
-  [integration note](../../../../../.agents/notes/implemented/feature/2026-10-16-math-selection-copy.md).
+  After mounting in the browser, the renderer acquires the ref-counted document
+  copy listener from `markdown-selection-copy.ts` on its `ownerDocument` (bubble
+  phase, strictly after `useConversationTextSelection`'s capture guard, with
+  `@lody/ui/dom-realm` guards for detached popup windows and zero module-level
+  DOM access). Native selection copies normalize GitHub/resource/file chips
+  (stripping flex wrappers and decorative icons to clean inline `owner/repo#123`
+  links or labels), emit `font-weight: 700` on copied `h1`–`h6` elements so
+  editors without native heading blocks such as Slack retain bold without
+  injecting `<strong>`, strip embedded code-block/table/mermaid chrome, preserve
+  code and diff line breaks, and convert selected KaTeX formulas to LaTeX in
+  `text/plain` (`$...$` inline, `$$...$$` display, expanding partial selections)
+  while preserving `.katex` HTML. Message and code-block copy buttons stay raw
+  source text, and ordinary prose keeps browser default copying. `markdown-selection-copy.ts`
+  also owns the shared `MARKDOWN_DOM` markers and range/DOM helpers reused by
+  `message-quote-markdown.ts`, `message-quote-navigation.ts`, and `markdown-table.tsx`.
+  GitHub reference chips pair their body and localized `aria-label` structurally
+  through `useGitHubReferenceChip` rather than emitting an inline visually-hidden
+  text node. See the
+  [selection copy decision](../../../../../.agents/notes/implemented/feature/2026-12-22-markdown-selection-copy.md).
   `markdown-code-block.tsx` owns fenced
   blocks, wrap, and Markdown-fence preview (`markdown-code-highlight.ts` the Highlights
   tokens). Unsupported optional languages use an isolated Shiki fallback;

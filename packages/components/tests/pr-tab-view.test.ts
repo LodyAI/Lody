@@ -2,7 +2,7 @@
 import { createElement } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   GitHubCheckRunsSummary,
   GitHubPullRequestDetails,
@@ -19,13 +19,6 @@ import { PrLinkProvider, type PrLinkTarget } from '../src/components/ai-gui/pr-l
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
-
-// Markdown mounts start browser-only lazy imports (including KaTeX copy-tex).
-// Keep this suite's document alive until those imports finish, even when a
-// synchronous layout assertion immediately unmounts the rendered PR view.
-afterAll(async () => {
-  await vi.dynamicImportSettled();
-});
 
 const pullRequest: GitHubPullRequestDetails = {
   number: 42,

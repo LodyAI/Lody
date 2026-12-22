@@ -1,6 +1,7 @@
 # PR 页签的浏览器夹具等待懒加载完成
 
 Status: implemented
+Archived: 2026-12-22
 Translation: current
 PR: [#1970](https://github.com/LodyAI/Lody/pull/1970)
 
@@ -12,6 +13,6 @@ PR 页签布局测试挂载真实 Markdown 渲染器，会启动仅限浏览器�
 
 ## 所有权与证据
 
-`pr-tab-view.test.ts` 拥有其 jsdom document 和挂载产生的导入。卸载 React 不会取消原生模块加载，因此最终清理使用 `vi.dynamicImportSettled()` 等待实际完成，不用睡眠、不模拟 Markdown、不吞错或削弱断言。这补充了[模块图决策](2026-09-10-components-test-module-graph.zh.md)的逐文件所有权。
+`pr-tab-view.test.ts` 拥有其 jsdom document 和挂载产生的导入。卸载 React 不会取消原生模块加载，因此最终清理使用 `vi.dynamicImportSettled()` 等待实际完成，不用睡眠、不模拟 Markdown、不吞错或削弱断言。这补充了[模块图决策](../../implemented/testing/2026-09-10-components-test-module-graph.zh.md)的逐文件所有权。
 
 原 CI 分片的 208 个文件、1927 个断言全部通过，但此夹具销毁后，`katex/contrib/copy-tex` 报出三个 `document is not defined` 拒绝。汇总 Tests 任务只是反映该失败；CLI 与 Fleet 套件均已通过。本地单文件未复现 CI 时序，所以失败证据来自 CI，修复依据是明确的完成边界。受影响分片及后续 CI 提供验证，不代表产品渲染或原生钥匙串验收。
