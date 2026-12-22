@@ -1,14 +1,14 @@
 use crate::e2ee::ClientE2eeEngine;
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
-use crate::port::{ClientEventKind, E2eeState};
+use crate::port::{ClientEventKind, E2eeState, WorkspaceRolePolicy};
 use async_trait::async_trait;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
 use loro_repo_client::loro_repo_types::TxId;
 use loro_repo_client::{
     DocHandle, DocRawBaseline, DocUpdatesDelta, Observation, Observed, RepoClient,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -60,6 +60,8 @@ pub struct LodyExternalDocBridge {
     repo_client: Arc<RepoClient>,
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     event_bus: Arc<ClientEventBus>,
+    role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
+    default_role_policy: Arc<RwLock<WorkspaceRolePolicy>>,
     state: Mutex<DocBridgeState>,
 }
 
@@ -68,11 +70,15 @@ impl LodyExternalDocBridge {
         repo_client: Arc<RepoClient>,
         e2ee_engine: Arc<dyn ClientE2eeEngine>,
         event_bus: Arc<ClientEventBus>,
+        role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
+        default_role_policy: Arc<RwLock<WorkspaceRolePolicy>>,
     ) -> Self {
         Self {
             repo_client,
             e2ee_engine,
             event_bus,
+            role_policies,
+            default_role_policy,
             state: Mutex::new(DocBridgeState {
                 active_workspace: None,
                 remote_id: None,
@@ -81,6 +87,28 @@ impl LodyExternalDocBridge {
                 raw_pins: BTreeMap::new(),
             }),
         }
+    }
+
+    fn check_write_role_policy(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let trimmed = workspace_id.0.trim();
+        let lookup = if trimmed.len() == workspace_id.0.len() {
+            workspace_id.clone()
+        } else {
+            WorkspaceId(trimmed.to_string())
+        };
+        let policy = self
+            .role_policies
+            .read()
+            .get(&lookup)
+            .copied()
+            .unwrap_or_else(|| *self.default_role_policy.read());
+        if policy == WorkspaceRolePolicy::ReadOnlyRole {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "workspace_read_only",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn set_active_workspace(&self, workspace_id: Option<WorkspaceId>) {
@@ -149,6 +177,7 @@ impl LodyExternalDocBridge {
         doc_id: &str,
     ) -> PortResult<Vec<u8>> {
         let raw = validate_raw_doc_id(doc_id)?;
+        reject_session_scoped_doc_id(&raw)?;
         let clean_doc_id = raw;
         self.open_resolved(
             workspace_id,
@@ -166,6 +195,8 @@ impl LodyExternalDocBridge {
         update: Vec<u8>,
     ) -> PortResult<TxId> {
         let (ws_id, raw_doc_id, key) = self.resolve_doc_target(doc_id)?;
+        reject_session_scoped_doc_id(&raw_doc_id)?;
+        self.check_write_role_policy(&ws_id)?;
         let sealed = self.seal_outbound_checked(&ws_id, &update).await?;
         let handle = self.doc_handle(&ws_id, &raw_doc_id)?;
         let ack = handle.import_raw(&sealed).await.map_err(map_client_err)?;
@@ -361,6 +392,7 @@ impl LodyExternalDocBridge {
         key: &str,
         pin_raw_target: bool,
     ) -> PortResult<Vec<u8>> {
+        reject_session_scoped_doc_id(raw_doc_id)?;
         drop(self.open_inbound_checked(workspace_id, &[]).await?);
         let handle = self.doc_handle(workspace_id, raw_doc_id)?;
 
@@ -631,6 +663,7 @@ impl ExternalDocBridgePort for LodyExternalDocBridge {
     async fn subscribe_updates(&self, doc_id: &str) -> PortResult<broadcast::Receiver<Vec<u8>>> {
         let is_unscoped = !doc_id.trim().starts_with("ws::");
         let (ws_id, raw_doc_id, key) = self.resolve_doc_target(doc_id)?;
+        reject_session_scoped_doc_id(&raw_doc_id)?;
         drop(self.open_inbound_checked(&ws_id, &[]).await?);
         self.ensure_forwarder(&ws_id, &raw_doc_id, &key, is_unscoped)
     }
@@ -665,6 +698,23 @@ impl ExternalDocBridgePort for LodyExternalDocBridge {
         }
         Ok(())
     }
+}
+
+fn is_session_scoped_doc_id(raw_doc_id: &str) -> bool {
+    (raw_doc_id.starts_with("session-") && !raw_doc_id.starts_with("session-comment-"))
+        || raw_doc_id.starts_with("preview-comment-")
+}
+
+fn reject_session_scoped_doc_id(raw_doc_id: &str) -> PortResult<()> {
+    if is_session_scoped_doc_id(raw_doc_id) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!(
+                "session-scoped document '{raw_doc_id}' requires per-session authorization and cannot use ExternalDocBridgePort"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_raw_doc_id(doc_id: &str) -> PortResult<String> {

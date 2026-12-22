@@ -198,7 +198,9 @@ describe('Schedule editor', () => {
         />
       )
     );
-    expect(container.querySelector('input')?.value).toBe('2026-11-01T01:30');
+    expect(container.querySelector<HTMLInputElement>('input[type="datetime-local"]')?.value).toBe(
+      '2026-11-01T01:30'
+    );
     await act(async () =>
       root.render(
         <ScheduledMessageTimeFields
@@ -211,7 +213,9 @@ describe('Schedule editor', () => {
         />
       )
     );
-    expect(container.querySelector('input')?.value).toBe('2026-11-01T17:30');
+    expect(container.querySelector<HTMLInputElement>('input[type="datetime-local"]')?.value).toBe(
+      '2026-11-01T17:30'
+    );
   });
 
   it('preserves typed composer changes in the saved Agent configuration', () => {

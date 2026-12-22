@@ -171,6 +171,8 @@ export type {
 export type { SeparatorProps } from './separator/separator';
 export { Skeleton } from './feedback/skeleton';
 export type { SkeletonProps, SkeletonShape } from './feedback/skeleton';
+export { Slider } from './field/slider';
+export type { SliderMark, SliderProps } from './field/slider';
 export { Spinner } from './feedback/spinner';
 export type { SpinnerProps, SpinnerSize } from './feedback/spinner';
 export { Switch } from './field/switch';

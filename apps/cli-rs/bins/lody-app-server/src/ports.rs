@@ -28,7 +28,7 @@ use lody_core::{
 use lody_ports::{ClockPort, IdGeneratorPort, PortError, PortErrorKind, PortResult, WorkspaceId};
 use parking_lot::{Mutex, RwLock};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -532,6 +532,7 @@ pub struct StubLodyClientPort {
     events_tx: broadcast::Sender<ClientEvent>,
     seq: AtomicU64,
     active_workspace: Mutex<Option<WorkspaceId>>,
+    attached_workspaces: Mutex<BTreeSet<WorkspaceId>>,
     started: Mutex<bool>,
 }
 
@@ -545,6 +546,7 @@ impl StubLodyClientPort {
             events_tx,
             seq: AtomicU64::new(1),
             active_workspace: Mutex::new(None),
+            attached_workspaces: Mutex::new(BTreeSet::new()),
             started: Mutex::new(false),
         }
     }
@@ -573,6 +575,12 @@ impl LodyClientPort for StubLodyClientPort {
     async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
         *self.started.lock() = true;
         *self.active_workspace.lock() = config.initial_workspace_id.clone();
+        let mut attached = self.attached_workspaces.lock();
+        attached.clear();
+        if let Some(ws) = &config.initial_workspace_id {
+            attached.insert(ws.clone());
+        }
+        drop(attached);
         self.push_event(ClientEventKind::Status(ClientStatus::Ready {
             active_workspace: config.initial_workspace_id,
         }));
@@ -581,6 +589,9 @@ impl LodyClientPort for StubLodyClientPort {
 
     async fn set_active(&self, workspace_id: Option<WorkspaceId>) -> PortResult<()> {
         *self.active_workspace.lock() = workspace_id.clone();
+        if let Some(ws) = &workspace_id {
+            self.attached_workspaces.lock().insert(ws.clone());
+        }
         self.push_event(ClientEventKind::Status(ClientStatus::Ready {
             active_workspace: workspace_id,
         }));
@@ -589,6 +600,7 @@ impl LodyClientPort for StubLodyClientPort {
 
     async fn stop(&self) -> PortResult<()> {
         *self.started.lock() = false;
+        self.attached_workspaces.lock().clear();
         self.push_event(ClientEventKind::Status(ClientStatus::Stopped));
         Ok(())
     }
@@ -604,12 +616,31 @@ impl LodyClientPort for StubLodyClientPort {
                 action,
                 workspace_id,
                 ..
-            } => json!({
-                "domain": "workspace",
-                "action": action,
-                "workspaceId": workspace_id,
-                "activeWorkspace": *self.active_workspace.lock(),
-            }),
+            } => {
+                let mut attached_set = self.attached_workspaces.lock();
+                if action == "attach"
+                    && let Some(ws) = &workspace_id
+                {
+                    attached_set.insert(ws.clone());
+                } else if (action == "detach" || action == "close")
+                    && let Some(ws) = &workspace_id
+                {
+                    attached_set.remove(ws);
+                }
+                let is_attached = workspace_id
+                    .as_ref()
+                    .is_some_and(|ws| attached_set.contains(ws));
+                let attached_list: Vec<WorkspaceId> = attached_set.iter().cloned().collect();
+                drop(attached_set);
+                json!({
+                    "domain": "workspace",
+                    "action": action,
+                    "workspaceId": workspace_id,
+                    "attached": is_attached,
+                    "attachedWorkspaces": attached_list,
+                    "activeWorkspace": *self.active_workspace.lock(),
+                })
+            }
             ClientCommand::Session {
                 action,
                 workspace_id,

@@ -9952,7 +9952,7 @@ export const SessionChatInterface = memo(
                           timeZone={getDeviceTimeZone(sessionMachine?.timeZone)}
                           now={getServerNow()}
                           onClose={() => setScheduledTimeEdit(null)}
-                          onApply={(at) => {
+                          onApply={({ at }) => {
                             void applyScheduledTime(at);
                           }}
                         />
