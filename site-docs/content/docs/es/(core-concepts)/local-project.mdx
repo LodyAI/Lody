@@ -1,6 +1,6 @@
 ---
 title: "Proyectos locales"
-description: "Añade directorios locales a Lody para sesiones de escritorio listas sin conexión, Git worktrees automáticos, sincronización de historial de Codex y Claude Code, compartición en equipo y acceso remoto desde móvil o web."
+description: "Añade directorios locales a Lody para sesiones de escritorio listas sin conexión, Git worktrees opcionales, sincronización de historial de Codex y Claude Code, compartición en equipo y acceso remoto desde móvil o web."
 ---
 
 # Proyectos locales
@@ -53,7 +53,7 @@ Las operaciones que dependen de la nube —como abrir un proyecto alojado en otr
 
 ## Worktrees en proyectos Git locales
 
-Los proyectos locales respaldados por Git disfrutan del mismo [flujo de trabajo con worktrees](/es/docs/worktrees) aislados que los repositorios de GitHub y GitLab: cada sesión recibe automáticamente un worktree dedicado que se recupera al archivar sin modificar tu checkout ni tus ramas originales.
+Los proyectos locales respaldados por Git admiten el mismo [flujo de trabajo con worktrees](/es/docs/worktrees) aislados que los repositorios de GitHub y GitLab, pero de forma predeterminada las sesiones trabajan en tu carpeta original. Marca **Worktree** en el compositor para dar a la sesión su propio worktree, que se recupera al archivar sin modificar tu checkout ni tus ramas originales. Hazlo siempre que ejecutes varias sesiones a la vez en el mismo proyecto.
 
 Al crear un worktree desde una rama, Lody hace `fetch` del remoto primero y elige el commit inicial de forma limpia:
 

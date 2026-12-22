@@ -462,7 +462,7 @@ of Lody domain concepts.
 
 | ID | Blocks | Primitive (draft) |
 | -- | ------ | ----------------- |
-| K0 | E2EE | **Host-resident keyring.** Install requests in binary frames: `keyringConfigure(ns, genesis)`, `keyringInstallEpoch`, `keyringSetSigner(ns, writer, signingKey)`, `keyringAdmit` and `keyringClear`. The host zeroizes on clear, drop, handoff and exit, and no request returns key material. |
+| K0 | E2EE | **Host-resident keyring.** Install requests in binary frames: `keyringConfigure(ns, genesis, { contentVersion: 1 })`, `keyringInstallEpoch`, `keyringSetDeviceSigner(ns, writer, deviceId, signingKey)`, `keyringAdmitDevices` and `keyringClear`. Lody uses these content-v1 forms; `keyringSetSigner` and `keyringAdmit` are the older content-v0 forms, which cannot seal encrypted Roost rooms. The host zeroizes on clear, drop, handoff and exit, and no request returns key material. |
 | K1 | E2EE | **Writer-bound connections.** Only the connection that installed writer W's signing key may write or seal as W. |
 | K2 | E2EE | **Seal policy separate from admission:** `keyringSetSealEpoch(ns, epoch)` and `keyringHoldSealing(ns, writer)` / `release`. A hold keeps admission and older epochs, unlike `revokeWriterPubkey`. |
 | S1 | cloud | Per-room live interest and pull: `setRoomInterest(ns, rooms, {live})` and `syncRooms(ns, rooms)`. Fix the binary Loro-update subscription so that it counts as interest. |

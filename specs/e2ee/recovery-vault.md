@@ -163,12 +163,13 @@ uses an offline recovery file to regain their encrypted workspaces. Pairing with
 surviving device remains the primary path; the vault covers the case where no
 device survives. Without a vault or a surviving device, that content is lost.
 
-**One vault per account.** An account has one current vault and one recovery file;
+**One vault per account.** An account has one current vault, which a recovery
+file, a passkey or a recovery password can open;
 [whole-vault replacement](#whole-vault-replacement) is the only time a second vault
 exists. An account with a vault does not create another. The
 vault index holds one entry per workspace membership. Desktop security settings
-create the vault and write the file only to a location the user chooses; Lody never
-uploads or syncs the file. The user enables recovery per workspace explicitly.
+create the vault with any of the three. A recovery file is written only when the user saves
+one, to a location the user chooses; Lody never uploads or syncs it. The user enables recovery per workspace explicitly.
 Setup admits that workspace's R through the user's active personal device and runs
 the real envelope test. Status is shown per workspace and per epoch; a new epoch
 needs a new test.
@@ -248,8 +249,9 @@ the extra account device; the vault adds no other capability.
 
 **Dependencies.** A passkey only wraps V, so it has nothing to unlock until a platform
 can run the file-based restore. A passkey cannot ship on a platform before that
-restore works there; both are enabled by default. The recovery file is
-still created with every vault. It remains the fallback when a passkey is lost, the
+restore works there; both are enabled by default. A vault created
+with a passkey or a password has no recovery file until the user saves one. Only a saved
+file, or another unlock method already added, is a fallback when a passkey is lost, the
 iCloud account is lost, or the platform has no PRF.
 
 **One RP in the Web client — approved revision, 2026-11-10.** The approved RP ID

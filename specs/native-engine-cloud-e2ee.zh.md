@@ -270,7 +270,7 @@ owner 于 2026-12-05 在协调会话中决定：这三类数据在同一个开�
 
 | 编号 | 阻塞 | 原语（草案） |
 | ---- | ---- | ------------ |
-| K0 | E2EE | **宿主内的 keyring**：走二进制帧的安装请求：`keyringConfigure(ns, genesis)`、`keyringInstallEpoch`、`keyringSetSigner(ns, writer, signingKey)`、`keyringAdmit`、`keyringClear`。宿主在清除、删除命名空间、交接和退出时清零；没有任何请求返回密钥材料。 |
+| K0 | E2EE | **宿主内的 keyring**：走二进制帧的安装请求：`keyringConfigure(ns, genesis, { contentVersion: 1 })`、`keyringInstallEpoch`、`keyringSetDeviceSigner(ns, writer, deviceId, signingKey)`、`keyringAdmitDevices`、`keyringClear`。Lody 使用这组 content-v1 接口；`keyringSetSigner` 和 `keyringAdmit` 是旧的 content-v0 接口，不能封装加密的 Roost 房间。宿主在清除、删除命名空间、交接和退出时清零；没有任何请求返回密钥材料。 |
 | K1 | E2EE | **写入者绑定连接**：只有安装了写入者 W 签名私钥的那条连接，才能以 W 的身份写入和封装。 |
 | K2 | E2EE | **封装策略与准入分离**：`keyringSetSealEpoch(ns, epoch)`，以及 `keyringHoldSealing(ns, writer)` / `release`。暂停封装时保留准入和旧 epoch，这一点与 `revokeWriterPubkey` 不同。 |
 | S1 | 云同步 | 按房间的实时订阅与拉取：`setRoomInterest(ns, rooms, {live})`、`syncRooms(ns, rooms)`。同时修正二进制 Loro-update 订阅，使它也计入订阅。 |
