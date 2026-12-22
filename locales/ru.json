@@ -2551,6 +2551,8 @@
   "sessions.detailTabs.files": "Файлы",
   "sessions.detailTabs.pr": "PR",
   "sessions.detailTabs.pullRequest": "Pull Request",
+  "sessions.detailTabs.subConversations": "Дочерние диалоги",
+  "sessions.sidebar.noSubConversations": "Нет активных дочерних диалогов",
   "sessions.detailTabs.sideSession": "Боковой чат",
   "sessions.diff.compareFullFile": "Сравнить весь файл",
   "sessions.diff.loadMoreDiff": "Загрузить ещё изменения",

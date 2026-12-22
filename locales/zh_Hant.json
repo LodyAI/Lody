@@ -2833,6 +2833,8 @@
   "sessions.detailTabs.files": "檔案",
   "sessions.detailTabs.pr": "PR",
   "sessions.detailTabs.pullRequest": "拉取請求",
+  "sessions.detailTabs.subConversations": "子對話",
+  "sessions.sidebar.noSubConversations": "目前沒有未封存的子對話",
   "sessions.detailTabs.sideSession": "側邊對話",
   "sessions.diff.compareFullFile": "比較完整檔案",
   "sessions.diff.loadMoreDiff": "載入更多差異",

@@ -2551,6 +2551,8 @@
   "sessions.detailTabs.files": "파일",
   "sessions.detailTabs.pr": "PR",
   "sessions.detailTabs.pullRequest": "Pull Request",
+  "sessions.detailTabs.subConversations": "하위 대화",
+  "sessions.sidebar.noSubConversations": "활성 하위 대화가 없습니다",
   "sessions.detailTabs.sideSession": "사이드 채팅",
   "sessions.diff.compareFullFile": "전체 파일 비교",
   "sessions.diff.loadMoreDiff": "변경 사항 더 보기",

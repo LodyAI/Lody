@@ -44,6 +44,16 @@ const DEFAULT_DEVICE_WINDOW: DetachedPanelWindowBoundsDefaults = {
 };
 
 export const SIDE_PANEL_REGISTRY = {
+  'sub-conversations': {
+    cardinality: 'singleton',
+    splittable: false,
+    detachable: false,
+    detachedPersistence: 'session',
+    persistSelection: true,
+    redockOnDetachedClose: false,
+    detachedShortcutPassthrough: false,
+    detachedWindowDefaults: DEFAULT_NARROW_WINDOW,
+  },
   files: {
     cardinality: 'singleton',
     splittable: false,
@@ -157,7 +167,10 @@ export type MultiInstanceSidePanelKind = KindsMatching<{ cardinality: 'multi' }>
 type KeyedSidePanelKind = KindsMatching<{ cardinality: 'keyed' }>;
 export type SplittableSidePanelKind = KindsMatching<{ splittable: true }>;
 export type WorkspacePersistentDetachedKind = KindsMatching<{ detachedPersistence: 'workspace' }>;
-export type SessionScopedDetachedKind = KindsMatching<{ detachedPersistence: 'session' }>;
+export type SessionScopedDetachedKind = KindsMatching<{
+  detachable: true;
+  detachedPersistence: 'session';
+}>;
 export type PersistablePanelInstanceKind = SingletonSidePanelKind | MultiInstanceSidePanelKind;
 
 export type MultiPanelTabId<K extends MultiInstanceSidePanelKind = MultiInstanceSidePanelKind> =
@@ -236,8 +249,9 @@ export const isMultiInstanceSidePanelKind = (
 export const isSplittableSidePanelKind = (kind: SidePanelKind): kind is SplittableSidePanelKind =>
   SIDE_PANEL_REGISTRY[kind].splittable;
 
-export const isDetachableSidePanelKind = (kind: SidePanelKind): boolean =>
-  SIDE_PANEL_REGISTRY[kind].detachable;
+export const isDetachableSidePanelKind = (
+  kind: SidePanelKind
+): kind is KindsMatching<{ detachable: true }> => SIDE_PANEL_REGISTRY[kind].detachable;
 
 export const isWorkspacePersistentDetachedKind = (
   kind: SidePanelKind

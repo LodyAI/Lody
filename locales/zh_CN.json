@@ -2716,6 +2716,8 @@
   "sessions.detailTabs.files": "文件",
   "sessions.detailTabs.pr": "PR",
   "sessions.detailTabs.pullRequest": "拉取请求",
+  "sessions.detailTabs.subConversations": "子对话",
+  "sessions.sidebar.noSubConversations": "暂无未归档的子对话",
   "sessions.detailTabs.sideSession": "侧边对话",
   "sessions.diff.compareFullFile": "对比完整文件",
   "sessions.diff.loadMoreDiff": "加载更多差异",

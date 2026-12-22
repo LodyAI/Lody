@@ -2551,6 +2551,8 @@
   "sessions.detailTabs.files": "ファイル",
   "sessions.detailTabs.pr": "PR",
   "sessions.detailTabs.pullRequest": "プルリクエスト",
+  "sessions.detailTabs.subConversations": "サブ会話",
+  "sessions.sidebar.noSubConversations": "アクティブなサブ会話はありません",
   "sessions.detailTabs.sideSession": "サイドチャット",
   "sessions.diff.compareFullFile": "ファイル全体を比較",
   "sessions.diff.loadMoreDiff": "差分をさらに読み込む",

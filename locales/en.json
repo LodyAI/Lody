@@ -2716,6 +2716,8 @@
   "sessions.detailTabs.files": "Files",
   "sessions.detailTabs.pr": "PR",
   "sessions.detailTabs.pullRequest": "Pull Request",
+  "sessions.detailTabs.subConversations": "Sub-conversations",
+  "sessions.sidebar.noSubConversations": "No active sub-conversations",
   "sessions.detailTabs.sideSession": "Side Chat",
   "sessions.diff.compareFullFile": "Compare full file",
   "sessions.diff.loadMoreDiff": "Load more diff",

@@ -21,10 +21,10 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   All Changes UI lives here via
   `session-changes-sidebar.tsx` (story: `SessionChangesSidebar.stories.tsx`). Desktop file/diff
   viewers never split the conversation surface: opt-in Files, All Changes, Browser, conditional PR,
-  and file/attachment/conversation-diff/turn-diff tabs all live in the right panel under
+  Sub-conversations when available, and file/attachment/conversation-diff/turn-diff tabs all live in the right panel under
   `session-side-panel-tab-bar.tsx`, and every tab is closeable. Panel kinds are declared in one
   registry (`side-panel/registry.ts`) that owns cardinality (`singleton` for `files`, `changes`,
-  `pr`; `keyed` for `file`, `diff`, `attachment`, `session`; `multi` for `browser`,
+  `pr`, `sub-conversations`; `keyed` for `file`, `diff`, `attachment`, `session`; `multi` for `browser`,
   `ios-simulator`, `android-emulator`), split eligibility, detachability, and detached window sizing.
   Singleton and keyed panels focus their existing tab (or detached floating window) when reopened;
   multi-instance panels stay available in the `+` launcher so users can open multiple browsers or
@@ -46,7 +46,11 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   member clear of its group, detaching it, or closing either member dissolves the split; it persists
   with the open instances as `sidePanel.split` and is dropped on restore unless both members are
   still open. The unified drop rules live in `resolveSidePanelDropIntent`.
-  Long-pressing or dragging any tab clear of the tab strip / outside the main window (or using its
+  Sub-conversations stays docked. It lists visible, active descendants of the current root
+  via `collectSessionTreeTargets`, folding contained Tabs and Side Chats into their owner.
+  Live work (including permission waits) takes precedence over a still-effective settle,
+  then unread output, then idle. Archiving the last row leaves the open panel closeable.
+  Long-pressing or dragging a detachable tab clear of the tab strip / outside the main window (or using its
   context menu) detaches it into an independent floating window (`DetachedPanelWindowPortal`, backed
   by Electron companion windows in `apps/electron/src/main/detached-panel-windows.ts` and live
   `WebContentsView` reparenting in `public-browser-service.ts`). Workspace-persistent panels

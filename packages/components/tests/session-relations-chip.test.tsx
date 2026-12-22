@@ -4,7 +4,18 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { Provider, createStore } from 'jotai';
 import { ModalContainerProvider } from '@lody/ui/popup-container';
-import { getSessionRoomId, type SessionId, type SessionMeta } from '@lody/shared';
+import {
+  getSessionRoomId,
+  type SessionId,
+  type SessionMeta,
+  type MachineId,
+  type LodyPresenceInstanceId,
+} from '@lody/shared';
+import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '../src/atoms/presence';
+import {
+  SubConversationsPanel,
+  useHasSubConversations,
+} from '../src/components/sessions/sub-conversations-panel';
 import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
 import {
   CurrentSessionRelationsChip,
@@ -404,4 +415,125 @@ it('ParentConversationPickerDialog resolves root parent, filters invalid/search 
     ['target', 'parent-b'],
   ]);
   expect(onClose).toHaveBeenCalledTimes(2);
+});
+
+it('groups visible descendants, rolls up tabs and reacts to live work, read receipts and archive', async () => {
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  const store = createStore();
+  const now = Date.parse('2026-10-11T00:00:00Z');
+  store.set(lodyPresenceNowMsAtom, now);
+  const meta = (id: string, extra: Partial<SessionMeta> = {}): SessionMeta => ({
+    id: id as SessionId,
+    title: id,
+    machineId: 'machine' as MachineId,
+    userId: 'user',
+    cliType: 'builtin',
+    agentType: 'codex',
+    createdAt: new Date(now).toISOString(),
+    ...extra,
+  });
+  const parent = meta('parent');
+  const tab = meta('tab', { parentSessionId: parent.id });
+  const child = meta('child', {
+    openedBySessionId: tab.id,
+    lastMessageAt: now,
+    settledAt: now - 1,
+  });
+  const nested = meta('nested', {
+    parentConversationId: child.id,
+    status: { type: 'running' },
+    unreadMessageAt: null,
+    lastMessageAt: now,
+  });
+  const working = meta('working', { parentConversationId: parent.id, lastMessageAt: now });
+  const side = meta('side', { parentSessionId: working.id, childSessionPlacement: 'side-panel' });
+  const done = meta('done', { parentConversationId: parent.id, settledAt: now });
+  const detached = meta('detached', { openedBySessionId: parent.id, parentConversationId: null });
+  const hidden = meta('hidden', { openedBySessionId: parent.id });
+  const archived = meta('archived', { openedBySessionId: parent.id, isArchived: true });
+  const previous = visibleSessionMetasOverride.allActiveSessions;
+  cleanup = async () => {
+    await act(async () => root.unmount());
+    visibleSessionMetasOverride.allActiveSessions = previous;
+  };
+  let destination: unknown;
+  function Harness() {
+    const available = useHasSubConversations(parent.id);
+    return (
+      <>
+        <output>{String(available)}</output>
+        <SubConversationsPanel
+          sessionId={parent.id}
+          onOpenSession={(target) => {
+            destination = target;
+          }}
+        />
+      </>
+    );
+  }
+  const render = async (sessions: SessionMeta[]) => {
+    visibleSessionMetasOverride.allActiveSessions = sessions.filter((item) => item !== hidden);
+    await act(async () => {
+      store.set(
+        sessionMetaCacheAtom,
+        Object.fromEntries(sessions.map((item) => [getSessionRoomId(item.id), item]))
+      );
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      );
+    });
+  };
+  const groups = () =>
+    [...container.querySelectorAll('section')].map((section) => [
+      section.getAttribute('aria-label'),
+      ...[...section.querySelectorAll('button')].map((item) => item.textContent),
+    ]);
+  const presence = {
+    kind: 'session',
+    sessionId: side.id,
+    machineId: side.machineId,
+    instanceId: 'instance' as LodyPresenceInstanceId,
+    updatedAt: now,
+  } as const;
+  store.set(lodyPresenceStatesAtom, {
+    side: { ...presence, status: { type: 'requestPermission' } },
+  });
+  await render([parent, tab, child, nested, working, side, done, detached, hidden, archived]);
+  expect(groups()).toEqual([
+    ['Unread', 'child'],
+    ['Idle', 'nested'],
+    ['Working', 'working'],
+    ['Settled', 'done'],
+  ]);
+  expect(container.querySelector('[aria-label="Waiting for permission"]')).not.toBeNull();
+  await act(async () => {
+    store.set(lodyPresenceStatesAtom, {
+      side: { ...presence, status: { type: 'running' } },
+    });
+  });
+  const workingRow = container.querySelector('section[aria-label="Working"] button')!;
+  expect(workingRow.querySelector('[role="img"][aria-label="Working"]')).not.toBeNull();
+  expect(workingRow.querySelector('[data-session-working-indicator]')).toBeNull();
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('section[aria-label="Idle"] button')!.click()
+  );
+  expect(destination).toEqual({ sessionId: nested.id });
+  await act(async () => {
+    store.set(lodyPresenceStatesAtom, {});
+  });
+  expect(groups()).toEqual([
+    ['Unread', 'child', 'working'],
+    ['Idle', 'nested'],
+    ['Settled', 'done'],
+  ]);
+  await render([parent, tab, { ...child, lastReadAt: now }, detached, archived]);
+  expect(container.querySelector('output')?.textContent).toBe('true');
+  expect(groups()).toEqual([['Idle', 'child']]);
+  await render([parent, tab, { ...child, isArchived: true }, detached, archived]);
+  expect(container.querySelector('output')?.textContent).toBe('false');
+  expect(groups()).toEqual([]);
+  expect(container.textContent).toContain('No active sub-conversations');
 });

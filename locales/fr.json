@@ -2551,6 +2551,8 @@
   "sessions.detailTabs.files": "Fichiers",
   "sessions.detailTabs.pr": "PR",
   "sessions.detailTabs.pullRequest": "Pull Request",
+  "sessions.detailTabs.subConversations": "Sous-conversations",
+  "sessions.sidebar.noSubConversations": "Aucune sous-conversation active",
   "sessions.detailTabs.sideSession": "Discussion latérale",
   "sessions.diff.compareFullFile": "Comparer le fichier entier",
   "sessions.diff.loadMoreDiff": "Charger plus de différences",
