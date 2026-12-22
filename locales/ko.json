@@ -3528,6 +3528,8 @@
   "sessions.sidebar.newPanelInstance": "새 {{panel}}",
   "sessions.sidebar.pinWindow": "창 항상 위에 고정",
   "sessions.sidebar.unpinWindow": "상단 고정 해제",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebar": "{{fileName}}의 저장되지 않은 변경 사항을 세션 사이드바로 되돌렸습니다.",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebarGeneric": "저장되지 않은 변경 사항을 세션 사이드바로 되돌렸습니다.",
   "sessions.sidebar.dockBack": "사이드바로 되돌리기",
   "sessions.sidebar.hide": "사이드바 숨기기",
   "sessions.sidebar.my": "내 작업",

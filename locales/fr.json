@@ -3528,6 +3528,8 @@
   "sessions.sidebar.newPanelInstance": "Nouveau {{panel}}",
   "sessions.sidebar.pinWindow": "Garder au premier plan",
   "sessions.sidebar.unpinWindow": "Ne plus garder au premier plan",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebar": "Les modifications non enregistrées de {{fileName}} ont été replacées dans la barre latérale de la session.",
+  "sessions.sidebar.dirtyDetachedReturnedToSidebarGeneric": "Les modifications non enregistrées ont été replacées dans la barre latérale de la session.",
   "sessions.sidebar.dockBack": "Replacer dans la barre latérale",
   "sessions.sidebar.hide": "Masquer la barre latérale",
   "sessions.sidebar.my": "Mes tâches",
