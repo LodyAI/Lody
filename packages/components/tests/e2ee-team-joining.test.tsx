@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { E2eeMemberOffer, E2eeMemberReplies } from '@lody/cloud-api';
 import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
-import { E2eeMemberJoin } from '../src/components/pages/e2ee-member-join';
+import { E2eeMemberJoin, E2eeMemberJoinSurface } from '../src/components/pages/e2ee-member-join';
 import { useMemberJoinAttention } from '../src/components/settings/e2ee/security-state';
 import {
   E2eeTeamSettings,
@@ -2612,6 +2612,169 @@ describe('encrypted team joining', () => {
     expect(preparedOffers).toHaveLength(1);
     expect(preparedOffers[0]!.genesisRecordHex).toBe(ledgerVector.records[0]!.hex);
     expect(claimCalls).toBeGreaterThanOrEqual(1);
+    expect(button('e2ee.team.openWorkspace')).toBeDefined();
+  });
+
+  it('does not flash inviteExpired while prepareMemberJoin is in flight and preview flips to unavailable', async () => {
+    const emailOffer: E2eeMemberOffer = {
+      ...offer,
+      mode: 'email',
+      genesisHash: ledgerVector.anchor,
+    };
+    const available: E2eeMemberReplies['preview'] = {
+      status: 'available',
+      offer: emailOffer,
+      genesisRecordHex: ledgerVector.records[0]!.hex,
+      workspaceName: 'Acme Vault',
+      workspaceSlug: 'acme-vault',
+      recipientEmailMasked: 'a***@synthetic.test',
+      matchesRecipient: true,
+    };
+    const submitGate = deferred<{ requestId: string; state: 'committed' }>();
+    const opened: Array<[string | null, string | undefined]> = [];
+
+    const runtime = {
+      pendingMemberJoin: async () => null,
+      prepareMemberJoin: async () => submitGate.promise,
+      claimMemberJoin: async () => ({ state: 'committed' as const, ready: true }),
+    };
+
+    const renderWithPreview = (preview: E2eeMemberReplies['preview']) =>
+      render(
+        <E2eeMemberJoin
+          offer={emailOffer}
+          runtime={runtime}
+          accountId="account"
+          emailVerified
+          preview={preview}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={(slug, id) => opened.push([slug, id])}
+          onHomeRequested={() => {}}
+        />
+      );
+
+    await renderWithPreview(available);
+    await settle();
+
+    const acceptBtn = button('e2ee.team.accept');
+    expect(acceptBtn).toBeDefined();
+    await act(async () => acceptBtn.click());
+
+    // Server consumes the email invite before prepareMemberJoin returns and Convex pushes unavailable.
+    await renderWithPreview({ status: 'unavailable' });
+    expect(container.textContent).not.toContain('e2ee.team.inviteExpired');
+    expect(container.textContent).toContain('e2ee.team.joinTitle');
+    expect(container.querySelector('[data-join-step="accept"]')).not.toBeNull();
+    expect(button('e2ee.team.accept')?.disabled).toBe(true);
+
+    submitGate.resolve({ requestId: 'c3'.repeat(16), state: 'committed' });
+    await settle();
+    await settle();
+
+    expect(container.textContent).toContain('e2ee.team.ready');
+    expect(container.textContent).not.toContain('e2ee.team.inviteExpired');
+    const openBtn = button('e2ee.team.openWorkspace');
+    expect(openBtn).toBeDefined();
+    await act(async () => openBtn.click());
+    expect(opened).toEqual([['acme-vault', emailOffer.workspaceId]]);
+  });
+
+  it('waits for initial workspace membership before showing inviteExpired on an unavailable preview', async () => {
+    const { PlatformContext } = await import('@lody/platform/react');
+    const { StableSessionContext } = await import('../src/hooks/useStableSession');
+    const { TEST_CLOUD_PLATFORM } = await import('./test-platform');
+
+    const listeners = new Set<() => void>();
+    let workspacesState:
+      | { status: 'loading' }
+      | {
+          status: 'ready';
+          workspaces: Array<{ id: string; name: string; slug: string | null; role: string }>;
+          activeWorkspaceId: string | null;
+        } = { status: 'loading' };
+
+    const platform = {
+      ...TEST_CLOUD_PLATFORM,
+      workspaces: {
+        ...TEST_CLOUD_PLATFORM.workspaces,
+        state: {
+          get: () => workspacesState,
+          subscribe: (listener: () => void) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+        },
+      },
+      cloudApi: {
+        ...TEST_CLOUD_PLATFORM.cloudApi!,
+        useQueryState: <Args, Value>(operation: { name: string }, _args: Args | 'skip') => ({
+          data: (operation.name === 'e2eeMembers:preview'
+            ? { status: 'unavailable' }
+            : undefined) as Value | undefined,
+          error: null,
+          retry: () => {},
+        }),
+      },
+      e2eeWorkspaces: {
+        runtime: {
+          pendingMemberJoin: async () => null,
+          prepareMemberJoin: async () => {
+            throw new Error('unexpected prepareMemberJoin');
+          },
+          claimMemberJoin: async () => ({ state: 'pending' as const, ready: false }),
+        },
+      },
+    };
+
+    const sessionValue = {
+      data: {
+        user: { id: 'account', email: 'member@synthetic.test', emailVerified: true },
+        session: { id: 's1', userId: 'account', token: 'tok' },
+      },
+      rawData: null,
+      bootstrapSnapshot: null,
+      hasLocalToken: true,
+      hasRawUser: true,
+      isOptimistic: false,
+      isPending: false,
+      isRetrying: false,
+      error: null,
+      confirmedUnauthenticated: false,
+      refetch: vi.fn(),
+    };
+
+    await render(
+      <PlatformContext.Provider value={platform as never}>
+        <StableSessionContext.Provider value={sessionValue as never}>
+          <E2eeMemberJoinSurface
+            offer={offer}
+            onSignInRequested={() => {}}
+            onEmailVerificationRequested={() => {}}
+            onWorkspaceRequested={() => {}}
+            onHomeRequested={() => {}}
+          />
+        </StableSessionContext.Provider>
+      </PlatformContext.Provider>
+    );
+    await settle();
+
+    // While initial workspaces are still loading, unavailable preview must stay in loading.
+    expect(container.textContent).toContain('e2ee.team.loading');
+    expect(container.textContent).not.toContain('e2ee.team.inviteExpired');
+
+    workspacesState = {
+      status: 'ready',
+      workspaces: [{ id: offer.workspaceId, name: 'Team', slug: 'team', role: 'member' }],
+      activeWorkspaceId: offer.workspaceId,
+    };
+    await act(async () => {
+      for (const listener of listeners) listener();
+    });
+    await settle();
+
+    expect(container.textContent).toContain('e2ee.team.alreadyMember');
+    expect(container.textContent).not.toContain('e2ee.team.inviteExpired');
     expect(button('e2ee.team.openWorkspace')).toBeDefined();
   });
 });

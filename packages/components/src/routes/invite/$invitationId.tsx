@@ -53,6 +53,11 @@ function invitationLoadError(error: unknown) {
  * 处理工作空间邀请的接受流程
  */
 export function AcceptInvitationComponent() {
+  const { invitationId } = Route.useParams();
+  return <AcceptInvitationSession key={invitationId} invitationId={invitationId} />;
+}
+
+function AcceptInvitationSession({ invitationId }: { invitationId: string }) {
   const { t } = useTranslation();
   const authClient = useAuthClient();
   const signOut = useAuthSignOut();
@@ -60,7 +65,6 @@ export function AcceptInvitationComponent() {
     | (Invitation & { organizationName: string; organizationSlug: string; inviterEmail: string })
     | null
   >(null);
-  const { invitationId } = Route.useParams();
   const navigate = useNavigate();
   const {
     data: session,
@@ -71,20 +75,27 @@ export function AcceptInvitationComponent() {
   } = useStableSession();
   const isAuthenticated = Boolean(session?.user);
   const invitationsAvailable = usePlatformCapability('multiWorkspace');
+  const [acceptPhase, setAcceptPhase] = useState<'idle' | 'accepting' | 'accepted' | 'failed'>(
+    'idle'
+  );
+  const [frozenPreview, setFrozenPreview] = useState<InvitationPreview | undefined>(undefined);
+  const previewLocked = acceptPhase !== 'idle';
   const {
-    data: preview,
+    data: livePreview,
     error: previewError,
     retry: retryPreview,
   } = useCloudQueryState<{ invitationId: string }, InvitationPreview>(
     cloudOperations.auth.getInvitationPreview,
-    { invitationId }
+    previewLocked ? 'skip' : { invitationId }
   );
+  const preview = previewLocked ? frozenPreview : livePreview;
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [loadError, setLoadError] = useState<ReturnType<typeof invitationLoadError> | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [status, setStatus] = useState<AcceptInvitationPageState>('loading');
   const [organizationName, setOrganizationName] = useState<string>('');
   const [failedAction, setFailedAction] = useState<'accept' | 'switch' | null>(null);
+  const acceptingRef = useRef(false);
   const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -106,11 +117,11 @@ export function AcceptInvitationComponent() {
   );
 
   useEffect(() => {
-    if (!preview || isPending || isRetrying) {
+    if (previewLocked || !livePreview || isPending || isRetrying) {
       return undefined;
     }
     setLoadError(null);
-    if (preview.status === 'unavailable') {
+    if (livePreview.status === 'unavailable') {
       setLoadError('invite.error.notFound');
       return undefined;
     }
@@ -119,7 +130,7 @@ export function AcceptInvitationComponent() {
       setInvitation(null);
       return undefined;
     }
-    if (preview.recipientMatchesSession === false) {
+    if (livePreview.recipientMatchesSession === false) {
       setStatus('account_mismatch');
       setInvitation(null);
       return undefined;
@@ -156,7 +167,16 @@ export function AcceptInvitationComponent() {
     return () => {
       cancelled = true;
     };
-  }, [getInvitation, invitationId, isAuthenticated, isPending, isRetrying, loadAttempt, preview]);
+  }, [
+    getInvitation,
+    invitationId,
+    isAuthenticated,
+    isPending,
+    isRetrying,
+    livePreview,
+    loadAttempt,
+    previewLocked,
+  ]);
 
   const openAcceptedWorkspace = useCallback(
     (slug: string | undefined) => {
@@ -177,6 +197,7 @@ export function AcceptInvitationComponent() {
    * 接受邀请
    */
   const acceptInvitation = async () => {
+    if (acceptingRef.current || acceptPhase === 'accepted') return;
     if (!invitation) {
       setStatus('error');
       setFailedAction(null);
@@ -184,6 +205,12 @@ export function AcceptInvitationComponent() {
       return;
     }
 
+    // Freeze preview before mutating: accepting marks the invitation non-pending on the
+    // server, which would otherwise push `unavailable` over the live query and flash an error.
+    acceptingRef.current = true;
+    setFrozenPreview((prev) => livePreview ?? prev);
+    setAcceptPhase('accepting');
+    setLoadError(null);
     setStatus('loading');
     setFailedAction(null);
     try {
@@ -193,6 +220,7 @@ export function AcceptInvitationComponent() {
       if (!mountedRef.current) return;
 
       if (result.data) {
+        setAcceptPhase('accepted');
         setOrganizationName(invitation.organizationName || 'Unknown organization');
         setStatus('success');
         clearTimeout(redirectTimerRef.current);
@@ -200,6 +228,7 @@ export function AcceptInvitationComponent() {
           openAcceptedWorkspace(invitation.organizationSlug);
         }, 1500);
       } else if (result.error) {
+        setAcceptPhase('failed');
         console.error('accept invitation error', result.error);
         if (isRecipientMismatchError(result.error)) {
           setStatus('account_mismatch');
@@ -213,13 +242,21 @@ export function AcceptInvitationComponent() {
             billingKey ? t(billingKey) : result.error.message || t('invite.error.unknown')
           );
         }
+      } else {
+        setAcceptPhase('failed');
+        setStatus('error');
+        setFailedAction('accept');
+        setErrorMessage(t('invite.error.unknown'));
       }
     } catch (error) {
       if (!mountedRef.current) return;
+      setAcceptPhase('failed');
       console.error('accept invitation exception', error);
       setStatus('error');
       setFailedAction('accept');
       setErrorMessage(t(invitationLoadError(error)));
+    } finally {
+      acceptingRef.current = false;
     }
   };
 
@@ -246,54 +283,57 @@ export function AcceptInvitationComponent() {
     }
   };
 
-  const loadErrorKey = !invitationsAvailable
-    ? 'invite.error.unknown'
-    : sessionError
-      ? isRequestUnavailable(sessionError)
-        ? 'invite.error.network'
-        : 'invite.error.unknown'
-      : previewError
-        ? invitationLoadError(previewError)
-        : loadError;
-  if (loadErrorKey) {
-    return (
-      <AcceptInvitationPage
-        state="error"
-        errorMessage={t(loadErrorKey)}
-        onRetry={
-          !invitationsAvailable || loadErrorKey === 'invite.error.notFound'
-            ? undefined
-            : sessionError
-              ? () => {
-                  void refetchSession();
-                }
-              : previewError
-                ? retryPreview
-                : () => setLoadAttempt((attempt) => attempt + 1)
-        }
-        onBackHome={() => {
-          void navigate({ to: '/' });
-        }}
-      />
-    );
+  if (!previewLocked) {
+    const loadErrorKey = !invitationsAvailable
+      ? 'invite.error.unknown'
+      : sessionError
+        ? isRequestUnavailable(sessionError)
+          ? 'invite.error.network'
+          : 'invite.error.unknown'
+        : previewError
+          ? invitationLoadError(previewError)
+          : loadError;
+    if (loadErrorKey) {
+      return (
+        <AcceptInvitationPage
+          state="error"
+          errorMessage={t(loadErrorKey)}
+          onRetry={
+            !invitationsAvailable || loadErrorKey === 'invite.error.notFound'
+              ? undefined
+              : sessionError
+                ? () => {
+                    void refetchSession();
+                  }
+                : previewError
+                  ? retryPreview
+                  : () => setLoadAttempt((attempt) => attempt + 1)
+          }
+          onBackHome={() => {
+            void navigate({ to: '/' });
+          }}
+        />
+      );
+    }
+
+    if (isPending || isRetrying || preview === undefined) {
+      return <AcceptInvitationPage state="loading" />;
+    }
   }
 
-  if (isPending || isRetrying || preview === undefined) {
-    return <AcceptInvitationPage state="loading" />;
-  }
+  const availablePreview = preview?.status === 'available' ? preview : null;
 
   return (
     <AcceptInvitationPage
       state={status}
       invitationOrganizationName={
-        invitation?.organizationName ||
-        (preview.status === 'available' ? preview.organizationName : null)
+        invitation?.organizationName || availablePreview?.organizationName || null
       }
       organizationName={organizationName}
-      inviterName={preview.status === 'available' ? preview.inviterName : null}
+      inviterName={availablePreview?.inviterName ?? null}
       inviterEmail={invitation?.inviterEmail}
-      recipientEmailMasked={preview.status === 'available' ? preview.recipientEmailMasked : null}
-      invitationRole={preview.status === 'available' ? preview.role : null}
+      recipientEmailMasked={availablePreview?.recipientEmailMasked ?? null}
+      invitationRole={availablePreview?.role ?? null}
       currentUserEmail={session?.user?.email}
       errorMessage={errorMessage}
       onContinue={continueToLogin}

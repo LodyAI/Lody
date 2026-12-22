@@ -4,10 +4,37 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  invitationId: 'inv-1',
   navigate: vi.fn(),
   getInvitation: vi.fn(),
   acceptInvitation: vi.fn(),
   signOut: vi.fn(),
+  previewArgs: [] as unknown[],
+  preview: {
+    status: 'available' as const,
+    organizationName: 'Acme',
+    inviterName: 'Alex',
+    recipientEmailMasked: 'a***@example.test',
+    role: 'member',
+    recipientMatchesSession: true,
+  } as
+    | {
+        status: 'available';
+        organizationName: string;
+        inviterName: string | null;
+        recipientEmailMasked: string;
+        role: string;
+        recipientMatchesSession: boolean | null;
+      }
+    | { status: 'unavailable' }
+    | undefined,
+  session: {
+    data: { user: { id: 'u1', email: 'alex@example.test' } },
+    isPending: false,
+    isRetrying: false,
+    error: null as Error | null,
+    refetch: vi.fn(),
+  },
 }));
 
 vi.mock('react-i18next', () => ({
@@ -18,26 +45,11 @@ vi.mock('react-i18next', () => ({
 vi.mock('@tanstack/react-router', () => ({
   createFileRoute: () => (options: unknown) => ({
     ...(options as object),
-    useParams: () => ({ invitationId: 'inv-1' }),
+    useParams: () => ({ invitationId: mocks.invitationId }),
   }),
   useNavigate: () => mocks.navigate,
 }));
 
-const stablePreview = {
-  status: 'available' as const,
-  organizationName: 'Acme',
-  inviterName: 'Alex',
-  recipientEmailMasked: 'a***@example.test',
-  role: 'member',
-  recipientMatchesSession: true,
-};
-const stableSession = {
-  data: { user: { id: 'u1', email: 'alex@example.test' } },
-  isPending: false,
-  isRetrying: false,
-  error: null,
-  refetch: vi.fn(),
-};
 const stableAuthClient = {
   organization: {
     getInvitation: mocks.getInvitation,
@@ -47,15 +59,18 @@ const stableAuthClient = {
 
 vi.mock('@lody/platform/react', () => ({
   usePlatformCapability: () => true,
-  useCloudQueryState: () => ({
-    data: stablePreview,
-    error: null,
-    retry: vi.fn(),
-  }),
+  useCloudQueryState: (_operation: unknown, args: unknown) => {
+    mocks.previewArgs.push(args);
+    return {
+      data: args === 'skip' ? undefined : mocks.preview,
+      error: null,
+      retry: vi.fn(),
+    };
+  },
 }));
 
 vi.mock('@/hooks/useStableSession', () => ({
-  useStableSession: () => stableSession,
+  useStableSession: () => mocks.session,
 }));
 
 vi.mock('../src/providers/convex-provider', () => ({
@@ -72,6 +87,23 @@ describe('AcceptInvitationComponent', () => {
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     vi.useFakeTimers();
+    mocks.invitationId = 'inv-1';
+    mocks.previewArgs = [];
+    mocks.preview = {
+      status: 'available',
+      organizationName: 'Acme',
+      inviterName: 'Alex',
+      recipientEmailMasked: 'a***@example.test',
+      role: 'member',
+      recipientMatchesSession: true,
+    };
+    mocks.session = {
+      data: { user: { id: 'u1', email: 'alex@example.test' } },
+      isPending: false,
+      isRetrying: false,
+      error: null,
+      refetch: vi.fn(),
+    };
     mocks.navigate.mockReset();
     mocks.getInvitation.mockReset();
     mocks.acceptInvitation.mockReset();
@@ -142,5 +174,101 @@ describe('AcceptInvitationComponent', () => {
       vi.advanceTimersByTime(2000);
     });
     expect(mocks.navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not flash Invitation unavailable when live preview flips to unavailable while acceptInvitation is in flight', async () => {
+    let resolveAccept!: (value: { data: { id: string }; error: null }) => void;
+    mocks.acceptInvitation.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveAccept = resolve;
+        })
+    );
+
+    await act(async () => root.render(<AcceptInvitationComponent />));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const acceptBtn = buttonByText('Accept invitation');
+    expect(acceptBtn).toBeDefined();
+    await act(async () => acceptBtn!.click());
+
+    // Live preview query is skipped once acceptance starts; even if a reactive push
+    // delivers `unavailable` before the HTTP response returns, no error may flash.
+    expect(mocks.previewArgs.at(-1)).toBe('skip');
+    mocks.preview = { status: 'unavailable' };
+    await act(async () => root.render(<AcceptInvitationComponent />));
+    expect(container.textContent).toContain('Processing invitation');
+    expect(container.textContent).not.toContain('Invitation unavailable');
+
+    await act(async () => {
+      resolveAccept({ data: { id: 'inv-1' }, error: null });
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain("You're in");
+    expect(container.textContent).not.toContain('Invitation unavailable');
+    expect(buttonByText('Open workspace')).toBeDefined();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+    });
+    expect(mocks.navigate).toHaveBeenCalledWith({
+      to: '/$workspaceName/chat',
+      params: { workspaceName: 'acme' },
+    });
+  });
+
+  it('stays in success state when preview flips unavailable and session refetches before redirect', async () => {
+    mocks.acceptInvitation.mockResolvedValueOnce({ data: { id: 'inv-1' }, error: null });
+    mocks.getInvitation
+      .mockResolvedValueOnce({
+        data: {
+          id: 'inv-1',
+          organizationId: 'org-1',
+          organizationName: 'Acme',
+          organizationSlug: 'acme',
+          inviterEmail: 'owner@example.test',
+          email: 'alex@example.test',
+          role: 'member',
+          status: 'pending',
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+        error: null,
+      })
+      .mockResolvedValue({
+        data: null,
+        error: { status: 404, code: 'INVITATION_NOT_FOUND', message: 'Invitation not found' },
+      });
+
+    await act(async () => root.render(<AcceptInvitationComponent />));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocks.getInvitation).toHaveBeenCalledTimes(1);
+
+    await act(async () => buttonByText('Accept invitation')!.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("You're in");
+
+    // Simulate post-mutation Convex preview push + Electron session refetch during the 1500ms window.
+    mocks.preview = { status: 'unavailable' };
+    mocks.session = { ...mocks.session, isPending: true };
+    await act(async () => root.render(<AcceptInvitationComponent />));
+    expect(container.textContent).toContain("You're in");
+    expect(container.textContent).not.toContain('Invitation unavailable');
+    expect(container.textContent).not.toContain('Processing invitation');
+
+    mocks.session = { ...mocks.session, isPending: false };
+    await act(async () => root.render(<AcceptInvitationComponent />));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocks.getInvitation).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("You're in");
+    expect(container.textContent).not.toContain('Invitation unavailable');
   });
 });
