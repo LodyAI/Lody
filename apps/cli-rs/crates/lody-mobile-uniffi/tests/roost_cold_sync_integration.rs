@@ -40,7 +40,7 @@ use lody_ports::{
     MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
     SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
+use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
 use loro_repo_client::loro_repo_types::{
     ClientRequest, DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoomKey,
     RoostBatchWrite, RoostQuery, WirePatch, WirePatternSeg, WireValue,
@@ -2101,6 +2101,27 @@ fn warm_session_retry_pending_input_pulls_fresh_meta_for_roost_retirement_and_ar
                 "warm Roost retryPendingInput for {tid} must pull fresh :meta and return Settled"
             );
         }
+
+        // A live capability pull can reveal a session tombstone after a warm local read.
+        ns_a.meta()
+            .batch(vec![mark_doc_deleted(session_doc_id(&sid_retire))], None)
+            .await
+            .expect("delete on A");
+        ns_a.sync_rooms(vec![RoomKey::meta()], Some("default"), false)
+            .await
+            .expect("push deletion");
+        let deleted = rt_b
+            .runtime_call(
+                Some(&ws),
+                "controlTurn",
+                json!({
+                    "sessionId": sid_retire.0, "machineId": "m-warm", "action": "steer",
+                    "turnId": "asst-old", "messageId": "q-stale",
+                }),
+            )
+            .await
+            .expect_err("cannot steer a session deleted by the peer");
+        assert_eq!(deleted.kind, PortErrorKind::NotFound);
 
         // 2. Warm Roost session on Engine B MUST reload `:meta` after pull and reject archived session.
         let arch_err = rt_b

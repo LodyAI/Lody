@@ -267,7 +267,7 @@ impl RemoteMachineRpcPort for ScriptedRpcPort {
             }
             "session/cancel" => {
                 let ok = *self.cancel_success.lock().expect("lock");
-                json!({ "success": ok, "sessionId": params["sessionId"] })
+                json!({ "type":"session/cancel_response", "success": ok, "sessionId": params["sessionId"] })
             }
             "session/steer" => self.steer_reply.lock().expect("lock").clone()?,
             _ => json!({ "ok": true }),
@@ -1325,6 +1325,7 @@ async fn roost_steer_step_a_b_c_d_ownership_and_zero_client_state_patches() {
     // 2c. Step B Confirmed -> Step C deletes `mq` -> Step D `recoveryOwned: true` (`no-active-turn`):
     // strictly NO `e2eeIntent` in `session/steer` RPC, ZERO client Roost `state:` patches!
     rpc.set_steer_reply(Ok(json!({
+        "type":"session/steer_response", "sessionId":sid.0, "userTurnId":"q-recovery",
         "applied": false,
         "recoveryOwned": true,
         "disposition": "no-active-turn",
@@ -1366,7 +1367,10 @@ async fn roost_steer_step_a_b_c_d_ownership_and_zero_client_state_patches() {
     );
 
     // 2d. Step D `applied: true` -> `Applied`, 0 client `state:` patches.
-    rpc.set_steer_reply(Ok(json!({ "applied": true, "disposition": "applied" })));
+    rpc.set_steer_reply(Ok(json!({
+        "type":"session/steer_response", "sessionId":sid.0, "userTurnId":"q-applied",
+        "applied": true, "disposition": "applied"
+    })));
     let res_app = control_turn_res(
         &rt,
         &ws,
@@ -1446,6 +1450,27 @@ async fn roost_steer_step_a_b_c_d_ownership_and_zero_client_state_patches() {
     assert!(
         rpc.take_calls().is_empty(),
         "replayed CreateOnce must NEVER re-fire session/steer RPC"
+    );
+
+    // A reply for another queued input cannot settle this one.
+    rpc.set_steer_reply(Ok(json!({
+        "type":"session/steer_response", "sessionId":sid.0,
+        "userTurnId":"q-applied", "applied":true, "disposition":"applied",
+    })));
+    let mismatched = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId":sid.0, "machineId":"m-1", "action":"steer",
+            "turnId":"asst-live", "messageId":"q-step-a",
+        }),
+    )
+    .await;
+    assert_eq!(
+        mismatched,
+        ControlTurnResult::NotApplied {
+            reason: Some("steer_outcome_unknown".into()),
+        }
     );
 
     // Verify ZERO client `state:*` patches exist anywhere in Roost!

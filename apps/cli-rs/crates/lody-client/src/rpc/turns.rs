@@ -2333,11 +2333,24 @@ pub(super) async fn handle_control_turn(
     if is_roost {
         let prev_machine_id = trimmed_str(meta_fields.get("machineId"));
         assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
-        if let Ok((_, refreshed)) = load_session_meta_fields_cas(runtime, &ws, &sid).await {
-            meta_fields = refreshed;
-            if trimmed_str(meta_fields.get("machineId")) != prev_machine_id {
-                assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+        // The capability check pulls metadata. A tombstone or failed scan invalidates
+        // the cached target before we prepare a replacement or contact the machine.
+        let (_, refreshed) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+        meta_fields = refreshed;
+        let owner = trimmed_str(meta_fields.get("machineId"));
+        if owner != prev_machine_id {
+            assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+            let (_, verified) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+            if trimmed_str(verified.get("machineId")) != owner {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "session_owner_changed",
+                ));
             }
+            meta_fields = verified;
+        }
+        if !is_roost_session(&meta_fields) {
+            return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
         }
     } else if is_encrypted_workspace(runtime, &ws) {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;

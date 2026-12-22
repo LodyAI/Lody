@@ -268,11 +268,11 @@ impl RemoteMachineRpcPort for RecordingRpcPort {
         self.calls.lock().expect("lock").push(RecordedRpcCall {
             method: method.to_string(),
             machine_id: machine_id.0.clone(),
-            params,
+            params: params.clone(),
         });
         match method {
             "session/cancel" => Ok(RemoteFeatureRpcReply {
-                result: json!({ "success": *self.dispatch_accepted.lock().expect("lock") }),
+                result: json!({ "type":"session/cancel_response", "sessionId": params["sessionId"], "success": *self.dispatch_accepted.lock().expect("lock") }),
                 responder_device_id: "dev-machine".to_string(),
             }),
             "session/dispatch-turn" => Ok(RemoteFeatureRpcReply {
@@ -1678,7 +1678,7 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
     // 1a. REQ-WRITE-05 Step C removes mq BEFORE session/steer RPC once the Roost primary is
     // confirmed (preventing editable duplicates), and NEVER writes client Roost `state:` patches.
     rpc.set_steer_reply(Ok(
-        json!({ "applied": false, "recoveryOwned": false, "disposition": "busy" }),
+        json!({ "type":"session/steer_response", "sessionId":sid.0, "userTurnId":"q-steer-1", "applied": false, "recoveryOwned": false, "disposition": "busy" }),
     ));
     let busy_res: ControlTurnResult = serde_json::from_value(
         runtime

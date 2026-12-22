@@ -1102,7 +1102,9 @@ pub(super) async fn steer_roost_interrupt(
     );
     match tokio::time::timeout(std::time::Duration::from_secs(5), cancel).await {
         Ok(Ok(reply))
-            if reply["success"] == true && reply.get("sessionId").is_none_or(|v| v == &sid.0) =>
+            if reply["type"] == "session/cancel_response"
+                && reply["sessionId"] == sid.0
+                && reply["success"] == true =>
         {
             Ok(ControlTurnResult::Applied)
         }
@@ -1619,8 +1621,17 @@ pub(super) async fn steer_roost_queued_input(
 
     let result = match rpc_res {
         Ok(reply) => {
-            let applied = reply.get("applied").and_then(Value::as_bool) == Some(true)
-                || reply.get("accepted").and_then(Value::as_bool) == Some(true);
+            let applied = reply["applied"] == true;
+            if reply["type"] != "session/steer_response"
+                || reply["sessionId"] != sid.0
+                || reply["userTurnId"] != identity.turn_id
+                || !reply["applied"].is_boolean()
+                || applied != (reply["disposition"] == "applied")
+            {
+                mark_steer_unknown(session_coord, sid, &identity.turn_id, expected_turn_id);
+                drop(session_coord.refresh_session(sid, false, true).await);
+                return Ok(not_applied("steer_outcome_unknown"));
+            }
             if applied {
                 session_coord.set_steer_receipt(
                     sid,
