@@ -1,0 +1,83 @@
+---
+title: "Soporte de funciones ACP"
+description: "Compara de forma interactiva las capacidades estándar de ACP y las extensiones de Lody en los proveedores integrados, junto con detalles del protocolo para autores de adaptadores."
+---
+
+# Soporte de funciones ACP
+
+Lody es un cliente del [Agent Client Protocol (ACP)](https://agentclientprotocol.com/). Al iniciar una sesión, Lody lanza el adaptador ACP del proveedor, negocia sus capacidades durante `initialize` y adapta la interfaz de conversación exactamente a lo que admite ese entorno.
+
+Todos los proveedores integrados comparten la misma **base ACP**: prompts de texto, actualizaciones en streaming, llamadas a herramientas, solicitudes interactivas de permisos, cancelación y los callbacks de sistema de archivos y terminal de Lody. Las funciones opcionales de ACP y las extensiones de Lody varían según el proveedor.
+
+## Comparación interactiva de capacidades
+
+Selecciona cualquier combinación de proveedores abajo y filtra entre funciones estándar **ACP** y **Extensiones de Lody** (`_meta.lody`):
+
+<AcpSupportMatrixPreview locale="es" />
+
+### Los 11 proveedores integrados y repositorios de adaptadores
+
+- **En la matriz anterior (10 proveedores):**
+  - Adaptadores y proxies de compatibilidad mantenidos por Lody: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh) y [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code) (envuelve la CLI local `mcode`).
+  - Servidores ACP externos lanzados por Lody: [Bub](https://github.com/bubbuild/bub) y [Dimcode](https://github.com/arcships/dimcode).
+- **Proveedor integrado adicional (1 proveedor):**
+  - **Antigravity:** entorno gestionado por Lody cuyas capacidades (incluida entrada de imágenes, contexto y cuotas de suscripción) se negocian dinámicamente en `initialize`.
+
+Para una comparativa independiente y versionada de implementaciones estándar de ACP en el ecosistema, consulta [ACP Wall](https://github.com/wibus-wee/acp-wall).
+
+## Notas sobre capacidades
+
+- **Tareas en segundo plano vs. tareas programadas:** **Claude Code, Codex, Kimi Code y DeepSeek Harness** declaran **tareas en segundo plano**; **Grok** declara **tareas programadas**. Ningún proveedor integrado declara ambas. Consulta [Capacidades avanzadas de sesión](/es/docs/claude-codex-capabilities#tareas-en-segundo-plano-y-sugerencias-de-seguimiento).
+- **Controles de subagentes (`◐`):** **Claude Code** y **Codex** solo informan eventos del ciclo de vida de subagentes, sin consultas de listado, cancelación ni salida. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Dimcode** y **MiniMax Code** exponen controles completos de subagentes.
+- **Títulos de sesión en Kimi Code:** se anuncian solo cuando el motor Kimi instalado admite generación nativa de títulos; en caso contrario, Lody genera el título por sí mismo.
+- **Entrada de imágenes en DeepSeek Harness (`◐`):** depende del modelo; se habilita automáticamente solo cuando el modelo seleccionado declara soporte de entrada de imágenes.
+- **Transportes MCP:** MCP por `stdio` forma parte de la base ACP estándar en todos los proveedores excepto **Dimcode**, que anuncia Streamable HTTP y SSE mientras informa que MCP por `stdio` no es compatible. Para servidores personalizados configurados en Lody, consulta [Servidores MCP](/es/docs/mcp).
+- **Proxy vs. servidores externos:** en **Devin**, **Grok** y **MiniMax Code**, las capacidades estándar de ACP reflejan sus entornos originales mientras que las filas de extensiones de Lody reflejan lo que añade el proxy de compatibilidad de Lody. **Bub** y **Dimcode** implementan directamente las extensiones de Lody que declaran.
+
+Dado que Lody lee la respuesta de capacidades negociadas al iniciar cada sesión, actualizar el entorno de un proveedor puede desbloquear nuevas funciones en la interfaz de inmediato sin esperar una actualización de la documentación.
+
+## Detalles del protocolo para autores de adaptadores
+
+<Accordions>
+  <Accordion title="Cómo funciona la negociación _meta.lody (acp-extension-core)">
+
+El contrato de extensiones independiente del proveedor de Lody se publica en [`acp-extension-core`](https://github.com/LodyAI/acp-extension-core) sobre ACP v1. Cada función está versionada y se anuncia por separado bajo `_meta.lody`:
+
+- El **agente** declara las funciones admitidas en `InitializeResponse.agentCapabilities._meta.lody`.
+- El **cliente** declara las funciones admitidas en `InitializeRequest.clientCapabilities._meta.lody`.
+- Una clave ausente significa no compatible; anunciar una extensión nunca implica otra.
+
+Cualquier agente ACP personalizado o del Registry puede implementar exactamente estas claves para desbloquear los mismos controles nativos de la interfaz de Lody. Consulta el [catálogo de capacidades de `acp-extension-core`](https://github.com/LodyAI/acp-extension-core#capability-catalog) para ver los esquemas JSON-RPC exactos.
+
+  </Accordion>
+  <Accordion title="Métodos de extensión de Lody y claves de notificación">
+
+| Función de extensión | Método en protocolo / clave de metadatos |
+| --- | --- |
+| **Eventos de subagentes** | Transmite instantáneas, progreso y salida de agentes hijos en `_lody/subagents/event` |
+| **Título de sesión** | `session_info_update` estándar etiquetado con `_meta.lody.titleSource` |
+| **Uso** | Totales de contexto y tokens por modelo en `usage_update` estándar |
+| **Límites de tasa** | Instantáneas de cuota en `_lody/rate_limits/update` y consulta opcional `_lody/rate_limits/get` |
+| **Bifurcar en un turno** | `session/fork` indicando un turno completado anterior desde el cual ramificar |
+| **Redirección (Steering)** | Indicaciones a mitad de turno inyectadas mediante `_lody/session/steer` o `_meta.lody.steer` |
+| **Tareas** | Metadatos de tareas en segundo plano o programadas transportados en el ciclo de vida de llamadas a herramientas mediante `_meta.lody.task` |
+| **Subagentes** | Ciclo de vida de subagentes más RPCs opcionales de listar, cancelar y consultar salida |
+| **Objetivo (Goal)** | Estado de objetivo duradero entre turnos con acciones de definir, pausar, reanudar y limpiar |
+| **Compactación** | Progreso de compactación de contexto y reintentos informado en el ciclo de vida de herramientas mediante `_meta.lody.activity` |
+
+  </Accordion>
+</Accordions>
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/ai-providers" title="Proveedores de IA">
+    Configura proveedores integrados, entornos gestionados, preajustes y comandos ACP personalizados.
+  </Card>
+  <Card href="/es/docs/claude-codex-capabilities" title="Capacidades avanzadas de sesión">
+    Aprende cómo funcionan en la práctica Steer, AskUserQuestion, modo Fast/Ultrafast, Goals y los paneles de tareas.
+  </Card>
+  <Card href="/es/docs/from-codex-claude-code" title="Si vienes de Codex o Claude Code">
+    Trae a Lody tus suscripciones e historial actuales de Claude Code o Codex.
+  </Card>
+</Cards>

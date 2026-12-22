@@ -1,0 +1,120 @@
+---
+title: MCP サーバー
+description: 15 種類の公式ワンクリック MCP 連携またはカスタム stdio / Streamable HTTP サーバーを接続し、ローカルまたはリモートで OAuth 認証を行い、ターンごとに MCP ツールを切り替えます。
+---
+
+# MCP サーバー
+
+**Settings → MCP** でワークスペースの Model Context Protocol (MCP) サーバーを管理できます。一度サーバーを追加すれば定義はワークスペース全体で共有され、認証トークンや OAuth セッションは各マシンのローカルに厳密に保持されます。
+
+## 公式ワンクリック連携（15 種類）
+
+<SettingsSpotlightPreview locale="ja" target="mcp" />
+
+**Settings → MCP → Add server → Integrations** を開く（または `lody mcp catalog` と `lody mcp add --official <id>` を実行する）と、エンドポイントと説明が事前入力された 15 種類の厳選 MCP サーバーをすぐに追加できます。
+
+| 連携先 | CLI ID | カテゴリ | トランスポート | 認証 |
+| --- | --- | --- | --- | --- |
+| **Context7** | `context7` | Documentation | Streamable HTTP | なし |
+| **DeepWiki** | `deepwiki` | Documentation | Streamable HTTP | なし |
+| **Microsoft Learn** | `microsoft-learn` | Documentation | Streamable HTTP | なし |
+| **Cloudflare Docs** | `cloudflare-docs` | Documentation | Streamable HTTP | なし |
+| **Exa** | `exa` | Search | Streamable HTTP | なし |
+| **Linear** | `linear` | Productivity | Streamable HTTP | ローカル OAuth |
+| **Notion** | `notion` | Productivity | Streamable HTTP | ローカル OAuth |
+| **Sentry** | `sentry` | Development | Streamable HTTP | ローカル OAuth |
+| **Supabase** | `supabase` | Development | Streamable HTTP | ローカル OAuth |
+| **GitHub** | `github` | Development | Streamable HTTP | トークン（`GITHUB_PERSONAL_ACCESS_TOKEN`） |
+| **Stripe** | `stripe` | Development | Streamable HTTP | ローカル OAuth |
+| **PostHog** | `posthog` | Development | Streamable HTTP | ローカル OAuth |
+| **Playwright** | `playwright` | Browser | `stdio`（`npx -y @playwright/mcp@latest`） | なし |
+| **Chrome DevTools** | `chrome-devtools` | Browser | `stdio`（`npx -y chrome-devtools-mcp@latest`） | なし |
+| **Figma** | `figma-desktop` | Design | Streamable HTTP（`http://127.0.0.1:3845/mcp`、ローカルデスクトップアプリ） | なし |
+
+公式連携を追加すると通常のワークスペース MCP エントリとして登録されるため、名前の変更、新規セッションでの既定有効化、準備完了マシンの確認をすべて **Settings → MCP** の統合リストから行えます。
+
+## カスタム MCP サーバー（`stdio` と Streamable HTTP）
+
+**Settings → MCP → Add server → Custom** に切り替える（または `lody mcp add` を実行する）と、独自の MCP サーバーを接続できます。
+
+- **`stdio`：** セッション実行マシン上でローカルの実行ファイルと引数リストを起動します（`--command`、繰り返し指定可能な `--arg`、`--env KEY=VALUE`、`--env-passthrough KEY`）。
+- **Streamable HTTP（`http`）：** リモートまたはループバックの MCP エンドポイント URL に接続します（`--url`、任意の `--bearer-token` や繰り返し指定可能な `--header Name:value`、またはローカル OAuth）。
+
+<Callout type="warn" title="対応は Streamable HTTP と stdio のみ — レガシー SSE は非対応">
+Lody のカスタム MCP サーバーは **`stdio`** と **Streamable HTTP (`http`)** のみをサポートします。旧式の HTTP+SSE トランスポートは意図的に除外されています。
+</Callout>
+
+## ワークスペース定義とマシンシークレットの境界
+
+チームで安全に MCP サーバー定義を共有できるよう、Lody は共有設定と個人認証情報を分離しています。
+
+- **ワークスペースで共有される情報：** サーバー名、説明、トランスポート（`stdio` / `http`）、エンドポイント URL または起動コマンド・引数、および非シークレットのヘッダーや `${VAR}` プレースホルダー。
+- **各マシンに非公開で保存される情報：** OAuth トークンとパーソナルアクセストークンは、そのマシンのローカル OS 認証情報ストアにのみ保存されます（ワークスペースや他デバイスへ同期されません）。
+- **安全な共有参照：** HTTP Bearer トークンで `${GITHUB_PERSONAL_ACCESS_TOKEN}` のようにホスト環境変数 `${VAR}` を参照したり、`stdio` コマンドで `envPassthrough` を使ったりすることで、各メンバーが自分のマシンの認証情報を使えます。
+- **マシン別ステータス：** **Settings → MCP** の各行には、選択中マシンの認証情報を含まない準備状況サマリー（検出ツール数、またはサインイン / トークン要設定）と、準備完了済みの所有マシンが表示されます。
+
+## ローカル OAuth とリモートサーバーでのサインイン
+
+OAuth およびトークン認証が必要なサーバーは、実際にそれを実行する各マシンで認可を行う必要があります。
+
+<Tabs items={['デスクトップアプリ', 'リモートサーバー / 別ブラウザー']}>
+<Tab value="デスクトップアプリ">
+
+1. **Settings → MCP** を開いてマシンを選択し、サーバー行の **Sign in**（または **Add token**）をクリックします。
+2. ブラウザーで OAuth を完了すると、Lody がローカルコールバックを自動受信し、検出されたツール数がその行に反映されます。
+
+</Tab>
+<Tab value="リモートサーバー / 別ブラウザー">
+
+ヘッドレスサーバーを認証する場合や、サインインに使うブラウザーが別コンピューターにある場合は次の手順を使用します。
+
+- **アプリ内から：** サインインダイアログの **Browser on another computer?** をクリックして認可リンクをコピーし、ブラウザーで開きます。リダイレクト先の `http://127.0.0.1/...` ページが別 PC 上で開けなくても問題ありません。ブラウザーのアドレスバーからその完全なコールバック URL をコピーし、Lody へ貼り付けてください。
+- **SSH / CLI から：** `lody mcp auth login <server>` を実行し、表示された URL を任意のブラウザーで開いて、最終的な `http://127.0.0.1/...` コールバック URL をターミナルへ貼り付けます。トークン認証のサーバー（GitHub など）では、`lody mcp auth token <server>` を使うと引数に残さず stdin から安全にトークンを保存できます。
+
+</Tab>
+</Tabs>
+
+## デフォルト選択とターンごとの切り替え
+
+### デフォルト優先順位：`project > machine > workspace`
+
+新しいセッションでどの MCP サーバーを最初から有効にするかは、より具体的なレイヤーが優先される 3 階層で決定されます。
+
+1. **プロジェクトデフォルト**（最優先）：特定のリポジトリやローカルプロジェクトごとの上書き設定。
+2. **マシンデフォルト**：特定のマシン単位の上書き設定。
+3. **ワークスペースデフォルト**：各ワークスペース MCP サーバーの基本設定 `enabledByDefault`。
+
+### ターンごとに MCP サーバーを切り替える
+
+ワークスペースの既定値を変えずに、アクティブな会話内だけで MCP サーバーを有効 / 無効にできます。
+
+- **デスクトップ：** コンポーザーで `/` を入力して **MCP** を選び、使いたいサーバーをトグルして **`⌘Enter`**（Windows / Linux は `Ctrl+Enter`）で確定します。
+- **モバイル：** コンポーザー横の **`+`** をタップして **MCP** を選択します。
+
+## CLI から MCP を管理する
+
+ヘッドレスホストでの公式カタログ確認、サーバーの追加・更新、認証管理には `lody mcp` を使用します。全コマンドリファレンスは [CLI：エージェント・MCP・Today・オートメーション](/ja/docs/cli-automation#lody-mcp)を参照してください。
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth status
+```
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/cli-automation" title="CLI：エージェント・MCP・Today・オートメーション">
+    `lody mcp`、`lody mcp auth` および関連オートメーションコマンドの全オプションを確認します。
+  </Card>
+  <Card href="/ja/docs/slash-commands" title="スラッシュコマンドハブ">
+    任意のセッション中に `/` から MCP サーバー、モデル、ロールをインラインで切り替えます。
+  </Card>
+  <Card href="/ja/docs/session-orchestration" title="エージェントによるセッション制御">
+    Lody 組み込みの MCP ツールでエージェントが他セッションを連携制御する仕組みを学びます。
+  </Card>
+  <Card href="/ja/docs/ai-providers" title="AI Providers">
+    プロバイダーランタイムとマシン単位の構成を確認します。
+  </Card>
+</Cards>

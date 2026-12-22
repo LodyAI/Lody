@@ -7,6 +7,7 @@
     "generate": "fumadocs-mdx && node scripts/generate-sitemap.mjs && node scripts/generate-docs-search.mjs && node scripts/generate-llms.mjs && node scripts/generate-rss.mjs && node scripts/generate-blog-reading-time.mjs && node scripts/generate-docs-faq.mjs && node scripts/generate-views-i18n.mjs",
     "generate:routes": "tsr generate",
     "generate:landing-agents": "node scripts/generate-landing-agents.mjs",
+    "generate:docs-providers": "node scripts/generate-docs-providers.mjs",
     "postinstall": "node scripts/postinstall.mjs",
     "predev": "corepack pnpm run generate",
     "dev": "vite dev --host 127.0.0.1 --port 3002",
@@ -15,7 +16,7 @@
     "preview:static": "node scripts/serve-static.mjs",
     "pretypecheck": "node scripts/prepare-typecheck.mjs",
     "typecheck": "tsgo --noEmit",
-    "test": "node --test scripts/app-boundary.test.mjs scripts/postinstall.test.mjs scripts/site-paths.test.mjs scripts/static-host.test.mjs scripts/finalize-404-html.test.mjs scripts/finalize-prerender-html.test.mjs scripts/llms-answers.test.mjs && node --experimental-strip-types --test lib/metadata.test.ts lib/site-analytics.test.ts lib/not-found-seo.test.ts lib/docs-faq.test.ts lib/after-first-paint.test.ts lib/module-preload.test.ts lib/nightly-downloads.test.ts lib/public-promo.test.ts",
+    "test": "node --test scripts/app-boundary.test.mjs scripts/postinstall.test.mjs scripts/site-paths.test.mjs scripts/static-host.test.mjs scripts/finalize-404-html.test.mjs scripts/finalize-prerender-html.test.mjs scripts/llms-answers.test.mjs && node --experimental-strip-types --test lib/metadata.test.ts lib/site-analytics.test.ts lib/not-found-seo.test.ts lib/docs-faq.test.ts lib/after-first-paint.test.ts lib/module-preload.test.ts lib/nightly-downloads.test.ts lib/public-promo.test.ts lib/remark-cjk-emphasis.test.ts",
     "test:static": "node scripts/verify-static-browser.mjs"
   },
   "dependencies": {

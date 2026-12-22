@@ -1,75 +1,85 @@
 ---
 title: 移动端访问
-description: 安装 Lody 原生移动端应用，接收 Agent 通知、监控进度、审阅 diff 并批准变更。
+description: 安装 Lody 100% 原生 iOS（Swift）与 Android（Kotlin/Compose）应用，在手机与平板上发起对话、审阅 Diff、交互 GenUI、管理 PR 与自动化、编辑每日笔记并配置工作区。
 ---
 
 # 移动端访问
 
-Lody 提供 iOS 与 Android 原生应用，让你随时随地都能继续编码。
+Lody 的 **iOS** 与 **Android** 客户端现已全面升级为 **100% 原生应用**——iOS 基于 Swift（UIKit 与 SwiftUI）打造并适配 iPhone 与 iPad，Android 基于 Kotlin（Jetpack Compose）打造并适配手机与平板。你可以在移动端完成完整研发工作流：发起与引导对话、审阅 Diff、操作原生 GenUI 卡片、处理 PR 与自动化、编辑每日笔记以及管理工作区配置，同时由在线的电脑或远程服务器在后台执行任务。
 
-## 安装应用
+## 安装与平台亮点
 
-### iOS
+<Tabs items={['iOS', 'Android']}>
+<Tab value="iOS">
 
-在 iPhone / iPad 上安装 Lody：
+- **安装方式：** [在 App Store 下载](https://apps.apple.com/cn/app/lody-%E9%9A%8F%E6%97%B6%E9%9A%8F%E5%9C%B0%E8%BF%90%E8%A1%8C-code-agent/id6761373528)（支持 iPhone 与 iPad），或加入 [TestFlight](https://testflight.apple.com/join/unptfXM3) 抢先体验新版本。
+- **实时活动与灵动岛：** 在锁屏和灵动岛实时展示 Agent 运行状态，遇到权限请求时可直接在通知上批复或拒绝，无需反复打开 App。
+- **系统分享扩展与 Universal Links：** 从任意 iOS 应用直接把文本、链接、截图或文件分享进 Lody（离线时也会暂存本地收件箱）；轻点 `https://lody.ai/<工作区>/sessions/<id>` 链接可直达对应会话与标签页。
+- **原生 iOS / iPadOS 体验：** Liquid Glass 液态玻璃导航、iPad 自适应布局、归档列表双指滑动多选、**朗读回复**（**设置 → 偏好设置 → 朗读语言**），以及 **设置 → 偏好设置** 自定义应用图标。
 
-- [在 App Store 下载](https://apps.apple.com/cn/app/lody-%E9%9A%8F%E6%97%B6%E9%9A%8F%E5%9C%B0%E8%BF%90%E8%A1%8C-code-agent/id6761373528)
+</Tab>
+<Tab value="Android">
 
-### Android
+- **安装方式：** [在 Google Play 获取](https://play.google.com/store/apps/details?id=ai.lody.android)、从[下载页面](/zh/download)安装最新签名 APK，或在 [Lody Nightly](/zh/download/nightly) 提前体验新功能。
+- **Android 16 Live Updates 与快捷批复：** 在通知栏实时跟踪 Agent 进度，并直接响应权限审批请求。
+- **系统分享面板与 App Links：** 从其他应用直接将文本、链接或截图分享进 Lody；轻点 `https://lody.ai/<工作区>/sessions/<id>` 会话链接直接由原生 App 打开。
+- **原生 Compose 与平板体验：** 原生液态玻璃菜单与底栏镜头交互、会话内全文搜索、平板自适应弹窗设置与全面屏键盘避让。
 
-从[下载页面](/zh/download)获取最新签名的 APK 安装包。
+</Tab>
+</Tabs>
 
-## 功能
+## 在原生移动端能做什么
 
-### Android Nightly 崩溃报告
+### 发起、引导与管理对话
 
-如果开启了「设置 → 偏好设置 → 分享应用使用数据」，Android Nightly 会在你重新打开
-Lody 并验证同一账号后，自动将完整崩溃报告发送给 Firebase Crashlytics。报告可能包含
-异常信息、文件路径和设备信息。关闭分享会停止提交新报告，SDK 仍可能在本机保存记录。
-如需向支持人员提供单独的脱敏日志，请前往「设置 → 诊断 → 导出诊断文件」。
+- **随时开新会话与远程加目录：** 选择任意在线机器发起对话、调用已保存的 [Agent 角色](/zh/docs/agent-roles)，或直接在新建会话的项目选择器中浏览并添加远程电脑上的本地目录。
+- **会话标签页、Fork 与中途切换 Agent：** 在会话内切换、左滑关闭与恢复**标签页（Tabs）**；点击输入框的 Agent 图标即可在同一台机器上中途切换其他 Provider；支持将任意回复 **Fork** 到新标签页或独立 Git Worktree（不支持原生 Fork 时可**复制上下文为 Markdown**）。
+- **后续提示建议与消息引用：** 一键套用输入框中的灰字后续建议（**Prompt suggestions**），或选中任意 Agent 回复中的文本点击**引用（Quote）**附带你的批注继续追问。
+- **排队消息管理面板：** Agent 仍在运行时可提前把后续指令排入队列，在输入框上方的折叠队列面板中支持**立即介入（Steer / Send now）**、回到主输入框**就地编辑**、调整顺序或删除。
+- **批复权限与回答提问：** 随时通过原生弹窗响应命令审批与 Agent 提问，不让后台任务干等。
 
-### iOS 实时活动
+### 审阅代码、媒体、PR 与自动化
 
-在 iPhone 上，Lody 可以把正在运行的 Agent 状态显示在锁屏和灵动岛中。你不需要重新打开 App，也能跟踪任务进度。
+- **Diff 审阅、行评论与浏览项目文件：** 查看逐轮 [Diff](/zh/docs/diff-viewer) 并添加行评论，或在 **项目 → 文件（Projects → Files）** 中直接浏览目录树和预览源码文本，无需先开会话。
+- **原生 GenUI 交互卡片：** 在对话中直接以原生 iOS / Android 控件交互体验 [GenUI](/zh/docs/genui) 测算器、图表、流程图与操作按钮。
+- **图片叠卡、原生视频播放与对话生成长图：** 左右滑动浏览 Agent 发送的图片叠卡、全屏双指缩放并复制/保存/分享原图；点击本地视频卡片使用系统原生播放器播放；支持大文件分块下载，并可在会话菜单中选择轮次导出**对话分享图片（Share as image）** PNG 卡片。
+- **PR、远程预览与 Automations：** 查看关联的 GitHub / GitLab PR（含 **Merge Queue `Queued`** 状态、合并、Ready for review、评论与解除关联），在 App 内直接打开 Quick Tunnel 远程[实时预览](/zh/docs/preview)，并查看或恢复会话内的[自动交付与 Automation 等待](/zh/docs/automations)。
 
-当 Agent 请求权限时，Lody 也可以发送可直接操作的实时活动提醒，方便你从 iOS 快速处理。
+### 管理 Today、定时任务与工作区设置
 
-### 推送通知
+- **Today 每日笔记与定时任务：** 从首页顶栏打开 [Today 每日笔记](/zh/docs/today)编辑大纲、插入 `@` 提及并一键**转换为任务**；随时查看、新建、暂停或编辑[定时任务](/zh/docs/scheduled-tasks)。
+- **与桌面端对齐的完整设置：** 在手机上即可直接管理**工作区常规与成员**、**机器（Machines）**（在线状态、团队共享开关、实时延迟 **Ping**）、**项目（Projects）**（Worktree 初始化/清理脚本、项目默认 MCP 覆盖、本地历史导入同步）、**Git 集成**（GitHub 与 GitLab）、**AI Providers**（实时额度条、刷新模型、ACP 登录）、**Agent 角色**（多机器目标与模型/推理配置编辑）、**Prompts 快捷提示词**与 **AI 用量**。*（新增或编辑工作区 MCP 服务器定义仍在桌面端、Web 或 CLI 完成；会话内与项目级 MCP 开关可在移动端直接切换。）*
+- **团队视图、离线阅读与无感重连：** 在**我的任务**与**团队任务**之间切换（支持按队友筛选）、批量清理已归档会话；断网时仍可阅读已缓存对话与 Diff，切回前台时自动恢复同步，无需手动点刷新。
 
-在以下情况获得通知：
+## 推送通知
 
-- 任务完成
-- Agent 需要权限批准
-- PR 准备好审查
+前往 **设置 → 偏好设置 → 通知** 开启推送，及时获知任务完成、权限待批复和 PR 就绪状态。完整通知策略见[通知设置](/zh/docs/notification)。
 
-在 设置 > 偏好设置 中启用通知。
+<NotificationPreview locale="zh" variant="mobile" />
 
-### 监控进度
+## 诊断与 Nightly 崩溃上报
 
-实时观看代理工作：
+在 iOS 与 Android 上，随时可前往 **设置 → 诊断** 导出脱敏后的本地诊断日志。
 
-- 实时终端输出
-- 文件更改
-- 会话 diff 和 Review 评论
-- 图片预览，支持长按系统分享和保存
+<Accordions>
+  <Accordion title="Android Nightly 崩溃报告">
+    在 **Android Nightly** 测试版中，若开启了 **设置 → 偏好设置 → 分享应用使用数据**，在你重新打开 Lody 并验证同一账号后，应用会自动向 Firebase Crashlytics 上传崩溃报告（可能包含异常信息、文件路径与设备信息）。关闭该开关即可停止后续上报（SDK 仍可能在本地保留旧记录）。**设置 → 诊断** 中的本地诊断日志导出与此相互独立。
+  </Accordion>
+</Accordions>
 
-### 批量删除已归档的对话
+## 下一步
 
-在对话列表的视图菜单中打开**已归档**。长按一个对话，轻点**选择**，然后点选其他对话或轻点**全选**。全选会跳过折叠起来的对话。iOS 还支持用双指在列表上滑动多选。
-
-轻点**删除**，核对数量后再确认。删除会一并移除所选对话的标签页，且无法撤销。独立打开的子对话需要单独勾选。
-
-### 浏览项目文件
-
-在移动端从 **Projects** 标签打开一个项目，然后切换到 **Files**，即可浏览目录树并预览文本文件。这个流程不需要先创建对话。
-
-当项目所属机器或仓库 provider 可用时，本地项目和 GitHub 仓库都支持项目文件浏览。实时文件编辑目前可在桌面端使用，移动端编辑即将支持。
-
-## 离线支持
-
-Lody 移动端离线支持：
-
-- 查看缓存的对话
-- 审查保存的差异
-
-重新联网后更改自动同步。
+<Cards>
+  <Card href="/zh/docs/notification" title="通知设置">
+    配置桌面端、浏览器与移动端的任务完成和审批提醒。
+  </Card>
+  <Card href="/zh/docs/today" title="Today 每日笔记">
+    在桌面端、网页端和手机上随时记笔记并一键转换为任务。
+  </Card>
+  <Card href="/zh/docs/agent-roles" title="Agent 角色">
+    把常用配置存成一键预设，在手机上开任务无需逐项点选。
+  </Card>
+  <Card href="/zh/docs/machines" title="机器与连接">
+    了解桌面端、远程服务器与团队共享机器如何在后台执行移动端任务。
+  </Card>
+</Cards>

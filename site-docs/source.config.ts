@@ -6,6 +6,7 @@ import {
 } from 'fumadocs-mdx/config';
 import { z } from 'zod';
 import { remarkArticleImages } from './lib/remark-article-images';
+import { remarkCjkEmphasis } from './lib/remark-cjk-emphasis';
 
 const docsSchema = frontmatterSchema.extend({
   title: z.string(),
@@ -237,5 +238,7 @@ export const pagesRu = defineCollections({
 });
 
 export default defineConfig({
-  mdxOptions: { remarkPlugins: (plugins) => [...plugins, remarkArticleImages] },
+  mdxOptions: {
+    remarkPlugins: (plugins) => [...plugins, remarkCjkEmphasis, remarkArticleImages],
+  },
 });

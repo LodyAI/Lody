@@ -2,15 +2,11 @@
   "title": "Core Concepts",
   "pages": [
     "concepts",
+    "machines",
     "session",
-    "session-tabs",
     "local-project",
-    "cloud-machine",
     "github",
     "gitlab",
-    "worktrees",
-    "encrypted-workspaces",
-    "encrypted-workspaces-ledger",
-    "encrypted-workspaces-security-code"
+    "worktrees"
   ]
 }

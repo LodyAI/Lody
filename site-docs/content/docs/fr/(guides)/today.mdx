@@ -1,0 +1,124 @@
+---
+title: Today (Notes quotidiennes)
+description: Capturez vos plans quotidiens, blocs de code, tableaux, images et mentions de sessions en direct dans Today — puis convertissez n'importe quelle puce directement en tâche d'agent.
+---
+
+# Today (Notes quotidiennes)
+
+**Today** est un outil de prise de notes hiérarchiques rapide, synchronisé par CRDT et intégré directement dans Lody. Notez vos idées brutes, préparez vos prompts, suivez vos sessions actives grâce à des indicateurs de statut en direct et transformez n'importe quelle note en véritable tâche d'agent de code en un clic — sans changer d'application.
+
+## Ouvrir, épingler ou détacher Today
+
+| Façon d'ouvrir | Comment | Remarques |
+| --- | --- | --- |
+| **Barre latérale** | Cliquez sur **Today** dans la navigation supérieure | Ouvre le flux vertical des journées (aujourd'hui en haut, jours précédents non vides en dessous). |
+| **Raccourci applicatif** | `Cmd/Ctrl+Maj+D` | Fonctionne sur bureau et web ; personnalisable dans **Paramètres → Préférences → Raccourcis clavier**. |
+| **Raccourci global OS** | `Alt/Option+Maj+N` | Raccourci système sur bureau — affiche ou masque la fenêtre autonome Today même lorsque Lody est en arrière-plan. |
+| **Épingler à la barre latérale** | Cliquez sur le bouton d'épinglage dans la barre d'outils de Today | Ancre Today en colonne redimensionnable entre la barre latérale gauche et la zone principale. Cliquer sur une mention de session l'ouvre à droite pendant que Today reste ouvert. |
+| **Ouvrir dans une nouvelle fenêtre** | Cliquez sur le bouton nouvelle fenêtre à côté de l'épingle (Bureau) | Ouvre une fenêtre légère dédiée à Today par espace de travail ; activez **Garder au premier plan** pour la faire flotter au-dessus des autres applications. |
+| **Today des coéquipiers** | Ouvrez le menu `⋯` en haut → **Voir le Today d'un membre** (ou cliquez sur une puce `@membre`) | Lisez et éditez en collaboration les notes quotidiennes de n'importe quel membre de l'espace de travail avec fusion CRDT. |
+
+## Ergonomie de l'outliner
+
+Today utilise des commandes familières d'outliner pour ne jamais lutter contre la mise en forme :
+
+- **Structure :** `Tab` indente sous l'élément précédent ; `Maj+Tab` désindente ; `Mod+Maj+↑/↓` déplace un nœud avec sa sous-arborescence ; `Maj+Entrée` insère un saut de ligne dans un nœud.
+- **Repli et vue Focus :** `Mod+↑/↓` replie ou déplie un nœud. Cliquez sur n'importe quelle puce (ou sur un en-tête de date, ou appuyez sur `⌥→` / `⌥←`) pour zoomer en **vue Focus**, qui n'affiche que cette sous-arborescence avec un fil d'Ariane cliquable en haut.
+- **Tâches (to-do) :** `Mod+Entrée` fait tourner n'importe quel nœud (ou sélection de blocs) entre **texte brut → à faire → fait → texte brut**. La copie écrit en syntaxe de tâche Markdown (`- [ ]` / `- [x]`), et le collage la réinterprète.
+- **Sélection par bloc :** appuyez sur `Échap` (ou appuyez plusieurs fois sur `Mod+A` pour élargir texte → nœud → parent → journée entière) pour afficher la barre flottante permettant de basculer les tâches en lot, **Convertir en tâche**, **Déplacer vers aujourd'hui**, Copier et Supprimer.
+- **Collage Markdown structuré :** coller du Markdown contenant des titres, listes, blocs de code ou tableaux préserve automatiquement l'imbrication des titres, les cases à cocher, les blocs de code et les tableaux.
+
+## Mentions `@` en ligne pour les sessions en direct et les coéquipiers
+
+Tapez `@` n'importe où dans un nœud pour insérer une mention en ligne :
+
+- **Sessions en direct :** recherchez et choisissez n'importe quelle session (ou collez un lien `lody://session`, ou faites glisser une carte de session directement depuis la barre latérale gauche dans le plan). La mention reste synchronisée avec le titre courant de la session et son icône de statut (en cours, en attente d'approbation, minuteur Plus tard, non lu ou terminé/archivé). Cliquez sur l'icône de statut pour changer directement son état, ou faites glisser la mention hors de Today dans un compositeur pour la référencer.
+- **Coéquipiers :** choisissez un membre de l'espace de travail sous **Personnes** pour insérer une puce avatar colorée. Cliquer dessus ouvre la page Today de ce coéquipier (mentionner quelqu'un n'envoie aucune notification).
+
+## Blocs riches : code, tableaux, images et intégrations
+
+Chaque puce peut contenir bien plus que du texte brut :
+
+- **Blocs de code :** tapez `` ``` `` puis `Entrée` sur une ligne vide pour créer un bloc de code avec coloration syntaxique, bouton de copie et repli automatique après 20 lignes pour les extraits longs.
+- **Tableaux CRDT structurés :** éditez directement les cellules sur place, puis insérez, supprimez, déplacez ou alignez lignes et colonnes. Comme les tableaux sont stockés sous forme de données CRDT structurées (avec projection Markdown GFM en direct), les modifications simultanées de plusieurs coéquipiers ou appareils ne corrompent jamais les barres verticales ni le nombre de colonnes.
+- **Images intégrées (≤ 10 Mo) :** collez, déposez ou insérez une image sous n'importe quel nœud texte sur bureau ou web. Les images de plus de 10 Mo sont compressées automatiquement avant envoi dans un stockage dédié (séparé des pièces jointes de session, jamais purgé). Faites glisser une bordure latérale pour redimensionner la largeur (double-clic pour réinitialiser), cliquez pour zoomer/déplacer, ou survolez pour afficher la barre d'outils (**Voir l'original**, **Télécharger**, **Texte alternatif**, **Remplacer**, **Copier**, **Supprimer**).
+- **Intégrations YouTube et X (Bureau) :** un nœud contenant uniquement l'URL d'une vidéo YouTube ou d'une publication X/Twitter affiche le lecteur ou la publication intégrée sous le lien.
+
+## Déplacer des notes entre journées sans casser les liens
+
+Inutile de copier-coller les éléments restants de la veille :
+
+- **Glisser entre journées :** saisissez une puce (ou une sélection multi-blocs) et déposez-la directement sur une autre date visible dans le flux.
+- **Déplacer vers aujourd'hui :** cliquez sur **Déplacer vers aujourd'hui** dans le menu (`⋯`) d'un nœud passé ou dans la barre de sélection flottante pour envoyer les éléments en fin de page d'aujourd'hui.
+- **Annulation conjointe et redirections :** déplacer entre dates crée une étape d'annulation liée sur les deux pages (`Mod+Z` annule sur les deux tant qu'aucune n'a été modifiée) et inscrit automatiquement une redirection sur l'ancienne page — ainsi les liens existants et références d'agents continuent d'ouvrir le nœud déplacé.
+
+## Convertir en tâche
+
+<SessionActionSpotlightPreview locale="fr" target="today" />
+
+Transformez n'importe quelle note brute ou spécification multi-puces en session d'agent active sans quitter Today :
+
+<Steps>
+<Step>
+
+### 1. Sélectionner le nœud (et sa sous-arborescence)
+
+Survolez une ligne et choisissez `⋯ → Convertir en tâche`, ou appuyez sur `Échap` pour sélectionner le bloc puis cliquez sur **Convertir en tâche** dans la barre flottante. Sélectionner un parent inclut automatiquement toute sa sous-arborescence, même les enfants repliés.
+
+</Step>
+<Step>
+
+### 2. Vérifier le compositeur pré-rempli
+
+Lody ouvre le compositeur complet de nouvelle session dans une boîte de dialogue avec toutes les options (projet, branche/worktree, [Rôle d'agent](/fr/docs/agent-roles), fournisseur, modèle) :
+
+- **Contexte parent :** si le nœud est imbriqué, cochez ou décochez **Inclure les nœuds parents** pour choisir si les puces ancêtres doivent figurer au-dessus.
+- **Contenu riche préservé :** tâches, blocs de code, tableaux GFM, mentions de sessions en direct et images intégrées sont tous transmis. Les images sont référencées dans le prompt afin que l'agent puisse les récupérer à la demande via `lody_today` (`getImage`) sans ré-upload.
+
+</Step>
+<Step>
+
+### 3. Envoyer et suivre en direct dans Today
+
+Une fois envoyé, Lody remplace la puce d'origine par une **mention en direct de la nouvelle session** (en gardant les notes enfants d'origine repliées en dessous). Si Today est épinglé à la barre latérale, la nouvelle session s'ouvre immédiatement dans la zone principale à côté.
+
+</Step>
+</Steps>
+
+## Accès CLI et MCP
+
+Les agents et scripts peuvent lire, rechercher et mettre à jour les pages Today à l'aide des mêmes liens (`lody://today/...` ou URL web) :
+
+```bash
+lody today                          # Lire le plan d'aujourd'hui
+lody today add "Audit retry logic"  # Ajouter un nœud (--outline pour du Markdown indenté)
+lody today todo <ref> done          # Basculer ou définir open | done | clear
+lody today search "webhook"         # Rechercher sur toutes les dates (filtrer avec --todo)
+lody today export today             # Exporter l'arbre complet en Markdown ou JSON
+lody today image upload <ref> ./ui.png
+```
+
+Dans les conversations d'agent, Lody expose deux outils MCP routés par le daemon — **`lody_today`** (lecture, liste, recherche, `getImage`) et **`lody_today_edit`** (ajout, édition, tâches, édition de tableaux, texte alternatif/largeur d'image). Consultez [CLI : Agents, MCP, Today et Automatisations](/fr/docs/cli-automation) pour toutes les options et arguments d'espace de travail.
+
+## Prise en charge mobile et limites actuelles
+
+<Callout type="info" title="Différences mobiles à garder en tête">
+  Les applications natives iOS et Android ouvrent Today depuis la barre supérieure d'accueil, prennent en charge les modes consultation/édition, la vue Focus, les mentions `@` et **Convertir en tâche**, et affichent blocs de code, tableaux et images. L'insertion d'images et l'édition de la structure des tableaux sont actuellement réservées au **bureau et au web**.
+</Callout>
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/workflow" title="Workflow recommandé">
+    Découvrez comment Today alimente votre boucle quotidienne de sessions parallèles et de revues de PR.
+  </Card>
+  <Card href="/fr/docs/cli-automation" title="CLI : Agents, MCP, Today et Automatisations">
+    Automatisez `lody today`, `lody automation` et `lody schedule` depuis vos scripts ou agents.
+  </Card>
+  <Card href="/fr/docs/keyboard-shortcuts" title="Raccourcis clavier">
+    Personnalisez `Cmd/Ctrl+Maj+D`, `Alt/Option+Maj+N` et les autres raccourcis de l'espace de travail.
+  </Card>
+  <Card href="/fr/docs/mobile" title="Accès mobile">
+    Prenez des notes, relisez les diffs et approuvez les actions d'agents depuis iOS et Android.
+  </Card>
+</Cards>

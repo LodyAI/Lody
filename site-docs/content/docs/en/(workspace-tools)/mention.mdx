@@ -1,0 +1,66 @@
+---
+title: Mentions (@ & $)
+description: Reference files, sessions, Agent Roles, GitHub Issues, Pull Requests, Skills, and draft attachments directly inside the Lody composer using @, $, drag-and-drop, and smart paste.
+---
+
+# Mentions (@ & $)
+
+Type `@` in the composer to inject structured context across **six mention types** — **Files**, **Sessions**, **Agent Roles**, **Issues**, **Pull Requests**, and **Skills** — or type `$` (and Chinese/Japanese IME `￥` / `¥`) to jump straight to **Skills**.
+
+<MentionPreview locale="en" kind="file" />
+
+## Fast cross-category search
+
+You do not need to pick a category before searching. Start typing immediately after `@` to search across all available categories at once, with **Agent Roles** prioritized at the top so delegation stays one keystroke away. Use `↑` / `↓` to pick a match and `Enter` or `Tab` to insert.
+
+## The six mention types
+
+### Files
+
+Choose **Files** (or type a filename/path after `@`) to fuzzy-match files in the active project or session worktree. Lody passes the exact file path to the agent as structured prompt context. On the desktop app, dragging local files or folders from your OS into the composer also inserts path mentions where applicable.
+
+### Sessions
+
+Choose **Sessions** to reference another conversation in the same workspace — even one running a different agent or on another online machine. Mentioning a session tells the current agent which conversation to inspect, pull findings from, or coordinate with; include a brief instruction describing what you want it to read or ask.
+
+- **Drag-and-drop sessions:** On desktop, drag any session directly from the left sidebar or tab strip into the composer to insert a session mention immediately.
+- Learn more in [Multi-Agent Collaboration](/docs/agent-collaboration) and [Session Orchestration](/docs/session-orchestration).
+
+## Agent Role Mentions
+
+Choose **Agent Roles** (or type `@role-name` right away) to delegate work using a saved [Agent Role](/docs/agent-roles). Mentioning a Role passes its frozen target machine, AI Provider, model, permissions, and default instructions so the current agent can spin up a specialized sub-session — for example, `@reviewer` for a security audit or `@qa` for browser verification.
+
+- On local projects and plain chats, Lody lists Roles configured for the same machine.
+- On GitHub and GitLab projects, Lody also surfaces Roles configured on your other authorized machines.
+- Prefer switching the *current* session to a Role instead of mentioning it? Use [`/role` in the Slash Command Hub](/docs/slash-commands) (or press `Alt/Option+Enter` there to insert an `@mention`).
+
+### Issues & Pull Requests
+
+In **any composer linked to a GitHub repository** — both on the Home screen and inside an active session — type `@` and choose **Issues** or **Pull Requests** (or keep typing the title/number). Lody inserts `#<number>` and injects the Issue or PR metadata into the prompt, so requests like `Fix #42` or `Address review comments on #108` have immediate context.
+
+### Skills (`$`, `￥`, `¥`)
+
+Type `$` — or full-width `￥` / `¥` when typing with a Chinese or Japanese IME — to open the Skills picker directly (also available under `@` → **Skills**).
+
+- Searches both **Project Skills** (in the current repo) and **Global Skills** (such as `~/.claude/skills` and `~/.codex/skills` on the target machine).
+- When a `SKILL.md` declares a `display_name`, you can search by either the canonical slug or its display name.
+- On send, Lody expands the selected skill path for the agent. See [Skills](/docs/skills) for directory layout and discovery rules.
+
+## Paste hydration & draft attachment mentions
+
+- **Automatic paste hydration:** Pasting a GitHub reference like `#123` (in a GitHub-linked composer) or a **same-workspace Lody session URL** automatically turns it into a structured mention chip. To keep the raw text instead, paste with `Cmd/Ctrl+Shift+V`.
+- **Inline draft attachment mentions:** After attaching files or images to your current draft, you can reference those pending attachments inline inside your prompt so the agent knows which instruction applies to which file. See [Files & Image Attachments](/docs/file-attachments).
+
+## Next
+
+<Cards>
+  <Card href="/docs/agent-roles" title="Agent Roles">
+    Configure reusable machine, provider, model, and prompt presets for @role mentions.
+  </Card>
+  <Card href="/docs/slash-commands" title="Slash Command Hub (/)">
+    Switch models, roles, permissions, and session actions from the keyboard.
+  </Card>
+  <Card href="/docs/skills" title="Skills">
+    Organize reusable SKILL.md instructions for your repositories and machines.
+  </Card>
+</Cards>

@@ -1,42 +1,169 @@
 ---
-title: "Workflow recommandé"
-description: "Workflow Lody recommandé pour découper les tâches, exécuter des agents en parallèle, relire les diffs, créer des PR et archiver les sessions terminées."
+title: Workflow recommandé
+description: Mettez en place un workflow Lody à fort levier — combinez worktrees Git parallèles, équipes d'agents via @Rôles, Raccourcis de prompt (/commandes) réutilisables, notes Today, aperçus en direct, Automations et suivi sur mobile natif.
 ---
 
 # Workflow recommandé
 
-Lody s'appuie actuellement sur l'[intégration GitHub](/fr/docs/github) et les [worktrees](/fr/docs/worktrees) comme fonctionnalités centrales ; nous vous recommandons donc d'en faire votre workflow par défaut.
+Lody est conçu autour d'un **travail d'agents parallèle, relisible et reproductible** : plutôt que de tout empiler dans un unique fil, découpez votre journée en tâches ciblées, orchestrez une équipe d'agents spécialisés avec `@rôle` sur des [worktrees](/fr/docs/worktrees) isolés et enregistrez chaque prompt récurrent en [Raccourci de prompt](/fr/docs/prompt-shortcuts) partagé.
 
-Avant de commencer, terminez la [configuration de démarrage rapide](/fr/docs/quickstart).
+Avant de commencer, terminez le [Démarrage rapide](/fr/docs/quickstart) et [Votre première session](/fr/docs/first-session).
 
-## Découper le travail en petites tâches
+## La boucle quotidienne en 5 étapes
 
-Comme les agents ont une fenêtre de contexte limitée, exécuter plusieurs petites tâches en parallèle donne généralement de meilleurs résultats que de confier une tâche vaste et complexe à une seule conversation. Avant de commencer, découpez votre travail en fonctionnalités ou correctifs atomiques. Vous pourrez ainsi tirer parti de l'isolation des fichiers au niveau des worktrees pour développer en parallèle et réduire les temps d'attente.
+<Steps>
+<Step>
 
-## Développement parallèle
+### 1. Capturez vos idées et lancez des tâches ciblées
 
-Une fois les besoins découpés, décrivez une fonctionnalité ou un correctif par conversation dans la zone de saisie de la page d'accueil. Dans ce workflow, une conversation correspond à une fonctionnalité ou un correctif, et généralement à une PR. Vous pouvez lancer autant de conversations en parallèle que votre machine et votre capacité à jongler entre les contextes le permettent. Pour découvrir le modèle produit sous-jacent — worktrees isolés, agents mixtes et visibilité d'équipe — consultez [Agents de codage en parallèle](/fr/docs/parallel-agents).
+Gardez la règle **une session = un changement ciblé** (un correctif, une refactorisation ou une PR/MR). Un périmètre clair garde le contexte affûté et rend la revue de diffs rapide.
 
-Lorsque Lody termine une étape, il envoie une [notification](/fr/docs/notification). Cliquez dessus pour accéder à la session correspondante. Si vous êtes à l'aise avec la lecture de code, passez directement en revue les fichiers modifiés dans Lody. Sinon, copiez le nom de la branche affichée sous cette session dans la barre latérale gauche et basculez sur cette branche dans votre environnement de développement habituel pour effectuer des tests de bout en bout.
+- **Capturez dans Today :** notez vos idées et suivis dans [Today](/fr/docs/today). Dès qu'un point est prêt, sélectionnez-le et cliquez sur **Convertir en tâche** : Lody pré-remplit le compositeur avec le nœud et ses sous-éléments, puis remplace la note par une mention de statut en direct.
+- **Démarrez vite avec les Raccourcis de prompt :** pour vos tâches récurrentes (triage de bugs, audit de PR, vérification de release), tapez `/<slug>` afin de développer un [Raccourci de prompt](/fr/docs/prompt-shortcuts) déjà muni de ses références `@rôle`, `$skill` et `@fichier`.
 
-Une fois le résultat globalement prêt, cliquez sur **Create PR** au-dessus de la conversation. Lody crée une PR contenant le besoin complet et le résumé de l'implémentation, puis la lie à la conversation. Vous pouvez ensuite cliquer sur le bouton de la PR liée pour accéder directement à la PR sur GitHub.
+</Step>
+<Step>
 
-## Boucle de revue par IA
+### 2. Parallélisez avec les Worktrees — ou déléguez à une équipe `@rôle`
 
-Si vous connectez Claude Code, Codex, Devin ou des outils similaires à votre dépôt, ils peuvent relire chaque PR en détail. Une fois les commentaires de revue publiés, vous pouvez demander à Lody par exemple :
-`Récupérez les commentaires de la PR, évaluez la pertinence de chaque point, corrigez les problèmes avérés et marquez-les comme résolus ; sinon, répondez en expliquant votre raisonnement.`
-Lody récupère les commentaires de la PR, les évalue, applique les correctifs et pousse un nouveau commit. Cela déclenche le cycle de revue par IA suivant (automatiquement, ou manuellement via `@`) jusqu'à ce qu'il ne reste plus de problèmes évidents.
+Lancez plusieurs tâches indépendantes en parallèle depuis l'accueil ou via Session rapide (`Cmd/Ctrl+Shift+N`). Chaque session Git reçoit son propre [worktree](/fr/docs/worktrees) et sa propre branche, sans jamais écraser le travail d'un autre agent.
 
-## Archiver les sessions terminées
+- **Compatible avec tous vos dépôts :** [GitHub](/fr/docs/github), [GitLab](/fr/docs/gitlab) et [Projets locaux](/fr/docs/local-project).
+- **Panachez librement les fournisseurs :** lancez Claude Code sur une refactorisation, Codex sur des tests unitaires, Antigravity sur l'UI et Kimi Code sur la doc — en même temps dans le même espace de travail.
+- **Orchestrez une équipe d'agents avec `@rôle` :** lorsqu'une tâche traverse plusieurs dépôts ou étapes (implémentation + revue + documentation), confiez la coordination à une session principale qui délègue à vos [Rôles d'agent](/fr/docs/agent-roles) (`@fixer`, `@reviewer`, `@docs`). Les sessions enfants se replient sous le parent sans spam de non-lus et réveillent automatiquement le coordinateur à la fin de leur tour ([Collaboration multi-agents](/fr/docs/agent-collaboration)).
 
-Lorsqu'une PR est fusionnée, la session correspondante a rempli son rôle. Sauf si un bug lié apparaît, nous vous déconseillons de poursuivre un travail sans rapport dans la même session. Utilisez l'[action d'archivage](/fr/docs/session#archiver-des-sessions) dans la barre latérale pour retirer les sessions terminées de votre liste active.
+<SessionListPreview locale="fr" />
 
-L'archivage permet de libérer le répertoire du worktree géré tout en conservant la conversation et la branche locale. Sauvegardez d'abord hors du worktree les fichiers ignorés dont vous avez besoin ; consultez [Conservation et récupération des worktrees](/fr/docs/worktrees#nettoyage-automatique).
+</Step>
+<Step>
 
-## Supprimer périodiquement les sessions archivées
+### 3. Relisez diffs, aperçus et GenUI — sans attendre que l'agent soit libre
 
-Lorsque vous n'avez plus besoin d'une conversation, [supprimez la session archivée](/fr/docs/session#supprimer-des-sessions) pour effacer définitivement son historique. Cette action ne supprime ni la branche Git locale conservée ni ses commits de sauvegarde ; elle ne permet donc pas de récupérer l'ensemble de l'espace disque du dépôt.
+À la fin d'un tour, Lody envoie une [notification](/fr/docs/notification) et affiche chaque fichier modifié sous la réponse.
 
-## Projets hors GitHub
+- **Retours précis ligne par ligne :** examinez les patchs par tour, ajoutez des [commentaires de ligne](/fr/docs/diff-viewer) et cliquez sur **Envoyer au chat** pour renvoyer le fichier et la ligne exacte à l'agent.
+- **Vérifications visuelles et interactives :** ouvrez [Lody Preview](/fr/docs/preview) à côté du chat pour tester des apps web ou simulateurs mobiles et joindre des annotations, ou demandez un panneau [GenUI](/fr/docs/genui) pour comparer des options d'architecture ou des métriques de livraison.
+- **N'attendez pas la fin du tour :** mettez vos suites en file d'attente pendant que l'agent travaille, modifiez vos brouillons en file ou utilisez le [Hub de commandes slash (`/`)](/fr/docs/slash-commands) pour changer `/model`, `/role` ou `/mcp` au fil de la phrase.
 
-Ce workflow est idéal pour les projets hébergés sur GitHub. Pour un projet qui n'est pas adossé à GitHub, ajoutez le répertoire en tant que [projet local](/fr/docs/local-project). Les projets locaux prennent tout de même en charge le chat, la liste des fichiers, la revue de diffs, l'accès mobile et Lody Preview, mais l'automatisation des PR et de la CI propre à GitHub n'est pas disponible.
+<ConversationDiffPreview locale="fr" />
+
+</Step>
+<Step>
+
+### 4. Faites relire, automatisez et gardez la main sur mobile
+
+Une fois l'implémentation solide, confiez à Lody les vérifications et livraisons répétitives :
+
+- **Passe de revue indépendante avec `@reviewer` :** mentionnez `@reviewer` pour inspecter la branche dans un contexte vierge, ou générez un rapport HTML autonome avec [Lody Review](/fr/docs/lody-review).
+- **Automatisez CI et fusion :** créez une PR/MR et activez la [Livraison auto](/fr/docs/automations) (`/auto-delivery`) pour sortir le brouillon, surveiller la CI, corriger les échecs (y compris GitHub Merge Queue) ou conflits et fusionner au vert — ou créez des [Automations](/fr/docs/automations) personnalisées pour attendre builds, déploiements ou API externes.
+- **Avancez loin du bureau :** gardez vos machines en ligne avec le [Mode daemon](/fr/docs/cli#mode-daemon) et approuvez les permissions, relisez les diffs ou relancez un agent depuis les [apps natives iOS et Android](/fr/docs/mobile).
+
+</Step>
+<Step>
+
+### 5. Clôturez et archivez pour libérer les worktrees
+
+Une fois la PR/MR fusionnée (ou la tâche terminée), marquez la session **Réglée (Settled)** ou **Archivez-la** depuis la barre latérale — ou activez **Archiver après fusion** dans [Automations](/fr/docs/automations).
+
+L'archivage allège la liste active et récupère l'espace disque des [worktrees](/fr/docs/worktrees) gérés tout en conservant l'historique et la branche Git locale. Déplacez auparavant les artefacts non suivis que vous souhaitez garder.
+
+</Step>
+</Steps>
+
+## Quatre habitudes qui démultiplient votre efficacité
+
+Une fois la boucle quotidienne acquise, ces quatre pratiques transforment Lody en véritable système d'ingénierie reproductible :
+
+### 1. Montez une petite équipe d'agents via `@rôle`
+
+Au lieu de réexpliquer machine, fournisseur, modèle et permissions à chaque chat, créez 3 à 4 [Rôles d'agent](/fr/docs/agent-roles) (par exemple `@architect`, `@fixer`, `@reviewer` et `@docs`) avec des descriptions claires et une Mémoire de rôle facultative.
+
+Pilotez ensuite tout le workflow depuis un seul prompt coordinateur :
+
+```text
+Inspecte la PR #218 et l'issue liée.
+
+1. Demande à @fixer de reproduire le cas limite dans un nouveau worktree et de pousser un correctif minimal avec tests.
+2. Demande à @reviewer une revue en lecture seule du commit de @fixer et renvoie tout constat P0/P1 à @fixer.
+3. Une fois validé par @reviewer, demande à @docs de mettre à jour le guide utilisateur si le comportement a changé.
+4. Résume les commits finaux, les vérifications et ce qui attend ma décision.
+```
+
+Chaque rôle s'exécute selon sa machine, son modèle et ses permissions figés, reste replié sous le coordinateur et ne vous sollicite que lorsque le résultat est prêt ou qu'une décision s'impose.
+
+### 2. Enregistrez vos prompts récurrents en Raccourcis de prompt (`/slug`)
+
+Dès que vous rédigez une deuxième fois un bon prompt multi-étapes, enregistrez-le dans **Paramètres → Prompts** comme [Raccourci de prompt](/fr/docs/prompt-shortcuts).
+
+- **Intégrez des références vivantes :** incluez `@rôle` (pour mobiliser votre équipe en une commande), `$skill` (standards d'équipe), `@fichier` et `#issue` / `#pr`.
+- **Ajustez la portée :** laissez la portée ouverte pour tout l'espace de travail, ou ciblez un **Projet**, une **Machine** ou un **Agent** précis afin que `/` reste net et pertinent.
+- **Bénéfice immédiat pour toute l'équipe :** les Raccourcis de prompt se synchronisent automatiquement sur bureau, web, iOS et Android pour tous les membres.
+
+| Exemple de commande | Portée | Contenu type |
+| --- | --- | --- |
+| **`/review-loop`** | Tout l'espace | Votre boucle standard `@reviewer` ↔ session d'implémentation limitée à 2 tours |
+| **`/triage`** | Dépôt GitHub précis | Analyser PR/issues ouverts, repérer les doublons, réutiliser les sessions et déléguer à `@fixer` |
+| **`/release-check`** | Dépôt + Agent précis | Combiner le skill `$release-checklist`, des `@fichiers` clés et un tableau de bord [GenUI](/fr/docs/genui) |
+
+### 3. Associez Raccourcis de prompt, Skills et Tâches planifiées
+
+Conservez conventions de code, grilles de revue et checklists dans Git sous forme de [`SKILL.md`](/fr/docs/skills), puis référencez `$skill` dans vos Raccourcis de prompt et Rôles d'agent pour éviter toute dérive.
+
+Pour la maintenance récurrente (audits de dépendances, tests instables, résumés quotidiens), placez le prompt dans une [Tâche planifiée](/fr/docs/scheduled-tasks) liée à un Rôle d'agent ou dans une [Automation](/fr/docs/automations) sur condition.
+
+### 4. Allez vite au clavier, en CLI et depuis des bots externes
+
+- **Tout au clavier :** utilisez le [Hub de commandes slash (`/`)](/fr/docs/slash-commands) pour `/model`, `/role`, `/mcp` et les actions `⋯`, ainsi que les [Raccourcis clavier](/fr/docs/keyboard-shortcuts).
+- **Délégation externe :** si vous interagissez aussi avec des bots ou agents externes (comme Grok Bot, Muse ou des scripts terminal), installez le skill officiel [`lody-cli`](/fr/docs/lody-skills) pour déléguer directement vers vos Rôles d'agent Lody via `lody session create --agent-role`.
+
+## Choisir le bon modèle de parallélisme
+
+Lody propose six façons distinctes de dédoubler, paralléliser ou passer le relais. Choisissez la plus légère adaptée au besoin :
+
+| Modèle | Répertoire et fichiers | Contexte conservé | Idéal pour |
+| --- | --- | --- | --- |
+| **Nouvelle session** | Nouveau [worktree](/fr/docs/worktrees) (ou projet choisi) | Aucun — départ vierge | Fonctionnalités indépendantes, correctifs et PR/MR en parallèle |
+| **Fork vers nouveau worktree** | Nouveau worktree isolé depuis le `HEAD` commité | Historique jusqu'à la réponse forkée | Explorer une alternative sans toucher aux fichiers non commités |
+| **Fork dans l'espace actuel** | Même répertoire et modifications locales (nouvel onglet) | Historique jusqu'à la réponse forkée | Lancer un second fil sur la même copie (tests ou documentation) |
+| **Side Chat** | Même répertoire dans la barre latérale droite | Dernière réponse éligible | Questions rapides ou vérification ponctuelle sans encombrer le fil |
+| **Orchestration multi-agents** | Onglets enfants ou worktrees séparés entre machines | Prompt explicite + accusé automatique de fin | Laisser un coordinateur déléguer aux rôles `@rôle` et boucler les revues ([guide](/fr/docs/agent-collaboration)) |
+| **Passage de relais en direct** | Exactement les mêmes worktree, branche et diffs | Conversation en direct complète | Inviter un coéquipier dans votre session active ([guide](/fr/docs/session-handoff)) |
+
+## Questions fréquentes
+
+### Combien de sessions parallèles lancer en même temps ?
+
+Commencez avec 2 à 3 tâches indépendantes jusqu'à trouver un rythme de revue confortable. Le goulot d'étranglement vient généralement du temps de revue des diffs plutôt que de la machine. Surveillez [Ressources de l'appareil](/fr/docs/device-resource-monitoring) lors de builds lourds en parallèle.
+
+### Quand utiliser un Raccourci de prompt, un Rôle d'agent ou un Skill ?
+
+Utilisez un **[Raccourci de prompt](/fr/docs/prompt-shortcuts)** pour les *prompts* réutilisables appelés via `/slug` (y compris les workflows multi-agents `@rôle`). Utilisez un **[Rôle d'agent](/fr/docs/agent-roles)** pour les *configurations d'exécution* réutilisables (machine + fournisseur + modèle + permissions + persona) et les cibles de délégation. Utilisez un **[Skill](/fr/docs/skills)** pour les guides `SKILL.md` versionnés dans votre dépôt ou votre machine.
+
+### Ce workflow fonctionne-t-il avec GitLab ou des dépôts Git purement locaux ?
+
+Oui. [GitLab](/fr/docs/gitlab) prend en charge les worktrees, merge requests, suivis CI et la Livraison auto à parité avec GitHub. Les [Projets locaux](/fr/docs/local-project) offrent worktrees isolés, diffs par tour, commentaires de ligne, terminal intégré et Lody Preview ; seule l'automatisation PR/MR nécessite un dépôt distant GitHub ou GitLab.
+
+### Faut-il réutiliser une session après la fusion d'une PR ?
+
+Évitez de réutiliser une session terminée pour un autre sujet. L'archivage libère le worktree géré et garde le contexte suivant propre. Vous pouvez toujours consulter ou restaurer une session archivée.
+
+### Que faire si j'atteins la limite de quota d'un fournisseur en cours de journée ?
+
+Activez **Reprise après limite de capacité** dans [Automations](/fr/docs/automations) pour reprendre automatiquement les tours mis en pause dès le retour du quota, ou changez de fournisseur en cours de session depuis le compositeur (voir [Sessions](/fr/docs/session)).
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/agent-collaboration" title="Collaboration multi-agents">
+    Scénarios pratiques pour déléguer correctifs et revues entre `@rôles`, dépôts et machines.
+  </Card>
+  <Card href="/fr/docs/prompt-shortcuts" title="Raccourcis de prompt">
+    Enregistrez des modèles `/commande` avec portée et mentions `@rôle`, `$skill` et `@fichier`.
+  </Card>
+  <Card href="/fr/docs/agent-roles" title="Rôles d'agent">
+    Définissez votre équipe `@fixer`, `@reviewer` et `@docs` avec modèles, permissions et Mémoire.
+  </Card>
+  <Card href="/fr/docs/automations" title="Automations et Livraison auto">
+    Automatisez attentes longues, corrections CI, Merge Queue et archivage après fusion.
+  </Card>
+</Cards>

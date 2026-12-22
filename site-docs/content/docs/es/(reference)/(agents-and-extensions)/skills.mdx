@@ -1,0 +1,82 @@
+---
+title: "Skills"
+description: "Descubre instrucciones SKILL.md de proyecto y globales por máquina en directorios estándar de skills, inspecciona entradas de solo lectura de skills-lock.json e invoca skills con @ o $."
+---
+
+# Skills
+
+Lody descubre automáticamente Agent Skills reutilizables —directorios que contienen un archivo `SKILL.md`— en tu proyecto y en la máquina que ejecuta el agente. Las Skills son de **solo lectura** en Lody: Lody las explora, renderiza y expande cuando las referencias, mientras tu repositorio o herramientas CLI se encargan de instalar y editar los archivos.
+
+<Callout type="idea" title="¿Buscas las skills oficiales instalables de Lody?">
+Para enseñar a un agente o bot externo (como Grok Bot, Muse, Claude Code o Codex) cómo usar Lody y delegar tareas con la CLI `lody`, consulta [Lody Skills (`LodyAI/skills`)](/es/docs/lody-skills).
+</Callout>
+
+## Dónde busca Skills Lody
+
+| Alcance | Directorios estándar explorados | Notas |
+| --- | --- | --- |
+| **Proyecto** | `.agents/skills`, `.claude/skills`, `.codex/skills` | Explorado desde un directorio de proyecto local o la rama predeterminada de un repositorio de GitHub. También se detectan directorios específicos de proveedor (como `.agent/skills`, `.dsh/skills`, `.minimax/skills`) para los entornos correspondientes. |
+| **Global** | `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills` | Explorado en la máquina destino para el usuario del SO que ejecuta el daemon; específico por máquina y filtrado a los directorios admitidos por el proveedor ACP activo (Codex también muestra skills del sistema en `~/.codex/skills/.system`). |
+| **`skills-lock.json`** | `skills-lock.json` en la raíz del repositorio | En repositorios de GitHub que ignoran en Git los directorios de skills instaladas y confirman `skills-lock.json`, Lody muestra las entradas declaradas del lockfile como metadatos de solo lectura (origen, ref/commit y el `SKILL.md` del repositorio para entradas locales). |
+
+<Callout type="info" title="Directorios de skills ignorados en Git y Worktree setup">
+Los proyectos locales exploran automáticamente los directorios de skills ignorados por Git que existan en disco. En repositorios de GitHub que usan `skills-lock.json`, las skills externas bloqueadas no están materializadas en el árbol de Git, por lo que quedan excluidas de menciones `$` hasta que se instalan durante [Worktree setup](/es/docs/worktrees):
+
+```bash
+# Ejemplo de script de preparación de worktree (Configuración → Proyectos → [repo] → Script de preparación)
+npx -y skills install --frozen-lockfile
+```
+</Callout>
+
+## Plantilla mínima de `SKILL.md`
+
+Crea una carpeta dentro de cualquier directorio explorado de skills (por ejemplo `.agents/skills/code-review/SKILL.md`) con frontmatter YAML:
+
+```markdown
+---
+name: code-review
+display_name: Code Review
+description: Audit a pull request for correctness, security, and regressions.
+---
+
+1. Read the full diff and linked issue before commenting.
+2. Report P0/P1 findings with file paths and concrete reproduction steps.
+```
+
+- `name` es el identificador canónico usado con `$code-review`.
+- `display_name` (opcional) define una etiqueta más amigable mostrada en la lista de Skills manteniendo `$name` como token de mención.
+
+## Invoca una Skill con `@` o `$`
+
+Puedes adjuntar una Skill a cualquier prompt de dos maneras:
+
+- Escribe **`$`** (o **`￥`** / **`¥`** en métodos de entrada CJK) para abrir directamente el selector de Skills y filtrar por nombre o `display_name`.
+- Escribe **`@`** y selecciona **Skills** (o busca directamente entre las 6 categorías de menciones).
+
+<MentionPreview locale="es" kind="skill" />
+
+El compositor inserta una píldora compacta `$skill-name`; al enviar el mensaje, Lody resuelve la ruta correspondiente a `SKILL.md` para que el agente seleccionado pueda cargarla y seguirla. El selector filtra los resultados a los directorios compatibles con el proveedor ACP activo.
+
+## Exploración, actualización y reglas de enlaces simbólicos
+
+- **Escritorio y web:** abre **Configuración → Proyectos**, elige un proyecto y cambia a la pestaña **Skills** para explorar las skills agrupadas por ruta de origen y leer cada `SKILL.md` renderizado.
+- **Móvil (iOS y Android):** invoca skills de proyecto y globales directamente en el editor del chat con `$` o `@`.
+- **Caché y vista sin conexión:** Lody guarda en caché localmente los metadatos de skills y los actualiza en segundo plano; si una máquina está desconectada, las entradas en caché permanecen visibles con un indicador de estado obsoleto.
+- **Enlaces simbólicos (symlinks):** solo se siguen enlaces simbólicos cuando permanecen dentro de la raíz del proyecto o del directorio personal del usuario; los enlaces inseguros o rotos se omiten automáticamente.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/lody-skills" title="Lody Skills">
+    Instala las skills oficiales `lody` y `lody-cli` de `LodyAI/skills` en agentes y bots externos.
+  </Card>
+  <Card href="/es/docs/mention" title="Menciones (@ y $)">
+    Explora las 6 categorías de menciones: archivos, sesiones, Roles de agente, Issues, PRs y Skills.
+  </Card>
+  <Card href="/es/docs/worktrees" title="Worktrees y scripts de preparación">
+    Instala skills bloqueadas y dependencias del proyecto automáticamente al iniciar un nuevo worktree.
+  </Card>
+  <Card href="/es/docs/mcp" title="Servidores MCP">
+    Combina instrucciones `SKILL.md` reutilizables con herramientas MCP externas.
+  </Card>
+</Cards>

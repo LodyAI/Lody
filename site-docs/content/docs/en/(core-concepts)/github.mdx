@@ -1,114 +1,125 @@
 ---
 title: GitHub Integration
-description: Connect GitHub repositories to Lody for cloned projects, issue and PR context, worktree sessions, CI status, and review-comment sync.
+description: Connect GitHub repositories to Lody for isolated worktree sessions, @Issue and @PR mentions, personal & Git commit identities, in-app PR review, Merge Queue, Auto Delivery, and two-way comment sync.
 ---
 
 # GitHub Integration
 
-To keep workflows smooth across desktop and mobile, Lody treats GitHub integration as a core part
-of the product. After installing the Lody GitHub App for your repositories, Lody can clone your
-projects from any device, fetch Issue and PR context, and provide a more streamlined workflow.
+Connecting GitHub lets Lody clone authorized repositories onto any connected machine (desktop, remote server, or team-shared machine), spin up isolated [worktrees](/docs/worktrees), pull Issue and PR context directly into prompts, and keep PR status, CI checks, and review threads synced in one place.
 
 <Callout type="info" title="Using GitLab or self-hosted GitLab?">
-  See [GitLab & Self-Hosted Git](/docs/gitlab) for machine-scoped setup, automatic host discovery,
-  Merge Request tracking, and local-only credentials under **Settings → Git integrations → GitLab**.
+  See [GitLab Integration](/docs/gitlab) for machine-scoped setup, automatic host discovery, Merge Request review, and local-only credentials under **Settings → Git integrations → GitLab**.
 </Callout>
 
 ## Setup
 
-Open **Settings** → **Git integrations** → **GitHub** → **Manage** to jump to the GitHub App installation page.
-Select the repositories you want Lody to access, then return to Lody. The selected repositories
-appear under **Repositories available to add to workspace**. Add the ones you need to the current
-workspace.
+<SettingsSpotlightPreview locale="en" target="git-github" />
 
-Lody supports sharing one repository across multiple workspaces. In other workspaces, repositories
-with an existing GitHub App installation can be selected and added directly.
+<Steps>
+<Step>
 
-### Can't find a repository in the authorized list?
+### 1. Authorize repositories through the Lody GitHub App
 
-If a repository you authorized does not appear under **Authorized Repositories**, the GitHub App
-installation likely missed it (for example you clicked **Install** before selecting that repo, or
-the repo lives in an organization that requires admin approval).
+Open **Settings → Git integrations → GitHub → Manage** to open the Lody GitHub App installation page, select the repositories you want Lody to access, and save.
 
-The simplest fix is to start the authorization over:
+</Step>
+<Step>
 
-1. Open [github.com/settings/installations](https://github.com/settings/installations) (for personal
-   repos) or your organization's **Settings → GitHub Apps → Lody → Configure** page.
-2. Uninstall the **Lody** GitHub App.
-3. Back in Lody, open **Settings → Git integrations → GitHub → Manage** and reinstall the app, this time selecting
-   every repository you want Lody to access.
+### 2. Add repositories to your workspace
 
-After the reinstall completes, return to the GitHub tab under Git integrations — the repositories appear in the list
-and can be added to the workspace.
+Return to Lody. Authorized repositories appear under **Repositories available to add to workspace** — add the ones this workspace needs.
 
-## Personal GitHub Identity
+One repository can be shared across multiple Lody workspaces; once authorized by the GitHub App, other workspaces can add it directly without reinstalling.
 
-The GitHub App installation gives Lody repository access. Personal identity is separate and
-optional: enable it only if you want PR comments, review actions, and merges to be performed as
-your own GitHub user. To use it, turn on **Act as you for PRs, comments, and merges** in
-**Settings** → **Git integrations** → **GitHub**, then authorize your GitHub account.
+</Step>
+</Steps>
 
-After authorization, the GitHub tab shows the connected GitHub account. This does not change
-which repositories Lody can access; repository access still comes from the GitHub App installation.
-You can turn the option off later if you want Lody to use only the workspace GitHub App identity
-again.
+### Missing repository troubleshooting
 
-## Select a Repository for a Conversation
+If a repository you expected does not appear in Lody (for example, it was skipped during setup or belongs to an organization that requires admin approval):
 
-On the home page, use the repository selector at the top-left of the composer to choose a
-repository that was added to the workspace. Lody then lists branches in that repository so you can
-choose where to start.
+1. Open [github.com/settings/installations](https://github.com/settings/installations) (personal account) or your organization's **Settings → GitHub Apps → Lody → Configure**.
+2. Under **Repository access**, add the missing repository and click **Save** (or wait for an organization admin to approve the pending request).
+3. Return to **Settings → Git integrations → GitHub** in Lody and refresh the list.
+
+<Callout type="warn" title="Do not uninstall the GitHub App unless necessary">
+  Only uninstall and reinstall the Lody GitHub App as a last resort. Uninstalling revokes repository authorization for **every** Lody workspace sharing that GitHub App installation until you re-authorize them.
+</Callout>
+
+## Personal GitHub identity & Git commit identity
+
+Lody separates repository access, GitHub actions, and Git commit authorship so teams can collaborate safely without leaking credentials:
+
+- **Personal GitHub identity (`Act as you`):** The GitHub App installation controls which repositories Lody can reach. Turn on **Act as you** under **Settings → Git integrations → GitHub** and authorize your GitHub account if you want **Create PR**, review comments, approvals, and merges to appear under your own GitHub user instead of the app identity. Other workspace members never inherit your personal token.
+- **Per-member Git commit identity (`lody git-identity`):** Control which author/committer name and email Git uses in your sessions — especially on shared team machines. Run `lody git-identity` in the CLI to inspect or configure your workspace preference:
+
+```bash
+# Inspect your effective Git identity on personal vs shared machines
+lody git-identity show
+
+# Choose auto (default), account, github-noreply, or custom
+lody git-identity set --mode github-noreply
+lody git-identity set --mode custom --name "Jane Doe" --email "jane@example.com"
+
+# Reset back to workspace default
+lody git-identity reset
+```
+
+## Start from a repository, Issue, or PR
+
+Choose any workspace repository and base branch from the Home composer. Starting a session clones or updates the shared repo on the selected machine and creates an isolated [worktree](/docs/worktrees) on its own branch.
 
 <GithubRepoPickerPreview locale="en" />
 
-After you create a conversation, Lody clones and initializes the repository on the CLI machine,
-then creates a new [Worktree](/docs/worktrees) from the branch you selected. Each conversation runs
-on its own branch and does not affect other conversations.
-
-## Start from an Issue or Pull Request
-
-After selecting a repository on the home page, type `@` to open the mention menu, then choose
-**Issues** or **Pull Requests** to mention one from the current repository.
+Once a repository is selected, type `@` in the composer and choose **Issues** or **Pull Requests** to inject its context directly into the prompt as `#<number>` — for example, `Fix #12` or `Review the implementation in #56`.
 
 <MentionPreview locale="en" kind="issue" />
 
-Use the up and down arrow keys to select an item, then press Enter to confirm. Lody writes the
-selected item into the composer as `#<number>` and injects its context into the prompt, so the agent
-can handle tasks like `Fix #12` or `Review the implementation in #56`.
+## Creating PRs, PR Review, CI sync & Commit & Push
 
-## PR Status and CI Sync
+<SessionActionSpotlightPreview locale="en" target="create-pr" />
 
-When a session is linked to a GitHub PR, Lody shows the PR number, open/closed/merged state, and CI
-status in the session UI. Running, passing, and failing checks update in Lody, so you do not need
-to keep switching back to GitHub just to see whether the branch is ready.
+- **Create PR:** Use **Create PR** from the session action bar once your branch has commits. If you work on a branch that already has a GitHub PR, Lody detects and links it automatically.
+- **In-app PR Review panel:** Click the PR badge at the top of a linked session — or any GitHub PR link inside chat messages, PR descriptions, comments, or Markdown previews — to inspect the title, description, commits, diff, live CI checks, and reviews inside Lody. Opening a PR link from another repository views it without binding it to the current session.
+- **PR lifecycle actions:** Mark drafts **Ready for review**, merge eligible PRs directly from Lody, and optionally delete the remote branch after merge.
+- **Commit & Push & Fix PR Comments:** After an agent turn on a PR-linked session, Lody checks for uncommitted changes or unpushed commits so you can trigger **Commit & Push** in one click, or click **Fix PR Comments** to send unresolved review feedback back to the agent.
 
-If you keep working on a branch that already has a PR, Lody also tries to detect that PR and attach
-it to the session automatically.
+## GitHub Merge Queue & Auto Delivery
 
-## PR Actions in Lody
+- **GitHub Merge Queue:** For repositories with Merge Queue enabled, Lody surfaces the queued PR status right in the session and sidebar, and enqueues ready PRs using the repository's configured merge queue method rather than bypassing branch protection.
+- **Auto Delivery:** Turn on per-session **Auto Delivery** to let Lody automatically mark draft PRs ready for review, diagnose and repair failing CI or Merge Queue checks, resolve merge conflicts, and drive the PR through to merge. See [Automations](/docs/automations) for full trigger and safety controls.
 
-Click the PR badge at the top of a linked session — or any GitHub PR link inside a conversation,
-PR description, comment, or Markdown file preview — to open the PR panel. From there you can review
-the PR title, description, branch, CI, comments, and reviews without leaving Lody. Opening a PR
-link for another repository or from a session without a repository binding opens that PR directly
-without associating it with the session.
+## Review comment sync
 
-Draft PRs show a **Ready for review** action in the PR panel. After the PR is ready and mergeable,
-you can also merge it from Lody and delete the branch after merge when GitHub still has the branch.
+In [Diff Viewer & Line Comments](/docs/diff-viewer), PR-linked sessions can publish inline review comments straight back to GitHub by toggling **Sync to GitHub**. Existing GitHub PR review threads also render inline on the diff so you can read feedback, reply back to GitHub, and ask the agent to apply fixes in the same place.
 
-## Commit and Push for PR Sessions
+## FAQ
 
-For GitHub-backed sessions that are linked to a PR, Lody checks the workspace after each agent turn.
-If there are uncommitted changes or local commits that have not been pushed yet, Lody can ask the
-agent to commit and push them to the PR branch.
+### Does turning on "Act as you" give Lody access to more repositories?
 
-You can still trigger **Commit & Push** manually from the session UI, or use **Fix PR Comments**
-when review comments need another pass.
+No. Repository access is governed strictly by the Lody GitHub App installation. **Act as you** only sets the GitHub user identity used for your own PRs, comments, reviews, and merges.
 
-## Review Comment Sync
+### Can teammates use my personal GitHub authorization on a shared machine?
 
-In [Diff Comments](/docs/diff-comments), PR-linked sessions can publish new line comments back to
-GitHub by enabling **Sync to GitHub**.
+No. Personal GitHub tokens are scoped strictly to your own actions; other workspace members never inherit your personal credentials.
 
-Existing GitHub PR Review line comments are also shown in Lody diffs, and replies from Lody are
-posted back to GitHub. This keeps review, code inspection, and follow-up agent work in one place.
+### Why didn't a repository show up after I clicked Manage?
+
+Check **Repository access** on the Lody GitHub App configuration page at GitHub first. If the repository is inside a GitHub Organization, an organization owner may need to approve the installation request before it appears in Lody.
+
+## Next
+
+<Cards>
+  <Card href="/docs/automations" title="Automations & Auto Delivery">
+    Automate CI failure fixes, Merge Queue checks, and draft-to-merge PR delivery.
+  </Card>
+  <Card href="/docs/diff-viewer" title="Diff Viewer & Line Comments">
+    Review round diffs and sync inline review comments directly with GitHub PRs.
+  </Card>
+  <Card href="/docs/worktrees" title="Worktrees">
+    Configure per-repo setup and cleanup scripts for every GitHub session.
+  </Card>
+  <Card href="/docs/gitlab" title="GitLab Integration">
+    Connect gitlab.com or self-hosted GitLab instances per machine.
+  </Card>
+</Cards>

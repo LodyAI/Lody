@@ -1,0 +1,96 @@
+---
+title: 슬래시 명령어 허브 (/)
+description: 데스크톱 슬래시 명령어 허브(/)를 사용해 문장 중간에 실행 설정을 바꾸고, 영어·중국어·병음으로 대화 작업을 검색하며, 저장된 프롬프트와 에이전트 ACP 명령어를 호출하세요.
+---
+
+# 슬래시 명령어 허브 (/)
+
+작성기에서 `/` 또는 중국어 입력기의 `、`를 입력하면 Lody의 통합 **슬래시 명령어 허브(Slash Command Hub)**가 열립니다. 키보드 중심 메뉴 하나에서 문장 중간에 모델과 에이전트 역할을 바꾸고, 모든 `⋯` 대화 작업을 실행하며, 워크스페이스의 저장된 프롬프트(Saved Prompts)를 삽입하고, 에이전트가 제공하는 ACP 명령어를 호출할 수 있습니다.
+
+<SlashCommandsPreview locale="ko" />
+
+## 여는 방법
+
+- **작성기 안에서:** 줄의 맨 앞이나 공백 뒤에서 `/` 또는 `、`를 입력합니다.
+- **세션 화면 어디서나:** 입력창 외부에 포커스가 있을 때 `/`를 누르면 작성기에 포커스가 이동하며 허브가 즉시 열립니다.
+- **탐색 및 확정:** `↑` / `↓`로 항목을 선택하고 `Enter`로 적용하거나 하위 범위를 열며 `Escape`로 닫습니다.
+
+## 네 가지 핵심 축
+
+허브는 21개의 내장 범위, 활성 런타임이 제공하는 동적 ACP `config:<id>` 제어 항목, 루트 바로 가기 토글(**Attach**, **Plan**, **Fast**, **Schedule**), 그리고 루트 `/`에서의 실시간 통합 검색을 하나로 묶습니다.
+
+### 1. 실행 설정 제어
+
+마우스로 이동하지 않고 다음 턴의 실행 방식을 바로 조정합니다.
+
+| 범위 | 제어 대상 |
+| --- | --- |
+| `/model` | 활성 모델 전환 (예: `/model:opus`) |
+| `/role` | [에이전트 역할](/ko/docs/agent-roles) 프리셋 적용 또는 `@멘션` 삽입 |
+| `/agent` | 세션의 AI 프로바이더 / Agent Config 전환 |
+| `/reasoning` | 추론 또는 사고(thinking) 강도 변경 |
+| `/permission` | 세션의 권한 모드 변경 |
+| `/mcp` | 세션에서 사용할 [MCP 서버](/ko/docs/mcp) 켜기/끄기 |
+| `/usage` | 현재 구독 할당량 및 사용 현황 확인 |
+| `/machine` | 대상 [머신](/ko/docs/machines) 전환 |
+| `/project` | 연결된 프로젝트 또는 저장소 선택/변경 |
+| `/branch` | 세션 브랜치 선택 또는 전환 |
+| `config:<id>` | 활성 런타임이 광고하는 동적 ACP 설정 옵션 |
+
+루트 `/`에서는 **Attach**(파일·이미지 첨부), **Plan**(Plan 모드 전환), **Fast**(지원 시 Fast 모드 전환), **Schedule**([예약 작업](/ko/docs/scheduled-tasks) 생성) 원스텝 토글도 바로 사용할 수 있습니다.
+
+<Callout type="idea" title="키보드 고급 활용 팁">
+- **문장 중간 콜론 문법:** 공백 뒤 아무 위치에서나 `/model:opus`나 `/role:reviewer`를 입력하면 설정이 적용되고 토큰은 프롬프트에서 깔끔하게 제거됩니다.
+- **여러 설정 연속 변경 (`⇧Enter`):** 항목에서 `Shift+Enter`를 누르면 적용 직후 루트 `/`로 바로 돌아가 다음 설정을 이어서 바꿀 수 있습니다.
+- **전환 대신 멘션 (`⌥Enter`):** `/role`에서 에이전트 역할을 선택한 뒤 `Alt/Option+Enter`를 누르면 세션의 활성 역할을 바꾸는 대신 `@멘션`으로 삽입합니다.
+- **MCP 서버 다중 선택 (`⌘Enter`):** `/mcp` 안에서 서버를 여러 개 토글한 뒤 `Cmd/Ctrl+Enter`로 한 번에 확정합니다.
+- **방금 바꾼 설정 되돌리기 (`⌘Z`):** 허브로 설정을 변경한 직후 `Cmd/Ctrl+Z`를 누르면 직전의 실행 설정 변경을 취소합니다.
+</Callout>
+
+### 2. 모든 `⋯` 대화 작업
+
+세션 `⋯` 메뉴의 모든 항목을 루트 `/`에서 바로 검색하거나 `/session-actions`, `/status`, `/snooze`, `/fork`, `/automation`, `/share`, `/copy`, `/open` 범위에서 실행할 수 있습니다.
+
+검색은 **영어, 중국어, 병음(Pinyin)**을 지원합니다.
+
+| 작업 | 검색어 예시 |
+| --- | --- |
+| 정리됨(Settled)으로 표시 | `settle`, `wancheng`, `完成` |
+| 나중에 보기(Snooze) | `snooze`, `shaohou`, `稍后` |
+| 세션 포크 | `fork`, `fencha`, `分叉` |
+| 자동 전달(Auto Delivery) 전환 | `auto-delivery`, `zidongjiaofu`, `自动交付` |
+| 공유, 복사, 열기, 보관, 고정 | `share`, `copy`, `open`, `archive`, `pin` |
+
+### 3. 프롬프트 단축키 (Prompt Shortcuts)
+
+<SettingsSpotlightPreview locale="ko" target="prompts" />
+
+[프롬프트 단축키](/ko/docs/prompt-shortcuts)(`/prompts`)는 **Settings → Prompts**에서 관리하는 워크스페이스 공용 프롬프트 템플릿입니다. 선택하면 내부에 포함된 [`@멘션`, `$스킬`, `#이슈`](/ko/docs/mention)가 그대로 유지된 채 편집 가능한 본문이 작성기에 펼쳐지며, 프로젝트·머신·에이전트 범위로 자동 필터링됩니다.
+
+### 4. 에이전트 ACP 명령어
+
+작성기가 비어 있을 때 `/commands`(및 루트 `/` 검색)에는 활성 AI 프로바이더가 ACP를 통해 제공하는 슬래시 명령어가 표시됩니다(런타임과 설치 버전에 따라 `/review`, `/compact`, `/undo` 등).
+
+에이전트 명령어는 각 머신의 AI 프로바이더별로 캐시되므로, CLI를 업데이트하거나 환경을 바꾼 뒤에는 목록을 새로 고쳐야 합니다.
+
+- **Lody 앱에서:** **Settings → AI Providers**에서 해당 프로바이더의 새로고침 버튼을 클릭합니다.
+- **CLI에서:** 소유 머신에서 `lody agent-config refresh-capabilities <idOrName>`을 실행합니다.
+
+자세한 내용은 [AI 프로바이더](/ko/docs/ai-providers)와 [CLI: 에이전트, MCP, Today 및 자동화](/ko/docs/cli-automation)를 참고하세요.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/prompt-shortcuts" title="프롬프트 단축키">
+    프로젝트·머신·에이전트 범위와 내장 멘션이 포함된 재사용 `/명령` 템플릿을 만듭니다.
+  </Card>
+  <Card href="/ko/docs/mention" title="멘션 (@ & $)">
+    파일, 세션, 에이전트 역할, 이슈, PR, 스킬을 인라인으로 참조합니다.
+  </Card>
+  <Card href="/ko/docs/keyboard-shortcuts" title="키보드 단축키">
+    전체 명령 팔레트, 세션 탐색, 전역 단축키를 살펴봅니다.
+  </Card>
+  <Card href="/ko/docs/agent-roles" title="에이전트 역할">
+    /role로 적용하거나 @role로 위임할 수 있는 재사용 프리셋을 만듭니다.
+  </Card>
+</Cards>

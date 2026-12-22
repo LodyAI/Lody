@@ -1,66 +1,169 @@
 ---
 title: Recommended Workflow
-description: Recommended Lody workflow for splitting tasks, running agents in parallel, reviewing diffs, creating PRs, and archiving completed sessions.
+description: Build a high-leverage Lody workflow — combine parallel Git worktrees, @Agent Role teams, reusable Prompt Shortcuts (/commands), Today notes, live previews, Automations, and native mobile follow-ups.
 ---
 
 # Recommended Workflow
 
-Lody currently treats [GitHub integration](/docs/github) and [Worktrees](/docs/worktrees) as core
-capabilities, so we recommend using them as your default workflow.
+Lody is built around **parallel, reviewable, and repeatable agent work**: instead of pushing one giant prompt through a single thread, split work into focused tasks, orchestrate specialized `@role` Agent Teams across isolated [worktrees](/docs/worktrees), and save every repeatable prompt into a workspace [Prompt Shortcut](/docs/prompt-shortcuts).
 
-Before you start, complete the [Quick Start setup](/docs/quickstart).
+Before you start, finish [Quick Start](/docs/quickstart) and run through [Your First Session](/docs/first-session).
 
-## Break Work into Small Tasks
+## The daily loop
 
-Because agents have context limits, running several small tasks in parallel usually works better
-than pushing one large, complex task in a single conversation. Before you begin, split your work
-into atomic features or fixes. This lets you use worktree-level file isolation for parallel
-development, which reduces waiting time.
+<Steps>
+<Step>
 
-## Parallel Development
+### 1. Capture ideas and launch focused tasks
 
-After splitting requirements, describe one feature or fix per conversation in the home-page
-composer. In this workflow, one conversation maps to one feature or fix, usually one PR. You can
-run as many parallel conversations as your machine and context-switching capacity allow. For the
-product model behind this — isolated worktrees, mixed agents, and team visibility — see
-[Parallel Coding Agents](/docs/parallel-agents).
+Keep **one session = one focused change** (a single bug fix, refactor, or PR/MR). Smaller scope keeps agent context sharp and diffs fast to read.
 
-When Lody finishes a round, it sends a [notification](/docs/notification). Clicking the notification
-takes you to the related session. If you are comfortable reading code, review the changed files
-directly in Lody. If not, copy the branch name under that session in the left sidebar and switch to
-that branch in your preferred development environment for end-to-end testing.
+- **Capture in Today:** Jot down rough ideas, follow-ups, and prompts in [Today](/docs/today) as you work. When an item is ready, select it and click **Convert to task** — Lody pre-fills the composer with the node and its subtree, then replaces the note with a live status mention.
+- **Start fast with Prompt Shortcuts:** For recurring tasks like bug triage, PR audits, or release checks, type `/<slug>` in the composer to expand a saved [Prompt Shortcut](/docs/prompt-shortcuts) with embedded `@role`, `$skill`, and `@file` references already wired up.
 
-Once the result is basically ready, click **Create PR** above the conversation. Lody creates a PR
-with the full requirement and implementation summary, and links it to the conversation. You can then
-click the linked PR button to jump directly to the PR on GitHub.
+</Step>
+<Step>
 
-## AI Review Loop
+### 2. Parallelize with Worktrees — or delegate to an `@role` Agent Team
 
-If you connect Claude Code, Codex, Devin, or similar tools to your repository, they can review each
-PR in detail. After review comments arrive, you can ask Lody something like:
-`Fetch PR comments, evaluate whether each point is valid, fix valid issues and mark them resolved, otherwise reply with reasoning.`
-Lody will fetch PR comments, evaluate them, apply fixes, and push a new commit. This triggers the
-next AI review round (automatically, or manually via `@`) until no obvious issues remain.
+Run independent tasks side by side from the Home composer or Quick Session (`Cmd/Ctrl+Shift+N`). Each Git session gets its own isolated [worktree](/docs/worktrees) and branch, so agents never overwrite each other's files.
 
-## Archive Completed Sessions
+- **Works everywhere you host Git:** [GitHub](/docs/github), [GitLab](/docs/gitlab), and [Local Projects](/docs/local-project).
+- **Mix providers freely:** run Claude Code on an architectural refactor, Codex on unit tests, Antigravity on UI polish, and Kimi Code on docs — simultaneously in the same workspace.
+- **Orchestrate an Agent Team with `@role`:** when a task spans multiple repos, files, or implement-and-review passes, let one coordinator session delegate to specialized [Agent Roles](/docs/agent-roles) (`@fixer`, `@reviewer`, `@docs`). Child sessions fold under the parent with zero unread spam and automatically wake the coordinator with completion receipts (see [Multi-Agent Collaboration](/docs/agent-collaboration)).
 
-When a PR is merged, that session has completed its job. Unless a related bug appears, we do not
-recommend continuing unrelated work in the same session. Use the [archive action](/docs/session#archive-sessions)
-in the sidebar to remove completed sessions from your active list.
+<SessionListPreview locale="en" />
 
-Archiving can reclaim the managed worktree directory while keeping the conversation and
-local branch. Save needed ignored files outside the worktree first; see
-[Worktree retention and recovery](/docs/worktrees#automatic-cleanup).
+</Step>
+<Step>
 
-## Periodically Delete Archived Sessions
+### 3. Review per-round diffs, previews & GenUI — and steer without waiting
 
-When you no longer need a conversation, [delete the archived session](/docs/session#delete-sessions)
-to permanently remove its history. This does not delete the preserved local Git branch or its
-backup commits; it is not a way to reclaim all repository storage.
+When a round finishes, Lody sends a [notification](/docs/notification) and lists every edited file directly below the reply.
 
-## Non-GitHub Projects
+- **Targeted code feedback:** inspect per-round patches and leave [line comments](/docs/diff-viewer), then click **Send to chat** to send exact file-and-line feedback back to the agent.
+- **Visual & interactive checks:** open [Lody Preview](/docs/preview) beside chat to test web apps or mobile simulators and attach UI annotations, or ask for a [GenUI](/docs/genui) breakdown when comparing architecture trade-offs or release metrics.
+- **Don't wait for idle:** queue follow-up prompts while an agent is busy, edit queued drafts in place, or use the [Slash Command Hub (`/`)](/docs/slash-commands) to adjust `/model`, `/role`, or `/mcp` mid-sentence.
 
-This workflow is best for projects hosted on GitHub. For work that is not GitHub-backed, add the
-directory as a [Local Project](/docs/local-project). Local projects still support chat, file lists,
-diff review, mobile access, and Lody Preview, but GitHub-specific PR and CI automation is not
-available.
+<ConversationDiffPreview locale="en" />
+
+</Step>
+<Step>
+
+### 4. Cross-review, automate, and stay unblocked on mobile
+
+Once the implementation looks solid, let Lody carry the repetitive verification and delivery work:
+
+- **Run a fresh `@reviewer` pass:** mention `@reviewer` in the conversation to inspect the branch in an independent context, or generate a standalone HTML report with [Lody Review](/docs/lody-review).
+- **Automate checks & shipping:** create a PR/MR and enable [Auto Delivery](/docs/automations) (`/auto-delivery`) to ready drafts, wait for CI, fix failing checks (including GitHub Merge Queue checks) or merge conflicts, and merge when green — or register custom [Automations](/docs/automations) to wait on builds, deployments, or external APIs.
+- **Keep moving away from your desk:** leave machines running in [Daemon Mode](/docs/cli#daemon-mode) and approve permissions, inspect diffs, or send follow-ups from the [native iOS & Android apps](/docs/mobile).
+
+</Step>
+<Step>
+
+### 5. Settle and archive to reclaim worktrees
+
+When a PR/MR merges (or a task finishes), mark the session **Settled** or **Archive** it from the sidebar — or enable **Archive after merge** in [Automations](/docs/automations).
+
+Archiving clears your active list and reclaims managed [worktree](/docs/worktrees) directories on disk while preserving conversation history and the local Git branch. Move out any untracked or ignored build artifacts you still need before archiving.
+
+</Step>
+</Steps>
+
+## Four habits that compound your workflow
+
+Once the daily loop feels natural, these four practices turn Lody from a multi-tab chat tool into a repeatable engineering system:
+
+### 1. Build a small `@role` Agent Team
+
+Instead of re-explaining machine, provider, model, and permission preferences every time you start a task, define 3–4 [Agent Roles](/docs/agent-roles) (for example `@architect`, `@fixer`, `@reviewer`, and `@docs`) with clear `description` fields and optional Role Memory.
+
+Then drive an entire multi-agent workflow from a single coordinator prompt:
+
+```text
+Inspect PR #218 and the linked issue.
+
+1. Ask @fixer to reproduce the failing edge case in a fresh worktree and push a minimal fix with tests.
+2. Ask @reviewer for a read-only pass on @fixer's commit and send any P0/P1 findings back to @fixer.
+3. Once @reviewer signs off, ask @docs to update the affected user guide if behavior changed.
+4. Summarize the final commits, checks, and anything that needs my decision.
+```
+
+Each role runs with its frozen machine, model, and permission boundaries, folds neatly under your coordinator session, and escalates back to you only when results are ready or a decision is needed.
+
+### 2. Save recurring prompts as Prompt Shortcuts (`/slug`)
+
+Any time you catch yourself writing a strong multi-step prompt twice, save it in **Settings → Prompts** as a [Prompt Shortcut](/docs/prompt-shortcuts).
+
+- **Bake in live references:** embed `@role` (to launch your Agent Team in one command), `$skill` (to enforce team standards), `@file`, and `#issue` / `#pr`.
+- **Scope where it belongs:** leave a shortcut unscoped for workspace-wide use, or scope it to a specific **Project**, **Machine**, or **Agent** so `/` stays clean and accurate.
+- **Upgrade the whole team at once:** Prompt Shortcuts automatically sync across every member's desktop, web, iOS, and Android client.
+
+| Example command | Scope | What to put inside |
+| --- | --- | --- |
+| **`/review-loop`** | Anywhere in workspace | Your standard `@reviewer` ↔ implementing session review-and-fix protocol with a 2-round cap |
+| **`/triage`** | Specific GitHub repo | Check open PRs/issues, map overlap, reuse live sessions, and dispatch independent fixes to `@fixer` |
+| **`/release-check`** | Specific repo + Agent | Combine `$release-checklist` skill, key config `@file` mentions, and a visual [GenUI](/docs/genui) readiness summary |
+
+### 3. Pair Prompt Shortcuts with Skills and Scheduled Tasks
+
+Keep coding conventions, review rubrics, and release checklists versioned in Git as [`SKILL.md`](/docs/skills) files, then reference `$skill` inside your Prompt Shortcuts and Agent Roles so instructions never drift across copies.
+
+For recurring maintenance — nightly dependency checks, flaky-test triage, or daily repo summaries — move the prompt onto a [Scheduled Task](/docs/scheduled-tasks) targeting an Agent Role, or wire up a custom condition wait in [Automations](/docs/automations).
+
+### 4. Stay fast across keyboard, CLI, and external bots
+
+- **Keyboard-first control:** use [`/` Slash Command Hub](/docs/slash-commands) for mid-sentence `/model`, `/role`, `/mcp`, and `⋯` session actions, plus [Keyboard Shortcuts](/docs/keyboard-shortcuts) for navigation.
+- **External dispatchers:** if you also work inside external agents or chat bots (such as Grok Bot, Muse, or terminal scripts), install the official [`lody-cli` skill](/docs/lody-skills) so they can dispatch tasks straight to your Agent Roles in Lody via `lody session create --agent-role`.
+
+## Choosing the right parallelism pattern
+
+Lody gives you six distinct ways to branch, parallelize, or hand off work. Pick the lightest one that fits:
+
+| Pattern | Working directory & files | Context carried over | Best for |
+| --- | --- | --- | --- |
+| **New session** | Fresh [worktree](/docs/worktrees) (or chosen project checkout) | None — clean prompt | Independent features, bug fixes, and parallel PRs/MRs |
+| **Fork to new worktree** | New isolated worktree from committed `HEAD` | Conversation history up to the forked reply | Exploring an alternative implementation without touching uncommitted files |
+| **Fork to current workspace** | Shared directory & uncommitted edits (new tab) | Conversation history up to the forked reply | Spinning up a second thread on the same checkout (e.g., tests or docs) |
+| **Side Chat** | Shared directory in the right sidebar | Latest eligible reply | Quick questions, sanity checks, or narrow review without cluttering the main thread |
+| **Multi-Agent Orchestration** | Child tabs or separate worktrees across machines | Explicit task prompt + automatic completion receipt | Letting one coordinator agent delegate to `@role` workers and loop reviews ([guide](/docs/agent-collaboration)) |
+| **Live Handoff** | Exact same worktree, branch, and diffs | Full live conversation | Inviting a teammate into your active session to pick up where you left off ([guide](/docs/session-handoff)) |
+
+## FAQ
+
+### How many parallel sessions should I run at once?
+
+Start with 2–3 independent tasks until you find a comfortable review cadence. Most people bottleneck on reviewing diffs, not on how many agents their machine can run. Check [Device Resource Monitoring](/docs/device-resource-monitoring) if you run heavy builds in parallel.
+
+### When should I use a Prompt Shortcut vs. an Agent Role vs. a Skill?
+
+Use a **[Prompt Shortcut](/docs/prompt-shortcuts)** for repeatable *prompts* you trigger with `/slug` (including multi-agent `@role` workflows). Use an **[Agent Role](/docs/agent-roles)** for repeatable *execution setups* (machine + provider + model + permissions + persona) and delegation targets. Use a **[Skill](/docs/skills)** for version-controlled `SKILL.md` playbooks living in your repo or machine.
+
+### Does this workflow work with GitLab or local-only Git repositories?
+
+Yes. [GitLab](/docs/gitlab) supports worktrees, merge requests, CI tracking, and Auto Delivery with parity to GitHub. [Local Projects](/docs/local-project) support isolated Git worktrees, per-round diffs, line comments, embedded terminals, and Lody Preview — only hosted PR/MR automation requires a GitHub or GitLab remote.
+
+### Should I keep reusing one session after a PR merges?
+
+Avoid reusing a finished session for unrelated work. Archiving it frees the managed worktree and keeps your next task's context clean and focused. You can always restore or inspect archived sessions from the sidebar Archive view.
+
+### What happens if my machine hits a provider quota limit mid-day?
+
+Turn on **Recover from capacity limits** under [Automations](/docs/automations) so Lody automatically resumes paused turns once capacity returns, or switch to another provider mid-session from the composer run-config menu (see [Sessions](/docs/session)).
+
+## Next
+
+<Cards>
+  <Card href="/docs/agent-collaboration" title="Multi-Agent Collaboration">
+    Practical coordinator playbooks for delegating fixes and reviews across `@roles`, repos, and machines.
+  </Card>
+  <Card href="/docs/prompt-shortcuts" title="Prompt Shortcuts">
+    Save repeatable `/command` prompt templates with scope filters and embedded `@role`, `$skill`, and `@file` mentions.
+  </Card>
+  <Card href="/docs/agent-roles" title="Agent Roles">
+    Define your reusable `@fixer`, `@reviewer`, and `@docs` team with pinned models, permissions, and Memory.
+  </Card>
+  <Card href="/docs/automations" title="Automations & Auto Delivery">
+    Automate long-running waits, CI fixes, Merge Queue checks, and post-merge archiving.
+  </Card>
+</Cards>

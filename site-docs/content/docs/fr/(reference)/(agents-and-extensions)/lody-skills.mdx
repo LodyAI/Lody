@@ -1,0 +1,144 @@
+---
+title: Lody Skills
+description: Installez les Agent Skills officiels depuis LodyAI/skills (lody et lody-cli) afin que des agents et bots externes — comme Grok Bot, Muse, Claude Code ou Codex — comprennent Lody et délèguent ou suivent des tâches via la CLI Lody.
+---
+
+# Lody Skills
+
+Lody publie un ensemble officiel d'Agent Skills installables sur [`github.com/LodyAI/skills`](https://github.com/LodyAI/skills). Installez-les dans des **agents externes, bots de messagerie et assistants de code** — tels que **Grok Bot**, **Muse**, Claude Code, Codex ou vos propres orchestrateurs — pour qu'ils maîtrisent les workflows Lody et puissent déléguer, poursuivre et suivre des tâches de façon fiable via la CLI `lody`.
+
+<Callout type="info" title="Intégrés dans Lody vs installables pour les agents externes">
+
+- **Dans une session Lody :** Lody expose déjà automatiquement ses skills intégrés (`lody`, `lody-automations`, `genui`) via le serveur MCP intégré `lody` — aucune installation n'est nécessaire pour demander *« Que peut faire Lody ? »* dans Lody.
+- **Hors de Lody (bots et agents externes) :** Installez `LodyAI/skills` sur n'importe quel agent ou machine externe afin qu'il puisse répondre sur Lody et piloter la CLI `lody` avec précision.
+- Vous cherchez comment Lody analyse les fichiers `SKILL.md` de *votre* dépôt ? Consultez [Skills](/fr/docs/skills).
+
+</Callout>
+
+## Skills officiels disponibles
+
+| Skill | Idéal pour | Ce qu'il apprend à l'agent |
+| --- | --- | --- |
+| **`lody`** | Guide produit et conseils de workflow | Espaces de travail, sessions, onglets, worktrees, fournisseurs d'IA, Rôles d'agent, serveurs MCP, aperçus, notes Today, planifications, automatisations, partage d'équipe, dépannage et accès à la documentation publiée ou au code open source. |
+| **`lody-cli`** | Déléguer et suivre des tâches via la CLI | Piloter `lody` (ou `npx -y lody` sans installation) de bout en bout : vérifier l'authentification en toute sécurité, découvrir espaces de travail, machines, projets, fournisseurs et Rôles, lancer `session create` / `chat` / `status` / `observe` / `history`, gérer Today, planifications et automatisations, et demander confirmation avant toute commande destructive. |
+
+## Installation
+
+Installez les deux skills officiels ensemble, ou ajoutez un skill précis au niveau global afin que tout agent externe sur cette machine puisse le charger :
+
+<Tabs items={['Tout installer (recommandé)', 'Installer lody-cli en global', 'Installer lody en global']}>
+<Tab value="Tout installer (recommandé)">
+
+```bash
+npx skills add LodyAI/skills
+```
+
+</Tab>
+<Tab value="Installer lody-cli en global">
+
+```bash
+npx skills add LodyAI/skills --skill lody-cli -g
+```
+
+</Tab>
+<Tab value="Installer lody en global">
+
+```bash
+npx skills add LodyAI/skills --skill lody -g
+```
+
+</Tab>
+</Tabs>
+
+Le skill `lody-cli` fonctionne aussi bien avec `lody` installé via l'installeur officiel (`lody …`) ou npm (`npm install -g lody`) qu'avec une exécution ponctuelle `npx -y lody …`. Voir [Référence CLI](/fr/docs/cli#installation) pour l'installation et les prérequis Node.js.
+
+## Déléguer des tâches depuis des agents externes avec `lody-cli`
+
+Un scénario courant consiste à utiliser un assistant personnel, un bot de chat ou un agent externe (par exemple **Grok Bot**, **Muse** ou un agent terminal autonome) comme point d'entrée, pendant que Lody exécute le travail de développement sur vos machines connectées et leurs worktrees isolés.
+
+<Steps>
+<Step>
+
+### Authentifiez l'hôte qui exécute l'agent externe
+
+Connectez-vous une fois sur la machine hébergeant votre agent externe :
+
+```bash
+# Connexion interactive par navigateur (à lancer dans votre terminal)
+lody login
+
+# Connexion sans interface (hôte de bot, serveur SSH ou conteneur)
+lody login --auth <cli-token>
+```
+
+Générez un CLI Token dans **Paramètres → Compte → CLI Token**. Le daemon local Lody n'est requis que si les tâches s'exécutent sur **cette même machine** ; déléguer vers *une autre* machine en ligne de votre espace de travail ne demande que la connexion au compte.
+
+</Step>
+<Step>
+
+### Installez le skill `lody-cli` pour cet agent
+
+Exécutez `npx skills add LodyAI/skills --skill lody-cli -g` (ou ciblez le répertoire de skills de cet agent) afin qu'il charge les instructions officielles `lody-cli` dès que vous lui demandez de confier une tâche à Lody.
+
+</Step>
+<Step>
+
+### Demandez à l'agent externe de déléguer en langage naturel
+
+Par exemple, dans Grok Bot, Muse ou un autre agent de code :
+
+> « Utilise Lody CLI pour confier à mon rôle `Reviewer` sur `acme/web-app` l'audit de la PR #142, attends le résultat et résume-moi ici les constats P0/P1. »
+
+Comme les agents externes s'exécutent hors de Lody (sans variables d'environnement `LODY_SESSION_ID` ni `LODY_WORKSPACE_ID`), le skill `lody-cli` guide l'agent à travers une découverte, une délégation et une vérification explicites :
+
+```bash
+# 1. Découvrir l'espace de travail et les Rôles disponibles (ou machines en ligne et fournisseurs)
+lody workspace list --json
+lody agent-role list --json
+
+# 2. Déléguer la tâche et attendre la réponse de l'agent
+lody session create \
+  --workspace my-team \
+  --agent-role Reviewer \
+  --repo acme/web-app \
+  --wait --json \
+  "Audite la PR #142 pour détecter les régressions et résume les constats P0/P1."
+
+# 3. Poursuivre l'échange ou consulter l'avancement et l'historique
+lody session chat <sessionId> --wait "Ajoute un test de régression pour le cas limite trouvé."
+lody session status <sessionId>
+lody session history <sessionId> --json
+```
+
+</Step>
+</Steps>
+
+<Callout type="idea" title="Utilisez les Rôles d'agent pour déléguer avec un seul indicateur">
+Définissez des [Rôles d'agent](/fr/docs/agent-roles) réutilisables (par exemple `Reviewer`, `Frontend` ou `Release`) afin que les agents externes n'aient qu'à passer `--agent-role <nom>` au lieu de combiner `--machine`, `--agent-config`, `--model` et `--mode` à chaque délégation.
+</Callout>
+
+## Garde-fous de sécurité et de fiabilité intégrés à `lody-cli`
+
+Installer `lody-cli` évite les erreurs les plus fréquentes lorsqu'un agent externe tente de deviner les options CLI tout seul :
+
+- **Pas de blocage sur la connexion navigateur :** le skill ne lance jamais un `lody login` nu dans un shell non interactif ; il sonde l'authentification avec `lody workspace list --json` et vous indique quand une connexion terminal ou `--auth` est requise.
+- **Pas de réessais en double à l'aveugle :** `session create` et `session chat` ne dédupliquent pas. Si `--wait` expire ou se déconnecte, le skill demande à l'agent de conserver l'identifiant de session et de vérifier `session status`, `session history` ou `session observe --jsonl --follow` avant toute nouvelle action.
+- **Confirmation explicite avant les commandes destructrices :** demande votre accord avant `session delete`, `agent-config delete` / `update`, `mcp remove` / `set`, `schedule delete` / `edit`, `today rm`, `workspace export` / `import`, `logout` ou `daemon stop` / `restart`.
+- **Distinction claire entre intérieur et extérieur de Lody :** dans une session Lody, privilégie les outils MCP intégrés pour l'orchestration par lots et les cartes de confirmation ; à l'extérieur, utilise des options explicites (`--workspace`, `--machine`, `--agent-config` / `--agent-role`) et la sortie `--json`.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/skills" title="Skills">
+    Découvrez comment Lody analyse les répertoires `SKILL.md` projet et globaux et les invoque via `@` ou `$`.
+  </Card>
+  <Card href="/fr/docs/cli" title="Référence CLI">
+    Installez la CLI `lody`, configurez les jetons `--auth` sans interface, gérez le daemon et parcourez les 28 commandes.
+  </Card>
+  <Card href="/fr/docs/cli-sessions" title="CLI : Sessions, Projets et Git">
+    Référence complète des options pour `lody session create`, `chat`, `observe`, `history`, `project` et `machine`.
+  </Card>
+  <Card href="/fr/docs/agent-roles" title="Rôles d'agent">
+    Créez des préréglages réutilisables machine + fournisseur + modèle ciblables par les agents externes via `--agent-role`.
+  </Card>
+</Cards>
