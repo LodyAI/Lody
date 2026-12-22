@@ -133,12 +133,18 @@ function TestApp({
   store,
   includeGlobal = false,
   remountTarget = false,
+  sessionOverrides,
 }: {
   remountTarget?: boolean;
   includeGlobal?: boolean;
   targetSlug: string;
   renderVersion: number;
   store: Store;
+  sessionOverrides?: Partial<{
+    isOptimistic: boolean;
+    isPending: boolean;
+    isRetrying: boolean;
+  }>;
 }) {
   void renderVersion;
 
@@ -157,9 +163,9 @@ function TestApp({
             bootstrapSnapshot: null,
             hasLocalToken: false,
             hasRawUser: true,
-            isOptimistic: false,
-            isPending: false,
-            isRetrying: false,
+            isOptimistic: sessionOverrides?.isOptimistic ?? false,
+            isPending: sessionOverrides?.isPending ?? false,
+            isRetrying: sessionOverrides?.isRetrying ?? false,
             error: null,
             confirmedUnauthenticated: false,
           },
@@ -854,6 +860,107 @@ describe('useOrganization list recovery', () => {
     ]);
     expect(latestOrganizationState?.activeOrganization?.id).toBe('workspace-first-login');
     expect(latestOrganizationState?.error).toBeNull();
+  });
+
+  it('waits for an in-flight null-data refetch without burning retries into a transient error', async () => {
+    const workspace = createOrganization('workspace-in-flight', 'target-workspace', 'Target');
+    let state: {
+      data: TestOrganization[] | null;
+      isPending: boolean;
+      isRefetching: boolean;
+      error: Error | null;
+    } = {
+      data: null,
+      isPending: false,
+      isRefetching: true,
+      error: null,
+    };
+    organizationMocks.authClient = {
+      ...(organizationMocks.authClient as object),
+      useListOrganizations: () => ({
+        ...state,
+        refetch: organizationMocks.refetchOrganizations,
+      }),
+    };
+
+    await renderApp();
+    for (let i = 0; i < 8; i += 1) await advance(50);
+
+    expect(latestOrganizationState?.organizationsLoading).toBe(true);
+    expect(latestOrganizationState?.organizations).toBeUndefined();
+    expect(latestOrganizationState?.organizationsError).toBeNull();
+    expect(latestOrganizationState?.error).toBeNull();
+
+    state = { data: [workspace], isPending: false, isRefetching: false, error: null };
+    await renderApp();
+    expect(latestOrganizationState?.organizationsLoading).toBe(false);
+    expect(latestOrganizationState?.organizations?.map((org) => org.id)).toEqual([
+      'workspace-in-flight',
+    ]);
+    expect(latestOrganizationState?.error).toBeNull();
+
+    // Background refetch after data is loaded must not clear organizations back to undefined.
+    state = { data: [workspace], isPending: false, isRefetching: true, error: null };
+    await renderApp();
+    expect(latestOrganizationState?.organizations?.map((org) => org.id)).toEqual([
+      'workspace-in-flight',
+    ]);
+  });
+
+  it('keeps loading during an optimistic or pending session without burning retries, and preserves loaded lists during session retry', async () => {
+    const workspace = createOrganization('workspace-ready', 'target-workspace', 'Target');
+    let data: TestOrganization[] | null = null;
+    let sessionOverrides: {
+      isOptimistic?: boolean;
+      isPending?: boolean;
+      isRetrying?: boolean;
+    } = { isOptimistic: true };
+    organizationMocks.authClient = {
+      ...(organizationMocks.authClient as object),
+      useListOrganizations: () => ({
+        data,
+        isPending: false,
+        isRefetching: false,
+        error: null,
+        refetch: organizationMocks.refetchOrganizations,
+      }),
+    };
+
+    const renderWithSession = async () => {
+      if (!container) {
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        root = createRoot(container);
+      }
+      await act(async () => {
+        root?.render(
+          createElement(TestApp, {
+            targetSlug: 'target-workspace',
+            renderVersion: 0,
+            store: createStore(),
+            sessionOverrides,
+          })
+        );
+      });
+    };
+
+    await renderWithSession();
+    for (let i = 0; i < 8; i += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      await renderWithSession();
+    }
+    expect(latestOrganizationState?.organizationsLoading).toBe(true);
+    expect(latestOrganizationState?.organizationsError).toBeNull();
+    expect(latestOrganizationState?.error).toBeNull();
+
+    data = [workspace];
+    sessionOverrides = { isRetrying: true };
+    await renderWithSession();
+    expect(latestOrganizationState?.organizations?.map((org) => org.id)).toEqual([
+      'workspace-ready',
+    ]);
   });
 
   it('prevents a slow ordinary workspace switch from clobbering a newer encrypted workspace selection', async () => {
