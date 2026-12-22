@@ -1678,13 +1678,13 @@ export function ChatComposer({
     commentReferenceItems.length > 0 ||
     visualAnnotationReferenceItems.length > 0;
   const focusHintBinding = commands.getKeybindingsFor('session.focusInput')[0];
-  // Only when the box is idle: desktop, has a focus binding, and nothing entered/attached
-  // yet (so the chip never collides with text or thumbnails). focus-within hides it too.
+  // The hint shares the card's top-right corner with header actions such as Revert.
   // A dialog's prompt already holds focus; ⌘L names the page's composer.
   const showFocusHint =
     !isModal &&
     focusHintSupported &&
     Boolean(focusHintBinding) &&
+    !headerStrip &&
     !promptValue &&
     !composerHasAttachments &&
     visiblePromptSuggestion === null;

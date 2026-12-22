@@ -15,12 +15,13 @@ vi.mock('../src/components/mentions/mention-agent-role-source', async (importOri
 
 import { ChatComposer } from '../src/components/chat/chat-composer';
 import { initI18n } from '../src/i18n';
+import { commands } from '../src/lib/commands';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
-describe('ChatComposer focusOnContainerClick', () => {
+describe('ChatComposer focus', () => {
   let root: Root;
   let container: HTMLDivElement;
 
@@ -29,7 +30,7 @@ describe('ChatComposer focusOnContainerClick', () => {
     vi.stubGlobal(
       'matchMedia',
       vi.fn().mockImplementation((query: string) => ({
-        matches: false,
+        matches: query === '(pointer: fine)',
         media: query,
         onchange: null,
         addListener: vi.fn(),
@@ -50,6 +51,35 @@ describe('ChatComposer focusOnContainerClick', () => {
     });
     container.remove();
     vi.unstubAllGlobals();
+  });
+
+  it('hides the focus shortcut until the agent switch banner is dismissed', async ({
+    onTestFinished,
+  }) => {
+    onTestFinished(
+      commands.register({
+        id: 'session.focusInput',
+        title: 'Focus input',
+        keybindings: ['Ctrl+l'],
+        run: () => {},
+      })
+    );
+    const render = (switching: boolean) =>
+      act(async () => {
+        root.render(
+          <ChatComposer
+            promptValue=""
+            onPromptChange={() => {}}
+            headerStrip={switching && <button>Revert</button>}
+          />
+        );
+      });
+    const hint = () => container.querySelector('[title="Press Ctrl+L to focus"]');
+
+    await render(true);
+    expect(hint()).toBeNull();
+    await render(false);
+    expect(hint()).not.toBeNull();
   });
 
   it('does not steal focus from an embedded input', async () => {
