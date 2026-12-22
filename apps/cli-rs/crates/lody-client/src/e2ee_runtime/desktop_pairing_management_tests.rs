@@ -495,8 +495,12 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                 workspace_id,
                 record_hex,
                 evidence_hex,
+                machine_pairing_session_id,
                 ..
             } => {
+                if let Some(session) = &machine_pairing_session_id {
+                    self.members.lock().machines.admitted(session);
+                }
                 if let Some(evidence) = &evidence_hex {
                     let gate = self.members.lock().admission_gate.take();
                     if let Some((entered, release)) = gate {

@@ -133,6 +133,8 @@ pub(crate) struct PendingMachineOfferState {
     pub(crate) claim_secret: Zeroizing<[u8; 32]>,
     pub(crate) expires_at: u64,
     pub(crate) lifecycle: MachineOfferLifecycle,
+    /// The relay's claim as last shown to the user, after its MAC verified.
+    pub(crate) claim_reply: Option<Value>,
 }
 
 pub(super) struct PairCompleteOutcome {
@@ -1811,6 +1813,7 @@ impl LoroE2eeRuntimeEngine {
                         claim_secret: claim_secret_bytes,
                         expires_at: expires_at_ms,
                         lifecycle: MachineOfferLifecycle::Offered,
+                        claim_reply: None,
                     },
                 );
 
@@ -1947,6 +1950,7 @@ impl LoroE2eeRuntimeEngine {
                             }
                         }
                     }
+                    current.claim_reply = Some(reply.clone());
                     return encode_s5(
                         "e2eeMachineOffer",
                         E2eeMachineOfferResult {

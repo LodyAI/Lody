@@ -765,6 +765,12 @@ mod tests {
             "desktop_remove_member",
             "desktop_set_member_role",
             "desktop_transfer_ownership",
+            "desktop_read_machine_sharing",
+            "desktop_update_machine_sharing",
+            "desktop_begin_remote_machine_pairing",
+            "desktop_inspect_remote_machine_pairing",
+            "desktop_approve_remote_machine_pairing",
+            "desktop_cancel_remote_machine_pairing",
         ];
         for action in desktop_lifecycle_actions {
             assert!(

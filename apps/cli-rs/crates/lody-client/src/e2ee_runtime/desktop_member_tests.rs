@@ -16,6 +16,7 @@ pub(super) struct MemberRelay {
     cancel_pending_retires: u32,
     /// Holds the next admission append until released: `(entered, release)`.
     pub(super) admission_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    pub(super) machines: machine_tests::MachineRelay,
 }
 
 fn relay_missing(code: &str) -> PortError {
@@ -177,10 +178,7 @@ impl MemberRelay {
                 }
                 Ok(json!({ "revoked": true }))
             }
-            other => Err(PortError::new(
-                PortErrorKind::CapabilityUnavailable,
-                format!("unexpected test cloud endpoint: {other:?}"),
-            )),
+            other => self.machines.call(other),
         }
     }
 }
@@ -717,3 +715,7 @@ async fn desktop_member_key_delivery_survives_a_list_poll_during_approval() {
     let (approved, ()) = tokio::join!(team.approve(&id), poll);
     assert_eq!(approved["keyDelivery"], "delivered");
 }
+
+#[cfg(test)]
+#[path = "desktop_machine_tests.rs"]
+mod machine_tests;

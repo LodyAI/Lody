@@ -416,16 +416,22 @@ const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
   'retryMemberKeyDelivery',
   'removeMember',
   'setMemberRole',
-  'transferOwnership'
+  'transferOwnership',
+  'readMachineSharing',
+  'updateMachineSharing',
+  'beginRemoteMachinePairing',
+  'inspectRemoteMachinePairing',
+  'approveRemoteMachinePairing',
+  'cancelRemoteMachinePairing'
 ])
 
-type E2eeMemberRoute = readonly [
+type E2eeActionRoute = readonly [
   action: string,
   payload: (args: readonly unknown[]) => Record<string, unknown>
 ]
 
-/** Positional `e2ee.*` member arguments become one `desktop_*` action payload. */
-const E2EE_MEMBER_ROUTES: Readonly<Record<string, E2eeMemberRoute>> = {
+/** Positional `e2ee.*` member and machine arguments become one `desktop_*` action payload. */
+const E2EE_ACTION_ROUTES: Readonly<Record<string, E2eeActionRoute>> = {
   'e2ee.createMemberInvitation': [
     'desktop_create_member_invitation',
     ([input]) => {
@@ -466,7 +472,45 @@ const E2EE_MEMBER_ROUTES: Readonly<Record<string, E2eeMemberRoute>> = {
     'desktop_set_member_role',
     ([, membershipId, role]) => ({ membershipId, role })
   ],
-  'e2ee.transferOwnership': ['desktop_transfer_ownership', ([, membershipId]) => ({ membershipId })]
+  'e2ee.transferOwnership': [
+    'desktop_transfer_ownership',
+    ([, membershipId]) => ({ membershipId })
+  ],
+  'e2ee.readMachineSharing': ['desktop_read_machine_sharing', ([, machineId]) => ({ machineId })],
+  'e2ee.updateMachineSharing': [
+    'desktop_update_machine_sharing',
+    ([, machineId, generation, requestId, change]) => ({
+      machineId,
+      generation,
+      requestId,
+      change
+    })
+  ],
+  'e2ee.beginRemoteMachinePairing': [
+    'desktop_begin_remote_machine_pairing',
+    () => {
+      // The pairing command names the backend the remote machine talks to.
+      const endpoints = (
+        globalThis as { __LODY_CLOUD_ENDPOINTS__?: Readonly<Record<string, string>> }
+      ).__LODY_CLOUD_ENDPOINTS__
+      return {
+        deploymentUrl: endpoints?.VITE_CONVEX_DEPLOY_URL,
+        ingressUrl: endpoints?.VITE_SERVER_URL
+      }
+    }
+  ],
+  'e2ee.inspectRemoteMachinePairing': [
+    'desktop_inspect_remote_machine_pairing',
+    ([, pairingSessionId]) => ({ pairingSessionId })
+  ],
+  'e2ee.approveRemoteMachinePairing': [
+    'desktop_approve_remote_machine_pairing',
+    ([, pairingSessionId, summary]) => ({ pairingSessionId, summary })
+  ],
+  'e2ee.cancelRemoteMachinePairing': [
+    'desktop_cancel_remote_machine_pairing',
+    ([, pairingSessionId]) => ({ pairingSessionId })
+  ]
 }
 /** Member channels whose contract resolves to `void`. */
 const E2EE_VOID_MEMBER_CHANNELS = new Set([
@@ -1177,12 +1221,12 @@ export function createAppServerIpcRouter(options: {
         return undefined
       }
 
-      const memberRoute = E2EE_MEMBER_ROUTES[channel]
-      if (memberRoute) {
+      const actionRoute = E2EE_ACTION_ROUTES[channel]
+      if (actionRoute) {
         // The first argument is a workspace id, or an input or offer that carries one.
         const workspaceId = extractWorkspaceIdArg(args[0])
         if (!workspaceId) throw new Error('e2ee_invalid-input')
-        const [action, payload] = memberRoute
+        const [action, payload] = actionRoute
         const result = await executeE2ee(action, workspaceId, payload(args)).catch(
           (error: unknown) => {
             // The join page tells this apart from other failures by the bare code.
