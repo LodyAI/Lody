@@ -552,6 +552,7 @@ async fn desktop_host_single_master_epoch_preemption_and_reverse_kek_passkey_aut
                 challenge_b64: "Y2hhbGxlbmdl".to_string(),
                 rp_id: "lody.ai".to_string(),
                 allow_credential_ids_b64: vec![],
+                ..Default::default()
             })
             .await
             .expect("passkey_assert");
@@ -7383,6 +7384,120 @@ async fn recovery_file_dialog_waits_without_fixed_timeout_and_does_not_block_oth
         dialog_res.file_path.as_deref(),
         Some("/tmp/chosen.lodyrecovery")
     );
+
+    let _host = host_task.await.expect("host task join");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn passkey_assert_waits_without_fixed_timeout_while_availability_probe_times_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("run").join("passkey-timeout.sock");
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(300));
+    let state = build_default_server_state(
+        dir.path().to_path_buf(),
+        "host-passkey-sec".to_string(),
+        None,
+        clock,
+        ids,
+        Duration::from_millis(60),
+    )
+    .expect("build state");
+    let server = start_uds_server(&sock_path, Arc::clone(&state)).expect("start server");
+
+    let mut host = RawPipeClient::connect(&sock_path).await;
+    pipe_handshake(
+        &mut host,
+        ClientRole::DesktopHost,
+        "host-passkey-sec",
+        None,
+        "passkey-host",
+    )
+    .await;
+    host.send_json(&JsonRpcRequest::new(
+        RequestId::Number(2),
+        METHOD_DAEMON_STATUS,
+        Some(json!({})),
+    ))
+    .await;
+    let status_resp: JsonRpcResponse =
+        serde_json::from_value(host.recv_text_json().await).expect("status_resp");
+    assert!(status_resp.error.is_none());
+
+    let prompt_seen = Arc::new(tokio::sync::Notify::new());
+    let release_prompt = Arc::new(tokio::sync::Notify::new());
+    let prompt_seen_bg = Arc::clone(&prompt_seen);
+    let release_prompt_bg = Arc::clone(&release_prompt);
+
+    let host_task = tokio::spawn(async move {
+        let mut held_prompt_id: Option<RequestId> = None;
+        loop {
+            tokio::select! {
+                _ = release_prompt_bg.notified(), if held_prompt_id.is_some() => {
+                    let id = held_prompt_id.take().expect("held prompt id");
+                    host.send_json(&JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "assertionB64": "",
+                            "credentialIdB64": "AQID",
+                            "prfOutputB64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                        }),
+                    ))
+                    .await;
+                    break;
+                }
+                msg = host.recv_text_json() => {
+                    let req: JsonRpcRequest = serde_json::from_value(msg).expect("host reverse request");
+                    assert_eq!(req.method, lody_app_protocol::METHOD_HOST_PASSKEY_ASSERT);
+                    let mode = req
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("mode"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("authenticate");
+                    if mode == "authenticate" {
+                        held_prompt_id = Some(req.id);
+                        prompt_seen_bg.notify_one();
+                    }
+                    // Intentionally withhold `mode: "available"` so the 60ms probe timeout triggers.
+                }
+            }
+        }
+        host
+    });
+
+    let prompt_bridge = RemoteDesktopHostBridge::new(Arc::clone(&state.coordinator));
+    let probe_bridge = RemoteDesktopHostBridge::new(Arc::clone(&state.coordinator));
+    let prompt_fut = tokio::spawn(async move {
+        prompt_bridge
+            .passkey_assert(lody_app_protocol::HostPasskeyAssertParams {
+                mode: Some("authenticate".to_string()),
+                rp_id: "lody.ai".to_string(),
+                ..Default::default()
+            })
+            .await
+    });
+
+    prompt_seen.notified().await;
+
+    // Non-interactive `mode: "available"` still obeys reverse_rpc_timeout (60ms) and advances wall time past it.
+    let probe_err = probe_bridge
+        .passkey_assert(lody_app_protocol::HostPasskeyAssertParams {
+            mode: Some("available".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("availability probe must still time out");
+    assert_eq!(probe_err.kind, PortErrorKind::Timeout);
+
+    // Interactive prompt released after reverse_rpc_timeout still completes cleanly.
+    release_prompt.notify_one();
+    let prompt_res = prompt_fut
+        .await
+        .expect("prompt join")
+        .expect("interactive passkey prompt must not time out at reverse_rpc_timeout");
+    assert_eq!(prompt_res.credential_id_b64.as_deref(), Some("AQID"));
 
     let _host = host_task.await.expect("host task join");
     server.shutdown().await;

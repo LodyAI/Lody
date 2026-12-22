@@ -1,10 +1,12 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
 import { link, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
 import { AppServerRpcError } from '@lody/shared/node/app-server-pipe'
 import { z } from 'zod'
 import { JSONRPC_ERROR_CODES } from '../../shared/app-server-wire'
 import type { DesktopSafeStorage } from '../e2ee-custody.mjs'
+import { base64url, desktopPasskeyPort } from './e2ee-passkey-macos.mjs'
 import type { HostControlRequestHandler } from './app-server-host-control'
 import type { AuthIdentitySource } from './app-server-runtime'
 
@@ -42,7 +44,9 @@ interface HostOptions {
   controlApiOrigin?: string
   fetchFn?: typeof fetch
   credentialStore?: DesktopDaemonCredentialStore
+  passkeyPort?: E2eePasskeyPort
   recoveryFileDialog?: DesktopRecoveryFileDialogPort
+  defaultPasskeyLabel?: () => string
 }
 
 const scope = { namespace: z.string().min(1), keyId: z.string().min(1) }
@@ -58,6 +62,38 @@ const recoveryFileDialogParams = z.strictObject({
   mode: z.enum(['save', 'open']),
   defaultPath: z.string().min(1).optional()
 })
+const passkeyAssertParams = z.strictObject({
+  challengeB64: z.string().optional(),
+  rpId: z.string().optional(),
+  allowCredentialIdsB64: z.array(z.string()).optional(),
+  mode: z.enum(['available', 'register', 'authenticate']).optional(),
+  userHandleB64: z.string().optional(),
+  userName: z.string().optional(),
+  prfInputB64: z.string().optional(),
+  excludeCredentialIdsB64: z.array(z.string()).optional()
+})
+
+function computeDefaultPasskeyLabel(): string {
+  if (process.platform !== 'darwin') return 'This device'
+  const ver = typeof process.getSystemVersion === 'function' ? process.getSystemVersion() : ''
+  return ver ? `Mac · macOS ${ver}` : 'Mac'
+}
+
+async function resolveDefaultPasskeyPort(options: HostOptions): Promise<E2eePasskeyPort> {
+  if (options.passkeyPort) return options.passkeyPort
+  const electron = await import('electron')
+  return desktopPasskeyPort({
+    packaged: electron.app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appPath: electron.app.getAppPath(),
+    window: () => {
+      const win =
+        electron.BrowserWindow.getFocusedWindow() ?? electron.BrowserWindow.getAllWindows()[0]
+      if (!win) throw new Error('e2ee_recovery_failed')
+      return win.getNativeWindowHandle()
+    }
+  })
+}
 
 async function resolveDefaultRecoveryFileDialog(
   options: HostOptions
@@ -713,6 +749,85 @@ export function createHostRequestHandlers(
         return { canceled: true }
       }
       return { canceled: false, filePath }
+    }),
+    'host/passkey-assert': guarded(async (params) => {
+      const p = passkeyAssertParams.safeParse(params).data ?? invalid()
+      const mode = p.mode ?? 'authenticate'
+      const defaultLabel = (options.defaultPasskeyLabel ?? computeDefaultPasskeyLabel)()
+      if (mode === 'available') {
+        let available = false
+        try {
+          const port = await resolveDefaultPasskeyPort(options)
+          available = await port.available()
+        } catch {
+          available = false
+        }
+        return { assertionB64: '', available, defaultLabel }
+      }
+      const port = await resolveDefaultPasskeyPort(options)
+      const rpId = p.rpId?.trim() || 'lody.ai'
+      const prfInput = p.prfInputB64
+        ? new Uint8Array(Buffer.from(p.prfInputB64, 'base64'))
+        : new TextEncoder().encode('lody-e2ee/vault-v1/prf-input\0')
+      try {
+        if (mode === 'register') {
+          if (!p.userHandleB64) invalid()
+          const userHandle = new Uint8Array(Buffer.from(p.userHandleB64, 'base64'))
+          const excludeCredentialIds = (p.excludeCredentialIdsB64 ?? []).map((b64) =>
+            base64url.encode(new Uint8Array(Buffer.from(b64, 'base64')))
+          )
+          const created = await port.register({
+            rpId,
+            userHandle,
+            userName: p.userName ?? 'Lody recovery vault',
+            prfInput,
+            excludeCredentialIds
+          })
+          const credBytes = base64url.decode(created.credentialId)
+          return {
+            assertionB64: '',
+            credentialIdB64: Buffer.from(credBytes).toString('base64'),
+            prfEnabled: created.prfEnabled,
+            userVerified: true
+          }
+        }
+        const allowCredentialIds = (p.allowCredentialIdsB64 ?? []).map((b64) =>
+          base64url.encode(new Uint8Array(Buffer.from(b64, 'base64')))
+        )
+        const assertion = await port.authenticate({
+          rpId,
+          prfInput,
+          allowCredentialIds
+        })
+        const credBytes = base64url.decode(assertion.credentialId)
+        const prfFirst = assertion.prfFirst
+        let prfOutputB64: string | undefined
+        if (prfFirst && prfFirst.byteLength === 32) {
+          prfOutputB64 = Buffer.from(prfFirst).toString('base64')
+        }
+        prfFirst?.fill(0)
+        return {
+          assertionB64: '',
+          credentialIdB64: Buffer.from(credBytes).toString('base64'),
+          ...(assertion.userHandle
+            ? { userHandleB64: Buffer.from(assertion.userHandle).toString('base64') }
+            : {}),
+          userVerified: assertion.userVerified,
+          prfEnabled: Boolean(prfOutputB64),
+          ...(prfOutputB64 ? { prfOutputB64 } : {})
+        }
+      } catch (error) {
+        if (
+          error instanceof E2eePasskeyCancelled ||
+          (typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            error.code === 'e2ee_passkey_cancelled')
+        ) {
+          return { assertionB64: '', cancelled: true }
+        }
+        throw error
+      }
     })
   }
 }

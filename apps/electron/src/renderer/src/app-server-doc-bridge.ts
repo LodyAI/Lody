@@ -444,12 +444,21 @@ const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
   'setMemberRole',
   'transferOwnership',
   'recoveryReplacementPlan',
+  'recoveryPasskeyAvailable',
+  'recoveryPasskeyDefaultLabel',
   'createRecoveryVault',
   'saveRecoveryVaultFile',
   'setRecoveryPassword',
   'removeRecoveryPassword',
   'setupWorkspaceRecovery',
   'setupRecoveryForWorkspaces',
+  'listRecoveryPasskeys',
+  'addRecoveryPasskey',
+  'removeRecoveryPasskey',
+  'beginRecoveryReplacement',
+  'replaceRecoveryVault',
+  'continueRecoveryReplacement',
+  'abandonRecoveryReplacement',
   'inspectRecoveryFile',
   'restoreFromRecoveryFile',
   'readMachineSharing',
@@ -1646,6 +1655,22 @@ export function createAppServerIpcRouter(options: {
           {}
         )
       }
+      if (channel === 'e2ee.recoveryPasskeyAvailable') {
+        const res = await executeE2ee<{ available?: boolean }>(
+          'desktop_recovery_passkey_available',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {}
+        )
+        return Boolean(res?.available)
+      }
+      if (channel === 'e2ee.recoveryPasskeyDefaultLabel') {
+        const res = await executeE2ee<{ label?: string }>(
+          'desktop_recovery_passkey_default_label',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {}
+        )
+        return typeof res?.label === 'string' && res.label.length > 0 ? res.label : 'This device'
+      }
       if (channel === 'e2ee.createRecoveryVault') {
         const input =
           args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
@@ -1713,6 +1738,77 @@ export function createAppServerIpcRouter(options: {
           E2EE_RECOVERY_LONG_TIMEOUT_MS
         )
       }
+      if (channel === 'e2ee.listRecoveryPasskeys') {
+        return await executeE2ee(
+          'desktop_list_recovery_passkeys',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
+            ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {})
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.addRecoveryPasskey') {
+        return await executeE2ee(
+          'desktop_add_recovery_passkey',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            label: args[0],
+            ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
+            ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.removeRecoveryPasskey') {
+        return await executeE2ee(
+          'desktop_remove_recovery_passkey',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            entryId: args[0],
+            ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
+            ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.beginRecoveryReplacement') {
+        return await executeE2ee(
+          'desktop_begin_recovery_replacement',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {},
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.replaceRecoveryVault') {
+        const input =
+          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
+        return await executeE2ee(
+          'desktop_replace_recovery_vault',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          input,
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.continueRecoveryReplacement') {
+        const input =
+          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
+        return await executeE2ee(
+          'desktop_continue_recovery_replacement',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          input,
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.abandonRecoveryReplacement') {
+        return await executeE2ee(
+          'desktop_abandon_recovery_replacement',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {},
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
       if (channel === 'e2ee.inspectRecoveryFile') {
         return await executeE2ee(
           'desktop_inspect_recovery_file',
@@ -1759,8 +1855,8 @@ export function createAppServerIpcRouter(options: {
       }
 
       // All remaining `nativeWorkspaceMeta.*` observation/Flock/Roost/Today helper
-      // channels and the not-yet-migrated `e2ee.*` channels (`account`) stay on Electron
-      // Main IPC fallback.
+      // channels stay on Electron Main IPC fallback, as do `e2ee.account` and the legacy
+      // `e2ee.*` channels the UI no longer calls.
       return await options.fallbackIpc.invoke(channel, ...args)
     },
     on: (channel, listener) => {

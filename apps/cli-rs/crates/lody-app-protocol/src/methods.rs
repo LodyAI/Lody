@@ -425,20 +425,49 @@ pub struct HostKekUnwrapResult {
 }
 
 /// `host/passkey-assert` (Server -> DesktopHost) parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPasskeyAssertParams {
+    #[serde(default)]
     pub challenge_b64: String,
+    #[serde(default)]
     pub rp_id: String,
     #[serde(default)]
     pub allow_credential_ids_b64: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_handle_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prf_input_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_credential_ids_b64: Option<Vec<String>>,
 }
 
 /// `host/passkey-assert` (DesktopHost -> Server) result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPasskeyAssertResult {
+    #[serde(default)]
     pub assertion_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_handle_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prf_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prf_output_b64: Option<String>,
 }
 
 /// `host/recovery-file-dialog` (Server -> DesktopHost) parameters.
@@ -1379,12 +1408,21 @@ pub const UI_CLIENT_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_transfer_ownership",
     "desktop_recovery_replacement_plan",
     "desktop_recent_account_security_events",
+    "desktop_recovery_passkey_available",
+    "desktop_recovery_passkey_default_label",
     "desktop_create_recovery_vault",
     "desktop_save_recovery_vault_file",
     "desktop_set_recovery_password",
     "desktop_remove_recovery_password",
     "desktop_setup_workspace_recovery",
     "desktop_setup_recovery_for_workspaces",
+    "desktop_list_recovery_passkeys",
+    "desktop_add_recovery_passkey",
+    "desktop_remove_recovery_passkey",
+    "desktop_begin_recovery_replacement",
+    "desktop_replace_recovery_vault",
+    "desktop_continue_recovery_replacement",
+    "desktop_abandon_recovery_replacement",
     "desktop_inspect_recovery_file",
     "desktop_restore_from_recovery_file",
     "desktop_read_machine_sharing",
@@ -1480,12 +1518,21 @@ pub const DESKTOP_HOST_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_transfer_ownership",
     "desktop_recovery_replacement_plan",
     "desktop_recent_account_security_events",
+    "desktop_recovery_passkey_available",
+    "desktop_recovery_passkey_default_label",
     "desktop_create_recovery_vault",
     "desktop_save_recovery_vault_file",
     "desktop_set_recovery_password",
     "desktop_remove_recovery_password",
     "desktop_setup_workspace_recovery",
     "desktop_setup_recovery_for_workspaces",
+    "desktop_list_recovery_passkeys",
+    "desktop_add_recovery_passkey",
+    "desktop_remove_recovery_passkey",
+    "desktop_begin_recovery_replacement",
+    "desktop_replace_recovery_vault",
+    "desktop_continue_recovery_replacement",
+    "desktop_abandon_recovery_replacement",
     "desktop_inspect_recovery_file",
     "desktop_restore_from_recovery_file",
     "desktop_read_machine_sharing",

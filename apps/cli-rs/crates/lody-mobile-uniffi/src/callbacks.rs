@@ -175,6 +175,7 @@ impl PasskeyAssertionPort for PasskeyBridgeAdapter {
         let prf_output = decode_optional_prf(out.prf_enabled, out.prf_output)?;
         Ok(PasskeyAssertionOutcome {
             credential_id: out.credential_id,
+            user_handle: None,
             user_verified: out.user_verified,
             prf_enabled: out.prf_enabled,
             prf_output,
