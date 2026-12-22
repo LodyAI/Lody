@@ -5106,7 +5106,7 @@
   "sidebar.mobile.title": "Sidebar",
   "sidebar.mobile.description": "Displays the mobile sidebar.",
   "sidebar.mobile.open": "Open sidebar",
-  "sidebar.shortcut.controlKey": "Control",
+  "sidebar.shortcut.controlKey": "Ctrl",
   "sidebar.resize": "Resize navigation sidebar",
   "sidebar.workspace.syncing": "Syncing workspace…",
   "sidebar.home": "New chat",
