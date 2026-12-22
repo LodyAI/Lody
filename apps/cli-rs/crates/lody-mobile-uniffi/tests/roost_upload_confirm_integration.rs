@@ -29,14 +29,15 @@ use lody_client::host_bridge::{
     ClientHostBridge, KekCustodyPort, RemoteFeatureRpcReply, RemoteMachineRpcPort,
 };
 use lody_client::{
-    ClientCommand, ClientStartConfig, LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
+    ClientCommand, ClientEventKind, ClientStartConfig, LodyClientPort, LodyClientRuntime,
+    LoroE2eeRuntimeEngine,
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
     LodyControlBackend, ServerId, ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
 use lody_mobile_projection::{
-    ControlTurnResult, CreateSessionResult, ManageMessageQueueResult,
+    ControlTurnResult, CreateSessionRejectReason, CreateSessionResult, ManageMessageQueueResult,
     ManageMessageQueueResultState, RespondPermissionResult, RespondPermissionResultState,
     RetryPendingInputResult, RetryPendingInputState, SendTurnResult,
 };
@@ -1250,27 +1251,66 @@ fn confirm_room_upload_and_all_six_sites_surface_upload_failures() {
             ),
             "Paused remote MUST fail closed on sendTurn with retryable session_not_ready (never Accepted): {paused_send:?}"
         );
-        // Also exercise `confirm_room_upload_bounded` directly on a fresh `createSession` while
-        // the remote is paused (no pre-write strict pull): `status.paused == true` MUST fail closed!
+        // Also exercise paused remote on `createSession`:
+        // - `preferRoost: true` hits pre-write `:meta` strict pull (`sync_paused`) -> retryable `Rejected(MetadataNotReady)`.
+        // - Promptless `preferRoost: false` hits `confirm_room_upload_bounded` (`status.paused == true`) -> retryable `Rejected(MetadataNotReady)`.
         let sid_paused_create = SessionId("88888888-8888-4888-8888-888888888807".to_string());
-        let paused_create_err = runtime
-            .runtime_call(
-                Some(&ws),
-                "createSession",
-                json!({
-                    "sessionId": sid_paused_create.0,
-                    "machineId": "m-1",
-                    "agentConfigId": "cfg-1",
-                    "preferRoost": true,
-                    "prompt": "createSession while remote paused",
-                    "turnId": "t-paused-create-1",
-                }),
-            )
-            .await
-            .expect_err(
-                "Paused remote MUST fail closed in confirm_room_upload_bounded on createSession",
-            );
-        assert_eq!(paused_create_err.kind, PortErrorKind::Unavailable);
+        let paused_create_roost: CreateSessionResult = serde_json::from_value(
+            runtime
+                .runtime_call(
+                    Some(&ws),
+                    "createSession",
+                    json!({
+                        "sessionId": sid_paused_create.0,
+                        "machineId": "m-1",
+                        "agentConfigId": "cfg-1",
+                        "preferRoost": true,
+                        "prompt": "createSession while remote paused",
+                        "turnId": "t-paused-create-1",
+                    }),
+                )
+                .await
+                .expect("createSession preferRoost paused returns retryable Rejected"),
+        )
+        .expect("decode paused createSession roost");
+        assert_eq!(
+            paused_create_roost,
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::MetadataNotReady),
+            }
+        );
+        let sid_paused_promptless = SessionId("88888888-8888-4888-8888-888888888808".to_string());
+        let paused_create_promptless: CreateSessionResult = serde_json::from_value(
+            runtime
+                .runtime_call(
+                    Some(&ws),
+                    "createSession",
+                    json!({
+                        "sessionId": sid_paused_promptless.0,
+                        "machineId": "m-1",
+                        "agentConfigId": "cfg-1",
+                        "preferRoost": false,
+                    }),
+                )
+                .await
+                .expect("promptless createSession paused returns retryable Rejected"),
+        )
+        .expect("decode paused createSession promptless");
+        assert_eq!(
+            paused_create_promptless,
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::MetadataNotReady),
+            }
+        );
+        assert!(
+            load_session_meta_fields(&ns, &sid_paused_create)
+                .await
+                .is_none()
+                && load_session_meta_fields(&ns, &sid_paused_promptless)
+                    .await
+                    .is_none(),
+            "Paused remote createSession must not publish :meta"
+        );
         assert_eq!(
             rpc.dispatch_count(),
             0,
@@ -2327,6 +2367,570 @@ fn atomic_write_and_seal_roost_turn_sealed_hash_fresh_and_replay() {
             Some(fresh_hash.as_str())
         );
 
+        drop(std::fs::remove_dir_all(&dir));
+    });
+}
+
+/// Regression for PR #4870 P1-1 (`OutboxDispatcher.swift` promptless creation seam):
+/// Promptless `createSession` MUST return `Rejected { MetadataNotReady | MachineNotReady }`
+/// on pre-`:meta` transient sync/upload failures (allowing idempotent retry with the same
+/// `sessionId`) and `Rejected { None }` on pre-`:meta` 403/terminal upload refusal — NEVER
+/// `Unknown`, which deadlocks `OutboxDispatcher.swift` permanently because `:meta` never lands.
+#[test]
+fn promptless_create_session_maps_pre_meta_failures_to_rejected_never_unknown() {
+    run_async_test(async {
+        let dir = make_temp_dir("p1-1-promptless-create");
+        let cloud = SimStreamsCloud::new();
+        let rpc = Arc::new(RecordingRpcPort::new());
+        let (_eng, client, rt, e2ee) = start_plaintext_runtime(
+            &dir,
+            Some("https://sim.streams.local".to_string()),
+            Some(Arc::clone(&cloud)),
+            [0x61u8; 32],
+            1_770_000_000_000,
+            rpc,
+        )
+        .await;
+        let ws = WorkspaceId("ws-p1-1-create".to_string());
+        e2ee.set_plaintext(&ws);
+        attach_workspace(&rt, &ws).await;
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+        seed_machine(&ns, &ws, "m-1", json!({ "sessionHistory": 5 }), "cfg-1").await;
+        // Also seed `:mf:m-1` protocolCapabilities so the `:mf:` strict pull branch runs.
+        ns.flock(machine_flock_id(&ws, "m-1"))
+            .batch(
+                vec![FlockOp::Put {
+                    key: flock_key(&["m", "machine-m-1", "protocolCapabilities"]),
+                    value: wire_val(&json!({ "sessionHistory": 5 })),
+                }],
+                None,
+            )
+            .await
+            .expect("seed mf caps");
+        ns.sync_rooms(
+            vec![
+                RoomKey::meta(),
+                RoomKey::flock(machine_flock_id(&ws, "m-1")),
+            ],
+            Some("default"),
+            false,
+        )
+        .await
+        .expect("sync seed");
+
+        // 1. Promptless `createSession` when `:s:<sid>` upload hits 503 -> `Rejected(MetadataNotReady)`,
+        //    empty `:meta`, and idempotent retry with the SAME `sessionId` succeeds (`Created`).
+        let sid_retry = SessionId("99999999-9999-4999-8999-999999999901".to_string());
+        let doc_filter = format!("%3As%3A{}", sid_retry.0);
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &doc_filter, Some(SimFault::Retryable))
+            .await;
+        let payload = json!({
+            "sessionId": sid_retry.0,
+            "machineId": "m-1",
+            "agentConfigId": "cfg-1",
+            "preferRoost": true,
+        });
+        let r_503: CreateSessionResult = serde_json::from_value(
+            rt.runtime_call(Some(&ws), "createSession", payload.clone())
+                .await
+                .expect("promptless 503"),
+        )
+        .expect("decode 503");
+        assert_eq!(
+            r_503,
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::MetadataNotReady),
+            }
+        );
+        assert!(load_session_meta_fields(&ns, &sid_retry).await.is_none());
+
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &doc_filter, None)
+            .await;
+        let r_ok: CreateSessionResult = serde_json::from_value(
+            rt.runtime_call(Some(&ws), "createSession", payload)
+                .await
+                .expect("promptless retry"),
+        )
+        .expect("decode ok");
+        assert!(
+            matches!(&r_ok, CreateSessionResult::Created { session } if session.id == sid_retry.0),
+            "retry with same sessionId must succeed cleanly: {r_ok:?}"
+        );
+
+        // 2. Promptless `createSession` when `:s:<sid>` upload hits 403 -> `Rejected(None)` (not `Unknown`).
+        let sid_403 = SessionId("99999999-9999-4999-8999-999999999902".to_string());
+        let filter_403 = format!("%3As%3A{}", sid_403.0);
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &filter_403, Some(SimFault::Forbidden))
+            .await;
+        let r_403: CreateSessionResult = serde_json::from_value(
+            rt.runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "sessionId": sid_403.0,
+                    "machineId": "m-1",
+                    "agentConfigId": "cfg-1",
+                    "preferRoost": true,
+                }),
+            )
+            .await
+            .expect("promptless 403"),
+        )
+        .expect("decode 403");
+        assert_eq!(r_403, CreateSessionResult::Rejected { reason: None });
+        assert!(load_session_meta_fields(&ns, &sid_403).await.is_none());
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &filter_403, None)
+            .await;
+
+        // 3. `:mf:m-1` HTTP 503 during capability pull -> `Rejected(MachineNotReady)`, empty `:meta`.
+        let sid_mf = SessionId("99999999-9999-4999-8999-999999999903".to_string());
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Amf%3Am-1", Some(SimFault::Retryable))
+            .await;
+        let r_mf: CreateSessionResult = serde_json::from_value(
+            rt.runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "sessionId": sid_mf.0,
+                    "machineId": "m-1",
+                    "agentConfigId": "cfg-1",
+                    "preferRoost": true,
+                }),
+            )
+            .await
+            .expect("mf 503"),
+        )
+        .expect("decode mf 503");
+        assert_eq!(
+            r_mf,
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::MachineNotReady),
+            }
+        );
+        assert!(load_session_meta_fields(&ns, &sid_mf).await.is_none());
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Amf%3Am-1", None)
+            .await;
+
+        drop(rt.stop().await);
+        drop(std::fs::remove_dir_all(&dir));
+    });
+}
+
+/// Regression for PR #4870 P1-3 (`lody_mc_supp_v1` suppression drain + ambiguous status guards):
+/// 1. Open foreground Roost session -> `sendTurn` upload 503 writes `supp:<T1>` & hides `u-supp-1`
+///    -> `retryPendingInput` confirms upload, clears `lody_mc_supp_v1`, and `openSession` shows `u-supp-1`.
+/// 2. Server-acknowledged `Confirmed` path (daemon wrote `state:handled` while stale `supp:<T2>`
+///    remained) -> `retryPendingInput` returns `Settled`, clears `supp:<T2>`, and `openSession` shows `u-supp-2`.
+/// 3. `PendingUpload` hitting 403 returns `Err(Forbidden)` AND persists `last_error_403 = true`.
+/// 4. Unacknowledged `pending_apply` and `delivery_unknown` return `Pending` (never `Accepted`).
+#[test]
+fn retry_roost_pending_input_clears_suppression_and_guards_ambiguous_states() {
+    run_async_test(async {
+        let dir = make_temp_dir("p1-3-supp-retry");
+        let cloud = SimStreamsCloud::new();
+        let rpc = Arc::new(RecordingRpcPort::new());
+        let (_eng, client, rt, e2ee) = start_plaintext_runtime(
+            &dir,
+            Some("https://sim.streams.local".to_string()),
+            Some(Arc::clone(&cloud)),
+            [0x62u8; 32],
+            1_770_000_000_000,
+            Arc::clone(&rpc),
+        )
+        .await;
+        let ws = WorkspaceId("ws-p1-3-supp".to_string());
+        let sid = SessionId("99999999-9999-4999-8999-999999999910".to_string());
+        e2ee.set_plaintext(&ws);
+        attach_workspace(&rt, &ws).await;
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+        seed_machine(&ns, &ws, "m-1", json!({ "sessionHistory": 5 }), "cfg-1").await;
+        seed_roost_session_meta(&ns, &sid, "m-1").await;
+        ns.sync_rooms(vec![RoomKey::meta()], Some("default"), false)
+            .await
+            .expect("sync seed");
+        let mut ev_rx = rt.subscribe_events().await.expect("subscribe");
+        let _ = rt
+            .runtime_call(Some(&ws), "openSession", json!({ "sessionId": sid.0 }))
+            .await
+            .expect("open foreground session");
+
+        let roost = ns.roost(session_roost_id(&ws, &sid));
+        let sh_filter = format!("%3Ash%3A{}", sid.0);
+
+        let read_supp_records = || {
+            let roost = roost.clone();
+            async move {
+                let raw = from_wire(WireValue(
+                    roost
+                        .read(
+                            RoostQuery::IndexScan {
+                                table: "lody_mc_supp_v1".to_string(),
+                                start_b64: Some(STANDARD.encode(b"supp:")),
+                                end_b64: Some(STANDARD.encode(b"supp;")),
+                                reverse: false,
+                                limit: 64,
+                            },
+                            ReadMode::LocalOnly,
+                        )
+                        .await
+                        .expect("scan supp"),
+                ));
+                let root = raw.get("data").unwrap_or(&raw);
+                root.get("rows")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|row| {
+                                let k = String::from_utf8(
+                                    STANDARD
+                                        .decode(row["key_b64"].as_str().expect("key_b64"))
+                                        .expect("dec k"),
+                                )
+                                .expect("utf8 k");
+                                let v: Value = serde_json::from_slice(
+                                    &STANDARD
+                                        .decode(row["value_b64"].as_str().expect("value_b64"))
+                                        .expect("dec v"),
+                                )
+                                .expect("json v");
+                                (k, v)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            }
+        };
+        let drain_live_entry_ids =
+            |rx: &mut tokio::sync::broadcast::Receiver<lody_client::ClientEvent>,
+             target_sid: &str| {
+                let mut latest_ids = Vec::new();
+                while let Ok(ev) = rx.try_recv() {
+                    if let ClientEventKind::Runtime { event_json } = ev.kind
+                        && let Ok(parsed) = serde_json::from_str::<Value>(&event_json)
+                        && parsed["method"] == "session"
+                        && parsed["payload"]["sessionId"].as_str() == Some(target_sid)
+                        && let Some(session_str) = parsed["payload"]["session"].as_str()
+                        && let Ok(snap) = serde_json::from_str::<Value>(session_str)
+                        && let Some(entries) = snap.get("entries").and_then(Value::as_array)
+                    {
+                        latest_ids = entries
+                            .iter()
+                            .filter_map(|e| e.get("id").and_then(Value::as_str).map(String::from))
+                            .collect();
+                    }
+                }
+                latest_ids
+            };
+
+        // 1. `PendingUpload` -> `Confirmed`: clears `lody_mc_supp_v1` and un-hides `u-supp-1`!
+        let _ = drain_live_entry_ids(&mut ev_rx, &sid.0);
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &sh_filter, Some(SimFault::Retryable))
+            .await;
+        let send1: SendTurnResult = serde_json::from_value(
+            rt.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "sessionId": sid.0,
+                    "id": "u-supp-1",
+                    "machineId": "m-1",
+                    "text": "first suppressed message",
+                }),
+            )
+            .await
+            .expect("send1"),
+        )
+        .expect("decode send1");
+        assert!(matches!(send1, SendTurnResult::Unknown { .. }));
+        let supp1 = read_supp_records().await;
+        assert_eq!(supp1.len(), 1);
+        let t1_hex = supp1[0]
+            .0
+            .strip_prefix("supp:")
+            .expect("supp1 prefix")
+            .to_string();
+        assert!(
+            !drain_live_entry_ids(&mut ev_rx, &sid.0)
+                .iter()
+                .any(|id| id == "u-supp-1"),
+            "unconfirmed turn must stay suppressed before retry confirms upload"
+        );
+
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &sh_filter, None)
+            .await;
+        let retry1: RetryPendingInputResult = serde_json::from_value(
+            rt.runtime_call(
+                Some(&ws),
+                "retryPendingInput",
+                json!({ "sessionId": sid.0, "inputId": "u-supp-1" }),
+            )
+            .await
+            .expect("retry1"),
+        )
+        .expect("decode retry1");
+        assert_eq!(retry1.state, RetryPendingInputState::Accepted);
+        assert!(
+            read_supp_records().await.is_empty(),
+            "retryPendingInput PendingUpload->Confirmed MUST clear lody_mc_supp_v1"
+        );
+        assert!(
+            drain_live_entry_ids(&mut ev_rx, &sid.0)
+                .iter()
+                .any(|id| id == "u-supp-1"),
+            "confirmed u-supp-1 MUST immediately appear in live open foreground session snapshot"
+        );
+
+        // Settle `u-supp-1` with a real daemon assistant reply (also yielding `daemon_owner` 64-hex)
+        // + canonical `state:{primary_32hex}:{owner_64hex}:1` patch so `send2` goes direct to Roost.
+        let daemon_seed = [0x63u8; 32];
+        let (_, daemon_owner, _) = seal_roost_turn(
+            &roost,
+            daemon_seed,
+            "message",
+            "a-supp-1",
+            "primary",
+            json!({
+                "id": "a-supp-1",
+                "role": "assistant",
+                "userTurnId": "u-supp-1",
+                "status": "completed",
+                "finished": true,
+                "timestamp": "2026-12-22T00:00:00.500Z",
+                "items": [{ "type": "text", "text": "done 1" }],
+            }),
+            Vec::new(),
+        )
+        .await;
+        let _ = seal_roost_turn(
+            &roost,
+            daemon_seed,
+            "message",
+            "u-supp-1",
+            &format!("state:{t1_hex}:{daemon_owner}:1"),
+            json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": t1_hex,
+                "patches": [{
+                    "kind": "set",
+                    "path": [{ "key": "status" }],
+                    "contentJson": "\"handled\"",
+                }],
+            }),
+            Vec::new(),
+        )
+        .await;
+        ns.meta()
+            .batch(
+                vec![set_doc_meta_field(
+                    session_doc_id(&sid),
+                    "lastHandledUserMsgId",
+                    wire_val(&json!("u-supp-1")),
+                )],
+                None,
+            )
+            .await
+            .expect("settle u-supp-1 meta");
+        ns.sync_rooms(
+            vec![
+                RoomKey::meta(),
+                RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &sid)),
+            ],
+            Some("default"),
+            false,
+        )
+        .await
+        .expect("sync settled u-supp-1");
+        let _ = rt
+            .runtime_call(Some(&ws), "closeSession", json!({ "sessionId": sid.0 }))
+            .await
+            .expect("close session");
+        let _ = rt
+            .runtime_call(Some(&ws), "openSession", json!({ "sessionId": sid.0 }))
+            .await
+            .expect("reopen session after daemon settled u-supp-1");
+        let _ = drain_live_entry_ids(&mut ev_rx, &sid.0);
+
+        // 2. `Confirmed` path with stale `supp:<T2>` (daemon already marked `handled`):
+        //    MUST return `Settled`, clear `supp:<T2>`, and show `u-supp-2`!
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &sh_filter, Some(SimFault::Retryable))
+            .await;
+        let send2: SendTurnResult = serde_json::from_value(
+            rt.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "sessionId": sid.0,
+                    "id": "u-supp-2",
+                    "machineId": "m-1",
+                    "text": "acked by daemon",
+                }),
+            )
+            .await
+            .expect("send2"),
+        )
+        .expect("decode send2");
+        assert!(
+            matches!(send2, SendTurnResult::Unknown { .. }),
+            "expected send2 Unknown, got {send2:?}"
+        );
+        let supp2 = read_supp_records().await;
+        assert_eq!(supp2.len(), 1);
+        let t2_hex = supp2[0]
+            .0
+            .strip_prefix("supp:")
+            .expect("supp prefix")
+            .to_string();
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &sh_filter, None)
+            .await;
+        // Simulate server already acknowledging `u-supp-2` via daemon `state:handled` patch.
+        let _ = seal_roost_turn(
+            &roost,
+            daemon_seed,
+            "message",
+            "u-supp-2",
+            &format!("state:{t2_hex}:{daemon_owner}:1"),
+            json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": t2_hex,
+                "patches": [{
+                    "kind": "set",
+                    "path": [{ "key": "status" }],
+                    "contentJson": "\"handled\"",
+                }],
+            }),
+            Vec::new(),
+        )
+        .await;
+
+        let retry2: RetryPendingInputResult = serde_json::from_value(
+            rt.runtime_call(
+                Some(&ws),
+                "retryPendingInput",
+                json!({ "sessionId": sid.0, "inputId": "u-supp-2" }),
+            )
+            .await
+            .expect("retry2"),
+        )
+        .expect("decode retry2");
+        assert_eq!(retry2.state, RetryPendingInputState::Settled);
+        assert!(
+            read_supp_records().await.is_empty(),
+            "retryPendingInput Confirmed path MUST clear stale supp:<T2>"
+        );
+        assert!(
+            drain_live_entry_ids(&mut ev_rx, &sid.0)
+                .iter()
+                .any(|id| id == "u-supp-2"),
+            "settled u-supp-2 MUST appear in live open foreground session snapshot"
+        );
+
+        // 3. `PendingUpload` hitting 403 -> returns `Err(Forbidden)` AND persists `last_error_403 = true`.
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &sh_filter, Some(SimFault::Retryable))
+            .await;
+        let _ = rt
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "sessionId": sid.0,
+                    "id": "u-supp-403",
+                    "machineId": "m-1",
+                    "text": "will 403 on retry",
+                }),
+            )
+            .await
+            .expect("send 403");
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &sh_filter, Some(SimFault::Forbidden))
+            .await;
+        let err_403 = rt
+            .runtime_call(
+                Some(&ws),
+                "retryPendingInput",
+                json!({ "sessionId": sid.0, "inputId": "u-supp-403" }),
+            )
+            .await
+            .expect_err("retryPendingInput 403 must fail closed");
+        assert_eq!(err_403.kind, PortErrorKind::Forbidden);
+        let supp_403 = read_supp_records().await;
+        assert_eq!(supp_403.len(), 1);
+        let rec_json = &supp_403[0].1;
+        assert_eq!(
+            rec_json["last_error_403"],
+            json!(true),
+            "retryPendingInput PendingUpload 403 MUST persist last_error_403 = true: {rec_json}"
+        );
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &sh_filter, None)
+            .await;
+
+        // 4. Unacknowledged `pending_apply` and `delivery_unknown` MUST return `Pending` (0 RPCs).
+        for (biz_id, st) in [
+            ("u-ambig-pa", "pending_apply"),
+            ("u-ambig-du", "delivery_unknown"),
+        ] {
+            let _ = seal_roost_turn(
+                &roost,
+                daemon_seed,
+                "message",
+                biz_id,
+                "primary",
+                json!({
+                    "id": biz_id,
+                    "role": "user",
+                    "status": st,
+                    "userId": "user-1",
+                    "timestamp": "2026-12-22T00:00:00.000Z",
+                    "items": [{ "type": "text", "text": biz_id }],
+                }),
+                Vec::new(),
+            )
+            .await;
+        }
+        ns.sync_rooms(
+            vec![RoomKey::new(
+                RoomKind::RoostStream,
+                session_roost_id(&ws, &sid),
+            )],
+            Some("default"),
+            false,
+        )
+        .await
+        .expect("sync ambig turns");
+        rpc.reset_dispatch_count();
+        for biz_id in ["u-ambig-pa", "u-ambig-du"] {
+            let r: RetryPendingInputResult = serde_json::from_value(
+                rt.runtime_call(
+                    Some(&ws),
+                    "retryPendingInput",
+                    json!({ "sessionId": sid.0, "inputId": biz_id }),
+                )
+                .await
+                .expect("retry ambig"),
+            )
+            .expect("decode ambig");
+            assert_eq!(
+                r.state,
+                RetryPendingInputState::Pending,
+                "{biz_id} must stay Pending without falsely returning Accepted"
+            );
+        }
+        assert_eq!(rpc.dispatch_count(), 0);
+
+        drop(rt.stop().await);
         drop(std::fs::remove_dir_all(&dir));
     });
 }

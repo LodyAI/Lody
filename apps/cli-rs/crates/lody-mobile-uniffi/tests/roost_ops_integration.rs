@@ -1779,19 +1779,13 @@ fn retry_pending_input_and_forget_pending_input_roost_all_six_states() {
     )
     .await;
 
-    // (f) Mark `u-missing-meta` in `:meta` `missingHistoryUserMsgIds` -> Terminal.
+    // (f) Mark `u-missing-meta` missingHistory -> Terminal; `u-steer` daemon-owned pending -> Accepted.
     let doc_id = session_doc_id(&sid);
-    ns.meta()
-        .batch(
-            vec![set_doc_meta_field(
-                &doc_id,
-                "missingHistoryUserMsgIds",
-                wire_val(&json!({ "u-missing-meta": true })),
-            )],
-            None,
-        )
-        .await
-        .expect("mark missingHistoryUserMsgIds");
+    let meta_ops = vec![
+        set_doc_meta_field(&doc_id, "missingHistoryUserMsgIds", wire_val(&json!({ "u-missing-meta": true }))),
+        set_doc_meta_field(&doc_id, "steerTurnStatuses", wire_val(&json!({ "u-steer": "pending" }))),
+    ];
+    ns.meta().batch(meta_ops, None).await.expect("mark meta retry fields");
 
     let retry = |id: &str| {
         let rt = Arc::clone(&runtime);

@@ -33,7 +33,8 @@ use lody_core::{
     ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
 use lody_mobile_projection::{
-    CheckTurnQuotaResult, CreateSessionResult, QuotaReason, SendTurnResult,
+    CheckTurnQuotaResult, CreateSessionRejectReason, CreateSessionResult, QuotaReason,
+    RetryPendingInputResult, RetryPendingInputState, SendTurnResult,
 };
 use lody_ports::{
     MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
@@ -1687,13 +1688,15 @@ fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_a
         );
 
         // (e) Under `:meta` HTTP 503 (`SimFault::Retryable`), BOTH `createSession(preferRoost: true)`
-        //     and `createTab(preferRoost: true)` MUST fail closed with `Unavailable` without writing `:meta`.
+        //     and `createTab(preferRoost: true)` MUST fail closed with retryable
+        //     `CreateSessionResult::Rejected { reason: Some(MetadataNotReady) }` without writing `:meta`
+        //     (so iOS `OutboxDispatcher.swift` retries cleanly instead of deadlocking in `unknown`).
         cloud
             .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
             .await;
         let sid_503 = SessionId("11111111-1111-4111-8111-111111111108".to_string());
-        let err_503 = rt_b
-            .runtime_call(
+        let res_503: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
                 Some(&ws),
                 "createSession",
                 json!({
@@ -1705,13 +1708,20 @@ fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_a
                 }),
             )
             .await
-            .expect_err("createSession(preferRoost: true) must fail closed on :meta 503");
-        assert_eq!(err_503.kind, PortErrorKind::Unavailable);
+            .expect("createSession(preferRoost: true) returns retryable Rejected on :meta 503"),
+        )
+        .expect("decode createSession 503");
+        assert_eq!(
+            res_503,
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::MetadataNotReady),
+            }
+        );
         assert!(read_session_meta_fields(&ns_b, &sid_503).await.is_empty());
 
         let sid_tab_503 = SessionId("11111111-1111-4111-8111-111111111109".to_string());
-        let tab_err_503 = rt_b
-            .runtime_call(
+        let tab_res_503: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
                 Some(&ws),
                 "createTab",
                 json!({
@@ -1723,8 +1733,15 @@ fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_a
                 }),
             )
             .await
-            .expect_err("createTab(preferRoost: true) must fail closed on :meta 503");
-        assert_eq!(tab_err_503.kind, PortErrorKind::Unavailable);
+            .expect("createTab(preferRoost: true) returns retryable Rejected on :meta 503"),
+        )
+        .expect("decode createTab 503");
+        assert_eq!(
+            tab_res_503,
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::MetadataNotReady),
+            }
+        );
         assert!(
             read_session_meta_fields(&ns_b, &sid_tab_503)
                 .await
@@ -1966,6 +1983,131 @@ fn soft_deleted_machine_tombstone_blocks_roost_writes_and_session_creation() {
             "createTab on soft-deleted machine must return MachineUnavailable"
         );
         assert!(read_session_meta_fields(&ns_b, &sid_tab).await.is_empty());
+
+        drop(rt_b.stop().await);
+        drop(rt_a.stop().await);
+        drop(eng_b);
+        drop(eng_a);
+        drop(std::fs::remove_dir_all(&dir_b));
+        drop(std::fs::remove_dir_all(&dir_a));
+    });
+}
+
+/// Regression for PR #4870 warm-session `:meta` freshness & `steerTurnStatuses` in `retryPendingInput`:
+/// 1. Warm Loro session on Engine B (stale local `:meta`): Engine A consumes `mq` and sets
+///    `lastHandledUserMsgId` / `steerTurnStatuses["u-steer-done"] = "handled"` in remote `:meta`;
+///    Engine B `retryPendingInput` pulls fresh `:meta` and returns `Settled` (never false `NotSaved`).
+/// 2. Warm Roost session on Engine B (stale local `:meta`): Engine A sets `isArchived = true` in
+///    remote `:meta`; Engine B `retryPendingInput` reloads `:meta` after pull and rejects with
+///    `Conflict("session_not_ready")`.
+#[test]
+fn warm_session_retry_pending_input_pulls_fresh_meta_for_loro_retirement_and_roost_archive() {
+    shared_test_runtime().block_on(async {
+        let dir_a = make_temp_dir("warm-retry-meta-a");
+        let dir_b = make_temp_dir("warm-retry-meta-b");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+        let ws = WorkspaceId("ws-warm-retry-meta".to_string());
+        let sid_loro = SessionId("33333333-3333-4333-8333-333333333301".to_string());
+        let sid_roost = SessionId("33333333-3333-4333-8333-333333333302".to_string());
+
+        let e2ee_a = Arc::new(PlaintextE2eeEngine::new([0x93u8; 32]));
+        let e2ee_b = Arc::new(PlaintextE2eeEngine::new([0x94u8; 32]));
+        e2ee_a.set_plaintext(&ws);
+        e2ee_b.set_plaintext(&ws);
+
+        let (eng_a, client_a, rt_a) = start_runtime(
+            &dir_a,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_a),
+        )
+        .await;
+        let (eng_b, client_b, rt_b) = start_runtime(
+            &dir_b,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_b),
+        )
+        .await;
+        attach_workspace(&rt_a, &ws).await;
+        attach_workspace(&rt_b, &ws).await;
+
+        let ns_a = client_a.namespace(&ws.0, NamespaceConfig::default());
+        let ns_b = client_b.namespace(&ws.0, NamespaceConfig::default());
+        let v5_caps = json!({ "sessionHistory": 5 });
+        seed_machine(&ns_a, &ws, "m-warm", v5_caps, None).await;
+        seed_session_meta(&ns_a, &sid_loro, "m-warm", false).await;
+        seed_session_meta(&ns_a, &sid_roost, "m-warm", true).await;
+        let _ = ns_a.sync_all(None).await.expect("a push initial");
+
+        // Warm Engine B with local `:meta` before Engine A applies remote transitions.
+        let _ = ns_b
+            .sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+            .await
+            .expect("b pull initial meta");
+
+        // Engine A remotely retires `u-loro-mq-done` & `u-loro-steer-done`, and archives `sid_roost`.
+        ns_a.meta()
+            .batch(
+                vec![
+                    set_doc_meta_field(
+                        format!("session-{}", sid_loro.0),
+                        "lastHandledUserMsgId",
+                        wire_val(&json!("u-loro-mq-done")),
+                    ),
+                    set_doc_meta_field(
+                        format!("session-{}", sid_loro.0),
+                        "steerTurnStatuses",
+                        wire_val(&json!({ "u-loro-steer-done": "handled" })),
+                    ),
+                    set_doc_meta_field(
+                        format!("session-{}", sid_roost.0),
+                        "isArchived",
+                        wire_val(&json!(true)),
+                    ),
+                ],
+                None,
+            )
+            .await
+            .expect("a mutate remote meta");
+        let _ = ns_a
+            .sync_rooms(vec![RoomKey::meta()], Some("default"), false)
+            .await
+            .expect("a push updated meta");
+
+        // 1. Warm Loro session on Engine B MUST pull fresh `:meta` and return `Settled` (not `NotSaved`).
+        for tid in ["u-loro-mq-done", "u-loro-steer-done"] {
+            let res: RetryPendingInputResult = serde_json::from_value(
+                rt_b.runtime_call(
+                    Some(&ws),
+                    "retryPendingInput",
+                    json!({ "sessionId": sid_loro.0, "inputId": tid }),
+                )
+                .await
+                .expect("warm loro retry"),
+            )
+            .expect("decode warm loro retry");
+            assert_eq!(
+                res.state,
+                RetryPendingInputState::Settled,
+                "warm Loro retryPendingInput for {tid} must pull fresh :meta and return Settled"
+            );
+        }
+
+        // 2. Warm Roost session on Engine B MUST reload `:meta` after pull and reject archived session.
+        let arch_err = rt_b
+            .runtime_call(
+                Some(&ws),
+                "retryPendingInput",
+                json!({ "sessionId": sid_roost.0, "inputId": "u-roost-arch" }),
+            )
+            .await
+            .expect_err(
+                "warm Roost retryPendingInput must fail closed on remotely archived session",
+            );
+        assert_eq!(arch_err.kind, PortErrorKind::Conflict);
+        assert_eq!(arch_err.message, "session_not_ready");
 
         drop(rt_b.stop().await);
         drop(rt_a.stop().await);

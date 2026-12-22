@@ -10,9 +10,10 @@ use lody_mobile_projection::roost_history::{
 use lody_mobile_projection::{
     BillingEntitlement, ClearableString, CreateSessionRejectReason, FlockRow,
     ManageMessageQueueParams, ManageMessageQueueResultState, MessageReference, QuotaReason,
-    SendTurnParams, append_message_quotes, apply_run_config_options, build_queue_task_preview,
-    check_turn_quota_reason, count_billable_turns, doc_fields_from_meta, mq_item_matches_id,
-    mq_item_turn_id, normalize_and_validate_attachments, validate_config_option_values,
+    RetryPendingInputState, SendTurnParams, append_message_quotes, apply_run_config_options,
+    build_queue_task_preview, check_turn_quota_reason, count_billable_turns, doc_fields_from_meta,
+    mq_item_matches_id, mq_item_turn_id, normalize_and_validate_attachments,
+    validate_config_option_values,
 };
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
@@ -1588,6 +1589,55 @@ pub(super) fn same_permission_outcome(a: &Value, b: &Value) -> bool {
         && a.get("optionId") == b.get("optionId")
         && a.get("answers") == b.get("answers")
         && a.get("_meta") == b.get("_meta")
+}
+
+/// Reads the daemon-owned `steerTurnStatuses[input_id]` value from `:meta`
+/// (`'pending' | 'processing' | 'handled' | 'failed' | 'canceled' | 'delivery_unknown'`).
+pub(super) fn meta_steer_turn_status<'a>(
+    meta_fields: &'a BTreeMap<String, Value>,
+    input_id: &str,
+) -> Option<&'a str> {
+    meta_fields
+        .get("steerTurnStatuses")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(input_id))
+        .and_then(Value::as_str)
+}
+
+/// Returns `true` when `:meta` already marks `input_id` retired/terminal for `retryPendingInput`.
+pub(super) fn meta_fields_retire_retry_input(
+    meta_fields: &BTreeMap<String, Value>,
+    input_id: &str,
+) -> bool {
+    trimmed_str(meta_fields.get("lastHandledUserMsgId")).as_deref() == Some(input_id)
+        || trimmed_str(meta_fields.get("settledActivationUserMsgId")).as_deref() == Some(input_id)
+        || trimmed_str(meta_fields.get("lastCanceledTurn")).as_deref() == Some(input_id)
+        || trimmed_str(meta_fields.get("lastFailedUserMsgId")).as_deref() == Some(input_id)
+        || matches!(
+            meta_steer_turn_status(meta_fields, input_id),
+            Some("handled" | "canceled" | "cancelled" | "failed")
+        )
+}
+
+/// Classifies a turn absent from history/Roost and `mq` against fresh `:meta` bookkeeping so
+/// already-handled, processing, recovery-owned, or `delivery_unknown` turns never degrade to `NotSaved`.
+pub(super) fn classify_missing_retry_input_from_meta(
+    meta_fields: &BTreeMap<String, Value>,
+    input_id: &str,
+) -> Option<RetryPendingInputState> {
+    if meta_fields_retire_retry_input(meta_fields, input_id) {
+        return Some(RetryPendingInputState::Settled);
+    }
+    let steer_st = meta_steer_turn_status(meta_fields, input_id);
+    if trimmed_str(meta_fields.get("processingUserMsgId")).as_deref() == Some(input_id)
+        || matches!(steer_st, Some("processing" | "pending"))
+    {
+        return Some(RetryPendingInputState::Accepted);
+    }
+    if steer_st == Some("delivery_unknown") {
+        return Some(RetryPendingInputState::Pending);
+    }
+    None
 }
 
 #[cfg(test)]

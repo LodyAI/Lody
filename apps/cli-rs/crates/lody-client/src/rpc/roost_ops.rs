@@ -32,12 +32,17 @@ use loro_repo_client::{ClientError, Namespace, ReadMode};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use super::roost_upload_confirm::RoostPendingUploadTracker;
 use super::roost_write::{
-    ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostUploadOutcome, atomic_write_and_seal_roost_turn,
-    build_lody_message_envelope, confirm_room_upload_bounded, load_roost_writer_identity,
-    publish_roost_latest_user_msg_cas, roost_binding_key_b64, session_roost_and_doc_rooms,
+    AtomicRoostWriteResult, ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostUploadOutcome,
+    atomic_write_and_seal_roost_turn, build_lody_message_envelope, confirm_room_upload_bounded,
+    load_roost_writer_identity, publish_roost_latest_user_msg_cas, roost_binding_key_b64,
+    session_roost_and_doc_rooms,
 };
 use super::turns::{publish_send_meta_cas, same_permission_outcome};
+use super::turns_helpers::{
+    classify_missing_retry_input_from_meta, meta_fields_retire_retry_input, meta_steer_turn_status,
+};
 use super::{
     best_effort_feature_rpc, derive_owner_hex_from_seed, load_session_meta_fields_cas,
     now_epoch_ms, read_session_doc_root, trimmed_str,
@@ -50,9 +55,9 @@ use crate::rooms::{
     session_roost_id,
 };
 use crate::roost_index_client::{
-    McTurnKind, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
-    read_biz_entries_batch, read_perm_turn_ids_for_assistants, read_reply_turn_ids_for_users,
-    read_state_turn_ids_for_primaries, read_turn_entries_batch,
+    McTurnKind, clear_room_unconfirmed_uploads_matching, ensure_client_roost_index_caught_up,
+    load_suppressed_turn_ids, read_biz_entries_batch, read_perm_turn_ids_for_assistants,
+    read_reply_turn_ids_for_users, read_state_turn_ids_for_primaries, read_turn_entries_batch,
     resolve_authoritative_primary_turn_ids, scan_turn_entries,
 };
 use crate::runtime::LodyClientRuntime;
@@ -2533,7 +2538,13 @@ pub(crate) async fn lookup_roost_user_turn(
     let server_already_acknowledged = has_assistant_reply
         || matches!(
             status,
-            "handled" | "failed" | "canceled" | "processing" | "seen"
+            "handled"
+                | "failed"
+                | "canceled"
+                | "cancelled"
+                | "processing"
+                | "seen"
+                | "delivery_unknown"
         );
 
     if !server_already_acknowledged
@@ -2609,6 +2620,9 @@ pub(crate) async fn retry_roost_pending_input(
         .await
         .map(|(_, m)| m)
         .unwrap_or_else(|_| meta_fields.clone());
+    if fresh_meta.get("isArchived").and_then(Value::as_bool) == Some(true) {
+        return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
+    }
     if meta_marks_missing_history(&fresh_meta, input_id) {
         session_coord.clear_uncertain_input(sid, input_id);
         session_coord.flush_session_now(sid);
@@ -2689,15 +2703,16 @@ pub(crate) async fn retry_roost_pending_input(
         }
     }
 
+    let mut final_meta = fresh_meta;
     // Re-check Roost once when online to close any concurrent daemon `mq -> :sh:` promotion race.
     if remote_configured {
         let second =
             lookup_roost_user_turn(runtime, ns, ws, sid, input_id, true, true, encrypted).await?;
-        let after_meta = load_session_meta_fields_cas(runtime, ws, sid)
+        final_meta = load_session_meta_fields_cas(runtime, ws, sid)
             .await
             .map(|(_, m)| m)
-            .unwrap_or(fresh_meta);
-        if meta_marks_missing_history(&after_meta, input_id) {
+            .unwrap_or(final_meta);
+        if meta_marks_missing_history(&final_meta, input_id) {
             session_coord.clear_uncertain_input(sid, input_id);
             session_coord.flush_session_now(sid);
             return Ok(RetryPendingInputState::Terminal);
@@ -2708,7 +2723,7 @@ pub(crate) async fn retry_roost_pending_input(
             ns,
             sid,
             session_coord,
-            &after_meta,
+            &final_meta,
             input_id,
             remote_configured,
             encrypted,
@@ -2720,6 +2735,13 @@ pub(crate) async fn retry_roost_pending_input(
         }
     }
 
+    if let Some(state) = classify_missing_retry_input_from_meta(&final_meta, input_id) {
+        if state != RetryPendingInputState::Pending {
+            session_coord.clear_uncertain_input(sid, input_id);
+        }
+        session_coord.flush_session_now(sid);
+        return Ok(state);
+    }
     session_coord.clear_uncertain_input(sid, input_id);
     session_coord.flush_session_now(sid);
     Ok(RetryPendingInputState::NotSaved)
@@ -2749,6 +2771,31 @@ async fn classify_roost_recovery_lookup(
             entry,
             primary_turn_id,
         } => {
+            let now_ms = now_epoch_ms(runtime);
+            let marker = AtomicRoostWriteResult {
+                turn_id_hex: Some(primary_turn_id.clone()),
+                sealed_hash: None,
+                replayed: true,
+            };
+            let tracker_kind =
+                if entry.get("status").and_then(Value::as_str) == Some("pending_apply") {
+                    "guide_turn"
+                } else {
+                    "user_turn"
+                };
+            let upload_tracker = RoostPendingUploadTracker::begin(
+                runtime,
+                ns,
+                ws,
+                sid,
+                session_coord,
+                &marker,
+                tracker_kind,
+                input_id,
+                now_ms,
+                remote_configured,
+            )
+            .await?;
             let target_rooms = session_roost_and_doc_rooms(ws, sid);
             let upload = confirm_room_upload_bounded(
                 runtime,
@@ -2760,8 +2807,29 @@ async fn classify_roost_recovery_lookup(
                 ROOST_UPLOAD_ACK_TIMEOUT_MS,
             )
             .await;
+            upload_tracker.finish(runtime, ws, &upload).await?;
             match upload {
-                RoostUploadOutcome::Confirmed => (entry, primary_turn_id, false),
+                RoostUploadOutcome::Confirmed => {
+                    // Re-read locally (0 network) so any daemon state patch, reply, or supersession
+                    // pulled by `confirm_room_upload_bounded` is observed before classifying.
+                    match lookup_roost_user_turn(
+                        runtime, ns, ws, sid, input_id, false, false, encrypted,
+                    )
+                    .await?
+                    {
+                        RoostUserTurnLookup::Superseded => {
+                            session_coord.clear_uncertain_input(sid, input_id);
+                            session_coord.flush_session_now(sid);
+                            return Ok(Some(RetryPendingInputState::Terminal));
+                        }
+                        RoostUserTurnLookup::Confirmed {
+                            entry: fresh_entry,
+                            primary_turn_id: fresh_tid,
+                            has_assistant_reply: fresh_reply,
+                        } => (fresh_entry, fresh_tid, fresh_reply),
+                        _ => (entry, primary_turn_id, false),
+                    }
+                }
                 RoostUploadOutcome::Terminal { reason }
                 | RoostUploadOutcome::WriteBlocked { reason, .. } => {
                     return Err(PortError::new(PortErrorKind::Forbidden, reason));
@@ -2777,87 +2845,113 @@ async fn classify_roost_recovery_lookup(
             entry,
             primary_turn_id,
             has_assistant_reply,
-        } => (entry, primary_turn_id, has_assistant_reply),
+        } => {
+            let roost = ns.roost(session_roost_id(ws, sid));
+            let clear_set = HashSet::from([primary_turn_id.to_ascii_lowercase()]);
+            if let Err(err) = clear_room_unconfirmed_uploads_matching(&roost, &clear_set, || {
+                session_coord.in_flight_uploads_for(sid)
+            })
+            .await
+            {
+                return Err(map_roost_read_error(runtime, ws, err).await);
+            }
+            (entry, primary_turn_id, has_assistant_reply)
+        }
     };
 
     let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
-    if matches!(status, "handled" | "failed" | "canceled") || has_assistant_reply {
+    let is_applied_steer = entry
+        .pointer("/inputConfig/_lodyDeliveryKind")
+        .and_then(Value::as_str)
+        == Some("steer");
+    let steer_meta_status = meta_steer_turn_status(meta_fields, input_id);
+    if meta_fields_retire_retry_input(meta_fields, input_id)
+        || matches!(status, "handled" | "failed" | "canceled" | "cancelled")
+        || has_assistant_reply
+    {
         session_coord.clear_uncertain_input(sid, input_id);
         drop(session_coord.refresh_session(sid, false, true).await);
         return Ok(Some(RetryPendingInputState::Settled));
     }
-    if matches!(status, "processing" | "pending_apply") {
-        // `processing` is already running and `pending_apply` steer turns must NEVER overwrite
-        // `:meta` `latestUserMsgId`.
+    if status == "processing"
+        || is_applied_steer
+        || steer_meta_status == Some("processing")
+        || trimmed_str(meta_fields.get("processingUserMsgId")).as_deref() == Some(input_id)
+        || (status == "pending_apply" && steer_meta_status == Some("pending"))
+    {
         session_coord.clear_uncertain_input(sid, input_id);
         drop(session_coord.refresh_session(sid, false, true).await);
         return Ok(Some(RetryPendingInputState::Accepted));
     }
+    if steer_meta_status == Some("delivery_unknown") || !matches!(status, "pending" | "seen") {
+        // Keep `uncertain_input` intact for unacknowledged `pending_apply` and `delivery_unknown`
+        // steers; NEVER overwrite `:meta.latestUserMsgId` or falsely report `Accepted`.
+        drop(session_coord.refresh_session(sid, false, true).await);
+        return Ok(Some(RetryPendingInputState::Pending));
+    }
 
-    if matches!(status, "pending" | "seen") {
-        let now_ms = now_epoch_ms(runtime);
-        let mut local_owner_hex = session_coord.roost_projection_options().local_owner_hex;
-        if local_owner_hex.is_none()
-            && let Ok((_, owner)) = load_roost_writer_identity(runtime).await
-        {
-            local_owner_hex = Some(owner.to_ascii_lowercase());
+    let now_ms = now_epoch_ms(runtime);
+    let mut local_owner_hex = session_coord.roost_projection_options().local_owner_hex;
+    if local_owner_hex.is_none()
+        && let Ok((_, owner)) = load_roost_writer_identity(runtime).await
+    {
+        local_owner_hex = Some(owner.to_ascii_lowercase());
+    }
+    publish_roost_latest_user_msg_cas(
+        runtime,
+        ws,
+        ns,
+        sid,
+        input_id,
+        Some(&primary_turn_id),
+        now_ms,
+        remote_configured,
+        encrypted,
+        local_owner_hex.as_deref(),
+    )
+    .await?;
+    let meta_upload = confirm_room_upload_bounded(
+        runtime,
+        ns,
+        ws,
+        sid,
+        &[RoomKey::meta()],
+        remote_configured,
+        ROOST_RECOVERY_PULL_TIMEOUT_MS,
+    )
+    .await;
+    match meta_upload {
+        RoostUploadOutcome::Confirmed => {}
+        RoostUploadOutcome::Terminal { reason }
+        | RoostUploadOutcome::WriteBlocked { reason, .. } => {
+            drop(session_coord.refresh_session(sid, false, true).await);
+            return Err(PortError::new(PortErrorKind::Forbidden, reason));
         }
-        publish_roost_latest_user_msg_cas(
+        RoostUploadOutcome::OfflineOrTimeout { .. } => {
+            drop(session_coord.refresh_session(sid, false, true).await);
+            return Ok(Some(RetryPendingInputState::Pending));
+        }
+    }
+
+    let machine_id = trimmed_str(meta_fields.get("machineId")).unwrap_or_default();
+    if !machine_id.is_empty()
+        && let Ok(reply) = best_effort_feature_rpc(
             runtime,
             ws,
-            ns,
-            sid,
-            input_id,
-            Some(&primary_turn_id),
-            now_ms,
-            remote_configured,
-            encrypted,
-            local_owner_hex.as_deref(),
+            &machine_id,
+            "session/dispatch-turn",
+            json!({
+                "sessionId": sid.0,
+                "userTurnId": input_id,
+                "userId": trimmed_str(entry.get("userId")),
+                "timestamp": trimmed_str(entry.get("timestamp")),
+                "inputConfig": entry.get("inputConfig").cloned().unwrap_or(Value::Null),
+            }),
         )
-        .await?;
-        let meta_upload = confirm_room_upload_bounded(
-            runtime,
-            ns,
-            ws,
-            sid,
-            &[RoomKey::meta()],
-            remote_configured,
-            ROOST_RECOVERY_PULL_TIMEOUT_MS,
-        )
-        .await;
-        match meta_upload {
-            RoostUploadOutcome::Confirmed => {}
-            RoostUploadOutcome::Terminal { reason }
-            | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-                drop(session_coord.refresh_session(sid, false, true).await);
-                return Err(PortError::new(PortErrorKind::Forbidden, reason));
-            }
-            RoostUploadOutcome::OfflineOrTimeout { .. } => {
-                drop(session_coord.refresh_session(sid, false, true).await);
-                return Ok(Some(RetryPendingInputState::Pending));
-            }
-        }
-
-        let machine_id = trimmed_str(meta_fields.get("machineId")).unwrap_or_default();
-        if !machine_id.is_empty()
-            && let Ok(reply) = best_effort_feature_rpc(
-                runtime,
-                ws,
-                &machine_id,
-                "session/dispatch-turn",
-                json!({
-                    "sessionId": sid.0,
-                    "userTurnId": input_id,
-                    "userId": trimmed_str(entry.get("userId")),
-                    "timestamp": trimmed_str(entry.get("timestamp")),
-                    "inputConfig": entry.get("inputConfig").cloned().unwrap_or(Value::Null),
-                }),
-            )
-            .await
-            && reply.get("accepted").and_then(Value::as_bool) == Some(true)
-        {
-            session_coord.mark_rpc_delivered(sid, input_id.to_string());
-        }
+        .await
+        && reply.get("accepted").and_then(Value::as_bool) == Some(true)
+    {
+        session_coord.mark_rpc_delivered(sid, input_id.to_string());
     }
 
     session_coord.clear_uncertain_input(sid, input_id);

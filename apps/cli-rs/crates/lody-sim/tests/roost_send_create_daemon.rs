@@ -1766,3 +1766,268 @@ async fn roost_latest_user_msg_advances_past_retired_higher_turn_id_and_preserve
         "publish_roost_latest_user_msg_cas MUST preserve genuinely active newer user turn"
     );
 }
+
+/// Regression for PR #4870 P1-2 (`retryPendingInput` Loro steer/ambiguous seam vs real `admission.rs`):
+/// 1. Loro `sendTurn(guide=true)` hitting `rpc_timeout` leaves `status: "pending_apply"` and returns
+///    `Unknown`; immediate `retryPendingInput` MUST return `Pending` WITHOUT writing `:meta.latestUserMsgId`
+///    or calling `session/dispatch-turn`, keeping real `hub.read_pending_loro_session_turns` empty
+///    (zero duplicate execution on `admission.rs:134`).
+/// 2. Loro `delivery_unknown` returns `Pending`, `cancelled` returns `Settled`, and daemon-owned
+///    `pending_apply` (`steerTurnStatuses[id] = "pending"`) returns `Accepted` — all with 0 `:meta` writes
+///    and 0 `session/dispatch-turn` RPCs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_retry_pending_input_never_redispatches_ambiguous_steer_or_cancelled_against_real_daemon()
+ {
+    let (_tmp, hub, _daemon, client_rt, rpc, ns, ws, mid) =
+        setup_client_and_real_daemon("p1-2-loro-retry-daemon").await;
+    let sid = SessionId("ffffffff-ffff-4fff-8fff-fffffffffff1".to_string());
+    let created = client_rt
+        .runtime_call(
+            Some(&ws),
+            "createSession",
+            json!({
+                "sessionId": sid.0,
+                "machineId": mid.0,
+                "agentConfigId": "cfg-1",
+                "preferRoost": false,
+            }),
+        )
+        .await
+        .expect("createSession loro");
+    assert_eq!(created["state"], json!("created"));
+
+    let schema = DocSchema {
+        roots: BTreeMap::from([
+            ("session".to_string(), DocRootContainerKind::Map),
+            ("history".to_string(), DocRootContainerKind::List),
+            ("mq".to_string(), DocRootContainerKind::MovableList),
+            ("meta".to_string(), DocRootContainerKind::Map),
+            ("control".to_string(), DocRootContainerKind::Map),
+            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
+            ("lodySteerLinks".to_string(), DocRootContainerKind::Map),
+        ]),
+        rules: Vec::new(),
+        default_object: Some(DocNodeKind::Map),
+        default_array: Some(DocNodeKind::List),
+        default_string: Some(DocNodeKind::Value),
+        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
+    };
+    let roots = schema.roots.clone();
+    let doc: DocHandle = ns
+        .doc(format!("session-{}", sid.0), Some(schema))
+        .with_root_containers(roots);
+    let seed_patch: WirePatch = serde_json::from_value(json!([{
+        "op": "set",
+        "path": ["history"],
+        "value": [
+            {
+                "id": "asst-live-p12",
+                "role": "assistant",
+                "userTurnId": "u-prev-p12",
+                "status": "streaming",
+                "finished": false,
+                "items": [{ "type": "text", "text": "running" }],
+            },
+            {
+                "id": "u-loro-du",
+                "role": "user",
+                "status": "delivery_unknown",
+                "userId": "user-1",
+                "timestamp": "2026-12-22T00:00:01.000Z",
+                "inputConfig": { "prompt": "delivery unknown" },
+                "items": [{ "type": "text", "text": "delivery unknown" }],
+            },
+            {
+                "id": "u-loro-cancelled",
+                "role": "user",
+                "status": "cancelled",
+                "userId": "user-1",
+                "timestamp": "2026-12-22T00:00:02.000Z",
+                "inputConfig": { "prompt": "cancelled british" },
+                "items": [{ "type": "text", "text": "cancelled british" }],
+            },
+            {
+                "id": "u-loro-daemon-rec",
+                "role": "user",
+                "status": "pending_apply",
+                "userId": "user-1",
+                "timestamp": "2026-12-22T00:00:03.000Z",
+                "inputConfig": { "prompt": "daemon recovery owned" },
+                "items": [{ "type": "text", "text": "daemon recovery owned" }],
+            },
+            {
+                "id": "u-loro-steer-proc",
+                "role": "user",
+                "status": "pending_apply",
+                "userId": "user-1",
+                "timestamp": "2026-12-22T00:00:04.000Z",
+                "inputConfig": { "prompt": "steer processing in meta" },
+                "items": [{ "type": "text", "text": "steer processing in meta" }],
+            },
+            {
+                "id": "u-loro-steer-handled",
+                "role": "user",
+                "status": "pending_apply",
+                "userId": "user-1",
+                "timestamp": "2026-12-22T00:00:05.000Z",
+                "inputConfig": { "prompt": "steer handled in meta" },
+                "items": [{ "type": "text", "text": "steer handled in meta" }],
+            },
+        ]
+    }]))
+    .expect("seed patch");
+    doc.apply_patch(seed_patch.0, None)
+        .await
+        .expect("seed history");
+    let _ = client_rt
+        .runtime_call(Some(&ws), "openSession", json!({ "sessionId": sid.0 }))
+        .await
+        .expect("openSession");
+
+    // 1. Loro `sendTurn(guide=true)` hits `rpc_timeout` -> `Unknown`, `status: "pending_apply"`.
+    *rpc.force_steer_post_send_timeout.lock().expect("lock") = true;
+    let send_res = client_rt
+        .runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid.0,
+                "id": "u-loro-timeout-steer",
+                "machineId": mid.0,
+                "text": "ambiguous steer",
+                "guide": true,
+            }),
+        )
+        .await
+        .expect("sendTurn guide timeout");
+    assert_eq!(send_res["state"], json!("unknown"));
+    *rpc.force_steer_post_send_timeout.lock().expect("lock") = false;
+
+    // Immediate `retryPendingInput` MUST return `pending`, NOT touch `:meta.latestUserMsgId`,
+    // send 0 RPCs, and real `admission.rs` (`read_pending_loro_session_turns`) MUST admit 0 turns!
+    rpc.recorded_methods.lock().expect("lock").clear();
+    let retry_timeout = client_rt
+        .runtime_call(
+            Some(&ws),
+            "retryPendingInput",
+            json!({ "sessionId": sid.0, "inputId": "u-loro-timeout-steer" }),
+        )
+        .await
+        .expect("retryPendingInput ambiguous pending_apply");
+    assert_eq!(retry_timeout["state"], json!("pending"));
+    let meta_after = hub
+        .read_session_meta_fields_map(&ws, &sid.0)
+        .expect("read meta")
+        .expect("meta present");
+    assert!(
+        !meta_after.contains_key("latestUserMsgId"),
+        "retryPendingInput MUST NOT set :meta.latestUserMsgId for ambiguous pending_apply: {meta_after:?}"
+    );
+    assert!(
+        rpc.recorded_methods.lock().expect("lock").is_empty(),
+        "retryPendingInput MUST NOT fire session/dispatch-turn for ambiguous pending_apply"
+    );
+    let admitted = hub
+        .read_pending_loro_session_turns(&ws, &sid.0)
+        .expect("real admission check");
+    assert!(
+        admitted.is_empty(),
+        "real admission.rs MUST admit 0 turns (preventing duplicate execution): {admitted:?}"
+    );
+
+    // 2. `delivery_unknown` -> `pending`, `cancelled` -> `settled`, daemon-owned `pending_apply` -> `accepted`,
+    //    all with 0 `:meta.latestUserMsgId` writes and 0 RPCs.
+    let retry_du = client_rt
+        .runtime_call(
+            Some(&ws),
+            "retryPendingInput",
+            json!({ "sessionId": sid.0, "inputId": "u-loro-du" }),
+        )
+        .await
+        .expect("retry delivery_unknown");
+    assert_eq!(retry_du["state"], json!("pending"));
+
+    let retry_cancelled = client_rt
+        .runtime_call(
+            Some(&ws),
+            "retryPendingInput",
+            json!({ "sessionId": sid.0, "inputId": "u-loro-cancelled" }),
+        )
+        .await
+        .expect("retry cancelled");
+    assert_eq!(retry_cancelled["state"], json!("settled"));
+
+    // Append `u-loro-meta-du` (`status: "pending"`, `:meta.steerTurnStatuses = "delivery_unknown"`)
+    // AFTER verifying Step 1 `admitted.is_empty()` so its `"pending"` row tests the `:meta` guard.
+    let meta_du_patch: WirePatch = serde_json::from_value(json!([{
+        "op": "arr_splice",
+        "path": ["history"],
+        "at": 5,
+        "del": 0,
+        "items": [{
+            "id": "u-loro-meta-du",
+            "role": "user",
+            "status": "pending",
+            "userId": "user-1",
+            "timestamp": "2026-12-22T00:00:06.000Z",
+            "inputConfig": { "prompt": "meta delivery_unknown" },
+            "items": [{ "type": "text", "text": "meta delivery_unknown" }],
+        }],
+    }]))
+    .expect("meta du patch");
+    doc.apply_patch(meta_du_patch.0, None)
+        .await
+        .expect("append meta du row");
+
+    ns.meta()
+        .batch(
+            vec![set_doc_meta_field(
+                format!("session-{}", sid.0),
+                "steerTurnStatuses",
+                wire_val(&json!({
+                    "u-loro-daemon-rec": "pending",
+                    "u-loro-steer-proc": "processing",
+                    "u-loro-steer-handled": "handled",
+                    "u-loro-missing-handled": "handled",
+                    "u-loro-meta-du": "delivery_unknown",
+                })),
+            )],
+            None,
+        )
+        .await
+        .expect("set steerTurnStatuses");
+    for (tid, expected) in [
+        ("u-loro-daemon-rec", "accepted"),
+        ("u-loro-steer-proc", "accepted"),
+        ("u-loro-steer-handled", "settled"),
+        ("u-loro-missing-handled", "settled"),
+        ("u-loro-meta-du", "pending"),
+    ] {
+        let res = client_rt
+            .runtime_call(
+                Some(&ws),
+                "retryPendingInput",
+                json!({ "sessionId": sid.0, "inputId": tid }),
+            )
+            .await
+            .expect("retry steerTurnStatuses case");
+        assert_eq!(
+            res["state"],
+            json!(expected),
+            "steerTurnStatuses case {tid} must return {expected}, got {res}"
+        );
+    }
+
+    let meta_final = hub
+        .read_session_meta_fields_map(&ws, &sid.0)
+        .expect("read meta final")
+        .expect("meta present");
+    assert!(
+        !meta_final.contains_key("latestUserMsgId"),
+        "none of delivery_unknown/cancelled/steerTurnStatuses may set latestUserMsgId: {meta_final:?}"
+    );
+    assert!(
+        rpc.recorded_methods.lock().expect("lock").is_empty(),
+        "none of delivery_unknown/cancelled/steerTurnStatuses may fire RPCs"
+    );
+}
