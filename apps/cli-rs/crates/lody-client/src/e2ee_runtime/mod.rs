@@ -199,6 +199,8 @@ pub struct LoroE2eeRuntimeEngine {
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
     pub(super) desktop_readers: RwLock<BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>>>,
     pub(super) desktop_creation_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pub(super) desktop_workspace_locks: RwLock<BTreeMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
+    pub(super) desktop_reset_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pending_desktop_creations:
         AsyncMutex<BTreeMap<String, desktop_lifecycle::PendingDesktopCreation>>,
     pub(super) desktop_ledger_records: RwLock<BTreeMap<WorkspaceId, BTreeMap<u64, String>>>,
@@ -267,6 +269,8 @@ impl LoroE2eeRuntimeEngine {
             at_rest_keys: None,
             desktop_readers: RwLock::new(desktop_lifecycle::desktop_readers_map()),
             desktop_creation_locks: RwLock::new(BTreeMap::new()),
+            desktop_workspace_locks: RwLock::new(BTreeMap::new()),
+            desktop_reset_locks: RwLock::new(BTreeMap::new()),
             pending_desktop_creations: AsyncMutex::new(BTreeMap::new()),
             desktop_ledger_records: RwLock::new(BTreeMap::new()),
             desktop_ledger_positions: RwLock::new(BTreeMap::new()),
