@@ -177,7 +177,10 @@ type RemoteRoomGenerationKey = (String, RoomKind, String);
 type RemoteRoomGenerationMap = RwLock<BTreeMap<RemoteRoomGenerationKey, (u64, bool)>>;
 
 type ActiveV3Contexts = Mutex<
-    BTreeMap<(WorkspaceId, String), std::sync::Weak<lody_ports::E2eeCodeCollabV3ContextSnapshot>>,
+    BTreeMap<
+        (WorkspaceId, String),
+        std::sync::Weak<(lody_ports::E2eeCodeCollabV3ContextSnapshot, bool)>,
+    >,
 >;
 pub struct LoroEngineHub {
     pub(crate) active_v3_contexts: ActiveV3Contexts,

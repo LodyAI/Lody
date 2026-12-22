@@ -79,7 +79,8 @@ impl LoroEngineHub {
         workspace_id: &WorkspaceId,
         machine_id: &str,
         snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot,
-    ) -> PortResult<Arc<lody_ports::E2eeCodeCollabV3ContextSnapshot>> {
+        remote_control: bool,
+    ) -> PortResult<Arc<(lody_ports::E2eeCodeCollabV3ContextSnapshot, bool)>> {
         if (snapshot.capabilities != lody_ports::CodeCollabV3Capabilities::e2ee_list_plane()
             && snapshot.capabilities
                 != lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane()
@@ -102,7 +103,7 @@ impl LoroEngineHub {
 
         let mut active = self.active_v3_contexts.lock();
         active.retain(|_, value| value.strong_count() > 0);
-        let protocol_caps = e2ee_capabilities(snapshot);
+        let protocol_caps = e2ee_capabilities(snapshot, remote_control);
         let ops = vec![
             FlockOp::Put {
                 key: flock_key(&["m", &machine_room_id, "codeCollabV3E2eeContext"]),
@@ -121,7 +122,7 @@ impl LoroEngineHub {
             precondition: None,
             writer: None,
         })?);
-        let lease = Arc::new(snapshot.clone());
+        let lease = Arc::new((snapshot.clone(), remote_control));
         active.insert(
             (workspace_id.clone(), machine_id.to_owned()),
             Arc::downgrade(&lease),
@@ -338,10 +339,19 @@ fn plan_acp_option_writes(
 
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
 
-fn e2ee_capabilities(snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot) -> Value {
+/// Matches `E2EE_REMOTE_CONTROL_PROTOCOL_VERSION` in `packages/shared/src/machine-protocol-capabilities.ts`.
+pub const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION: u32 = 1;
+
+fn e2ee_capabilities(
+    snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot,
+    remote_control: bool,
+) -> Value {
     let mut caps = default_machine_protocol_capabilities();
     caps["codeCollabV3E2eeBrowse"] = json!(1);
     caps["codeCollabV3E2eeDiffList"] = json!(1);
+    if remote_control {
+        caps["e2eeRemoteControl"] = json!(E2EE_REMOTE_CONTROL_PROTOCOL_VERSION);
+    }
     if snapshot.capabilities.code_collab_v3_e2ee_save == Some(1) {
         caps["codeCollabV3E2eeSave"] = json!(1);
     }
@@ -1705,7 +1715,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
             .and_then(std::sync::Weak::upgrade)
             .filter(|_| encrypted);
         let protocol_capabilities = if let Some(ctx) = snapshot.as_ref() {
-            e2ee_capabilities(ctx)
+            e2ee_capabilities(&ctx.0, ctx.1)
         } else {
             default_machine_protocol_capabilities()
         };
@@ -1720,7 +1730,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
             ("protocolCapabilities", protocol_capabilities),
         ];
         if let Some(context) = snapshot {
-            fields.push(("codeCollabV3E2eeContext", json!(&*context)));
+            fields.push(("codeCollabV3E2eeContext", json!(&context.0)));
         }
         if existing_name.is_none() {
             fields.push(("name", json!(registration.machine_name)));

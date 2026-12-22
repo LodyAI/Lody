@@ -29,11 +29,11 @@ use lody_ports::{
 };
 use lody_runtime::e2ee_gateway::{
     ContinuationSourceTurn, DaemonE2eeBusinessRpcExecutor, E2eeBusinessRpcExecutor,
-    HumanExecutionRoot, JournaledRpc, LedgerE2eeWorkspaceTrust, MachineKeyProvider,
-    MachineSharingReadPort, MemberDerivationReservation, REALTIME_CLOCK_SKEW_LIMIT_MS,
-    RealtimeClaimPermit, RealtimeClaimResult, RealtimeJournalRecord, RealtimeJournalRequest,
-    RealtimeJournalState, RealtimeRequestKey, VerifiedLedgerSnapshot, VerifiedLedgerSnapshotSource,
-    VerifiedWorkspaceLifecycle,
+    E2eeLocalProjectControlPort, HumanExecutionRoot, JournaledRpc, LedgerE2eeWorkspaceTrust,
+    MachineKeyProvider, MachineSharingReadPort, MemberDerivationReservation,
+    REALTIME_CLOCK_SKEW_LIMIT_MS, RealtimeClaimPermit, RealtimeClaimResult, RealtimeJournalRecord,
+    RealtimeJournalRequest, RealtimeJournalState, RealtimeRequestKey, VerifiedLedgerSnapshot,
+    VerifiedLedgerSnapshotSource, VerifiedWorkspaceLifecycle,
 };
 use lody_runtime::{
     ContinuationProvenancePort, DaemonRuntime, E2eeWorkspaceTrustPort, MemberDerivationQuota,
@@ -79,9 +79,31 @@ pub struct WiredE2eeBundle {
     pub local_control: Arc<dyn LocalE2eeControlPort>,
     network: BackendNetworkPolicy,
     machine_id: String,
-    effective_data_dir: PathBuf,
+    daemon_data_dir: PathBuf,
+    home_dir: String,
     business_rpc_executor: Mutex<Option<Arc<dyn E2eeBusinessRpcExecutor>>>,
     clock: Arc<dyn ClockPort>,
+}
+
+struct EntryLocalProjectControlAdapter {
+    host: lody_entry::ProjectControlHost,
+}
+
+impl E2eeLocalProjectControlPort for EntryLocalProjectControlAdapter {
+    fn execute_encrypted_project_control(
+        &self,
+        caller: &lody_ports::VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: &serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        let host = self.host.clone();
+        let caller = caller.clone();
+        let ws = workspace_id.clone();
+        let payload = params.clone();
+        block_on_controller_fut(async move {
+            lody_entry::execute_encrypted_project_control(host, caller, &ws, &payload).await
+        })
+    }
 }
 
 impl WiredE2eeBundle {
@@ -188,6 +210,13 @@ impl WiredE2eeBundle {
             ControllerLocalControlAdapter::new(Arc::clone(&controller), Arc::clone(&clock)),
         );
 
+        let daemon_data_dir = host_env.data_dir.clone();
+        let home_dir = host_env
+            .home_dir
+            .clone()
+            .unwrap_or_else(|| daemon_data_dir.clone())
+            .to_string_lossy()
+            .into_owned();
         Ok(Self {
             controller,
             keyring_bridge,
@@ -197,7 +226,8 @@ impl WiredE2eeBundle {
             local_control,
             network,
             machine_id,
-            effective_data_dir: effective_data_dir.to_path_buf(),
+            daemon_data_dir,
+            home_dir,
             business_rpc_executor: Mutex::new(None),
             clock,
         })
@@ -213,13 +243,25 @@ impl WiredE2eeBundle {
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
         self.keyring_bridge.attach_hub(engine_hub);
-        let executor: Arc<dyn E2eeBusinessRpcExecutor> =
-            Arc::new(DaemonE2eeBusinessRpcExecutor::new(
-                Arc::new(runtime.clone()) as Arc<dyn ApplicationService>,
+        let service = Arc::new(runtime.clone()) as Arc<dyn ApplicationService>;
+        let project_control: Arc<dyn E2eeLocalProjectControlPort> =
+            Arc::new(EntryLocalProjectControlAdapter {
+                host: lody_entry::ProjectControlHost {
+                    service: Arc::clone(&service),
+                    data_dir: self.daemon_data_dir.clone(),
+                    home_dir: self.home_dir.clone(),
+                    machine_id: self.machine_id.clone(),
+                },
+            });
+        let executor: Arc<dyn E2eeBusinessRpcExecutor> = Arc::new(
+            DaemonE2eeBusinessRpcExecutor::new(
+                service,
                 runtime.code_collab_rpc(),
                 MachineId(self.machine_id.clone()),
-                Some(self.effective_data_dir.clone()),
-            ));
+                Some(self.daemon_data_dir.clone()),
+            )
+            .with_local_project_control(project_control),
+        );
         runtime
             .e2ee_gateway()
             .set_business_rpc_executor(Arc::clone(&executor));
@@ -262,6 +304,7 @@ impl WiredE2eeBundle {
             token_source,
         )?);
         let e2ee_v3_snapshot = runtime.e2ee_code_collab_v3_context_snapshot();
+        let publisher_runtime = Arc::clone(&runtime);
         let handler: Arc<dyn E2eeRpcRequestHandler> = Arc::new(RealtimeRpcStreamHandler {
             controller: Arc::clone(&self.controller),
             runtime,
@@ -304,6 +347,7 @@ impl WiredE2eeBundle {
                 CodeCollabV3Publisher {
                     bridge: keyring_bridge,
                     snapshot: e2ee_v3_snapshot,
+                    runtime: publisher_runtime,
                 },
                 transport,
                 handler,
@@ -2051,6 +2095,7 @@ fn encode_rpc_response_body(
 struct CodeCollabV3Publisher {
     bridge: Arc<HubKeyringBridgeAdapter>,
     snapshot: lody_ports::E2eeCodeCollabV3ContextSnapshot,
+    runtime: Arc<DaemonRuntime>,
 }
 
 struct ManagedRpcWorker {
@@ -2264,12 +2309,19 @@ async fn reconcile_rpc_workers(
         {
             continue;
         }
+        let remote_control = publisher.runtime.e2ee_gateway().is_remote_control_enabled()
+            && publisher.runtime.e2ee_gateway().has_business_rpc_executor();
         let context = publisher.bridge.engine_hub().and_then(|hub| {
             hub.publish_e2ee_code_collab_v3_context(
-                &WorkspaceId(ws_id.clone()), machine_id, &publisher.snapshot
-            ).inspect_err(|err| {
+                &WorkspaceId(ws_id.clone()),
+                machine_id,
+                &publisher.snapshot,
+                remote_control,
+            )
+            .inspect_err(|err| {
                 lody_telemetry::tracing::debug!(workspace_id = %ws_id, error = %err.message, "failed to publish e2ee code collab v3 context snapshot");
-            }).ok()
+            })
+            .ok()
         });
         let worker_id = *next_worker_id;
         *next_worker_id = next_worker_id.wrapping_add(1).max(1);

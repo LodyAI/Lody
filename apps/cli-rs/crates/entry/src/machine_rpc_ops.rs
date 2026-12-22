@@ -351,23 +351,50 @@ pub(crate) async fn handle_rpc_local_project_git_state(
 
     let service = Arc::clone(&st.service);
     let caller_owned = caller.clone();
-    let q = AppQuery::InspectProjectGitSummary {
-        workspace_id: workspace_id.clone(),
-        local_project_id: Some(LocalProjectId(local_project_id.clone())),
-        root_path: None,
-    };
-    let res = tokio::task::spawn_blocking(move || service.query(&caller_owned, q))
-        .await
-        .map_err(|err| {
-            PortError::from_source(PortErrorKind::Internal, "git-state join failed", err)
-        })?;
+    let ws_for_query = workspace_id.clone();
+    let project_id_for_query = LocalProjectId(local_project_id.clone());
+    let res = tokio::task::spawn_blocking(move || {
+        let summary = service.query(
+            &caller_owned,
+            AppQuery::InspectProjectGitSummary {
+                workspace_id: ws_for_query.clone(),
+                local_project_id: Some(project_id_for_query.clone()),
+                root_path: None,
+            },
+        )?;
+        let branches = match &summary {
+            AppResponse::ProjectGitSummary(s) if s.git => {
+                match service.query(
+                    &caller_owned,
+                    AppQuery::ListProjectBranches {
+                        workspace_id: ws_for_query,
+                        local_project_id: Some(project_id_for_query),
+                        root_path: None,
+                        branch_query: BranchListQuery {
+                            query: None,
+                            limit: 10_000,
+                            cursor: None,
+                        },
+                    },
+                ) {
+                    Ok(AppResponse::ProjectBranchesListed(page)) if page.git => page.branches,
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        Ok::<_, PortError>((summary, branches))
+    })
+    .await
+    .map_err(|err| PortError::from_source(PortErrorKind::Internal, "git-state join failed", err))?;
 
     let observed_at_ms = st.service.clock().now_epoch_ms().as_u64();
     let resp = match res {
-        Ok(AppResponse::ProjectGitSummary(summary)) => {
+        Ok((AppResponse::ProjectGitSummary(summary), mut branches)) => {
             let state = if summary.git {
-                let mut branches = Vec::new();
-                if let Some(ref cur) = summary.current_branch {
+                if let Some(ref cur) = summary.current_branch
+                    && !branches.contains(cur)
+                {
                     branches.push(cur.clone());
                 }
                 if let Some(ref def) = summary.default_branch
@@ -375,21 +402,15 @@ pub(crate) async fn handle_rpc_local_project_git_state(
                 {
                     branches.push(def.clone());
                 }
-                LocalProjectGitStatePayloadWire {
+                LocalProjectGitStatePayloadWire::Git {
                     git: true,
-                    branches: Some(branches),
+                    branches,
                     current_branch: summary.current_branch,
                     default_branch: summary.default_branch,
                     github_repo_full_name: summary.github_repo_full_name,
                 }
             } else {
-                LocalProjectGitStatePayloadWire {
-                    git: false,
-                    branches: None,
-                    current_branch: None,
-                    default_branch: None,
-                    github_repo_full_name: None,
-                }
+                LocalProjectGitStatePayloadWire::NonGit { git: false }
             };
             LocalProjectGitStateRpcResponse {
                 kind: "local-project/git-state_response".to_string(),

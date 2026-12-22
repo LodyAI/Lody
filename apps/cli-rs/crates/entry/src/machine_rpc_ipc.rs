@@ -439,6 +439,26 @@ pub(crate) async fn handle_machine_rpc(
             )
             .await
         }
+        "file/preview" | "file/resolve-local" | "file/list-dir" => {
+            let service = Arc::clone(&st.service);
+            let method_owned = method.clone();
+            let params_owned = params.clone();
+            match tokio::task::spawn_blocking(move || {
+                service.code_collab_extended_rpc(
+                    &caller,
+                    &workspace_id,
+                    owner_session_id.as_deref(),
+                    &method_owned,
+                    &params_owned,
+                )
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
         "code-collab/get-file-index"
         | "code-collab/list-dir"
         | "code-collab/search-files"

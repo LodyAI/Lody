@@ -291,6 +291,9 @@ impl RuntimeCodeCollabRpc {
             "file/preview" => {
                 self.rpc_file_preview(caller, workspace_id, owner_session_id_hint, params)
             }
+            "file/resolve-local" => {
+                self.rpc_file_resolve_local(caller, workspace_id, owner_session_id_hint, params)
+            }
             "file/download-chunk" => {
                 self.rpc_file_download_chunk(caller, workspace_id, owner_session_id_hint, params)
             }
@@ -519,6 +522,182 @@ impl RuntimeCodeCollabRpc {
                 "eol": fmt.eol.unwrap_or_else(|| "unknown".to_string()),
             },
             "sizeBytes": bytes.len(),
+        }))
+    }
+
+    fn rpc_file_resolve_local(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        owner_hint: Option<&str>,
+        params: &Value,
+    ) -> PortResult<Value> {
+        if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "file/resolve-local is only available on local IPC",
+            ));
+        }
+        let p: FilePreviewParams = parse_params(params, "file/resolve-local")?;
+        if p.v != FILE_PREVIEW_PROTOCOL_VERSION {
+            return Ok(file_preview_err(
+                "unsupported_protocol",
+                "Unsupported file preview protocol version.",
+                Some(&p.path),
+            ));
+        }
+        let sid = non_empty_session(&p.session_id)?;
+        if p.path.contains('\0') {
+            return Ok(file_preview_err(
+                "invalid_path",
+                "Path contains a NUL byte.",
+                None,
+            ));
+        }
+        let trimmed = p.path.trim();
+        if trimmed.is_empty() {
+            return Ok(file_preview_err("invalid_path", "Path is empty.", None));
+        }
+
+        let workspace_root = match self.resolve_session_extended(
+            caller,
+            workspace_id,
+            &sid,
+            owner_hint,
+            p.root_id.as_deref(),
+        )? {
+            Ok(resolved) => Some(resolved.root),
+            Err(err) if err.code == CodeCollabErrorCode::WorkspaceRootUnavailable => None,
+            Err(err) if err.code == CodeCollabErrorCode::PermissionDenied => {
+                return Ok(file_preview_err(
+                    "permission_denied",
+                    err.message
+                        .unwrap_or_else(|| "Permission denied.".to_string()),
+                    Some(&p.path),
+                ));
+            }
+            Err(err) => return Ok(file_preview_err_from_rpc(err, Some(&p.path))),
+        };
+
+        let home_dir = lody_env::home_dir();
+        let expand = |raw: &str| -> std::path::PathBuf {
+            if let Some(ref home) = home_dir {
+                if raw == "~" {
+                    return home.clone();
+                }
+                if let Some(rest) = raw
+                    .strip_prefix("~/")
+                    .or_else(|| raw.strip_prefix(&format!("~{}", std::path::MAIN_SEPARATOR)))
+                {
+                    return home.join(rest);
+                }
+            }
+            std::path::PathBuf::from(raw)
+        };
+
+        let mut spellings = vec![p.path.as_str()];
+        if trimmed != p.path {
+            spellings.push(trimmed);
+        }
+        let mut candidates = Vec::new();
+        for spelling in spellings {
+            let expanded = expand(spelling);
+            if expanded.is_absolute() {
+                if !candidates.contains(&expanded) {
+                    candidates.push(expanded);
+                }
+            } else if let Some(ref root) = workspace_root {
+                let joined = root.join(expanded);
+                if !candidates.contains(&joined) {
+                    candidates.push(joined);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(file_preview_err(
+                "workspace_root_unavailable",
+                "Session workspace is unavailable. Use an absolute or home-rooted file path.",
+                Some(&p.path),
+            ));
+        }
+
+        let map_io_err = |err: &std::io::Error, fallback_msg: &str| -> Value {
+            match err.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                    file_preview_err("file_not_found", "File was not found.", Some(&p.path))
+                }
+                std::io::ErrorKind::PermissionDenied => {
+                    file_preview_err("permission_denied", "Permission denied.", Some(&p.path))
+                }
+                _ => {
+                    let mut res = file_preview_err("transient_io", fallback_msg, Some(&p.path));
+                    res["retryable"] = json!(true);
+                    res
+                }
+            }
+        };
+
+        let mut real_target: Option<std::path::PathBuf> = None;
+        let mut non_missing_err: Option<std::io::Error> = None;
+        for candidate in &candidates {
+            match std::fs::canonicalize(candidate) {
+                Ok(real) => {
+                    real_target = Some(real);
+                    break;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(err) => {
+                    non_missing_err.get_or_insert(err);
+                }
+            }
+        }
+        let Some(real_target) = real_target else {
+            return Ok(match non_missing_err {
+                Some(ref err) => map_io_err(err, "File could not be resolved. Try again."),
+                None => file_preview_err("file_not_found", "File was not found.", Some(&p.path)),
+            });
+        };
+
+        let meta = match std::fs::metadata(&real_target) {
+            Ok(meta) => meta,
+            Err(ref err) => return Ok(map_io_err(err, "File could not be inspected.")),
+        };
+        if !meta.is_file() {
+            return Ok(file_preview_err(
+                "not_a_file",
+                "Only regular files can be previewed.",
+                Some(&p.path),
+            ));
+        }
+
+        let canonical_root = workspace_root
+            .as_ref()
+            .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
+        let absolute_path = real_target.to_string_lossy().to_string();
+        let (reported_path, external) = match canonical_root
+            .as_ref()
+            .and_then(|root| real_target.strip_prefix(root).ok())
+        {
+            Some(rel) if !rel.as_os_str().is_empty() => {
+                let posix = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                (posix, false)
+            }
+            _ => (absolute_path.clone(), true),
+        };
+
+        Ok(json!({
+            "status": "local-file",
+            "path": reported_path,
+            "absolutePath": absolute_path,
+            "external": external,
         }))
     }
 

@@ -102,7 +102,7 @@ impl CloudAttachmentClient {
         })
     }
 
-    pub(crate) fn with_shared_convex(
+    pub fn with_shared_convex(
         mut self,
         shared_convex: Arc<RwLock<Arc<convex_client::ConvexAsyncClient>>>,
     ) -> Self {

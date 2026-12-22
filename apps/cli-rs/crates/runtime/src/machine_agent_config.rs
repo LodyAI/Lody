@@ -50,7 +50,19 @@ pub(crate) fn control_machine_agent_config(
         )
     })?;
 
-    verify_workspace_and_owner(runtime, dp.as_ref(), caller, workspace_id)?;
+    if matches!(caller, VerifiedPrincipal::EncryptedMember { .. }) {
+        if !matches!(
+            runtime.resolve_workspace_mode(workspace_id)?,
+            WorkspaceSecurityMode::Encrypted { .. }
+        ) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "encrypted machine/agent-config requires an encrypted workspace",
+            ));
+        }
+    } else {
+        verify_workspace_and_owner(runtime, dp.as_ref(), caller, workspace_id)?;
+    }
 
     if setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel") {
         return Ok(json!({
