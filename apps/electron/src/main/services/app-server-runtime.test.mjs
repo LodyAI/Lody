@@ -2735,3 +2735,42 @@ void test('E2EE-PR 2: logout invalidates access fence without reissuing ports an
     await rt.shutdown('test_done')
   }
 })
+
+void test('DesktopHost handlers: host/recovery-file-dialog bridges native save/open dialogs without leaking secret files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-host-recovery-'))
+  try {
+    const handlers = createHostRequestHandlers({
+      dataDir: dir,
+      safeStorage: {
+        isEncryptionAvailable: () => false,
+        isAsyncEncryptionAvailable: async () => false,
+        getSelectedStorageBackend: () => 'basic_text',
+        encryptStringAsync: async () => Buffer.alloc(0),
+        decryptStringAsync: async () => ({ result: '' })
+      },
+      packaged: false,
+      devCustody: true,
+      recoveryFileDialog: {
+        showSaveDialog: async (opts) => {
+          assert.equal(opts.defaultPath, 'lody-recovery.lodyrecovery')
+          return { canceled: false, filePath: join(dir, 'saved.lodyrecovery') }
+        },
+        showOpenDialog: async () => ({
+          canceled: false,
+          filePaths: [join(dir, 'saved.lodyrecovery')]
+        })
+      }
+    })
+
+    const saveRes = await handlers['host/recovery-file-dialog']({
+      mode: 'save',
+      defaultPath: 'lody-recovery.lodyrecovery'
+    })
+    assert.deepEqual(saveRes, { canceled: false, filePath: join(dir, 'saved.lodyrecovery') })
+
+    const openRes = await handlers['host/recovery-file-dialog']({ mode: 'open' })
+    assert.deepEqual(openRes, { canceled: false, filePath: join(dir, 'saved.lodyrecovery') })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

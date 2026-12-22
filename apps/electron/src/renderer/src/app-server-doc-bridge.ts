@@ -298,14 +298,21 @@ export class AppServerDocBridgeAdapter {
     })
   }
 
-  async executeCommand<TResult = unknown>(command: AppServerClientCommand): Promise<TResult> {
+  async executeCommand<TResult = unknown>(
+    command: AppServerClientCommand,
+    options?: { readonly timeoutMs?: number }
+  ): Promise<TResult> {
     if (!this.isBridgeActive) {
       if (this.fallback?.requestRpc) {
         return await this.fallback.requestRpc<TResult>(METHOD_CLIENT_EXECUTE, { command })
       }
       throw new Error('app_server_doc_bridge_inactive')
     }
-    return await this.client.request<TResult>(METHOD_CLIENT_EXECUTE, { command })
+    return await this.client.request<TResult>(
+      METHOD_CLIENT_EXECUTE,
+      { command },
+      options?.timeoutMs
+    )
   }
 
   async requestRpc<TResult = unknown>(method: string, params?: unknown): Promise<TResult> {
@@ -421,7 +428,16 @@ const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
   'updateKeys',
   'revokeDevice',
   'revokeDeviceAndRotate',
-  'recentAccountSecurityEvents'
+  'recentAccountSecurityEvents',
+  'recoveryReplacementPlan',
+  'createRecoveryVault',
+  'saveRecoveryVaultFile',
+  'setRecoveryPassword',
+  'removeRecoveryPassword',
+  'setupWorkspaceRecovery',
+  'setupRecoveryForWorkspaces',
+  'inspectRecoveryFile',
+  'restoreFromRecoveryFile'
 ])
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -445,7 +461,9 @@ function base64ToBytes(b64: string): Uint8Array {
 
 const E2EE_ACCESS_LOST_CHANNEL = 'e2ee.accessLost'
 const E2EE_SEALING_HELD_CHANNEL = 'e2ee.sealingHeld'
+const E2EE_RECOVERY_PROGRESS_CHANNEL = 'e2ee.recoveryProgress'
 const E2EE_ACCOUNT_WORKSPACE_SENTINEL = '__account__'
+const E2EE_RECOVERY_LONG_TIMEOUT_MS = 30 * 60 * 1000
 
 function normalizeAppServerE2eeError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error ?? '')
@@ -634,6 +652,7 @@ export function createAppServerIpcRouter(options: {
   const docChannelListeners = new Set<(payload: unknown) => void>()
   const e2eeAccessLostListeners = new Set<(payload: unknown) => void>()
   const e2eeSealingHeldListeners = new Set<(payload: unknown) => void>()
+  const e2eeRecoveryProgressListeners = new Set<(payload: unknown) => void>()
   let stopE2eeEventSubscription: (() => void) | null = null
   let fenceGeneration = 0
   let readyGeneration = 0
@@ -889,15 +908,19 @@ export function createAppServerIpcRouter(options: {
   const executeE2ee = async <TResult = unknown>(
     action: string,
     workspaceId: string,
-    payload: unknown
+    payload: unknown,
+    timeoutMs?: number
   ): Promise<TResult> => {
     try {
-      const res = await options.docBridge.executeCommand<{ reply?: { data?: TResult } }>({
-        domain: 'e2ee',
-        action,
-        workspace_id: workspaceId,
-        payload
-      })
+      const res = await options.docBridge.executeCommand<{ reply?: { data?: TResult } }>(
+        {
+          domain: 'e2ee',
+          action,
+          workspace_id: workspaceId,
+          payload
+        },
+        timeoutMs !== undefined ? { timeoutMs } : undefined
+      )
       return res?.reply?.data as TResult
     } catch (error) {
       throw normalizeAppServerE2eeError(error)
@@ -1478,6 +1501,120 @@ export function createAppServerIpcRouter(options: {
         return undefined
       }
 
+      if (channel === 'e2ee.recoveryReplacementPlan') {
+        return await executeE2ee(
+          'desktop_recovery_replacement_plan',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {}
+        )
+      }
+      if (channel === 'e2ee.recentAccountSecurityEvents') {
+        return await executeE2ee(
+          'desktop_recent_account_security_events',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {}
+        )
+      }
+      if (channel === 'e2ee.createRecoveryVault') {
+        const input =
+          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
+        return await executeE2ee(
+          'desktop_create_recovery_vault',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          input,
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.saveRecoveryVaultFile') {
+        return await executeE2ee(
+          'desktop_save_recovery_vault_file',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
+            ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {})
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.setRecoveryPassword') {
+        const input =
+          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
+        return await executeE2ee(
+          'desktop_set_recovery_password',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          input,
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.removeRecoveryPassword') {
+        return await executeE2ee(
+          'desktop_remove_recovery_password',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
+            ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {})
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.setupWorkspaceRecovery') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_recovery_invalid-input')
+        return await executeE2ee(
+          'desktop_setup_workspace_recovery',
+          workspaceId,
+          {
+            ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
+            ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.setupRecoveryForWorkspaces') {
+        return await executeE2ee(
+          'desktop_setup_recovery_for_workspaces',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            workspaceIds: args[0],
+            ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
+            ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.inspectRecoveryFile') {
+        return await executeE2ee(
+          'desktop_inspect_recovery_file',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {},
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+      }
+      if (channel === 'e2ee.restoreFromRecoveryFile') {
+        const operationId = typeof args[2] === 'string' ? args[2] : undefined
+        const restored = await executeE2ee<{
+          outcome?: string
+          results?: readonly unknown[]
+        }>(
+          'desktop_restore_from_recovery_file',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
+            ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {}),
+            ...(operationId ? { operationId } : {})
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
+        if (operationId && restored?.outcome === 'restored' && Array.isArray(restored.results)) {
+          for (const result of restored.results) {
+            for (const listener of [...e2eeRecoveryProgressListeners]) {
+              listener({ operationId, result })
+            }
+          }
+        }
+        return restored
+      }
+
       if (channel === 'e2ee.irohReady') {
         return false
       }
@@ -1502,6 +1639,15 @@ export function createAppServerIpcRouter(options: {
         return () => {
           docChannelListeners.delete(listener)
           stopFallback()
+        }
+      }
+      if (channel === E2EE_RECOVERY_PROGRESS_CHANNEL) {
+        const cutover = options.getCutoverState()
+        if (cutover.enabled && cutover.modules.e2eeRuntime && options.docBridge.isBridgeActive) {
+          e2eeRecoveryProgressListeners.add(listener)
+          return () => {
+            e2eeRecoveryProgressListeners.delete(listener)
+          }
         }
       }
       if (channel === E2EE_ACCESS_LOST_CHANNEL || channel === E2EE_SEALING_HELD_CHANNEL) {

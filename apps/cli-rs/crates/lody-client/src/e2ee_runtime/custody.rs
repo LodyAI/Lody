@@ -488,7 +488,7 @@ pub(super) struct PersistedPendingRoleChange {
     pub(super) admit_record_hash_hex: Option<String>,
 }
 
-fn write_atomic_0600(target: &Path, encoded: &[u8]) -> PortResult<()> {
+pub(super) fn write_atomic_0600(target: &Path, encoded: &[u8]) -> PortResult<()> {
     let parent = target.parent().ok_or_else(|| {
         PortError::new(
             PortErrorKind::InvalidInput,

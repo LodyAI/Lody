@@ -228,6 +228,11 @@ pub enum E2eeConvexEndpoint {
     E2eeRecoveryVaultAbandonReplacement {
         vault_id: String,
     },
+    E2eeRecoveryVaultDeleteUnreferenced {
+        vault_id: String,
+        entry_id: String,
+        expected_index: RecoveryVaultIndexVersionDto,
+    },
 }
 
 impl std::fmt::Debug for E2eeConvexEndpoint {
@@ -277,7 +282,8 @@ impl E2eeConvexEndpoint {
             | Self::E2eeRecoveryVaultCompareAndSwapIndex { .. }
             | Self::E2eeRecoveryVaultReserveReplacementVault { .. }
             | Self::E2eeRecoveryVaultFinishReplacement { .. }
-            | Self::E2eeRecoveryVaultAbandonReplacement { .. } => ConvexMethodKind::Mutation,
+            | Self::E2eeRecoveryVaultAbandonReplacement { .. }
+            | Self::E2eeRecoveryVaultDeleteUnreferenced { .. } => ConvexMethodKind::Mutation,
 
             Self::E2eeWorkspacesCreate { .. }
             | Self::E2eeWorkspacesAppendRecord { .. }
@@ -344,6 +350,9 @@ impl E2eeConvexEndpoint {
             Self::E2eeRecoveryVaultAbandonReplacement { .. } => {
                 "e2eeRecoveryVault:abandonReplacement"
             }
+            Self::E2eeRecoveryVaultDeleteUnreferenced { .. } => {
+                "e2eeRecoveryVault:deleteUnreferenced"
+            }
         }
     }
 
@@ -392,7 +401,8 @@ impl E2eeConvexEndpoint {
             | Self::AccountSecurityEventsList { .. }
             | Self::E2eeRecoveryVaultReserveReplacementVault { .. }
             | Self::E2eeRecoveryVaultFinishReplacement { .. }
-            | Self::E2eeRecoveryVaultAbandonReplacement { .. } => None,
+            | Self::E2eeRecoveryVaultAbandonReplacement { .. }
+            | Self::E2eeRecoveryVaultDeleteUnreferenced { .. } => None,
         }
     }
 
@@ -775,6 +785,15 @@ impl E2eeConvexEndpoint {
             } => json!({
                 "oldVaultId": old_vault_id,
                 "newVaultId": new_vault_id,
+            }),
+            Self::E2eeRecoveryVaultDeleteUnreferenced {
+                vault_id,
+                entry_id,
+                expected_index,
+            } => json!({
+                "vaultId": vault_id,
+                "entryId": entry_id,
+                "expectedIndex": expected_index,
             }),
         };
         Ok(val)

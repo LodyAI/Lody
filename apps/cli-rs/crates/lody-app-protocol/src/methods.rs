@@ -13,6 +13,7 @@ use serde_json::Value;
 pub const METHOD_HOST_KEK_WRAP: &str = "host/kek-wrap";
 pub const METHOD_HOST_KEK_UNWRAP: &str = "host/kek-unwrap";
 pub const METHOD_HOST_PASSKEY_ASSERT: &str = "host/passkey-assert";
+pub const METHOD_HOST_RECOVERY_FILE_DIALOG: &str = "host/recovery-file-dialog";
 pub const METHOD_HOST_AUTH_TOKEN: &str = "host/auth-token";
 pub const METHOD_HOST_PREEMPTED: &str = "host/preempted";
 
@@ -64,6 +65,7 @@ pub const APP_SERVER_UI_FORBIDDEN_METHODS: &[&str] = &[
     METHOD_HOST_KEK_WRAP,
     METHOD_HOST_KEK_UNWRAP,
     METHOD_HOST_PASSKEY_ASSERT,
+    METHOD_HOST_RECOVERY_FILE_DIALOG,
     METHOD_HOST_AUTH_TOKEN,
     METHOD_E2EE_READ_KEK,
     METHOD_E2EE_UNWRAP_KEK,
@@ -343,6 +345,14 @@ pub const METHOD_CATALOG: &[MethodDescriptor] = &[
         summary: "Server->DesktopHost reverse request for a WebAuthn/Passkey assertion.",
     },
     MethodDescriptor {
+        method: METHOD_HOST_RECOVERY_FILE_DIALOG,
+        direction: MethodDirection::ServerToClientRequest,
+        allowed_roles: &[ClientRole::DesktopHost],
+        params_type: "HostRecoveryFileDialogParams",
+        result_type: Some("HostRecoveryFileDialogResult"),
+        summary: "Server->DesktopHost reverse request to open a native save/open file dialog for a recovery file.",
+    },
+    MethodDescriptor {
         method: METHOD_HOST_AUTH_TOKEN,
         direction: MethodDirection::ServerToClientRequest,
         allowed_roles: &[ClientRole::DesktopHost],
@@ -429,6 +439,24 @@ pub struct HostPasskeyAssertParams {
 #[serde(rename_all = "camelCase")]
 pub struct HostPasskeyAssertResult {
     pub assertion_b64: String,
+}
+
+/// `host/recovery-file-dialog` (Server -> DesktopHost) parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRecoveryFileDialogParams {
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_path: Option<String>,
+}
+
+/// `host/recovery-file-dialog` (DesktopHost -> Server) result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostRecoveryFileDialogResult {
+    pub canceled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
 }
 
 /// `host/auth-token` (Server -> DesktopHost) parameters.
@@ -1335,6 +1363,16 @@ pub const UI_CLIENT_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_update_keys",
     "desktop_revoke_device",
     "desktop_revoke_device_and_rotate",
+    "desktop_recovery_replacement_plan",
+    "desktop_recent_account_security_events",
+    "desktop_create_recovery_vault",
+    "desktop_save_recovery_vault_file",
+    "desktop_set_recovery_password",
+    "desktop_remove_recovery_password",
+    "desktop_setup_workspace_recovery",
+    "desktop_setup_recovery_for_workspaces",
+    "desktop_inspect_recovery_file",
+    "desktop_restore_from_recovery_file",
 ];
 
 /// Explicit allowlist of E2EE actions permitted for `DesktopHost` (including `export_notification_keys`).
@@ -1406,6 +1444,16 @@ pub const DESKTOP_HOST_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_update_keys",
     "desktop_revoke_device",
     "desktop_revoke_device_and_rotate",
+    "desktop_recovery_replacement_plan",
+    "desktop_recent_account_security_events",
+    "desktop_create_recovery_vault",
+    "desktop_save_recovery_vault_file",
+    "desktop_set_recovery_password",
+    "desktop_remove_recovery_password",
+    "desktop_setup_workspace_recovery",
+    "desktop_setup_recovery_for_workspaces",
+    "desktop_inspect_recovery_file",
+    "desktop_restore_from_recovery_file",
 ];
 
 /// Explicit allowlist of read/presence `machine` actions permitted for `UiClient`.

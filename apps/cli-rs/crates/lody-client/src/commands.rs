@@ -471,6 +471,16 @@ const ADMITTED_E2EE_ACTIONS: &[&str] = &[
     "desktop_update_keys",
     "desktop_revoke_device",
     "desktop_revoke_device_and_rotate",
+    "desktop_recovery_replacement_plan",
+    "desktop_recent_account_security_events",
+    "desktop_create_recovery_vault",
+    "desktop_save_recovery_vault_file",
+    "desktop_set_recovery_password",
+    "desktop_remove_recovery_password",
+    "desktop_setup_workspace_recovery",
+    "desktop_setup_recovery_for_workspaces",
+    "desktop_inspect_recovery_file",
+    "desktop_restore_from_recovery_file",
 ];
 
 fn authorize_zero_key_action(surface: &str, action: &str, allowlist: &[&str]) -> PortResult<()> {
