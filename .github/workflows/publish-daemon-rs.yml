@@ -174,15 +174,13 @@ jobs:
           pattern: daemon-rs-${{ github.run_id }}-*
           path: daemon-rs-artifacts
       - name: Collect exact platform artifacts
-        # continue-on-error on the matrix makes `needs.build.result` read success when a leg failed,
-        # so this step is what refuses a partial matrix.
+        # continue-on-error on the matrix makes `needs.build.result` read success when a leg failed;
+        # copying a platform that never uploaded fails here, so a partial matrix is not published.
         run: |
           node --input-type=module <<'JS'
           import fs from 'node:fs';
           import { rustPlatforms } from './apps/cli/sea-publish.mjs';
           const dir = (platform) => `daemon-rs-artifacts/daemon-rs-${process.env.GITHUB_RUN_ID}-${platform}`;
-          const missing = rustPlatforms.filter((platform) => !fs.existsSync(dir(platform)));
-          if (missing.length) throw new Error(`Expected ${rustPlatforms.length} platform artifacts; missing ${missing.join(', ')}`);
           fs.mkdirSync('daemon-rs-release');
           for (const platform of rustPlatforms) fs.cpSync(dir(platform), `daemon-rs-release/${platform}`, { recursive: true });
           JS

@@ -382,15 +382,6 @@ export function setAppServerCutoverSetting(
   if (!options.settingEnables) {
     return appServerCutoverSwitchView(statePath)
   }
-  initAppServerCutoverSwitch(undefined, statePath)
-  // The environment decides every launch while it is set, so the view shows the switch locked;
-  // a stored value would silently change what happens once the variable goes away.
-  if (
-    resolveAppServerCutoverSwitch(launchEnv, readAppServerCutoverState(statePath), options)
-      .source === 'environment'
-  ) {
-    return appServerCutoverSwitchView(statePath)
-  }
   writeAppServerCutoverState(statePath, (state) => ({
     ...state,
     setting: enabled,

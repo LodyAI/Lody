@@ -27,10 +27,9 @@ the Windows installer, autostart, nor any PATH change is part of this stream.
   `daemon stop` with the previous binary, once the new one is verified and before it replaces the old:
   a running daemon would otherwise keep its old code and hold the storage lease, and `daemon start`
   would find it and do nothing. `daemon stop` succeeds when nothing runs, and also when a crash or
-  power loss left only a stale `run/daemon.json`: the recorded process is gone and none of the
-  locks a running daemon holds is held, so it removes the record. A live process, a held lock or
-  a lock it cannot probe keeps the record, and a daemon that does not stop fails the install with
-  the installed binary untouched. `--no-start` stops nothing.
+  power loss left only a stale `run/daemon.json`: if the recorded process is gone it removes the
+  record. A daemon that is alive and does not stop fails the install with the installed binary
+  untouched. `--no-start` stops nothing.
 - **`pair --start`.** The library path rejects the flag; only the `lody` binary honors it, after
   dropping the one-shot runtime that holds the storage lease the daemon needs. It starts the
   daemon even when the receipt says the key is not installed: the approved machine record
