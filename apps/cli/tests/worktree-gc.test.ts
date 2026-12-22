@@ -1124,6 +1124,7 @@ describe('WorktreeGarbageCollector', () => {
       const sessionId = 'gc-reclaim-roundtrip' as SessionId;
       const { manager, root, head, bareGitDir } = await createSettledWorktree(sessionId);
       runGit(root, ['branch', '-m', 'renamed-in-terminal']);
+      runGit(root, ['tag', 'renamed-in-terminal']);
       const recorded: string[] = [];
       let nowMs = dueAt - 1;
       const { gc } = createGc(
@@ -1148,7 +1149,7 @@ describe('WorktreeGarbageCollector', () => {
       expect(recreated.headSha).toBe(head);
       await rerunWorktreeSetup(root, async () => {
         // Setup may read the conversation's files, and cannot replace them.
-        expectLocalFiles(root);
+        expect(fs.readFileSync(path.join(root, '.env'), 'utf8')).toBe('TOKEN=local\n');
         fs.writeFileSync(path.join(root, '.env'), 'TOKEN=example\n');
       });
       expectLocalFiles(root);

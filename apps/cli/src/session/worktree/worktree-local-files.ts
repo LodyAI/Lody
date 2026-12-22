@@ -169,20 +169,34 @@ export async function rerunWorktreeSetup(
     await previous?.catch(() => undefined);
     signal?.throwIfAborted();
     if (!needsSetupRerun(worktreePath)) return [];
-    const replaced: string[] = [];
-    if (hasHeldFiles(worktreePath)) {
-      // Owed by a reclaim or an interrupted run; an edit made since then is set aside.
-      replaced.push(...(await putBackHeldFiles(worktreePath)));
+    const held = heldFilesDir(worktreePath);
+    // Owed by a reclaim or an interrupted run; an edit made since then is set aside.
+    const resumed = hasHeldFiles(worktreePath);
+    const replaced = resumed ? await putBackHeldFiles(worktreePath) : [];
+    const { checkouts } = await listCheckouts(worktreePath);
+    const { paths } = await listLocalFiles(worktreePath, checkouts, DEFAULT_ARTIFACT_DIR_NAMES);
+    if (resumed) {
+      // Files created since that run count too, such as a `.env` the user filled in.
+      for (const file of paths) {
+        const copy = path.join(held, file);
+        if (!(await lstatIfPresent(copy))) {
+          await place(path.join(worktreePath, file), copy, `${held}.incoming`);
+        }
+      }
     } else {
-      const { checkouts } = await listCheckouts(worktreePath);
-      const local = await listLocalFiles(worktreePath, checkouts, DEFAULT_ARTIFACT_DIR_NAMES);
-      await holdLocalFiles(worktreePath, local.paths);
+      await holdLocalFiles(worktreePath, paths);
+    }
+    // Setup would write through a link into a file outside the worktree. As on its first run,
+    // it does not see these; they come back afterwards.
+    for (const file of paths) {
+      const absolute = path.join(worktreePath, file);
+      if ((await lstatIfPresent(absolute))?.isSymbolicLink()) await fs.promises.rm(absolute);
     }
     try {
       await runSetup();
     } finally {
       replaced.push(...(await putBackHeldFiles(worktreePath)));
-      await fs.promises.rm(heldFilesDir(worktreePath), { recursive: true, force: true });
+      await fs.promises.rm(held, { recursive: true, force: true });
     }
     await clearWorktreeArtifactsCleaned(worktreePath);
     return replaced;
@@ -206,19 +220,12 @@ async function putBackHeldFiles(worktreePath: string): Promise<string[]> {
   while (fs.existsSync(`${held}.replaced-${stamp}`)) stamp += 1;
   const replacedDir = `${held}.replaced-${stamp}`;
   const replaced: string[] = [];
-  // Copies arrive by rename, so a failed one never leaves a partial file in the worktree.
   const incoming = `${held}.incoming`;
-  const place = async (source: string, target: string) => {
-    await fs.promises.rm(incoming, { recursive: true, force: true });
-    await copyTree(source, incoming);
-    await fs.promises.mkdir(path.dirname(target), { recursive: true });
-    await fs.promises.rename(incoming, target);
-  };
   const visit = async (relative: string): Promise<void> => {
     const source = path.join(held, relative);
     const target = path.join(worktreePath, relative);
     const current = await lstatIfPresent(target);
-    if (current === null) return await place(source, target);
+    if (current === null) return await place(source, target, incoming);
     if ((await fs.promises.lstat(source)).isDirectory() && current.isDirectory()) {
       for (const name of await fs.promises.readdir(source)) {
         await visit(path.posix.join(relative, name));
@@ -232,12 +239,20 @@ async function putBackHeldFiles(worktreePath: string): Promise<string[]> {
     } else {
       await fs.promises.mkdir(path.dirname(setAside), { recursive: true });
       await fs.promises.rename(target, setAside);
-      await place(source, target);
+      await place(source, target, incoming);
     }
     replaced.push(relative);
   };
   for (const name of await fs.promises.readdir(held)) await visit(name);
   return replaced;
+}
+
+/** Copies by way of `incoming` and a rename, so a failure never leaves a partial target. */
+async function place(source: string, target: string, incoming: string): Promise<void> {
+  await fs.promises.rm(incoming, { recursive: true, force: true });
+  await copyTree(source, incoming);
+  await fs.promises.mkdir(path.dirname(target), { recursive: true });
+  await fs.promises.rename(incoming, target);
 }
 
 /** Copies a file, symlink or directory, creating the destination's parents. */

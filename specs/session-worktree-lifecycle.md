@@ -155,7 +155,8 @@ the conversation changes, and there is no backup commit because only clean workt
 - Whenever setup runs again in a single-repository worktree, after a reclaim or after artifact
   cleanup, the conversation's gitignored files win: they are copied first (up to 20 MB), are in
   place while the script runs, and are put back afterwards, so a script that writes a default
-  `.env` does not replace the user's. Only a file Git now tracks and a database in use stay as
+  `.env` does not replace the user's. Symbolic links are taken out while it runs, so it cannot
+  write through one to a file elsewhere. Only a file Git now tracks and a database in use stay as
   they are. The version that loses is set aside beside the repository data, not dropped. An
   interrupted run keeps the copy for the next one, and the worktree is not reclaimed until then.
 - The branch name Git reports is written back before removal; a failed write keeps the worktree.

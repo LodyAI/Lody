@@ -88,6 +88,26 @@ describe('rerunWorktreeSetup', () => {
     expect(setAside('.env')).toEqual(['corrected', 'example']);
   });
 
+  it('keeps a file first written after a restart cut setup short', async () => {
+    fs.rmSync(file('.env'));
+    fs.mkdirSync(heldFilesDir(root), { recursive: true });
+    fs.writeFileSync(file('.env'), 'filled in');
+
+    await rerunWorktreeSetup(root, copiesTemplate);
+    expect(read('.env')).toBe('filled in');
+  });
+
+  it('never lets setup write through a link out of the worktree', async () => {
+    const shared = path.join(testDir, 'shared.env');
+    fs.writeFileSync(shared, 'shared');
+    fs.rmSync(file('.env'));
+    fs.symlinkSync(shared, file('.env'));
+
+    await rerunWorktreeSetup(root, copiesTemplate);
+    expect(fs.readFileSync(shared, 'utf8')).toBe('shared');
+    expect(fs.readlinkSync(file('.env'))).toBe(shared);
+  });
+
   it('leaves tracked files and databases in use alone', async () => {
     await rerunWorktreeSetup(root, async () => {
       git('add', '-f', '.env');

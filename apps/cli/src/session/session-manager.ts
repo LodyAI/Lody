@@ -2336,8 +2336,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     const owner = { ...config, sessionId: config.parentSessionId ?? config.sessionId };
     const target = this.resolveSessionWorktreeTarget({ ...owner, parentSessionId: undefined });
     if (target && hasHeldFiles(target.manager.getWorktreeHostPath(owner.sessionId!))) {
+      const reason = formatErrorMessage(failure);
+      // Not forced: two checkouts of one branch would undo each other's commits.
+      const hint = /already (?:checked out|used by worktree) at/.test(reason)
+        ? ' Switch that checkout to another branch, then send the message again.'
+        : '';
       throw new Error(
-        `Could not restore this conversation's reclaimed workspace: ${formatErrorMessage(failure)}`,
+        `Could not restore this conversation's reclaimed workspace: ${reason}${hint}`,
         { cause: failure }
       );
     }

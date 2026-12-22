@@ -162,8 +162,10 @@ async function inspectWorktree(worktreePath: string): Promise<Inspection> {
   if (hasHeldFiles(worktreePath)) return retained('files-owed');
 
   const git = async (...args: string[]) => (await readGit(worktreePath, args)).trim();
-  const branchName = await git('rev-parse', '--abbrev-ref', 'HEAD');
-  if (branchName === 'HEAD') return retained('detached-head');
+  // The full name: a short one becomes `heads/<name>` when a tag shares it.
+  const head = await git('rev-parse', '--symbolic-full-name', 'HEAD');
+  if (!head.startsWith('refs/heads/')) return retained('detached-head');
+  const branchName = head.slice('refs/heads/'.length);
   if (await git('status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=none'))
     return retained('dirty');
 
