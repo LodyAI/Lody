@@ -291,14 +291,21 @@ export class AppServerDocBridgeAdapter {
     })
   }
 
-  async executeCommand<TResult = unknown>(command: AppServerClientCommand): Promise<TResult> {
+  async executeCommand<TResult = unknown>(
+    command: AppServerClientCommand,
+    options?: { readonly timeoutMs?: number }
+  ): Promise<TResult> {
     if (!this.isBridgeActive) {
       if (this.fallback?.requestRpc) {
         return await this.fallback.requestRpc<TResult>(METHOD_CLIENT_EXECUTE, { command })
       }
       throw new Error('app_server_doc_bridge_inactive')
     }
-    return await this.client.request<TResult>(METHOD_CLIENT_EXECUTE, { command })
+    return await this.client.request<TResult>(
+      METHOD_CLIENT_EXECUTE,
+      { command },
+      options?.timeoutMs
+    )
   }
 
   async requestRpc<TResult = unknown>(method: string, params?: unknown): Promise<TResult> {
@@ -437,6 +444,7 @@ const E2EE_ACCESS_LOST_CHANNEL = 'e2ee.accessLost'
 const E2EE_SEALING_HELD_CHANNEL = 'e2ee.sealingHeld'
 const E2EE_RECOVERY_PROGRESS_CHANNEL = 'e2ee.recoveryProgress'
 const E2EE_ACCOUNT_WORKSPACE_SENTINEL = '__account__'
+const E2EE_RECOVERY_LONG_TIMEOUT_MS = 30 * 60 * 1000
 
 function normalizeAppServerE2eeError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error ?? '')
@@ -592,15 +600,19 @@ export function createAppServerIpcRouter(options: {
   const executeE2ee = async <TResult = unknown>(
     action: string,
     workspaceId: string,
-    payload: unknown
+    payload: unknown,
+    timeoutMs?: number
   ): Promise<TResult> => {
     try {
-      const res = await options.docBridge.executeCommand<{ reply?: { data?: TResult } }>({
-        domain: 'e2ee',
-        action,
-        workspace_id: workspaceId,
-        payload
-      })
+      const res = await options.docBridge.executeCommand<{ reply?: { data?: TResult } }>(
+        {
+          domain: 'e2ee',
+          action,
+          workspace_id: workspaceId,
+          payload
+        },
+        timeoutMs !== undefined ? { timeoutMs } : undefined
+      )
       return res?.reply?.data as TResult
     } catch (error) {
       throw normalizeAppServerE2eeError(error)
@@ -1138,7 +1150,8 @@ export function createAppServerIpcRouter(options: {
         return await executeE2ee(
           'desktop_create_recovery_vault',
           E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          input
+          input,
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
         )
       }
       if (channel === 'e2ee.saveRecoveryVaultFile') {
@@ -1148,7 +1161,8 @@ export function createAppServerIpcRouter(options: {
           {
             ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
             ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {})
-          }
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
         )
       }
       if (channel === 'e2ee.setRecoveryPassword') {
@@ -1157,7 +1171,8 @@ export function createAppServerIpcRouter(options: {
         return await executeE2ee(
           'desktop_set_recovery_password',
           E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          input
+          input,
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
         )
       }
       if (channel === 'e2ee.removeRecoveryPassword') {
@@ -1167,16 +1182,22 @@ export function createAppServerIpcRouter(options: {
           {
             ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
             ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {})
-          }
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
         )
       }
       if (channel === 'e2ee.setupWorkspaceRecovery') {
         const workspaceId = extractWorkspaceIdArg(args[0])
         if (!workspaceId) throw new Error('e2ee_recovery_invalid-input')
-        return await executeE2ee('desktop_setup_workspace_recovery', workspaceId, {
-          ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
-          ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
-        })
+        return await executeE2ee(
+          'desktop_setup_workspace_recovery',
+          workspaceId,
+          {
+            ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
+            ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
       }
       if (channel === 'e2ee.setupRecoveryForWorkspaces') {
         return await executeE2ee(
@@ -1186,14 +1207,16 @@ export function createAppServerIpcRouter(options: {
             workspaceIds: args[0],
             ...(typeof args[1] === 'string' ? { method: args[1] } : {}),
             ...(args[2] && typeof args[2] === 'object' ? { options: args[2] } : {})
-          }
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
         )
       }
       if (channel === 'e2ee.inspectRecoveryFile') {
         return await executeE2ee(
           'desktop_inspect_recovery_file',
           E2EE_ACCOUNT_WORKSPACE_SENTINEL,
-          {}
+          {},
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
         )
       }
       if (channel === 'e2ee.restoreFromRecoveryFile') {
@@ -1201,11 +1224,16 @@ export function createAppServerIpcRouter(options: {
         const restored = await executeE2ee<{
           outcome?: string
           results?: readonly unknown[]
-        }>('desktop_restore_from_recovery_file', E2EE_ACCOUNT_WORKSPACE_SENTINEL, {
-          ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
-          ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {}),
-          ...(operationId ? { operationId } : {})
-        })
+        }>(
+          'desktop_restore_from_recovery_file',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            ...(typeof args[0] === 'string' ? { method: args[0] } : {}),
+            ...(args[1] && typeof args[1] === 'object' ? { options: args[1] } : {}),
+            ...(operationId ? { operationId } : {})
+          },
+          E2EE_RECOVERY_LONG_TIMEOUT_MS
+        )
         if (operationId && restored?.outcome === 'restored' && Array.isArray(restored.results)) {
           for (const result of restored.results) {
             for (const listener of [...e2eeRecoveryProgressListeners]) {

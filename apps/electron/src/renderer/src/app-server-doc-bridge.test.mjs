@@ -2324,7 +2324,7 @@ void test('e2eeRuntime routes account pairing and device management channels to 
   }
 })
 
-void test('E2EE recovery: renderer router routes all 19 recovery channels through lody-app-server with zero Main fallback', async () => {
+void test('E2EE recovery: renderer router routes all 10 PR 1 recovery channels through lody-app-server with zero Main fallback', async () => {
   const { port1, port2 } = createMockRendererPortPair()
   const client = new AppServerBridgeClient()
   client.attachPort(port1)
@@ -2468,6 +2468,78 @@ void test('E2EE recovery: renderer router routes all 19 recovery channels throug
 
     assert.deepEqual(fallbackInvocations, [])
     assert.equal(seenCommands.length, 11)
+  } finally {
+    client.close('test_done')
+  }
+})
+
+void test('human-paced recovery actions survive past 30s renderer timeout while ordinary calls still time out at 30s', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  const pending = new Map()
+  port2.on('message', ({ data: msg }) => {
+    if (msg.type !== 'rpc-request') return
+    const action = msg.params?.command?.action
+    pending.set(action, msg.id)
+  })
+
+  const docBridge = new AppServerDocBridgeAdapter({ client })
+  const router = createAppServerIpcRouter({
+    docBridge,
+    fallbackIpc: {
+      invoke: async () => {
+        throw new Error('unexpected Main fallback')
+      },
+      on: () => () => {},
+      send: () => {}
+    },
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    })
+  })
+
+  try {
+    const createPromise = router.invoke('e2ee.createRecoveryVault', { method: 'file' })
+    const restorePromise = router.invoke('e2ee.restoreFromRecoveryFile', 'password', {
+      password: 'pw-1'
+    })
+    const statusPromise = router.invoke('e2ee.status', 'ws-1')
+
+    await Promise.resolve()
+    assert.ok(pending.has('desktop_create_recovery_vault'))
+    assert.ok(pending.has('desktop_restore_from_recovery_file'))
+    assert.ok(pending.has('desktop_status'))
+
+    // Advance past the default 30s renderer timeout.
+    t.mock.timers.tick(35_000)
+
+    await assert.rejects(
+      () => statusPromise,
+      (err) => err instanceof Error && /timed out/i.test(err.message)
+    )
+
+    // Reply after 35s: human-paced / multi-workspace recovery actions must still resolve.
+    port2.postMessage({
+      type: 'rpc-response',
+      id: pending.get('desktop_create_recovery_vault'),
+      result: {
+        reply: { kind: 'json', schema_version: 1, data: { outcome: 'created', vaultId: 'v-late' } }
+      }
+    })
+    port2.postMessage({
+      type: 'rpc-response',
+      id: pending.get('desktop_restore_from_recovery_file'),
+      result: {
+        reply: { kind: 'json', schema_version: 1, data: { outcome: 'restored', results: [] } }
+      }
+    })
+
+    assert.deepEqual(await createPromise, { outcome: 'created', vaultId: 'v-late' })
+    assert.deepEqual(await restorePromise, { outcome: 'restored', results: [] })
   } finally {
     client.close('test_done')
   }

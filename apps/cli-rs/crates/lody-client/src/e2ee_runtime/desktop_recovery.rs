@@ -256,7 +256,8 @@ async fn cloud_delete_unreferenced(
                     digest: update.new_pin.digest.clone(),
                 },
             })
-            .await?,
+            .await
+            .map_err(map_cloud_err)?,
     );
     Ok(())
 }
@@ -266,11 +267,17 @@ async fn probe_vault_methods(
     vault_id: &str,
     known_passkey: Option<bool>,
 ) -> PortResult<DesktopMethodsSummary> {
-    let has_file = cloud_read_entry(cloud, vault_id, vault_id).await?.is_some();
+    let has_file = cloud_read_entry(cloud, vault_id, vault_id)
+        .await
+        .map_err(map_cloud_err)?
+        .is_some();
     let mut has_password = false;
     for g in 0..MAX_VAULT_PASSWORD_GENERATIONS {
         if let Ok(eid) = password_wrap_entry_id(vault_id, g)
-            && cloud_read_entry(cloud, vault_id, &eid).await?.is_some()
+            && cloud_read_entry(cloud, vault_id, &eid)
+                .await
+                .map_err(map_cloud_err)?
+                .is_some()
         {
             has_password = true;
             break;
@@ -286,7 +293,10 @@ async fn probe_vault_methods(
 async fn list_account_e2ee_workspaces(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
 ) -> PortResult<Vec<AccountWorkspaceRow>> {
-    let val = cloud.call_e2ee_endpoint(Ep::E2eeMembersWorkspaces).await?;
+    let val = cloud
+        .call_e2ee_endpoint(Ep::E2eeMembersWorkspaces)
+        .await
+        .map_err(map_cloud_err)?;
     let items = val
         .as_array()
         .or_else(|| val.get("workspaces").and_then(Value::as_array))
@@ -339,7 +349,7 @@ async fn desktop_unlock_vault(
                 .host_bridge
                 .recovery_file_dialog()
                 .ok_or_else(|| rec_err(PortErrorKind::Unavailable, "unavailable"))?;
-            let Some(path_str) = dialog.choose_open_path().await? else {
+            let Some(path_str) = dialog.choose_open_path().await.map_err(map_cloud_err)? else {
                 return Ok(None);
             };
             let file_bytes = read_recovery_file_bounded(Path::new(&path_str))?;
@@ -351,9 +361,12 @@ async fn desktop_unlock_vault(
                 return Err(rec_err(PortErrorKind::Forbidden, "authentication"));
             }
             let entry = cloud_read_entry(cloud, &vault_id, &vault_id)
-                .await?
+                .await
+                .map_err(map_cloud_err)?
                 .ok_or_else(|| rec_err(PortErrorKind::Forbidden, "authentication"))?;
-            let idx = cloud_read_index(cloud, &vault_id).await?;
+            let idx = cloud_read_index(cloud, &vault_id)
+                .await
+                .map_err(map_cloud_err)?;
             let vault =
                 RecoveryVault::open_with_file(&file_bytes, locator, &entry, idx.as_ref(), None)
                     .map_err(map_vault_code)?;
@@ -370,17 +383,22 @@ async fn desktop_unlock_vault(
             let vault_id = match expected_vault_id {
                 Some(v) => v.to_string(),
                 None => cloud_replacement_state(cloud)
-                    .await?
+                    .await
+                    .map_err(map_cloud_err)?
                     .0
                     .ok_or_else(|| rec_err(PortErrorKind::NotFound, "missing"))?,
             };
             let idx = cloud_read_index(cloud, &vault_id)
-                .await?
+                .await
+                .map_err(map_cloud_err)?
                 .ok_or_else(|| rec_err(PortErrorKind::Forbidden, "authentication"))?;
-            let owned = load_password_slots(cloud, &vault_id).await?;
+            let owned = load_password_slots(cloud, &vault_id)
+                .await
+                .map_err(map_cloud_err)?;
             let refs: Vec<Option<&VaultCiphertext>> = owned.iter().map(|o| o.as_ref()).collect();
             let has_file = cloud_read_entry(cloud, &vault_id, &vault_id)
-                .await?
+                .await
+                .map_err(map_cloud_err)?
                 .is_some();
             let vault = RecoveryVault::open_with_password(
                 &vault_id, locator, pw, &refs, &idx, None, has_file,
@@ -394,6 +412,49 @@ async fn desktop_unlock_vault(
             })))
         }
         DesktopUnlockMethod::Passkey => Err(rec_err(PortErrorKind::Unavailable, "prf-unavailable")),
+    }
+}
+
+fn map_cloud_err(err: PortError) -> PortError {
+    match err.kind {
+        PortErrorKind::Unavailable
+        | PortErrorKind::Timeout
+        | PortErrorKind::Unauthorized
+        | PortErrorKind::CapabilityUnavailable
+        | PortErrorKind::EntitlementReadOnly
+        | PortErrorKind::Internal => rec_err(PortErrorKind::Unavailable, "unavailable"),
+        PortErrorKind::Conflict => rec_err(PortErrorKind::Conflict, "conflict"),
+        PortErrorKind::InvalidInput => rec_err(PortErrorKind::InvalidInput, "invalid-input"),
+        PortErrorKind::NotFound => rec_err(PortErrorKind::NotFound, "missing"),
+        PortErrorKind::Forbidden => rec_err(PortErrorKind::Forbidden, "authentication"),
+    }
+}
+
+fn map_runtime_vault_unlock_err(err: loro_e2ee::RuntimeError) -> PortError {
+    use loro_e2ee::{BackendError, RuntimeError};
+    match err {
+        RuntimeError::Backend(
+            BackendError::Network(_)
+            | BackendError::RateLimited
+            | BackendError::Unsupported(_)
+            | BackendError::Protocol(_)
+            | BackendError::Unauthorized(_),
+        )
+        | RuntimeError::Keyring(_)
+        | RuntimeError::ClockSkewOrUnavailable(_) => {
+            rec_err(PortErrorKind::Unavailable, "unavailable")
+        }
+        RuntimeError::Backend(BackendError::Conflict) | RuntimeError::Conflict(_) => {
+            rec_err(PortErrorKind::Conflict, "conflict")
+        }
+        RuntimeError::Store(_) => rec_err(PortErrorKind::Internal, "storage"),
+        RuntimeError::InvalidInput(_) => rec_err(PortErrorKind::InvalidInput, "invalid-input"),
+        RuntimeError::Backend(BackendError::NotFound)
+        | RuntimeError::Protocol(_)
+        | RuntimeError::Unauthorized(_)
+        | RuntimeError::CorruptCustody(_)
+        | RuntimeError::MissingKey(_) => rec_err(PortErrorKind::Forbidden, "authentication"),
+        _ => rec_err(PortErrorKind::Internal, "failed"),
     }
 }
 
@@ -412,7 +473,7 @@ async fn unlock_desktop_runtime_vault(
     } else {
         return Err(rec_err(PortErrorKind::InvalidInput, "invalid-input"));
     };
-    res.map_err(|_| rec_err(PortErrorKind::Forbidden, "authentication"))
+    res.map_err(map_runtime_vault_unlock_err)
 }
 
 fn ledger_recovery_status(
@@ -497,7 +558,10 @@ impl LoroE2eeRuntimeEngine {
                     .host_bridge
                     .recovery_file_dialog()
                     .ok_or_else(|| rec_err(PortErrorKind::Unavailable, "unavailable"))?;
-                let Some(path_str) = dialog.choose_save_path(DEFAULT_RECOVERY_FILENAME).await?
+                let Some(path_str) = dialog
+                    .choose_save_path(DEFAULT_RECOVERY_FILENAME)
+                    .await
+                    .map_err(map_cloud_err)?
                 else {
                     return Ok(None);
                 };
@@ -506,7 +570,9 @@ impl LoroE2eeRuntimeEngine {
                         .map_err(map_vault_code)?;
                 let vault_id = vault.vault_id().to_string();
                 save_recovery_file_atomic(Path::new(&path_str), &file_bytes, locator)?;
-                cloud_put_entry(cloud, &vault_id, &ct).await?;
+                cloud_put_entry(cloud, &vault_id, &ct)
+                    .await
+                    .map_err(map_cloud_err)?;
                 Ok(Some(Box::new(UnlockedDesktopVault {
                     vault_id,
                     vault,
@@ -520,7 +586,9 @@ impl LoroE2eeRuntimeEngine {
                     RecoveryVault::create_with_password(locator, &pw, &kdf, &mut OsCryptoRng)
                         .map_err(map_vault_code)?;
                 let vault_id = vault.vault_id().to_string();
-                cloud_put_and_optional_cas(cloud, &vault_id, &ct, Some(&idx)).await?;
+                cloud_put_and_optional_cas(cloud, &vault_id, &ct, Some(&idx))
+                    .await
+                    .map_err(map_cloud_err)?;
                 Ok(Some(Box::new(UnlockedDesktopVault {
                     vault_id,
                     vault,
@@ -546,7 +614,9 @@ impl LoroE2eeRuntimeEngine {
         let ws = WorkspaceId(ws_id.to_string());
         let genesis = GenesisHash::parse_lowercase_hex(genesis_hash)?;
         let gid = genesis.into_bytes();
-        let genesis_rec = resolve_genesis_record_bytes(cloud, &ws, genesis_hash).await?;
+        let genesis_rec = resolve_genesis_record_bytes(cloud, &ws, genesis_hash)
+            .await
+            .map_err(map_cloud_err)?;
         let rt = self
             .resolve_desktop_runtime_for_command(&ws, Some(gid))
             .await?;
@@ -581,13 +651,14 @@ impl LoroE2eeRuntimeEngine {
     }
 
     pub(super) async fn handle_desktop_recent_account_security_events(&self) -> PortResult<Value> {
-        let cloud = self.require_cloud_rpc()?;
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
         let reply = cloud
             .call_e2ee_endpoint(Ep::AccountSecurityEventsList {
                 cursor: None,
                 limit: Some(20),
             })
-            .await?;
+            .await
+            .map_err(map_cloud_err)?;
         let out: Vec<Value> = reply
             .get("events")
             .and_then(Value::as_array)
@@ -612,11 +683,15 @@ impl LoroE2eeRuntimeEngine {
     }
 
     pub(super) async fn handle_desktop_recovery_replacement_plan(&self) -> PortResult<Value> {
-        let cloud = self.require_cloud_rpc()?;
-        let account_id = self.current_account_id().await?;
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
         let mut meta = load_account_meta(self, &account_id);
-        let exists = cloud_has_account_vault(&cloud).await?;
-        let (cur_vid, rep_vid) = cloud_replacement_state(&cloud).await?;
+        let exists = cloud_has_account_vault(&cloud)
+            .await
+            .map_err(map_cloud_err)?;
+        let (cur_vid, rep_vid) = cloud_replacement_state(&cloud)
+            .await
+            .map_err(map_cloud_err)?;
 
         let methods = if exists && let Some(ref vid) = cur_vid {
             let known_pk = (meta.vault_id.as_deref() == Some(vid.as_str()))
@@ -694,9 +769,12 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
-        let cloud = self.require_cloud_rpc()?;
-        let account_id = self.current_account_id().await?;
-        if cloud_has_account_vault(&cloud).await? {
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
+        if cloud_has_account_vault(&cloud)
+            .await
+            .map_err(map_cloud_err)?
+        {
             return Err(rec_err(PortErrorKind::Conflict, "exists"));
         }
         let method = parse_method(
@@ -720,8 +798,8 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
-        let cloud = self.require_cloud_rpc()?;
-        let account_id = self.current_account_id().await?;
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
         let method = parse_method(
             payload.get("method").and_then(Value::as_str),
             DesktopUnlockMethod::Passkey,
@@ -731,7 +809,11 @@ impl LoroE2eeRuntimeEngine {
             .host_bridge
             .recovery_file_dialog()
             .ok_or_else(|| rec_err(PortErrorKind::Unavailable, "unavailable"))?;
-        let Some(path_str) = dialog.choose_save_path(DEFAULT_RECOVERY_FILENAME).await? else {
+        let Some(path_str) = dialog
+            .choose_save_path(DEFAULT_RECOVERY_FILENAME)
+            .await
+            .map_err(map_cloud_err)?
+        else {
             return Ok(json!({ "outcome": "cancelled" }));
         };
         let Some(mut unlocked) = desktop_unlock_vault(
@@ -751,7 +833,9 @@ impl LoroE2eeRuntimeEngine {
             .create_recovery_file(&mut OsCryptoRng)
             .map_err(map_vault_code)?;
         save_recovery_file_atomic(Path::new(&path_str), &file_bytes, &locator)?;
-        cloud_put_entry(&cloud, &unlocked.vault_id, &ct).await?;
+        cloud_put_entry(&cloud, &unlocked.vault_id, &ct)
+            .await
+            .map_err(map_cloud_err)?;
         let vault_id = unlocked.vault_id;
         self.save_vault_meta_and_cache(&account_id, unlocked.vault, false)
             .await?;
@@ -762,8 +846,8 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
-        let cloud = self.require_cloud_rpc()?;
-        let account_id = self.current_account_id().await?;
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
         let new_pw = validate_password(payload.get("password").and_then(Value::as_str))?;
         let method = parse_method(
             payload.get("method").and_then(Value::as_str),
@@ -781,7 +865,9 @@ impl LoroE2eeRuntimeEngine {
             .vault
             .set_password(&new_pw, &kdf, &mut OsCryptoRng)
             .map_err(map_vault_code)?;
-        cloud_put_and_optional_cas(&cloud, &unlocked.vault_id, &pw_ct, Some(&idx)).await?;
+        cloud_put_and_optional_cas(&cloud, &unlocked.vault_id, &pw_ct, Some(&idx))
+            .await
+            .map_err(map_cloud_err)?;
         self.save_vault_meta_and_cache(&account_id, unlocked.vault, false)
             .await?;
         Ok(json!({ "outcome": "updated" }))
@@ -791,8 +877,8 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
-        let cloud = self.require_cloud_rpc()?;
-        let account_id = self.current_account_id().await?;
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
         let method = parse_method(
             payload.get("method").and_then(Value::as_str),
             DesktopUnlockMethod::Passkey,
@@ -814,7 +900,9 @@ impl LoroE2eeRuntimeEngine {
             .vault
             .remove_password(&mut OsCryptoRng)
             .map_err(map_vault_code)?;
-        cloud_cas_index(&cloud, &unlocked.vault_id, &idx).await?;
+        cloud_cas_index(&cloud, &unlocked.vault_id, &idx)
+            .await
+            .map_err(map_cloud_err)?;
         let pending =
             cloud_delete_unreferenced(&cloud, &unlocked.vault_id, &removed_ref.entry_id, &idx)
                 .await
@@ -832,8 +920,8 @@ impl LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
-        let cloud = self.require_cloud_rpc()?;
-        let account_id = self.current_account_id().await?;
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
         let method = parse_method(
             payload.get("method").and_then(Value::as_str),
             DesktopUnlockMethod::File,
@@ -875,8 +963,8 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
-        let cloud = self.require_cloud_rpc()?;
-        let account_id = self.current_account_id().await?;
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
         let ws_ids: Vec<String> = payload
             .get("workspaceIds")
             .and_then(Value::as_array)
@@ -940,7 +1028,7 @@ impl LoroE2eeRuntimeEngine {
     }
 
     pub(super) async fn handle_desktop_inspect_recovery_file(&self) -> PortResult<Value> {
-        let cloud = self.require_cloud_rpc()?;
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
         let locator = resolve_locator(self, None, None)?;
         let Some(unlocked) = desktop_unlock_vault(
             self,
@@ -972,8 +1060,8 @@ impl LoroE2eeRuntimeEngine {
         &self,
         payload: &Value,
     ) -> PortResult<Value> {
-        let cloud = self.require_cloud_rpc()?;
-        let account_id = self.current_account_id().await?;
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
         let method = parse_method(
             payload.get("method").and_then(Value::as_str),
             DesktopUnlockMethod::File,

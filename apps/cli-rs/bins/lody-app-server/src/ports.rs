@@ -124,7 +124,11 @@ impl RemoteDesktopHostBridge {
             .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
         let res = self
             .coordinator
-            .send_reverse_request(lody_app_protocol::METHOD_HOST_RECOVERY_FILE_DIALOG, value)
+            .send_reverse_request_with_timeout(
+                lody_app_protocol::METHOD_HOST_RECOVERY_FILE_DIALOG,
+                value,
+                None,
+            )
             .await?;
         serde_json::from_value(res).map_err(|e| {
             PortError::new(

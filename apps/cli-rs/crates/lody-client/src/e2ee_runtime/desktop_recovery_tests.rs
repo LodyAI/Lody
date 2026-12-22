@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 fn make_temp_dir(label: &str) -> PathBuf {
@@ -213,6 +214,8 @@ struct SharedRecoveryCloud {
     replacing_vault_id: SyncMutex<Option<String>>,
     vaults: SyncMutex<BTreeMap<String, VaultBucket>>,
     security_events: SyncMutex<Vec<Value>>,
+    fail_next_runtime_vault_read: AtomicBool,
+    fail_next_cloud_rpc: AtomicBool,
 }
 
 impl SharedRecoveryCloud {
@@ -368,6 +371,14 @@ impl E2eeBackend for SharedRecoveryCloud {
         vault_id: &str,
         entry_id: &str,
     ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
+        if self
+            .fail_next_runtime_vault_read
+            .swap(false, Ordering::SeqCst)
+        {
+            return Err(BackendError::Network(
+                "simulated network drop during runtime vault unlock".to_string(),
+            ));
+        }
         let val = self
             .vaults
             .lock()
@@ -448,6 +459,12 @@ impl E2eeBackend for SharedRecoveryCloud {
 #[async_trait]
 impl E2eeCloudRpcPort for SharedRecoveryCloud {
     async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
+        if self.fail_next_cloud_rpc.swap(false, Ordering::SeqCst) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "simulated backend 503",
+            ));
+        }
         match endpoint {
             E2eeConvexEndpoint::E2eeMembersWorkspaces => {
                 let names = self.workspace_names.lock();
@@ -1108,4 +1125,101 @@ async fn recovery_password_set_unlock_and_remove_with_last_method_guard() {
 
     drop(std::fs::remove_dir_all(&dir_a));
     drop(std::fs::remove_dir_all(&dir_b));
+}
+
+#[tokio::test]
+async fn recovery_network_failure_after_vault_open_reports_unavailable_not_authentication() {
+    let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let cloud = Arc::new(SharedRecoveryCloud::default());
+    let (dir_a, dev_a, dialog_a) = make_device("net-a", account, Arc::clone(&cloud)).await;
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let ws_id = "ws-rec-net-1";
+    let ws = WorkspaceId(ws_id.to_string());
+
+    create_workspace_on(
+        &dev_a,
+        &cloud,
+        account,
+        ws_id,
+        "Net WS",
+        "req_rec_net_0000001",
+    )
+    .await;
+
+    let file_path = dir_a.join("vault-net.lodyrecovery");
+    dialog_a.push_save(Some(file_path.to_string_lossy().to_string()));
+    exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_create_recovery_vault",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("create vault");
+
+    dialog_a.push_open(Some(file_path.to_string_lossy().to_string()));
+    exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_set_recovery_password",
+        json!({ "password": "correct horse battery staple", "method": "file" }),
+    )
+    .await
+    .expect("set password");
+
+    // 1. Vault opens cleanly with file, then backend drops during `unlock_desktop_runtime_vault`.
+    //    Must report `e2ee_recovery_unavailable`, never `e2ee_recovery_authentication`.
+    cloud
+        .fail_next_runtime_vault_read
+        .store(true, Ordering::SeqCst);
+    dialog_a.push_open(Some(file_path.to_string_lossy().to_string()));
+    let runtime_net_err = exec_json(
+        &dev_a,
+        &ws,
+        "desktop_setup_workspace_recovery",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect_err("network failure after vault open must fail");
+    assert_eq!(
+        runtime_net_err.message, "e2ee_recovery_unavailable",
+        "dropped network in unlock_desktop_runtime_vault must report e2ee_recovery_unavailable, got: {}",
+        runtime_net_err.message
+    );
+
+    // 2. Direct `cloud_*` failure must also report `e2ee_recovery_unavailable`.
+    cloud.fail_next_cloud_rpc.store(true, Ordering::SeqCst);
+    let cloud_err = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_recovery_replacement_plan",
+        json!({}),
+    )
+    .await
+    .expect_err("cloud failure must fail");
+    assert_eq!(
+        cloud_err.message, "e2ee_recovery_unavailable",
+        "cloud_* backend failure must report e2ee_recovery_unavailable, got: {}",
+        cloud_err.message
+    );
+
+    // 3. A genuinely wrong password must still report `e2ee_recovery_authentication`.
+    let wrong_pw_err = exec_json(
+        &dev_a,
+        &ws,
+        "desktop_setup_workspace_recovery",
+        json!({
+            "method": "password",
+            "options": { "password": "wrong-password-12345" }
+        }),
+    )
+    .await
+    .expect_err("wrong password must fail");
+    assert_eq!(
+        wrong_pw_err.message, "e2ee_recovery_authentication",
+        "real wrong password must keep e2ee_recovery_authentication, got: {}",
+        wrong_pw_err.message
+    );
+
+    drop(std::fs::remove_dir_all(&dir_a));
 }
