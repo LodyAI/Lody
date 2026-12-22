@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct EncryptedFixture {
     pub(super) dir: std::path::PathBuf,
     pub(super) cloud: Arc<SimStreamsCloud>,
+    pub(super) rpc: Arc<ScriptedRpcPort>,
     pub(super) rt: Arc<LodyClientRuntime>,
     pub(super) ns: Namespace,
     pub(super) ws: WorkspaceId,
@@ -56,6 +57,7 @@ pub(super) async fn encrypted_fixture(label: &str, workspace: &str) -> Encrypted
     EncryptedFixture {
         dir,
         cloud,
+        rpc,
         rt,
         ns,
         ws,

@@ -618,6 +618,18 @@ async fn out_of_order_supersession_duplicate_events_and_cursor_reset_preserve_su
         .expect("peek burned")
         .expect("burned exists");
     assert_eq!(peeked.physical_turn_id, hex_tid(88));
+    assert!(take_burned_primary(&roost, "burned-biz").await.is_err());
+    let mut stale = peeked.clone();
+    stale.physical_turn_id = hex_tid(89);
+    stale.supersession_sealed = true;
+    assert!(mark_burned_primary(&roost, &stale).await.is_err());
+    assert_eq!(
+        peek_burned_primary(&roost, "burned-biz").await.unwrap(),
+        Some(peeked.clone())
+    );
+    let mut retired = peeked;
+    retired.supersession_sealed = true;
+    mark_burned_primary(&roost, &retired).await.unwrap();
     let taken = take_burned_primary(&roost, "burned-biz")
         .await
         .expect("take burned")

@@ -215,7 +215,7 @@ pub(super) fn build_turn_input_config(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_full_run_config(
+pub(super) fn apply_full_run_config(
     cfg: &mut Map<String, Value>,
     model_id: Option<&ClearableString>,
     mode_id: Option<&str>,
@@ -593,15 +593,28 @@ pub(super) type MqMutationPlan = (
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SaveExtras {
-    /// `original:{n}` ids of the queued item's existing attachments to keep.
+    /// `original:{n}` or `kept:{n}` ids of the queued item's existing attachments to keep.
     #[serde(default)]
-    retained_ids: Option<Vec<String>>,
+    pub(super) retained_ids: Option<Vec<String>>,
+    /// New attachment blocks sent by iOS Swift (`SessionController+Queue.swift` uses `"attachments"`).
     #[serde(default)]
-    fast_mode: Option<bool>,
+    pub(super) attachments: Option<Vec<Value>>,
     #[serde(default)]
-    speed_tier: Option<String>,
+    pub(super) fast_mode: Option<bool>,
     #[serde(default)]
-    plan_mode: Option<bool>,
+    pub(super) speed_tier: Option<String>,
+    #[serde(default)]
+    pub(super) plan_mode: Option<bool>,
+    /// True when the raw JSON explicitly set `"agentRoleId": null` (bare `null` from iOS Swift,
+    /// which `Option<ClearableString>` otherwise collapses into `None`).
+    #[serde(skip)]
+    pub(super) clear_agent_role_id: bool,
+    /// True when the raw JSON explicitly set `"modelId": null`.
+    #[serde(skip)]
+    pub(super) clear_model_id: bool,
+    /// True when the raw JSON explicitly set `"reasoningEffort": null`.
+    #[serde(skip)]
+    pub(super) clear_reasoning_effort: bool,
 }
 
 /// Keeps the retained subset of a queued item's attachments, rejecting unknown ids.
@@ -643,18 +656,30 @@ pub(super) fn plan_mq_mutation(
             let Some(idx) = find_idx(item_id) else {
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
-            Ok((
-                vec![json!({
-                    "op": "arr_splice",
-                    "path": ["mq"],
-                    "at": idx,
-                    "del": 1,
-                    "items": [],
-                })],
-                ManageMessageQueueResultState::Ok,
-                None,
-                None,
-            ))
+            let mut ops = vec![json!({
+                "op": "arr_splice",
+                "path": ["mq"],
+                "at": idx,
+                "del": 1,
+                "items": [],
+            })];
+            let has_remaining_paused = mq.iter().enumerate().any(|(i, item)| {
+                i != idx && item.get("paused").and_then(Value::as_bool) == Some(true)
+            });
+            if !has_remaining_paused
+                && root_val
+                    .get("meta")
+                    .and_then(|m| m.get("queuePaused"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            {
+                ops.push(json!({
+                    "op": "set",
+                    "path": ["meta", "queuePaused"],
+                    "value": false,
+                }));
+            }
+            Ok((ops, ManageMessageQueueResultState::Ok, None, None))
         }
         ManageMessageQueueParams::Reorder { ordered_ids, .. } => {
             if mq.is_empty() || ordered_ids.is_empty() {

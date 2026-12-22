@@ -42,9 +42,8 @@ use super::roost_ops::{
 use super::roost_write::{
     ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostInitialTurnWriteOutcome, RoostSendTurnContext,
     RoostUploadOutcome, confirm_room_upload_bounded, dispatch_roost_initial_turn_rpc,
-    hydrate_roost_turns_if_cold, normalize_roost_input_config, promote_roost_queued_item_to_stream,
-    replay_existing_roost_direct_turn, send_roost_direct_turn, should_queue_roost_send_turn,
-    write_and_sync_roost_initial_turn,
+    hydrate_roost_turns_if_cold, normalize_roost_input_config, replay_existing_roost_direct_turn,
+    send_roost_direct_turn, should_queue_roost_send_turn, write_and_sync_roost_initial_turn,
 };
 use super::send_replay::{
     is_turn_already_sealed_locally, send_turn_preflight_failure_result,
@@ -1006,8 +1005,12 @@ pub(super) async fn handle_manage_message_queue(
     params: Value,
 ) -> PortResult<Value> {
     let save_extras = if params.get("action").and_then(Value::as_str) == Some("save") {
-        serde_json::from_value::<SaveExtras>(params.clone())
-            .map_err(|err| PortError::new(PortErrorKind::InvalidInput, err.to_string()))?
+        let mut extras = serde_json::from_value::<SaveExtras>(params.clone())
+            .map_err(|err| PortError::new(PortErrorKind::InvalidInput, err.to_string()))?;
+        extras.clear_agent_role_id = params.get("agentRoleId").is_some_and(Value::is_null);
+        extras.clear_model_id = params.get("modelId").is_some_and(Value::is_null);
+        extras.clear_reasoning_effort = params.get("reasoningEffort").is_some_and(Value::is_null);
+        extras
     } else {
         SaveExtras::default()
     };
@@ -1032,46 +1035,24 @@ pub(super) async fn handle_manage_message_queue(
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
     let doc = session_doc(&ns, &sid);
-    let mode = read_mode(runtime);
     let now_ms = now_epoch_ms(runtime);
     let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
     let is_roost = is_roost_session(&meta_fields);
     if is_roost {
-        if let Err(err) = assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await {
-            return encode_result(
-                "manageMessageQueue",
-                ManageMessageQueueResult {
-                    state: ManageMessageQueueResultState::Rejected,
-                    reason: Some(err.message),
-                },
-            );
-        }
-        if runtime.read_only_offline() {
-            return encode_result(
-                "manageMessageQueue",
-                ManageMessageQueueResult {
-                    state: ManageMessageQueueResultState::Rejected,
-                    reason: Some("workspace_read_only".to_string()),
-                },
-            );
-        }
-        if let ManageMessageQueueParams::Send { item_id, .. } = &parsed {
-            let result = promote_roost_queued_item_to_stream(
-                runtime,
-                &ws,
-                &ns,
-                &sid,
-                &doc,
-                mode,
-                &meta_fields,
-                &catalog_coord,
-                &session_coord,
-                item_id,
-                now_ms,
-            )
-            .await?;
-            return encode_result("manageMessageQueue", result);
-        }
+        return super::roost_mq::handle_roost_manage_message_queue(
+            runtime,
+            &ws,
+            &ns,
+            &sid,
+            &doc,
+            meta_fields,
+            &catalog_coord,
+            &session_coord,
+            &parsed,
+            &save_extras,
+            now_ms,
+        )
+        .await;
     } else {
         if is_encrypted_workspace(runtime, &ws) {
             check_encrypted_e2ee_write_gate(runtime, &ws).await?;

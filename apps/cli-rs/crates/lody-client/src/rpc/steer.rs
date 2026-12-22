@@ -540,6 +540,9 @@ pub(super) async fn steer_queued_input(
     let fallback_prompt = item.get("task").and_then(Value::as_str).unwrap_or("");
 
     if is_roost {
+        if !super::roost_steer::mq_item_matches_explicit_id(item, message_id) {
+            return Ok(not_applied("message_not_queued"));
+        }
         let identity = resolve_promoted_mq_turn_identity(runtime, item, message_id, now_ms).await?;
         let normalized_input_config =
             normalize_roost_input_config(&rpc_input_config, fallback_prompt, meta_fields);

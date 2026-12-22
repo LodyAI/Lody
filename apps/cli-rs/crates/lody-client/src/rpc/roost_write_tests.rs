@@ -261,6 +261,7 @@ fn make_temp_dir(label: &str) -> std::path::PathBuf {
 #[derive(Clone)]
 enum WireSyncScenario {
     ConfirmedClean,
+    UnretiredPrimary,
     PendingOutbox,
     PausedWithUnrelatedBlockedRoom,
     WriteDenied403,
@@ -314,11 +315,39 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                 };
                 let req_id = env.req_id;
                 let reply = match env.request {
+                    ClientRequest::RoostRead {
+                        query: RoostQuery::IndexScan { .. },
+                        ..
+                    } => {
+                        let mut rows = Vec::new();
+                        if matches!(scenario_clone, WireSyncScenario::UnretiredPrimary) {
+                            let record = json!({
+                                "logical_turn_id": "rejected",
+                                "physical_turn_id": "11".repeat(16),
+                                "sealed_hash": "22".repeat(32),
+                                "supersession_sealed": false
+                            });
+                            rows.push(json!({
+                                "key_b64": STANDARD.encode(b"burn:rejected"),
+                                "value_b64": STANDARD.encode(record.to_string()),
+                            }));
+                        }
+                        ServerMessage::Ok {
+                            req_id,
+                            data: RpcResult::DocSnapshot {
+                                tx_id: TxId(tx),
+                                room_tx_id: TxId(tx),
+                                value: serde_json::from_value(json!({"data":{"rows":rows}}))
+                                    .unwrap(),
+                            },
+                        }
+                    }
                     ClientRequest::SyncRooms { .. } => {
                         sync_calls += 1;
                         tx += 1;
                         match &scenario_clone {
                             WireSyncScenario::ConfirmedClean
+                            | WireSyncScenario::UnretiredPrimary
                             | WireSyncScenario::PendingOutbox
                             | WireSyncScenario::Unauthorized401
                             | WireSyncScenario::Retrying5xx
@@ -400,6 +429,7 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
                         _ => {
                             let status = match &scenario_clone {
                                 WireSyncScenario::ConfirmedClean
+                                | WireSyncScenario::UnretiredPrimary
                                 | WireSyncScenario::UnattributedBlockedRooms
                                 | WireSyncScenario::DirectProtectionBlockedUnknownKey => {
                                     RemoteStatus {
@@ -701,6 +731,17 @@ async fn confirm_room_upload_bounded_classifies_outcomes_and_retries_e2ee_catchu
     )
     .await;
     assert_eq!(confirmed, RoostUploadOutcome::Confirmed);
+
+    let (held, _) = run_scenario(
+        &ws,
+        &sid,
+        &roost_room,
+        WireSyncScenario::UnretiredPrimary,
+        false,
+        None,
+    )
+    .await;
+    assert!(matches!(held, RoostUploadOutcome::OfflineOrTimeout { .. }));
 
     let (pending, _) = run_scenario(
         &ws,
