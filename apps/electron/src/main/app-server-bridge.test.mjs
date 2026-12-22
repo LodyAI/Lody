@@ -33,7 +33,11 @@ import {
   encodeWireText,
   splitIntoWireChunks
 } from '../shared/app-server-wire.ts'
-import { PortBackpressureController, startAppServerBridgeRuntime } from './app-server-bridge.ts'
+import {
+  PortBackpressureController,
+  authorizeUiClientRpc,
+  startAppServerBridgeRuntime
+} from './app-server-bridge.ts'
 import { AppServerHostControl } from './services/app-server-host-control.ts'
 import { acquireBridgePortWithIpc } from '../preload/app-server-bridge.ts'
 import {
@@ -1531,4 +1535,104 @@ void test('app-server-bridge isolates doc subscriptions and close refcounts per 
     ),
     'expected cleanup docBridge/close to include workspaceId=ws-b'
   )
+})
+
+void test('app-server-bridge rejects session-scoped and preview-comment docs on RPC and binary doc_local_update', async (t) => {
+  const scope = { accountId: 'acct-1', workspaceIds: ['ws-a'], accountEpoch: 1, workspaceEpoch: 1 }
+  assert.equal(
+    authorizeUiClientRpc(METHOD_DOC_BRIDGE_OPEN, { workspaceId: 'ws-a', docId: 'session-1' }, scope)
+      .ok,
+    false
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_DOC_BRIDGE_OPEN,
+      { workspaceId: 'ws-a', docId: 'preview-comment-1' },
+      scope
+    ).ok,
+    false
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
+      { workspaceId: 'ws-a', docId: 'preview-comment-1' },
+      scope
+    ).ok,
+    false
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_DOC_BRIDGE_OPEN,
+      { workspaceId: 'ws-a', docId: 'session-comment-legacy' },
+      scope
+    ).ok,
+    true
+  )
+  assert.equal(
+    authorizeUiClientRpc(METHOD_DOC_BRIDGE_OPEN, { workspaceId: 'ws-a', docId: 'today-1' }, scope)
+      .ok,
+    true
+  )
+
+  const receivedBinaryDocs = []
+  const server = makeFakeUdsServer({
+    onBinary(frame, sendRpcResponse) {
+      receivedBinaryDocs.push(frame.header?.streamKey)
+      if (frame.header?.correlationId) {
+        sendRpcResponse(frame.header.correlationId, {
+          workspaceId: frame.header.workspaceId,
+          docId: frame.header.streamKey,
+          appliedBytes: frame.payload.byteLength
+        })
+      }
+    }
+  })
+  await server.start()
+  t.after(() => server.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: server.sockPath,
+    uiToken: 'tok-session-guard',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready', 2000)
+
+  const pair = new MockPortPair()
+  const client = new AppServerBridgeClient()
+  t.after(() => client.close('test_done'))
+  client.attachPort(pair.port1)
+  parentPort.deliver({ type: 'attach-window', windowId: 50, scope }, [pair.port2])
+  await new Promise((resolve) => {
+    const off = client.onReady(() => {
+      off()
+      resolve()
+    })
+  })
+
+  await assert.rejects(
+    client.request(METHOD_DOC_BRIDGE_OPEN, { workspaceId: 'ws-a', docId: 'preview-comment-9' }),
+    /Session-scoped document/
+  )
+  await assert.rejects(
+    client.sendBinaryWithAck('doc_local_update', new Uint8Array([1, 2]), {
+      workspaceId: 'ws-a',
+      streamKey: 'preview-comment-9'
+    }),
+    /Session-scoped document/
+  )
+  await assert.rejects(
+    client.sendBinaryWithAck('doc_local_update', new Uint8Array([1, 2]), {
+      workspaceId: 'ws-a',
+      streamKey: 'session-9'
+    }),
+    /Session-scoped document/
+  )
+  assert.deepEqual(receivedBinaryDocs, [])
 })

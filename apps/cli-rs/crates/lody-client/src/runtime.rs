@@ -54,6 +54,8 @@ pub(crate) enum WorkspaceRemoteState {
 /// Per-workspace attachment state tracked while the runtime is [`RuntimePhase::Running`].
 #[derive(Clone)]
 pub(crate) struct AttachedWorkspace {
+    /// True only once `attach_workspace` has completed end-to-end (not on `open_namespace` placeholders).
+    pub(crate) attached: bool,
     pub(crate) auth_registered: bool,
     pub(crate) remote: WorkspaceRemoteState,
     pub(crate) ns: Option<(WorkspaceSecurityMode, Option<String>, Namespace)>,
@@ -273,18 +275,20 @@ impl LodyClientRuntime {
             Arc::clone(&clock),
             CLIENT_EVENT_CHANNEL_CAPACITY,
         ));
+        let role_policies = Arc::new(RwLock::new(BTreeMap::new()));
+        let default_role_policy = Arc::new(RwLock::new(WorkspaceRolePolicy::ReadWrite));
         let doc_bridge = Arc::new(LodyExternalDocBridge::new(
             Arc::clone(&repo_client),
             Arc::clone(&e2ee_engine),
             Arc::clone(&event_bus),
+            Arc::clone(&role_policies),
+            Arc::clone(&default_role_policy),
         ));
         let catalog_sync = Arc::new(CatalogSyncHub::new(
             Arc::clone(&repo_client),
             Arc::clone(&clock),
             Arc::clone(&event_bus),
         ));
-        let role_policies = Arc::new(RwLock::new(BTreeMap::new()));
-        let default_role_policy = Arc::new(RwLock::new(WorkspaceRolePolicy::ReadWrite));
         let session_sync = Arc::new(SessionSyncHub::new(
             Arc::clone(&clock),
             Arc::clone(&event_bus),
@@ -540,11 +544,12 @@ impl LodyClientRuntime {
         self.state.lock().active_workspace()
     }
 
-    /// Returns whether `workspace_id` is currently attached in this running runtime.
+    /// Returns whether `workspace_id` has completed attachment in this running runtime.
     pub fn is_workspace_attached(&self, workspace_id: &WorkspaceId) -> bool {
         matches!(
             &*self.state.lock(),
-            RuntimePhase::Running { workspaces, .. } if workspaces.contains_key(workspace_id)
+            RuntimePhase::Running { workspaces, .. }
+                if workspaces.get(workspace_id).is_some_and(|w| w.attached)
         )
     }
 
@@ -552,7 +557,11 @@ impl LodyClientRuntime {
     pub fn attached_workspaces(&self) -> Vec<WorkspaceId> {
         match &*self.state.lock() {
             RuntimePhase::Stopped => Vec::new(),
-            RuntimePhase::Running { workspaces, .. } => workspaces.keys().cloned().collect(),
+            RuntimePhase::Running { workspaces, .. } => workspaces
+                .iter()
+                .filter(|(_, w)| w.attached)
+                .map(|(ws, _)| ws.clone())
+                .collect(),
         }
     }
 
@@ -1358,6 +1367,7 @@ impl LodyClientRuntime {
                             let existed = workspaces.contains_key(workspace_id);
                             let entry = workspaces.entry(workspace_id.clone()).or_insert(
                                 AttachedWorkspace {
+                                    attached: false,
                                     auth_registered: false,
                                     remote: WorkspaceRemoteState::OfflineLocalOnly,
                                     ns: None,
@@ -1447,6 +1457,7 @@ impl LodyClientRuntime {
                         }
                     })
                     .or_insert(AttachedWorkspace {
+                        attached: false,
                         auth_registered: true,
                         remote: default_remote,
                         ns: None,
@@ -1602,6 +1613,7 @@ impl LodyClientRuntime {
                     .entry(workspace_id.clone())
                     .and_modify(|w| w.remote = WorkspaceRemoteState::Attached)
                     .or_insert(AttachedWorkspace {
+                        attached: true,
                         auth_registered: false,
                         remote: WorkspaceRemoteState::Attached,
                         ns: None,
@@ -1656,6 +1668,7 @@ impl LodyClientRuntime {
                 .entry(workspace_id.clone())
                 .and_modify(|w| w.remote = remote_state)
                 .or_insert(AttachedWorkspace {
+                    attached: false,
                     auth_registered: false,
                     remote: remote_state,
                     ns: None,
@@ -1695,6 +1708,17 @@ impl LodyClientRuntime {
             Some(cat_coord),
             remote_configured,
         ));
+        if let RuntimePhase::Running { workspaces, .. } = &mut *self.state.lock() {
+            workspaces
+                .entry(workspace_id.clone())
+                .and_modify(|w| w.attached = true)
+                .or_insert(AttachedWorkspace {
+                    attached: true,
+                    auth_registered: false,
+                    remote: remote_state,
+                    ns: None,
+                });
+        }
         Ok(security_mode)
     }
 

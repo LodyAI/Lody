@@ -1,5 +1,9 @@
 import net from 'node:net'
 import { randomUUID } from 'node:crypto'
+import {
+  isNativePreviewCommentDocId,
+  isNativeSessionDocId
+} from '@lody/shared/native-workspace-meta-ipc'
 import { nodeProcessLive } from '@lody/shared/node/process'
 import {
   APP_PROTOCOL_VERSION,
@@ -250,6 +254,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function isSessionScopedDocId(docId: string): boolean {
+  return isNativeSessionDocId(docId) || isNativePreviewCommentDocId(docId)
+}
+
 export function isWorkspaceAuthorizedForScope(
   scope: AppServerWindowScope,
   workspaceId: string | undefined
@@ -328,6 +336,12 @@ export function authorizeUiClientRpc(
       return { ok: false, message: `${normalized} requires a non-empty docId` }
     }
     docId = params.docId
+    if (isSessionScopedDocId(docId)) {
+      return {
+        ok: false,
+        message: `Session-scoped document '${docId}' requires per-session authorization on Main IPC`
+      }
+    }
     if (typeof params.workspaceId === 'string') {
       workspaceId = params.workspaceId
     }
@@ -1273,6 +1287,26 @@ export function startAppServerBridgeRuntime(
         const wsId = msg.header?.workspaceId
         if (!isWorkspaceAuthorizedForScope(entry.scope, wsId)) {
           const message = `Window scope forbids workspace '${wsId ?? '*'}'`
+          postToWindowWithBackpressure(entry, {
+            type: 'error',
+            code: 'forbidden',
+            message
+          })
+          if (binaryCorrId) {
+            postToWindowWithBackpressure(entry, {
+              type: 'rpc-response',
+              id: binaryCorrId,
+              error: { code: -32002, message }
+            })
+          }
+          return
+        }
+        if (
+          msg.kind === 'doc_local_update' &&
+          typeof msg.header?.streamKey === 'string' &&
+          isSessionScopedDocId(msg.header.streamKey)
+        ) {
+          const message = `Session-scoped document '${msg.header.streamKey}' requires per-session authorization on Main IPC`
           postToWindowWithBackpressure(entry, {
             type: 'error',
             code: 'forbidden',

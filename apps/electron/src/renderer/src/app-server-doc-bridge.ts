@@ -1,5 +1,9 @@
 import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
 import {
+  isNativePreviewCommentDocId,
+  isNativeSessionDocId
+} from '@lody/shared/native-workspace-meta-ipc'
+import {
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
   METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
@@ -576,12 +580,21 @@ interface ActiveDocSession {
   readonly docId: string
   close: (options?: { readonly notifyServer?: boolean }) => Promise<void>
   fenced: boolean
-  recovering: boolean
+  recoveryPromise: Promise<boolean> | null
 }
 
 function hasVerifiedWorkspaceSecurityMode(data: AppServerWorkspaceStatusData): boolean {
   const mode = data.securityMode?.mode
   return mode === 'plaintext' || mode === 'encrypted'
+}
+
+/**
+ * Session and preview-comment docs require per-session visibility and edit
+ * authorization (`authorizeNativeSessionAccess` in Main IPC), which Rust
+ * `ExternalDocBridgePort` does not enforce yet. Keep them on Main IPC.
+ */
+function requiresMainSessionDocAuth(docId: string): boolean {
+  return isNativeSessionDocId(docId) || isNativePreviewCommentDocId(docId)
 }
 
 /**
@@ -631,14 +644,18 @@ export function createAppServerIpcRouter(options: {
     }
   }
 
-  const hasActiveDocSession = (workspaceId: string, docId: string): boolean => {
+  const getActiveDocSessions = (workspaceId: string, docId: string): ActiveDocSession[] => {
+    const matched: ActiveDocSession[] = []
     for (const session of activeDocSessions.values()) {
       if (session.workspaceId === workspaceId && session.docId === docId) {
-        return true
+        matched.push(session)
       }
     }
-    return false
+    return matched
   }
+
+  const hasActiveDocSession = (workspaceId: string, docId: string): boolean =>
+    getActiveDocSessions(workspaceId, docId).length > 0
 
   const attachWorkspaceOnce = (workspaceId: string, startGen: number): Promise<boolean> => {
     if (fenceGeneration !== startGen || !options.docBridge.isBridgeActive) {
@@ -745,84 +762,89 @@ export function createAppServerIpcRouter(options: {
     return promise
   }
 
-  const recoverFencedSessions = async (): Promise<void> => {
-    const fencedSessions = [...activeDocSessions.values()].filter(
-      (session) => session.fenced && !session.recovering
-    )
-    if (fencedSessions.length === 0 || !options.docBridge.isBridgeActive) return
+  const recoverSession = (session: ActiveDocSession): Promise<boolean> => {
+    if (!session.fenced) {
+      return Promise.resolve(true)
+    }
+    if (session.recoveryPromise) {
+      return session.recoveryPromise
+    }
+    if (!options.docBridge.isBridgeActive) {
+      return Promise.resolve(false)
+    }
     const startGen = fenceGeneration
-
-    const workspaceIds = [...new Set(fencedSessions.map((session) => session.workspaceId))]
-    const attachmentResults = new Map<string, boolean>()
-    await Promise.all(
-      workspaceIds.map(async (workspaceId) => {
-        attachmentResults.set(workspaceId, await reverifyWorkspaceAttached(workspaceId))
-      })
-    )
-    if (fenceGeneration !== startGen) return
-
-    await Promise.all(
-      fencedSessions.map(async (session) => {
-        if (!attachmentResults.get(session.workspaceId)) return
-        if (
-          activeDocSessions.get(session.observationId) !== session ||
-          !session.fenced ||
-          session.recovering ||
-          fenceGeneration !== startGen
-        ) {
-          return
-        }
-        session.recovering = true
-        const queuedUpdates: Uint8Array[] = []
-        let snapshotEmitted = false
-        try {
-          const handle = await options.docBridge.openDoc(
-            { workspaceId: session.workspaceId, docId: session.docId },
-            (update) => {
-              if (
-                activeDocSessions.get(session.observationId) !== session ||
-                fenceGeneration !== startGen
-              ) {
-                return
-              }
-              if (!snapshotEmitted) {
-                queuedUpdates.push(update)
-                return
-              }
-              emitDocChannelEvent({
-                observationId: session.observationId,
-                event: { kind: 'changes', updates: [update] }
-              })
+    const promise = (async () => {
+      const attached = await reverifyWorkspaceAttached(session.workspaceId)
+      if (
+        !attached ||
+        activeDocSessions.get(session.observationId) !== session ||
+        !session.fenced ||
+        fenceGeneration !== startGen
+      ) {
+        return false
+      }
+      const queuedUpdates: Uint8Array[] = []
+      let snapshotEmitted = false
+      try {
+        const handle = await options.docBridge.openDoc(
+          { workspaceId: session.workspaceId, docId: session.docId },
+          (update) => {
+            if (
+              activeDocSessions.get(session.observationId) !== session ||
+              fenceGeneration !== startGen
+            ) {
+              return
             }
-          )
-          const stillOwned = activeDocSessions.get(session.observationId) === session
-          if (!stillOwned || fenceGeneration !== startGen) {
-            await handle.close({ notifyServer: !stillOwned })
-            return
-          }
-          session.close = (closeOptions) => handle.close(closeOptions)
-          session.fenced = false
-          const initialFile = handle.snapshot ?? handle.update ?? new Uint8Array(0)
-          if (initialFile.byteLength > 0) {
+            if (!snapshotEmitted) {
+              queuedUpdates.push(update)
+              return
+            }
             emitDocChannelEvent({
               observationId: session.observationId,
-              event: { kind: 'snapshot', file: initialFile }
+              event: { kind: 'changes', updates: [update] }
             })
           }
-          snapshotEmitted = true
-          if (queuedUpdates.length > 0) {
-            emitDocChannelEvent({
-              observationId: session.observationId,
-              event: { kind: 'changes', updates: queuedUpdates.splice(0, queuedUpdates.length) }
-            })
-          }
-        } catch {
-          // Leave session fenced so release stays local and commits never switch to Main IPC.
-        } finally {
-          session.recovering = false
+        )
+        const stillOwned = activeDocSessions.get(session.observationId) === session
+        if (!stillOwned || fenceGeneration !== startGen) {
+          await handle.close({ notifyServer: !stillOwned })
+          return false
         }
-      })
-    )
+        session.close = (closeOptions) => handle.close(closeOptions)
+        session.fenced = false
+        const initialFile = handle.snapshot ?? handle.update ?? new Uint8Array(0)
+        if (initialFile.byteLength > 0) {
+          emitDocChannelEvent({
+            observationId: session.observationId,
+            event: { kind: 'snapshot', file: initialFile }
+          })
+        }
+        snapshotEmitted = true
+        if (queuedUpdates.length > 0) {
+          emitDocChannelEvent({
+            observationId: session.observationId,
+            event: { kind: 'changes', updates: queuedUpdates.splice(0, queuedUpdates.length) }
+          })
+        }
+        return true
+      } catch {
+        // Leave session fenced so later commits or ready events retry recovery
+        // instead of silently switching to Main IPC or dropping remote updates forever.
+        return false
+      }
+    })().finally(() => {
+      if (session.recoveryPromise === promise) {
+        session.recoveryPromise = null
+      }
+    })
+    session.recoveryPromise = promise
+    return promise
+  }
+
+  const recoverFencedSessions = async (): Promise<void> => {
+    const fencedSessions = [...activeDocSessions.values()].filter((session) => session.fenced)
+    if (fencedSessions.length === 0 || !options.docBridge.isBridgeActive) return
+    await Promise.all(fencedSessions.map((session) => recoverSession(session)))
   }
 
   options.docBridge.onFenceUpdated?.(() => {
@@ -832,6 +854,7 @@ export function createAppServerIpcRouter(options: {
     inFlightWorkspaceReverify.clear()
     for (const session of activeDocSessions.values()) {
       session.fenced = true
+      session.recoveryPromise = null
       void session.close({ notifyServer: false })
     }
   })
@@ -958,7 +981,12 @@ export function createAppServerIpcRouter(options: {
         }
         const workspaceId = extractWorkspaceIdArg(input)
         const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
-        if (!workspaceId || !docId || !attachedAppServerWorkspaces.has(workspaceId)) {
+        if (
+          !workspaceId ||
+          !docId ||
+          requiresMainSessionDocAuth(docId) ||
+          !attachedAppServerWorkspaces.has(workspaceId)
+        ) {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
         const openFenceGen = fenceGeneration
@@ -1009,7 +1037,7 @@ export function createAppServerIpcRouter(options: {
             docId,
             close: (closeOptions) => handle.close(closeOptions),
             fenced: fencedMidFlight,
-            recovering: false
+            recoveryPromise: null
           }
           activeDocSessions.set(input.observationId, session)
           const initialFile = handle.snapshot ?? handle.update ?? new Uint8Array(0)
@@ -1039,18 +1067,25 @@ export function createAppServerIpcRouter(options: {
         }
         const workspaceId = extractWorkspaceIdArg(input)
         const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
-        if (!workspaceId || !docId || !input.updates) {
+        if (!workspaceId || !docId || !input.updates || requiresMainSessionDocAuth(docId)) {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
+        const docSessions = getActiveDocSessions(workspaceId, docId)
         if (!attachedAppServerWorkspaces.has(workspaceId)) {
-          if (hasActiveDocSession(workspaceId, docId)) {
+          if (docSessions.length > 0) {
             const reattached = await reverifyWorkspaceAttached(workspaceId)
             if (!reattached) {
               throw new Error('app_server_workspace_fenced')
             }
-            void recoverFencedSessions()
           } else {
             return await options.fallbackIpc.invoke(channel, ...args)
+          }
+        }
+        const fencedDocSessions = docSessions.filter((session) => session.fenced)
+        if (fencedDocSessions.length > 0) {
+          await Promise.all(fencedDocSessions.map((session) => recoverSession(session)))
+          if (!attachedAppServerWorkspaces.has(workspaceId)) {
+            throw new Error('app_server_workspace_fenced')
           }
         }
         await options.docBridge.applyLocalUpdate({ workspaceId, docId }, input.updates)
