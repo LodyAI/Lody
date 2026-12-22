@@ -6359,6 +6359,8 @@
   "sessions.prTab.verdictCheckRunningOne": "Выполняется 1 проверка",
   "sessions.prTab.verdictChecksRunning": "Выполняется проверок: {{count}}",
   "sessions.prTab.checksFailedOf": "Не пройдено проверок: {{failed}} из {{total}}",
+  "sessions.prTab.viewEnvironment": "Открыть приложение",
+  "sessions.prTab.viewEnvironments": "Окружения ({{count}})",
   "sessions.detailTabs.iosSimulator": "Симулятор iOS",
   "sessions.iosSimulator.action.cancel": "Отмена",
   "sessions.iosSimulator.action.preview": "Предпросмотр",

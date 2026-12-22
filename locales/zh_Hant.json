@@ -6636,6 +6636,8 @@
   "sessions.prTab.verdictCheckRunningOne": "1 項檢查執行中",
   "sessions.prTab.verdictChecksRunning": "{{count}} 項檢查執行中",
   "sessions.prTab.checksFailedOf": "{{total}} 項檢查中有 {{failed}} 項失敗",
+  "sessions.prTab.viewEnvironment": "檢視應用程式",
+  "sessions.prTab.viewEnvironments": "環境 ({{count}})",
   "sessions.detailTabs.iosSimulator": "iOS 模擬器",
   "sessions.iosSimulator.action.cancel": "取消",
   "sessions.iosSimulator.action.preview": "預覽",

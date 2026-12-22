@@ -6355,6 +6355,8 @@
   "sessions.prTab.verdictCheckRunningOne": "1 verificación en ejecución",
   "sessions.prTab.verdictChecksRunning": "{{count}} verificaciones en ejecución",
   "sessions.prTab.checksFailedOf": "{{failed}} de {{total}} verificaciones fallaron",
+  "sessions.prTab.viewEnvironment": "Ver aplicación",
+  "sessions.prTab.viewEnvironments": "Entornos ({{count}})",
   "sessions.detailTabs.iosSimulator": "Simulador de iOS",
   "sessions.iosSimulator.action.cancel": "Cancelar",
   "sessions.iosSimulator.action.preview": "Previsualizar",

@@ -6639,6 +6639,8 @@
   "sessions.prTab.verdictCheckRunningOne": "1 check running",
   "sessions.prTab.verdictChecksRunning": "{{count}} checks running",
   "sessions.prTab.checksFailedOf": "{{failed}} of {{total}} checks failed",
+  "sessions.prTab.viewEnvironment": "View app",
+  "sessions.prTab.viewEnvironments": "Environments ({{count}})",
   "sessions.detailTabs.iosSimulator": "iOS Simulator",
   "sessions.iosSimulator.action.cancel": "Cancel",
   "sessions.iosSimulator.action.preview": "Preview",
