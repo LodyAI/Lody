@@ -364,8 +364,25 @@ async fn desktop_remote_machine_pairing_resumes_when_the_key_send_fails() {
     assert!(team.holds_current_key(&machine).await);
 }
 
-#[tokio::test]
-async fn desktop_remote_machine_pairing_resumes_when_the_append_reply_is_lost() {
+#[test]
+fn desktop_remote_machine_pairing_resumes_when_the_append_reply_is_lost() {
+    // Replacing a machine rotates keys from deep inside the dispatch. A debug build's
+    // frames outgrow a test thread's 2 MiB there; an optimized build needs under 512 KiB.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(resume_after_a_lost_append_reply());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn resume_after_a_lost_append_reply() {
     let team = Team::new().await;
     team.pair_machine("m-again").await;
     // The same machine pairs again with new keys, so the ledger also has to rotate.
