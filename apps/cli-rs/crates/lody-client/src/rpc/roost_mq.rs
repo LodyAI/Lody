@@ -7,8 +7,7 @@ use std::sync::Arc;
 use lody_mobile_projection::{
     ClearableString, ManageMessageQueueParams, ManageMessageQueueResult,
     ManageMessageQueueResultState, append_message_quotes, build_queue_task_preview,
-    mq_item_matches_id, mq_item_turn_id, normalize_and_validate_attachments,
-    validate_config_option_values,
+    mq_item_turn_id, normalize_and_validate_attachments, validate_config_option_values,
 };
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
@@ -639,8 +638,7 @@ pub(super) async fn handle_roost_manage_message_queue(
             .and_then(Value::as_array)
             .is_some_and(|mq| {
                 mq.iter()
-                    .enumerate()
-                    .any(|(i, entry)| mq_item_matches_id(entry, i, item_id))
+                    .any(|entry| mq_item_matches_explicit_id(entry, item_id))
             });
         if !item_exists {
             return encode_result("manageMessageQueue", gone());
@@ -696,8 +694,7 @@ pub(super) async fn handle_roost_manage_message_queue(
         && let Some(mq) = root.get("mq").and_then(Value::as_array)
         && let Some(item) = mq
             .iter()
-            .enumerate()
-            .find_map(|(i, entry)| mq_item_matches_id(entry, i, item_id).then_some(entry))
+            .find(|entry| mq_item_matches_explicit_id(entry, item_id))
     {
         let stable_key = stable_mq_item_key(item, item_id);
         let burned_opt = match peek_roost_burned_primary(runtime, ns, ws, sid, &stable_key).await {
@@ -1072,8 +1069,7 @@ fn plan_roost_mq_mutation(
 ) -> PortResult<RoostMqPlan> {
     let find_idx = |target_id: &str| -> Option<usize> {
         mq.iter()
-            .enumerate()
-            .find_map(|(i, item)| mq_item_matches_id(item, i, target_id).then_some(i))
+            .position(|item| mq_item_matches_explicit_id(item, target_id))
     };
 
     match parsed {
@@ -1127,7 +1123,7 @@ fn plan_roost_mq_mutation(
                     .iter()
                     .copied()
                     .enumerate()
-                    .find(|&(_, orig)| mq_item_matches_id(&mq[orig], orig, desired_id))
+                    .find(|&(_, orig)| mq_item_matches_explicit_id(&mq[orig], desired_id))
                 else {
                     continue;
                 };
@@ -1541,7 +1537,7 @@ async fn promote_roost_queued_item_to_stream(
     let Some((item_idx, item)) = mq
         .iter()
         .enumerate()
-        .find(|(i, entry)| mq_item_matches_id(entry, *i, item_id))
+        .find(|(_, entry)| mq_item_matches_explicit_id(entry, item_id))
     else {
         return Ok(gone());
     };
@@ -1831,7 +1827,7 @@ async fn promote_roost_queued_item_to_stream(
                 return Ok(unknown(Some(block_reason)));
             }
             let pending_burn_key = burned_primary.as_ref().map(|_| stable_mq_key.as_str());
-            match remove_mq_item_doc_cas(doc, ReadMode::LocalOnly, item_id, false).await {
+            match remove_mq_item_doc_cas(doc, ReadMode::LocalOnly, &stable_mq_key, false).await {
                 Ok(post_mq_doc) => {
                     session_coord.set_doc_value_and_flush(sid, post_mq_doc);
                     let mut remaining_burn_key = pending_burn_key;
@@ -1865,7 +1861,7 @@ async fn promote_roost_queued_item_to_stream(
                             sid,
                             &identity.turn_id,
                             write_res.turn_id_hex.as_deref(),
-                            Some(item_id),
+                            Some(&stable_mq_key),
                             pending_burn_key,
                             now_ms,
                         )
@@ -1905,31 +1901,32 @@ async fn promote_roost_queued_item_to_stream(
         return Ok(unknown(Some(block_reason)));
     }
 
-    let post_mq_doc = match remove_mq_item_doc_cas(doc, ReadMode::LocalOnly, item_id, true).await {
-        Ok(doc_val) => doc_val,
-        Err(err) => {
-            let retryable = remote_configured && err.kind != PortErrorKind::Forbidden;
-            if retryable {
-                persist_pending_roost_dispatch(
-                    ns,
-                    ws,
-                    sid,
-                    &identity.turn_id,
-                    write_res.turn_id_hex.as_deref(),
-                    Some(item_id),
-                    pending_burn_key,
-                    now_ms,
-                )
-                .await;
+    let post_mq_doc =
+        match remove_mq_item_doc_cas(doc, ReadMode::LocalOnly, &stable_mq_key, true).await {
+            Ok(doc_val) => doc_val,
+            Err(err) => {
+                let retryable = remote_configured && err.kind != PortErrorKind::Forbidden;
+                if retryable {
+                    persist_pending_roost_dispatch(
+                        ns,
+                        ws,
+                        sid,
+                        &identity.turn_id,
+                        write_res.turn_id_hex.as_deref(),
+                        Some(&stable_mq_key),
+                        pending_burn_key,
+                        now_ms,
+                    )
+                    .await;
+                }
+                let fail_reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
+                drop(session_coord.refresh_session(sid, false, true).await);
+                if retryable {
+                    session_coord.schedule_pending_dispatch_retry(sid);
+                }
+                return Ok(unknown(Some(fail_reason)));
             }
-            let fail_reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
-            drop(session_coord.refresh_session(sid, false, true).await);
-            if retryable {
-                session_coord.schedule_pending_dispatch_retry(sid);
-            }
-            return Ok(unknown(Some(fail_reason)));
-        }
-    };
+        };
     session_coord.set_doc_value_and_flush(sid, post_mq_doc);
     let mut remaining_burn_key = pending_burn_key;
     if burned_primary.is_some() {

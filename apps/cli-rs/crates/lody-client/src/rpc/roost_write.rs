@@ -617,24 +617,27 @@ pub(crate) async fn remove_mq_item_doc_cas(
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
         let mut ops = Vec::new();
-        let mut removed_last_paused = false;
-        if let Some(mq) = root_val.get("mq").and_then(Value::as_array)
-            && let Some(idx) = mq
-                .iter()
-                .enumerate()
-                .find_map(|(i, item)| mq_item_matches_id(item, i, item_id).then_some(i))
-        {
-            ops.push(json!({
-                "op": "arr_splice",
-                "path": ["mq"],
-                "at": idx,
-                "del": 1,
-                "items": [],
-            }));
-            removed_last_paused = !mq.iter().enumerate().any(|(i, item)| {
-                i != idx && item.get("paused").and_then(Value::as_bool) == Some(true)
-            });
-        }
+        let Some(mq) = root_val.get("mq").and_then(Value::as_array) else {
+            return Ok(root_val);
+        };
+        let Some(idx) = mq
+            .iter()
+            .position(|item| super::roost_steer::mq_item_matches_explicit_id(item, item_id))
+        else {
+            // Another writer may already have removed this row and paused its successor.
+            return Ok(root_val);
+        };
+        ops.push(json!({
+            "op": "arr_splice",
+            "path": ["mq"],
+            "at": idx,
+            "del": 1,
+            "items": [],
+        }));
+        let removed_last_paused = !mq
+            .iter()
+            .enumerate()
+            .any(|(i, item)| i != idx && item.get("paused").and_then(Value::as_bool) == Some(true));
         if (unpause_queue || removed_last_paused)
             && root_val
                 .get("meta")
@@ -647,9 +650,6 @@ pub(crate) async fn remove_mq_item_doc_cas(
                 "path": ["meta", "queuePaused"],
                 "value": false,
             }));
-        }
-        if ops.is_empty() {
-            return Ok(root_val);
         }
         if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
             let (_, fresh) = read_session_doc_root(doc, mode).await?;

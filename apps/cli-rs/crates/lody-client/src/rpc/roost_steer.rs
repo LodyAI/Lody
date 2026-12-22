@@ -31,6 +31,7 @@ pub(crate) fn mq_item_matches_explicit_id(item: &Value, target_id: &str) -> bool
         return false;
     }
     mq_item_turn_id(item) == Some(target)
+        || item.get("id").and_then(Value::as_str).map(str::trim) == Some(target)
         || item.get("$cid").and_then(Value::as_str).map(str::trim) == Some(target)
         || item
             .get("operationId")
@@ -214,8 +215,17 @@ pub(crate) async fn retire_burned_primary_supersession(
         &burned.physical_turn_id,
         &burned.sealed_hash,
     )
-    .await
-    .map(|_| ())
+    .await?;
+    let mut sealed = burned.clone();
+    sealed.supersession_sealed = true;
+    mark_burned_primary(&ns.roost(session_roost_id(ws, sid)), &sealed)
+        .await
+        .map_err(|err| match err {
+            crate::session_sync_roost::RoostReadError::Port(port) => port,
+            crate::session_sync_roost::RoostReadError::ReceiveHalted => {
+                PortError::new(PortErrorKind::Forbidden, "e2ee_upgrade_required")
+            }
+        })
 }
 
 /// Removes the burned primary tracking record from `lody_mc_supp_v1` ONLY AFTER the supersession

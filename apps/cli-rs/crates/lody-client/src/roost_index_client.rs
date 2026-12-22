@@ -2008,16 +2008,27 @@ pub(crate) async fn mark_burned_primary(
     normalized.sealed_hash = normalized.sealed_hash.to_ascii_lowercase();
     let key = burn_key(&normalized.logical_turn_id);
     let bytes = encode_json_bytes(&normalized)?;
+    // A delayed seal must never mark a newer rejection of the same queue item as retired.
+    let expected = if normalized.supersession_sealed {
+        normalized.supersession_sealed = false;
+        vec![index_entry(
+            MC_IDX_SUPP_TABLE,
+            &key,
+            Some(&encode_json_bytes(&normalized)?),
+        )]
+    } else {
+        Vec::new()
+    };
     let committed = cas_index(
         roost,
-        Vec::new(),
+        expected,
         vec![index_entry(MC_IDX_SUPP_TABLE, &key, Some(&bytes))],
     )
     .await?;
     if !committed {
         return Err(RoostReadError::Port(PortError::new(
             PortErrorKind::Conflict,
-            "unconditional burned_primary write did not commit",
+            "burned_primary changed during write",
         )));
     }
     Ok(())
@@ -2059,6 +2070,12 @@ pub(crate) async fn take_burned_primary(
             return Ok(None);
         };
         let record = decode_index_json::<BurnedPrimaryRecord>(&bytes, MC_IDX_SUPP_TABLE)?;
+        if !record.supersession_sealed {
+            return Err(RoostReadError::Port(PortError::new(
+                PortErrorKind::Conflict,
+                "cannot remove an unretired burned primary",
+            )));
+        }
         let committed = cas_index(
             roost,
             vec![index_entry(MC_IDX_SUPP_TABLE, &key, Some(&bytes))],

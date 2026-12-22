@@ -1043,6 +1043,17 @@ async fn roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign(
         .count();
     assert_eq!(img_count_2, 2);
 
+    // A stale position from before the reorder must not delete its new occupant.
+    let before_stale_remove = read_doc_root(&doc).await;
+    let stale = mq_res(
+        &rt,
+        &ws,
+        json!({ "sessionId": sid.0, "action": "remove", "itemId": "idx:0" }),
+    )
+    .await;
+    assert_eq!(read_doc_root(&doc).await["mq"], before_stale_remove["mq"]);
+    assert_eq!(stale.state, ManageMessageQueueResultState::Gone);
+
     // 4d. Remove keeps `queuePaused = true` while other paused items remain!
     assert_eq!(
         mq_res(

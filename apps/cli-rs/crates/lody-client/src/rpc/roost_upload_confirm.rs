@@ -20,7 +20,7 @@ use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{DEFAULT_REMOTE_ID, session_roost_id};
 use crate::roost_index_client::{
     UnconfirmedUploadRecord, clear_room_unconfirmed_uploads_matching, load_suppressed_turn_ids,
-    upsert_unconfirmed_upload,
+    roost_supersessions_sealed, upsert_unconfirmed_upload,
 };
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
@@ -655,6 +655,26 @@ async fn confirm_room_upload_bounded_inner(
     }
 
     for attempt in 0..2u8 {
+        // A foreground write shares the outbox with rejected inputs, just like recovery.
+        for room in target_rooms
+            .iter()
+            .filter(|room| room.kind == RoomKind::RoostStream)
+        {
+            if !matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(timeout_ms.max(1)),
+                    roost_supersessions_sealed(&ns.roost(room.id.clone())),
+                )
+                .await,
+                Ok(Ok(true))
+            ) {
+                if is_workspace_receive_halted(runtime, ns, ws) {
+                    let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
+                    return RoostUploadOutcome::Terminal { reason };
+                }
+                return RoostUploadOutcome::OfflineOrTimeout { reason: None };
+            }
+        }
         let allow_e2ee_refresh = encrypted && attempt == 0;
         let sync_res = tokio::time::timeout(
             Duration::from_millis(timeout_ms.max(1)),
