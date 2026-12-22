@@ -8,7 +8,7 @@ use lody_mobile_projection::roost_history::{
     RawRoostTurn, RoostProjectionOptions, reconstruct_roost_entries_with_options,
 };
 use lody_mobile_projection::{
-    BillingEntitlement, ClearableString, CreateSessionRejectReason, FlockRow,
+    BillingEntitlement, ClearableString, CreateSessionRejectReason, CreateSessionResult, FlockRow,
     ManageMessageQueueParams, ManageMessageQueueResultState, MessageReference, QuotaReason,
     RetryPendingInputState, SendTurnParams, append_message_quotes, apply_run_config_options,
     build_queue_task_preview, check_turn_quota_reason, count_billable_turns, doc_fields_from_meta,
@@ -18,23 +18,20 @@ use lody_mobile_projection::{
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_client::loro_repo_types::RoomKey;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use serde_json::{Map, Value, json};
 
 use super::roost_access::{
     count_roost_billable_user_turns, read_session_doc_root_strict, roost_read_sync,
 };
-use super::roost_ops::{
-    ROOST_RECOVERY_PULL_TIMEOUT_MS, map_roost_read_error, pull_room_strict_bounded,
-};
+use super::roost_ops::map_roost_read_error;
 use super::steer::push_map_entry_set_op;
 use super::{
-    S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, load_session_meta_fields_cas,
-    read_session_doc_root, trimmed_str,
+    S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, encode_result,
+    load_session_meta_fields_cas, read_session_doc_root, trimmed_str,
 };
 use crate::e2ee_runtime::SIGN_MEMBER_TURN;
-use crate::rooms::{session_doc, session_doc_id, wire_value_from_json};
+use crate::rooms::{session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 
@@ -533,251 +530,6 @@ pub(super) async fn append_mq_turn_doc_cas(
     ))
 }
 
-/// Conditionally transitions a Loro `history` user turn from `pending_apply` to `processing`
-/// (`read = true`, `inputConfig._lodyDeliveryKind = "steer"`) under CAS after `session/steer`
-/// returns `applied: true` (`INV-6`, aligned with TS `session-send-delivery.ts:756-766` and
-/// `history-actions.ts:140-166`).
-///
-/// Mirrors `onlyPendingApply: true`: no-ops without mutating if any copy already progressed past
-/// `pending`/`seen`/`pending_apply` or the canonical copy is no longer `pending_apply`.
-pub(super) async fn mark_loro_pending_apply_applied_doc_cas(
-    doc: &loro_repo_client::DocHandle,
-    mode: loro_repo_client::ReadMode,
-    turn_id: &str,
-) -> PortResult<(bool, Value)> {
-    for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
-        let history = root_val
-            .get("history")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let copies: Vec<(usize, &Value)> = history
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.get("role").and_then(Value::as_str) == Some("user")
-                    && entry.get("id").and_then(Value::as_str) == Some(turn_id)
-            })
-            .collect();
-        let Some(&(_, canonical)) = copies.last() else {
-            return Ok((false, root_val));
-        };
-        if copies.iter().any(|(_, c)| {
-            !matches!(
-                c.get("status").and_then(Value::as_str),
-                Some("pending" | "seen" | "pending_apply")
-            )
-        }) {
-            return Ok((false, root_val));
-        }
-        if canonical.get("status").and_then(Value::as_str) != Some("pending_apply") {
-            return Ok((false, root_val));
-        }
-        let mut ops = Vec::new();
-        for &(idx, copy) in &copies {
-            if copy.get("status").and_then(Value::as_str) != Some("pending_apply") {
-                continue;
-            }
-            ops.push(json!({
-                "op": "set",
-                "path": ["history", idx, "status"],
-                "value": "processing",
-            }));
-            ops.push(json!({
-                "op": "set",
-                "path": ["history", idx, "read"],
-                "value": true,
-            }));
-            if copy.get("inputConfig").and_then(Value::as_object).is_some() {
-                ops.push(json!({
-                    "op": "set",
-                    "path": ["history", idx, "inputConfig", "_lodyDeliveryKind"],
-                    "value": "steer",
-                }));
-            } else {
-                ops.push(json!({
-                    "op": "set",
-                    "path": ["history", idx, "inputConfig"],
-                    "value": { "_lodyDeliveryKind": "steer" },
-                }));
-            }
-        }
-        if ops.is_empty() {
-            return Ok((false, root_val));
-        }
-        if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
-            let (_, fresh) = read_session_doc_root(doc, mode).await?;
-            return Ok((true, fresh));
-        }
-    }
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "loro mark pending_apply applied conflicted after CAS retries",
-    ))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum LoroPromotePendingApplyOutcome {
-    Promoted,
-    AlreadyPending,
-    AlreadyProgressed(String),
-    DeliveryUnknown,
-    NotFound,
-}
-
-/// Conditionally promotes a Loro `history` user turn from `pending_apply` to `pending`
-/// (`read = false`) under CAS, obeying any remote daemon progression or assistant reply.
-pub(super) async fn promote_loro_pending_apply_doc_cas(
-    doc: &loro_repo_client::DocHandle,
-    mode: loro_repo_client::ReadMode,
-    turn_id: &str,
-) -> PortResult<(LoroPromotePendingApplyOutcome, Value)> {
-    for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
-        let history = root_val
-            .get("history")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let copies: Vec<(usize, &Value)> = history
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.get("role").and_then(Value::as_str) == Some("user")
-                    && entry.get("id").and_then(Value::as_str) == Some(turn_id)
-            })
-            .collect();
-        // Evaluate explicit user-row outcomes (`delivery_unknown`, `canceled`, `cancelled`,
-        // `failed`, `processing`, `handled`) strictly BEFORE assistant replies: the real Rust
-        // daemon finalizes assistant `A1` (`finished: true`) even when `U1` is canceled/failed!
-        if copies
-            .iter()
-            .any(|(_, c)| c.get("status").and_then(Value::as_str) == Some("delivery_unknown"))
-        {
-            return Ok((LoroPromotePendingApplyOutcome::DeliveryUnknown, root_val));
-        }
-        if let Some(progressed) = copies.iter().find_map(|(_, c)| {
-            let st = c.get("status").and_then(Value::as_str).unwrap_or("");
-            (!matches!(st, "pending_apply" | "pending" | "seen")).then(|| st.to_string())
-        }) {
-            return Ok((
-                LoroPromotePendingApplyOutcome::AlreadyProgressed(progressed),
-                root_val,
-            ));
-        }
-        let has_reply = history.iter().any(|entry| {
-            entry.get("role").and_then(Value::as_str) == Some("assistant")
-                && entry.get("userTurnId").and_then(Value::as_str) == Some(turn_id)
-        });
-        if has_reply {
-            return Ok((
-                LoroPromotePendingApplyOutcome::AlreadyProgressed("handled".to_string()),
-                root_val,
-            ));
-        }
-        let Some(&(idx, canonical)) = copies.last() else {
-            return Ok((LoroPromotePendingApplyOutcome::NotFound, root_val));
-        };
-        let cur_status = canonical
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if matches!(cur_status, "pending" | "seen") {
-            return Ok((LoroPromotePendingApplyOutcome::AlreadyPending, root_val));
-        }
-        if cur_status != "pending_apply" {
-            return Ok((
-                LoroPromotePendingApplyOutcome::AlreadyProgressed(cur_status.to_string()),
-                root_val,
-            ));
-        }
-        let ops = vec![
-            json!({
-                "op": "set",
-                "path": ["history", idx, "status"],
-                "value": "pending",
-            }),
-            json!({
-                "op": "set",
-                "path": ["history", idx, "read"],
-                "value": false,
-            }),
-        ];
-        if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
-            let (_, fresh) = read_session_doc_root(doc, mode).await?;
-            return Ok((LoroPromotePendingApplyOutcome::Promoted, fresh));
-        }
-    }
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "loro promote pending_apply conflicted after CAS retries",
-    ))
-}
-
-/// Policy controlling `:meta.latestUserMsgId` updates inside `publish_send_meta_cas_with_policy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LatestUserMsgPolicy {
-    /// Never modify `latestUserMsgId` (e.g., queued sends behind an active turn).
-    Preserve,
-    /// Monotonically advance `latestUserMsgId` without regressing behind a newer active turn.
-    Monotonic,
-    /// Monotonic advancement for freshly promoted Loro guide turns (`history` band 0): advances
-    /// over older/equal-timestamp or paused `mq` items while still preserving strictly newer
-    /// concurrent `history` or `mq` turns.
-    MonotonicGuidePromote,
-    /// Unconditionally point `latestUserMsgId` to `turn_id` (explicit `manageMessageQueue(send)`
-    /// reordering `item_id` to `mq[0]`).
-    ForceActivate,
-}
-
-struct LoroDocTurnInfo {
-    band: u8,
-    idx: usize,
-    paused: bool,
-    timestamp_iso: Option<String>,
-}
-
-/// Inspects `target_id` inside `:s:<sid>` (`history` user rows in band 0, `mq` items in band 1)
-/// so monotonic Loro `:meta.latestUserMsgId` CAS never regresses from a newer turn `u2` back to
-/// an older `u1` (`INV-6`, `REQ-WRITE-20`).
-fn loro_doc_turn_info(doc_root: &Value, target_id: &str) -> Option<LoroDocTurnInfo> {
-    if let Some(history) = doc_root.get("history").and_then(Value::as_array)
-        && let Some((idx, row)) = history.iter().enumerate().rev().find(|(_, entry)| {
-            entry.get("role").and_then(Value::as_str) == Some("user")
-                && entry.get("id").and_then(Value::as_str) == Some(target_id)
-        })
-    {
-        return Some(LoroDocTurnInfo {
-            band: 0,
-            idx,
-            paused: false,
-            timestamp_iso: trimmed_str(row.get("timestamp")),
-        });
-    }
-    if let Some(mq) = doc_root.get("mq").and_then(Value::as_array)
-        && let Some((idx, item)) = mq
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(i, item)| mq_item_matches_id(item, *i, target_id))
-    {
-        let queue_paused = doc_root
-            .get("meta")
-            .and_then(|m| m.get("queuePaused"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        let item_paused = item.get("paused").and_then(Value::as_bool) == Some(true);
-        return Some(LoroDocTurnInfo {
-            band: 1,
-            idx,
-            paused: queue_paused || item_paused,
-            timestamp_iso: trimmed_str(item.get("timestamp")),
-        });
-    }
-    None
-}
-
 pub(super) async fn publish_send_meta_cas(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
@@ -787,180 +539,19 @@ pub(super) async fn publish_send_meta_cas(
     now_ms: u64,
     set_latest_pointer: bool,
 ) -> PortResult<()> {
-    let policy = if set_latest_pointer {
-        LatestUserMsgPolicy::Monotonic
-    } else {
-        LatestUserMsgPolicy::Preserve
-    };
-    publish_send_meta_cas_with_policy(runtime, ws, ns, sid, turn_id, now_ms, policy).await
-}
-
-pub(super) async fn publish_send_meta_cas_with_policy(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-    ns: &loro_repo_client::Namespace,
-    sid: &SessionId,
-    turn_id: &str,
-    now_ms: u64,
-    policy: LatestUserMsgPolicy,
-) -> PortResult<()> {
     let doc_id = session_doc_id(sid);
-    let doc = session_doc(ns, sid);
-    let remote_configured = runtime.namespace_has_remote(ws) || runtime.remote_streams_configured();
-    let encrypted = is_encrypted_workspace(runtime, ws);
-    let mut pulled_doc_once = false;
-    let mut pulled_for_biz: Option<String> = None;
-    let mut pull_failed = false;
-
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         let prev_updated = fields
             .get("messageQueueUpdatedAt")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let next_updated = if prev_updated > 0 {
-            now_ms.max(prev_updated.saturating_add(1))
-        } else {
-            now_ms
-        };
+        let next_updated = prev_updated.max(now_ms);
         let prev_activity = fields
             .get("lastUserActivityAt")
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let next_activity = prev_activity.max(now_ms);
-
-        let should_set_latest = match policy {
-            LatestUserMsgPolicy::Preserve => false,
-            LatestUserMsgPolicy::ForceActivate => true,
-            LatestUserMsgPolicy::Monotonic | LatestUserMsgPolicy::MonotonicGuidePromote => {
-                match trimmed_str(fields.get("latestUserMsgId")) {
-                    None => true,
-                    Some(ref cur) if cur == turn_id => false,
-                    Some(other_biz) => {
-                        let other_settled_in_meta = trimmed_str(fields.get("lastHandledUserMsgId"))
-                            .as_deref()
-                            == Some(other_biz.as_str())
-                            || trimmed_str(fields.get("settledActivationUserMsgId")).as_deref()
-                                == Some(other_biz.as_str())
-                            || trimmed_str(fields.get("lastCanceledTurn")).as_deref()
-                                == Some(other_biz.as_str())
-                            || trimmed_str(fields.get("lastFailedUserMsgId")).as_deref()
-                                == Some(other_biz.as_str())
-                            || super::roost_ops::meta_marks_missing_history(&fields, &other_biz);
-                        if other_settled_in_meta {
-                            true
-                        } else {
-                            let mut doc_root = match read_session_doc_root(
-                                &doc,
-                                loro_repo_client::ReadMode::LocalOnly,
-                            )
-                            .await
-                            {
-                                Ok((_, root)) => root,
-                                Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
-                                Err(err) => return Err(err),
-                            };
-                            let mut unverified_missing = false;
-                            if loro_doc_turn_info(&doc_root, &other_biz).is_none()
-                                && remote_configured
-                            {
-                                if runtime.read_only_offline() {
-                                    unverified_missing = true;
-                                } else if !pulled_doc_once {
-                                    pulled_doc_once = true;
-                                    pulled_for_biz = Some(other_biz.clone());
-                                    match Box::pin(pull_room_strict_bounded(
-                                        runtime,
-                                        ns,
-                                        ws,
-                                        sid,
-                                        RoomKey::doc(doc_id.clone()),
-                                        encrypted,
-                                        ROOST_RECOVERY_PULL_TIMEOUT_MS,
-                                        "loro_meta_cas_pull_timeout",
-                                    ))
-                                    .await
-                                    {
-                                        Ok(()) => {
-                                            doc_root = match read_session_doc_root(
-                                                &doc,
-                                                loro_repo_client::ReadMode::LocalOnly,
-                                            )
-                                            .await
-                                            {
-                                                Ok((_, root)) => root,
-                                                Err(err) if err.kind == PortErrorKind::NotFound => {
-                                                    Value::Null
-                                                }
-                                                Err(err) => return Err(err),
-                                            };
-                                        }
-                                        Err(err) if err.kind == PortErrorKind::Forbidden => {
-                                            return Err(err);
-                                        }
-                                        Err(_) => {
-                                            pull_failed = true;
-                                            unverified_missing = true;
-                                        }
-                                    }
-                                } else if pull_failed
-                                    || pulled_for_biz.as_deref() != Some(other_biz.as_str())
-                                {
-                                    unverified_missing = true;
-                                }
-                            }
-
-                            let doc_history = doc_root
-                                .get("history")
-                                .and_then(Value::as_array)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
-                            match loro_doc_turn_info(&doc_root, &other_biz) {
-                                Some(cur) => {
-                                    if (cur.band == 0
-                                        && super::roost_write::turn_is_terminal_in_history(
-                                            &[doc_history],
-                                            &other_biz,
-                                        ))
-                                        || (cur.band == 1 && cur.paused)
-                                    {
-                                        true
-                                    } else if let Some(new) = loro_doc_turn_info(&doc_root, turn_id)
-                                    {
-                                        if cur.band == new.band {
-                                            new.idx >= cur.idx
-                                        } else if cur.band == 0 && new.band == 1 {
-                                            true
-                                        } else {
-                                            // `cur` is an unpaused `mq` item (band 1) while `new`
-                                            // is in `history` (band 0): compare timestamps; fresh
-                                            // Branch (c2) promotion also advances when `cur` is
-                                            // older-or-equal (or untimestamped).
-                                            match (&new.timestamp_iso, &cur.timestamp_iso) {
-                                                (Some(new_ts), Some(cur_ts)) => {
-                                                    if policy
-                                                        == LatestUserMsgPolicy::MonotonicGuidePromote
-                                                    {
-                                                        new_ts >= cur_ts
-                                                    } else {
-                                                        new_ts > cur_ts
-                                                    }
-                                                }
-                                                _ => policy
-                                                    == LatestUserMsgPolicy::MonotonicGuidePromote,
-                                            }
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                }
-                                None => !unverified_missing && prev_activity <= now_ms,
-                            }
-                        }
-                    }
-                }
-            }
-        };
 
         let mut ops = vec![
             set_doc_meta_field(
@@ -974,7 +565,7 @@ pub(super) async fn publish_send_meta_cas_with_policy(
                 wire_value_from_json(&json!(next_activity))?,
             ),
         ];
-        if should_set_latest {
+        if set_latest_pointer {
             ops.push(set_doc_meta_field(
                 &doc_id,
                 "latestUserMsgId",
@@ -1638,6 +1229,25 @@ pub(super) fn classify_missing_retry_input_from_meta(
         return Some(RetryPendingInputState::Pending);
     }
     None
+}
+
+pub(super) fn create_rejected(
+    method: &str,
+    reason: Option<CreateSessionRejectReason>,
+) -> PortResult<Value> {
+    encode_result(method, CreateSessionResult::Rejected { reason })
+}
+
+pub(super) fn map_pre_meta_create_err(
+    method: &str,
+    err: &PortError,
+    transient_reason: CreateSessionRejectReason,
+) -> PortResult<Value> {
+    let transient = matches!(
+        err.kind,
+        PortErrorKind::Unavailable | PortErrorKind::Timeout
+    );
+    create_rejected(method, transient.then_some(transient_reason))
 }
 
 #[cfg(test)]

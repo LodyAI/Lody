@@ -1,21 +1,15 @@
-//! `sendTurn(guide=true)` state machine aligned 1:1 with TS `session-send-delivery.ts:737-798`,
+//! Roost `sendTurn(guide=true)` state machine aligned 1:1 with TS `session-send-delivery.ts:737-798`,
 //! shipped iOS JS `lody-ios/session.ts:4839-4910`, and Rust Daemon `roost_steer.rs:194-431`
-//! (`REQ-WRITE-01`, `REQ-WRITE-02`, `REQ-WRITE-03`, `INV-6`).
+//! (`REQ-WRITE-01`, `REQ-WRITE-02`, `REQ-WRITE-03`).
 //!
-//! Roost steer state transitions are strictly daemon-owned (the client never writes Roost `state:`
-//! patches to auto-promote `pending_apply`); Loro (`!is_roost`) retains lightweight client fallback
-//! promotion when a steer RPC provably did not execute and the daemon did not claim recovery.
-
-use std::collections::BTreeMap;
-use std::sync::Arc;
+//! Roost steer state transitions are strictly daemon-owned: the client seals `status: "pending_apply"`
+//! once and never writes Roost `state:` patches to auto-promote it.
 
 use lody_mobile_projection::SendTurnResult;
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::loro_repo_types::RoomKey;
-use loro_repo_client::{DocHandle, Namespace, ReadMode};
+use loro_repo_client::ReadMode;
 use serde_json::{Value, json};
 
-use super::roost_ops::{ROOST_RECOVERY_PULL_TIMEOUT_MS, pull_room_strict_bounded};
 use super::roost_upload_confirm::{
     RoostPendingUploadTracker, RoostUploadOutcome, confirm_room_upload_bounded,
 };
@@ -25,76 +19,13 @@ use super::roost_write::{
     load_roost_writer_identity, normalize_roost_input_config, persist_roost_control_receipt,
     roost_binding_key_b64, session_roost_and_doc_rooms,
 };
+use super::send_replay::mark_steer_unknown;
 pub(super) use super::send_replay::{
-    ExistingSendTurnDecision, inspect_existing_turn_for_send_turn,
+    ExistingSendTurnDecision, inspect_existing_roost_turn_for_send_turn,
 };
-use super::send_replay::{
-    MetaReplayStage, classify_meta_for_send_replay_stage, mark_steer_unknown,
-};
-use super::steer::{SteerUserRowInput, append_steer_turn_doc_cas, build_steer_user_row};
-use super::turns_helpers::{
-    LatestUserMsgPolicy, LoroPromotePendingApplyOutcome, mark_loro_pending_apply_applied_doc_cas,
-    promote_loro_pending_apply_doc_cas, publish_send_meta_cas_with_policy,
-};
-use super::{
-    best_effort_feature_rpc, load_session_meta_fields_cas, read_session_doc_root, trimmed_str,
-};
-use crate::catalog_sync::WorkspaceCatalogCoordinator;
-use crate::rooms::session_doc_id;
+use super::{best_effort_feature_rpc, trimmed_str};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
-
-/// Parameters for Loro-backed `sendTurn(guide=true)` orchestration (`INV-6`).
-pub(super) struct LoroGuideTurnContext<'a> {
-    pub runtime: &'a LodyClientRuntime,
-    pub ws: &'a WorkspaceId,
-    pub ns: &'a Namespace,
-    pub sid: &'a SessionId,
-    pub doc: &'a DocHandle,
-    pub catalog_coord: &'a Arc<WorkspaceCatalogCoordinator>,
-    pub session_coord: &'a Arc<WorkspaceSessionCoordinator>,
-    pub meta_fields: &'a BTreeMap<String, Value>,
-    pub target_machine_id: &'a str,
-    pub turn_id: String,
-    pub user_id: &'a str,
-    pub now_ms: u64,
-    pub iso: &'a str,
-    pub composed_text: &'a str,
-    pub input_config: &'a Value,
-    pub e2ee_intent: Option<&'a str>,
-    pub encrypted: bool,
-}
-
-/// Returns `true` only when `err` proves the `session/steer` request was never appended to the
-/// machine request stream (`REQ-WRITE-03` Loro branch `c1`).
-pub(crate) fn is_provably_pre_send_steer_rpc_error(err: &PortError) -> bool {
-    if err.kind == PortErrorKind::Forbidden {
-        return false;
-    }
-    if err.kind == PortErrorKind::CapabilityUnavailable {
-        return true;
-    }
-    matches!(
-        err.message.as_str(),
-        "rpc_pre_send_timeout"
-            | "machine_unavailable"
-            | "machine_offline"
-            | "e2ee_peer_missing"
-            | "rpc_unavailable"
-            | "remote_machine_rpc"
-    )
-}
-
-/// Returns `true` for non-`recoveryOwned` Loro steer dispositions that provably did NOT execute.
-/// Matches shipped TS `session-send-delivery.ts:531-533` and iOS JS `session.ts:4847-4855`:
-/// explicitly excludes `stale-turn` (ambiguous after late provider acceptance or Stop `preserve`),
-/// `busy`, `delivery-unknown`, and terminal refusals.
-pub(crate) fn is_promotable_steer_disposition(disposition: Option<&str>) -> bool {
-    matches!(
-        disposition,
-        Some("no-active-turn" | "unsupported" | "promotion-failed")
-    )
-}
 
 /// Returns `true` when a steer RPC rejection carries an explicit terminal refusal code.
 pub(crate) fn is_terminal_steer_rejection(disposition: Option<&str>) -> bool {
@@ -145,12 +76,10 @@ pub(crate) fn apply_daemon_recovery_steer_receipt(
     }
 }
 
-/// Unified post-RPC/upload decision for both Roost and Loro `sendTurn(guide=true)` (`REQ-WRITE-03`).
+/// Post-RPC/upload decision for Roost `sendTurn(guide=true)` (`REQ-WRITE-03`).
 enum GuideRpcDecision {
     /// Live steer succeeded (`applied == true` or legacy `accepted == true`).
     Applied,
-    /// Loro-only (`!is_roost`) provably unexecuted steer with confirmed upload -> promote locally.
-    PromoteLoro { orig_disposition: Option<String> },
     /// Final `SendTurnResult` already classified (receipt & `uncertain_input` already updated).
     Resolved(SendTurnResult),
 }
@@ -160,7 +89,6 @@ fn classify_guide_steer_outcome(
     sid: &SessionId,
     turn_id: &str,
     target_assistant_id: &str,
-    allow_client_promote: bool,
     rpc_res: Result<Value, PortError>,
     upload: &RoostUploadOutcome,
 ) -> GuideRpcDecision {
@@ -183,7 +111,7 @@ fn classify_guide_steer_outcome(
             let disposition =
                 trimmed_str(reply.get("disposition")).or_else(|| trimmed_str(reply.get("error")));
 
-            // Branch (b): Execution daemon owns recovery (Roost & Loro).
+            // Branch (b): Execution daemon owns recovery.
             if recovery_owned {
                 if let Some(reason) = upload.failure_reason(Some("roost_upload_unconfirmed")) {
                     return fail_unknown(reason);
@@ -228,20 +156,7 @@ fn classify_guide_steer_outcome(
                 return fail_unknown(upload.failure_reason(None).flatten());
             }
 
-            // Branch (c1): Loro-only provably unexecuted non-`recoveryOwned` steer -> promote.
-            if allow_client_promote
-                && !is_terminal_steer_rejection(disposition.as_deref())
-                && is_promotable_steer_disposition(disposition.as_deref())
-            {
-                if let Some(reason) = upload.failure_reason(Some("roost_upload_unconfirmed")) {
-                    return fail_unknown(reason);
-                }
-                return GuideRpcDecision::PromoteLoro {
-                    orig_disposition: disposition,
-                };
-            }
-
-            // Branch (c2): Roost non-`recoveryOwned`, ambiguous (`delivery-unknown` / `busy`), or
+            // Branch (c): Roost non-`recoveryOwned`, ambiguous (`delivery-unknown` / `busy`), or
             // terminal rejection -> leave `pending_apply` intact; `OutboxDispatcher` reconciles.
             if is_terminal_steer_rejection(disposition.as_deref()) {
                 session_coord.clear_steer_receipt(sid, turn_id);
@@ -259,14 +174,6 @@ fn classify_guide_steer_outcome(
                 RoostUploadOutcome::Terminal { .. } | RoostUploadOutcome::WriteBlocked { .. }
             ) {
                 return fail_unknown(upload.failure_reason(None).flatten());
-            }
-            if allow_client_promote && is_provably_pre_send_steer_rpc_error(&rpc_err) {
-                if let Some(reason) = upload.failure_reason(Some("roost_upload_unconfirmed")) {
-                    return fail_unknown(reason);
-                }
-                return GuideRpcDecision::PromoteLoro {
-                    orig_disposition: Some(rpc_err.message),
-                };
             }
             let reason = if rpc_err.kind == PortErrorKind::Forbidden {
                 rpc_err.message
@@ -494,101 +401,13 @@ pub(crate) async fn send_roost_guide_turn(
         ctx.sid,
         &ctx.turn_id,
         target_assistant_id,
-        false,
         rpc_res,
         &upload,
     ) {
         GuideRpcDecision::Applied => {
-            ctx.session_coord.set_steer_receipt(
-                ctx.sid,
-                ctx.turn_id.clone(),
-                target_assistant_id.to_string(),
-                "accepted",
-            );
             ctx.session_coord
                 .mark_rpc_delivered(ctx.sid, ctx.turn_id.clone());
             if upload == RoostUploadOutcome::Confirmed {
-                ctx.session_coord
-                    .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-            } else {
-                ctx.session_coord
-                    .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
-            }
-            SendTurnResult::Accepted {
-                id: ctx.turn_id,
-                rpc_accepted: Some(true),
-            }
-        }
-        GuideRpcDecision::PromoteLoro { .. } => {
-            // Unreachable because `allow_client_promote == false` for Roost.
-            mark_steer_unknown(
-                ctx.session_coord,
-                ctx.sid,
-                &ctx.turn_id,
-                target_assistant_id,
-            );
-            SendTurnResult::Unknown {
-                id: ctx.turn_id,
-                reason: Some("steer_outcome_unknown".to_string()),
-            }
-        }
-        GuideRpcDecision::Resolved(res) => res,
-    };
-
-    drop(
-        ctx.session_coord
-            .refresh_session(ctx.sid, false, true)
-            .await,
-    );
-    Ok(result)
-}
-
-/// Executes a Loro-backed `sendTurn(guide=true)` turn (`REQ-WRITE-03`, `INV-6`).
-pub(super) async fn send_loro_guide_turn(
-    ctx: LoroGuideTurnContext<'_>,
-    target_assistant_id: &str,
-) -> PortResult<SendTurnResult> {
-    let user_row = build_steer_user_row(SteerUserRowInput {
-        turn_id: &ctx.turn_id,
-        user_id: ctx.user_id,
-        timestamp: ctx.iso,
-        input_config: ctx.input_config,
-        fallback_prompt: ctx.composed_text,
-        author: None,
-        user_name: None,
-        e2ee_intent: ctx.e2ee_intent,
-        derived_from: None,
-        meta_fields: ctx.meta_fields,
-    });
-    let pre_write = append_steer_turn_doc_cas(
-        ctx.doc,
-        ReadMode::LocalOnly,
-        &ctx.turn_id,
-        target_assistant_id,
-        ctx.user_id,
-        &user_row,
-    )
-    .await?;
-
-    if !pre_write.inserted_history {
-        let existing_status = pre_write
-            .doc_val
-            .get("history")
-            .and_then(Value::as_array)
-            .and_then(|hist| {
-                hist.iter().rev().find(|row| {
-                    row.get("role").and_then(Value::as_str) == Some("user")
-                        && row.get("id").and_then(Value::as_str) == Some(ctx.turn_id.as_str())
-                })
-            })
-            .and_then(|row| row.get("status"))
-            .and_then(Value::as_str)
-            .unwrap_or("pending_apply")
-            .to_string();
-        ctx.session_coord
-            .set_doc_value_and_flush(ctx.sid, pre_write.doc_val);
-        return Ok(match existing_status.as_str() {
-            "processing" | "handled" => {
                 ctx.session_coord.set_steer_receipt(
                     ctx.sid,
                     ctx.turn_id.clone(),
@@ -599,19 +418,12 @@ pub(super) async fn send_loro_guide_turn(
                     .clear_uncertain_input(ctx.sid, &ctx.turn_id);
                 SendTurnResult::Accepted {
                     id: ctx.turn_id,
-                    rpc_accepted: Some(false),
+                    rpc_accepted: Some(true),
                 }
-            }
-            "canceled" | "cancelled" | "failed" => {
-                ctx.session_coord.clear_steer_receipt(ctx.sid, &ctx.turn_id);
-                ctx.session_coord
-                    .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-                SendTurnResult::Unknown {
-                    id: ctx.turn_id,
-                    reason: Some(existing_status),
-                }
-            }
-            _ => {
+            } else {
+                // Upload is still unconfirmed (`supp:<T_phys>` remains in `lody_mc_supp_v1`).
+                // Return `Unknown` so `OutboxDispatcher.swift` reconciles via `retryPendingInput`,
+                // draining upload and clearing suppression so the applied guide turn stays visible.
                 mark_steer_unknown(
                     ctx.session_coord,
                     ctx.sid,
@@ -622,428 +434,19 @@ pub(super) async fn send_loro_guide_turn(
                     .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
                 SendTurnResult::Unknown {
                     id: ctx.turn_id,
-                    reason: Some("steer_outcome_unknown".to_string()),
-                }
-            }
-        });
-    }
-
-    ctx.session_coord.set_steer_receipt(
-        ctx.sid,
-        ctx.turn_id.clone(),
-        target_assistant_id.to_string(),
-        "confirming",
-    );
-    ctx.session_coord
-        .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
-    ctx.session_coord
-        .set_doc_value_and_flush(ctx.sid, pre_write.doc_val);
-
-    let remote_configured = ctx.session_coord.is_remote_configured();
-    let doc_room = RoomKey::doc(session_doc_id(ctx.sid));
-    let (rpc_res, upload) = tokio::join!(
-        send_steer_rpc(
-            ctx.runtime,
-            ctx.ws,
-            ctx.sid,
-            ctx.target_machine_id,
-            target_assistant_id,
-            &ctx.turn_id,
-            ctx.user_id,
-            ctx.iso,
-            ctx.input_config,
-        ),
-        confirm_room_upload_bounded(
-            ctx.runtime,
-            ctx.ns,
-            ctx.ws,
-            ctx.sid,
-            std::slice::from_ref(&doc_room),
-            remote_configured,
-            ROOST_UPLOAD_ACK_TIMEOUT_MS,
-        ),
-    );
-
-    let result = match classify_guide_steer_outcome(
-        ctx.session_coord,
-        ctx.sid,
-        &ctx.turn_id,
-        target_assistant_id,
-        true,
-        rpc_res,
-        &upload,
-    ) {
-        GuideRpcDecision::Applied => {
-            ctx.session_coord.set_steer_receipt(
-                ctx.sid,
-                ctx.turn_id.clone(),
-                target_assistant_id.to_string(),
-                "accepted",
-            );
-            ctx.session_coord
-                .mark_rpc_delivered(ctx.sid, ctx.turn_id.clone());
-            // Mirror TS `session-send-delivery.ts:756-766`: on Loro (`!is_roost`), real Rust
-            // daemon does not mutate `:s:<sid>.history` on applied steers, so transition locally.
-            let mut transitioned_ok = true;
-            let mut doc_needs_upload = upload != RoostUploadOutcome::Confirmed;
-            match mark_loro_pending_apply_applied_doc_cas(
-                ctx.doc,
-                ReadMode::LocalOnly,
-                &ctx.turn_id,
-            )
-            .await
-            {
-                Ok((mutated, updated_doc)) => {
-                    ctx.session_coord
-                        .set_doc_value_and_flush(ctx.sid, updated_doc);
-                    if mutated {
-                        doc_needs_upload = true;
-                    }
-                }
-                Err(_) => {
-                    transitioned_ok = false;
-                    doc_needs_upload = true;
-                }
-            }
-            let final_upload = if doc_needs_upload {
-                confirm_room_upload_bounded(
-                    ctx.runtime,
-                    ctx.ns,
-                    ctx.ws,
-                    ctx.sid,
-                    std::slice::from_ref(&doc_room),
-                    remote_configured,
-                    ROOST_UPLOAD_ACK_TIMEOUT_MS,
-                )
-                .await
-            } else {
-                upload
-            };
-            if transitioned_ok && final_upload == RoostUploadOutcome::Confirmed {
-                ctx.session_coord
-                    .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-            } else {
-                ctx.session_coord
-                    .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
-            }
-            SendTurnResult::Accepted {
-                id: ctx.turn_id,
-                rpc_accepted: Some(true),
-            }
-        }
-        GuideRpcDecision::PromoteLoro { orig_disposition } => {
-            match promote_loro_guide_to_follow_up(
-                &ctx,
-                target_assistant_id,
-                remote_configured,
-                orig_disposition,
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    mark_steer_unknown(
-                        ctx.session_coord,
-                        ctx.sid,
-                        &ctx.turn_id,
-                        target_assistant_id,
-                    );
-                    SendTurnResult::Unknown {
-                        id: ctx.turn_id,
-                        reason: Some(err.message),
-                    }
+                    reason: upload
+                        .failure_reason(Some("roost_upload_unconfirmed"))
+                        .flatten(),
                 }
             }
         }
         GuideRpcDecision::Resolved(res) => res,
     };
 
-    drop(ctx.catalog_coord.flush_after_mutation().await);
     drop(
         ctx.session_coord
             .refresh_session(ctx.sid, false, true)
             .await,
     );
     Ok(result)
-}
-
-async fn promote_loro_guide_to_follow_up(
-    ctx: &LoroGuideTurnContext<'_>,
-    target_assistant_id: &str,
-    remote_configured: bool,
-    orig_disposition: Option<String>,
-) -> PortResult<SendTurnResult> {
-    let doc_room = RoomKey::doc(session_doc_id(ctx.sid));
-    if remote_configured {
-        for room in [doc_room.clone(), RoomKey::meta()] {
-            if let Err(err) = pull_room_strict_bounded(
-                ctx.runtime,
-                ctx.ns,
-                ctx.ws,
-                ctx.sid,
-                room,
-                ctx.encrypted,
-                ROOST_RECOVERY_PULL_TIMEOUT_MS,
-                "loro_steer_promote_pull_timeout",
-            )
-            .await
-            {
-                mark_steer_unknown(
-                    ctx.session_coord,
-                    ctx.sid,
-                    &ctx.turn_id,
-                    target_assistant_id,
-                );
-                return Ok(SendTurnResult::Unknown {
-                    id: ctx.turn_id.clone(),
-                    reason: Some(err.message),
-                });
-            }
-        }
-    }
-    let fresh_meta = match load_session_meta_fields_cas(ctx.runtime, ctx.ws, ctx.sid).await {
-        Ok((_, fields)) => fields,
-        Err(err) if err.kind == PortErrorKind::NotFound => {
-            ctx.session_coord.clear_steer_receipt(ctx.sid, &ctx.turn_id);
-            ctx.session_coord
-                .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-            return Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id.clone(),
-                reason: Some("session_not_found".to_string()),
-            });
-        }
-        Err(err) => {
-            mark_steer_unknown(
-                ctx.session_coord,
-                ctx.sid,
-                &ctx.turn_id,
-                target_assistant_id,
-            );
-            return Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id.clone(),
-                reason: Some(err.message),
-            });
-        }
-    };
-    if let Some(early) = classify_meta_for_send_replay_stage(
-        &fresh_meta,
-        ctx.session_coord,
-        ctx.sid,
-        &ctx.turn_id,
-        Some(target_assistant_id),
-        orig_disposition.as_ref(),
-        MetaReplayStage::HardTerminalOrUnknownOnly,
-    ) {
-        return Ok(early);
-    }
-
-    let (_, pre_doc_root) = read_session_doc_root(ctx.doc, ReadMode::LocalOnly).await?;
-    let pre_history = pre_doc_root
-        .get("history")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if let Some(user_row) = pre_history.iter().rev().find(|entry| {
-        entry.get("role").and_then(Value::as_str) == Some("user")
-            && entry.get("id").and_then(Value::as_str) == Some(ctx.turn_id.as_str())
-    }) {
-        match user_row.get("status").and_then(Value::as_str).unwrap_or("") {
-            st @ ("canceled" | "cancelled" | "failed") => {
-                ctx.session_coord.clear_steer_receipt(ctx.sid, &ctx.turn_id);
-                ctx.session_coord
-                    .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-                return Ok(SendTurnResult::Unknown {
-                    id: ctx.turn_id.clone(),
-                    reason: Some(st.to_string()),
-                });
-            }
-            "delivery_unknown" => {
-                mark_steer_unknown(
-                    ctx.session_coord,
-                    ctx.sid,
-                    &ctx.turn_id,
-                    target_assistant_id,
-                );
-                return Ok(SendTurnResult::Unknown {
-                    id: ctx.turn_id.clone(),
-                    reason: Some("steer_outcome_unknown".to_string()),
-                });
-            }
-            "processing" | "handled" => {
-                ctx.session_coord.set_steer_receipt(
-                    ctx.sid,
-                    ctx.turn_id.clone(),
-                    target_assistant_id.to_string(),
-                    "accepted",
-                );
-                ctx.session_coord
-                    .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-                return Ok(SendTurnResult::Accepted {
-                    id: ctx.turn_id.clone(),
-                    rpc_accepted: Some(false),
-                });
-            }
-            st @ ("pending_apply" | "pending" | "seen") => {
-                if let Some(early) = classify_meta_for_send_replay_stage(
-                    &fresh_meta,
-                    ctx.session_coord,
-                    ctx.sid,
-                    &ctx.turn_id,
-                    Some(target_assistant_id),
-                    orig_disposition.as_ref(),
-                    MetaReplayStage::Settled {
-                        include_pending: st == "pending_apply",
-                    },
-                ) {
-                    return Ok(early);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let (promote_outcome, fresh_doc) =
-        promote_loro_pending_apply_doc_cas(ctx.doc, ReadMode::LocalOnly, &ctx.turn_id).await?;
-    ctx.session_coord
-        .set_doc_value_and_flush(ctx.sid, fresh_doc);
-    match promote_outcome {
-        LoroPromotePendingApplyOutcome::AlreadyProgressed(st) => {
-            if matches!(st.as_str(), "processing" | "handled") {
-                ctx.session_coord.set_steer_receipt(
-                    ctx.sid,
-                    ctx.turn_id.clone(),
-                    target_assistant_id.to_string(),
-                    "accepted",
-                );
-                ctx.session_coord
-                    .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-                return Ok(SendTurnResult::Accepted {
-                    id: ctx.turn_id.clone(),
-                    rpc_accepted: Some(false),
-                });
-            }
-            ctx.session_coord.clear_steer_receipt(ctx.sid, &ctx.turn_id);
-            ctx.session_coord
-                .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-            return Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id.clone(),
-                reason: Some(st),
-            });
-        }
-        LoroPromotePendingApplyOutcome::DeliveryUnknown
-        | LoroPromotePendingApplyOutcome::NotFound => {
-            mark_steer_unknown(
-                ctx.session_coord,
-                ctx.sid,
-                &ctx.turn_id,
-                target_assistant_id,
-            );
-            return Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id.clone(),
-                reason: Some("steer_outcome_unknown".to_string()),
-            });
-        }
-        LoroPromotePendingApplyOutcome::Promoted => {
-            let doc_upload = confirm_room_upload_bounded(
-                ctx.runtime,
-                ctx.ns,
-                ctx.ws,
-                ctx.sid,
-                std::slice::from_ref(&doc_room),
-                remote_configured,
-                ROOST_UPLOAD_ACK_TIMEOUT_MS,
-            )
-            .await;
-            if let Some(reason) = doc_upload.failure_reason(Some("roost_upload_unconfirmed")) {
-                mark_steer_unknown(
-                    ctx.session_coord,
-                    ctx.sid,
-                    &ctx.turn_id,
-                    target_assistant_id,
-                );
-                return Ok(SendTurnResult::Unknown {
-                    id: ctx.turn_id.clone(),
-                    reason,
-                });
-            }
-        }
-        LoroPromotePendingApplyOutcome::AlreadyPending => {}
-    }
-
-    Box::pin(publish_send_meta_cas_with_policy(
-        ctx.runtime,
-        ctx.ws,
-        ctx.ns,
-        ctx.sid,
-        &ctx.turn_id,
-        ctx.now_ms,
-        LatestUserMsgPolicy::MonotonicGuidePromote,
-    ))
-    .await?;
-    let meta_upload = confirm_room_upload_bounded(
-        ctx.runtime,
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &[RoomKey::meta()],
-        remote_configured,
-        ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    )
-    .await;
-    if let Some(reason) = meta_upload.failure_reason(Some("roost_upload_unconfirmed")) {
-        mark_steer_unknown(
-            ctx.session_coord,
-            ctx.sid,
-            &ctx.turn_id,
-            target_assistant_id,
-        );
-        drop(ctx.catalog_coord.flush_after_mutation().await);
-        return Ok(SendTurnResult::Unknown {
-            id: ctx.turn_id.clone(),
-            reason,
-        });
-    }
-
-    let mut dispatch_accepted = false;
-    if !ctx.target_machine_id.is_empty()
-        && let Ok(reply) = best_effort_feature_rpc(
-            ctx.runtime,
-            ctx.ws,
-            ctx.target_machine_id,
-            "session/dispatch-turn",
-            json!({
-                "sessionId": ctx.sid.0,
-                "userTurnId": ctx.turn_id,
-                "userId": ctx.user_id,
-                "timestamp": ctx.iso,
-                "inputConfig": ctx.input_config,
-            }),
-        )
-        .await
-        && reply.get("accepted").and_then(Value::as_bool) == Some(true)
-    {
-        dispatch_accepted = true;
-        ctx.session_coord
-            .mark_rpc_delivered(ctx.sid, ctx.turn_id.clone());
-    }
-    ctx.session_coord.set_steer_receipt(
-        ctx.sid,
-        ctx.turn_id.clone(),
-        target_assistant_id.to_string(),
-        "waiting",
-    );
-    ctx.session_coord
-        .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-    if dispatch_accepted {
-        Ok(SendTurnResult::Accepted {
-            id: ctx.turn_id.clone(),
-            rpc_accepted: Some(true),
-        })
-    } else {
-        Ok(SendTurnResult::Uploaded {
-            id: ctx.turn_id.clone(),
-            reason: orig_disposition,
-            awaiting_guide: Some(false),
-        })
-    }
 }

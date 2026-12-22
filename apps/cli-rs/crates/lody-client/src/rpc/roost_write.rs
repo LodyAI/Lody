@@ -1458,7 +1458,7 @@ pub(crate) async fn send_roost_direct_turn(
     }
     ctx.session_coord
         .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-    let mut rpc_accepted = None;
+    let mut rpc_accepted = Some(false);
     if !ctx.target_machine_id.is_empty()
         && let Ok(reply) = best_effort_feature_rpc(
             ctx.runtime,
@@ -1631,7 +1631,7 @@ pub(crate) async fn replay_existing_roost_direct_turn(
     ctx.session_coord.clear_steer_receipt(ctx.sid, &ctx.turn_id);
     ctx.session_coord
         .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-    let mut rpc_accepted = None;
+    let mut rpc_accepted = Some(false);
     if !ctx.target_machine_id.is_empty()
         && let Ok(reply) = best_effort_feature_rpc(
             ctx.runtime,
@@ -1942,7 +1942,7 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
             .await?;
 
     session_coord.mark_uncertain_input(sid, turn_id.to_string());
-    let upload_tracker = RoostPendingUploadTracker::begin(
+    let Ok(upload_tracker) = RoostPendingUploadTracker::begin(
         runtime,
         ns,
         ws,
@@ -1954,7 +1954,10 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
         now_ms,
         remote_configured,
     )
-    .await?;
+    .await
+    else {
+        return Ok(RoostInitialTurnWriteOutcome::Unconfirmed);
+    };
     if let Err(err) =
         persist_roost_control_receipt(doc, ReadMode::LocalOnly, turn_id, user_id, None).await
     {
@@ -1976,7 +1979,9 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
         ROOST_UPLOAD_ACK_TIMEOUT_MS,
     )
     .await;
-    upload_tracker.finish(runtime, ws, &upload).await?;
+    if upload_tracker.finish(runtime, ws, &upload).await.is_err() {
+        return Ok(RoostInitialTurnWriteOutcome::Unconfirmed);
+    }
 
     match upload {
         RoostUploadOutcome::Confirmed => {

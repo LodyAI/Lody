@@ -4,6 +4,7 @@ use std::sync::Arc;
 use lody_mobile_projection::{ControlTurnParams, ControlTurnResult, mq_item_matches_id};
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::RoomKey;
+use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::{DocHandle, Namespace, ReadMode};
 use serde_json::{Map, Value, json};
 
@@ -16,16 +17,17 @@ use super::roost_write::{
     resolve_roost_e2ee_intent, roost_binding_key_b64, session_roost_and_doc_rooms,
 };
 use super::{
-    S3_S4_CAS_RETRIES, apply_doc_patch_cas, best_effort_feature_rpc, now_epoch_ms, now_iso,
-    read_session_doc_root, require_user_id, trimmed_str,
+    S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
+    load_session_meta_fields_cas, now_epoch_ms, now_iso, read_session_doc_root, require_user_id,
+    trimmed_str,
 };
-use crate::rooms::session_doc_id;
+use crate::rooms::{session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 
 pub(super) struct SteerDocPreWrite {
     pub doc_val: Value,
-    pub inserted_history: bool,
+    inserted_history: bool,
     inserted_steer_link: bool,
     inserted_receipt: bool,
 }
@@ -260,6 +262,46 @@ pub(super) fn push_map_entry_set_op(
             "value": { (entry_key): entry_val },
         }));
     }
+}
+
+pub(super) async fn upsert_steer_turn_status_meta_cas(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    ns: &Namespace,
+    sid: &SessionId,
+    turn_id: &str,
+    status: &str,
+    now_ms: u64,
+) -> PortResult<()> {
+    let doc_id = session_doc_id(sid);
+    for _attempt in 0..S3_S4_CAS_RETRIES {
+        let (room_tx_id, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
+        let mut statuses = fields
+            .get("steerTurnStatuses")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        statuses.insert(turn_id.to_string(), Value::String(status.to_string()));
+        let ops = vec![
+            set_doc_meta_field(
+                &doc_id,
+                "steerTurnStatuses",
+                wire_value_from_json(&Value::Object(statuses))?,
+            ),
+            set_doc_meta_field(
+                &doc_id,
+                "lastUserActivityAt",
+                wire_value_from_json(&json!(now_ms))?,
+            ),
+        ];
+        if (batch_session_meta_cas(ns, room_tx_id, ops).await?).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "steerTurnStatuses meta update conflicted",
+    ))
 }
 
 fn interrupt_target<'a>(

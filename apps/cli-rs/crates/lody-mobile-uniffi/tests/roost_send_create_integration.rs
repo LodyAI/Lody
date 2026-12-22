@@ -223,14 +223,10 @@ struct RecordedRpc {
     params: Value,
 }
 
-type AsyncSteerHook =
-    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
-
 struct ScriptedRpcPort {
     calls: Mutex<Vec<RecordedRpc>>,
     dispatch_accepted: Mutex<bool>,
     steer_reply: Mutex<PortResult<Value>>,
-    on_steer_hook: Mutex<Option<AsyncSteerHook>>,
 }
 
 impl ScriptedRpcPort {
@@ -239,16 +235,11 @@ impl ScriptedRpcPort {
             calls: Mutex::new(Vec::new()),
             dispatch_accepted: Mutex::new(true),
             steer_reply: Mutex::new(Ok(json!({ "applied": true, "disposition": "applied" }))),
-            on_steer_hook: Mutex::new(None),
         }
     }
 
     fn set_steer_reply(&self, reply: PortResult<Value>) {
         *self.steer_reply.lock().expect("lock") = reply;
-    }
-
-    fn set_on_steer_hook(&self, hook: Option<AsyncSteerHook>) {
-        *self.on_steer_hook.lock().expect("lock") = hook;
     }
 
     fn take_calls(&self) -> Vec<RecordedRpc> {
@@ -276,13 +267,7 @@ impl RemoteMachineRpcPort for ScriptedRpcPort {
                 let accepted = *self.dispatch_accepted.lock().expect("lock");
                 json!({ "ok": true, "accepted": accepted })
             }
-            "session/steer" => {
-                let hook = self.on_steer_hook.lock().expect("lock").take();
-                if let Some(hook) = hook {
-                    hook().await;
-                }
-                self.steer_reply.lock().expect("lock").clone()?
-            }
+            "session/steer" => self.steer_reply.lock().expect("lock").clone()?,
             _ => json!({ "ok": true }),
         };
         Ok(RemoteFeatureRpcReply {
@@ -831,8 +816,8 @@ async fn cold_guide_hydration_and_canceled_target_symmetry() {
     seed_session_meta(&ns, &sid_l, "m-1", "loro").await;
     sync_rooms_ok(&ns, vec![RoomKey::meta()]).await;
 
-    // 1a. Cold `:meta` 503 with `guide=true` -> `NotSent("session_not_ready")` on Roost & Loro.
-    for (sid, label) in [(&sid_r, "roost"), (&sid_l, "loro")] {
+    // 1a. Cold `:meta` 503 with `guide=true` -> `NotSent("session_not_ready")` on Roost.
+    for (sid, label) in [(&sid_r, "roost")] {
         cloud
             .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
             .await;
@@ -1149,7 +1134,7 @@ async fn cold_guide_hydration_and_canceled_target_symmetry() {
 // ============================================================================
 
 #[tokio::test]
-async fn guide_steer_contract_aligned_with_ts_and_daemon_roost_and_loro() {
+async fn guide_steer_contract_aligned_with_ts_and_daemon_roost() {
     let dir = make_temp_dir("guide-contract");
     let cloud = SimStreamsCloud::new();
     let rpc = Arc::new(ScriptedRpcPort::new());
@@ -1169,9 +1154,7 @@ async fn guide_steer_contract_aligned_with_ts_and_daemon_roost_and_loro() {
     seed_machine(&ns, &ws, "m-1", json!({ "sessionHistory": 5 }), "cfg-1").await;
 
     let sid_r = SessionId("22222222-2222-4222-8222-222222222201".to_string());
-    let sid_l = SessionId("22222222-2222-4222-8222-222222222202".to_string());
     seed_session_meta(&ns, &sid_r, "m-1", "roost").await;
-    seed_session_meta(&ns, &sid_l, "m-1", "loro").await;
 
     let roost = ns.roost(session_roost_id(&ws, &sid_r));
     let _ = seal_roost_turn(
@@ -1191,44 +1174,20 @@ async fn guide_steer_contract_aligned_with_ts_and_daemon_roost_and_loro() {
         Vec::new(),
     )
     .await;
-    let doc_l = session_doc(&ns, &sid_l);
-    patch_doc(
-        &doc_l,
-        vec![json!({
-            "op": "set",
-            "path": ["history"],
-            "value": [{
-                "id": "a-live-l",
-                "role": "assistant",
-                "userTurnId": "u-0",
-                "status": "streaming",
-                "finished": false,
-                "items": [{ "type": "text", "text": "working" }],
-            }]
-        })],
-    )
-    .await;
     let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &sid_r));
     let doc_room_r = RoomKey::doc(session_doc_id(&sid_r));
-    let doc_room_l = RoomKey::doc(session_doc_id(&sid_l));
-    sync_rooms_ok(
-        &ns,
-        vec![RoomKey::meta(), roost_room.clone(), doc_room_l.clone()],
-    )
-    .await;
+    sync_rooms_ok(&ns, vec![RoomKey::meta(), roost_room.clone()]).await;
 
-    // --- Branch (a): live `applied: true` on Roost & Loro ---
+    // --- Branch (a): live `applied: true` on Roost ---
     rpc.set_steer_reply(Ok(json!({ "applied": true, "disposition": "applied" })));
-    for (sid, expected_target, label) in
-        [(&sid_r, "a-live-r", "roost"), (&sid_l, "a-live-l", "loro")]
     {
         let _ = rpc.take_calls();
-        let tid = format!("g-a-{label}");
+        let tid = "g-a-roost".to_string();
         let res = send_turn_res(
             &rt,
             &ws,
             json!({
-                "sessionId": sid.0,
+                "sessionId": sid_r.0,
                 "id": tid,
                 "machineId": "m-1",
                 "text": "steer live",
@@ -1246,21 +1205,11 @@ async fn guide_steer_contract_aligned_with_ts_and_daemon_roost_and_loro() {
         let calls = rpc.take_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].method, "session/steer");
-        assert_eq!(calls[0].params["expectedTurnId"], json!(expected_target));
+        assert_eq!(calls[0].params["expectedTurnId"], json!("a-live-r"));
         assert!(calls[0].params.get("e2eeIntent").is_none());
-        let meta = load_session_meta_fields(&ns, sid).await.expect("meta");
+        let meta = load_session_meta_fields(&ns, &sid_r).await.expect("meta");
         assert_ne!(meta.get("latestUserMsgId"), Some(&json!(tid)));
     }
-    // Loro applied steer transitions `:s:<sid>.history` to `processing` + `_lodyDeliveryKind: "steer"`.
-    let doc_l_root = read_doc_root(&doc_l).await;
-    let l_row = doc_l_root["history"]
-        .as_array()
-        .expect("history")
-        .iter()
-        .find(|r| r["id"] == "g-a-loro")
-        .expect("loro steer row");
-    assert_eq!(l_row["status"], json!("processing"));
-    assert_eq!(l_row["inputConfig"]["_lodyDeliveryKind"], json!("steer"));
 
     // --- Branch (b): `recoveryOwned: true` healthy vs unconfirmed vs terminal ---
     rpc.set_steer_reply(Ok(json!({
@@ -1268,13 +1217,13 @@ async fn guide_steer_contract_aligned_with_ts_and_daemon_roost_and_loro() {
         "recoveryOwned": true,
         "disposition": "no-active-turn",
     })));
-    for (sid, label) in [(&sid_r, "roost"), (&sid_l, "loro")] {
-        let tid = format!("g-b-ok-{label}");
+    {
+        let tid = "g-b-ok-roost".to_string();
         let res = send_turn_res(
             &rt,
             &ws,
             json!({
-                "sessionId": sid.0,
+                "sessionId": sid_r.0,
                 "id": tid,
                 "machineId": "m-1",
                 "text": "daemon recovery",
@@ -1290,7 +1239,7 @@ async fn guide_steer_contract_aligned_with_ts_and_daemon_roost_and_loro() {
                 awaiting_guide: Some(true),
             }
         );
-        let meta = load_session_meta_fields(&ns, sid).await.expect("meta");
+        let meta = load_session_meta_fields(&ns, &sid_r).await.expect("meta");
         assert_ne!(meta.get("latestUserMsgId"), Some(&json!(tid)));
     }
     // `recoveryOwned: true` + `delivery-unknown` -> `Unknown`.
@@ -1423,97 +1372,7 @@ async fn guide_steer_contract_aligned_with_ts_and_daemon_roost_and_loro() {
     // Drain the 403 room for cleanliness.
     sync_rooms_ok(&ns, vec![roost_room, doc_room_r]).await;
 
-    // --- Branch (c1) Loro-only fallback promotion + remote terminal guard ---
-    rpc.set_steer_reply(Ok(json!({
-        "applied": false,
-        "recoveryOwned": false,
-        "disposition": "no-active-turn",
-    })));
-    let _ = rpc.take_calls();
-    let l_prom = send_turn_res(
-        &rt,
-        &ws,
-        json!({
-            "sessionId": sid_l.0,
-            "id": "g-loro-promote",
-            "machineId": "m-1",
-            "text": "loro fallback promote",
-            "guide": true,
-        }),
-    )
-    .await;
-    assert_eq!(
-        l_prom,
-        SendTurnResult::Accepted {
-            id: "g-loro-promote".to_string(),
-            rpc_accepted: Some(true),
-        }
-    );
-    let methods: Vec<_> = rpc.take_calls().into_iter().map(|c| c.method).collect();
-    assert_eq!(
-        methods,
-        vec![
-            "session/steer".to_string(),
-            "session/dispatch-turn".to_string()
-        ]
-    );
-    let doc_l_after = read_doc_root(&doc_l).await;
-    let prom_row = doc_l_after["history"]
-        .as_array()
-        .expect("history")
-        .iter()
-        .find(|r| r["id"] == "g-loro-promote")
-        .expect("promoted row");
-    assert_eq!(prom_row["status"], json!("pending"));
-    assert_eq!(
-        load_session_meta_fields(&ns, &sid_l)
-            .await
-            .expect("meta")
-            .get("latestUserMsgId"),
-        Some(&json!("g-loro-promote"))
-    );
-
-    // Loro non-`recoveryOwned` `busy` and `stale-turn` MUST NOT promote (TS
-    // `session-send-delivery.ts:531-533` & `use-session-actions-management.test.ts:1087`).
-    for (tid, disp) in [("g-loro-busy", "busy"), ("g-loro-stale", "stale-turn")] {
-        rpc.set_steer_reply(Ok(json!({
-            "applied": false,
-            "recoveryOwned": false,
-            "disposition": disp,
-        })));
-        let _ = rpc.take_calls();
-        let res = send_turn_res(
-            &rt,
-            &ws,
-            json!({
-                "sessionId": sid_l.0,
-                "id": tid,
-                "machineId": "m-1",
-                "text": format!("{disp} must not promote"),
-                "guide": true,
-            }),
-        )
-        .await;
-        assert_eq!(
-            res,
-            SendTurnResult::Unknown {
-                id: tid.to_string(),
-                reason: Some("steer_outcome_unknown".to_string()),
-            }
-        );
-        let methods: Vec<_> = rpc.take_calls().into_iter().map(|c| c.method).collect();
-        assert_eq!(methods, vec!["session/steer".to_string()]);
-        let doc_after = read_doc_root(&doc_l).await;
-        let row = doc_after["history"]
-            .as_array()
-            .expect("history")
-            .iter()
-            .find(|r| r["id"] == tid)
-            .expect("row present");
-        assert_eq!(row["status"], json!("pending_apply"));
-    }
-
-    // Non-guide `sendTurn` (`guide=false`) encountering transient pre-write `:meta` 503 MUST
+    // Non-guide Roost `sendTurn` (`guide=false`) encountering transient pre-write `:meta` 503 MUST
     // return `"session_not_ready"` so iOS `OutboxDispatcher.retryableSendReasons` retries cleanly.
     cloud
         .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
@@ -1522,7 +1381,7 @@ async fn guide_steer_contract_aligned_with_ts_and_daemon_roost_and_loro() {
         &rt,
         &ws,
         json!({
-            "sessionId": sid_l.0,
+            "sessionId": sid_r.0,
             "id": "u-non-guide-meta-503",
             "machineId": "m-1",
             "text": "transient meta 503 on normal send",
@@ -1538,55 +1397,6 @@ async fn guide_steer_contract_aligned_with_ts_and_daemon_roost_and_loro() {
             id: Some("u-non-guide-meta-503".to_string()),
         },
         "non-guide transient pre-write :meta 503 must map to retryable session_not_ready"
-    );
-
-    // Loro promotion obeys remote daemon `canceled` written during steer RPC.
-    let doc_l_hook = session_doc(&ns, &sid_l);
-    let ns_hook = ns.clone();
-    let doc_room_l_hook = doc_room_l.clone();
-    rpc.set_steer_reply(Ok(json!({
-        "applied": false,
-        "recoveryOwned": false,
-        "disposition": "no-active-turn",
-    })));
-    rpc.set_on_steer_hook(Some(Arc::new(move || {
-        let d = doc_l_hook.clone();
-        let n = ns_hook.clone();
-        let r = doc_room_l_hook.clone();
-        Box::pin(async move {
-            let root = read_doc_root(&d).await;
-            let mut hist = root["history"].as_array().cloned().unwrap_or_default();
-            for row in &mut hist {
-                if row["id"] == "g-loro-canceled-race" {
-                    row["status"] = json!("canceled");
-                }
-            }
-            patch_doc(
-                &d,
-                vec![json!({ "op": "set", "path": ["history"], "value": hist })],
-            )
-            .await;
-            sync_rooms_ok(&n, vec![r]).await;
-        })
-    })));
-    let l_race = send_turn_res(
-        &rt,
-        &ws,
-        json!({
-            "sessionId": sid_l.0,
-            "id": "g-loro-canceled-race",
-            "machineId": "m-1",
-            "text": "canceled during steer",
-            "guide": true,
-        }),
-    )
-    .await;
-    assert_eq!(
-        l_race,
-        SendTurnResult::Unknown {
-            id: "g-loro-canceled-race".to_string(),
-            reason: Some("canceled".to_string()),
-        }
     );
 }
 
@@ -1893,7 +1703,7 @@ async fn meta_busy_signals_and_post_steer_idle_symmetry() {
         },
     ];
 
-    for (idx, backend) in ["roost", "loro"].into_iter().enumerate() {
+    for (idx, backend) in ["roost"].into_iter().enumerate() {
         for (cidx, case) in cases.iter().enumerate() {
             let sid = SessionId(format!(
                 "44444444-4444-4444-8444-44444444{:02}{:02}",
@@ -1938,8 +1748,8 @@ async fn meta_busy_signals_and_post_steer_idle_symmetry() {
     }
 
     // Stale `:meta.latestUserMsgId` pointing to a terminal (`canceled` / `handled`) turn in
-    // history MUST NOT trap an idle session in `mq` (Roost & Loro).
-    for (idx, backend) in ["roost", "loro"].into_iter().enumerate() {
+    // history MUST NOT trap an idle Roost session in `mq`.
+    for (idx, backend) in ["roost"].into_iter().enumerate() {
         let sid = SessionId(format!("44444444-4444-4444-8444-44444444990{}", idx + 1));
         seed_session_meta(&ns, &sid, "m-1", backend).await;
         let doc_id = session_doc_id(&sid);
@@ -2057,8 +1867,8 @@ async fn cross_peer_meta_symmetry_and_replay_non_resurrection() {
     let ns_b = client_b.namespace(&ws.0, NamespaceConfig::default());
     seed_machine(&ns_a, &ws, "m-1", json!({ "sessionHistory": 5 }), "cfg-1").await;
 
-    // 5a. Cross-peer remote archive on Loro & Roost -> rejected with `Conflict("session_archived")`.
-    for (idx, backend) in ["roost", "loro"].into_iter().enumerate() {
+    // 5a. Cross-peer remote archive on Roost -> rejected with `Conflict("session_archived")`.
+    for (idx, backend) in ["roost"].into_iter().enumerate() {
         let sid = SessionId(format!("55555555-5555-4555-8555-55555555550{}", idx + 1));
         seed_session_meta(&ns_a, &sid, "m-1", backend).await;
         sync_rooms_ok(&ns_a, vec![RoomKey::meta()]).await;
@@ -2093,8 +1903,8 @@ async fn cross_peer_meta_symmetry_and_replay_non_resurrection() {
         assert_eq!(err.message, "session_archived");
     }
 
-    // 5b. Deleted `mq` item (receipt present, `mq` removed) MUST NEVER be resurrected on replay.
-    for (idx, backend) in ["roost", "loro"].into_iter().enumerate() {
+    // 5b. Deleted Roost `mq` item (receipt present, `mq` removed) MUST NEVER be resurrected on replay.
+    for (idx, backend) in ["roost"].into_iter().enumerate() {
         let sid = SessionId(format!("55555555-5555-4555-8555-55555555551{}", idx + 1));
         seed_session_meta(&ns_a, &sid, "m-1", backend).await;
         let d = session_doc(&ns_a, &sid);
@@ -2139,8 +1949,8 @@ async fn cross_peer_meta_symmetry_and_replay_non_resurrection() {
         );
     }
 
-    // 5c. Explicit `U1.status == "canceled"` beats coarse `:meta.lastHandledUserMsgId` on replay.
-    for (idx, backend) in ["roost", "loro"].into_iter().enumerate() {
+    // 5c. Explicit `U1.status == "canceled"` beats coarse `:meta.lastHandledUserMsgId` on Roost replay.
+    for (idx, backend) in ["roost"].into_iter().enumerate() {
         let sid = SessionId(format!("55555555-5555-4555-8555-55555555552{}", idx + 1));
         seed_session_meta(&ns_a, &sid, "m-1", backend).await;
         ns_a.meta()

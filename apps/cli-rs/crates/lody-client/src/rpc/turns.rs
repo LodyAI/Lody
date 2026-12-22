@@ -24,8 +24,7 @@ use loro_repo_client::{Namespace, ReadMode};
 use serde_json::{Value, json};
 
 use super::guide_steer::{
-    ExistingSendTurnDecision, LoroGuideTurnContext, inspect_existing_turn_for_send_turn,
-    send_loro_guide_turn, send_roost_guide_turn,
+    ExistingSendTurnDecision, inspect_existing_roost_turn_for_send_turn, send_roost_guide_turn,
 };
 use super::roost_access::{
     RoostReadSync, assert_roost_write_allowed, assert_roost_write_allowed_local,
@@ -36,33 +35,35 @@ use super::roost_access::{
     roost_read_sync,
 };
 use super::roost_ops::{
-    ROOST_RECOVERY_PULL_TIMEOUT_MS, RoostRespondPermissionArgs, find_loro_permission_item,
-    map_roost_read_error, merge_standalone_permission_prompt_item, meta_marks_missing_history,
-    pull_room_strict_bounded, respond_roost_permission, retry_roost_pending_input,
+    RoostRespondPermissionArgs, find_loro_permission_item, map_roost_read_error,
+    merge_standalone_permission_prompt_item, meta_marks_missing_history, respond_roost_permission,
+    retry_roost_pending_input,
 };
 use super::roost_write::{
     ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostInitialTurnWriteOutcome, RoostSendTurnContext,
     RoostUploadOutcome, confirm_room_upload_bounded, dispatch_roost_initial_turn_rpc,
-    hydrate_roost_turns_if_cold, meta_indicates_session_busy, normalize_roost_input_config,
-    promote_roost_queued_item_to_stream, replay_existing_roost_direct_turn, send_roost_direct_turn,
-    should_queue_roost_send_turn, write_and_sync_roost_initial_turn,
+    hydrate_roost_turns_if_cold, normalize_roost_input_config, promote_roost_queued_item_to_stream,
+    replay_existing_roost_direct_turn, send_roost_direct_turn, should_queue_roost_send_turn,
+    write_and_sync_roost_initial_turn,
 };
 use super::send_replay::{
     is_turn_already_sealed_locally, send_turn_preflight_failure_result,
     send_turn_pregate_failure_result,
 };
-use super::steer::steer_queued_input;
-use super::turns_helpers::{
-    LatestUserMsgPolicy, append_mq_turn_doc_cas, build_turn_input_config,
-    classify_missing_retry_input_from_meta, entries_have_in_flight, find_active_assistant_turn_id,
-    init_new_session_doc_cas, is_encrypted_workspace, map_quota_reject,
-    meta_fields_retire_retry_input, meta_steer_turn_status, publish_send_meta_cas_with_policy,
-    resolve_active_turn_id_for_cancel, resolve_agent_identity, resolve_project_object,
-    resolve_turn_quota_reason, sign_saved_queue_input,
+use super::steer::{
+    SteerUserRowInput, append_steer_turn_doc_cas, build_steer_user_row, steer_queued_input,
+    upsert_steer_turn_status_meta_cas,
 };
 pub(super) use super::turns_helpers::{
     SaveExtras, build_permission_outcome, plan_mq_mutation, publish_send_meta_cas,
     same_permission_outcome, sign_member_turn,
+};
+use super::turns_helpers::{
+    append_mq_turn_doc_cas, build_turn_input_config, create_rejected,
+    find_active_assistant_turn_id, init_new_session_doc_cas, is_encrypted_workspace,
+    map_pre_meta_create_err, map_quota_reject, resolve_active_turn_id_for_cancel,
+    resolve_agent_identity, resolve_project_object, resolve_turn_quota_reason,
+    sign_saved_queue_input,
 };
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
@@ -197,20 +198,26 @@ fn sync_readiness_reason(err: PortError) -> String {
     }
 }
 
-/// Maps catalog preflight errors (`expand_prompt_shortcuts`, `resolve_mcp_selection`) while
-/// preserving explicit domain reasons (`shortcut_unavailable`, `mcp_catalog_unavailable`,
-/// `mcp_connection_missing`, or E2EE/role `Forbidden` codes).
+/// Maps catalog preflight errors (`expand_turn_references`, `session_mcp_selection`) into
+/// structured `NotSentOrUnknown` outcomes so `OutboxDispatcher.swift` retries transient sync
+/// outages (`session_not_ready`) and surfaces domain refusals (`shortcut_unavailable`,
+/// `role_unavailable`, `mcp_connection_missing`, or E2EE/RBAC `Forbidden` codes) cleanly
+/// without stranding unwritten turns in `phase = "unknown"`.
 fn map_catalog_preflight_err(err: PortError, use_minted_id: bool) -> SendTurnPreflightAbort {
-    if matches!(
-        err.kind,
-        PortErrorKind::Unavailable | PortErrorKind::Timeout | PortErrorKind::Forbidden
-    ) {
-        SendTurnPreflightAbort::NotSentOrUnknown {
-            reason: err.message,
-            use_minted_id,
+    match err.kind {
+        PortErrorKind::Unavailable | PortErrorKind::Timeout => {
+            SendTurnPreflightAbort::NotSentOrUnknown {
+                reason: "session_not_ready".to_string(),
+                use_minted_id,
+            }
         }
-    } else {
-        SendTurnPreflightAbort::HardErr(err)
+        PortErrorKind::Forbidden | PortErrorKind::InvalidInput => {
+            SendTurnPreflightAbort::NotSentOrUnknown {
+                reason: err.message,
+                use_minted_id,
+            }
+        }
+        _ => SendTurnPreflightAbort::HardErr(err),
     }
 }
 
@@ -241,6 +248,10 @@ async fn preflight_send_turn(
                 reason: sync_readiness_reason(err),
                 use_minted_id: false,
             })?;
+        let (_, fresh_meta) = load_session_meta_fields_cas(runtime, ws, sid)
+            .await
+            .map_err(SendTurnPreflightAbort::HardErr)?;
+        meta_fields = fresh_meta;
     } else {
         if encrypted && let Err(err) = check_encrypted_e2ee_write_gate(runtime, ws).await {
             return Err(SendTurnPreflightAbort::NotSentOrUnknown {
@@ -254,28 +265,7 @@ async fn preflight_send_turn(
                 use_minted_id: false,
             });
         }
-        if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
-            Box::pin(pull_room_strict_bounded(
-                runtime,
-                ns,
-                ws,
-                sid,
-                RoomKey::meta(),
-                encrypted,
-                ROOST_RECOVERY_PULL_TIMEOUT_MS,
-                "loro_send_meta_sync_timeout",
-            ))
-            .await
-            .map_err(|err| SendTurnPreflightAbort::NotSentOrUnknown {
-                reason: sync_readiness_reason(err),
-                use_minted_id: false,
-            })?;
-        }
     }
-    let (_, fresh_meta) = load_session_meta_fields_cas(runtime, ws, sid)
-        .await
-        .map_err(SendTurnPreflightAbort::HardErr)?;
-    meta_fields = fresh_meta;
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(SendTurnPreflightAbort::HardErr(PortError::new(
             PortErrorKind::Conflict,
@@ -528,16 +518,16 @@ pub(super) async fn handle_send_turn(
     // --- Phase 1: Pure local custody/RBAC/capability admission & identity (zero network) ---
     let mut parsed: SendTurnParams = decode_params("sendTurn", params)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
-    let Some(ref ws_for_gate) = effective_workspace else {
+    let Some(ws_for_gate) = effective_workspace else {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "invalid_params: workspaceId is required",
         ));
     };
-    if let Err(err) = pregate_workspace_write(runtime, ws_for_gate).await {
+    if let Err(err) = pregate_workspace_write(runtime, &ws_for_gate).await {
         let res = Box::pin(send_turn_pregate_failure_result(
             runtime,
-            ws_for_gate,
+            &ws_for_gate,
             &sid,
             parsed.id.as_deref(),
             err.message,
@@ -546,8 +536,47 @@ pub(super) async fn handle_send_turn(
         return encode_result("sendTurn", res);
     }
 
-    let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
-    let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
+    let (ws, ns, catalog_coord) = match resolve_s1_ctx(runtime, Some(ws_for_gate.clone())).await {
+        Ok(ctx) => ctx,
+        Err(err)
+            if matches!(
+                err.kind,
+                PortErrorKind::Unavailable | PortErrorKind::Timeout | PortErrorKind::Forbidden
+            ) =>
+        {
+            let res = Box::pin(send_turn_pregate_failure_result(
+                runtime,
+                &ws_for_gate,
+                &sid,
+                parsed.id.as_deref(),
+                sync_readiness_reason(err),
+            ))
+            .await;
+            return encode_result("sendTurn", res);
+        }
+        Err(err) => return Err(err),
+    };
+    let (_ws2, _ns2, session_coord) = match resolve_s2_ctx(runtime, Some(ws_for_gate.clone())).await
+    {
+        Ok(ctx) => ctx,
+        Err(err)
+            if matches!(
+                err.kind,
+                PortErrorKind::Unavailable | PortErrorKind::Timeout | PortErrorKind::Forbidden
+            ) =>
+        {
+            let res = Box::pin(send_turn_pregate_failure_result(
+                runtime,
+                &ws_for_gate,
+                &sid,
+                parsed.id.as_deref(),
+                sync_readiness_reason(err),
+            ))
+            .await;
+            return encode_result("sendTurn", res);
+        }
+        Err(err) => return Err(err),
+    };
     let doc = session_doc(&ns, &sid);
     let encrypted = is_encrypted_workspace(runtime, &ws);
     let caller_id = parsed.id.clone();
@@ -637,55 +666,53 @@ pub(super) async fn handle_send_turn(
         }
     };
 
-    // --- Phase 3: Unified existing-turn replay gate ---
-    let replay_decision = Box::pin(inspect_existing_turn_for_send_turn(
-        runtime,
-        &ws,
-        &ns,
-        &sid,
-        &catalog_coord,
-        &session_coord,
-        &meta_fields,
-        &session_root,
-        is_roost,
-        encrypted,
-        roost_opts.local_owner_hex.as_deref(),
-        &turn_id,
-        active_target.as_deref(),
-        &target_machine_id,
-        &user_id,
-        now_ms,
-        &iso,
-        &input_config,
-    ))
-    .await?;
-    let force_mq_replay = match replay_decision {
-        ExistingSendTurnDecision::Return(result) => return encode_result("sendTurn", result),
-        ExistingSendTurnDecision::ReplayExistingRoostDirect => {
-            let result = Box::pin(replay_existing_roost_direct_turn(RoostSendTurnContext {
-                runtime,
-                ws: &ws,
-                ns: &ns,
-                sid: &sid,
-                doc: &doc,
-                catalog_coord: &catalog_coord,
-                session_coord: &session_coord,
-                meta_fields: &meta_fields,
-                target_machine_id: &target_machine_id,
-                turn_id,
-                user_id: &user_id,
-                now_ms,
-                iso: &iso,
-                composed_text: &composed_text,
-                input_config: &input_config,
-                e2ee_intent: e2ee_intent.as_deref(),
-                background_task_id: parsed.background_task_id.as_deref(),
-            }))
-            .await?;
-            return encode_result("sendTurn", result);
+    // --- Phase 3: Roost pre-send replay guard (`REQ-WRITE-02`, `REQ-WRITE-08`) ---
+    let force_mq_replay = if is_roost {
+        match Box::pin(inspect_existing_roost_turn_for_send_turn(
+            runtime,
+            &ws,
+            &ns,
+            &sid,
+            &session_coord,
+            &meta_fields,
+            &session_root,
+            encrypted,
+            roost_opts.local_owner_hex.as_deref(),
+            &turn_id,
+            active_target.as_deref(),
+            now_ms,
+        ))
+        .await?
+        {
+            ExistingSendTurnDecision::Return(result) => return encode_result("sendTurn", result),
+            ExistingSendTurnDecision::ReplayExistingRoostDirect => {
+                let result = Box::pin(replay_existing_roost_direct_turn(RoostSendTurnContext {
+                    runtime,
+                    ws: &ws,
+                    ns: &ns,
+                    sid: &sid,
+                    doc: &doc,
+                    catalog_coord: &catalog_coord,
+                    session_coord: &session_coord,
+                    meta_fields: &meta_fields,
+                    target_machine_id: &target_machine_id,
+                    turn_id,
+                    user_id: &user_id,
+                    now_ms,
+                    iso: &iso,
+                    composed_text: &composed_text,
+                    input_config: &input_config,
+                    e2ee_intent: e2ee_intent.as_deref(),
+                    background_task_id: parsed.background_task_id.as_deref(),
+                }))
+                .await?;
+                return encode_result("sendTurn", result);
+            }
+            ExistingSendTurnDecision::ReplayExistingMqOnly => true,
+            ExistingSendTurnDecision::Proceed => false,
         }
-        ExistingSendTurnDecision::ReplayExistingMqOnly => true,
-        ExistingSendTurnDecision::Proceed => false,
+    } else {
+        false
     };
 
     if !force_mq_replay && let Some(target_assistant_id) = active_target {
@@ -716,30 +743,80 @@ pub(super) async fn handle_send_turn(
             return encode_result("sendTurn", result);
         }
 
-        let result = Box::pin(send_loro_guide_turn(
-            LoroGuideTurnContext {
-                runtime,
-                ws: &ws,
-                ns: &ns,
-                sid: &sid,
-                doc: &doc,
-                catalog_coord: &catalog_coord,
-                session_coord: &session_coord,
-                meta_fields: &meta_fields,
-                target_machine_id: &target_machine_id,
-                turn_id,
-                user_id: &user_id,
-                now_ms,
-                iso: &iso,
-                composed_text: &composed_text,
-                input_config: &input_config,
-                e2ee_intent: e2ee_intent.as_deref(),
-                encrypted,
-            },
+        // Loro `guide=true`: preserved verbatim from `origin/main` (`INV-6` Loro freeze).
+        let mode = read_mode(runtime);
+        let user_row = build_steer_user_row(SteerUserRowInput {
+            turn_id: &turn_id,
+            user_id: &user_id,
+            timestamp: &iso,
+            input_config: &input_config,
+            fallback_prompt: &composed_text,
+            author: None,
+            user_name: None,
+            e2ee_intent: e2ee_intent.as_deref(),
+            derived_from: None,
+            meta_fields: &meta_fields,
+        });
+        let pre_write = append_steer_turn_doc_cas(
+            &doc,
+            mode,
+            &turn_id,
             &target_assistant_id,
-        ))
+            &user_id,
+            &user_row,
+        )
         .await?;
-        return encode_result("sendTurn", result);
+
+        upsert_steer_turn_status_meta_cas(runtime, &ws, &ns, &sid, &turn_id, "pending", now_ms)
+            .await?;
+
+        session_coord.set_steer_receipt(
+            &sid,
+            turn_id.clone(),
+            target_assistant_id.clone(),
+            "pending",
+        );
+        session_coord.set_doc_value_and_flush(&sid, pre_write.doc_val);
+
+        let machine_id = parsed
+            .machine_id
+            .trim()
+            .is_empty()
+            .then(|| trimmed_str(meta_fields.get("machineId")))
+            .flatten()
+            .unwrap_or_else(|| parsed.machine_id.trim().to_string());
+        if !machine_id.is_empty()
+            && let Ok(reply) = best_effort_feature_rpc(
+                runtime,
+                &ws,
+                &machine_id,
+                "session/steer",
+                json!({
+                    "sessionId": sid.0,
+                    "turnId": turn_id,
+                    "userTurnId": turn_id,
+                    "targetTurnId": target_assistant_id,
+                    "userId": user_id,
+                    "inputConfig": input_config,
+                }),
+            )
+            .await
+            && reply.get("accepted").and_then(Value::as_bool) == Some(true)
+        {
+            session_coord.mark_rpc_delivered(&sid, turn_id.clone());
+        }
+
+        drop(catalog_coord.flush_after_mutation().await);
+        drop(session_coord.refresh_session(&sid, false, true).await);
+
+        return encode_result(
+            "sendTurn",
+            SendTurnResult::Uploaded {
+                id: turn_id,
+                reason: None,
+                awaiting_guide: Some(true),
+            },
+        );
     }
 
     if !force_mq_replay
@@ -799,60 +876,45 @@ pub(super) async fn handle_send_turn(
         mq_item["e2eeIntent"] = json!(intent);
     }
 
-    let (updated_doc, queue_had_items_ahead, _doc_had_pending, already_recorded) =
+    let (updated_doc, queue_had_items_ahead, doc_had_pending, already_recorded) =
         append_mq_turn_doc_cas(&doc, ReadMode::LocalOnly, &turn_id, &user_id, &mq_item).await?;
-    if already_recorded {
-        let in_history = updated_doc
-            .get("history")
-            .and_then(Value::as_array)
-            .is_some_and(|hist| {
-                hist.iter().any(|entry| {
-                    entry.get("role").and_then(Value::as_str) == Some("user")
-                        && entry.get("id").and_then(Value::as_str) == Some(turn_id.as_str())
-                })
-            });
-        let reason = if in_history {
-            "turn_already_in_history"
-        } else {
-            "queue_item_removed"
-        };
-        session_coord.set_doc_value_and_flush(&sid, updated_doc);
-        drop(session_coord.refresh_session(&sid, false, true).await);
-        return encode_result(
-            "sendTurn",
-            SendTurnResult::Unknown {
-                id: turn_id,
-                reason: Some(reason.to_string()),
-            },
-        );
-    }
-    let remote_configured = session_coord.is_remote_configured();
-    let doc_room = RoomKey::doc(session_doc_id(&sid));
-    session_coord.mark_uncertain_input(&sid, turn_id.clone());
-    session_coord.set_doc_value_and_flush(&sid, updated_doc.clone());
-
-    let doc_upload = confirm_room_upload_bounded(
-        runtime,
-        &ns,
-        &ws,
-        &sid,
-        std::slice::from_ref(&doc_room),
-        remote_configured,
-        ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    )
-    .await;
-    if let Some(reason) = doc_upload.failure_reason(None) {
-        drop(session_coord.refresh_session(&sid, false, true).await);
-        return encode_result(
-            "sendTurn",
-            SendTurnResult::Unknown {
-                id: turn_id,
-                reason,
-            },
-        );
-    }
-
     if is_roost {
+        if already_recorded {
+            session_coord.set_doc_value_and_flush(&sid, updated_doc);
+            drop(session_coord.refresh_session(&sid, false, true).await);
+            return encode_result(
+                "sendTurn",
+                SendTurnResult::Unknown {
+                    id: turn_id,
+                    reason: Some("queue_item_removed".to_string()),
+                },
+            );
+        }
+        let remote_configured = session_coord.is_remote_configured();
+        let doc_room = RoomKey::doc(session_doc_id(&sid));
+        session_coord.mark_uncertain_input(&sid, turn_id.clone());
+        session_coord.set_doc_value_and_flush(&sid, updated_doc);
+
+        let doc_upload = confirm_room_upload_bounded(
+            runtime,
+            &ns,
+            &ws,
+            &sid,
+            std::slice::from_ref(&doc_room),
+            remote_configured,
+            ROOST_UPLOAD_ACK_TIMEOUT_MS,
+        )
+        .await;
+        if let Some(reason) = doc_upload.failure_reason(None) {
+            drop(session_coord.refresh_session(&sid, false, true).await);
+            return encode_result(
+                "sendTurn",
+                SendTurnResult::Unknown {
+                    id: turn_id,
+                    reason,
+                },
+            );
+        }
         publish_send_meta_cas(runtime, &ws, &ns, &sid, &turn_id, now_ms, false).await?;
         let meta_upload = confirm_room_upload_bounded(
             runtime,
@@ -881,191 +943,22 @@ pub(super) async fn handle_send_turn(
         return encode_result("sendTurn", SendTurnResult::Queued { id: turn_id });
     }
 
+    // Loro non-guide tail: preserved verbatim from `origin/main` (`INV-6` Loro freeze).
     debug_assert!(
         !is_roost,
         "Roost sendTurn must return before Loro tail path"
     );
-    // Re-read `:s:<sid>` AFTER `doc_upload` (`sync_rooms`) so any remote `paused`, `isEditing`,
-    // `queuePaused`, daemon promotion/cancellation, or `mq` removal pulled during sync is honored
-    // before mutating `:meta.latestUserMsgId` or firing `session/dispatch-turn` (`INV-6`).
-    let post_sync_doc = match read_session_doc_root(&doc, ReadMode::LocalOnly).await {
-        Ok((_, root)) => {
-            session_coord.set_doc_value_and_flush(&sid, root.clone());
-            root
-        }
-        Err(err) if err.kind == PortErrorKind::NotFound => updated_doc.clone(),
-        Err(err) => return Err(err),
-    };
-    let post_sync_history = post_sync_doc
-        .get("history")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let post_sync_user = post_sync_history.iter().rev().find(|row| {
-        row.get("role").and_then(Value::as_str) == Some("user")
-            && row.get("id").and_then(Value::as_str) == Some(turn_id.as_str())
-    });
-    if let Some(user_row) = post_sync_user {
-        let status = user_row
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("pending");
-        match status {
-            "canceled" | "cancelled" | "failed" => {
-                session_coord.clear_steer_receipt(&sid, &turn_id);
-                session_coord.clear_uncertain_input(&sid, &turn_id);
-                drop(session_coord.refresh_session(&sid, false, true).await);
-                return encode_result(
-                    "sendTurn",
-                    SendTurnResult::Unknown {
-                        id: turn_id,
-                        reason: Some(status.to_string()),
-                    },
-                );
-            }
-            "processing" | "handled" => {
-                session_coord.clear_steer_receipt(&sid, &turn_id);
-                session_coord.clear_uncertain_input(&sid, &turn_id);
-                drop(session_coord.refresh_session(&sid, false, true).await);
-                return encode_result(
-                    "sendTurn",
-                    SendTurnResult::Accepted {
-                        id: turn_id,
-                        rpc_accepted: Some(false),
-                    },
-                );
-            }
-            "pending_apply" | "delivery_unknown" => {
-                drop(session_coord.refresh_session(&sid, false, true).await);
-                return encode_result(
-                    "sendTurn",
-                    SendTurnResult::Unknown {
-                        id: turn_id,
-                        reason: Some("steer_outcome_unknown".to_string()),
-                    },
-                );
-            }
-            "pending" | "seen" => {
-                let has_completed_assistant = post_sync_history.iter().any(|row| {
-                    row.get("role").and_then(Value::as_str) == Some("assistant")
-                        && row.get("userTurnId").and_then(Value::as_str) == Some(turn_id.as_str())
-                        && (row.get("finished").and_then(Value::as_bool) == Some(true)
-                            || row.get("endedAt").is_some_and(Value::is_number))
-                });
-                if has_completed_assistant {
-                    session_coord.clear_steer_receipt(&sid, &turn_id);
-                    session_coord.clear_uncertain_input(&sid, &turn_id);
-                    drop(session_coord.refresh_session(&sid, false, true).await);
-                    return encode_result(
-                        "sendTurn",
-                        SendTurnResult::Accepted {
-                            id: turn_id,
-                            rpc_accepted: Some(false),
-                        },
-                    );
-                }
-            }
-            other => {
-                drop(session_coord.refresh_session(&sid, false, true).await);
-                return encode_result(
-                    "sendTurn",
-                    SendTurnResult::Unknown {
-                        id: turn_id,
-                        reason: Some(other.to_string()),
-                    },
-                );
-            }
-        }
-    }
-    let post_sync_mq = post_sync_doc
-        .get("mq")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let post_sync_mq_match = post_sync_mq
-        .iter()
-        .enumerate()
-        .find(|(idx, entry)| mq_item_matches_id(entry, *idx, &turn_id));
-    if post_sync_mq_match.is_none() && post_sync_user.is_none() {
-        session_coord.clear_steer_receipt(&sid, &turn_id);
-        session_coord.clear_uncertain_input(&sid, &turn_id);
-        drop(session_coord.refresh_session(&sid, false, true).await);
-        return encode_result(
-            "sendTurn",
-            SendTurnResult::Unknown {
-                id: turn_id,
-                reason: Some("queue_item_removed".to_string()),
-            },
-        );
-    }
-    let live_items_ahead = post_sync_mq_match.map_or(queue_had_items_ahead, |(idx, _)| idx > 0);
-    let item_paused_or_editing = post_sync_mq_match.is_some_and(|(_, entry)| {
-        entry.get("paused").and_then(Value::as_bool) == Some(true)
-            || entry.get("isEditing").and_then(Value::as_bool) == Some(true)
-    });
-    let live_doc_had_pending = entries_have_in_flight(post_sync_history, Some(&turn_id));
-    let paused_queue = post_sync_doc
+    let paused_queue = updated_doc
         .get("meta")
         .and_then(|m| m.get("queuePaused"))
         .and_then(Value::as_bool)
         == Some(true);
-    let live_meta_fields = match load_session_meta_fields_cas(runtime, &ws, &sid).await {
-        Ok((_, fields)) => fields,
-        Err(err) if err.kind == PortErrorKind::NotFound => {
-            session_coord.clear_uncertain_input(&sid, &turn_id);
-            drop(session_coord.refresh_session(&sid, false, true).await);
-            return encode_result(
-                "sendTurn",
-                SendTurnResult::Unknown {
-                    id: turn_id,
-                    reason: Some("session_not_found".to_string()),
-                },
-            );
-        }
-        Err(_) => meta_fields.clone(),
-    };
-    if live_meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
-        session_coord.clear_uncertain_input(&sid, &turn_id);
-        drop(session_coord.refresh_session(&sid, false, true).await);
-        return encode_result(
-            "sendTurn",
-            SendTurnResult::Unknown {
-                id: turn_id,
-                reason: Some("session_archived".to_string()),
-            },
-        );
-    }
-    let meta_busy = meta_indicates_session_busy(&live_meta_fields, &turn_id, &[post_sync_history]);
-    let is_queued = parsed.queue == Some(true)
-        || live_items_ahead
-        || live_doc_had_pending
-        || paused_queue
-        || item_paused_or_editing
-        || meta_busy;
+    let is_queued =
+        parsed.queue == Some(true) || queue_had_items_ahead || doc_had_pending || paused_queue;
 
     publish_send_meta_cas(runtime, &ws, &ns, &sid, &turn_id, now_ms, !is_queued).await?;
-    let meta_upload = confirm_room_upload_bounded(
-        runtime,
-        &ns,
-        &ws,
-        &sid,
-        &[RoomKey::meta()],
-        remote_configured,
-        ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    )
-    .await;
-    if let Some(reason) = meta_upload.failure_reason(None) {
-        drop(catalog_coord.flush_after_mutation().await);
-        drop(session_coord.refresh_session(&sid, false, true).await);
-        return encode_result(
-            "sendTurn",
-            SendTurnResult::Unknown {
-                id: turn_id,
-                reason,
-            },
-        );
-    }
-    session_coord.clear_uncertain_input(&sid, &turn_id);
+
+    session_coord.set_doc_value_and_flush(&sid, updated_doc);
 
     let mut rpc_accepted = None;
     let machine_id = target_machine_id;
@@ -1249,16 +1142,7 @@ pub(super) async fn handle_manage_message_queue(
     }
 
     if let Some(turn_id) = promote_turn_id {
-        publish_send_meta_cas_with_policy(
-            runtime,
-            &ws,
-            &ns,
-            &sid,
-            &turn_id,
-            now_ms,
-            LatestUserMsgPolicy::ForceActivate,
-        )
-        .await?;
+        publish_send_meta_cas(runtime, &ws, &ns, &sid, &turn_id, now_ms, true).await?;
     } else if mutated {
         upsert_meta_fields_cas(
             runtime,
@@ -1331,31 +1215,14 @@ pub(super) async fn handle_retry_pending_input(
             }
             return Err(err);
         }
-    } else {
-        if encrypted {
-            check_encrypted_e2ee_write_gate(runtime, &ws).await?;
-        }
-        require_writable(runtime, &ws)?;
-        if !runtime.read_only_offline() && runtime.namespace_has_remote(&ws) {
-            Box::pin(pull_room_strict_bounded(
-                runtime,
-                &ns,
-                &ws,
-                &sid,
-                RoomKey::meta(),
-                encrypted,
-                ROOST_RECOVERY_PULL_TIMEOUT_MS,
-                "loro_retry_meta_sync_timeout",
-            ))
-            .await?;
-        }
+        // Reload `:meta` after `assert_roost_write_allowed`'s live pull so warm Roost sessions
+        // never evaluate `isArchived` / `missingHistory` / `steerTurnStatuses` on stale local state.
+        let (_, fresh_meta) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+        meta_fields = fresh_meta;
+    } else if encrypted {
+        check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
     require_writable(runtime, &ws)?;
-    // Reload `:meta` after the remote pull (Roost via `assert_roost_write_allowed`, Loro above)
-    // so warm sessions never evaluate `isArchived`, `missingHistory`, or `steerTurnStatuses`
-    // against stale local SQLite state.
-    let (_, fresh_meta) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-    meta_fields = fresh_meta;
 
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
@@ -1387,6 +1254,7 @@ pub(super) async fn handle_retry_pending_input(
         return encode_result("retryPendingInput", RetryPendingInputResult { state });
     }
 
+    // Loro `retryPendingInput`: preserved verbatim from `origin/main` (`INV-6` Loro freeze).
     let (_tx_id, root_val) = read_session_doc_root_strict(runtime, &ns, &ws, &sid).await?;
     let history = root_val
         .get("history")
@@ -1413,12 +1281,13 @@ pub(super) async fn handle_retry_pending_input(
         .any(|(idx, item)| mq_item_matches_id(item, idx, &input_id));
 
     if user_entry.is_none() && !in_mq {
-        let state = classify_missing_retry_input_from_meta(&meta_fields, &input_id)
-            .unwrap_or(RetryPendingInputState::NotSaved);
-        if state != RetryPendingInputState::Pending {
-            session_coord.clear_uncertain_input(&sid, &input_id);
-        }
-        return encode_result("retryPendingInput", RetryPendingInputResult { state });
+        session_coord.clear_uncertain_input(&sid, &input_id);
+        return encode_result(
+            "retryPendingInput",
+            RetryPendingInputResult {
+                state: RetryPendingInputState::NotSaved,
+            },
+        );
     }
 
     let now_ms = now_epoch_ms(runtime);
@@ -1437,17 +1306,8 @@ pub(super) async fn handle_retry_pending_input(
     let entry = user_entry
         .ok_or_else(|| PortError::new(PortErrorKind::Internal, "unreachable missing user entry"))?;
     let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
-    let is_applied_steer = entry
-        .pointer("/inputConfig/_lodyDeliveryKind")
-        .and_then(Value::as_str)
-        == Some("steer");
-    let steer_meta_status = meta_steer_turn_status(&meta_fields, &input_id);
-    if meta_fields_retire_retry_input(&meta_fields, &input_id)
-        || matches!(status, "handled" | "failed" | "canceled" | "cancelled")
-        || has_assistant_reply
-    {
+    if matches!(status, "handled" | "failed" | "canceled") || has_assistant_reply {
         session_coord.clear_uncertain_input(&sid, &input_id);
-        drop(session_coord.refresh_session(&sid, false, true).await);
         return encode_result(
             "retryPendingInput",
             RetryPendingInputResult {
@@ -1455,14 +1315,8 @@ pub(super) async fn handle_retry_pending_input(
             },
         );
     }
-    if status == "processing"
-        || is_applied_steer
-        || steer_meta_status == Some("processing")
-        || trimmed_str(meta_fields.get("processingUserMsgId")).as_deref() == Some(input_id.as_str())
-        || (status == "pending_apply" && steer_meta_status == Some("pending"))
-    {
+    if status == "processing" {
         session_coord.clear_uncertain_input(&sid, &input_id);
-        drop(session_coord.refresh_session(&sid, false, true).await);
         return encode_result(
             "retryPendingInput",
             RetryPendingInputResult {
@@ -1473,24 +1327,10 @@ pub(super) async fn handle_retry_pending_input(
     if in_mq {
         publish_send_meta_cas(runtime, &ws, &ns, &sid, &input_id, now_ms, false).await?;
         session_coord.clear_uncertain_input(&sid, &input_id);
-        drop(session_coord.refresh_session(&sid, false, true).await);
         return encode_result(
             "retryPendingInput",
             RetryPendingInputResult {
                 state: RetryPendingInputState::Queued,
-            },
-        );
-    }
-    if steer_meta_status == Some("delivery_unknown") || !matches!(status, "pending" | "seen") {
-        // Never overwrite `:meta.latestUserMsgId` or fire `session/dispatch-turn` for
-        // unacknowledged `pending_apply` or `delivery_unknown` rows (`admission.rs:134`
-        // would re-execute an ambiguous steer). Keep `uncertain_input` intact and return
-        // `Pending` so `OutboxDispatcher` retries until daemon settles the turn.
-        drop(session_coord.refresh_session(&sid, false, true).await);
-        return encode_result(
-            "retryPendingInput",
-            RetryPendingInputResult {
-                state: RetryPendingInputState::Pending,
             },
         );
     }
@@ -1557,17 +1397,6 @@ pub(super) async fn handle_forget_pending_input(
 
 const DEFAULT_SESSION_TITLE: &str = "New Session";
 
-fn is_transient_create_sync_err(err: &PortError) -> bool {
-    matches!(
-        err.kind,
-        PortErrorKind::Unavailable | PortErrorKind::Timeout
-    )
-}
-
-fn create_rejected(method: &str, reason: Option<CreateSessionRejectReason>) -> PortResult<Value> {
-    encode_result(method, CreateSessionResult::Rejected { reason })
-}
-
 pub(super) async fn handle_create_session(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
@@ -1589,24 +1418,34 @@ async fn handle_create_session_inner(
             "invalid_params: workspaceId is required",
         ));
     };
-    pregate_workspace_write(runtime, ws_for_gate).await?;
-
-    let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
-    let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
-    let user_id = require_user_id(runtime, parsed.user_id.as_deref()).await?;
-
+    let reject_meta = |err: &PortError| {
+        map_pre_meta_create_err(
+            "createSession",
+            err,
+            CreateSessionRejectReason::MetadataNotReady,
+        )
+    };
+    if let Err(err) = pregate_workspace_write(runtime, ws_for_gate).await {
+        return reject_meta(&err);
+    }
+    let (ws, ns, catalog_coord) = match resolve_s1_ctx(runtime, effective_workspace.clone()).await {
+        Ok(ctx) => ctx,
+        Err(err) => return reject_meta(&err),
+    };
+    let (_ws2, _ns2, session_coord) = match resolve_s2_ctx(runtime, effective_workspace).await {
+        Ok(ctx) => ctx,
+        Err(err) => return reject_meta(&err),
+    };
+    let user_id = match require_user_id(runtime, parsed.user_id.as_deref()).await {
+        Ok(uid) => uid,
+        Err(err) => return reject_meta(&err),
+    };
     let snap = match catalog_coord
         .ensure_snapshot(!runtime.read_only_offline())
         .await
     {
         Ok(s) => s,
-        Err(err) if is_transient_create_sync_err(&err) => {
-            return create_rejected(
-                "createSession",
-                Some(CreateSessionRejectReason::MetadataNotReady),
-            );
-        }
-        Err(err) => return Err(err),
+        Err(err) => return reject_meta(&err),
     };
     let security_mode = runtime.e2ee_engine().workspace_security_mode(&ws);
     let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
@@ -1629,24 +1468,12 @@ async fn handle_create_session_inner(
         )
         .await
         {
-            if is_transient_create_sync_err(&err) {
-                return create_rejected(
-                    "createSession",
-                    Some(CreateSessionRejectReason::MetadataNotReady),
-                );
-            }
-            return Err(err);
+            return reject_meta(&err);
         }
     }
     let scan = match scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await {
         Ok(s) => s,
-        Err(err) if is_transient_create_sync_err(&err) => {
-            return create_rejected(
-                "createSession",
-                Some(CreateSessionRejectReason::MetadataNotReady),
-            );
-        }
-        Err(err) => return Err(err),
+        Err(err) => return reject_meta(&err),
     };
     let meta_rows = map_to_flock_rows(&scan.rows);
 
@@ -1654,12 +1481,7 @@ async fn handle_create_session_inner(
     if let Some(reason) =
         check_session_quota_reason(parsed.billing_entitlement.as_ref(), Some(session_count))
     {
-        return encode_result(
-            "createSession",
-            CreateSessionResult::Rejected {
-                reason: Some(map_quota_reject(reason)),
-            },
-        );
+        return create_rejected("createSession", Some(map_quota_reject(reason)));
     }
 
     let sid_raw = match parsed
@@ -1668,24 +1490,20 @@ async fn handle_create_session_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(explicit) => {
-            if !validate_uuid_like(explicit) {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "invalid_session: sessionId must be a valid UUID",
-                ));
-            }
-            explicit.to_string()
-        }
-        None => random_uuid_v4()?,
+        Some(explicit) if validate_uuid_like(explicit) => explicit.to_string(),
+        Some(_) => return create_rejected("createSession", None),
+        None => match random_uuid_v4() {
+            Ok(id) => id,
+            Err(_) => return create_rejected("createSession", None),
+        },
     };
     let sid = SessionId(sid_raw.clone());
     let doc_id = session_doc_id(&sid);
     if session_present(&meta_rows, &doc_id) {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
-            "session_already_exists",
-        ));
+        return encode_result(
+            "createSession",
+            CreateSessionResult::Unknown { session: None },
+        );
     }
 
     if machine_id.is_empty() || agent_config_id.is_empty() {
@@ -1735,13 +1553,11 @@ async fn handle_create_session_inner(
         )
         .await
         {
-            if is_transient_create_sync_err(&err) {
-                return create_rejected(
-                    "createSession",
-                    Some(CreateSessionRejectReason::MachineNotReady),
-                );
-            }
-            return Err(err);
+            return map_pre_meta_create_err(
+                "createSession",
+                &err,
+                CreateSessionRejectReason::MachineNotReady,
+            );
         }
         fresh_rows = read_machine_rows(runtime, &ws, &machine_id).await;
     }
@@ -1887,25 +1703,25 @@ async fn handle_create_session_inner(
         });
 
     if let Some(ref opts) = parsed.config_option_values
-        && let Err(err) = validate_config_option_values(opts)
+        && validate_config_option_values(opts).is_err()
     {
-        return Err(PortError::new(PortErrorKind::InvalidInput, err));
+        return create_rejected("createSession", None);
     }
-
-    let attachments = normalize_and_validate_attachments(
+    let Ok(attachments) = normalize_and_validate_attachments(
         parsed.attachment_blocks.as_deref(),
         parsed.attachments.as_deref(),
         parsed.images.as_deref(),
         parsed.files.as_deref(),
-    )
-    .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
+    ) else {
+        return create_rejected("createSession", None);
+    };
 
     let quotes = parsed.quotes.clone().unwrap_or_default();
     let local_project = project_obj
         .as_ref()
         .filter(|p| p["kind"] == "local")
         .and_then(|p| trimmed_str(p.get("localProjectId")));
-    let expanded_prompt = super::collab::expand_turn_references(
+    let expanded_prompt = match super::collab::expand_turn_references(
         runtime,
         &ws,
         &ns,
@@ -1913,23 +1729,29 @@ async fn handle_create_session_inner(
         Some(machine_id.as_str()),
         local_project.as_deref(),
     )
-    .await?;
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => return reject_meta(&err),
+    };
     let (composed_text, spans) = append_message_quotes(expanded_prompt.trim(), Vec::new(), &quotes);
     let has_initial_turn = !composed_text.is_empty() || !attachments.is_empty();
 
     let now_ms = now_epoch_ms(runtime);
     let iso = now_iso(now_ms);
     let initial_turn_id = if has_initial_turn {
-        Some(
-            parsed
-                .turn_id
-                .as_deref()
-                .or(parsed.id.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .map_or_else(random_uuid_v4, Ok)?,
-        )
+        match parsed
+            .turn_id
+            .as_deref()
+            .or(parsed.id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .map_or_else(random_uuid_v4, Ok)
+        {
+            Ok(id) => Some(id),
+            Err(_) => return create_rejected("createSession", None),
+        }
     } else {
         None
     };
@@ -2020,17 +1842,19 @@ async fn handle_create_session_inner(
         .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect();
     let initial_mcp_ids = match initial_turn_id {
-        Some(_) => {
-            super::collab::session_mcp_selection(
-                runtime,
-                &ws,
-                &meta_kv,
-                &[],
-                None,
-                parsed.mcp_server_ids.clone(),
-            )
-            .await?
-        }
+        Some(_) => match super::collab::session_mcp_selection(
+            runtime,
+            &ws,
+            &meta_kv,
+            &[],
+            None,
+            parsed.mcp_server_ids.clone(),
+        )
+        .await
+        {
+            Ok(ids) => ids,
+            Err(err) => return reject_meta(&err),
+        },
         None => parsed.mcp_server_ids.clone(),
     };
 
@@ -2089,7 +1913,7 @@ async fn handle_create_session_inner(
     });
     let mut initial_mq_item = initial_mq_item;
     if let (Some(item), Some(tid)) = (initial_mq_item.as_mut(), initial_turn_id.as_deref()) {
-        let intent = sign_member_turn(
+        let intent = match sign_member_turn(
             runtime,
             &ws,
             &machine_id,
@@ -2097,12 +1921,13 @@ async fn handle_create_session_inner(
             tid,
             &item["acpSessionConfig"],
         )
-        .await?;
+        .await
+        {
+            Ok(i) => i,
+            Err(err) => return reject_meta(&err),
+        };
         if encrypted && intent.is_none() {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_workspace_locked",
-            ));
+            return create_rejected("createSession", None);
         }
         if let Some(intent) = intent {
             item["e2eeIntent"] = json!(intent);
@@ -2126,7 +1951,7 @@ async fn handle_create_session_inner(
         agent_type: Some(agent_type),
     };
 
-    init_new_session_doc_cas(
+    if let Err(err) = init_new_session_doc_cas(
         &doc,
         ReadMode::LocalOnly,
         &sid,
@@ -2147,13 +1972,21 @@ async fn handle_create_session_inner(
                 .map(|tid| (tid, user_id.as_str()))
         },
     )
-    .await?;
+    .await
+    {
+        return reject_meta(&err);
+    }
 
     let remote_configured = session_coord.is_remote_configured();
+    let create_unknown = |sess: Option<CreatedSession>| {
+        encode_result(
+            "createSession",
+            CreateSessionResult::Unknown { session: sess },
+        )
+    };
 
     // 1b. For Roost sessions with an initial prompt, persist `humanInputReceipts`, atomically
-    //     write and seal the Roost `primary` turn, and confirm upload BEFORE publishing `:meta`
-    //     `latestUserMsgId` so neither daemon strands an unactivated turn nor retires missingHistory.
+    //     write and seal the Roost `primary` turn, and confirm upload BEFORE publishing `:meta`.
     //     For Loro / promptless sessions, confirm `:s:<sid>` upload before publishing `:meta`.
     let mut initial_turn_dispatch: Option<(String, Value)> = None;
     if is_roost_backend
@@ -2177,21 +2010,15 @@ async fn handle_create_session_inner(
             trimmed_str(item.get("e2eeIntent")),
             &meta_kv,
         ))
-        .await?
+        .await
         {
-            RoostInitialTurnWriteOutcome::Confirmed { normalized_cfg } => {
+            Ok(RoostInitialTurnWriteOutcome::Confirmed { normalized_cfg }) => {
                 meta_map.push(("messageQueueUpdatedAt", json!(now_ms)));
                 meta_map.push(("latestUserMsgId", json!(tid)));
                 initial_turn_dispatch = Some((tid.to_string(), normalized_cfg));
             }
-            RoostInitialTurnWriteOutcome::Unconfirmed => {
-                return encode_result(
-                    "createSession",
-                    CreateSessionResult::Unknown {
-                        session: Some(created),
-                    },
-                );
-            }
+            Ok(RoostInitialTurnWriteOutcome::Unconfirmed) => return create_unknown(Some(created)),
+            Err(err) => return reject_meta(&err),
         }
     } else {
         let doc_upload = confirm_room_upload_bounded(
@@ -2206,21 +2033,11 @@ async fn handle_create_session_inner(
         .await;
         if doc_upload != RoostUploadOutcome::Confirmed {
             if initial_turn_id.is_none() {
-                // Promptless `createSession`/`createTab`: no user turn was written and `:meta`
-                // was never published (`init_new_session_doc_cas` is idempotent on retry with
-                // the same `sessionId`). Returning `Rejected` lets `OutboxDispatcher.swift`
-                // retry transient outages (`MetadataNotReady`) or surface upload refusals
-                // cleanly instead of deadlocking permanently in `phase = "unknown"`.
                 let reason = matches!(doc_upload, RoostUploadOutcome::OfflineOrTimeout { .. })
                     .then_some(CreateSessionRejectReason::MetadataNotReady);
                 return create_rejected("createSession", reason);
             }
-            return encode_result(
-                "createSession",
-                CreateSessionResult::Unknown {
-                    session: Some(created),
-                },
-            );
+            return create_unknown(Some(created));
         }
         if let (Some(item), Some(tid)) = (initial_mq_item.as_ref(), initial_turn_id.as_deref()) {
             initial_turn_dispatch = Some((tid.to_string(), item["acpSessionConfig"].clone()));
@@ -2230,17 +2047,23 @@ async fn handle_create_session_inner(
     // 2. Atomically publish Meta Flock entry (`["e", "session-{sid}"] = true`, `["m", "session-{sid}", ...]`).
     let mut wire_fields = Vec::with_capacity(meta_map.len());
     for (k, v) in &meta_map {
-        wire_fields.push(((*k).to_string(), wire_value_from_json(v)?));
+        match wire_value_from_json(v) {
+            Ok(wv) => wire_fields.push(((*k).to_string(), wv)),
+            Err(_) if initial_turn_id.is_some() => return create_unknown(Some(created)),
+            Err(_) => return create_rejected("createSession", None),
+        }
     }
     let mut meta_written = false;
     for _attempt in 0..S3_S4_CAS_RETRIES {
-        let latest_scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
+        let latest_scan =
+            match scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await {
+                Ok(s) => s,
+                Err(_) if initial_turn_id.is_some() => return create_unknown(Some(created)),
+                Err(err) => return reject_meta(&err),
+            };
         let latest_rows = map_to_flock_rows(&latest_scan.rows);
         if session_present(&latest_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "session_already_exists",
-            ));
+            return create_unknown(Some(created));
         }
         let ops = upsert_doc(&doc_id, wire_fields.clone(), std::iter::empty::<String>());
         let pre = WritePrecondition::Cas {
@@ -2252,14 +2075,16 @@ async fn handle_create_session_inner(
                 break;
             }
             Err(err) if is_precondition_failed(&err) => continue,
-            Err(err) => return Err(map_client_err(err)),
+            Err(_) if initial_turn_id.is_some() => return create_unknown(Some(created)),
+            Err(err) => return reject_meta(&map_client_err(err)),
         }
     }
     if !meta_written {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
-            "createSession meta publish conflicted after CAS retries",
-        ));
+        return if initial_turn_id.is_some() {
+            create_unknown(Some(created))
+        } else {
+            create_rejected("createSession", None)
+        };
     }
 
     let mut initial_rpc_delivered_tid: Option<String> = None;
@@ -2295,7 +2120,7 @@ async fn handle_create_session_inner(
     };
 
     // 3. Flush catalog projection & immediately open/subscribe to the new session.
-    catalog_coord.flush_after_mutation().await?;
+    drop(catalog_coord.flush_after_mutation().await);
     drop(
         session_coord
             .open_session(
@@ -2341,19 +2166,25 @@ pub(super) async fn handle_create_tab(
             "invalid_params: workspaceId is required",
         ));
     };
-    pregate_workspace_write(runtime, ws_for_gate).await?;
-    let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
+    let reject_tab = |err: &PortError| {
+        map_pre_meta_create_err(
+            "createTab",
+            err,
+            CreateSessionRejectReason::MetadataNotReady,
+        )
+    };
+    if let Err(err) = pregate_workspace_write(runtime, ws_for_gate).await {
+        return reject_tab(&err);
+    }
+    let (ws, ns, catalog_coord) = match resolve_s1_ctx(runtime, effective_workspace.clone()).await {
+        Ok(ctx) => ctx,
+        Err(err) => return reject_tab(&err),
+    };
     if let Err(err) = catalog_coord
         .ensure_snapshot(!runtime.read_only_offline())
         .await
     {
-        if is_transient_create_sync_err(&err) {
-            return create_rejected(
-                "createTab",
-                Some(CreateSessionRejectReason::MetadataNotReady),
-            );
-        }
-        return Err(err);
+        return reject_tab(&err);
     }
     let mut meta_already_pulled_strict = false;
     if parsed.prefer_roost == Some(true)
@@ -2376,25 +2207,13 @@ pub(super) async fn handle_create_tab(
         )
         .await
         {
-            if is_transient_create_sync_err(&err) {
-                return create_rejected(
-                    "createTab",
-                    Some(CreateSessionRejectReason::MetadataNotReady),
-                );
-            }
-            return Err(err);
+            return reject_tab(&err);
         }
         meta_already_pulled_strict = true;
     }
     let scan = match scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await {
         Ok(s) => s,
-        Err(err) if is_transient_create_sync_err(&err) => {
-            return create_rejected(
-                "createTab",
-                Some(CreateSessionRejectReason::MetadataNotReady),
-            );
-        }
-        Err(err) => return Err(err),
+        Err(err) => return reject_tab(&err),
     };
     let meta_rows = map_to_flock_rows(&scan.rows);
 

@@ -16,7 +16,7 @@ use loro_repo_client::loro_repo_types::{
     ClientRequest, RepoError, RoomKey, RoomKind, RoostIndexKey, RoostQuery, RpcResult, WirePath,
 };
 use loro_repo_client::{ClientError, Namespace, ReadMode, RoostHandle};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::roost_ops::{
@@ -28,11 +28,7 @@ use super::roost_write::{
     AtomicRoostWriteResult, CLIENT_ONCE_TURNS_TABLE, ROOST_UPLOAD_ACK_TIMEOUT_MS,
     roost_binding_key_b64, session_roost_and_doc_rooms,
 };
-use super::turns_helpers::publish_send_meta_cas;
-use super::{
-    best_effort_feature_rpc, load_session_meta_fields_cas, read_session_doc_root, trimmed_str,
-};
-use crate::catalog_sync::WorkspaceCatalogCoordinator;
+use super::{load_session_meta_fields_cas, read_session_doc_root, trimmed_str};
 use crate::rooms::{json_from_wire_value, session_doc, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
     MC_IDX_BIZ_TABLE, MC_IDX_SUPP_TABLE, McTurnKind, UnconfirmedUploadRecord,
@@ -491,40 +487,8 @@ fn doc_has_human_input_receipt(doc_root: &Value, turn_id: &str) -> bool {
         .is_some()
 }
 
-fn loro_user_turn_status(doc_root: &Value, turn_id: &str) -> Option<String> {
-    doc_root
-        .get("history")
-        .and_then(Value::as_array)
-        .and_then(|hist| {
-            hist.iter().rev().find(|row| {
-                row.get("role").and_then(Value::as_str) == Some("user")
-                    && row.get("id").and_then(Value::as_str) == Some(turn_id)
-            })
-        })
-        .map(|row| {
-            row.get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("pending")
-                .to_string()
-        })
-}
-
-fn loro_has_completed_assistant(doc_root: &Value, turn_id: &str) -> bool {
-    doc_root
-        .get("history")
-        .and_then(Value::as_array)
-        .is_some_and(|hist| {
-            hist.iter().any(|row| {
-                row.get("role").and_then(Value::as_str) == Some("assistant")
-                    && row.get("userTurnId").and_then(Value::as_str) == Some(turn_id)
-                    && (row.get("finished").and_then(Value::as_bool) == Some(true)
-                        || row.get("endedAt").is_some_and(Value::is_number))
-            })
-        })
-}
-
-/// Shared status classification for an existing user turn (Roost or Loro). Returns `None` ONLY
-/// when `status ∈ {"pending", "seen"}` and neither `:meta` nor `has_assistant_reply` has settled it.
+/// Status classification for an existing Roost user turn. Returns `None` ONLY when
+/// `status ∈ {"pending", "seen"}` and neither `:meta` nor `has_assistant_reply` has settled it.
 fn classify_existing_user_turn_status(
     session_coord: &WorkspaceSessionCoordinator,
     sid: &SessionId,
@@ -626,99 +590,21 @@ fn classify_existing_user_turn_status(
     }
 }
 
+/// Pre-send replay guard for Roost sessions (`REQ-WRITE-02`, `REQ-WRITE-08`, `INV-7`).
 #[allow(clippy::too_many_arguments)]
-async fn replay_existing_loro_direct_turn(
+pub(super) async fn inspect_existing_roost_turn_for_send_turn(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     ns: &Namespace,
     sid: &SessionId,
-    catalog_coord: &Arc<WorkspaceCatalogCoordinator>,
-    session_coord: &Arc<WorkspaceSessionCoordinator>,
-    turn_id: &str,
-    target_machine_id: &str,
-    user_id: &str,
-    now_ms: u64,
-    iso: &str,
-    input_config: &Value,
-    remote_configured: bool,
-) -> PortResult<SendTurnResult> {
-    session_coord.mark_uncertain_input(sid, turn_id.to_string());
-    Box::pin(publish_send_meta_cas(
-        runtime, ws, ns, sid, turn_id, now_ms, true,
-    ))
-    .await?;
-    let meta_upload = confirm_room_upload_bounded(
-        runtime,
-        ns,
-        ws,
-        sid,
-        &[RoomKey::meta()],
-        remote_configured,
-        ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    )
-    .await;
-    if let Some(reason) = meta_upload.failure_reason(None) {
-        drop(catalog_coord.flush_after_mutation().await);
-        drop(session_coord.refresh_session(sid, false, true).await);
-        return Ok(SendTurnResult::Unknown {
-            id: turn_id.to_string(),
-            reason,
-        });
-    }
-    session_coord.clear_steer_receipt(sid, turn_id);
-    session_coord.clear_uncertain_input(sid, turn_id);
-    let mut rpc_accepted = None;
-    if !target_machine_id.is_empty()
-        && let Ok(reply) = best_effort_feature_rpc(
-            runtime,
-            ws,
-            target_machine_id,
-            "session/dispatch-turn",
-            json!({
-                "sessionId": sid.0,
-                "userTurnId": turn_id,
-                "userId": user_id,
-                "timestamp": iso,
-                "inputConfig": input_config,
-            }),
-        )
-        .await
-    {
-        let accepted = reply.get("accepted").and_then(Value::as_bool) == Some(true);
-        if accepted {
-            session_coord.mark_rpc_delivered(sid, turn_id.to_string());
-        }
-        rpc_accepted = Some(accepted);
-    }
-    catalog_coord.flush_after_mutation().await?;
-    drop(session_coord.refresh_session(sid, false, true).await);
-    Ok(SendTurnResult::Accepted {
-        id: turn_id.to_string(),
-        rpc_accepted,
-    })
-}
-
-/// Unified pre-send replay guard shared symmetrically across Roost and Loro (`INV-6`, `INV-7`).
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn inspect_existing_turn_for_send_turn(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-    ns: &Namespace,
-    sid: &SessionId,
-    catalog_coord: &Arc<WorkspaceCatalogCoordinator>,
     session_coord: &Arc<WorkspaceSessionCoordinator>,
     meta_fields: &BTreeMap<String, Value>,
     session_root: &Value,
-    is_roost: bool,
     encrypted: bool,
     local_owner_hex: Option<&str>,
     turn_id: &str,
     active_target: Option<&str>,
-    target_machine_id: &str,
-    user_id: &str,
     now_ms: u64,
-    iso: &str,
-    input_config: &Value,
 ) -> PortResult<ExistingSendTurnDecision> {
     let mut live_meta = meta_fields.clone();
     let mut live_doc = session_root.clone();
@@ -730,100 +616,80 @@ pub(super) async fn inspect_existing_turn_for_send_turn(
         || meta_has_queue_promotion_entry(&live_meta, turn_id);
     let remote_configured = session_coord.is_remote_configured();
 
-    // 1. Pre-sync lookup for existing user turn status.
-    let mut existing_status: Option<String>;
+    // 1. Pre-sync lookup for existing Roost user turn status.
     let mut pre_sync_suppressed: Option<String> = None;
-    if is_roost {
-        match inspect_roost_turn_status_for_replay(
-            runtime,
-            ns,
-            ws,
-            sid,
-            turn_id,
-            encrypted,
-            local_owner_hex,
-        )
-        .await?
-        {
-            RoostReplayTurnLookup::Superseded => {
-                session_coord.clear_steer_receipt(sid, turn_id);
-                session_coord.clear_uncertain_input(sid, turn_id);
-                drop(session_coord.refresh_session(sid, false, true).await);
-                return Ok(ExistingSendTurnDecision::Return(SendTurnResult::Unknown {
-                    id: turn_id.to_string(),
-                    reason: Some("superseded".to_string()),
-                }));
-            }
-            RoostReplayTurnLookup::Active(state) => {
-                pre_sync_suppressed = state.suppressed_turn_ids.first().cloned();
-                existing_status = Some(state.status);
-            }
-            RoostReplayTurnLookup::Absent => existing_status = None,
+    let mut existing_status: Option<String> = match inspect_roost_turn_status_for_replay(
+        runtime,
+        ns,
+        ws,
+        sid,
+        turn_id,
+        encrypted,
+        local_owner_hex,
+    )
+    .await?
+    {
+        RoostReplayTurnLookup::Superseded => {
+            session_coord.clear_steer_receipt(sid, turn_id);
+            session_coord.clear_uncertain_input(sid, turn_id);
+            drop(session_coord.refresh_session(sid, false, true).await);
+            return Ok(ExistingSendTurnDecision::Return(SendTurnResult::Unknown {
+                id: turn_id.to_string(),
+                reason: Some("superseded".to_string()),
+            }));
         }
-    } else {
-        existing_status = loro_user_turn_status(&live_doc, turn_id);
-    }
+        RoostReplayTurnLookup::Active(state) => {
+            pre_sync_suppressed = state.suppressed_turn_ids.first().cloned();
+            Some(state.status)
+        }
+        RoostReplayTurnLookup::Absent => None,
+    };
     let pre_sync_had_user = existing_status.is_some();
 
     // 2. When any local replay signal exists, confirm upload & re-read `:meta`, `:s:<sid>`, and
-    //    (for Roost) `{ws}:sh:{sid}` before evaluating settled/removed/terminal outcomes.
+    //    `{ws}:sh:{sid}` before evaluating settled/removed/terminal outcomes.
     if pre_sync_had_user || has_replay_signal {
         let steer_pending_target = (existing_status.as_deref() == Some("pending_apply"))
             .then_some(active_target)
             .flatten();
-        let upload = if is_roost {
-            let tracker_kind = match (
-                pre_sync_suppressed.is_some(),
-                existing_status.as_deref() == Some("pending_apply"),
-            ) {
-                (true, true) => "guide_turn",
-                (true, false) => "user_turn",
-                (false, _) => "replay_drain",
-            };
-            let marker = AtomicRoostWriteResult {
-                turn_id_hex: pre_sync_suppressed,
-                sealed_hash: None,
-                replayed: true,
-            };
-            let tracker = RoostPendingUploadTracker::begin(
-                runtime,
-                ns,
-                ws,
-                sid,
-                session_coord,
-                &marker,
-                tracker_kind,
-                turn_id,
-                now_ms,
-                remote_configured,
-            )
-            .await?;
-            let rooms = session_roost_and_doc_rooms(ws, sid);
-            let outcome = confirm_room_upload_bounded(
-                runtime,
-                ns,
-                ws,
-                sid,
-                &rooms,
-                remote_configured,
-                ROOST_UPLOAD_ACK_TIMEOUT_MS,
-            )
-            .await;
-            tracker.finish(runtime, ws, &outcome).await?;
-            outcome
-        } else {
-            let doc_room = RoomKey::doc(session_doc_id(sid));
-            confirm_room_upload_bounded(
-                runtime,
-                ns,
-                ws,
-                sid,
-                std::slice::from_ref(&doc_room),
-                remote_configured,
-                ROOST_UPLOAD_ACK_TIMEOUT_MS,
-            )
-            .await
+        let tracker_kind = match (
+            pre_sync_suppressed.is_some(),
+            existing_status.as_deref() == Some("pending_apply"),
+        ) {
+            (true, true) => "guide_turn",
+            (true, false) => "user_turn",
+            (false, _) => "replay_drain",
         };
+        let marker = AtomicRoostWriteResult {
+            turn_id_hex: pre_sync_suppressed,
+            sealed_hash: None,
+            replayed: true,
+        };
+        let tracker = RoostPendingUploadTracker::begin(
+            runtime,
+            ns,
+            ws,
+            sid,
+            session_coord,
+            &marker,
+            tracker_kind,
+            turn_id,
+            now_ms,
+            remote_configured,
+        )
+        .await?;
+        let rooms = session_roost_and_doc_rooms(ws, sid);
+        let upload = confirm_room_upload_bounded(
+            runtime,
+            ns,
+            ws,
+            sid,
+            &rooms,
+            remote_configured,
+            ROOST_UPLOAD_ACK_TIMEOUT_MS,
+        )
+        .await;
+        tracker.finish(runtime, ws, &upload).await?;
         if let Some(reason) = upload.failure_reason(Some("roost_upload_unconfirmed")) {
             if let Some(target) = steer_pending_target {
                 mark_steer_unknown(session_coord, sid, turn_id, target);
@@ -862,32 +728,28 @@ pub(super) async fn inspect_existing_turn_for_send_turn(
             Err(err) => return Err(err),
         };
         in_mq = doc_has_mq_item(&live_doc, turn_id);
-        existing_status = if is_roost {
-            match inspect_roost_turn_status_for_replay(
-                runtime,
-                ns,
-                ws,
-                sid,
-                turn_id,
-                encrypted,
-                local_owner_hex,
-            )
-            .await?
-            {
-                RoostReplayTurnLookup::Superseded => {
-                    session_coord.clear_steer_receipt(sid, turn_id);
-                    session_coord.clear_uncertain_input(sid, turn_id);
-                    drop(session_coord.refresh_session(sid, false, true).await);
-                    return Ok(ExistingSendTurnDecision::Return(SendTurnResult::Unknown {
-                        id: turn_id.to_string(),
-                        reason: Some("superseded".to_string()),
-                    }));
-                }
-                RoostReplayTurnLookup::Active(state) => Some(state.status),
-                RoostReplayTurnLookup::Absent => None,
+        existing_status = match inspect_roost_turn_status_for_replay(
+            runtime,
+            ns,
+            ws,
+            sid,
+            turn_id,
+            encrypted,
+            local_owner_hex,
+        )
+        .await?
+        {
+            RoostReplayTurnLookup::Superseded => {
+                session_coord.clear_steer_receipt(sid, turn_id);
+                session_coord.clear_uncertain_input(sid, turn_id);
+                drop(session_coord.refresh_session(sid, false, true).await);
+                return Ok(ExistingSendTurnDecision::Return(SendTurnResult::Unknown {
+                    id: turn_id.to_string(),
+                    reason: Some("superseded".to_string()),
+                }));
             }
-        } else {
-            loro_user_turn_status(&live_doc, turn_id)
+            RoostReplayTurnLookup::Active(state) => Some(state.status),
+            RoostReplayTurnLookup::Absent => None,
         };
     }
 
@@ -905,22 +767,18 @@ pub(super) async fn inspect_existing_turn_for_send_turn(
         return Ok(ExistingSendTurnDecision::Return(early));
     }
 
-    let has_assistant_reply = if is_roost {
-        has_authoritative_roost_assistant_reply_for_ns(
-            runtime,
-            ns,
-            ws,
-            sid,
-            turn_id,
-            encrypted,
-            local_owner_hex,
-        )
-        .await?
-    } else {
-        loro_has_completed_assistant(&live_doc, turn_id)
-    };
+    let has_assistant_reply = has_authoritative_roost_assistant_reply_for_ns(
+        runtime,
+        ns,
+        ws,
+        sid,
+        turn_id,
+        encrypted,
+        local_owner_hex,
+    )
+    .await?;
 
-    // 4. Existing user turn in history / Roost.
+    // 4. Existing Roost user turn.
     if let Some(status) = existing_status {
         if let Some(early) = classify_existing_user_turn_status(
             session_coord,
@@ -934,30 +792,10 @@ pub(super) async fn inspect_existing_turn_for_send_turn(
             drop(session_coord.refresh_session(sid, false, true).await);
             return Ok(ExistingSendTurnDecision::Return(early));
         }
-        if is_roost {
-            return Ok(ExistingSendTurnDecision::ReplayExistingRoostDirect);
-        }
-        let replayed = replay_existing_loro_direct_turn(
-            runtime,
-            ws,
-            ns,
-            sid,
-            catalog_coord,
-            session_coord,
-            turn_id,
-            target_machine_id,
-            user_id,
-            now_ms,
-            iso,
-            input_config,
-            remote_configured,
-        )
-        .await?;
-        return Ok(ExistingSendTurnDecision::Return(replayed));
+        return Ok(ExistingSendTurnDecision::ReplayExistingRoostDirect);
     }
 
-    // 5. No user row in history / Roost: check settled `:meta`, assistant reply, `mq`, and
-    //    non-resurrection guards.
+    // 5. No user row in Roost: check settled `:meta`, assistant reply, `mq`, and non-resurrection.
     if let Some(early) = classify_meta_for_send_replay_stage(
         &live_meta,
         session_coord,
@@ -995,11 +833,7 @@ pub(super) async fn inspect_existing_turn_for_send_turn(
     }
     if pre_sync_had_user || pre_sync_in_mq || doc_has_human_input_receipt(&live_doc, turn_id) {
         let reason = if pre_sync_had_user {
-            if is_roost {
-                "roost_replay_target_missing"
-            } else {
-                "turn_removed"
-            }
+            "roost_replay_target_missing"
         } else {
             "queue_item_removed"
         };
