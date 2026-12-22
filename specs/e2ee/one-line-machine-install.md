@@ -351,8 +351,8 @@ Current state of the code:
   [What the approval shows](#what-the-approval-shows) is planned.
 - Step 5 is not implemented. Pairing replaces the recorded workspace instead of adding to
   the list, and the daemon refuses to start with more than one.
-- Decision 13 is partial. The terminal looks up the account and workspace names and shows
-  them with the pairing summary, or shows the workspace ID when it has no name.
+- Decision 13 is implemented. The names appear before the claim and again with the pairing
+  summary.
 
 ## Evidence
 
