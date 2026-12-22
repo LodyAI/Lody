@@ -2009,6 +2009,12 @@ impl LoroE2eeRuntimeEngine {
             "desktop_recent_account_security_events" => {
                 self.handle_desktop_recent_account_security_events().await
             }
+            "desktop_recovery_passkey_available" => {
+                self.handle_desktop_recovery_passkey_available().await
+            }
+            "desktop_recovery_passkey_default_label" => {
+                self.handle_desktop_recovery_passkey_default_label().await
+            }
             "desktop_create_recovery_vault" => {
                 self.handle_desktop_create_recovery_vault(payload).await
             }
@@ -2028,6 +2034,28 @@ impl LoroE2eeRuntimeEngine {
             "desktop_setup_recovery_for_workspaces" => {
                 self.handle_desktop_setup_recovery_for_workspaces(payload)
                     .await
+            }
+            "desktop_list_recovery_passkeys" => {
+                self.handle_desktop_list_recovery_passkeys(payload).await
+            }
+            "desktop_add_recovery_passkey" => {
+                self.handle_desktop_add_recovery_passkey(payload).await
+            }
+            "desktop_remove_recovery_passkey" => {
+                self.handle_desktop_remove_recovery_passkey(payload).await
+            }
+            "desktop_begin_recovery_replacement" => {
+                self.handle_desktop_begin_recovery_replacement().await
+            }
+            "desktop_replace_recovery_vault" => {
+                self.handle_desktop_replace_recovery_vault(payload).await
+            }
+            "desktop_continue_recovery_replacement" => {
+                self.handle_desktop_continue_recovery_replacement(payload)
+                    .await
+            }
+            "desktop_abandon_recovery_replacement" => {
+                self.handle_desktop_abandon_recovery_replacement().await
             }
             "desktop_inspect_recovery_file" => self.handle_desktop_inspect_recovery_file().await,
             "desktop_restore_from_recovery_file" => {

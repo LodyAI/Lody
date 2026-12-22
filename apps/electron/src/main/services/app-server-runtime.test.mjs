@@ -976,7 +976,8 @@ void test(
     identity = { userId: null, generation: 2 }
     token = null
     assert.deepEqual((await call('host/auth-token', query)).result, {})
-    assert.equal((await call('host/passkey-assert', {})).error.code, -32601)
+    assert.equal((await call('host/passkey-assert', {})).error.code, -32005)
+    assert.equal((await call('host/unknown-method', {})).error.code, -32601)
   }
 )
 
@@ -2736,9 +2737,12 @@ void test('E2EE-PR 2: logout invalidates access fence without reissuing ports an
   }
 })
 
-void test('DesktopHost handlers: host/recovery-file-dialog bridges native save/open dialogs without leaking secret files', async () => {
+void test('DesktopHost handlers: host/recovery-file-dialog and host/passkey-assert bridge native dialog and passkey port without leaking secret files', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'lody-host-recovery-'))
   try {
+    const prfRaw = new Uint8Array(32).fill(0x42)
+    let registerCalls = 0
+    let cancelNext = false
     const handlers = createHostRequestHandlers({
       dataDir: dir,
       safeStorage: {
@@ -2750,6 +2754,7 @@ void test('DesktopHost handlers: host/recovery-file-dialog bridges native save/o
       },
       packaged: false,
       devCustody: true,
+      defaultPasskeyLabel: () => 'Mac · macOS 15.0',
       recoveryFileDialog: {
         showSaveDialog: async (opts) => {
           assert.equal(opts.defaultPath, 'lody-recovery.lodyrecovery')
@@ -2759,6 +2764,29 @@ void test('DesktopHost handlers: host/recovery-file-dialog bridges native save/o
           canceled: false,
           filePaths: [join(dir, 'saved.lodyrecovery')]
         })
+      },
+      passkeyPort: {
+        available: async () => true,
+        register: async (req) => {
+          registerCalls += 1
+          assert.equal(req.rpId, 'lody.ai')
+          if (cancelNext) {
+            cancelNext = false
+            const err = new Error('cancelled')
+            err.code = 'e2ee_passkey_cancelled'
+            throw err
+          }
+          return { credentialId: Buffer.from([1, 2, 3, 4]).toString('base64url'), prfEnabled: true }
+        },
+        authenticate: async (req) => {
+          assert.equal(req.rpId, 'lody.ai')
+          return {
+            credentialId: Buffer.from([1, 2, 3, 4]).toString('base64url'),
+            userHandle: new Uint8Array(32).fill(0xaa),
+            userVerified: true,
+            prfFirst: prfRaw
+          }
+        }
       }
     })
 
@@ -2770,6 +2798,41 @@ void test('DesktopHost handlers: host/recovery-file-dialog bridges native save/o
 
     const openRes = await handlers['host/recovery-file-dialog']({ mode: 'open' })
     assert.deepEqual(openRes, { canceled: false, filePath: join(dir, 'saved.lodyrecovery') })
+
+    const availRes = await handlers['host/passkey-assert']({ mode: 'available' })
+    assert.equal(availRes.available, true)
+    assert.equal(availRes.defaultLabel, 'Mac · macOS 15.0')
+
+    const regRes = await handlers['host/passkey-assert']({
+      mode: 'register',
+      rpId: 'lody.ai',
+      userHandleB64: Buffer.alloc(32, 0xaa).toString('base64'),
+      userName: 'Lody recovery vault'
+    })
+    assert.equal(registerCalls, 1)
+    assert.equal(regRes.prfEnabled, true)
+    assert.equal(regRes.credentialIdB64, Buffer.from([1, 2, 3, 4]).toString('base64'))
+
+    cancelNext = true
+    const cancelRes = await handlers['host/passkey-assert']({
+      mode: 'register',
+      rpId: 'lody.ai',
+      userHandleB64: Buffer.alloc(32, 0xaa).toString('base64')
+    })
+    assert.equal(cancelRes.cancelled, true)
+
+    const authRes = await handlers['host/passkey-assert']({
+      mode: 'authenticate',
+      rpId: 'lody.ai',
+      allowCredentialIdsB64: [Buffer.from([1, 2, 3, 4]).toString('base64')]
+    })
+    assert.equal(authRes.userVerified, true)
+    assert.equal(authRes.prfEnabled, true)
+    assert.equal(authRes.prfOutputB64, Buffer.alloc(32, 0x42).toString('base64'))
+    assert.ok(
+      prfRaw.every((b) => b === 0),
+      'host handler must wipe prfFirst buffer after base64 encoding'
+    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

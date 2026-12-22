@@ -630,12 +630,21 @@ const RUST_ADMITTED_E2EE_ACTIONS = new Set([
   'desktop_transfer_ownership',
   'desktop_recovery_replacement_plan',
   'desktop_recent_account_security_events',
+  'desktop_recovery_passkey_available',
+  'desktop_recovery_passkey_default_label',
   'desktop_create_recovery_vault',
   'desktop_save_recovery_vault_file',
   'desktop_set_recovery_password',
   'desktop_remove_recovery_password',
   'desktop_setup_workspace_recovery',
   'desktop_setup_recovery_for_workspaces',
+  'desktop_list_recovery_passkeys',
+  'desktop_add_recovery_passkey',
+  'desktop_remove_recovery_passkey',
+  'desktop_begin_recovery_replacement',
+  'desktop_replace_recovery_vault',
+  'desktop_continue_recovery_replacement',
+  'desktop_abandon_recovery_replacement',
   'desktop_inspect_recovery_file',
   'desktop_restore_from_recovery_file'
 ])
@@ -3344,7 +3353,7 @@ void test('commitDoc retries and deduplicates recovery when initial ready resubs
   }
 })
 
-void test('E2EE recovery: renderer router routes all 10 PR 1 recovery channels through lody-app-server with zero Main fallback', async () => {
+void test('E2EE recovery: renderer router routes all 19 recovery channels through lody-app-server with zero Main fallback', async () => {
   const { port1, port2 } = createMockRendererPortPair()
   const client = new AppServerBridgeClient()
   client.attachPort(port1)
@@ -3374,6 +3383,12 @@ void test('E2EE recovery: renderer router routes all 10 PR 1 recovery channels t
       case 'desktop_recent_account_security_events':
         data = [{ id: 'ev-1', kind: 'vault_replacement_finished', occurredAt: 1700 }]
         break
+      case 'desktop_recovery_passkey_available':
+        data = { available: true }
+        break
+      case 'desktop_recovery_passkey_default_label':
+        data = { label: 'Mac · macOS 15.0' }
+        break
       case 'desktop_create_recovery_vault':
         data = { outcome: 'created', vaultId: 'v-1' }
         break
@@ -3402,6 +3417,27 @@ void test('E2EE recovery: renderer router routes all 10 PR 1 recovery channels t
           outcome: 'settled',
           results: [{ workspaceId: 'ws-rec-1', outcome: 'Committed', recoverable: true }]
         }
+        break
+      case 'desktop_list_recovery_passkeys':
+        data = {
+          outcome: 'listed',
+          passkeys: [{ entryId: sampleEntryId, label: 'Mac' }],
+          pending: []
+        }
+        break
+      case 'desktop_add_recovery_passkey':
+        data = { outcome: 'added', passkeys: 2 }
+        break
+      case 'desktop_remove_recovery_passkey':
+        data = { outcome: 'removed', passkeys: [], pending: [] }
+        break
+      case 'desktop_begin_recovery_replacement':
+        data = { outcome: 'begun', vaultId: 'v-2' }
+        break
+      case 'desktop_replace_recovery_vault':
+      case 'desktop_continue_recovery_replacement':
+      case 'desktop_abandon_recovery_replacement':
+        data = { outcome: 'Committed' }
         break
       case 'desktop_inspect_recovery_file':
         data = { outcome: 'opened', vaultId: 'v-1', workspaces: 1 }
@@ -3442,6 +3478,8 @@ void test('E2EE recovery: renderer router routes all 10 PR 1 recovery channels t
   try {
     assert.equal((await router.invoke('e2ee.recoveryReplacementPlan')).hasVault, true)
     assert.equal((await router.invoke('e2ee.recentAccountSecurityEvents'))[0].id, 'ev-1')
+    assert.equal(await router.invoke('e2ee.recoveryPasskeyAvailable'), true)
+    assert.equal(await router.invoke('e2ee.recoveryPasskeyDefaultLabel'), 'Mac · macOS 15.0')
     assert.deepEqual(await router.invoke('e2ee.createRecoveryVault', { method: 'file' }), {
       outcome: 'created',
       vaultId: 'v-1'
@@ -3473,6 +3511,33 @@ void test('E2EE recovery: renderer router routes all 10 PR 1 recovery channels t
       outcome: 'settled',
       results: [{ workspaceId: 'ws-rec-1', outcome: 'Committed', recoverable: true }]
     })
+    assert.equal((await router.invoke('e2ee.listRecoveryPasskeys', 'passkey')).outcome, 'listed')
+    assert.equal(
+      (await router.invoke('e2ee.addRecoveryPasskey', 'Spare Mac', 'passkey')).outcome,
+      'added'
+    )
+    assert.equal(
+      (await router.invoke('e2ee.removeRecoveryPasskey', sampleEntryId, 'passkey')).outcome,
+      'removed'
+    )
+    assert.deepEqual(await router.invoke('e2ee.beginRecoveryReplacement'), {
+      outcome: 'begun',
+      vaultId: 'v-2'
+    })
+    assert.deepEqual(
+      await router.invoke('e2ee.replaceRecoveryVault', { method: 'file', compromised: false }),
+      { outcome: 'Committed' }
+    )
+    assert.deepEqual(
+      await router.invoke('e2ee.continueRecoveryReplacement', {
+        compromised: true,
+        method: 'file'
+      }),
+      { outcome: 'Committed' }
+    )
+    assert.deepEqual(await router.invoke('e2ee.abandonRecoveryReplacement'), {
+      outcome: 'Committed'
+    })
     assert.deepEqual(await router.invoke('e2ee.inspectRecoveryFile'), {
       outcome: 'opened',
       vaultId: 'v-1',
@@ -3487,7 +3552,7 @@ void test('E2EE recovery: renderer router routes all 10 PR 1 recovery channels t
     assert.equal(progressEvents[0].operationId, 'op-1')
 
     assert.deepEqual(fallbackInvocations, [])
-    assert.equal(seenCommands.length, 11)
+    assert.equal(seenCommands.length, 20)
   } finally {
     client.close('test_done')
   }
@@ -3527,18 +3592,28 @@ void test('human-paced recovery actions survive past 30s renderer timeout while 
     const restorePromise = router.invoke('e2ee.restoreFromRecoveryFile', 'password', {
       password: 'pw-1'
     })
+    const addPasskeyPromise = router.invoke('e2ee.addRecoveryPasskey', 'MacBook', 'passkey')
+    const replacePromise = router.invoke('e2ee.replaceRecoveryVault', { method: 'passkey' })
     const statusPromise = router.invoke('e2ee.status', 'ws-1')
+    const passkeyAvailPromise = router.invoke('e2ee.recoveryPasskeyAvailable')
 
     await Promise.resolve()
     assert.ok(pending.has('desktop_create_recovery_vault'))
     assert.ok(pending.has('desktop_restore_from_recovery_file'))
+    assert.ok(pending.has('desktop_add_recovery_passkey'))
+    assert.ok(pending.has('desktop_replace_recovery_vault'))
     assert.ok(pending.has('desktop_status'))
+    assert.ok(pending.has('desktop_recovery_passkey_available'))
 
     // Advance past the default 30s renderer timeout.
     t.mock.timers.tick(35_000)
 
     await assert.rejects(
       () => statusPromise,
+      (err) => err instanceof Error && /timed out/i.test(err.message)
+    )
+    await assert.rejects(
+      () => passkeyAvailPromise,
       (err) => err instanceof Error && /timed out/i.test(err.message)
     )
 
@@ -3557,9 +3632,25 @@ void test('human-paced recovery actions survive past 30s renderer timeout while 
         reply: { kind: 'json', schema_version: 1, data: { outcome: 'restored', results: [] } }
       }
     })
+    port2.postMessage({
+      type: 'rpc-response',
+      id: pending.get('desktop_add_recovery_passkey'),
+      result: {
+        reply: { kind: 'json', schema_version: 1, data: { outcome: 'added', passkeys: 2 } }
+      }
+    })
+    port2.postMessage({
+      type: 'rpc-response',
+      id: pending.get('desktop_replace_recovery_vault'),
+      result: {
+        reply: { kind: 'json', schema_version: 1, data: { outcome: 'Committed' } }
+      }
+    })
 
     assert.deepEqual(await createPromise, { outcome: 'created', vaultId: 'v-late' })
     assert.deepEqual(await restorePromise, { outcome: 'restored', results: [] })
+    assert.deepEqual(await addPasskeyPromise, { outcome: 'added', passkeys: 2 })
+    assert.deepEqual(await replacePromise, { outcome: 'Committed' })
   } finally {
     client.close('test_done')
   }

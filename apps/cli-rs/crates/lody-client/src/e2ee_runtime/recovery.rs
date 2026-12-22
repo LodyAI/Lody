@@ -2250,21 +2250,25 @@ async fn unlock_runtime_with_cred(
     }
 }
 
-pub(super) async fn revoke_prior_recovery_devices(
+async fn revoke_matching_recovery_devices(
     engine: &LoroE2eeRuntimeEngine,
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     ws: &WorkspaceId,
     rt: &loro_e2ee::E2eeRuntime,
     gid: GroupId,
     mid: MembershipId,
-    keep_r: [u8; 32],
+    should_revoke: impl Fn(&[u8; 32]) -> bool,
 ) -> PortResult<()> {
+    // Finish or clear any staged rotation left by a previous interrupted revoke before reading the ledger.
+    drop(Box::pin(rt.resume_pending_rotations()).await);
     let (_recs, view) = fetch_and_verify_ledger_from_cloud(engine, cloud, &ws.0, gid).await?;
     let snap = view.inspect_state();
     let targets: Vec<[u8; 32]> = snap
         .devices
         .iter()
-        .filter(|&(d, v)| v.membership_id == mid && v.kind == DeviceKind::Recovery && *d != keep_r)
+        .filter(|&(d, v)| {
+            v.membership_id == mid && v.kind == DeviceKind::Recovery && should_revoke(d)
+        })
         .map(|(d, _)| *d)
         .collect();
     if targets.is_empty() {
@@ -2299,6 +2303,30 @@ pub(super) async fn revoke_prior_recovery_devices(
         v = Box::pin(fut).await?;
     }
     Ok(())
+}
+
+pub(super) async fn revoke_prior_recovery_devices(
+    engine: &LoroE2eeRuntimeEngine,
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    ws: &WorkspaceId,
+    rt: &loro_e2ee::E2eeRuntime,
+    gid: GroupId,
+    mid: MembershipId,
+    keep_r: [u8; 32],
+) -> PortResult<()> {
+    revoke_matching_recovery_devices(engine, cloud, ws, rt, gid, mid, |d| *d != keep_r).await
+}
+
+pub(super) async fn revoke_specific_recovery_device(
+    engine: &LoroE2eeRuntimeEngine,
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    ws: &WorkspaceId,
+    rt: &loro_e2ee::E2eeRuntime,
+    gid: GroupId,
+    mid: MembershipId,
+    target_r: [u8; 32],
+) -> PortResult<()> {
+    revoke_matching_recovery_devices(engine, cloud, ws, rt, gid, mid, |d| *d == target_r).await
 }
 
 #[allow(clippy::too_many_arguments)]
