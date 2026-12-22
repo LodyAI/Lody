@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   encodeProjectPreparationProgress,
@@ -1739,6 +1740,53 @@ describe('SessionManager worktree setup', () => {
     await expect(
       createSessionInner(manager, { ...config, sessionId: 'fresh-broken' as SessionId })
     ).rejects.toThrow();
+  });
+
+  it('fails a resume whose reclaimed worktree cannot be recreated instead of running elsewhere', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const sessionId = 'resume-reclaimed-session' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const config = createSessionConfig({
+      sessionId,
+      branch: 'main',
+      workdir: sourceDir,
+      project: {
+        kind: 'local',
+        localProjectId: 'local-project-1' as LocalProjectId,
+        branch: 'main',
+        useWorktree: true,
+      },
+    });
+    await createSessionInner(manager, config);
+    const worktrees = getWorktreeManager({
+      repoId: deriveRepoIdFromLocalProjectPath(sourceDir),
+      source: { kind: 'local-shared', originalRootPath: sourceDir },
+      logger: createLogger(),
+    });
+    const reclaimed = await worktrees.reclaimDormantWorktree(sessionId, {
+      nowMs: 1,
+      shouldAbort: async () => false,
+      recordBranch: async () => {},
+    });
+    expect(reclaimed.kind).toBe('reclaimed');
+    renameSync(sourceDir, `${sourceDir}-moved`);
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
+    await expect(createSessionInner(manager, { ...config, resume: true })).rejects.toThrow(
+      /reclaimed workspace/
+    );
+    expect(warnings).toEqual([]);
   });
 
   it('never degrades a worktree resume into the original project directory', async () => {

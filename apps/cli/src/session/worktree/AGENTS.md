@@ -136,6 +136,9 @@ and file responsibilities: [../README.md](../README.md).
   and symlinks) removed while keeping the worktree and branch intact.
   Chat workdirs: delete recursively for deleted roots; archive uses empty-only `rmdir`.
   Contract: specs/session-worktree-lifecycle.md.
+- Settled reclaim (`worktree-reclaim.ts`) follows the Spec's eligibility rules and keeps the
+  `artifact-cleaned` marker, so any recreation reruns setup. `createWorktree` restores kept
+  files on every path; a reclaimed resume fails rather than degrading elsewhere.
 
 - Project roots use registrations. Repair links, never removing a correct one (tabs share
   it); archive unlinks without following targets.

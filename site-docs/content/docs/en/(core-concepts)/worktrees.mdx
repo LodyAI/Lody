@@ -73,6 +73,29 @@ Recovery requires that the owning repository and branch still exist; a removed l
 be added again. Manually deleting the Lody repository data also deletes those local branches and
 backups, so it is not equivalent to archiving or deleting a session.
 
+### Idle Worktree Reclaim
+
+A conversation you have settled for three days (or that has been idle long enough to show as
+idle) gives its worktree back to the disk, as long as nothing in it exists only on this machine.
+The conversation itself is untouched. When you send it a message, Lody recreates the worktree
+from the same local branch, puts the saved files back, and runs the setup script again.
+
+- **Reclaimed only when clean**: no uncommitted or untracked changes, no merge or rebase in
+  progress, a branch checked out, and submodule commits already pushed. Unpushed commits on the
+  conversation's own branch are safe because the branch is kept.
+- **Ignored files are kept** outside build-output folders such as `node_modules`, `dist` and
+  `target`. Files like `.env` and generated design artifacts come back with the worktree; build
+  output is rebuilt by your setup script. If the kept files exceed 20 MB, the worktree is left in
+  place instead.
+- **Never reclaimed**: pinned conversations, running conversations, project groups, and
+  worktrees with an open terminal.
+- Until the next message, the file list and terminal report that the workspace was reclaimed.
+  Archiving or deleting the conversation discards the saved files.
+- **Reclaim waits for a quiet machine**: nothing is reclaimed while a conversation is running,
+  the CPU is busy or memory is low, and only a few worktrees are reclaimed at a time, oldest
+  first. After an upgrade with many settled conversations, disk usage drops gradually over
+  several hours.
+
 ## Worktree Setup and Cleanup Scripts
 
 Project-level scripts let you prepare every new session consistently.
@@ -85,8 +108,8 @@ cp .env.example .env
 pnpm install
 ```
 
-Use a **cleanup script** for commands that should run when a conversation is archived, before Lody
-removes the worktree from disk, for example:
+Use a **cleanup script** for commands that should run when a conversation is archived or its idle
+worktree is reclaimed, before Lody removes the worktree from disk, for example:
 
 ```bash
 rm -rf node_modules

@@ -45,6 +45,19 @@ import {
   isAllocatedSessionBranchName,
   resolveAvailableBranchName,
 } from './branch-name-allocation';
+import {
+  discardReclaimedFiles,
+  hasReclaimedFiles,
+  inspectDormantWorktree,
+  restoreReclaimedFiles,
+  saveReclaimedFiles,
+  type DormantWorktreeInspection,
+  type ReclaimRetainReason,
+} from './worktree-reclaim';
+
+export type DormantWorktreeReclaimResult =
+  | { kind: 'reclaimed'; branchName: string; keptFiles: number; keptBytes: number }
+  | { kind: 'retained'; reason: ReclaimRetainReason | 'aborted' | 'missing' };
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const LODY_LOCAL_BRANCH_PREFIX = 'lody/';
@@ -1437,6 +1450,8 @@ export class WorktreeManager {
         this.logger.debug(
           `[${this.repoId}] Worktree already exists (sessionId=${sessionId} branch=${info.branch} head=${info.headSha ?? 'unknown'}): ${info.hostPath}`
         );
+        // Finishes a restore interrupted after the worktree itself was recreated.
+        await this.restoreReclaimedWorktreeFiles(sessionId);
         return info;
       }
 
@@ -1540,6 +1555,7 @@ export class WorktreeManager {
       }
 
       this.ensureWorktreeGitdirIsRelative(sessionId);
+      await this.restoreReclaimedWorktreeFiles(sessionId);
       const headSha =
         knownHeadSha ??
         ((
@@ -1776,6 +1792,93 @@ export class WorktreeManager {
         }
       }
     });
+  }
+
+  /** Read-only reclaim eligibility; the reclaim itself inspects again under the lock. */
+  inspectDormantWorktree(
+    sessionId: SessionId,
+    options?: { keptBytesLimit?: number }
+  ): Promise<DormantWorktreeInspection | null> {
+    return withRepoLock(this.repoId, async () => {
+      assertSafeSessionId(sessionId);
+      if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
+      const worktreePath = this.getWorktreeHostPath(sessionId);
+      if (!fs.existsSync(worktreePath)) return null;
+      return inspectDormantWorktree(worktreePath, (args, cwd) => this.runGit(args, cwd), options);
+    });
+  }
+
+  /**
+   * Removes a settled Session's clean worktree, keeping its branch and its gitignored
+   * non-artifact files, so the next `createWorktree` recreates the same state. Runs
+   * under the repo lock: a turn starting meanwhile waits and then recreates it.
+   */
+  async reclaimDormantWorktree(
+    sessionId: SessionId,
+    options: {
+      keptBytesLimit?: number;
+      nowMs: number;
+      /** Rechecked under the lock; true leaves the worktree untouched. */
+      shouldAbort: () => Promise<boolean>;
+      /** Persists the branch the recreation must reattach; a failure keeps the worktree. */
+      recordBranch: (branchName: string) => Promise<void>;
+    }
+  ): Promise<DormantWorktreeReclaimResult> {
+    return withRepoLock(this.repoId, async () => {
+      assertSafeSessionId(sessionId);
+      if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
+      const worktreePath = this.getWorktreeHostPath(sessionId);
+      if (!fs.existsSync(worktreePath)) return { kind: 'retained', reason: 'missing' };
+      if (hasReclaimedFiles(worktreePath)) {
+        return { kind: 'retained', reason: 'kept-files-pending' };
+      }
+      if (await options.shouldAbort()) return { kind: 'retained', reason: 'aborted' };
+      const inspection = await inspectDormantWorktree(
+        worktreePath,
+        (args, cwd) => this.runGit(args, cwd),
+        options
+      );
+      if (!inspection.eligible) return { kind: 'retained', reason: inspection.reason };
+      await options.recordBranch(inspection.branchName);
+      await saveReclaimedFiles(worktreePath, inspection, options.nowMs);
+      try {
+        await this.removeWorktreeInternal(sessionId, {
+          force: true,
+          deleteBranch: false,
+          branchName: inspection.branchName,
+        });
+      } catch (error) {
+        if (fs.existsSync(worktreePath)) await discardReclaimedFiles(worktreePath);
+        throw error;
+      }
+      return {
+        kind: 'reclaimed',
+        branchName: inspection.branchName,
+        keptFiles: inspection.entries.length,
+        keptBytes: inspection.keptBytes,
+      };
+    });
+  }
+
+  /** A reclaimed worktree that has not been recreated yet. */
+  isWorktreeReclaimed(sessionId: SessionId): boolean {
+    if (!SAFE_SESSION_ID_RE.test(sessionId) || this.worktreeSubdirectory) return false;
+    const worktreePath = this.getWorktreeHostPath(sessionId);
+    return !fs.existsSync(worktreePath) && hasReclaimedFiles(worktreePath);
+  }
+
+  private async restoreReclaimedWorktreeFiles(sessionId: SessionId): Promise<void> {
+    if (this.worktreeSubdirectory) return;
+    const result = await restoreReclaimedFiles(this.getWorktreeHostPath(sessionId), Date.now());
+    if (!result) return;
+    this.logger.info(
+      `[${this.repoId}] Restored ${result.restored} kept file(s) into recreated worktree ${sessionId}`
+    );
+    if (result.conflicts.length > 0) {
+      this.logger.warn(
+        `[${this.repoId}] ${result.conflicts.length} kept file(s) for ${sessionId} now collide with the checkout and stay in the reclaimed directory: ${result.conflicts.slice(0, 5).join(', ')}`
+      );
+    }
   }
 
   /**

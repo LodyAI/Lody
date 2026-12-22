@@ -40,6 +40,11 @@ import {
 } from '@lody/shared/code-collab-v3';
 import { createCloudStreamsTokenPort } from '../src/lib/cloud-cli-port';
 import { createTestCloudPort } from './test-cloud-port';
+import { getReclaimedFilesDir } from '../src/session/worktree/worktree-reclaim';
+import {
+  deriveRepoIdFromGitHubRepo,
+  getWorktreeHostPathFromDotlodyPath,
+} from '@lody/shared/node/worktree-paths';
 
 const sessionId = 'preview-chat' as SessionId;
 const parentId = 'preview-parent' as SessionId;
@@ -1203,6 +1208,33 @@ describe('MessageHandler file preview workspace lifecycle', () => {
       }
     }
   );
+
+  it('reports a reclaimed worktree without waiting for a session start', async () => {
+    const repoFullName = 'synthetic/reclaimed';
+    records.set(getSessionRoomId(sessionId), {
+      meta: { machineId, userId: 'user-1', repoFullName },
+    });
+    const worktreePath = getWorktreeHostPathFromDotlodyPath(
+      deriveRepoIdFromGitHubRepo(repoFullName),
+      sessionId,
+      dataDir
+    );
+    const reclaimed = getReclaimedFilesDir(worktreePath);
+    fs.mkdirSync(reclaimed, { recursive: true });
+    fs.writeFileSync(path.join(reclaimed, 'manifest.json'), '{}');
+    (manager as unknown as { isWorktreeSessionBusy: () => boolean }).isWorktreeSessionBusy = () =>
+      false;
+
+    expect(await request('file/preview')).toMatchObject({
+      ok: true,
+      result: {
+        status: 'error',
+        code: 'workspace_root_unavailable',
+        message: expect.stringContaining('workspace was reclaimed'),
+      },
+    });
+    expect(fs.existsSync(worktreePath)).toBe(false);
+  });
 
   it('does not substitute a chat directory for an unresolved parent project or nested parent', async () => {
     writeArtifact();

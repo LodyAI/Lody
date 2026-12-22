@@ -2287,6 +2287,14 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     } finally {
       if (authorize) config.authorizeExecutionInputs = authorize;
     }
+    // A reclaimed worktree still exists as its branch and kept files; running the
+    // agent in another directory would act on the wrong files.
+    if (this.isReclaimedWorktreeOwner(config)) {
+      throw new Error(
+        `Could not recreate this conversation's reclaimed workspace: ${formatErrorMessage(failure)}`,
+        { cause: failure }
+      );
+    }
     const workdir = await this.findResumeFallbackWorkdir(config);
     this.logger.warn(
       `[${config.sessionId}] Resuming without completing workspace preparation (workdir=${workdir ?? 'default'}): ${formatErrorWithCauses(failure)}`
@@ -2296,6 +2304,21 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       message: formatErrorMessage(failure),
     });
     return { workdir };
+  }
+
+  private isReclaimedWorktreeOwner(config: SessionConfig): boolean {
+    const ownerId = config.parentSessionId ?? config.sessionId;
+    if (!ownerId || config.projectRun) return false;
+    try {
+      return (
+        this.resolveSessionWorktreeTarget({
+          ...config,
+          parentSessionId: undefined,
+        })?.manager.isWorktreeReclaimed(ownerId) === true
+      );
+    } catch {
+      return false;
+    }
   }
 
   /** Temporary OS exhaustion keeps its own bounded start retry; cancellation stays fatal. */

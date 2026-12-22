@@ -6,6 +6,7 @@ import {
 import { ChevronDown, Plus, TerminalSquare, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
 import { useSetAtom } from 'jotai';
+import i18next from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { usePostHog } from '@/lib/posthog-context';
 import * as stylex from '@stylexjs/stylex';
@@ -243,6 +244,13 @@ function formatTerminalError(error: unknown): string {
   }
   if (message.includes('session_machine_mismatch')) {
     return 'Terminal is only available on the machine that owns this session.';
+  }
+  // Producer: `terminal-workdir-resolver.ts` (`workdir_unavailable:workspace_reclaimed:`).
+  if (message.includes('workspace_reclaimed')) {
+    return i18next.t(
+      'sessions.terminal.workspaceReclaimed',
+      'This conversation’s workspace was reclaimed to free disk space. Send a message to restore it.'
+    );
   }
   if (message.includes('workdir_unavailable')) {
     return 'Session workdir is unavailable.';

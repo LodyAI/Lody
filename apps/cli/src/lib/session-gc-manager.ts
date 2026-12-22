@@ -560,6 +560,23 @@ export class SessionGCManager {
    *
    * @param excludeSessionId - Session to exclude from eviction (e.g. the session being started)
    */
+  /**
+   * The memory pressure reason from the latest cached sample, or null. Read-only: it
+   * never evicts and never refreshes, so deferrable housekeeping can poll it cheaply.
+   */
+  async readMemoryPressureReason(): Promise<MemoryPressureReason | null> {
+    const thresholdBytes = this.config.memoryThresholdBytes;
+    const snapshot = await this.deps.memoryPressure.getLatest();
+    return evaluateMemoryPressure(snapshot, {
+      platform: this.platform,
+      thresholdBytes,
+      commitThresholdBytes: getWindowsCommitThresholdBytes(thresholdBytes),
+      commitRefusalFloorBytes: WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES,
+      psiStallAvg10: DEFAULT_PSI_STALL_AVG10,
+      cgroupHardFloorBytes: DEFAULT_CGROUP_HARD_FLOOR_BYTES,
+    }).reason;
+  }
+
   async evictForMemoryPressure(
     excludeSessionId?: SessionId
   ): Promise<MemoryPressureEvictionResult> {

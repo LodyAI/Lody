@@ -18,6 +18,7 @@ import {
   resolveTerminalWorkdirFromMetadata,
   type TerminalSessionMetaLookup,
 } from '../src/lib/terminal-workdir-resolver';
+import { getReclaimedFilesDir } from '../src/session/worktree/worktree-reclaim';
 
 const machineId = 'machine-1' as MachineId;
 const localProjectId = 'local-project-1' as LocalProjectId;
@@ -121,6 +122,31 @@ describe('terminal workdir resolver', () => {
         ]),
       })
     ).resolves.toBe(expected);
+  });
+
+  it('reports a reclaimed GitHub worktree instead of a missing directory', async () => {
+    const homeDir = makeTempDir();
+    const sessionId = 'session-reclaimed' as SessionId;
+    const repoFullName = 'loro-dev/lody';
+    const worktreePath = getWorktreeHostPathFromDotlodyPath(
+      deriveRepoIdFromGitHubRepo(repoFullName),
+      sessionId,
+      getLodyDataDir('local', homeDir)
+    );
+    const reclaimed = getReclaimedFilesDir(worktreePath);
+    fs.mkdirSync(reclaimed, { recursive: true });
+    fs.writeFileSync(path.join(reclaimed, 'manifest.json'), '{}');
+    const metas = new Map<SessionId, TerminalSessionMetaLookup>([
+      [sessionId, { type: 'found', meta: createSessionMeta(sessionId, { repoFullName }) }],
+    ]);
+
+    await expect(createResolver({ sessionId, homeDir, metas })).rejects.toThrow(
+      `workdir_unavailable:workspace_reclaimed:${worktreePath}`
+    );
+    fs.rmSync(reclaimed, { recursive: true });
+    await expect(createResolver({ sessionId, homeDir, metas })).rejects.toThrow(
+      `workdir_unavailable:path_not_found:${worktreePath}`
+    );
   });
 
   it('resolves local project sessions to the registered root path', async () => {
