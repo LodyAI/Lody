@@ -87,9 +87,10 @@ Need to delay a single message inside an existing conversation instead of creati
 <Tabs items={['Schedule a Single Message', 'Continue After Claude Quota Reset']}>
 <Tab value="Schedule a Single Message">
 
-In any existing conversation, click **`+ → Schedule send…`**, choose a future date and time (or pick the **30 min**, **1 hour**, or **5 hour** presets), and send.
+In any existing conversation, click **`+ → Schedule send…`**, drag the slider to a delay (from 10 minutes, then hour by hour up to a day, then day by day up to a week) or enter an exact date and time, and send.
 
 - **Full drafts preserved:** text, images, files, and `@` mentions save together once attachment preparation completes. Model, permission, Role, and MCP settings freeze at acceptance.
+- **Repeat:** turn on **Repeat** to send the same text every few minutes, hours, days, or weeks, starting at the chosen time. Repeating messages are text only; pause or delete them on the Schedules page.
 - **Edit or cancel anytime:** click the scheduled-message icon in the info bar or the pending banner above the composer to reschedule, switch back to immediate sending (**Remove time**), or cancel (cancellation waits for the owning machine's confirmation).
 - **Safe delivery:** catches up once if the machine was offline at the target time, and waits for a busy conversation to finish its current turn rather than interrupting it.
 

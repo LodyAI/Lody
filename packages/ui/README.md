@@ -10,7 +10,7 @@ behavior.
 | `src/tokens`        | Semantic color, type, spacing, motion, radius, and elevation tokens                                                                       |
 | `src/theme`         | Applies light or dark StyleX themes to a subtree                                                                                          |
 | `src/button`        | Base UI Button behavior and Lody variants, sizes, tones, and shapes; `ButtonGroup` joins buttons into one segmented control               |
-| `src/field`         | Base UI Field composition: label, Input, Textarea, NumberField, PasswordInput, Checkbox, Radio, Switch, Select, Combobox, help, and error |
+| `src/field`         | Base UI Field composition: label, Input, Textarea, NumberField, PasswordInput, Slider, Checkbox, Radio, Switch, Select, Combobox, help, and error |
 | `src/popup`         | The floating surface a list, a menu or a popover opens on, and its tokens                                                                 |
 | `src/menu`          | Menu, ContextMenu and Menubar: commands on that surface                                                                                   |
 | `src/popover`       | The same surface holding content rather than rows: `Popover` pressed open, `PreviewCard` hovered open                                     |
@@ -165,6 +165,10 @@ const themes = [
 the whole control; inside a `Combobox.InputGroup` the group is the well and the
 input is bare, so a chevron beside it lands inside one control rather than beside
 a second one.
+
+`Slider` picks a value by feel. `stops` are the only values a person can land on,
+and spacing them unevenly makes the scale non-linear; `marks` name some of them.
+The caller may hold a value between stops, so keep an exact field beside it.
 
 `NumberField` is a range rather than a text control that happens to hold digits.
 The root owns `min`, `max` and `step`, clamps what the steppers and the arrow

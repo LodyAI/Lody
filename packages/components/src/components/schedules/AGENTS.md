@@ -60,7 +60,10 @@
   `form` reasons sit beside Save and disable it; everything else lets Save
   run the guard, mark and focus the first empty field. There is no project
   mark: beside the project chip it reads as "a project is required".
-- Time/date: typed only. `display: none` on
+- `ScheduledMessageTimeDialog` pairs a `Slider` with a calendar field. Repeat saves a
+  prompt-only `interval` schedule (a `message` runs once);
+  attachments and references refuse it.
+- Editor time/date: typed only. `display: none` on
   `::-webkit-calendar-picker-indicator` removes Chromium's popup. Prompt: no
   resize handle; grow from 4 lines to `max(6lh, 50dvh)`, then scroll.
   Absolute field marks never narrow text.

@@ -6843,6 +6843,7 @@ const sessionObserveCommand = new Command('observe')
                     })
                 );
                 if (selection.all) {
+                  const observeLogger = getLogger('session');
                   const reader = new WorkspaceSessionObserver({
                     listMetas: () => listSessionMetasForWorkspace(manager),
                     async readMeta(id) {
@@ -6851,16 +6852,24 @@ const sessionObserveCommand = new Command('observe')
                       if (!raw?.meta) throw new Error(`Session metadata is unavailable: ${id}`);
                       return raw.meta as SessionMeta;
                     },
-                    open: (id, onEvent) =>
+                    open: (id, onEvent, onError) =>
                       acquireSessionObservation({
                         manager,
                         sessionId: id,
                         signal: stop.signal,
                         emit: onEvent,
-                        onError: fail,
+                        onError,
                       }),
                     emit,
                     onError: fail,
+                    onSessionError: (id, error, retry) => {
+                      const action = retry
+                        ? `${retry.rateLimited ? 'rate limited' : 'sync failed'}, retrying in ${Math.round(retry.retryInMs / 1000)}s`
+                        : 'reader cleanup failed';
+                      observeLogger.warn(
+                        `[session.observe] [${id}] ${action}: ${formatErrorMessage(error)}`
+                      );
+                    },
                     follow: options.follow === true,
                   });
                   yield* Effect.acquireRelease(Effect.succeed(reader), (owned) =>

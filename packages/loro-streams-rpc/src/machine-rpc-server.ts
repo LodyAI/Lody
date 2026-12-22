@@ -241,7 +241,22 @@ const CONTROL_METHODS: ReadonlySet<string> = new Set([
   'session/preview-status',
 ]);
 const REQUEST_LOOP_RETRY_DELAY_MS = 1000;
+const REQUEST_LOOP_RATE_LIMIT_INITIAL_DELAY_MS = 5_000;
+const REQUEST_LOOP_RATE_LIMIT_MAX_DELAY_MS = 120_000;
 const REQUEST_LOOP_REPEAT_WARN_INTERVAL_MS = 30_000;
+
+const isRateLimitedGatewayError = (error: unknown, message: string): boolean => {
+  if (error instanceof LoroStreamsGatewayError && error.status === 429) {
+    return true;
+  }
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('status=429') ||
+    lower.includes('status 429') ||
+    lower.includes('code=rate_limited') ||
+    lower.includes('space egress rate limited')
+  );
+};
 
 export const SESSION_HISTORY_PRECONDITION_CODES = [
   'session_metadata_pending',
@@ -329,9 +344,17 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   };
 };
 
-const delay = async (ms: number): Promise<void> => {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-};
+const delay = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+  });
 
 const formatRpcStartupError = (error: unknown): string => {
   if (error instanceof Error) {
@@ -791,6 +814,7 @@ export class LoroStreamsMachineRpcServer {
     lastSeenAt: number;
     lastWarnedAt: number;
   } | null = null;
+  private requestLoopRateLimitStreak = 0;
   private loopPromise: Promise<void> | null = null;
   private stopped = false;
 
@@ -1019,8 +1043,17 @@ export class LoroStreamsMachineRpcServer {
         }
 
         const message = failure instanceof Error ? failure.message : String(failure);
-        this.logRequestLoopError(message);
-        await delay(REQUEST_LOOP_RETRY_DELAY_MS);
+        const isRateLimited = isRateLimitedGatewayError(failure, message);
+        if (!isRateLimited) this.requestLoopRateLimitStreak = 0;
+        const retryDelayMs = isRateLimited
+          ? Math.min(
+              REQUEST_LOOP_RATE_LIMIT_MAX_DELAY_MS,
+              REQUEST_LOOP_RATE_LIMIT_INITIAL_DELAY_MS *
+                2 ** Math.min(this.requestLoopRateLimitStreak++, 5)
+            )
+          : REQUEST_LOOP_RETRY_DELAY_MS;
+        this.logRequestLoopError(message, retryDelayMs);
+        await delay(retryDelayMs, this.stopController.signal);
       }
     }
   }
@@ -1030,6 +1063,7 @@ export class LoroStreamsMachineRpcServer {
   }
 
   private logRequestLoopRecovered(): void {
+    this.requestLoopRateLimitStreak = 0;
     const failure = this.requestLoopFailure;
     if (!failure) {
       return;
@@ -1043,7 +1077,7 @@ export class LoroStreamsMachineRpcServer {
     );
   }
 
-  private logRequestLoopError(message: string): void {
+  private logRequestLoopError(message: string, nextRetryMs: number): void {
     const now = this.now();
     const previous = this.requestLoopFailure;
 
@@ -1056,7 +1090,7 @@ export class LoroStreamsMachineRpcServer {
         lastWarnedAt: now,
       };
       this.deps.logger.warn(
-        `[rpc-server:${this.deps.machineId}] request loop error: ${message} (consecutiveFailures=1 nextRetryMs=${REQUEST_LOOP_RETRY_DELAY_MS})`
+        `[rpc-server:${this.deps.machineId}] request loop error: ${message} (consecutiveFailures=1 nextRetryMs=${nextRetryMs})`
       );
       return;
     }
@@ -1071,7 +1105,7 @@ export class LoroStreamsMachineRpcServer {
     this.deps.logger.warn(
       `[rpc-server:${this.deps.machineId}] request loop error repeated: ${message} (consecutiveFailures=${previous.count} firstSeenMsAgo=${
         now - previous.firstSeenAt
-      } nextRetryMs=${REQUEST_LOOP_RETRY_DELAY_MS})`
+      } nextRetryMs=${nextRetryMs})`
     );
   }
 

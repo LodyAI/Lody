@@ -1295,7 +1295,10 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(textarea.value).toBe('Prefix ' + original);
   });
 
-  async function scheduledComposer(fail: boolean) {
+  async function scheduledComposer(
+    fail: boolean,
+    { repeat, schedules = 3 }: { repeat?: unknown; schedules?: number } = {}
+  ) {
     const store = getDefaultStore();
     store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'workspace-upload' as never);
@@ -1303,7 +1306,7 @@ describe('SessionChatInputArea submission feedback', () => {
       id: 'machine-1',
       ownerUserId: 'user-1',
       timeZone: 'Asia/Shanghai',
-      protocolCapabilities: { schedules: 3 },
+      protocolCapabilities: { schedules },
     } as MachineMeta;
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();
@@ -1337,6 +1340,7 @@ describe('SessionChatInputArea submission feedback', () => {
         scheduleId: 'scheduled-test',
         activationId: 'activation',
         activityId: 'create',
+        ...(repeat ? { repeat } : {}),
       })
     );
     const composerRef = createRef<SessionChatInputAreaHandle>();
@@ -1374,6 +1378,53 @@ describe('SessionChatInputArea submission feedback', () => {
   const openScheduleEdit = async () => {
     await act(async () => scheduledActionButton()!.click());
   };
+
+  const pressSend = () =>
+    act(async () => {
+      container!.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click();
+    });
+
+  it('saves a repeating send as an interval schedule for this chat, first sent at the chosen time', async () => {
+    const h = await scheduledComposer(false, {
+      repeat: { every: 3, unit: 'days' },
+      schedules: 5,
+    });
+    await pressSend();
+    const saved = await h.repository.read('scheduled-test');
+    expect(saved?.definition.trigger).toEqual({
+      kind: 'interval',
+      everyMs: 3 * 86_400_000,
+      anchorAt: '2099-01-01T00:00:00.000Z',
+    });
+    // A complete message is consumed by its first dispatch, so it must not be one.
+    expect(saved?.message).toBeUndefined();
+    expect(saved?.prompt).toBe('focus regression draft');
+    expect(saved?.definition.destination.kind).toBe('existing_session');
+    expect((await h.repository.list())[0]?.scheduledMessage).toBeUndefined();
+    expect(h.ordinary).toEqual([]);
+    expect(composerIn(container!).value).toBe('');
+  });
+
+  it('keeps the draft instead of dropping a reference from a repeating send', async () => {
+    const h = await scheduledComposer(false, {
+      repeat: { every: 3, unit: 'days' },
+      schedules: 5,
+    });
+    await act(async () => {
+      h.composerRef.current!.addCommentReference({
+        source: 'lody',
+        path: 'notes.ts',
+        lineNumber: 1,
+        side: 'additions',
+        commentBody: 'Review this',
+        authorName: 'Reviewer',
+      });
+    });
+    await pressSend();
+    expect(await h.repository.read('scheduled-test')).toBeNull();
+    expect(h.ordinary).toEqual([]);
+    expect(composerIn(container!).value).toBe('focus regression draft');
+  });
 
   it('schedules complete content without sending now and clears only after durable acceptance', async () => {
     const h = await scheduledComposer(false);
