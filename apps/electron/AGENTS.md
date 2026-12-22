@@ -86,6 +86,11 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   and target `@sorbetai/acp-<platform>-<arch>` kept external,
   and `installSorbetTargetBinaries` swaps target binaries across `--arm64 --x64` passes
   while stripping `koffi` on non-Windows targets.
+- Linux packages ship a stripped Rust `lody` (unstripped it is about 340 MiB of mostly DWARF):
+  `stageRustCliBinaryForTarget` strips the packed copy only, never the stage directory.
+  Stripping is best-effort: a missing or failing `strip`, or a `.debug_*` section found in
+  afterPack, warns (`::warning::` in CI) and never blocks a release; the `--version` smoke
+  test stays fatal.
 - Nightly and Canary macOS and Linux packages carry the Rust `lody-app-server` for the
   Lody Rust Engine switch. `scripts/app-server-packaging.mjs` builds it with
   `--features connected`, strips and stages it beside `lody`; macOS signs it like `lody`.

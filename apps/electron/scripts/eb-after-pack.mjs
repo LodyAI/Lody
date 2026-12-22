@@ -41,7 +41,8 @@ export function prepareAndVerifyPackagedRustCli({
   hostPlatform = process.platform,
   env = process.env,
   fsImpl = fs,
-  spawn = spawnSync
+  spawn = spawnSync,
+  warn
 }) {
   const rustCheck = assertPackagedRustCliBinary({
     packedCliDir,
@@ -51,7 +52,8 @@ export function prepareAndVerifyPackagedRustCli({
     required: isRustCliPackagingRequired(env),
     hostPlatform,
     fsImpl,
-    spawn
+    spawn,
+    warn
   })
   if (rustCheck.present) {
     console.log(`[rust-cli] verified packaged binary at ${rustCheck.binaryPath}`)
