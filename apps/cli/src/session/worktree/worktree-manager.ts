@@ -47,7 +47,9 @@ import {
 } from './branch-name-allocation';
 import {
   discardReclaimedFiles,
+  getReclaimTrashDir,
   hasReclaimedFiles,
+  hasUnfinishedRestore,
   inspectDormantWorktree,
   restoreReclaimedFiles,
   saveReclaimedFiles,
@@ -237,13 +239,6 @@ async function withRepoLock<T>(repoId: RepoId, fn: () => Promise<T>): Promise<T>
     timeout: 120000, // 120 seconds timeout for git operations (clone can be slow)
   });
 }
-
-/**
- * Reclaims running in this process, keyed by repo and Session. A child Tab that finds
- * its root's worktree waits for one to finish, so it never adopts a directory that is
- * about to be removed.
- */
-const reclaimsInFlight = new Map<string, Promise<unknown>>();
 
 const maskGitUrl = (raw?: string): string | undefined => {
   if (!raw) return raw;
@@ -1827,21 +1822,11 @@ export class WorktreeManager {
       nowMs: number;
       /** Rechecked under the lock; true leaves the worktree untouched. */
       shouldAbort: () => Promise<boolean>;
+      /** Synchronous: a turn, child Tab or terminal is using or opening the directory. */
+      isInUse: () => boolean;
       /** Persists the branch the recreation must reattach; a failure keeps the worktree. */
       recordBranch: (branchName: string) => Promise<void>;
     }
-  ): Promise<DormantWorktreeReclaimResult> {
-    const key = `${this.repoId}:${sessionId}`;
-    const run = this.reclaimDormantWorktreeLocked(sessionId, options);
-    reclaimsInFlight.set(key, run);
-    return run.finally(() => {
-      if (reclaimsInFlight.get(key) === run) reclaimsInFlight.delete(key);
-    });
-  }
-
-  private reclaimDormantWorktreeLocked(
-    sessionId: SessionId,
-    options: Parameters<WorktreeManager['reclaimDormantWorktree']>[1]
   ): Promise<DormantWorktreeReclaimResult> {
     return withRepoLock(this.repoId, async () => {
       assertSafeSessionId(sessionId);
@@ -1860,30 +1845,22 @@ export class WorktreeManager {
       if (!inspection.eligible) return { kind: 'retained', reason: inspection.reason };
       await options.recordBranch(inspection.branchName);
       await saveReclaimedFiles(worktreePath, inspection, options.nowMs);
-      // A turn may have started while Git ran; anything starting from here on waits
-      // for this reclaim (see `reclaimsInFlight`) and then sees the directory gone.
-      if (await options.shouldAbort()) {
-        await discardReclaimedFiles(worktreePath);
-        return { kind: 'retained', reason: 'aborted' };
-      }
+      const trash = getReclaimTrashDir(worktreePath, options.nowMs);
       try {
-        await this.removeWorktreeInternal(sessionId, {
-          force: true,
-          deleteBranch: false,
-          branchName: inspection.branchName,
-        });
-      } catch (error) {
-        if (fs.existsSync(worktreePath)) {
-          // A partial removal may have deleted kept files: put them back. On failure the
-          // saved copy stays and the next creation of this worktree restores it.
-          await restoreReclaimedFiles(worktreePath, options.nowMs).catch((restoreError) => {
-            this.logger.warn(
-              `[${this.repoId}] Could not restore kept files after a failed reclaim of ${sessionId}: ${formatErrorMessage(restoreError)}`
-            );
-          });
+        const aborted = await options.shouldAbort();
+        // Users register before they resolve the directory, so with no await between this
+        // check and the rename each one is either seen here or finds the directory gone.
+        // Moving it whole also means a failed deletion never leaves a partial checkout.
+        if (aborted || options.isInUse()) {
+          await discardReclaimedFiles(worktreePath);
+          return { kind: 'retained', reason: 'aborted' };
         }
+        fs.renameSync(worktreePath, trash);
+      } catch (error) {
+        await discardReclaimedFiles(worktreePath);
         throw error;
       }
+      await this.deleteReclaimedDirectory(sessionId, trash);
       return {
         kind: 'reclaimed',
         branchName: inspection.branchName,
@@ -1893,16 +1870,36 @@ export class WorktreeManager {
     });
   }
 
-  /** Whether the worktree exists once any reclaim of it in this process has finished. */
-  async hasWorktreeAfterReclaim(sessionId: SessionId): Promise<boolean> {
-    await reclaimsInFlight.get(`${this.repoId}:${sessionId}`)?.catch(() => undefined);
-    return this.hasWorktree(sessionId);
+  /**
+   * Drops the Git registration and data of a directory already moved to `trash`, then the
+   * trash. Failures only cost disk: creation prunes a stale registration and the sweep
+   * retries the trash.
+   */
+  private async deleteReclaimedDirectory(sessionId: SessionId, trash: string): Promise<void> {
+    try {
+      await this.runGit(
+        ['worktree', 'remove', '--force', this.getWorktreeHostPath(sessionId)],
+        this.getGitAdminCwd()
+      );
+    } catch (error) {
+      rethrowWorktreeGitInfrastructureFailure(error);
+      this.logger.warn(
+        `[${this.repoId}] Could not unregister reclaimed worktree ${sessionId}: ${formatErrorMessage(error)}`
+      );
+    }
+    try {
+      await fs.promises.rm(trash, { recursive: true, force: true });
+    } catch (error) {
+      this.logger.warn(
+        `[${this.repoId}] Could not finish deleting reclaimed worktree ${trash}; will retry: ${formatErrorMessage(error)}`
+      );
+    }
   }
 
-  /** Kept files of a reclaim still wait to be restored; the worktree may already exist again. */
+  /** Kept files are not all back in place yet; the worktree itself may already exist again. */
   hasPendingReclaim(sessionId: SessionId): boolean {
     if (!SAFE_SESSION_ID_RE.test(sessionId) || this.worktreeSubdirectory) return false;
-    return hasReclaimedFiles(this.getWorktreeHostPath(sessionId));
+    return hasUnfinishedRestore(this.getWorktreeHostPath(sessionId));
   }
 
   /** A reclaimed worktree that has not been recreated yet. */

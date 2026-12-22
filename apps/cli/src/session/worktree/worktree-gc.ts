@@ -455,6 +455,7 @@ export class WorktreeGarbageCollector {
       const outcome = await manager.reclaimDormantWorktree(sessionId, {
         ...limitOption,
         nowMs: this.now(),
+        isInUse: () => this.deps.isRuntimeActive(sessionId, worktreePath),
         shouldAbort: async () => {
           if (this.deps.isRuntimeActive(sessionId, worktreePath)) return true;
           const fresh = await this.deps.readOwnerState(sessionId);

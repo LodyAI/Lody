@@ -148,6 +148,7 @@ import {
   scriptApprovalItem,
   stdioApprovalItem,
 } from '@/lib/execution-approval';
+import { reapplyRestoredFiles } from './worktree/worktree-reclaim';
 import { runWorktreeSetup } from './worktree/worktree-setup-runner';
 import {
   deriveRepoIdFromGitLabRepo,
@@ -1981,7 +1982,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         },
         logger: this.logger,
       });
-      if (!(await worktreeManager.hasWorktreeAfterReclaim(config.parentSessionId))) {
+      if (
+        !worktreeManager.hasWorktree(config.parentSessionId) ||
+        worktreeManager.hasPendingReclaim(config.parentSessionId)
+      ) {
         config.onPresencePhase?.('git-clone', 'Preparing worktree');
         this.logger.debug(
           `[${config.sessionId}] Shared local parent worktree missing for ${config.parentSessionId}; creating it now`
@@ -2081,7 +2085,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       };
     }
 
-    if (!(await worktreeManager.hasWorktreeAfterReclaim(config.parentSessionId))) {
+    if (
+      !worktreeManager.hasWorktree(config.parentSessionId) ||
+      worktreeManager.hasPendingReclaim(config.parentSessionId)
+    ) {
       config.onPresencePhase?.('git-clone', 'Cloning repository');
       this.logger.debug(
         `[${config.sessionId}] Shared parent worktree missing for ${config.parentSessionId}; creating it now`
@@ -2306,6 +2313,16 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return { workdir };
   }
 
+  /** Setup may have overwritten files a reclaim kept; the conversation's own versions win. */
+  private async reapplyRestoredWorktreeFiles(sessionId: SessionId, workdir: string) {
+    const replaced = await reapplyRestoredFiles(workdir);
+    if (replaced.length > 0) {
+      this.logger.info(
+        `[${sessionId}] Kept ${replaced.length} restored file(s) over versions written by worktree setup`
+      );
+    }
+  }
+
   private isReclaimedWorktreeOwner(config: SessionConfig): boolean {
     const ownerId = config.parentSessionId ?? config.sessionId;
     if (!ownerId || config.projectRun) return false;
@@ -2520,6 +2537,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           `[${config.sessionId}] Skipping worktree setup for restored session because the worktree already exists`
         );
       } else {
+        const setupWorkdir = workdir;
         const setupHistory = createWorktreeScriptHistoryRecorder({
           sessionDoc,
           sessionId: config.sessionId!,
@@ -2550,7 +2568,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
             onStepEnd: (event) => setupHistory.onStepEnd?.(event),
             onEnd: (event) => setupHistory.onEnd?.(event),
           },
-        });
+        }).finally(() => this.reapplyRestoredWorktreeFiles(config.sessionId!, setupWorkdir));
         if (artifactsWereCleaned) {
           await clearWorktreeArtifactsCleaned(workdir);
         }
@@ -2563,6 +2581,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       if (parentMeta?.isWorktree) {
         await sessionDoc.setIsWorktree(true);
         if (workdir && hasWorktreeArtifactsCleaned(workdir)) {
+          const setupWorkdir = workdir;
           const setupHistory = createWorktreeScriptHistoryRecorder({
             sessionDoc,
             sessionId: config.sessionId!,
@@ -2591,7 +2610,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
               onStepEnd: (event) => setupHistory.onStepEnd?.(event),
               onEnd: (event) => setupHistory.onEnd?.(event),
             },
-          });
+          }).finally(() => this.reapplyRestoredWorktreeFiles(config.sessionId!, setupWorkdir));
           await clearWorktreeArtifactsCleaned(workdir);
         }
       }

@@ -136,14 +136,17 @@ the conversation changes, and there is no backup commit because only clean workt
 - The worktree is reclaimed only when nothing in it exists solely on this disk: no
   uncommitted or untracked changes (submodules included), no tracked file marked
   skip-worktree or assume-unchanged, no merge, rebase or similar operation in progress, a
-  named branch checked out, and the local commits and stashes of every submodule Git
-  directory, deinitialized ones included, already on one of its remotes (submodule Git data
-  is removed with the worktree). A Git repository anywhere in the worktree, inside
+  named branch checked out, no files in an uninitialized submodule's directory, and
+  everything local refs reach in every submodule Git directory, deinitialized ones included,
+  already on one of its remotes (submodule Git data is removed with the worktree). A
+  repository anywhere in the worktree, inside
   build-artifact directories too, keeps it. Unpushed commits of the worktree's own branch
   are fine: the branch is kept.
-- Gitignored files outside known build-artifact directories (for example `.env`, design
+- Gitignored files outside ignored directories with a known build-artifact name (for example `.env`, design
   artifacts, attachments, generated files) are copied beside the repository data first and put
-  back when the worktree is recreated, before setup runs. Build artifacts are discarded. If the
+  back when the worktree is recreated, before setup runs and again after it, so a setup script
+  that writes a default `.env` does not replace the conversation's own. Build artifacts are
+  discarded. If the
   kept files exceed 20 MB, or a submodule holds any (they would be restored before the
   submodule is checked out again), the worktree is not reclaimed.
 - The configured cleanup script runs before removal; setup runs again on recreation, also when
@@ -152,9 +155,9 @@ the conversation changes, and there is no backup commit because only clean workt
 - The branch name Git reports is written back before removal; a failed write keeps the worktree.
 - Pinned, child-Tab, running and project-group worktrees, and worktrees with an open terminal,
   are never reclaimed. A worktree found ineligible is inspected again later.
-- A turn that starts while a reclaim runs keeps the worktree if it starts before the final
-  check; a child Tab that starts later waits for the reclaim and recreates the worktree. If
-  removal fails part-way, the kept files are put back immediately.
+- The directory is moved away whole, immediately after a final check, and deleted afterwards. A
+  turn, child Tab or terminal therefore either keeps the worktree or finds it gone and
+  recreates it, and a failed deletion leaves disk to reclaim later, never a partial checkout.
 - When recreation fails, including restoring the kept files into a recreated checkout, the
   turn fails instead of running the agent in another directory; the next turn retries.
   Reading files or opening a terminal before the next turn reports that the workspace was

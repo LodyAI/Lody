@@ -46,6 +46,7 @@ import {
   type GitCredentialBrokerAuth,
   type WorktreeManagerSource,
 } from './worktree/worktree-manager';
+import { markWorktreeArtifactsCleaned } from './worktree/worktree-artifact-cleaner';
 import { getReclaimedFilesDir } from './worktree/worktree-reclaim';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
@@ -1781,6 +1782,7 @@ describe('SessionManager worktree setup', () => {
     const reclaimed = await worktrees.reclaimDormantWorktree(sessionId, {
       nowMs: 1,
       shouldAbort: async () => false,
+      isInUse: () => false,
       recordBranch: async () => {},
     });
     expect(reclaimed.kind).toBe('reclaimed');
@@ -1794,11 +1796,53 @@ describe('SessionManager worktree setup', () => {
 
     // The checkout comes back but its kept files cannot: the turn still fails.
     renameSync(`${sourceDir}-moved`, sourceDir);
-    rmSync(path.join(getReclaimedFilesDir(worktreePath), 'files', '.env'));
+    const savedEnv = path.join(getReclaimedFilesDir(worktreePath), 'files', '.env');
+    renameSync(savedEnv, `${savedEnv}-hidden`);
     await expect(createSessionInner(manager, { ...config, resume: true })).rejects.toThrow(
       /reclaimed workspace/
     );
     expect(existsSync(worktreePath)).toBe(true);
+
+    // A child Tab may not adopt that half-restored directory either.
+    // (Its root is not loaded, as for any reclaimed conversation.)
+    const parentDoc = createSessionDoc({
+      id: sessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      createdAt: '2026-06-20T00:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'codex',
+      project: config.project,
+      baseBranch: 'refs/heads/main',
+      isWorktree: true,
+    });
+    const childManager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map([[sessionId, parentDoc]])),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const childConfig = createSessionConfig({
+      ...config,
+      sessionId: 'resume-reclaimed-child' as SessionId,
+      parentSessionId: sessionId,
+    });
+    await expect(createSessionInner(childManager, childConfig)).rejects.toThrow(/ENOENT/);
+
+    // Once the file is available the turn restores it, and setup cannot replace it.
+    renameSync(`${savedEnv}-hidden`, savedEnv);
+    vi.mocked(runWorktreeSetup).mockImplementationOnce(async ({ workdir }) => {
+      writeFileSync(path.join(workdir, '.env'), 'TOKEN=example\n');
+    });
+    await markWorktreeArtifactsCleaned(worktreePath);
+    await createSessionInner(manager, { ...config, resume: true });
+    expect(readFileSync(path.join(worktreePath, '.env'), 'utf8')).toBe('TOKEN=local\n');
+    expect(worktrees.hasPendingReclaim(sessionId)).toBe(false);
     expect(warnings).toEqual([]);
   });
 
