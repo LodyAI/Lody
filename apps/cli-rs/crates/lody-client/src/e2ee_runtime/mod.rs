@@ -10,6 +10,7 @@ mod desktop_lifecycle;
 mod desktop_local_agent;
 mod desktop_management;
 mod desktop_pairing;
+mod desktop_recovery;
 mod desktop_reset;
 mod intent;
 mod lifecycle;
@@ -471,12 +472,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     async fn clear_runtime_secrets(&self) {
         // 1. Perform all synchronous, non-blocking secret erasure up front so a stalled cloud HTTP
         //    request or a `Reconnecting` `RepoClient` can never delay key scrubbing or teardown.
-        let vault_cleared_sync = if let Ok(mut guard) = self.cached_recovery_vault.try_lock() {
-            *guard = None;
-            true
-        } else {
-            false
-        };
+        let (vault_cleared_sync, vault_state_cleared_sync) = self.clear_cached_vault_sync();
         let mounted: Vec<(WorkspaceId, Arc<loro_e2ee::E2eeRuntime>)> = self
             .workspaces
             .read()
@@ -504,11 +500,8 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         //    so `stop()` / `shutdown_storage()` can proceed to `RepoClient::close()` and suspend.
         const SECRET_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
         let async_scrub = async {
-            let vault_fut = async {
-                if !vault_cleared_sync {
-                    *self.cached_recovery_vault.lock().await = None;
-                }
-            };
+            let vault_fut =
+                self.clear_cached_vault_async(vault_cleared_sync, vault_state_cleared_sync);
             let lock_all_fut = async {
                 let mut join_set = tokio::task::JoinSet::new();
                 for (ws, rt) in mounted {

@@ -222,7 +222,8 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
   assert.equal(resolveCutoverModuleForIpcChannel('nativeWorkspaceMeta.openDoc'), 'todayBridge')
   assert.equal(resolveCutoverModuleForIpcChannel('e2ee.status'), 'e2eeRuntime')
   assert.equal(resolveCutoverModuleForIpcChannel('e2ee.seal'), 'e2eeRuntime')
-  assert.equal(resolveCutoverModuleForIpcChannel('e2ee.createRecoveryVault'), null)
+  assert.equal(resolveCutoverModuleForIpcChannel('e2ee.createRecoveryVault'), 'e2eeRuntime')
+  assert.equal(resolveCutoverModuleForIpcChannel('e2ee.inviteMember'), null)
 
   // `available` probes `workspace/status` over the bridge when `workspaceMeta` is enabled
   const availRes = await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-1' })
@@ -245,12 +246,12 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
   const disabledE2eeStatus = await router.invoke('e2ee.status', 'ws-1')
   assert.equal(disabledE2eeStatus.via, 'fallback')
 
-  const recoveryRes = await router.invoke('e2ee.createRecoveryVault', { workspaceId: 'ws-1' })
-  assert.equal(recoveryRes.via, 'fallback')
+  const memberInviteRes = await router.invoke('e2ee.inviteMember', { workspaceId: 'ws-1' })
+  assert.equal(memberInviteRes.via, 'fallback')
 
-  // With `e2eeRuntime` enabled, desktop E2EE lifecycle, pairing, & management channels route
-  // over `METHOD_CLIENT_EXECUTE` (`domain: "e2ee"`), while not-yet-migrated channels
-  // (`e2ee.recentAccountSecurityEvents`) stay on Main IPC fallback.
+  // With `e2eeRuntime` enabled, desktop E2EE lifecycle, pairing, management, & recovery
+  // channels route over `METHOD_CLIENT_EXECUTE` (`domain: "e2ee"`), while not-yet-migrated
+  // channels (`e2ee.inviteMember`) stay on Main IPC fallback.
   cutoverState = {
     enabled: true,
     modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
@@ -264,8 +265,8 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
     workspace_id: 'ws-1',
     payload: {}
   })
-  const enabledSecurityEvents = await router.invoke('e2ee.recentAccountSecurityEvents', {})
-  assert.equal(enabledSecurityEvents.via, 'fallback')
+  const enabledMemberInvite = await router.invoke('e2ee.inviteMember', {})
+  assert.equal(enabledMemberInvite.via, 'fallback')
 
   // Disabling cutover stops probing the bridge
   const bridgeCountBeforeDisable = bridgeRpcs.length
@@ -611,7 +612,17 @@ const RUST_ADMITTED_E2EE_ACTIONS = new Set([
   'desktop_management_state',
   'desktop_update_keys',
   'desktop_revoke_device',
-  'desktop_revoke_device_and_rotate'
+  'desktop_revoke_device_and_rotate',
+  'desktop_recovery_replacement_plan',
+  'desktop_recent_account_security_events',
+  'desktop_create_recovery_vault',
+  'desktop_save_recovery_vault_file',
+  'desktop_set_recovery_password',
+  'desktop_remove_recovery_password',
+  'desktop_setup_workspace_recovery',
+  'desktop_setup_recovery_for_workspaces',
+  'desktop_inspect_recovery_file',
+  'desktop_restore_from_recovery_file'
 ])
 
 function validateRustWireRpc(method, params) {
@@ -944,7 +955,7 @@ void test('full-mode createAppServerIpcRouter only emits valid Rust lody-app-pro
       recordsHex: ['aa'],
       recordPositions: [0]
     })
-    for (const [channel, args] of [['e2ee.recentAccountSecurityEvents', []]]) {
+    for (const [channel, args] of [['e2ee.inviteMember', []]]) {
       const res = await router.invoke(channel, ...args)
       assert.deepEqual(res, { via: 'main-fallback', channel })
     }
@@ -2309,6 +2320,155 @@ void test('e2eeRuntime routes account pairing and device management channels to 
     } else {
       globalThis.window = prevWindow
     }
+    client.close('test_done')
+  }
+})
+
+void test('E2EE recovery: renderer router routes all 19 recovery channels through lody-app-server with zero Main fallback', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  const seenCommands = []
+  const fallbackInvocations = []
+  const sampleEntryId = 'a'.repeat(64)
+
+  port2.on('message', (ev) => {
+    const msg = ev.data
+    if (msg.type !== 'rpc-request' || msg.method !== METHOD_CLIENT_EXECUTE) return
+    const cmd = msg.params.command
+    assert.equal(cmd.domain, 'e2ee')
+    seenCommands.push(cmd)
+
+    let data = {}
+    switch (cmd.action) {
+      case 'desktop_recovery_replacement_plan':
+        data = {
+          hasVault: true,
+          replacing: false,
+          methods: { hasFile: true, hasPassword: false, hasPasskey: null },
+          covered: [{ id: 'ws-rec-1', name: 'Alpha', status: { kind: 'verified', update: 1700 } }],
+          uncovered: []
+        }
+        break
+      case 'desktop_recent_account_security_events':
+        data = [{ id: 'ev-1', kind: 'vault_replacement_finished', occurredAt: 1700 }]
+        break
+      case 'desktop_create_recovery_vault':
+        data = { outcome: 'created', vaultId: 'v-1' }
+        break
+      case 'desktop_save_recovery_vault_file':
+        data = { outcome: 'saved', vaultId: 'v-1' }
+        break
+      case 'desktop_set_recovery_password':
+        data = { outcome: 'updated' }
+        break
+      case 'desktop_remove_recovery_password':
+        if (cmd.payload?.options?.password === 'trigger-last-method') {
+          port2.postMessage({
+            type: 'rpc-response',
+            id: msg.id,
+            error: { code: -32005, message: 'e2ee_recovery_last-method' }
+          })
+          return
+        }
+        data = { outcome: 'removed', pending: false }
+        break
+      case 'desktop_setup_workspace_recovery':
+        data = { outcome: 'Committed', recoverable: true }
+        break
+      case 'desktop_setup_recovery_for_workspaces':
+        data = {
+          outcome: 'settled',
+          results: [{ workspaceId: 'ws-rec-1', outcome: 'Committed', recoverable: true }]
+        }
+        break
+      case 'desktop_inspect_recovery_file':
+        data = { outcome: 'opened', vaultId: 'v-1', workspaces: 1 }
+        break
+      case 'desktop_restore_from_recovery_file':
+        data = {
+          outcome: 'restored',
+          results: [{ workspaceId: 'ws-rec-1', name: 'Alpha', outcome: 'Committed' }]
+        }
+        break
+      default:
+        throw new Error(`unexpected recovery action ${cmd.action}`)
+    }
+    port2.postMessage({
+      type: 'rpc-response',
+      id: msg.id,
+      result: { reply: { kind: 'json', schema_version: 1, data } }
+    })
+  })
+
+  const docBridge = new AppServerDocBridgeAdapter({ client })
+  const router = createAppServerIpcRouter({
+    docBridge,
+    fallbackIpc: {
+      invoke: async (channel, ...args) => {
+        fallbackInvocations.push({ channel, args })
+        return { fallback: true }
+      },
+      on: () => () => {},
+      send: () => {}
+    },
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    })
+  })
+
+  try {
+    assert.equal((await router.invoke('e2ee.recoveryReplacementPlan')).hasVault, true)
+    assert.equal((await router.invoke('e2ee.recentAccountSecurityEvents'))[0].id, 'ev-1')
+    assert.deepEqual(await router.invoke('e2ee.createRecoveryVault', { method: 'file' }), {
+      outcome: 'created',
+      vaultId: 'v-1'
+    })
+    assert.deepEqual(
+      await router.invoke('e2ee.saveRecoveryVaultFile', 'password', { password: 'pw-1' }),
+      { outcome: 'saved', vaultId: 'v-1' }
+    )
+    assert.deepEqual(
+      await router.invoke('e2ee.setRecoveryPassword', { password: 'pw-2', method: 'file' }),
+      { outcome: 'updated' }
+    )
+    await assert.rejects(
+      () =>
+        router.invoke('e2ee.removeRecoveryPassword', 'password', {
+          password: 'trigger-last-method'
+        }),
+      (err) => err instanceof Error && err.message === 'e2ee_recovery_last-method'
+    )
+    assert.deepEqual(await router.invoke('e2ee.removeRecoveryPassword', 'file'), {
+      outcome: 'removed',
+      pending: false
+    })
+    assert.deepEqual(await router.invoke('e2ee.setupWorkspaceRecovery', 'ws-rec-1', 'file'), {
+      outcome: 'Committed',
+      recoverable: true
+    })
+    assert.deepEqual(await router.invoke('e2ee.setupRecoveryForWorkspaces', ['ws-rec-1'], 'file'), {
+      outcome: 'settled',
+      results: [{ workspaceId: 'ws-rec-1', outcome: 'Committed', recoverable: true }]
+    })
+    assert.deepEqual(await router.invoke('e2ee.inspectRecoveryFile'), {
+      outcome: 'opened',
+      vaultId: 'v-1',
+      workspaces: 1
+    })
+    const progressEvents = []
+    const stopProgress = router.on('e2ee.recoveryProgress', (ev) => progressEvents.push(ev))
+    const restored = await router.invoke('e2ee.restoreFromRecoveryFile', 'file', undefined, 'op-1')
+    stopProgress()
+    assert.equal(restored.outcome, 'restored')
+    assert.equal(progressEvents.length, 1)
+    assert.equal(progressEvents[0].operationId, 'op-1')
+
+    assert.deepEqual(fallbackInvocations, [])
+    assert.equal(seenCommands.length, 11)
+  } finally {
     client.close('test_done')
   }
 })
