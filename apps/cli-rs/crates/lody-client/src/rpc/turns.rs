@@ -42,9 +42,8 @@ use super::roost_ops::{
 use super::roost_write::{
     ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostInitialTurnWriteOutcome, RoostSendTurnContext,
     RoostUploadOutcome, confirm_room_upload_bounded, dispatch_roost_initial_turn_rpc,
-    hydrate_roost_turns_if_cold, normalize_roost_input_config, promote_roost_queued_item_to_stream,
-    replay_existing_roost_direct_turn, send_roost_direct_turn, should_queue_roost_send_turn,
-    write_and_sync_roost_initial_turn,
+    hydrate_roost_turns_if_cold, normalize_roost_input_config, replay_existing_roost_direct_turn,
+    send_roost_direct_turn, should_queue_roost_send_turn, write_and_sync_roost_initial_turn,
 };
 use super::send_replay::{
     is_turn_already_sealed_locally, send_turn_preflight_failure_result,
@@ -1006,8 +1005,12 @@ pub(super) async fn handle_manage_message_queue(
     params: Value,
 ) -> PortResult<Value> {
     let save_extras = if params.get("action").and_then(Value::as_str) == Some("save") {
-        serde_json::from_value::<SaveExtras>(params.clone())
-            .map_err(|err| PortError::new(PortErrorKind::InvalidInput, err.to_string()))?
+        let mut extras = serde_json::from_value::<SaveExtras>(params.clone())
+            .map_err(|err| PortError::new(PortErrorKind::InvalidInput, err.to_string()))?;
+        extras.clear_agent_role_id = params.get("agentRoleId").is_some_and(Value::is_null);
+        extras.clear_model_id = params.get("modelId").is_some_and(Value::is_null);
+        extras.clear_reasoning_effort = params.get("reasoningEffort").is_some_and(Value::is_null);
+        extras
     } else {
         SaveExtras::default()
     };
@@ -1032,46 +1035,24 @@ pub(super) async fn handle_manage_message_queue(
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
     let doc = session_doc(&ns, &sid);
-    let mode = read_mode(runtime);
     let now_ms = now_epoch_ms(runtime);
     let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
     let is_roost = is_roost_session(&meta_fields);
     if is_roost {
-        if let Err(err) = assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await {
-            return encode_result(
-                "manageMessageQueue",
-                ManageMessageQueueResult {
-                    state: ManageMessageQueueResultState::Rejected,
-                    reason: Some(err.message),
-                },
-            );
-        }
-        if runtime.read_only_offline() {
-            return encode_result(
-                "manageMessageQueue",
-                ManageMessageQueueResult {
-                    state: ManageMessageQueueResultState::Rejected,
-                    reason: Some("workspace_read_only".to_string()),
-                },
-            );
-        }
-        if let ManageMessageQueueParams::Send { item_id, .. } = &parsed {
-            let result = promote_roost_queued_item_to_stream(
-                runtime,
-                &ws,
-                &ns,
-                &sid,
-                &doc,
-                mode,
-                &meta_fields,
-                &catalog_coord,
-                &session_coord,
-                item_id,
-                now_ms,
-            )
-            .await?;
-            return encode_result("manageMessageQueue", result);
-        }
+        return super::roost_mq::handle_roost_manage_message_queue(
+            runtime,
+            &ws,
+            &ns,
+            &sid,
+            &doc,
+            meta_fields,
+            &catalog_coord,
+            &session_coord,
+            &parsed,
+            &save_extras,
+            now_ms,
+        )
+        .await;
     } else {
         if is_encrypted_workspace(runtime, &ws) {
             check_encrypted_e2ee_write_gate(runtime, &ws).await?;
@@ -1169,6 +1150,39 @@ pub(super) async fn handle_manage_message_queue(
     )
 }
 
+/// A missing row can mean the local catalog is cold. Only an explicit Roost
+/// tombstone proves deletion and lets the host retire its pending input.
+async fn retry_session_meta(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    already_pulled: bool,
+) -> PortResult<Option<BTreeMap<String, Value>>> {
+    let loaded = if already_pulled {
+        load_session_meta_fields_cas(runtime, ws, sid).await
+    } else {
+        load_session_meta_for_write(runtime, ws, sid).await
+    };
+    let err = match loaded {
+        Ok((_, fields)) => return Ok(Some(fields)),
+        Err(err) if err.kind == PortErrorKind::NotFound => err,
+        Err(err) => return Err(err),
+    };
+    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
+    let rows = map_to_flock_rows(&scan.rows);
+    let doc = session_doc_id(sid);
+    if is_doc_soft_deleted(&rows, &doc) {
+        let fields = lody_mobile_projection::doc_fields_from_meta(&rows, &doc)
+            .into_iter()
+            .collect();
+        if is_roost_session(&fields) {
+            pregate_workspace_write(runtime, ws).await?;
+            return Ok(None);
+        }
+    }
+    Err(err)
+}
+
 pub(super) async fn handle_retry_pending_input(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
@@ -1193,7 +1207,19 @@ pub(super) async fn handle_retry_pending_input(
     let (ws, ns, _catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
-    let (_meta_tx, mut meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
+    let terminal = || {
+        session_coord.clear_uncertain_input(&sid, &input_id);
+        session_coord.flush_session_now(&sid);
+        encode_result(
+            "retryPendingInput",
+            RetryPendingInputResult {
+                state: RetryPendingInputState::Terminal,
+            },
+        )
+    };
+    let Some(mut meta_fields) = retry_session_meta(runtime, &ws, &sid, false).await? else {
+        return terminal();
+    };
     let is_roost = is_roost_session(&meta_fields);
     let encrypted = is_encrypted_workspace(runtime, &ws);
     if is_roost {
@@ -1217,26 +1243,22 @@ pub(super) async fn handle_retry_pending_input(
         }
         // Reload `:meta` after `assert_roost_write_allowed`'s live pull so warm Roost sessions
         // never evaluate `isArchived` / `missingHistory` / `steerTurnStatuses` on stale local state.
-        let (_, fresh_meta) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+        let Some(fresh_meta) = retry_session_meta(runtime, &ws, &sid, true).await? else {
+            return terminal();
+        };
         meta_fields = fresh_meta;
     } else if encrypted {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
     require_writable(runtime, &ws)?;
 
-    if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
+    let archived = meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true);
+    if archived && !is_roost {
         return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
     }
 
-    if meta_marks_missing_history(&meta_fields, &input_id) {
-        session_coord.clear_uncertain_input(&sid, &input_id);
-        session_coord.flush_session_now(&sid);
-        return encode_result(
-            "retryPendingInput",
-            RetryPendingInputResult {
-                state: RetryPendingInputState::Terminal,
-            },
-        );
+    if archived || meta_marks_missing_history(&meta_fields, &input_id) {
+        return terminal();
     }
 
     if is_roost {
@@ -1246,7 +1268,6 @@ pub(super) async fn handle_retry_pending_input(
             &ns,
             &sid,
             &session_coord,
-            &meta_fields,
             &input_id,
             encrypted,
         )
@@ -1389,8 +1410,39 @@ pub(super) async fn handle_forget_pending_input(
     // Local-only cleanup must stay permitted even when the workspace is locked, revoked,
     // upgrade_required, or unpinned so stuck iOS outbox items can always be dismissed (#202).
     if let Some(session_coord) = runtime.get_s2_workspace(&ws) {
-        session_coord.clear_uncertain_input(&sid, parsed.input_id.trim());
+        let input_id = parsed.input_id.trim();
+        session_coord.clear_steer_receipt(&sid, input_id);
+        session_coord.clear_uncertain_input(&sid, input_id);
         session_coord.flush_session_now(&sid);
+        // Never attach or pull a workspace for a local dismissal.
+        if !input_id.is_empty()
+            && runtime.is_workspace_attached_for_local_probe(&ws)
+            && matches!(
+                super::roost_access::resolve_e2ee_custody_state(
+                    runtime.e2ee_engine().as_ref(),
+                    &ws
+                )
+                .await,
+                super::roost_access::CustodyVerdict::Plaintext
+                    | super::roost_access::CustodyVerdict::Active(
+                        crate::e2ee::E2eeStateV2::Unlocked { .. }
+                    )
+            )
+            && let Some(ns) = session_coord.local_namespace_for_cleanup()
+            && let Ok((_, fields)) = load_session_meta_fields_cas(runtime, &ws, &sid).await
+            && is_roost_session(&fields)
+        {
+            let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+            match crate::roost_index_client::forget_unconfirmed_input(&roost, input_id, || {
+                session_coord.in_flight_uploads_for(&sid)
+            })
+            .await
+            {
+                Ok(true) => drop(session_coord.refresh_session(&sid, false, true).await),
+                Ok(false) => {}
+                Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
+            }
+        }
     }
     Ok(json!({}))
 }
@@ -2316,10 +2368,17 @@ pub(super) async fn handle_control_turn(
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
-    let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
+    let (_meta_tx, mut meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
     let is_roost = is_roost_session(&meta_fields);
     if is_roost {
+        let prev_machine_id = trimmed_str(meta_fields.get("machineId"));
         assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+        if let Ok((_, refreshed)) = load_session_meta_fields_cas(runtime, &ws, &sid).await {
+            meta_fields = refreshed;
+            if trimmed_str(meta_fields.get("machineId")) != prev_machine_id {
+                assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+            }
+        }
     } else if is_encrypted_workspace(runtime, &ws) {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
@@ -2370,19 +2429,36 @@ pub(super) async fn handle_control_turn(
     };
     if parsed.action == ControlTurnAction::Steer && parsed.interrupt == Some(true) {
         let current = find_active_assistant_turn_id(Some(&root_val), &effective_roost, &roost_opts);
-        let out = super::steer::interrupt_queued_input(
-            runtime,
-            &ws,
-            &ns,
-            &sid,
-            &doc,
-            control_tx,
-            &root_val,
-            &meta_fields,
-            &parsed,
-            current.as_deref(),
-        )
-        .await?;
+        let out = if is_roost {
+            super::roost_steer::steer_roost_interrupt(
+                runtime,
+                &ws,
+                &ns,
+                &sid,
+                &doc,
+                &root_val,
+                &meta_fields,
+                &catalog_coord,
+                &session_coord,
+                &parsed,
+                current.as_deref(),
+            )
+            .await?
+        } else {
+            super::steer::interrupt_queued_input(
+                runtime,
+                &ws,
+                &ns,
+                &sid,
+                &doc,
+                control_tx,
+                &root_val,
+                &meta_fields,
+                &parsed,
+                current.as_deref(),
+            )
+            .await?
+        };
         drop(session_coord.refresh_session(&sid, false, true).await);
         return encode_result("controlTurn", out);
     }
@@ -2403,20 +2479,38 @@ pub(super) async fn handle_control_turn(
         });
 
     if parsed.action == ControlTurnAction::Steer {
-        let out = steer_queued_input(
-            runtime,
-            &ws,
-            &ns,
-            &sid,
-            &doc,
-            mode,
-            &root_val,
-            &meta_fields,
-            &session_coord,
-            &parsed,
-            active_turn_id.as_deref(),
-        )
-        .await?;
+        let out = if is_roost {
+            let current =
+                find_active_assistant_turn_id(Some(&root_val), &effective_roost, &roost_opts);
+            super::roost_steer::steer_roost_queued_input(
+                runtime,
+                &ws,
+                &ns,
+                &sid,
+                &doc,
+                &root_val,
+                &meta_fields,
+                &session_coord,
+                &parsed,
+                current.as_deref(),
+            )
+            .await?
+        } else {
+            steer_queued_input(
+                runtime,
+                &ws,
+                &ns,
+                &sid,
+                &doc,
+                mode,
+                &root_val,
+                &meta_fields,
+                &session_coord,
+                &parsed,
+                active_turn_id.as_deref(),
+            )
+            .await?
+        };
         drop(session_coord.refresh_session(&sid, false, true).await);
         return encode_result("controlTurn", out);
     }
