@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use lody_ports::{PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode};
 use loro_repo_client::loro_repo_types::{
-    ProtectFailureKind, RemoteHealthState, RepoError, RoomKey,
+    ProtectFailureKind, RemoteHealthState, RepoError, RoomKey, RoomKind,
 };
 use loro_repo_client::{ClientError, Namespace, RoostHandle};
 use serde_json::json;
 
 use super::roost_ops::map_roost_read_error;
-use super::roost_write::AtomicRoostWriteResult;
+use super::roost_write::{AtomicRoostWriteResult, ROOST_UPLOAD_ACK_TIMEOUT_MS};
 use crate::e2ee::E2eeStateV2;
 use crate::error::{is_streams_http_403_client_err, map_client_err};
 use crate::port::WorkspaceRolePolicy;
@@ -189,6 +189,52 @@ impl<'a> RoostPendingUploadTracker<'a> {
         }
         Ok(())
     }
+}
+
+/// Decisions live only in the history room. Unrelated control document writes cannot
+/// establish or prevent their acknowledgement.
+pub(super) async fn confirm_decision_upload(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    session_coord: &WorkspaceSessionCoordinator,
+    tracker: Option<RoostPendingUploadTracker<'_>>,
+) -> PortResult<RoostUploadOutcome> {
+    let pending = if tracker.is_none() {
+        Some(super::roost_write::snapshot_pre_sync_suppressed_uploads(runtime, ns, ws, sid).await?)
+    } else {
+        None
+    };
+    let upload = confirm_room_upload_bounded(
+        runtime,
+        ns,
+        ws,
+        sid,
+        &[RoomKey::new(
+            RoomKind::RoostStream,
+            session_roost_id(ws, sid),
+        )],
+        session_coord.is_remote_configured(),
+        ROOST_UPLOAD_ACK_TIMEOUT_MS,
+    )
+    .await;
+    if let Some(tracker) = tracker {
+        tracker.finish(runtime, ws, &upload).await?;
+    } else if let Some(ids) = pending
+        && upload == RoostUploadOutcome::Confirmed
+    {
+        super::roost_write::clear_pre_sync_roost_unconfirmed_uploads(
+            runtime,
+            ns,
+            ws,
+            sid,
+            session_coord,
+            &ids,
+        )
+        .await?;
+    }
+    Ok(upload)
 }
 
 /// Result of a bounded Roost cloud upload synchronization check.
