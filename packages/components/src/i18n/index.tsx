@@ -13,7 +13,7 @@ import {
   normalizeSupportedLanguage,
   toPushLanguage,
   type SupportedLanguage,
-} from '@lody/shared';
+} from '@lody/shared/language';
 import { withPush } from '@/lib/push-notifications';
 
 import en from '../../../../locales/en.json';
