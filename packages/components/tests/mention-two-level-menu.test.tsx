@@ -1024,11 +1024,13 @@ describe('MentionTwoLevelMenu navigation highlight and motion', () => {
     expect(bodyNode()?.style.minHeight).toBe('');
     expect(bodyNode()?.style.height).toBe('');
 
-    // Entering Issues sets a 196px minimum baseline height without capping taller lists.
+    // Entering Issues sets a viewport-safe 196px minimum baseline height without capping taller lists.
     pressKey(input, 'ArrowDown');
     pressKey(input, 'Enter');
     expect(latest.inputValue).toBe('@issue:');
-    expect(bodyNode()?.style.minHeight).toBe('196px');
+    expect(bodyNode()?.style.minHeight).toBe(
+      'min(196px, calc(var(--mention-available-height, 100vh) - 10px))'
+    );
     expect(bodyNode()?.style.height).toBe('');
 
     // Returning to root drops the inline minHeight while retaining the measurement.
@@ -1229,7 +1231,44 @@ describe('MentionTwoLevelMenu navigation highlight and motion', () => {
     pressKey(input, 'ArrowDown');
     pressKey(input, 'Enter');
     expect(latest.inputValue).toBe('@issue:');
-    expect(bodyNode()?.style.minHeight).toBe('168px');
+    expect(bodyNode()?.style.minHeight).toBe(
+      'min(168px, calc(var(--mention-available-height, 100vh) - 10px))'
+    );
     expect(bodyNode()?.style.height).toBe('');
+  });
+
+  it('caps tall root heights at 240px on second-level views', () => {
+    const categories = makeCategories();
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      function (this: HTMLElement) {
+        return {
+          x: 0,
+          y: 0,
+          left: 0,
+          top: 0,
+          width: 220,
+          height: 310,
+          right: 220,
+          bottom: 310,
+          toJSON: () => ({}),
+        };
+      }
+    );
+
+    act(() => {
+      root?.render(<MenuHarness categories={categories} />);
+    });
+    const input = composerIn(container!);
+    input.focus();
+    input.setSelectionRange(1, 1);
+
+    const bodyNode = () =>
+      document.querySelector<HTMLElement>('[data-slot="mention-surface"] > div');
+    pressKey(input, 'ArrowDown');
+    pressKey(input, 'Enter');
+    expect(latest.inputValue).toBe('@issue:');
+    expect(bodyNode()?.style.minHeight).toBe(
+      'min(240px, calc(var(--mention-available-height, 100vh) - 10px))'
+    );
   });
 });

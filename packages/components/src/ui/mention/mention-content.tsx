@@ -50,6 +50,7 @@ type InputBoundaryRect = {
 type MentionContentStyle = React.CSSProperties & {
   '--mention-input-width'?: string;
   '--mention-top-max-height'?: string;
+  '--mention-available-height'?: string;
 };
 
 const styles = stylex.create({
@@ -561,6 +562,17 @@ const MentionContent = React.forwardRef<ContentElement, MentionContentProps>(
     const composedRef = useComposedRefs(forwardedRef, handleFloatingRef);
 
     const composedPositionerStyle = React.useMemo<MentionContentStyle>(() => {
+      const availableHeightCap =
+        effectiveComposerMaxHeight !== undefined
+          ? `${effectiveComposerMaxHeight}px`
+          : effectiveTopCaretMaxHeight !== undefined && effectivePlacedSide === 'top'
+            ? `${effectiveTopCaretMaxHeight}px`
+            : typeof effectiveFloatingStyles.maxHeight === 'string' &&
+                effectiveFloatingStyles.maxHeight
+              ? effectiveFloatingStyles.maxHeight
+              : typeof effectiveFloatingStyles.maxHeight === 'number'
+                ? `${effectiveFloatingStyles.maxHeight}px`
+                : undefined;
       return {
         ...inputWidthStyle,
         ...(effectiveComposerMaxHeight !== undefined
@@ -569,6 +581,9 @@ const MentionContent = React.forwardRef<ContentElement, MentionContentProps>(
         ...effectiveFloatingStyles,
         ...(effectiveTopCaretMaxHeight !== undefined && effectivePlacedSide === 'top'
           ? { '--mention-top-max-height': `${effectiveTopCaretMaxHeight}px` }
+          : {}),
+        ...(availableHeightCap !== undefined
+          ? { '--mention-available-height': availableHeightCap }
           : {}),
         ...(!context.open ? { pointerEvents: 'none' } : {}),
         ...(!context.open && forceMount ? { visibility: 'hidden' } : {}),

@@ -61,8 +61,14 @@ const NARROW_MENU = '@container mention-menu (max-width: 480px)';
 /** The list's cap; the detail pane beside it follows the list's height. */
 const LIST_CAP = 'min(320px, 60vh)';
 
-/** Minimum baseline height for locked `@` second-level views so 1–3 category workspaces never clip rows or detail panes. */
+/** Minimum baseline height for `@` second-level views so 1–3 category workspaces never clip rows or detail panes. */
 const MIN_BASELINE_HEIGHT_PX = 168;
+
+/** Upper cap for the inherited root baseline height so attachment-pinned roots do not over-stretch empty submenus. */
+const MAX_BASELINE_HEIGHT_PX = 240;
+
+/** Viewport-safe detail pane floor: holds 168px when room permits, yields in tight caret/modal spaces. */
+const DETAIL_MIN_HEIGHT = `min(${MIN_BASELINE_HEIGHT_PX}px, calc(var(--mention-available-height, 100vh) - 10px))`;
 
 function getFileDirectoryPrefix(categoryId: MentionCategory['id'], term: string): string | null {
   if (categoryId !== 'file' || !term.includes('/')) return null;
@@ -369,7 +375,7 @@ const styles = stylex.create({
     position: 'relative',
     flexShrink: 0,
     width: '300px',
-    minHeight: '168px',
+    minHeight: DETAIL_MIN_HEIGHT,
     marginInlineStart: space[1],
     borderInlineStartWidth: '1px',
     borderInlineStartStyle: 'solid',
@@ -378,14 +384,15 @@ const styles = stylex.create({
   },
   /**
    * The Role pane draws its own box and edge; the slot gives it the detail
-   * column's width and the list's height, and steps it aside when narrow.
+   * column's exact width, inset, and height, and steps it aside when narrow.
    */
   detailSlot: {
     display: { default: 'block', [NARROW_MENU]: 'none' },
     position: 'relative',
     flexShrink: 0,
     width: '300px',
-    minHeight: '168px',
+    minHeight: DETAIL_MIN_HEIGHT,
+    marginInlineStart: space[1],
   },
   /** Fixed heading and facts surround the description's share of the pane. */
   detailContent: {
@@ -1046,10 +1053,14 @@ export function MentionTwoLevelMenuBody({
   const list = <div {...stylex.props(styles.level)}>{renderLevel()}</div>;
   const resolvedBaselineHeight =
     !docked && !isRootLevel && baselineHeight != null && baselineHeight > 0
-      ? Math.max(baselineHeight, MIN_BASELINE_HEIGHT_PX)
+      ? Math.min(Math.max(baselineHeight, MIN_BASELINE_HEIGHT_PX), MAX_BASELINE_HEIGHT_PX)
       : null;
   const bodyHeightStyle =
-    resolvedBaselineHeight !== null ? { minHeight: `${resolvedBaselineHeight}px` } : undefined;
+    resolvedBaselineHeight !== null
+      ? {
+          minHeight: `min(${resolvedBaselineHeight}px, calc(var(--mention-available-height, 100vh) - 10px))`,
+        }
+      : undefined;
 
   // Keep the scroller mounted when hover adds or removes a detail pane;
   // replacing its ancestors resets scroll and moves the row under the pointer.
