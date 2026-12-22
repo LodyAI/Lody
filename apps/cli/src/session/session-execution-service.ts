@@ -140,6 +140,7 @@ import {
   getSessionRoomId,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
+  isEmptyAcpCapabilityCatalog,
   hasManagedAccountProfile,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
@@ -8040,17 +8041,11 @@ export class SessionExecutionService {
         ? ((yield* self.tryPromise(() => self.resolveLocalProjectWorkdirForTurn(localProjectId))) ??
           undefined)
         : undefined;
-      if (project?.kind === 'local' && !restoreWorkdir) {
-        const missingMessage = `Local project not found in workspace: ${project.localProjectId}`;
-        self.deps.logger.warn(`[${sessionId}] ${missingMessage}`);
-        return yield* self.recordKnownChatFailureAndHaltEffect({
-          sessionId,
-          sessionDoc,
-          userTurnId: executionUserTurnId,
-          reason: 'session_init_failed',
-          message: missingMessage,
-        });
-      }
+      // A resume never stops on its repositories: the session manager warns and degrades.
+      if (project?.kind === 'local' && !restoreWorkdir)
+        self.deps.logger.warn(
+          `[${sessionId}] Local project not found in workspace: ${project.localProjectId}`
+        );
       if (meta?.isArchived) {
         self.deps.logger.warn(`[${sessionId}] Session is archived; refusing to resume chat`);
         return yield* self.recordKnownChatFailureAndHaltEffect({
@@ -10967,6 +10962,17 @@ export class SessionExecutionService {
           modelConfigOptions,
         }
       );
+      if (
+        isEmptyAcpCapabilityCatalog({ modes, models, configOptions }) &&
+        !isEmptyAcpCapabilityCatalog(capability)
+      ) {
+        // The write kept the earlier usable entry. Report this probe as failed, and leave
+        // the launch fingerprint unset, so the next refresh asks the agent again.
+        return await this.buildFailedAcpRefreshResponse(
+          message,
+          new Error('The agent reported no models, modes or options; kept the last known ones.')
+        );
+      }
       this.acpCapabilityLaunchInputFingerprints.set(
         message.configId,
         fingerprintAcpLaunchInputs(message)

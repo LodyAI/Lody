@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { atom, useAtomValue } from 'jotai';
 import { ArrowBigUp, ChevronUp, Command, Option, type LucideIcon } from 'lucide-react';
@@ -96,6 +97,7 @@ export function SidebarShortcutPill({
   selected = false,
   animate = true,
 }: SidebarShortcutPillProps) {
+  const { t } = useTranslation();
   return (
     <kbd
       aria-hidden="true"
@@ -111,7 +113,7 @@ export function SidebarShortcutPill({
       {platform === 'mac' ? (
         <Command {...stylex.props(styles.icon)} strokeWidth={2} aria-hidden="true" />
       ) : (
-        <span>Ctrl</span>
+        <span>{t('sidebar.shortcut.controlKey', 'Ctrl')}</span>
       )}
       <span>{index}</span>
     </kbd>

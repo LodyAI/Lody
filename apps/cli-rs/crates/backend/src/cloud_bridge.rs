@@ -21,6 +21,7 @@ use crate::loro_streams::{
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use auth_reload::CloudSessionRuntime;
+pub use auth_reload::InMemoryCredentialReloader;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{

@@ -2726,7 +2726,7 @@ function saveStatusItem(
       return {
         key: 'save',
         label: t('sessions.fileSave.compactError', 'Save failed'),
-        title: `${t('sessions.fileSave.compactError', 'Save failed')}: ${status.message}`,
+        title: `${t('sessions.fileSave.compactError', 'Save failed')}: ${saveErrorDetail(status, t)}`,
         tone: 'danger',
       };
     case 'conflict_pending':
@@ -2744,6 +2744,28 @@ function saveStatusItem(
       };
   }
   return assertNever(status);
+}
+
+function saveErrorDetail(
+  status: Extract<SessionFileSaveStatus, { kind: 'error' }>,
+  t: SessionFileContentViewTranslation
+): string {
+  switch (status.messageCode) {
+    case 'save-unavailable':
+      return t('sessions.fileSave.unavailable', 'The file could not be saved right now.');
+    case 'conflict-resolution-unsupported':
+      return t(
+        'sessions.fileSave.conflictResolutionUnsupported',
+        'This file source cannot resolve save conflicts.'
+      );
+    case 'conflict-id-missing':
+      return t(
+        'sessions.fileSave.conflictIdMissing',
+        'The save conflict changed. Save again to see the latest conflict.'
+      );
+    case undefined:
+      return status.message;
+  }
 }
 
 function liveStatusItem(
@@ -2765,7 +2787,10 @@ function liveStatusItem(
       return {
         key: 'live-sync',
         label: t('sessions.fileLiveSync.compactDelayed', 'Live sync delayed'),
-        title: status.message,
+        title: t(
+          'sessions.fileLiveSync.delayedDetail',
+          'Realtime sync is delayed; disk save will still retry.'
+        ),
         tone: 'warning',
       };
   }

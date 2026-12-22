@@ -253,7 +253,7 @@ describe('SessionList opened-by rendering', () => {
   // A pinned section header sticks only within its parent box, so that box must hold the rows.
   it.each([
     { state: 'loaded', sessions: [makeRow({ sessionId: 'opener' })], props: {} },
-    // Folded: GitHub Worktrees hands the list no rows or repos.
+    // Folded: Repositories hands the list no rows or repos.
     { state: 'folded', sessions: [], props: { repos: [] } },
     { state: 'loading', sessions: [], props: { repos: [], isLoading: true } },
   ])('keeps its section header in the list root while $state', ({ sessions, props }) => {

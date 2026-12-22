@@ -1,5 +1,6 @@
 param(
   [ValidateSet('stable','next','nightly')][string]$Channel='stable',
+  [ValidateSet('node','rust')][string]$Runtime='node',
   [string]$Auth='',
   [string]$E2eeOffer='',
   [switch]$NoStart,
@@ -12,6 +13,7 @@ param(
   [switch]$Yes
 )
 $ErrorActionPreference='Stop'
+if($Runtime -eq 'rust'){throw 'The Rust daemon (-Runtime rust) is not supported on Windows yet; omit -Runtime to install the standard daemon.'}
 if($PSBoundParameters.ContainsKey('E2eeOffer')){
   if(-not $E2eeOffer){throw 'Missing encrypted pairing command'}
   if($Auth){throw '-E2eeOffer cannot be combined with -Auth.'}

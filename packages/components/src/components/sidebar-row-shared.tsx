@@ -1907,13 +1907,13 @@ export function RemoteRepoIcon({
 }
 
 // Shared section-header metrics. Every sidebar organize mode (Workspace local
-// project / GitHub Worktrees sections and the flat Updated list) uses these so
+// project / Repositories sections and the flat Updated list) uses these so
 // section labels read identically (the footnote role, in the sidebar's muted
 // ink — a step quieter than the session titles under them, but not a further
 // fade: /55 and then /70 left "Pinned"/"Chats" and the filter icon nearly
 // illegible on light sidebars).
 /**
- * Top-level group label (a machine, GitHub Worktrees, Chats). Projects and
+ * Top-level group label (a machine, Repositories, Chats). Projects and
  * repos sit flush below it, so the header is told apart by type alone: about
  * 12px medium at the default tier, muted, a 26px row with no hover fill, above
  * the 13px rows with a hover fill. Every group label uses exactly this class —
@@ -2115,7 +2115,7 @@ export function SidebarSectionHeader({
               collapsed ? rowParts.collapsed : rowParts.expanded
             ).className,
             // This shared header is reserved for top-level sections (Chats,
-            // machine names, GitHub Worktrees), whose folded affordance stays visible.
+            // machine names, Repositories), whose folded affordance stays visible.
             !collapsed && !isMobile && stylex.props(rowParts.chevronReveal).className
           )}
           aria-hidden="true"

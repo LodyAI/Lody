@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { CheckCircle2, CircleAlert, Clock3, ExternalLink, GitBranch } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { useTranslation } from 'react-i18next';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
@@ -156,6 +157,7 @@ export function PullRequestSummaryView({
   actions,
   className,
 }: PullRequestSummaryViewProps) {
+  const { t } = useTranslation();
   return (
     <div {...withClassName(stylex.props(styles.card), className)}>
       <div {...stylex.props(styles.header)}>
@@ -173,7 +175,12 @@ export function PullRequestSummaryView({
             <span {...stylex.props(styles.stats)}>
               <span {...stylex.props(styles.added)}>+{additions}</span>
               <span {...stylex.props(styles.removed)}>-{deletions}</span>
-              <span>· {changedFilesCount} files</span>
+              <span>
+                ·{' '}
+                {t('sessions.fileProvider.fileCount', '{{count}} files', {
+                  count: changedFilesCount,
+                })}
+              </span>
             </span>
           </div>
         </div>

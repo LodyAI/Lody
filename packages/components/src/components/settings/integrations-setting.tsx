@@ -475,11 +475,14 @@ function CloudIntegrationsSettings() {
           delete next[repoFullName];
           return next;
         });
-        const message = getConvexErrorMessage(err, 'Failed to update repository');
+        const message = getConvexErrorMessage(
+          err,
+          t('settings.integrations.github.repoUpdateFailed', 'Failed to update repository')
+        );
         toast.error(message);
       }
     },
-    [authedWorkspaceId, getConvexErrorMessage, setRepoEnabled]
+    [authedWorkspaceId, getConvexErrorMessage, setRepoEnabled, t]
   );
 
   useEffect(() => {

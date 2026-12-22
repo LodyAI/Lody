@@ -127,3 +127,122 @@ test('retries transient 5xx responses when checking newly published daemon insta
     assert.deepEqual(delays, [100, 200]);
   });
 });
+
+/** The route answers `?runtime=rust` from the Rust channel pointers and nothing else. */
+async function rustFixture(run) {
+  await fixture(async (options) => {
+    const requests = [];
+    const fetchImpl = async (input, init) => {
+      const url = new URL(input);
+      requests.push(`${init?.method ?? 'GET'} ${url.pathname}${url.search}`);
+      if (url.pathname.startsWith('/api/install/')) {
+        if (url.searchParams.get('runtime') !== 'rust') return new Response(null, { status: 404 });
+        const [platform, channel] = [
+          url.pathname.split('/').at(-1),
+          url.pathname.split('/').at(-2),
+        ];
+        if (/^win32-/.test(platform)) return new Response(null, { status: 404 });
+        return new Response(
+          [
+            'LODY-DAEMON-INSTALL-1',
+            'lody-cloud',
+            'lody-rs-daemon',
+            '1.2.3-nightly.4',
+            channel,
+            platform,
+            'lody.gz',
+            'a'.repeat(64),
+            '10',
+            'b'.repeat(64),
+            '20',
+            '',
+          ].join('\n')
+        );
+      }
+      if (url.pathname.endsWith('/node.gz')) return new Response(null, { status: 404 });
+      return new Response(null, {
+        headers: { 'content-type': 'text/plain', 'content-length': '10' },
+      });
+    };
+    await run(
+      {
+        ...options,
+        channel: 'nightly',
+        runtime: 'rust',
+        expectedVersion: '1.2.3-nightly.4',
+        fetchImpl,
+      },
+      requests
+    );
+  });
+}
+
+test('checks the Rust daemon on its four platforms without a Node runtime or Windows', async () => {
+  await rustFixture(async (options, requests) => {
+    assert.deepEqual(await checkSourceDaemonInstaller(options), {
+      status: 'ready',
+      channel: 'nightly',
+      runtime: 'rust',
+    });
+    const metadata = requests.filter((request) => request.includes('/api/install/'));
+    assert.deepEqual(metadata.map((request) => request.split('/').at(-1)).sort(), [
+      'darwin-arm64?runtime=rust',
+      'darwin-x64?runtime=rust',
+      'linux-arm64?runtime=rust',
+      'linux-x64?runtime=rust',
+    ]);
+    assert.equal(requests.filter((request) => request.endsWith('/lody.gz')).length, 4);
+    assert.equal(
+      requests.some((request) => request.includes('node.gz')),
+      false
+    );
+    assert.equal(
+      requests.some((request) => request.includes('lody-cloud-daemon')),
+      false
+    );
+  });
+});
+
+test('blocks the Rust check on a Node-shaped, stale, malformed or unpublished Rust release', async () => {
+  const changes = [
+    [/identity mismatch/, (fields) => (fields[6] = 'daemon.gz')],
+    [/identity mismatch/, (fields) => (fields[2] = 'lody-cloud-daemon')],
+    [/identity mismatch/, (fields) => (fields[3] = '1.2.3-nightly.3')],
+    [/Invalid installer artifact identity/, (fields) => (fields[7] = 'A'.repeat(64))],
+  ];
+  for (const [message, change] of changes)
+    await rustFixture(async (options) => {
+      const original = options.fetchImpl;
+      options.fetchImpl = async (input, init) => {
+        const response = await original(input, init);
+        if (!new URL(input).pathname.startsWith('/api/install/') || !response.ok) return response;
+        const fields = (await response.text()).split('\n');
+        change(fields);
+        return new Response(fields.join('\n'));
+      };
+      await assert.rejects(checkSourceDaemonInstaller(options), message);
+    });
+  await rustFixture(async (options) => {
+    const original = options.fetchImpl;
+    options.fetchImpl = async (input, init) =>
+      new URL(input).pathname.endsWith('/linux-arm64/lody.gz')
+        ? new Response(null, { status: 404 })
+        : original(input, init);
+    await assert.rejects(checkSourceDaemonInstaller(options), /not ready/);
+  });
+  await rustFixture(async (options) => {
+    options.fetchImpl = async (input) =>
+      new Response(null, {
+        status: new URL(input).pathname.startsWith('/api/install/') ? 404 : 200,
+        headers: { 'content-type': 'text/plain' },
+      });
+    await assert.rejects(checkSourceDaemonInstaller(options), /not ready/);
+  });
+  await rustFixture(async (options) => {
+    for (const change of [{ channel: 'stable' }, { channel: 'next' }, { runtime: 'go' }])
+      await assert.rejects(
+        checkSourceDaemonInstaller({ ...options, ...change }),
+        /nightly only|runtime/
+      );
+  });
+});

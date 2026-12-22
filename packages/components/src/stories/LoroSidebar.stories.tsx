@@ -1879,7 +1879,7 @@ export function WorkspaceSidebarHarness({
         sectionHeader:
           repos.length > 0 ? (
             <SidebarSectionHeader
-              label="GitHub Worktrees"
+              label="Repositories"
               collapsed={githubCollapsed}
               isMobile={isMobile}
               toggleLabel="Toggle"
@@ -2123,7 +2123,7 @@ const stickyStoryProjectSessions: MachineProjectSessions = Object.fromEntries(
 
 /**
  * Scroll the sidebar: the header of the section owning the topmost visible row
- * stays pinned at the top (machines, Chats, GitHub Worktrees) with its current
+ * stays pinned at the top (machines, Chats, Repositories) with its current
  * project folder or repository pinned below it, and the next section's header
  * pushes it out when that section reaches the top.
  */

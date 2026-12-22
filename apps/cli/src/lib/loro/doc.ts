@@ -111,6 +111,8 @@ import {
   LEGACY_SESSION_HISTORY_BACKEND,
   getMachineFlockAcpCapabilities,
   getAcpConfigOptionsModelId,
+  hasEmptyModelSelectOption,
+  isEmptyAcpCapabilityCatalog,
   getAcpConfigOptionStructureKey,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
@@ -3488,6 +3490,8 @@ export class LoroDocumentManager {
       sub: RepoRoomSubscription | null;
       cancel: () => void;
       canceled: Promise<void>;
+      /** A read already waited its full bound for this room's first sync. */
+      syncWaitExpired?: boolean;
     }
   >();
   private localFlockRoomBridges = new Map<
@@ -4133,13 +4137,17 @@ export class LoroDocumentManager {
           remoteSync: false,
           ...(historyBackend ? { historyBackend } : {}),
         });
-        // A room already retained for this doc is still in a slow or stuck first
-        // sync; waiting again would only add latency to every read.
-        const syncPending = this.localDocRoomBridges.has(docId);
+        // A room retained by an earlier read is still in its first sync. Wait on it
+        // unless a read already waited its full bound: a status read that never
+        // waited must not leave the next history read on an empty replica, while a
+        // stuck sync must not add latency to every read.
+        const retained = this.localDocRoomBridges.get(docId);
         const room = this.cleaningUp ? null : await this.joinTransientDocRoom(sessionId, docId);
+        const syncRoom = retained ? (retained.syncWaitExpired ? null : retained.sub) : room;
+        let syncWaitExpired = false;
         let outcome: { ok: true; value: T } | { ok: false; error: unknown };
         try {
-          if (room && !syncPending && options.remoteSyncTimeoutMs > 0 && !this.cleaningUp) {
+          if (syncRoom && options.remoteSyncTimeoutMs > 0 && !this.cleaningUp) {
             const abortSignal = this.cleanupAbortController.signal;
             let onAbort: (() => void) | undefined;
             const cleanupAbortPromise = new Promise<void>((_, reject) => {
@@ -4149,10 +4157,16 @@ export class LoroDocumentManager {
             });
             try {
               await withTimeout(
-                Promise.race([streamsRoomBinding(room).firstSyncedWithRemote, cleanupAbortPromise]),
+                Promise.race([
+                  streamsRoomBinding(syncRoom).firstSyncedWithRemote,
+                  cleanupAbortPromise,
+                ]),
                 options.remoteSyncTimeoutMs,
                 `Timeout waiting for transient session doc sync (room=${docId})`
               ).catch((error: unknown) => {
+                const pending = this.localDocRoomBridges.get(docId);
+                if (pending?.sub === syncRoom) pending.syncWaitExpired = true;
+                else if (syncRoom === room) syncWaitExpired = true;
                 this.logger.debug(
                   `[${sessionId}] Transient session read continues from the local replica: ${formatErrorMessage(error)}`
                 );
@@ -4170,7 +4184,8 @@ export class LoroDocumentManager {
         }
         // Registered before the wrapper is destroyed, so its unload is skipped
         // and the in-flight first sync is not aborted.
-        if (room && !this.cleaningUp) this.retainTransientDocRoom(sessionId, docId, room);
+        if (room && !this.cleaningUp)
+          this.retainTransientDocRoom(sessionId, docId, room, { syncWaitExpired });
         else if (room) room.unsubscribe();
         // The read already completed; a failed wrapper cleanup only leaves the
         // doc loaded for its next holder and must not replace that result.
@@ -4220,7 +4235,8 @@ export class LoroDocumentManager {
   private retainTransientDocRoom(
     sessionId: SessionId,
     docId: string,
-    room: RepoRoomSubscription
+    room: RepoRoomSubscription,
+    options: { syncWaitExpired: boolean }
   ): void {
     if (this.cleaningUp || this.localDocRoomBridges.has(docId)) {
       room.unsubscribe();
@@ -4230,7 +4246,7 @@ export class LoroDocumentManager {
     const canceled = new Promise<void>((resolve) => {
       cancel = resolve;
     });
-    const bridge = { sub: room, cancel, canceled };
+    const bridge = { sub: room, cancel, canceled, syncWaitExpired: options.syncWaitExpired };
     this.localDocRoomBridges.set(docId, bridge);
     const generation = this.localDocRoomBridgeGeneration;
     let timer: NodeJS.Timeout | undefined;
@@ -6688,7 +6704,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       return meta?.parentSessionId;
     });
     if (parentSessionId && parentSessionId !== this.sessionId) {
-      await this.setParentLastMessageAt(parentSessionId, next, { alertUser });
+      await this.setParentLastMessageAt(parentSessionId, next);
     }
   }
 
@@ -6712,18 +6728,19 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     await this.repo.upsertDocMeta(this.roomId, { awaitingUserSince: undefined });
   }
 
-  private async setParentLastMessageAt(
-    parentSessionId: SessionId,
-    timestamp: number,
-    options?: { alertUser?: boolean }
-  ) {
-    const alertUser = options?.alertUser !== false;
+  /**
+   * Rolls a child tab's activity onto its workspace's main session so the
+   * workspace sorts, stays unsettled and keeps its shared worktree while any tab
+   * works. Unread stays per tab: the child carries its own `unreadMessageAt`, and
+   * every surface showing a whole workspace aggregates its tabs.
+   */
+  private async setParentLastMessageAt(parentSessionId: SessionId, timestamp: number) {
     const parentRoomId = getSessionRoomId(parentSessionId);
     return this.activityWrites.enqueue(parentRoomId, async () => {
       const parent = await this.repo.getDocMeta(parentRoomId);
       if (isLoroRepoDocDeleted(parent)) return;
       const parentMeta = parent?.meta as SessionMeta | undefined;
-      const patch = computeActivityWatermarkPatch(parentMeta, timestamp, { alertUser });
+      const patch = computeActivityWatermarkPatch(parentMeta, timestamp, { alertUser: false });
       if (Object.keys(patch).length > 0) {
         await this.repo.upsertDocMeta(parentRoomId, patch);
       }
@@ -7487,6 +7504,15 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[capabilityKey];
+    // An empty catalog from the same launch is a failed read (network blip, auth lag),
+    // not the agent's real catalog. Keep the usable entry and write nothing.
+    if (
+      existing?.sourceVersion === sourceVersion &&
+      isEmptyAcpCapabilityCatalog(entry) &&
+      !isEmptyAcpCapabilityCatalog(existing)
+    ) {
+      return existing;
+    }
     // A caller that did not ask the agent — session-created capability updates —
     // must not erase methods an earlier probe recorded for the same launch.
     if (
@@ -7602,7 +7628,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     configOptions: AcpConfigOptionSummary[]
   ): Promise<boolean> {
     const modelId = getAcpConfigOptionsModelId(configOptions);
-    if (!modelId || !sourceVersion || configOptions.length === 0) return false;
+    if (!modelId || !sourceVersion || hasEmptyModelSelectOption(configOptions)) return false;
     const handle = await this.openAgentRows();
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })

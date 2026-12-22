@@ -13,9 +13,14 @@ use std::sync::Arc;
 pub(crate) struct ProfileE2eeCloudRpc {
     control_api_url: ControlApiUrl,
     server_id: ServerId,
+    target_origin: Option<String>,
     broker: ConvexJwtBroker,
     host: Arc<dyn ClientHostBridge>,
     bearer_token: Option<String>,
+}
+
+fn canonical_origin(raw: &str) -> Option<String> {
+    lody_backend::canonical_http_origin(raw)
 }
 
 impl ProfileE2eeCloudRpc {
@@ -25,9 +30,17 @@ impl ProfileE2eeCloudRpc {
         host: Arc<dyn ClientHostBridge>,
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
+        let target_origin = profile
+            .discovery
+            .site_origin
+            .as_deref()
+            .and_then(canonical_origin)
+            .or_else(|| canonical_origin(&profile.discovery.auth_issuer_url))
+            .or_else(|| canonical_origin(&profile.discovery.control_api_url));
         Ok(Self {
             control_api_url: profile.control_api_url()?,
             server_id: profile.server_id.clone(),
+            target_origin,
             broker: ConvexJwtBroker::new(profile, clock)?,
             host,
             bearer_token,
@@ -43,7 +56,7 @@ impl ConvexAuthProvider for ProfileE2eeCloudRpc {
         }
         let session = self
             .host
-            .current_auth_token(&self.server_id)
+            .current_auth_token_for_origin(&self.server_id, self.target_origin.as_deref())
             .await?
             .filter(|token| !token.trim().is_empty())
             .ok_or_else(|| PortError::auth_revoked("desktop host is signed out"))?;

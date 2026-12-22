@@ -4,6 +4,7 @@ import {
   isRequestUnavailable,
   requestFailureCode,
 } from '@/lib/e2ee-actionable-failure';
+import { useAtomValue } from 'jotai';
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -19,6 +20,7 @@ import { Check, ChevronDown, Copy, Server } from 'lucide-react';
 import { usePoll } from '@/hooks/use-poll';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
+import { rustDaemonDeveloperGateAtom } from '@/atoms/settings';
 import { Dialog } from '@/ui/dialog';
 type Runtime = Pick<
   E2eeWorkspaceRuntime,
@@ -114,12 +116,13 @@ function useE2eeRemoteMachinePairing(workspaceId: string, runtime: Runtime, visi
     expiresAt: number;
   } | null>(null);
   const [form, setForm] = useState<CommandForm>('unix');
+  const rustDaemon = useAtomValue(rustDaemonDeveloperGateAtom);
   /** The installer installs Lody and pairs in one line; `command` is for an existing install. */
   const commands = useMemo(() => {
     if (!session) return null;
-    const install = buildDaemonInstallCommands({ e2eeOffer: session.payload });
+    const install = buildDaemonInstallCommands({ e2eeOffer: session.payload, rustDaemon });
     return { unix: install.command, windows: install.windowsCommand, installed: session.command };
-  }, [session]);
+  }, [session, rustDaemon]);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);

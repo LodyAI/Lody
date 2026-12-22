@@ -303,6 +303,14 @@ states, and the "no output" status).
 
 ## Manual disclosures
 
+Compute the visible answer boundary once per finished segment. The local Loro
+reader projects headers for long assistant replies, including streaming ones.
+Mounted rows read nested content by container id. The reader retains the last
+128 fields. Use lengths and block metadata for summaries so building virtual
+rows does not read every body. Search and copy explicitly traverse folded
+prose in display order for copy and source order for search. Plugin block ids
+count all preceding fences in source order, including unsupported languages.
+
 Opening or closing a work group, tool group, command detail or terminal detail
 switches the conversation to reading mode and holds the clicked header at its
 screen position. Expanding an inner activity group also records its segment's

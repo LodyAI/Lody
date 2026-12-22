@@ -1689,41 +1689,36 @@ describe('session command helpers', () => {
     );
   });
 
-  it('rolls CLI child session activity timestamps up to the parent session', async () => {
+  it('rolls CLI child activity, not read receipts or unread, up to the parent session', async () => {
     const parentId = 'parent-session' as SessionId;
     const childId = 'child-session' as SessionId;
     const parentRoomId = getSessionRoomId(parentId);
     const childRoomId = getSessionRoomId(childId);
-    const upsertDocMeta = vi.fn(async () => undefined);
+    // The parent tab has its own unread output at 100 that nobody has read yet.
+    const metaByRoom = new Map<string, Partial<SessionMeta>>([
+      [childRoomId, { parentSessionId: parentId }],
+      [parentRoomId, { lastMessageAt: 100, unreadMessageAt: 100, lastReadAt: 90 }],
+    ]);
 
     await updateSessionActivityTimestamps(
       {
         repo: {
-          getDocMeta: vi.fn(async (roomId: string) => {
-            if (roomId === childRoomId) {
-              return { meta: { parentSessionId: parentId } };
-            }
-            if (roomId === parentRoomId) {
-              return { meta: { lastMessageAt: 100, lastReadAt: 90 } };
-            }
-            return undefined;
+          getDocMeta: vi.fn(async (roomId: string) => ({ meta: metaByRoom.get(roomId) })),
+          upsertDocMeta: vi.fn(async (roomId: string, patch: Partial<SessionMeta>) => {
+            metaByRoom.set(roomId, { ...metaByRoom.get(roomId), ...patch });
           }),
-          upsertDocMeta,
         },
       },
       childId
     );
 
-    const childPatch = upsertDocMeta.mock.calls[0]?.[1] as Partial<SessionMeta> | undefined;
-    const nowMs = childPatch?.lastMessageAt;
+    const nowMs = metaByRoom.get(childRoomId)?.lastMessageAt;
     expect(typeof nowMs).toBe('number');
-    expect(upsertDocMeta).toHaveBeenCalledWith(childRoomId, {
+    expect(metaByRoom.get(childRoomId)).toMatchObject({ lastMessageAt: nowMs, lastReadAt: nowMs });
+    expect(metaByRoom.get(parentRoomId)).toEqual({
       lastMessageAt: nowMs,
-      lastReadAt: nowMs,
-    });
-    expect(upsertDocMeta).toHaveBeenCalledWith(parentRoomId, {
-      lastMessageAt: nowMs,
-      lastReadAt: nowMs,
+      unreadMessageAt: 100,
+      lastReadAt: 90,
     });
   });
 

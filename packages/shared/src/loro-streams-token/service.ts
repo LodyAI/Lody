@@ -10,6 +10,7 @@ import {
   Scope,
   Semaphore,
 } from 'effect';
+import { configureLodyStreamsRoutes, releaseLodyStreamsRoutes } from '@loro-dev/streams-client';
 import {
   LORO_STREAMS_TOKEN_REFRESH_SKEW_MS,
   LoroStreamsTokenAuthError,
@@ -169,6 +170,15 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
   const producerScope = yield* Scope.make();
   const serial = yield* Semaphore.make(1);
   const namespace = JSON.stringify([options.endpoint, options.workspaceId]);
+  // This provider's live grant in the process-wide Streams route selector.
+  const routeOwner = {};
+  // `now` is this provider's (server-calibrated) clock; the selector runs on the
+  // local clock, so hand it the remaining lifetime as a local deadline.
+  const offerRoutes = (grant: CachedLoroStreamsToken, now: number) =>
+    configureLodyStreamsRoutes(
+      { ...grant, expiresAtMs: Date.now() + (grant.expiresAtMs - now) },
+      routeOwner
+    );
   const skew = options.refreshSkewMs ?? LORO_STREAMS_TOKEN_REFRESH_SKEW_MS;
   let credential: string | null | undefined;
   let initialized = false;
@@ -349,6 +359,7 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
         expiresAtMs: started + parsed.data.expiresIn * 1000,
         gatewayBaseUrl: parsed.data.gatewayBaseUrl,
         shardHostSuffix: parsed.data.shardHostSuffix,
+        ...(parsed.data.routeCandidates ? { routeCandidates: parsed.data.routeCandidates } : {}),
       } satisfies CachedLoroStreamsToken;
     });
     if (hydrate) {
@@ -363,14 +374,12 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
         const stored = yield* ports.decrypt(namespace, auth, raw);
         yield* assertCurrent;
         if (!stored) remove(namespace);
-        if (
-          stored &&
-          stored.token !== rejectedToken &&
-          (yield* ports.now) < stored.expiresAtMs - skew
-        ) {
+        const restoredAt = yield* ports.now;
+        if (stored && stored.token !== rejectedToken && restoredAt < stored.expiresAtMs - skew) {
           // No asynchronous step between this fence and memory publication.
           if (!current()) return yield* Effect.fail(superseded());
           cached = stored;
+          offerRoutes(stored, restoredAt);
           return stored;
         }
       }
@@ -402,6 +411,8 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
     yield* assertCurrent;
     if (!current()) return yield* Effect.fail(superseded());
     cached = next;
+    // The grant, not a build flag, offers alternative routes (as on iOS).
+    offerRoutes(next, completedAt);
     if (next.token !== rejectedToken) rejectedToken = undefined;
     emit({
       type: 'fetch-success',
@@ -596,6 +607,7 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
       closed = true;
       generation++;
       cached = null;
+      releaseLodyStreamsRoutes(routeOwner);
       // Record the owner intent before interrupting readers: their last-lease
       // finalizer can stop the shared producer before closeWork acquires serial.
       if (task) task.cancellation.reason ??= 'owner_released';

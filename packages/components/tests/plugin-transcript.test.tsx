@@ -43,9 +43,11 @@ it('keeps the selected block and its local input alive through 20 transcript del
         <TranscriptMarkdown
           target={{ session: session as never }}
           turnId="turn"
-          ordinal={0}
+          ordinal={() => 2}
           streaming={!closed}
-          text={'```report\n' + 'x'.repeat(i) + (closed ? '\n```' : '')}
+          text={
+            '~~~unsupported\nignored\n~~~\n```report\n' + 'x'.repeat(i) + (closed ? '\n```' : '')
+          }
           render={(s) => s}
         />
       )
@@ -56,7 +58,7 @@ it('keeps the selected block and its local input alive through 20 transcript del
     act(() => button.click());
     for (let i = 1; i <= 20; i++) {
       draw(i);
-      expect(button.textContent).toBe(`turn:block:0|true|true|${'x'.repeat(i)}`);
+      expect(button.textContent).toBe(`turn:block:3|true|true|${'x'.repeat(i)}`);
     }
     draw(20, true);
     expect(container.querySelector('[data-report]')).toBe(button);

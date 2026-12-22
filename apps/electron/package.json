@@ -111,6 +111,7 @@
     "@lody/e2ee-client": "workspace:*",
     "@tanstack/react-router": "catalog:",
     "jotai": "catalog:",
+    "react-i18next": "^15.6.0",
     "semver": "^7.7.4",
     "yaml": "2.8.2",
     "fast-xml-parser": "5.11.1"

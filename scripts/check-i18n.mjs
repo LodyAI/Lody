@@ -18,6 +18,9 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const scanDirs = [
   path.join(repoRoot, 'packages', 'components', 'src'),
   path.join(repoRoot, 'packages', 'views', 'src'),
+  // Electron main translates through `translateAppText` / `translateMenu`
+  // (`src/main/app-language.ts`) over these same locale files.
+  path.join(repoRoot, 'apps', 'electron', 'src'),
 ];
 
 // Translation files to check
@@ -63,7 +66,7 @@ async function getAllFiles(dir) {
 /**
  * Extract translation keys from file content
  * Matches patterns like:
- * - t('key')
+ * - t('key'), translateAppText('key'), translateMenu('key', 'fallback')
  * - t('key', 'fallback')
  * - t('key', { ... })
  * - t("key")
@@ -74,7 +77,7 @@ function extractKeys(content, filePath) {
 
   // Match t('key' or t("key" patterns
   // This regex captures the key and tracks position for line numbers
-  const regex = /\bt\(\s*['"`]([^'"`\n]+?)['"`]/g;
+  const regex = /\b(?:t|translateAppText|translateMenu)\(\s*['"`]([^'"`\n]+?)['"`]/g;
 
   let match;
   while ((match = regex.exec(content)) !== null) {

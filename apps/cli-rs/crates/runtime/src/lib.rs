@@ -2454,8 +2454,11 @@ impl DaemonRuntime {
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
+        *self.push_sink_slot.write() = None;
+        self.roost_history.clear_push_sink();
         self.e2ee_gateway.stop_machine_sharing();
         if let Some(runner) = &self.loro_runner {
+            runner.clear_push_sink();
             drop(tokio::time::timeout(budget, runner.shutdown()).await);
         }
         self.deps.pty.close_all_terminals();

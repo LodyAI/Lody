@@ -1,6 +1,7 @@
 import { BrowserWindow, dialog } from 'electron'
 import { join } from 'node:path'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
+import { translateAppText } from '../../app-language'
 import { z } from 'zod'
 import { getLodyDataDir } from '@lody/shared/node/installation-profile'
 import { mainPlatformKind } from '../../platform'
@@ -33,8 +34,13 @@ function defaultSyncLogsExporter(): SyncLogsExporter {
       const result = await forRequestingWindow(dialog.showSaveDialog, {
         defaultPath: defaultFileName,
         filters: compressed
-          ? [{ name: 'Zstandard JSONL Sync Log', extensions: ['zst', 'jsonl.zst'] }]
-          : [{ name: 'JSONL Sync Log', extensions: ['jsonl'] }]
+          ? [
+              {
+                name: translateAppText('desktop.fileFilter.syncLogCompressed'),
+                extensions: ['zst', 'jsonl.zst']
+              }
+            ]
+          : [{ name: translateAppText('desktop.fileFilter.syncLog'), extensions: ['jsonl'] }]
       })
       return result.canceled || !result.filePath ? null : result.filePath
     }

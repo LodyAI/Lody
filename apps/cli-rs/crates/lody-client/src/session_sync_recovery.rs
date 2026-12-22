@@ -25,7 +25,7 @@ use crate::error::{is_streams_http_403_client_err, map_client_err};
 use crate::event_bus::ClientEventBus;
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{DEFAULT_REMOTE_ID, session_doc, session_doc_id, session_roost_id};
-use crate::roost_index_client::clear_room_unconfirmed_uploads;
+use crate::roost_index_client::clear_room_unconfirmed_uploads_matching;
 use crate::rpc::roost_access::{CustodyVerdict, resolve_e2ee_custody_state};
 use crate::session_sync::WorkspaceSessionCoordinator;
 use crate::session_sync_roost::{
@@ -61,6 +61,22 @@ pub(crate) struct WorkspaceE2eeHalt {
     pub sync_state: RoostHistorySyncState,
     pub purge_decrypted_cache: bool,
     pub source: HaltSource,
+}
+
+impl WorkspaceE2eeHalt {
+    pub(crate) fn receive_halted_placeholder() -> Self {
+        Self {
+            reason: "e2ee_upgrade_required".to_string(),
+            sync_state: RoostHistorySyncState {
+                source: "streams".to_string(),
+                phase: "refused".to_string(),
+                http_status: None,
+                write_blocked: Some(true),
+            },
+            purge_decrypted_cache: false,
+            source: HaltSource::ReceiveHalted,
+        }
+    }
 }
 
 /// Refresh priority distinguishing foreground UI requests from background observer/recovery work.
@@ -288,12 +304,19 @@ pub(crate) fn extract_mcp_server_ids_from_entry(entry: &Value) -> Vec<String> {
 ///
 /// Returns `Ok(true)` if at least one suppression record was cleared (caller should re-read
 /// the Roost window so newly confirmed turns become visible immediately).
-pub(crate) async fn try_drain_and_clear_unconfirmed_uploads(
+pub(crate) async fn try_drain_and_clear_unconfirmed_uploads<F>(
     ns: &Namespace,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
-    in_flight_turn_ids: &HashSet<String>,
-) -> bool {
+    allowed_turn_ids: &HashSet<String>,
+    sample_in_flight_turn_ids: F,
+) -> bool
+where
+    F: FnOnce() -> HashSet<String>,
+{
+    if allowed_turn_ids.is_empty() || ns.is_receive_halted() {
+        return false;
+    }
     let roost_id = session_roost_id(workspace_id, session_id);
     let roost_room = RoomKey::new(RoomKind::RoostStream, roost_id.clone());
     let Ok(Ok(report)) = tokio::time::timeout(
@@ -304,6 +327,9 @@ pub(crate) async fn try_drain_and_clear_unconfirmed_uploads(
     else {
         return false;
     };
+    if ns.is_receive_halted() {
+        return false;
+    }
     let Ok(statuses) = ns.remote_status(Some(DEFAULT_REMOTE_ID)).await else {
         return false;
     };
@@ -332,7 +358,8 @@ pub(crate) async fn try_drain_and_clear_unconfirmed_uploads(
     }
     let roost = ns.roost(roost_id);
     matches!(
-        clear_room_unconfirmed_uploads(&roost, in_flight_turn_ids).await,
+        clear_room_unconfirmed_uploads_matching(&roost, allowed_turn_ids, sample_in_flight_turn_ids)
+            .await,
         Ok(cleared) if cleared > 0
     )
 }
@@ -781,6 +808,9 @@ pub(crate) async fn pull_session_rooms_with_catchup(
             }
         }
         Ok(_) => {
+            if ns.is_receive_halted() {
+                return SessionRoomPullOutcome::ReceiveHalted;
+            }
             sync_had_zero_blocked_rooms = true;
             if let Ok(statuses) = ns.remote_status(Some(DEFAULT_REMOTE_ID)).await
                 && let Some(ws_status) = find_workspace_remote_status(workspace_id, &statuses)
@@ -902,6 +932,11 @@ impl SessionSyncHub {
         workspace_id: &WorkspaceId,
     ) -> Option<Arc<WorkspaceSessionCoordinator>> {
         self.workspaces.lock().get(workspace_id).cloned()
+    }
+
+    pub(crate) fn is_workspace_receive_halted(&self, workspace_id: &WorkspaceId) -> bool {
+        self.get_workspace(workspace_id)
+            .is_some_and(|coord| coord.is_workspace_receive_halted())
     }
 
     pub(crate) fn halt_workspace_for_e2ee(

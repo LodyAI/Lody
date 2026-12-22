@@ -8,7 +8,7 @@ Translation: current
 When a long sidebar scrolls, the header of the section that owns the topmost
 visible row stays pinned at the top of the sidebar. When the next section reaches
 the top, its header pushes the previous one out, so earlier sections' headers are
-no longer shown. This applies to machine, GitHub Worktrees and Chats sections and
+no longer shown. This applies to machine, Repositories and Chats sections and
 to the Updated, Status and Pinned groups. A pinned header is opaque and never lets
 rows show through it. Nested sections pin as well: a machine's project folder, a
 GitHub repository or a project group stays directly below its section's header

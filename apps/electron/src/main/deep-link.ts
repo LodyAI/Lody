@@ -2,6 +2,7 @@ import { desktopInstallationProfile } from './platform'
 import { getDesktopCallbackProtocol } from './desktop-channel'
 import { parseDeepLinkArg, resolveDesktopDeepLink } from './deep-link-url'
 import { app, dialog, shell } from 'electron'
+import { prepareAppLanguage, translateAppText } from './app-language'
 import { consumePendingDeepLink, getMainWindow, setPendingDeepLink } from './window-state'
 import { readDesktopLoginCallback } from './services/desktop-login'
 import { focusMainWindow } from './window'
@@ -57,13 +58,15 @@ export function handleDeepLink(url: string): void {
         } catch {
           /* Report a redacted failure below. */
         }
+        // A link can arrive before any renderer has stated the language.
+        await prepareAppLanguage()
         await dialog.showMessageBox({
           type: 'error',
-          title: 'Unable to open Lody link',
+          title: translateAppText('desktop.deepLink.unableTitle'),
           message:
             route.kind === 'forward'
-              ? 'This link requires Lody Stable. Install or open the latest Stable version and try again.'
-              : 'This version of Lody does not support this link. Update Lody and try again.'
+              ? translateAppText('desktop.deepLink.requiresStable')
+              : translateAppText('desktop.deepLink.unsupported')
         })
       })
       .catch(() => {})

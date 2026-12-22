@@ -311,6 +311,7 @@ void test('uses only explicit E2EE endpoints and preserves immutable frame/repor
           token: 'synthetic-content',
           bucketId: 'e2ee',
           gatewayBaseUrl: 'https://synthetic.invalid',
+          routeCandidates: ['tokyo'],
           expiresIn: 900,
           expiresAt: 900_000
         })
@@ -360,7 +361,10 @@ void test('uses only explicit E2EE endpoints and preserves immutable frame/repor
           (yield* client.history({ workspaceId: 'workspace', after: 'original' })).position,
           'p1:workspace:1:original'
         )
-        assert.equal((yield* client.contentStreamsToken(access)).bucketId, 'e2ee')
+        const grant = yield* client.contentStreamsToken(access)
+        assert.equal(grant.bucketId, 'e2ee')
+        // The server route switch reaches the renderer's Streams token provider.
+        assert.deepEqual(grant.routeCandidates, ['tokyo'])
       })
     )
   )

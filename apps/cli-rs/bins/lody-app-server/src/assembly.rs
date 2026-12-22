@@ -108,12 +108,61 @@ pub struct AgentSubsystemStatusResult {
     pub sorbet_mirror_active: bool,
     pub e2ee_gateway_active: bool,
     #[serde(default)]
+    pub cloud_sync_active: bool,
+    #[serde(default)]
     pub active_agent_turns: u32,
+}
+
+/// Running local daemon IPC server embedded inside `lody-app-server`'s `agentSubsystem`.
+pub struct EmbeddedDaemonIpcHandle {
+    shutdown: tokio_util::sync::CancellationToken,
+    task: tokio::task::JoinHandle<PortResult<()>>,
+}
+
+impl EmbeddedDaemonIpcHandle {
+    /// Cancels the embedded local daemon IPC server and awaits bounded teardown so
+    /// `run/daemon.json` and local sockets are removed cleanly.
+    pub async fn shutdown(self, budget: Duration) {
+        self.shutdown.cancel();
+        let mut task = self.task;
+        match tokio::time::timeout(budget, &mut task).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                lody_telemetry::tracing::warn!(
+                    error = %err.message,
+                    "embedded daemon local IPC server exited with error during shutdown"
+                );
+            }
+            Ok(Err(join_err)) => {
+                lody_telemetry::tracing::warn!(
+                    error = %join_err,
+                    "embedded daemon local IPC task join error during shutdown"
+                );
+            }
+            Err(_) => {
+                task.abort();
+                lody_telemetry::tracing::warn!(
+                    budget_ms = budget.as_millis() as u64,
+                    "embedded daemon local IPC shutdown exceeded budget; aborted"
+                );
+            }
+        }
+    }
+}
+
+/// Started daemon subsystem returned by [`DaemonSubsystemFactory::start_daemon`].
+pub struct StartedDaemonSubsystem {
+    pub runtime: Arc<DaemonRuntime>,
+    pub sorbet_mirror_active: bool,
+    pub cloud_sync_active: Arc<AtomicBool>,
+    pub ipc_handle: Option<EmbeddedDaemonIpcHandle>,
 }
 
 struct EnabledDaemon {
     runtime: Option<Arc<DaemonRuntime>>,
+    ipc_handle: Option<EmbeddedDaemonIpcHandle>,
     sorbet_mirror_active: bool,
+    cloud_sync_active: Arc<AtomicBool>,
     machine_id: Option<String>,
     mcp_dispatcher: Option<Arc<lody_entry::McpDispatcher>>,
 }
@@ -128,8 +177,8 @@ enum SubsystemState {
 /// `agentSubsystem/enable` is invoked.
 #[async_trait]
 pub trait DaemonSubsystemFactory: Send + Sync {
-    /// Constructs and starts the [`DaemonRuntime`] along with whether Sorbet store mirroring started.
-    async fn start_daemon(&self) -> PortResult<(Arc<DaemonRuntime>, bool)>;
+    /// Constructs and starts the [`DaemonRuntime`] along with Sorbet store mirroring and local IPC.
+    async fn start_daemon(&self) -> PortResult<StartedDaemonSubsystem>;
 }
 
 /// Configuration for building a real [`DaemonRuntime`] inside `lody-app-server`.
@@ -145,6 +194,11 @@ pub struct DaemonSubsystemConfig {
     pub sorbet_control: Option<Arc<dyn SorbetControlPort>>,
     pub e2ee_trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
     pub e2ee_remote_control_enabled: bool,
+    pub enable_local_ipc: bool,
+    pub remote_sync: Option<Arc<dyn lody_ports::RemoteSyncBridge>>,
+    pub server_profile: Option<ServerProfile>,
+    pub host_bridge: Option<Arc<dyn ClientHostBridge>>,
+    pub desktop_host_managed: bool,
     pub mirror_workspaces: Vec<WorkspaceId>,
     pub backend: Option<Arc<dyn BackendPort>>,
     /// Pre-acquired storage lease owned by the outer `lody-app-server` process so
@@ -172,6 +226,11 @@ impl DaemonSubsystemConfig {
             sorbet_control: None,
             e2ee_trust: None,
             e2ee_remote_control_enabled: true,
+            enable_local_ipc: true,
+            remote_sync: None,
+            server_profile: None,
+            host_bridge: None,
+            desktop_host_managed: false,
             mirror_workspaces: Vec::new(),
             backend: None,
             preacquired_storage_lease: None,
@@ -179,8 +238,447 @@ impl DaemonSubsystemConfig {
     }
 }
 
+#[cfg(feature = "connected")]
+fn ca_bundle_from_host_env(host_env: &HostEnv) -> Option<PathBuf> {
+    host_env.custom_ca_bundle_path.clone()
+}
+
+/// Builds a [`ServerProfile`] strictly from Electron's trusted `HostEnv` overrides so
+/// DesktopHost-managed mode never trusts endpoints from a persisted `server-profile.json`.
+#[cfg(feature = "connected")]
+fn build_desktop_host_profile_from_env(host_env: &HostEnv) -> Option<ServerProfile> {
+    if host_env.platform != lody_env::InstallationPlatform::Cloud {
+        return None;
+    }
+    let trim_opt = |opt: &Option<String>| {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
+    };
+    let auth_url = trim_opt(&host_env.auth_url);
+    let auth_site_url = trim_opt(&host_env.auth_site_url);
+    let server_url = trim_opt(&host_env.server_url);
+    let streams_env_url = trim_opt(&host_env.loro_streams_base_url);
+    let desktop_selfhost_origin = trim_opt(&host_env.desktop_selfhost_origin);
+
+    let control_api_url = auth_url
+        .clone()
+        .or_else(|| server_url.clone())
+        .or_else(|| auth_site_url.clone())?;
+    let site_origin = auth_site_url
+        .clone()
+        .unwrap_or_else(|| control_api_url.clone());
+    let auth_issuer_url = site_origin.clone();
+    let streams_sync_url = streams_env_url
+        .or_else(|| server_url.clone())
+        .unwrap_or_else(|| control_api_url.clone());
+    let blob_service_url = server_url
+        .clone()
+        .unwrap_or_else(|| streams_sync_url.clone());
+
+    // Match Electron's `serverId(selfhostOrigin)` rule: explicit selfhost origin derives a
+    // selfhost ServerId, while standard cloud builds (no selfhost override) use `lody-cloud`.
+    let server_origin = desktop_selfhost_origin.unwrap_or_else(|| "https://lody.ai".to_string());
+
+    let discovery_json = serde_json::json!({
+        "schemaVersion": 1,
+        "instanceId": "desktop-host-env",
+        "controlApiUrl": control_api_url,
+        "authIssuerUrl": auth_issuer_url,
+        "siteOrigin": site_origin,
+        "authMethods": [
+            { "kind": "personal_access_token" },
+            { "kind": "browser_token_exchange" }
+        ],
+        "streamsSyncUrl": streams_sync_url,
+        "blobServiceUrl": blob_service_url,
+        "capabilities": {
+            "features": {
+                "capabilities": [
+                    "cloudSync",
+                    "cloudAccount",
+                    "multiWorkspace",
+                    "teamSharing",
+                    "scmIntegration",
+                    "notifications"
+                ]
+            },
+            "rpcSecretV2": false
+        }
+    });
+    let network = BackendNetworkPolicy {
+        custom_ca_bundle_path: ca_bundle_from_host_env(host_env),
+        https_proxy: host_env.https_proxy.clone(),
+        no_proxy: host_env.no_proxy.clone(),
+        connect_timeout_ms: Some(10_000),
+    };
+    match ServerProfile::from_discovery_json(&server_origin, &discovery_json.to_string(), network) {
+        Ok(profile) => Some(profile),
+        Err(err) => {
+            lody_telemetry::tracing::warn!(
+                error = %err.message,
+                "failed to synthesize DesktopHost ServerProfile from trusted env overrides"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(feature = "connected")]
+struct DesktopHostCredentialReloader {
+    host_bridge: Arc<dyn ClientHostBridge>,
+    server_id: ServerId,
+    site_origin: String,
+    endpoints: lody_backend::CloudAuthEndpoints,
+    machine_id: String,
+    machine_name: String,
+}
+
+#[cfg(feature = "connected")]
+#[async_trait]
+impl lody_backend::InMemoryCredentialReloader for DesktopHostCredentialReloader {
+    async fn reload_credentials(
+        &self,
+        force_refresh: bool,
+    ) -> PortResult<Option<lody_backend::CloudCredentials>> {
+        let Some((api_key, expected_user_id)) = self
+            .host_bridge
+            .current_daemon_cli_credential(&self.server_id, &self.site_origin, force_refresh)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let ep = self.endpoints.clone();
+        let mid = self.machine_id.clone();
+        let mname = self.machine_name.clone();
+        tokio::task::spawn_blocking(move || {
+            lody_backend::validate_in_memory_cli_api_key_blocking(
+                &ep,
+                &api_key,
+                expected_user_id.as_deref(),
+                &mid,
+                &mname,
+            )
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        .map(Some)
+    }
+}
+
+#[cfg(feature = "connected")]
+async fn resolve_embedded_remote_sync(
+    config: &DaemonSubsystemConfig,
+    machine_id: &str,
+) -> Option<(Arc<dyn lody_ports::RemoteSyncBridge>, Option<String>)> {
+    let host_env = config.host_env.as_ref();
+    let ca_from_env = host_env.and_then(ca_bundle_from_host_env);
+
+    // In DesktopHost-managed mode, derive profile strictly from Electron's trusted HostEnv
+    // overrides and never trust endpoints from a persisted ServerProfile.
+    let raw_profile = if config.desktop_host_managed {
+        host_env.and_then(build_desktop_host_profile_from_env)
+    } else {
+        config.server_profile.clone()
+    };
+
+    let profile_with_ca = raw_profile.map(|mut profile| {
+        if profile
+            .network
+            .custom_ca_bundle_path
+            .as_ref()
+            .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            profile.network.custom_ca_bundle_path = ca_from_env.clone();
+        }
+        if profile.network.connect_timeout_ms.is_none() {
+            profile.network.connect_timeout_ms = Some(10_000);
+        }
+        profile
+    });
+
+    let is_cloud_platform = host_env
+        .is_some_and(|env| env.platform == lody_env::InstallationPlatform::Cloud)
+        || profile_with_ca
+            .as_ref()
+            .is_some_and(|p| p.supports(lody_ports::PlatformCapability::CloudSync));
+    if !is_cloud_platform {
+        return None;
+    }
+
+    // When pinned to an explicit ServerProfile, keep CloudEnvConfig URL overrides empty so
+    // CloudSessionConfig::check_profile_env_conflicts never rejects baked-in cloud defaults
+    // when running against a self-hosted profile.
+    let cloud_env = lody_backend::CloudEnvConfig {
+        is_cloud_platform,
+        auth_url: if profile_with_ca.is_some() {
+            None
+        } else {
+            host_env.and_then(|env| env.auth_url.clone())
+        },
+        auth_site_url: if profile_with_ca.is_some() {
+            None
+        } else {
+            host_env.and_then(|env| env.auth_site_url.clone())
+        },
+        server_url: if profile_with_ca.is_some() {
+            None
+        } else {
+            host_env.and_then(|env| env.server_url.clone())
+        },
+        loro_streams_ws_enabled: host_env.is_some_and(|env| env.loro_streams_ws_enabled),
+        https_proxy: host_env.and_then(|env| env.https_proxy.clone()),
+        no_proxy: host_env.map(|env| env.no_proxy.clone()).unwrap_or_default(),
+    };
+
+    // In standalone (non-DesktopHost-managed) mode, honor existing disk credentials as before.
+    // In DesktopHost-managed mode, NEVER load unverified on-disk credentials.json so another
+    // account's CLI credentials on disk can never override the desktop identity.
+    if !config.desktop_host_managed {
+        if let Some(ref profile) = profile_with_ca {
+            if let Ok(Some(bridge)) = lody_backend::CloudSyncBridge::from_profile_and_env(
+                profile,
+                &cloud_env,
+                &config.data_dir,
+            ) {
+                return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
+            }
+        } else if let Some(bridge) = lody_backend::CloudSyncBridge::from_env_with_ca(
+            cloud_env.clone(),
+            &config.data_dir,
+            ca_from_env.clone(),
+        ) {
+            return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
+        }
+    }
+
+    let host_bridge = config.host_bridge.as_ref()?;
+    let server_id = profile_with_ca
+        .as_ref()
+        .map(|p| p.server_id.clone())
+        .unwrap_or_else(lody_core::ServerId::official_cloud);
+
+    let endpoints = if let Some(ref profile) = profile_with_ca {
+        let site_url = profile
+            .discovery
+            .site_origin
+            .clone()
+            .unwrap_or_else(|| profile.discovery.auth_issuer_url.clone())
+            .trim_end_matches('/')
+            .to_string();
+        let convex_url = profile
+            .discovery
+            .control_api_url
+            .trim_end_matches('/')
+            .to_string();
+        lody_backend::CloudAuthEndpoints {
+            site_url,
+            convex_url,
+            network: profile.network.clone(),
+            effective_data_dir: config.data_dir.clone(),
+            has_isolated_backend_profile: !profile.server_id.is_official_cloud(),
+            server_profile: Some(profile.clone()),
+        }
+    } else {
+        let net = lody_ports::BackendNetworkPolicy {
+            custom_ca_bundle_path: ca_from_env.clone(),
+            https_proxy: cloud_env.https_proxy.clone(),
+            no_proxy: cloud_env.no_proxy.clone(),
+            connect_timeout_ms: Some(10_000),
+        };
+        match lody_backend::resolve_cloud_auth_endpoints(
+            &config.data_dir,
+            &cloud_env,
+            None,
+            net.clone(),
+            net,
+        ) {
+            Ok(mut ep) => {
+                ep.effective_data_dir = config.data_dir.clone();
+                ep
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    error = %err.message,
+                    "embedded daemon failed to resolve cloud auth endpoints"
+                );
+                return None;
+            }
+        }
+    };
+
+    let site_origin = lody_backend::canonical_http_origin(&endpoints.site_url)?;
+    let machine_name = lody_entry::resolve_local_machine_name(machine_id);
+
+    let mut force_refresh = false;
+    let creds = loop {
+        let (api_key, expected_user_id) = (match host_bridge
+            .current_daemon_cli_credential(&server_id, &site_origin, force_refresh)
+            .await
+        {
+            Ok(cred) => cred,
+            Err(err) => {
+                lody_telemetry::tracing::debug!(
+                    server_id = server_id.as_str(),
+                    error = %err.message,
+                    "embedded daemon skipped cloud sync bootstrap: host/auth-token unavailable"
+                );
+                return None;
+            }
+        })?;
+
+        let ep = endpoints.clone();
+        let mid = machine_id.to_string();
+        let mname = machine_name.clone();
+        match tokio::task::spawn_blocking(move || {
+            lody_backend::validate_in_memory_cli_api_key_blocking(
+                &ep,
+                &api_key,
+                expected_user_id.as_deref(),
+                &mid,
+                &mname,
+            )
+        })
+        .await
+        {
+            Ok(Ok(creds)) => break creds,
+            Ok(Err(err)) if err.kind == PortErrorKind::Unauthorized && !force_refresh => {
+                lody_telemetry::tracing::info!(
+                    error = %err.message,
+                    "embedded daemon cached DesktopHost CLI credential rejected; retrying once with force_refresh"
+                );
+                force_refresh = true;
+            }
+            Ok(Err(err)) => {
+                lody_telemetry::tracing::warn!(
+                    error = %err.message,
+                    "embedded daemon DesktopHost CLI credential validation failed; continuing local-only"
+                );
+                return None;
+            }
+            Err(join_err) => {
+                lody_telemetry::tracing::warn!(
+                    error = %join_err,
+                    "embedded daemon CLI credential validation task panicked; continuing local-only"
+                );
+                return None;
+            }
+        }
+    };
+
+    let confirmed_user_id = creds.user_id.clone();
+    let session_cfg = if let Some(ref profile) = profile_with_ca {
+        match lody_backend::CloudSessionConfig::from_profile_and_credentials(
+            profile, &cloud_env, creds,
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    error = %err.message,
+                    "embedded daemon failed to construct profile cloud session config"
+                );
+                return None;
+            }
+        }
+    } else {
+        lody_backend::CloudSessionConfig::from_env_and_credentials(&cloud_env, creds, ca_from_env)?
+    };
+
+    let reloader: Arc<dyn lody_backend::InMemoryCredentialReloader> =
+        Arc::new(DesktopHostCredentialReloader {
+            host_bridge: Arc::clone(host_bridge),
+            server_id,
+            site_origin,
+            endpoints,
+            machine_id: machine_id.to_string(),
+            machine_name,
+        });
+
+    match lody_backend::CloudSyncBridge::from_in_memory_session_with_reloader(
+        cloud_env,
+        session_cfg,
+        profile_with_ca,
+        &config.data_dir,
+        Some(reloader),
+    ) {
+        Ok(bridge) => Some((
+            bridge as Arc<dyn lody_ports::RemoteSyncBridge>,
+            confirmed_user_id,
+        )),
+        Err(err) => {
+            lody_telemetry::tracing::warn!(
+                error = %err.message,
+                "embedded daemon failed to construct in-memory CloudSyncBridge"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "connected"))]
+async fn resolve_embedded_remote_sync(
+    _config: &DaemonSubsystemConfig,
+    _machine_id: &str,
+) -> Option<(Arc<dyn lody_ports::RemoteSyncBridge>, Option<String>)> {
+    None
+}
+
+/// Bounded grace window after local IPC is ready to let fast cloud bootstrap settle
+/// before returning from `agentSubsystem/enable`. Stays far below Electron's 15s control timeout
+/// so a hanging cloud never stalls local daemon availability.
+const EMBEDDED_CLOUD_STARTUP_GRACE: Duration = Duration::from_millis(1_500);
+
+struct EmbeddedDeferredRemoteSyncResolver {
+    data_dir: PathBuf,
+    host_env: Option<HostEnv>,
+    server_profile: Option<ServerProfile>,
+    host_bridge: Option<Arc<dyn ClientHostBridge>>,
+    desktop_host_managed: bool,
+}
+
+impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolver {
+    fn resolve(
+        &self,
+        machine_id: String,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Option<(Arc<dyn lody_ports::RemoteSyncBridge>, Option<String>)>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let cfg = DaemonSubsystemConfig {
+                data_dir: self.data_dir.clone(),
+                host_env: self.host_env.clone(),
+                has_isolated_backend_profile: false,
+                clock: Arc::new(lody_runtime::SystemClock::new()),
+                ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+                backend: None,
+                server_profile: self.server_profile.clone(),
+                host_bridge: self.host_bridge.clone(),
+                desktop_host_managed: self.desktop_host_managed,
+                storage_lease_mode: StorageLeaseMode::OnlineHost,
+                use_storage_lease: false,
+                preacquired_storage_lease: None,
+                in_memory_hub: None,
+                sorbet_control: None,
+                e2ee_trust: None,
+                e2ee_remote_control_enabled: false,
+                mirror_workspaces: Vec::new(),
+                enable_local_ipc: true,
+                remote_sync: None,
+            };
+            resolve_embedded_remote_sync(&cfg, &machine_id).await
+        })
+    }
+}
+
 /// Default [`DaemonSubsystemFactory`] assembling real `DaemonRuntime`, `LoroEngineHub`,
-/// SQLite stores, `E2eeRemoteRpcGateway`, `sorbet/*` bridge, and `DaemonStoreMirrorSink`.
+/// SQLite stores, `E2eeRemoteRpcGateway`, `sorbet/*` bridge, local daemon IPC, and
+/// `DaemonStoreMirrorSink`.
 pub struct LocalDaemonSubsystemFactory {
     config: DaemonSubsystemConfig,
 }
@@ -194,7 +692,7 @@ impl LocalDaemonSubsystemFactory {
 
 #[async_trait]
 impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
-    async fn start_daemon(&self) -> PortResult<(Arc<DaemonRuntime>, bool)> {
+    async fn start_daemon(&self) -> PortResult<StartedDaemonSubsystem> {
         let mut cfg = lody_entry::DaemonHostConfig::new(
             self.config.data_dir.clone(),
             Arc::clone(&self.config.clock),
@@ -217,7 +715,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             e2ee_trust: self.config.e2ee_trust.clone(),
             e2ee_remote_control_enabled: self.config.e2ee_remote_control_enabled,
         )?;
-        let (_machine_id, runtime, _service, _engine_hub) = host.into_parts();
+        let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
 
         for ws in &self.config.mirror_workspaces {
             runtime.store_mirror_sink().register_workspace(ws.clone());
@@ -232,7 +730,155 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             }
         };
 
-        Ok((runtime, sorbet_mirror_active))
+        let cloud_sync_active = Arc::new(AtomicBool::new(false));
+        let ipc_handle = if self.config.enable_local_ipc {
+            let data_dir = self.config.data_dir.clone();
+            let home_dir = self
+                .config
+                .host_env
+                .as_ref()
+                .and_then(|env| env.home_dir.clone())
+                .unwrap_or_else(|| data_dir.clone());
+            let namespace = self
+                .config
+                .host_env
+                .as_ref()
+                .map(|env| env.platform.namespace().to_string())
+                .unwrap_or_else(|| "lody".to_string());
+            let enable_mcp_http = self
+                .config
+                .host_env
+                .as_ref()
+                .is_none_or(|env| !env.mcp_http_disabled);
+            let service = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
+            let data_plane = Some(Arc::clone(&engine_hub) as Arc<dyn lody_app::DataPlaneSyncPort>);
+            let (remote_sync, deferred_remote_sync) = match self.config.remote_sync.clone() {
+                Some(bridge) => (Some(bridge), None),
+                None => {
+                    let resolver: Arc<dyn lody_entry::DeferredRemoteSyncResolver> =
+                        Arc::new(EmbeddedDeferredRemoteSyncResolver {
+                            data_dir: self.config.data_dir.clone(),
+                            host_env: self.config.host_env.clone(),
+                            server_profile: self.config.server_profile.clone(),
+                            host_bridge: self.config.host_bridge.clone(),
+                            desktop_host_managed: self.config.desktop_host_managed,
+                        });
+                    (None, Some(resolver))
+                }
+            };
+            let ipc_shutdown = tokio_util::sync::CancellationToken::new();
+            let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(false);
+            let (cloud_settled_tx, mut cloud_settled_rx) = tokio::sync::watch::channel(false);
+            let options = lody_entry::LocalDaemonOptions {
+                exit_on_stdin_eof: false,
+                shutdown_budget: Some(Duration::from_secs(3)),
+                external_shutdown: Some(ipc_shutdown.clone()),
+                skip_data_dir_lock: true,
+                skip_signal_handlers: true,
+                ready_tx: Some(ready_tx),
+                desktop_host_managed: self.config.desktop_host_managed,
+                authenticated_user_id: None,
+                deferred_remote_sync,
+                cloud_sync_active_flag: Some(Arc::clone(&cloud_sync_active)),
+                cloud_sync_settled_tx: Some(cloud_settled_tx),
+            };
+            runtime.tonbo_hold().mark_activity("daemon-start");
+            let mut task = tokio::spawn(async move {
+                Box::pin(lody_entry::serve_local_daemon_with_options(
+                    &data_dir,
+                    &home_dir,
+                    &namespace,
+                    crate::APP_SERVER_VERSION,
+                    enable_mcp_http,
+                    service,
+                    data_plane,
+                    remote_sync,
+                    options,
+                ))
+                .await
+            });
+
+            enum ReadyOutcome {
+                Ready,
+                ChannelClosed,
+                ExitedEarly(PortError),
+            }
+            let outcome = tokio::select! {
+                changed = async { ready_rx.wait_for(|ready| *ready).await.is_ok() } => {
+                    if changed {
+                        ReadyOutcome::Ready
+                    } else {
+                        ReadyOutcome::ChannelClosed
+                    }
+                }
+                finished = &mut task => {
+                    let err = match finished {
+                        Ok(Err(err)) => err,
+                        Ok(Ok(())) => PortError::new(
+                            PortErrorKind::Unavailable,
+                            "embedded daemon local IPC server exited before becoming ready",
+                        ),
+                        Err(join_err) => PortError::new(
+                            PortErrorKind::Internal,
+                            format!("embedded daemon local IPC task panicked: {join_err}"),
+                        ),
+                    };
+                    ReadyOutcome::ExitedEarly(err)
+                }
+            };
+            match outcome {
+                ReadyOutcome::Ready => {
+                    // Local IPC is already up; give fast cloud attach a short bounded grace so
+                    // healthy startups report online immediately without letting a hanging cloud
+                    // stall enable().
+                    if tokio::time::timeout(
+                        EMBEDDED_CLOUD_STARTUP_GRACE,
+                        cloud_settled_rx.wait_for(|settled| *settled),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        lody_telemetry::tracing::debug!(
+                            "embedded daemon cloud sync still attaching in background after startup grace"
+                        );
+                    }
+                }
+                ReadyOutcome::ExitedEarly(err) => {
+                    ipc_shutdown.cancel();
+                    runtime.shutdown().await;
+                    return Err(err);
+                }
+                ReadyOutcome::ChannelClosed => {
+                    let err = match (&mut task).await {
+                        Ok(Err(err)) => err,
+                        Ok(Ok(())) => PortError::new(
+                            PortErrorKind::Unavailable,
+                            "embedded daemon local IPC server exited before becoming ready",
+                        ),
+                        Err(join_err) => PortError::new(
+                            PortErrorKind::Internal,
+                            format!("embedded daemon local IPC task panicked: {join_err}"),
+                        ),
+                    };
+                    ipc_shutdown.cancel();
+                    runtime.shutdown().await;
+                    return Err(err);
+                }
+            }
+            Some(EmbeddedDaemonIpcHandle {
+                shutdown: ipc_shutdown,
+                task,
+            })
+        } else {
+            None
+        };
+
+        Ok(StartedDaemonSubsystem {
+            runtime,
+            sorbet_mirror_active,
+            cloud_sync_active,
+            ipc_handle,
+        })
     }
 }
 
@@ -252,7 +898,9 @@ impl AgentSubsystemController {
         let initial_state = if initial_enabled {
             SubsystemState::Enabled(EnabledDaemon {
                 runtime: None,
+                ipc_handle: None,
                 sorbet_mirror_active: false,
+                cloud_sync_active: Arc::new(AtomicBool::new(false)),
                 machine_id: None,
                 mcp_dispatcher: None,
             })
@@ -363,8 +1011,16 @@ impl AgentSubsystemController {
 
         let entry = match &self.factory {
             Some(factory) => {
-                let (runtime, sorbet_mirror_active) = factory.start_daemon().await?;
+                let StartedDaemonSubsystem {
+                    runtime,
+                    sorbet_mirror_active,
+                    cloud_sync_active,
+                    ipc_handle,
+                } = factory.start_daemon().await?;
                 if self.is_closed_under_lock() {
+                    if let Some(ipc) = ipc_handle {
+                        ipc.shutdown(Duration::from_secs(3)).await;
+                    }
                     runtime.shutdown().await;
                     return Err(PortError::new(
                         PortErrorKind::Unavailable,
@@ -391,14 +1047,18 @@ impl AgentSubsystemController {
                 )));
                 EnabledDaemon {
                     runtime: Some(runtime),
+                    ipc_handle,
                     sorbet_mirror_active,
+                    cloud_sync_active,
                     machine_id,
                     mcp_dispatcher,
                 }
             }
             None => EnabledDaemon {
                 runtime: None,
+                ipc_handle: None,
                 sorbet_mirror_active: false,
+                cloud_sync_active: Arc::new(AtomicBool::new(false)),
                 machine_id: None,
                 mcp_dispatcher: None,
             },
@@ -429,10 +1089,13 @@ impl AgentSubsystemController {
                 SubsystemState::Disabled { .. } | SubsystemState::Draining => None,
             }
         };
-        if let Some(entry) = previous
-            && let Some(runtime) = entry.runtime
-        {
-            runtime.shutdown().await;
+        if let Some(entry) = previous {
+            if let Some(ipc_handle) = entry.ipc_handle {
+                ipc_handle.shutdown(Duration::from_secs(3)).await;
+            }
+            if let Some(runtime) = entry.runtime {
+                runtime.shutdown().await;
+            }
         }
         let closed_final = mark_closed || self.closed.load(Ordering::SeqCst);
         *self.state.write() = SubsystemState::Disabled {
@@ -475,17 +1138,26 @@ impl AgentSubsystemController {
         active_agent_turns: u32,
     ) -> PortResult<AgentSubsystemStatusResult> {
         let guard = self.state.read();
-        let (enabled, state, machine_id, sorbet_mirror_active, e2ee_gateway_active) = match &*guard
-        {
+        let (
+            enabled,
+            state,
+            machine_id,
+            sorbet_mirror_active,
+            e2ee_gateway_active,
+            cloud_sync_active,
+        ) = match &*guard {
             SubsystemState::Enabled(entry) => (
                 true,
                 "running".to_string(),
                 entry.machine_id.clone(),
                 entry.sorbet_mirror_active,
                 entry.runtime.is_some(),
+                entry.cloud_sync_active.load(Ordering::SeqCst),
             ),
-            SubsystemState::Draining => (false, "draining".to_string(), None, false, false),
-            SubsystemState::Disabled { .. } => (false, "stopped".to_string(), None, false, false),
+            SubsystemState::Draining => (false, "draining".to_string(), None, false, false, false),
+            SubsystemState::Disabled { .. } => {
+                (false, "stopped".to_string(), None, false, false, false)
+            }
         };
         Ok(AgentSubsystemStatusResult {
             enabled,
@@ -494,6 +1166,7 @@ impl AgentSubsystemController {
             machine_id,
             sorbet_mirror_active,
             e2ee_gateway_active,
+            cloud_sync_active,
             active_agent_turns,
         })
     }
@@ -1565,6 +2238,7 @@ pub struct AppServerAssemblyConfig {
     pub e2ee_blind_backend: Option<Arc<dyn E2eeBackend>>,
     pub e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
     pub initial_agent_subsystem_enabled: bool,
+    pub desktop_host_managed: bool,
     pub daemon_config: DaemonSubsystemConfig,
 }
 
@@ -1594,6 +2268,7 @@ impl AppServerAssemblyConfig {
             e2ee_blind_backend: None,
             e2ee_verifier: None,
             initial_agent_subsystem_enabled: true,
+            desktop_host_managed: false,
             daemon_config,
         }
     }
@@ -1860,14 +2535,33 @@ pub async fn build_assembled_server_state(
     })?;
 
     let mut daemon_config = config.daemon_config;
-    let saved_profile = if config.server_profile.is_none() {
-        lody_core::profile::load_server_profile(&config.data_dir)
-            .ok()
-            .flatten()
+    // In DesktopHost-managed mode, completely ignore any persisted `server-profile.json` on disk
+    // and derive every endpoint (site, auth issuer/JWT exchange, control API, streams) strictly
+    // from Electron's trusted HostEnv overrides.
+    let resolved_profile = if config.desktop_host_managed {
+        #[cfg(feature = "connected")]
+        {
+            config.server_profile.clone().or_else(|| {
+                daemon_config
+                    .host_env
+                    .as_ref()
+                    .and_then(build_desktop_host_profile_from_env)
+            })
+        }
+        #[cfg(not(feature = "connected"))]
+        {
+            config.server_profile.clone()
+        }
     } else {
-        None
+        let saved_profile = if config.server_profile.is_none() {
+            lody_core::profile::load_server_profile(&config.data_dir)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        config.server_profile.clone().or(saved_profile)
     };
-    let resolved_profile = config.server_profile.clone().or(saved_profile);
     let has_backend_profile = config.control_backend.is_some() || resolved_profile.is_some();
     if let Some(ref profile) = resolved_profile {
         daemon_config.has_isolated_backend_profile = !profile.server_id.is_official_cloud();
@@ -1915,8 +2609,37 @@ pub async fn build_assembled_server_state(
     let cas = Arc::new(CasStore::new(config.data_dir.join("cas"))?);
     let replays = Arc::new(ReplayRegistry::default());
 
-    let host_bridge: Arc<dyn ClientHostBridge> =
-        Arc::new(RemoteDesktopHostBridge::new(Arc::clone(&coordinator)));
+    #[cfg(feature = "connected")]
+    let default_target_origin = resolved_profile
+        .as_ref()
+        .and_then(|profile| {
+            profile
+                .discovery
+                .site_origin
+                .as_deref()
+                .and_then(lody_backend::canonical_http_origin)
+                .or_else(|| lody_backend::canonical_http_origin(&profile.discovery.auth_issuer_url))
+                .or_else(|| lody_backend::canonical_http_origin(&profile.discovery.control_api_url))
+        })
+        .or_else(|| {
+            daemon_config.host_env.as_ref().and_then(|env| {
+                env.auth_site_url
+                    .as_deref()
+                    .and_then(lody_backend::canonical_http_origin)
+                    .or_else(|| {
+                        env.auth_url
+                            .as_deref()
+                            .and_then(lody_backend::canonical_http_origin)
+                    })
+            })
+        });
+    #[cfg(not(feature = "connected"))]
+    let default_target_origin: Option<String> = None;
+
+    let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(
+        RemoteDesktopHostBridge::new(Arc::clone(&coordinator))
+            .with_default_target_origin(default_target_origin),
+    );
     // Unlock supplies legacy decryption keys before the owned hub opens a namespace.
     let at_rest_keys = AtRestKeyRing::new();
     let (repo_client, owned_in_process_repo_client, owned_engine_hub) = match config.repo_client {
@@ -1952,6 +2675,9 @@ pub async fn build_assembled_server_state(
     };
     #[cfg(feature = "connected")]
     let resolved_bearer_token = config.bearer_token.clone().or_else(|| {
+        if config.desktop_host_managed {
+            return None;
+        }
         resolved_profile
             .as_ref()
             .and_then(|profile| lody_backend::load_server_bearer_token(&config.data_dir, profile))
@@ -2010,6 +2736,12 @@ pub async fn build_assembled_server_state(
         daemon_config.backend = Some(Arc::new(AppServerControlBackendPortAdapter::new(
             Arc::clone(&control_backend),
         )));
+    }
+    if daemon_config.server_profile.is_none() {
+        daemon_config.server_profile = resolved_profile.clone();
+    }
+    if daemon_config.host_bridge.is_none() {
+        daemon_config.host_bridge = Some(Arc::clone(&host_bridge));
     }
     let e2ee_store: Arc<dyn E2eeStore> = match config.e2ee_store {
         Some(store) => store,
@@ -2077,7 +2809,8 @@ pub async fn build_assembled_server_state(
     ));
     let host_control = Arc::new(
         DefaultHostControlPort::new(config.data_dir.clone(), Arc::clone(&client_port))
-            .with_profile(resolved_profile),
+            .with_profile(resolved_profile)
+            .with_host_bridge(daemon_config.host_bridge.clone()),
     );
 
     let daemon_factory: Arc<dyn DaemonSubsystemFactory> =
