@@ -27,7 +27,7 @@ import type { DesktopLaunchEvent } from './services/desktop-launch-buffer'
 import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
 import { disposeIpcServices, registerIpcServices } from './ipc/register-services'
-import { appServerCutoverDaemonEnv, initAppServerCutoverSwitch } from './app-server-cutover-switch'
+import { initAppServerCutoverSwitch } from './app-server-cutover-switch'
 import { initNativeEngineSwitch } from './native-engine-switch'
 import {
   openMainWindow,
@@ -120,10 +120,9 @@ export function startApplication(
   selfhost: Selfhost | null
 ): void {
   initNativeEngineSwitch()
+  // Resolved flags reach the embedded daemon through its own launch env (`cli-service`), never this
+  // process's: `app.relaunch()` inherits `process.env`, where a derived value would pin the engine.
   const appServerCutover = initAppServerCutoverSwitch()
-  if (appServerCutover.enabled) {
-    Object.assign(process.env, appServerCutoverDaemonEnv(appServerCutover))
-  }
   const createShellRuntime = () =>
     makeApplicationRuntime(LoginShellCacheLive.pipe(Layer.provide(loginShellEnvLayer())), {
       recover: recoverLoginShellCacheShutdown,

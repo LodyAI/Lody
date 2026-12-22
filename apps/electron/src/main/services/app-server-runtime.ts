@@ -1,6 +1,4 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import { app, safeStorage, type IpcMainEvent } from 'electron'
 import type { CliRuntimeState, ElectronCliState } from '@lody/shared'
 import { nodeProcessLive, startProcessLegacy } from '@lody/shared/node/process'
@@ -35,6 +33,7 @@ import {
   type ServerShutdownParams,
   type ServerShutdownResult
 } from './app-server-host-control'
+import { resolveBundledAppServerBinary } from './app-server-binary'
 import {
   createDesktopDaemonCredentialStore,
   createHostRequestHandlers,
@@ -185,18 +184,6 @@ function isRunningVersionOlder(running: string, target: string): boolean {
   return left[3] < right[3]
 }
 
-function defaultResolveAppServerBinary(): string | null {
-  const explicit = process.env['LODY_APP_SERVER_BIN']?.trim()
-  if (explicit && existsSync(explicit)) return explicit
-  const binaryName = process.platform === 'win32' ? 'lody-app-server.exe' : 'lody-app-server'
-  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath
-  if (resourcesPath) {
-    const packaged = join(resourcesPath, 'cli', binaryName)
-    if (existsSync(packaged)) return packaged
-  }
-  return null
-}
-
 function defaultQueryBinaryVersion(binaryPath: string): Promise<string | null> {
   return new Promise((resolve) => {
     try {
@@ -318,7 +305,8 @@ export class AppServerRuntime {
   constructor(options: AppServerRuntimeOptions = {}) {
     this.getCutoverSwitch = options.getCutoverSwitch ?? (() => initAppServerCutoverSwitch())
     this.discoverEndpoint = options.discoverEndpoint ?? (() => discoverAppServerForDesktop())
-    this.resolveAppServerBinary = options.resolveAppServerBinary ?? defaultResolveAppServerBinary
+    this.resolveAppServerBinary =
+      options.resolveAppServerBinary ?? (() => resolveBundledAppServerBinary())
     this.queryBinaryVersion = options.queryBinaryVersion ?? defaultQueryBinaryVersion
     this.spawnAppServer =
       options.spawnAppServer ??

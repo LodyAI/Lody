@@ -117,6 +117,7 @@ async function loadRuntimeModules(options = {}) {
       readLocalPlatformSnapshot: async () => null
     },
     '../window-state': { productWindows: new Set() },
+    './app-server-binary': await import('./app-server-binary.ts'),
     './app-server-bridge-manager': mgrExports,
     './app-server-discovery': discoveryExports,
     './app-server-host-control': hostExports,
@@ -127,6 +128,61 @@ async function loadRuntimeModules(options = {}) {
 
   return { discovery: discoveryExports, runtime: runtimeExports, mgr: mgrExports }
 }
+
+void test('the packaged app finds lody-app-server where the packager unpacks it, beside the bundled lody', async () => {
+  const { resolveBundledAppServerBinary } = await import('./app-server-binary.ts')
+  const resourcesPath = mkdtempSync(join(tmpdir(), 'lody-app-server-packaged-'))
+  // Every assertion names its platform: the host running the suite decides nothing.
+  const posix = { env: {}, resourcesPath, platform: 'linux' }
+  try {
+    const unpackedCli = join(resourcesPath, 'app.asar.unpacked', 'resources', 'cli')
+    mkdirSync(unpackedCli, { recursive: true })
+    writeFileSync(join(unpackedCli, 'lody'), 'bundled lody')
+    assert.equal(resolveBundledAppServerBinary(posix), null)
+
+    const binary = join(unpackedCli, 'lody-app-server')
+    writeFileSync(binary, 'bundled app-server', { mode: 0o755 })
+    assert.equal(resolveBundledAppServerBinary(posix), binary)
+    assert.equal(resolveBundledAppServerBinary({ ...posix, platform: 'darwin' }), binary)
+
+    // An explicit override still wins over the packaged copy.
+    const override = join(resourcesPath, 'dev-app-server')
+    writeFileSync(override, 'dev build', { mode: 0o755 })
+    assert.equal(
+      resolveBundledAppServerBinary({ ...posix, env: { LODY_APP_SERVER_BIN: override } }),
+      override
+    )
+    // An override that does not exist is ignored rather than trusted.
+    assert.equal(
+      resolveBundledAppServerBinary({
+        ...posix,
+        env: { LODY_APP_SERVER_BIN: join(resourcesPath, 'missing') }
+      }),
+      binary
+    )
+  } finally {
+    rmSync(resourcesPath, { recursive: true, force: true })
+  }
+})
+
+void test('on Windows the packaged app looks for lody-app-server.exe in the same unpacked directory', async () => {
+  const { resolveBundledAppServerBinary } = await import('./app-server-binary.ts')
+  const resourcesPath = mkdtempSync(join(tmpdir(), 'lody-app-server-packaged-win-'))
+  const windows = { env: {}, resourcesPath, platform: 'win32' }
+  try {
+    const unpackedCli = join(resourcesPath, 'app.asar.unpacked', 'resources', 'cli')
+    mkdirSync(unpackedCli, { recursive: true })
+    // The POSIX name is not mistaken for a Windows binary.
+    writeFileSync(join(unpackedCli, 'lody-app-server'), 'posix build')
+    assert.equal(resolveBundledAppServerBinary(windows), null)
+
+    const exe = join(unpackedCli, 'lody-app-server.exe')
+    writeFileSync(exe, 'windows build')
+    assert.equal(resolveBundledAppServerBinary(windows), exe)
+  } finally {
+    rmSync(resourcesPath, { recursive: true, force: true })
+  }
+})
 
 void test('discoverAppServerForDesktop validates permissions, rejects secrets in metadata, and forbids TCP/127.0.0.1/WS', async () => {
   const { discovery } = await loadRuntimeModules()

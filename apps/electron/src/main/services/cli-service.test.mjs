@@ -86,7 +86,8 @@ async function loadCliServiceModule({
   probeRuntimeState,
   localControlClient,
   logs,
-  consoleErrors
+  consoleErrors,
+  appServerCutoverChildEnv = {}
 } = {}) {
   const source = await readFile(new URL('./cli-service.ts', import.meta.url), 'utf8')
   const exports = {}
@@ -200,6 +201,9 @@ async function loadCliServiceModule({
     },
     '../native-engine-switch': {
       nativeEngineDaemonEnv: () => ({})
+    },
+    '../app-server-cutover-switch': {
+      appServerCutoverChildEnv: () => appServerCutoverChildEnv
     },
     './e2ee-iroh-config': {
       desktopIrohConfig: () => null
@@ -317,6 +321,37 @@ void test('default environment never selects bundled Rust CLI even when Rust bin
   assert.equal(spawned[0].command, process.execPath)
   assert.deepEqual([...spawned[0].args], [fixture.nodeDistEntry, '--version'])
   assert.equal(spawned[0].options.env.ELECTRON_RUN_AS_NODE, '1')
+})
+
+void test('the embedded CLI is launched with the resolved Rust Engine flags and this process keeps its own environment', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  writeFixtureFile(fixture.nodeDistEntry, '// node cli\n')
+  const flags = {
+    LODY_DESKTOP_APP_SERVER: '1',
+    LODY_DESKTOP_APP_SERVER_MODULES: 'workspaceMeta,roostSessions,todayBridge,e2eeRuntime',
+    LODY_DESKTOP_APP_SERVER_SOURCE: 'setting'
+  }
+  const { module, spawned, syntheticProcess } = await loadCliServiceModule({
+    env: {},
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir,
+    appServerCutoverChildEnv: flags
+  })
+
+  await new module.CliService().run(['--version'], {
+    preResolvedShellEnv: {},
+    preResolvedProxyEnv: {}
+  })
+
+  assert.equal(spawned.length, 1)
+  for (const [key, value] of Object.entries(flags)) {
+    assert.equal(spawned[0].options.env[key], value, key)
+  }
+  // `app.relaunch()` inherits this environment; the flags must not have been written into it.
+  for (const key of Object.keys(flags)) {
+    assert.equal(Object.hasOwn(syntheticProcess.env, key), false, key)
+  }
 })
 
 void test('LODY_CLI_RUNTIME=rust selects bundled Rust CLI binary in precedence order', async (t) => {
