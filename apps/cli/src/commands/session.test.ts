@@ -3773,7 +3773,15 @@ describe('Focus orderKey placement during CLI session creation', () => {
 });
 
 describe('GitLab worktree session creation', () => {
+  const originalAuthUrl = process.env.LODY_AUTH_URL;
+  const setAuthUrl = (url: string | undefined) => {
+    if (url === undefined) delete process.env.LODY_AUTH_URL;
+    else process.env.LODY_AUTH_URL = url;
+    loadEnv();
+  };
+
   afterEach(() => {
+    setAuthUrl(originalAuthUrl);
     vi.restoreAllMocks();
   });
 
@@ -3865,6 +3873,7 @@ describe('GitLab worktree session creation', () => {
           env: {},
         });
       }
+      setAuthUrl('https://convex.example.test');
       vi.spyOn(ConvexHttpClient.prototype, 'query').mockResolvedValue({
         allowed: true,
         requesterUserId: auth.userId,
