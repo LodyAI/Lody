@@ -77,6 +77,7 @@ pub enum PromptDirective {
     },
     Permission {
         title: String,
+        rich: bool,
     },
     Hold {
         barrier_dir: PathBuf,
@@ -126,14 +127,18 @@ pub fn parse_prompt_directive(prompt_text: &str) -> PromptDirective {
             content,
         };
     }
-    if let Some(rest) = directive.strip_prefix("PERMISSION:") {
-        return PromptDirective::Permission {
-            title: rest.to_string(),
-        };
+    for (prefix, rich) in [("PERMISSION:", false), ("PERMISSION_RICH:", true)] {
+        if let Some(rest) = directive.strip_prefix(prefix) {
+            return PromptDirective::Permission {
+                title: rest.to_string(),
+                rich,
+            };
+        }
     }
     if directive == "PERMISSION" {
         return PromptDirective::Permission {
             title: "Run synthetic tool".to_string(),
+            rich: false,
         };
     }
     if let Some(rest) = directive.strip_prefix("HOLD:") {
@@ -1472,25 +1477,49 @@ fn process_requests<W: Write + Send + 'static>(
                             "end_turn",
                         )?;
                     }
-                    PromptDirective::Permission { title } => {
+                    PromptDirective::Permission { title, rich } => {
                         *outbound_req_seq += 1;
                         let req_id = format!("perm-req-{}", *outbound_req_seq);
                         let tool_call_id = format!("tool-call-{}", *outbound_req_seq);
+                        let mut params = json!({
+                            "sessionId": session_id,
+                            "toolCall": {
+                                "toolCallId": tool_call_id,
+                                "title": title,
+                                "kind": "edit",
+                                "status": "pending"
+                            },
+                            "options": [
+                                { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                                { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }
+                            ]
+                        });
+                        if rich {
+                            // New-file edits carry explicit nulls through ACP and both
+                            // implementations of the signed permission response.
+                            let tool = &mut params["toolCall"];
+                            tool["content"] = json!([{
+                                "type": "diff", "path": "src/new_file.rs",
+                                "oldText": null, "newText": "pub fn created() {}\n"
+                            }]);
+                            tool["locations"] = json!([{ "path": "src/new_file.rs", "line": 1 }]);
+                            tool["rawInput"] = json!({
+                                "file_path": "src/new_file.rs", "old_string": null,
+                                "nested": { "a": null, "$cid": "synthetic" }
+                            });
+                            params["options"][0]["description"] = json!("Create this file once");
+                            params["options"][0]["_meta"] = json!({"hint": null});
+                            params["_meta"] =
+                                json!({"claudeCode": {"toolName": "Write", "parentId": null}});
+                        }
+                        let mut update = params["toolCall"].clone();
+                        update["sessionUpdate"] = json!("tool_call");
                         send_json(
                             writer,
                             &json!({
                                 "jsonrpc": "2.0",
                                 "method": "session/update",
-                                "params": {
-                                    "sessionId": session_id,
-                                    "update": {
-                                        "sessionUpdate": "tool_call",
-                                        "toolCallId": tool_call_id,
-                                        "title": title,
-                                        "kind": "edit",
-                                        "status": "pending"
-                                    }
-                                }
+                                "params": { "sessionId": session_id, "update": update }
                             }),
                         )?;
                         let (reply_tx, reply_rx) = mpsc::channel();
@@ -1505,19 +1534,7 @@ fn process_requests<W: Write + Send + 'static>(
                                 "jsonrpc": "2.0",
                                 "id": req_id,
                                 "method": "session/request_permission",
-                                "params": {
-                                    "sessionId": session_id,
-                                    "toolCall": {
-                                        "toolCallId": tool_call_id,
-                                        "title": title,
-                                        "kind": "edit",
-                                        "status": "pending"
-                                    },
-                                    "options": [
-                                        { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
-                                        { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }
-                                    ]
-                                }
+                                "params": params
                             }),
                         )?;
                         let outcome =
