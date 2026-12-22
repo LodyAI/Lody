@@ -30,6 +30,7 @@ import { disposeIpcServices, registerIpcServices } from './ipc/register-services
 import { initAppServerCutoverSwitch } from './app-server-cutover-switch'
 import { initNativeEngineSwitch } from './native-engine-switch'
 import {
+  focusMainWindow,
   openMainWindow,
   openOrFocusMainWindow,
   reloadMainWindowForDevbar,
@@ -39,6 +40,7 @@ import {
 import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
 import {
   getMainWindow,
+  getPreferredConversationWindow,
   isAppQuitting,
   productWindows,
   setAppQuitting,
@@ -360,7 +362,10 @@ export function startApplication(
         ? appServerRuntime.getAgentSubsystemCliState(options)
         : null
     )
-    const notificationService = new NotificationService(() => getMainWindow())
+    const notificationService = new NotificationService(
+      (options) => getPreferredConversationWindow(options),
+      focusMainWindow
+    )
     const windowsTrayService = new WindowsTrayService({
       iconPath: trayIcon,
       productName: PRODUCT_NAME,
@@ -652,7 +657,7 @@ export function startApplication(
 export function handleDesktopLaunch(event: DesktopLaunchEvent): void {
   if (event.url) handleDeepLink(event.url)
   if (event.activate) {
-    const window = getMainWindow()
+    const window = getPreferredConversationWindow()
     if (window && !window.isDestroyed()) openOrFocusMainWindow({ icon })
   }
 }
