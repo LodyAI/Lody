@@ -2468,18 +2468,22 @@ impl LoroE2eeRuntimeEngine {
                 continue;
             }
 
+            let mut skip_ws = |reason: String| {
+                skipped.push(ResetSkippedTarget {
+                    kind: "workspace".to_string(),
+                    id: target.workspace_id.clone(),
+                    reason,
+                });
+                skipped_ws_ids.insert(target.workspace_id.clone());
+                if let Some(ref gh) = target.genesis_hash {
+                    skipped_genesis_hashes.insert(gh.clone());
+                }
+            };
+
             let current_pin = match self.pins.read_pin_strict(&intent.server_id, &ws) {
                 Ok(pin) => pin,
                 Err(reason) => {
-                    skipped.push(ResetSkippedTarget {
-                        kind: "workspace".to_string(),
-                        id: target.workspace_id.clone(),
-                        reason,
-                    });
-                    skipped_ws_ids.insert(target.workspace_id.clone());
-                    if let Some(ref gh) = target.genesis_hash {
-                        skipped_genesis_hashes.insert(gh.clone());
-                    }
+                    skip_ws(reason);
                     continue;
                 }
             };
@@ -2499,15 +2503,7 @@ impl LoroE2eeRuntimeEngine {
                 Some(gid) => match self.store.load(&self.custody_scope(gid)).await {
                     Ok(row) => row,
                     Err(err) => {
-                        skipped.push(ResetSkippedTarget {
-                            kind: "workspace".to_string(),
-                            id: target.workspace_id.clone(),
-                            reason: format!("custody_read_error: {err}"),
-                        });
-                        skipped_ws_ids.insert(target.workspace_id.clone());
-                        if let Some(ref gh) = target.genesis_hash {
-                            skipped_genesis_hashes.insert(gh.clone());
-                        }
+                        skip_ws(format!("custody_read_error: {err}"));
                         continue;
                     }
                 },
@@ -2527,15 +2523,7 @@ impl LoroE2eeRuntimeEngine {
                     Ok(Some(parsed)) => (parsed.records, parsed.position),
                     Ok(None) => (BTreeMap::new(), None),
                     Err(reason) => {
-                        skipped.push(ResetSkippedTarget {
-                            kind: "workspace".to_string(),
-                            id: target.workspace_id.clone(),
-                            reason,
-                        });
-                        skipped_ws_ids.insert(target.workspace_id.clone());
-                        if let Some(ref gh) = target.genesis_hash {
-                            skipped_genesis_hashes.insert(gh.clone());
-                        }
+                        skip_ws(reason);
                         continue;
                     }
                 };
@@ -2570,20 +2558,14 @@ impl LoroE2eeRuntimeEngine {
                 }
                 valid_ws_archives.insert(target.workspace_id.clone());
             } else {
-                let reason = if ws_file.exists() {
-                    "archive_invalid_and_state_changed"
-                } else {
-                    "archive_missing_and_state_changed"
-                };
-                skipped.push(ResetSkippedTarget {
-                    kind: "workspace".to_string(),
-                    id: target.workspace_id.clone(),
-                    reason: reason.to_string(),
-                });
-                skipped_ws_ids.insert(target.workspace_id.clone());
-                if let Some(ref gh) = target.genesis_hash {
-                    skipped_genesis_hashes.insert(gh.clone());
-                }
+                skip_ws(
+                    if ws_file.exists() {
+                        "archive_invalid_and_state_changed"
+                    } else {
+                        "archive_missing_and_state_changed"
+                    }
+                    .to_string(),
+                );
             }
         }
 
@@ -2655,30 +2637,102 @@ impl LoroE2eeRuntimeEngine {
             }
         }
 
-        // Phase 3 (Delete per target, all-or-nothing, atomic per target):
-        // Take the target's per-workspace lock (the same lock used by rewrap/record/open/ingest/
-        // refresh), perform a conditional SQLite CAS fence before deleting custody, re-check the
-        // pin genesis under the pin write lock, and verify the ledger file strictly before removal.
+        // Phase 3 (Unified workspace + linked-creation delete groups, atomic & all-or-nothing):
+        // Each workspace target and all creation records linked to it (by `bound_workspace_id` or
+        // `genesis_hash`) form one delete group. Acquire linked creation locks (sorted by key)
+        // first, then the workspace lock — matching `record_created`'s exact lock order — validate
+        // every member before any deletion, and either keep or delete the entire group together.
+        let mut handled_creation_keys: BTreeSet<String> = BTreeSet::new();
         for target in &intent.workspaces {
+            let mut linked_creations: Vec<&ResetIntentCreation> = intent
+                .creations
+                .iter()
+                .filter(|c| {
+                    c.bound_workspace_id.as_deref() == Some(target.workspace_id.as_str())
+                        || target
+                            .genesis_hash
+                            .as_deref()
+                            .is_some_and(|gh| c.genesis_hash_hex == gh)
+                })
+                .collect();
+            linked_creations.sort_by(|a, b| a.key.cmp(&b.key));
+            for c in &linked_creations {
+                handled_creation_keys.insert(c.key.clone());
+            }
+
             if !valid_ws_archives.contains(&target.workspace_id) {
+                for c in &linked_creations {
+                    if valid_creation_archives.contains(&c.key) {
+                        skipped.push(ResetSkippedTarget {
+                            kind: "creation".to_string(),
+                            id: c.request_id.clone(),
+                            reason: "workspace_kept".to_string(),
+                        });
+                    }
+                }
                 continue;
+            }
+            if linked_creations
+                .iter()
+                .any(|c| !valid_creation_archives.contains(&c.key))
+            {
+                if skipped_ws_ids.insert(target.workspace_id.clone()) {
+                    skipped.push(ResetSkippedTarget {
+                        kind: "workspace".to_string(),
+                        id: target.workspace_id.clone(),
+                        reason: "linked_creation_not_archived".to_string(),
+                    });
+                }
+                if let Some(ref gh) = target.genesis_hash {
+                    skipped_genesis_hashes.insert(gh.clone());
+                }
+                for c in &linked_creations {
+                    if valid_creation_archives.contains(&c.key) {
+                        skipped.push(ResetSkippedTarget {
+                            kind: "creation".to_string(),
+                            id: c.request_id.clone(),
+                            reason: "workspace_kept".to_string(),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            let creation_locks: Vec<Arc<AsyncMutex<()>>> = linked_creations
+                .iter()
+                .map(|c| self.desktop_creation_lock(&c.key))
+                .collect();
+            let mut _creation_guards = Vec::with_capacity(creation_locks.len());
+            for lock in &creation_locks {
+                _creation_guards.push(lock.lock().await);
             }
             let ws = WorkspaceId(target.workspace_id.clone());
             let ws_lock = self.desktop_workspace_lock(&ws);
             let _ws_guard = ws_lock.lock().await;
 
+            let mut skip_group = |reason: String| {
+                skipped_ws_ids.insert(target.workspace_id.clone());
+                if let Some(ref gh) = target.genesis_hash {
+                    skipped_genesis_hashes.insert(gh.clone());
+                }
+                skipped.push(ResetSkippedTarget {
+                    kind: "workspace".to_string(),
+                    id: target.workspace_id.clone(),
+                    reason: reason.clone(),
+                });
+                for c in &linked_creations {
+                    skipped.push(ResetSkippedTarget {
+                        kind: "creation".to_string(),
+                        id: c.request_id.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+            };
+
             let current_pin = match self.pins.read_pin_strict(&intent.server_id, &ws) {
                 Ok(pin) => pin,
                 Err(reason) => {
-                    skipped_ws_ids.insert(target.workspace_id.clone());
-                    if let Some(ref gh) = target.genesis_hash {
-                        skipped_genesis_hashes.insert(gh.clone());
-                    }
-                    skipped.push(ResetSkippedTarget {
-                        kind: "workspace".to_string(),
-                        id: target.workspace_id.clone(),
-                        reason,
-                    });
+                    skip_group(reason);
                     continue;
                 }
             };
@@ -2706,15 +2760,7 @@ impl LoroE2eeRuntimeEngine {
                 Some(s) => match self.store.load(s).await {
                     Ok(row) => row,
                     Err(err) => {
-                        skipped_ws_ids.insert(target.workspace_id.clone());
-                        if let Some(ref gh) = target.genesis_hash {
-                            skipped_genesis_hashes.insert(gh.clone());
-                        }
-                        skipped.push(ResetSkippedTarget {
-                            kind: "workspace".to_string(),
-                            id: target.workspace_id.clone(),
-                            reason: format!("custody_read_error: {err}"),
-                        });
+                        skip_group(format!("custody_read_error: {err}"));
                         continue;
                     }
                 },
@@ -2727,38 +2773,24 @@ impl LoroE2eeRuntimeEngine {
                         .custody_rev
                         .is_some_and(|exp_rev| row.rev == exp_rev.saturating_add(1))
             });
-            let custody_mismatch = if is_resuming_tombstone {
-                false
-            } else {
-                match (&current_row, target.custody_blob_sha256.as_deref()) {
+            let custody_mismatch = !is_resuming_tombstone
+                && match (&current_row, target.custody_blob_sha256.as_deref()) {
                     (Some(row), Some(expected_sha)) => {
                         sha256_hex(&row.custody_blob) != expected_sha
                             || target.custody_rev.is_some_and(|r| row.rev != r)
                     }
                     (Some(_), None) => true,
                     (None, _) => false,
-                }
-            };
-
+                };
             if pin_replaced_by_newer || custody_mismatch {
-                skipped_ws_ids.insert(target.workspace_id.clone());
-                if let Some(ref gh) = target.genesis_hash {
-                    skipped_genesis_hashes.insert(gh.clone());
-                }
-                skipped.push(ResetSkippedTarget {
-                    kind: "workspace".to_string(),
-                    id: target.workspace_id.clone(),
-                    reason: if custody_mismatch {
-                        "custody_version_mismatch".to_string()
-                    } else {
-                        "workspace_replaced".to_string()
-                    },
+                skip_group(if custody_mismatch {
+                    "custody_version_mismatch".to_string()
+                } else {
+                    "workspace_replaced".to_string()
                 });
                 continue;
             }
 
-            // Strictly validate ledger file BEFORE deleting custody or pin so an unreadable
-            // ledger file leaves the entire workspace target intact.
             let rec_path = workspace_records_path(&scoped_dir, &ws);
             let ledger_should_delete = match workspace_records_match_genesis_strict(
                 &rec_path,
@@ -2767,24 +2799,33 @@ impl LoroE2eeRuntimeEngine {
                 Ok(Some(matches)) => matches,
                 Ok(None) => false,
                 Err(reason) => {
-                    skipped_ws_ids.insert(target.workspace_id.clone());
-                    if let Some(ref gh) = target.genesis_hash {
-                        skipped_genesis_hashes.insert(gh.clone());
-                    }
-                    skipped.push(ResetSkippedTarget {
-                        kind: "workspace".to_string(),
-                        id: target.workspace_id.clone(),
-                        reason,
-                    });
+                    skip_group(reason);
                     continue;
                 }
             };
 
+            // Validate every linked creation record's readability and version BEFORE any delete.
+            if !linked_creations.is_empty() {
+                let current_creations = match self.read_creations_map_strict().await {
+                    Ok(map) => map,
+                    Err(reason) => {
+                        skip_group(reason);
+                        continue;
+                    }
+                };
+                let creation_changed = linked_creations.iter().any(|c| {
+                    current_creations
+                        .get(&c.key)
+                        .is_some_and(|curr| !creation_entry_matches_target(curr, c))
+                });
+                if creation_changed {
+                    skip_group("creation_version_mismatch".to_string());
+                    continue;
+                }
+            }
+
             if let (Some(s), Some(row)) = (scope.as_ref(), current_row.as_ref()) {
                 if !is_resuming_tombstone {
-                    // Atomic conditional CAS in SQLite (`WHERE server_id=? AND group_id=? AND rev=?`):
-                    // if any writer mutated the row since `load()`, `save_atomic` returns `Conflict`
-                    // and we skip the entire target without touching custody, pin, ledger, or creation.
                     let tombstone = GroupLocalState {
                         rev: row.rev,
                         upgrade_required: false,
@@ -2796,15 +2837,7 @@ impl LoroE2eeRuntimeEngine {
                     match self.store.save_atomic(s, Some(row.rev), &tombstone).await {
                         Ok(_) => {}
                         Err(loro_e2ee::StoreError::Conflict { .. }) => {
-                            skipped_ws_ids.insert(target.workspace_id.clone());
-                            if let Some(ref gh) = target.genesis_hash {
-                                skipped_genesis_hashes.insert(gh.clone());
-                            }
-                            skipped.push(ResetSkippedTarget {
-                                kind: "workspace".to_string(),
-                                id: target.workspace_id.clone(),
-                                reason: "custody_version_mismatch".to_string(),
-                            });
+                            skip_group("custody_version_mismatch".to_string());
                             continue;
                         }
                         Err(err) => {
@@ -2848,12 +2881,31 @@ impl LoroE2eeRuntimeEngine {
                     format!("remove ledger records failed: {err}"),
                 ));
             }
+
+            if !linked_creations.is_empty() {
+                let linked_owned: Vec<ResetIntentCreation> =
+                    linked_creations.iter().map(|c| (*c).clone()).collect();
+                self.mutate_creations_map(|map| {
+                    for c in &linked_owned {
+                        if map
+                            .get(&c.key)
+                            .is_some_and(|curr| creation_entry_matches_target(curr, c))
+                        {
+                            map.remove(&c.key);
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
         }
 
-        // Phase 3b (Creation record deletion): take each target's per-(accountId, requestId) lock
-        // (the same lock used by prepare_creation/record_created) for atomic check-and-delete.
+        // Phase 3b (Standalone creation records with no linked workspace):
+        // Take each target's per-(accountId, requestId) lock for atomic check-and-delete.
         for target in &intent.creations {
-            if !valid_creation_archives.contains(&target.key) {
+            if handled_creation_keys.contains(&target.key)
+                || !valid_creation_archives.contains(&target.key)
+            {
                 continue;
             }
             if skipped_genesis_hashes.contains(&target.genesis_hash_hex)

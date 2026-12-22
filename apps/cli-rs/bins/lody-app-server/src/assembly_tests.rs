@@ -6352,3 +6352,575 @@ async fn p1_r6_unreadable_ledger_file_skips_target_and_preserves_it_while_resett
         "workspace B archive must contain its ledger record 0"
     );
 }
+
+#[cfg(unix)]
+struct PauseHookDiskKekPort {
+    path: PathBuf,
+    lock: parking_lot::Mutex<()>,
+    pause_ns: parking_lot::Mutex<Option<String>>,
+    paused_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    resume_rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[cfg(unix)]
+impl PauseHookDiskKekPort {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            lock: parking_lot::Mutex::new(()),
+            pause_ns: parking_lot::Mutex::new(None),
+            paused_tx: parking_lot::Mutex::new(None),
+            resume_rx: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn arm_pause_on_namespace(
+        &self,
+        ns: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (ptx, prx) = tokio::sync::oneshot::channel();
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        *self.pause_ns.lock() = Some(ns.to_string());
+        *self.paused_tx.lock() = Some(ptx);
+        *self.resume_rx.lock().await = Some(rrx);
+        (prx, rtx)
+    }
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl lody_client::KekCustodyPort for PauseHookDiskKekPort {
+    async fn load_kek(&self, ns: &str, kid: &str) -> lody_ports::PortResult<Option<Vec<u8>>> {
+        let should_pause = self
+            .pause_ns
+            .lock()
+            .as_deref()
+            .is_some_and(|target| target == ns);
+        if should_pause {
+            *self.pause_ns.lock() = None;
+            if let Some(tx) = self.paused_tx.lock().take() {
+                let _sent = tx.send(());
+            }
+            let rx = self.resume_rx.lock().await.take();
+            if let Some(rx) = rx {
+                drop(rx.await);
+            }
+        }
+        let _g = self.lock.lock();
+        let Ok(raw) = std::fs::read(&self.path) else {
+            return Ok(None);
+        };
+        let map: std::collections::HashMap<String, String> =
+            serde_json::from_slice(&raw).unwrap_or_default();
+        Ok(map
+            .get(&format!("{ns}\0{kid}"))
+            .and_then(|h| hex::decode(h).ok()))
+    }
+
+    async fn store_kek(&self, ns: &str, kid: &str, bytes: &[u8]) -> lody_ports::PortResult<()> {
+        let _g = self.lock.lock();
+        let mut map: std::collections::HashMap<String, String> = std::fs::read(&self.path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+        map.insert(format!("{ns}\0{kid}"), hex::encode(bytes));
+        std::fs::write(&self.path, serde_json::to_vec(&map).unwrap()).map_err(|e| {
+            lody_ports::PortError::new(lody_ports::PortErrorKind::Internal, e.to_string())
+        })
+    }
+
+    async fn delete_kek(&self, ns: &str, kid: &str) -> lody_ports::PortResult<()> {
+        let _g = self.lock.lock();
+        let mut map: std::collections::HashMap<String, String> = std::fs::read(&self.path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+        map.remove(&format!("{ns}\0{kid}"));
+        std::fs::write(&self.path, serde_json::to_vec(&map).unwrap()).map_err(|e| {
+            lody_ports::PortError::new(lody_ports::PortErrorKind::Internal, e.to_string())
+        })
+    }
+}
+
+#[cfg(unix)]
+fn build_r7_sqlite_e2ee_engine(
+    data_dir: &Path,
+    hub_name: &str,
+    account_id: &str,
+    store: Arc<dyn loro_e2ee::E2eeStore>,
+    kek: Arc<PauseHookDiskKekPort>,
+) -> (Arc<LoroEngineHub>, Arc<lody_client::LoroE2eeRuntimeEngine>) {
+    use async_trait::async_trait;
+    use lody_client::{ClientHostBridge, KekCustodyPort, LoroE2eeRuntimeEngine};
+    use lody_core::{
+        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
+        ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{
+        MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortResult,
+        StreamsSyncToken, UserId, VirtualClock,
+    };
+    use loro_e2ee::{E2eeBackend, SimControlCloud};
+    use loro_repo_client::ClientOptions;
+
+    struct StaticAcctBackend {
+        profile: ServerProfile,
+        account_id: String,
+    }
+    #[async_trait]
+    impl AuthAndAccessPort for StaticAcctBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn verify_delegated_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        async fn register_machine(&self, _w: &WorkspaceId, _m: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId(self.account_id.clone())))
+        }
+        fn cached_user_id(&self) -> Option<UserId> {
+            Some(UserId(self.account_id.clone()))
+        }
+    }
+    #[async_trait]
+    impl StreamsTokenPort for StaticAcctBackend {
+        async fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+    }
+    impl LodyControlBackend for StaticAcctBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.profile
+        }
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+    struct HookedHostBridge(Arc<PauseHookDiskKekPort>);
+    #[async_trait]
+    impl ClientHostBridge for HookedHostBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(Some("bearer-r7".to_string()))
+        }
+        fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    let profile = ServerProfile {
+        server_id: ServerId::official_cloud(),
+        server_origin: "https://api.lody.ai".to_string(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "inst-r7".to_string(),
+            control_api_url: "https://api.lody.ai/api".to_string(),
+            auth_issuer_url: "https://api.lody.ai".to_string(),
+            site_origin: None,
+            auth_methods: Vec::new(),
+            streams_sync_url: None,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities::local_only(),
+        },
+        network: BackendNetworkPolicy::default(),
+    };
+    let hub_dir = data_dir.join(hub_name);
+    std::fs::create_dir_all(&hub_dir).expect("mkdir hub");
+    let hub = LoroEngineHub::open_dir(&hub_dir, MachineId("m-r7".to_string())).expect("open hub");
+    let repo_client = hub.engine().connect_in_process(ClientOptions::default());
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            repo_client,
+            Arc::new(StaticAcctBackend {
+                profile,
+                account_id: account_id.to_string(),
+            }),
+            Arc::new(HookedHostBridge(kek)),
+            store,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        )
+        .with_blind_backend(Arc::new(SimControlCloud::default()) as Arc<dyn E2eeBackend>),
+    );
+    engine.set_pin_store_dir(data_dir).expect("bind pins");
+    (hub, engine)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_r7_repro_a_rebound_completion_keeps_entire_workspace_group_on_sqlite() {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use loro_e2ee::{E2eeStore, SqliteE2eeStore};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Test both Variant 1 (stuck at Rebound after pin write failure) and
+    // Variant 2 (stuck at Rebound after ledger write failure with pin already committed).
+    for (variant_idx, fail_ledger_with_pin) in [(1usize, false), (2usize, true)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sqlite =
+            Arc::new(SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("open sqlite"));
+        let kek = Arc::new(PauseHookDiskKekPort::new(dir.path().join("r7_kek.json")));
+        let (_hub, engine) = build_r7_sqlite_e2ee_engine(
+            dir.path(),
+            &format!("hub-r7-a-{variant_idx}"),
+            "acct-a",
+            Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+            Arc::clone(&kek),
+        );
+        let acct_ws = WorkspaceId("__account__".to_string());
+        let acct_hash = hex::encode(Sha256::digest(b"acct-a"));
+        let req_id = format!("req_r7_repro_a_v{variant_idx}_001");
+        let ws = WorkspaceId(format!("ws-r7-a-{variant_idx}"));
+
+        let ClientReply::Json { data: prep, .. } = engine
+            .execute_e2ee_command(
+                &acct_ws,
+                "desktop_prepare_creation",
+                json!({
+                    "accountId": "acct-a",
+                    "requestId": req_id,
+                    "name": "Repro A Vault",
+                    "slug": "repro-a-vault",
+                }),
+            )
+            .await
+            .expect("prepare")
+        else {
+            panic!("expected json");
+        };
+        let gh = prep["genesisHashHex"].as_str().unwrap().to_string();
+
+        // 1. Drive creation to `Rebound` and fail either at pin write (V1) or ledger write (V2).
+        if !fail_ledger_with_pin {
+            let pins_path = dir.path().join("workspace_mode_pins.json");
+            std::fs::create_dir(&pins_path).expect("dir at pins path");
+            let err = engine
+                .execute_e2ee_command(
+                    &ws,
+                    "desktop_record_created",
+                    json!({
+                        "workspaceId": ws.0,
+                        "genesisHash": gh,
+                        "requestId": req_id,
+                    }),
+                )
+                .await;
+            std::fs::remove_dir(&pins_path).expect("remove dir at pins path");
+            assert!(err.is_err(), "V1: record_created must fail on pin write");
+        } else {
+            let ledger_dir = dir.path().join("e2ee_ledger_records");
+            std::fs::create_dir_all(&ledger_dir).expect("mkdir ledger dir");
+            std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(0o500))
+                .expect("chmod ledger dir read-only");
+            let err = engine
+                .execute_e2ee_command(
+                    &ws,
+                    "desktop_record_created",
+                    json!({
+                        "workspaceId": ws.0,
+                        "genesisHash": gh,
+                        "requestId": req_id,
+                    }),
+                )
+                .await;
+            std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("restore ledger dir perms");
+            assert!(err.is_err(), "V2: record_created must fail on ledger write");
+        }
+
+        // 2. Retry `record_created`, pausing it at the KEK unwrap call (holding creation + ws locks).
+        let (kek_paused_rx, kek_resume_tx) = kek.arm_pause_on_namespace(&ws.0).await;
+        let engine_rec = Arc::clone(&engine);
+        let ws_rec = ws.clone();
+        let gh_rec = gh.clone();
+        let req_rec = req_id.clone();
+        let rec_handle = tokio::spawn(async move {
+            engine_rec
+                .execute_e2ee_command(
+                    &ws_rec,
+                    "desktop_record_created",
+                    json!({
+                        "workspaceId": ws_rec.0,
+                        "genesisHash": gh_rec,
+                        "requestId": req_rec,
+                    }),
+                )
+                .await
+        });
+        kek_paused_rx.await.expect("record_created paused at KEK");
+
+        // 3. Start reset concurrently: writes intent, archives Rebound state, then waits on group locks.
+        let reset_id = format!("aaaa7777-2222-4333-8444-55555555550{variant_idx}");
+        let archive_dir = dir
+            .path()
+            .join("e2ee_reset_archives")
+            .join(&acct_hash)
+            .join(&reset_id);
+        let engine_reset = Arc::clone(&engine);
+        let reset_id_task = reset_id.clone();
+        let reset_handle = tokio::spawn(async move {
+            engine_reset
+                .execute_e2ee_command(
+                    &WorkspaceId("__account__".to_string()),
+                    "desktop_reset_identity",
+                    json!({
+                        "resetId": reset_id_task,
+                        "confirm": true,
+                        "expectedAccountId": "acct-a",
+                    }),
+                )
+                .await
+        });
+
+        // Wait deterministically (via yield_now, zero sleeps) until Phase 2 has written both the
+        // workspace and creation archives and Phase 3 is queued on the lock held by record_created.
+        let mut archives_ready = false;
+        for _ in 0..10_000 {
+            if let Ok(rd) = std::fs::read_dir(&archive_dir) {
+                let names: Vec<String> = rd
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
+                    .collect();
+                if names.iter().any(|n| n.starts_with("workspace-"))
+                    && names.iter().any(|n| n.starts_with("creation-"))
+                {
+                    archives_ready = true;
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            archives_ready,
+            "V{variant_idx}: reset must finish archiving before resuming record_created"
+        );
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+
+        // 4. Resume record_created (Rebound -> Completed, custody rev/blob unchanged!), then wait
+        // for reset to finish.
+        kek_resume_tx.send(()).expect("resume record_created");
+        rec_handle
+            .await
+            .expect("join record_created")
+            .expect("record_created retry succeeds");
+        let ClientReply::Json {
+            data: reset_res, ..
+        } = reset_handle
+            .await
+            .expect("join reset")
+            .expect("reset completes")
+        else {
+            panic!("expected json");
+        };
+
+        // 5. Entire group (custody, pin, ledger, AND creation record) MUST be kept!
+        let skipped = reset_res["skipped"].as_array().expect("skipped array");
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s["kind"] == "workspace" && s["id"] == ws.0),
+            "V{variant_idx}: workspace must be skipped when linked creation progressed: {skipped:?}"
+        );
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s["kind"] == "creation" && s["id"] == req_id),
+            "V{variant_idx}: linked creation must be skipped: {skipped:?}"
+        );
+
+        let ClientReply::Json { data: open_res, .. } = engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": "acct-a" }),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "V{variant_idx}: workspace MUST remain openable (no half-deleted state): {e:?}"
+                )
+            })
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(open_res["hasCurrentKey"], json!(true));
+        assert_eq!(open_res["genesisHash"], json!(gh));
+
+        let ClientReply::Json { data: reprep, .. } = engine
+            .execute_e2ee_command(
+                &acct_ws,
+                "desktop_prepare_creation",
+                json!({
+                    "accountId": "acct-a",
+                    "requestId": req_id,
+                    "name": "Repro A Vault",
+                    "slug": "repro-a-vault",
+                }),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!("V{variant_idx}: re-prepare MUST NOT return e2ee_incomplete-local: {e:?}")
+            })
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(reprep["genesisHashHex"], json!(gh));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_r7_repro_b_unreadable_creations_after_archive_keeps_workspace_and_creation_on_sqlite() {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use loro_e2ee::{E2eeStore, SqliteE2eeStore};
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite =
+        Arc::new(SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("open sqlite"));
+    let hooked = Arc::new(PauseHookSqliteStore::new(Arc::clone(&sqlite)));
+    let (_hub, engine) = build_r6_sqlite_e2ee_engine(
+        dir.path(),
+        "hub-r7-b",
+        "acct-a",
+        Arc::clone(&hooked) as Arc<dyn E2eeStore>,
+    );
+    let acct_ws = WorkspaceId("__account__".to_string());
+
+    let ClientReply::Json { data: prep, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r7_repro_b_00001",
+                "name": "Repro B Vault",
+                "slug": "repro-b-vault",
+            }),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("expected json");
+    };
+    let gh = prep["genesisHashHex"].as_str().unwrap().to_string();
+    let ws = WorkspaceId("ws-r7-b".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws.0,
+                "genesisHash": gh,
+                "requestId": "req_r7_repro_b_00001",
+            }),
+        )
+        .await
+        .expect("record");
+
+    // Pause reset at Phase 3 load #3 (after Phase 2 archived both workspace and creation, before
+    // any Phase 3 delete occurs).
+    let (paused_rx, resume_tx) = hooked.arm_pause_after_load(3).await;
+    let engine_reset = Arc::clone(&engine);
+    let reset_handle = tokio::spawn(async move {
+        engine_reset
+            .execute_e2ee_command(
+                &WorkspaceId("__account__".to_string()),
+                "desktop_reset_identity",
+                json!({
+                    "resetId": "bbbb7777-2222-4333-8444-555555555501",
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+    });
+    paused_rx.await.expect("reset paused after archive");
+
+    // Make `e2ee_desktop_creations.json` unreadable (mode 0o000) before Phase 3 deletes.
+    let creations_path = dir.path().join("e2ee_desktop_creations.json");
+    std::fs::set_permissions(&creations_path, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 0o000 creations");
+    resume_tx.send(()).expect("resume reset");
+
+    let reset_res_raw = reset_handle.await.expect("join reset");
+    std::fs::set_permissions(&creations_path, std::fs::Permissions::from_mode(0o600))
+        .expect("restore creations perms");
+    let ClientReply::Json {
+        data: reset_res, ..
+    } = reset_res_raw.expect("reset completes with group skipped")
+    else {
+        panic!("expected json");
+    };
+
+    let skipped = reset_res["skipped"].as_array().expect("skipped array");
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["kind"] == "workspace" && s["id"] == ws.0),
+        "workspace must be skipped when creations file is unreadable: {skipped:?}"
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["kind"] == "creation" && s["id"] == "req_r7_repro_b_00001"),
+        "linked creation must be skipped: {skipped:?}"
+    );
+
+    // Neither custody/pin nor creation may be deleted — open AND prepare must both succeed!
+    let ClientReply::Json { data: open_res, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("workspace MUST stay openable (custody/pin not deleted when creations unreadable)")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(open_res["hasCurrentKey"], json!(true));
+    assert_eq!(open_res["genesisHash"], json!(gh));
+
+    let ClientReply::Json { data: reprep, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r7_repro_b_00001",
+                "name": "Repro B Vault",
+                "slug": "repro-b-vault",
+            }),
+        )
+        .await
+        .expect("re-prepare MUST NOT return e2ee_incomplete-local")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(reprep["genesisHashHex"], json!(gh));
+}
