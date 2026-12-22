@@ -174,6 +174,9 @@ struct SharedPairingCloud {
     mailbox: SyncMutex<BTreeMap<String, Vec<(String, String)>>>,
     pairing_requests: SyncMutex<BTreeMap<String, AccountPairingRequestRecord>>,
     pairing_claims: SyncMutex<BTreeMap<String, AccountPairingClaimReply>>,
+    fail_next_commit_staged_epoch: std::sync::atomic::AtomicBool,
+    fail_history: std::sync::atomic::AtomicBool,
+    claim_gate: SyncMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 impl SharedPairingCloud {
@@ -267,6 +270,14 @@ impl E2eeBackend for SharedPairingCloud {
         stage_token: &loro_e2ee::StageToken,
         signed_commit_event_cbor: Vec<u8>,
     ) -> Result<loro_e2ee::AppendLedgerReceipt, BackendError> {
+        if self
+            .fail_next_commit_staged_epoch
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(BackendError::Network(
+                "injected commit_staged_epoch failure".into(),
+            ));
+        }
         self.sim
             .commit_staged_epoch(group, stage_token, signed_commit_event_cbor)
             .await
@@ -420,6 +431,11 @@ impl E2eeBackend for SharedPairingCloud {
         &self,
         lookup_id: &str,
     ) -> Result<Option<AccountPairingClaimReply>, BackendError> {
+        let gate = self.claim_gate.lock().take();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         Ok(self.pairing_claims.lock().get(lookup_id).cloned())
     }
 }
@@ -433,6 +449,12 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                 from_index,
                 ..
             } => {
+                if self.fail_history.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "injected offline history failure",
+                    ));
+                }
                 let gid = self.gid_for(&workspace_id)?;
                 let page = self
                     .sim
@@ -1062,4 +1084,339 @@ async fn desktop_device_management_lists_revokes_and_rotates_devices() {
     drop(std::fs::remove_dir_all(&dir_a));
     drop(std::fs::remove_dir_all(&dir_b));
     drop(std::fs::remove_dir_all(&dir_c));
+}
+
+#[tokio::test]
+async fn interrupted_revoke_and_rotate_reports_update_pending_and_second_revoke_completes_it() {
+    let account_id = "0123456789abcdefghjkmnpqrstvwxyz";
+    let cloud = Arc::new(SharedPairingCloud::default());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let (device_a, _ba, dir_a, task_a) =
+        build_device_engine("int-a", account_id, Arc::clone(&cloud), Arc::clone(&clock));
+    let (device_b, _bb, dir_b, task_b) =
+        build_device_engine("int-b", account_id, Arc::clone(&cloud), Arc::clone(&clock));
+
+    let ws = WorkspaceId("ws-mgmt-interrupt".into());
+    let genesis_hash = create_encrypted_workspace_on_device(
+        &device_a,
+        &cloud,
+        account_id,
+        &ws,
+        "req_int_create_000001",
+    )
+    .await;
+    let hints = json!([{ "workspaceId": ws.0, "name": "Vault", "genesisHash": genesis_hash }]);
+
+    // Pair Device B onto Device A's workspace.
+    let req = exec_json(
+        &device_b,
+        &WorkspaceId("__account__".into()),
+        "desktop_request_account_pairing",
+        json!({ "workspaceId": ws.0, "deviceName": "Studio-Mac · macOS 15.4.1", "hints": hints }),
+    )
+    .await
+    .expect("request pairing");
+    let code = req["pairingString"].as_str().unwrap().to_string();
+    let prev = exec_json(
+        &device_a,
+        &WorkspaceId("__account__".into()),
+        "desktop_inspect_account_pairing",
+        json!({ "pairingString": code, "hints": hints }),
+    )
+    .await
+    .expect("inspect");
+    assert_eq!(prev["deviceName"], "Studio-Mac · macOS 15.4.1");
+    drop(
+        exec_json(
+            &device_a,
+            &WorkspaceId("__account__".into()),
+            "desktop_approve_account_pairing",
+            json!({
+                "pairingString": code,
+                "requestId": prev["requestId"].as_str().unwrap(),
+                "workspaceIds": [ws.0],
+                "hints": hints,
+            }),
+        )
+        .await
+        .expect("approve"),
+    );
+    let done = exec_json(
+        &device_b,
+        &WorkspaceId("__account__".into()),
+        "desktop_account_pairing_request",
+        json!({ "hints": hints }),
+    )
+    .await
+    .expect("install");
+    assert_eq!(done["status"], "joined");
+
+    let mgmt_before = exec_json(&device_a, &ws, "desktop_management_state", json!({}))
+        .await
+        .expect("managementState before");
+    let key_b = mgmt_before["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["self"].as_bool() == Some(false))
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let epoch_before = mgmt_before["epoch"].as_u64().unwrap();
+
+    // Inject a single commit_staged_epoch failure during revokeDeviceAndRotate so a staged candidate stays behind.
+    cloud
+        .fail_next_commit_staged_epoch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = exec_json(
+        &device_a,
+        &ws,
+        "desktop_revoke_device_and_rotate",
+        json!({ "signingPublicKey": key_b }),
+    )
+    .await;
+    assert!(
+        failed.is_err(),
+        "first revokeAndRotate must fail on injected append error"
+    );
+
+    let mid = exec_json(&device_a, &ws, "desktop_management_state", json!({}))
+        .await
+        .expect("managementState after interrupted revoke");
+    assert_eq!(
+        mid["updatePending"], true,
+        "staged candidate must surface updatePending=true in managementState"
+    );
+
+    // Clicking revoke again must resume the staged rotation and finish cleanly.
+    drop(
+        exec_json(
+            &device_a,
+            &ws,
+            "desktop_revoke_device_and_rotate",
+            json!({ "signingPublicKey": key_b }),
+        )
+        .await
+        .expect("second revokeAndRotate must recover pending rotation and succeed"),
+    );
+
+    let after = exec_json(&device_a, &ws, "desktop_management_state", json!({}))
+        .await
+        .expect("managementState after recovery");
+    assert_eq!(after["updatePending"], false);
+    assert_eq!(after["rotationRequired"], false);
+    assert_eq!(after["devices"].as_array().unwrap().len(), 1);
+    assert!(after["epoch"].as_u64().unwrap() > epoch_before);
+
+    task_a.abort();
+    task_b.abort();
+    drop(std::fs::remove_dir_all(&dir_a));
+    drop(std::fs::remove_dir_all(&dir_b));
+}
+
+#[tokio::test]
+async fn in_flight_pairing_poll_does_not_overwrite_cancelled_or_restarted_request() {
+    let account_id = "0123456789abcdefghjkmnpqrstvwxyz";
+    let cloud = Arc::new(SharedPairingCloud::default());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let (device_a, _ba, dir_a, task_a) =
+        build_device_engine("race-a", account_id, Arc::clone(&cloud), Arc::clone(&clock));
+    let (device_b, _bb, dir_b, task_b) =
+        build_device_engine("race-b", account_id, Arc::clone(&cloud), Arc::clone(&clock));
+
+    let ws = WorkspaceId("ws-pair-race".into());
+    let genesis_hash = create_encrypted_workspace_on_device(
+        &device_a,
+        &cloud,
+        account_id,
+        &ws,
+        "req_race_create_000001",
+    )
+    .await;
+    let hints = json!([{ "workspaceId": ws.0, "name": "Vault", "genesisHash": genesis_hash }]);
+
+    // 1. Start request A, hold an in-flight poll on pairing_claim, then cancel & restart into request B.
+    let req_a = exec_json(
+        &device_b,
+        &WorkspaceId("__account__".into()),
+        "desktop_request_account_pairing",
+        json!({ "workspaceId": ws.0, "hints": hints }),
+    )
+    .await
+    .expect("request A");
+    let lookup_a = req_a["lookupId"].as_str().unwrap().to_string();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *cloud.claim_gate.lock() = Some((Arc::clone(&entered), Arc::clone(&release)));
+
+    let poll_engine = Arc::clone(&device_b);
+    let poll_hints = hints.clone();
+    let poll_task = tokio::spawn(async move {
+        exec_json(
+            &poll_engine,
+            &WorkspaceId("__account__".into()),
+            "desktop_account_pairing_request",
+            json!({ "hints": poll_hints }),
+        )
+        .await
+    });
+    entered.notified().await;
+
+    // While poll A is in flight, cancel A and start a new request B (same sequence as UI restart()).
+    drop(
+        exec_json(
+            &device_b,
+            &WorkspaceId("__account__".into()),
+            "desktop_cancel_account_pairing",
+            json!({ "expectedLookupId": lookup_a }),
+        )
+        .await
+        .expect("cancel A"),
+    );
+    let req_b = exec_json(
+        &device_b,
+        &WorkspaceId("__account__".into()),
+        "desktop_request_account_pairing",
+        json!({ "workspaceId": ws.0, "hints": hints }),
+    )
+    .await
+    .expect("request B");
+    let lookup_b = req_b["lookupId"].as_str().unwrap().to_string();
+    assert_ne!(lookup_a, lookup_b);
+
+    // Release in-flight poll A; it must NOT resurrect A over B.
+    release.notify_one();
+    let poll_res = poll_task.await.expect("poll join").expect("poll ok");
+    assert_eq!(
+        poll_res["lookupId"], lookup_b,
+        "stale poll A must return current active request B instead of A"
+    );
+
+    let after_restart = exec_json(
+        &device_b,
+        &WorkspaceId("__account__".into()),
+        "desktop_account_pairing_request",
+        json!({ "hints": hints }),
+    )
+    .await
+    .expect("subsequent poll");
+    assert_eq!(after_restart["lookupId"], lookup_b);
+
+    // 2. Now hold a poll for B, cancel B (leaving no active request), mark B declined on the server,
+    //    release poll B -> state must stay null and poll must return null.
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    let release2 = Arc::new(tokio::sync::Notify::new());
+    *cloud.claim_gate.lock() = Some((Arc::clone(&entered2), Arc::clone(&release2)));
+
+    let poll_engine2 = Arc::clone(&device_b);
+    let poll_hints2 = hints.clone();
+    let poll_task2 = tokio::spawn(async move {
+        exec_json(
+            &poll_engine2,
+            &WorkspaceId("__account__".into()),
+            "desktop_account_pairing_request",
+            json!({ "hints": poll_hints2 }),
+        )
+        .await
+    });
+    entered2.notified().await;
+
+    drop(
+        exec_json(
+            &device_b,
+            &WorkspaceId("__account__".into()),
+            "desktop_cancel_account_pairing",
+            json!({ "expectedLookupId": lookup_b }),
+        )
+        .await
+        .expect("cancel B"),
+    );
+    cloud.pairing_claims.lock().insert(
+        lookup_b.clone(),
+        AccountPairingClaimReply {
+            status: AccountPairingStatus::Declined,
+            approvals: Vec::new(),
+        },
+    );
+    release2.notify_one();
+    let poll_res2 = poll_task2.await.expect("poll2 join").expect("poll2 ok");
+    assert_eq!(
+        poll_res2["status"], "expired",
+        "stale declined poll must keep cancelled terminal state instead of overwriting it; got {poll_res2}"
+    );
+    let after_cancel = exec_json(
+        &device_b,
+        &WorkspaceId("__account__".into()),
+        "desktop_account_pairing_request",
+        json!({ "hints": hints }),
+    )
+    .await
+    .expect("poll after cancel");
+    assert_eq!(after_cancel["status"], "expired");
+
+    task_a.abort();
+    task_b.abort();
+    drop(std::fs::remove_dir_all(&dir_a));
+    drop(std::fs::remove_dir_all(&dir_b));
+}
+
+#[tokio::test]
+async fn offline_request_account_pairing_reports_pairing_unavailable_not_invalid_input() {
+    let account_id = "0123456789abcdefghjkmnpqrstvwxyz";
+    let cloud = Arc::new(SharedPairingCloud::default());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let (device_a, _ba, dir_a, task_a) =
+        build_device_engine("off-a", account_id, Arc::clone(&cloud), Arc::clone(&clock));
+    let (device_b, _bb, dir_b, task_b) =
+        build_device_engine("off-b", account_id, Arc::clone(&cloud), Arc::clone(&clock));
+
+    let ws = WorkspaceId("ws-pair-offline".into());
+    let genesis_hash = create_encrypted_workspace_on_device(
+        &device_a,
+        &cloud,
+        account_id,
+        &ws,
+        "req_off_create_000001",
+    )
+    .await;
+    let hints = json!([{ "workspaceId": ws.0, "name": "Vault", "genesisHash": genesis_hash }]);
+
+    // Offline: ledger history fetch fails -> must report pairing-unavailable, not invalid-input.
+    cloud
+        .fail_history
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let offline_err = exec_json(
+        &device_b,
+        &WorkspaceId("__account__".into()),
+        "desktop_request_account_pairing",
+        json!({ "workspaceId": ws.0, "hints": hints }),
+    )
+    .await
+    .expect_err("offline request must fail");
+    assert_eq!(
+        offline_err.message, "e2ee_pairing-unavailable",
+        "offline fetch failure must map to e2ee_pairing-unavailable, got {:?}",
+        offline_err
+    );
+
+    // Online with an unmatched workspace -> still invalid-input.
+    cloud
+        .fail_history
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let empty_err = exec_json(
+        &device_b,
+        &WorkspaceId("__account__".into()),
+        "desktop_request_account_pairing",
+        json!({ "workspaceId": "ws-unknown", "hints": [] }),
+    )
+    .await
+    .expect_err("unmatched hints must fail");
+    assert_eq!(empty_err.message, "e2ee_invalid-input");
+
+    task_a.abort();
+    task_b.abort();
+    drop(std::fs::remove_dir_all(&dir_a));
+    drop(std::fs::remove_dir_all(&dir_b));
 }

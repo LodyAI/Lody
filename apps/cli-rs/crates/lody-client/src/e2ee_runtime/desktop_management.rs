@@ -83,6 +83,7 @@ impl LoroE2eeRuntimeEngine {
                 .await
                 .map_err(|e| map_runtime_err(&e))?;
         }
+        drop(rt.resume_pending_rotations().await);
         let snap = self
             .ensure_desktop_ledger_writer_prefix(workspace_id, cloud.as_ref(), &rt, &mut custody)
             .await?;
@@ -219,7 +220,7 @@ impl LoroE2eeRuntimeEngine {
         Ok(json!({
             "epoch": snap.epoch,
             "rotationRequired": snap.rotation_required,
-            "updatePending": false,
+            "updatePending": !stored.safety_flags.staged_candidates.is_empty(),
             "updateInProgress": false,
             "mayRotate": may_rotate,
             "devices": devices,
@@ -336,9 +337,7 @@ impl LoroE2eeRuntimeEngine {
         validate_workspace_id(&workspace_id.0)?;
         let ws_lock = self.desktop_workspace_lock(workspace_id);
         let _guard = ws_lock.lock().await;
-        let (_custody, _cloud, rt, _) = self.prepare_management_write(workspace_id).await?;
-        drop(rt.resume_pending_rotations().await);
-        let snap = rt.sync_ledger().await.map_err(|e| map_runtime_err(&e))?;
+        let (_custody, _cloud, rt, snap) = self.prepare_management_write(workspace_id).await?;
         if snap.rotation_required {
             let _ep = Box::pin(rt.rotate_epoch(RotationKind::PublishEpoch))
                 .await

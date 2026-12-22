@@ -140,6 +140,25 @@ impl DesktopAccountPairingState {
             self.settled.insert(lid, term);
         }
     }
+
+    fn commit_poll(&mut self, acct: &str, updated: ActiveRequest) -> Value {
+        if self.account_id.as_deref() != Some(acct) {
+            return Value::Null;
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|cur| cur.lookup_id == updated.lookup_id && cur.terminal.is_none())
+        {
+            if let Some(term) = updated.terminal {
+                self.settled.insert(updated.lookup_id.clone(), term);
+            }
+            let out = state_json(&updated);
+            self.active = Some(updated);
+            return out;
+        }
+        self.active.as_ref().map(state_json).unwrap_or(Value::Null)
+    }
 }
 
 fn err(kind: PortErrorKind, code: &str) -> PortError {
@@ -534,6 +553,7 @@ impl LoroE2eeRuntimeEngine {
         let cloud = self.require_cloud_rpc()?;
         let user_bytes = Self::account_user_id_bytes(&acct);
         let (mut rows, mut pending, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
+        let mut fetch_failed = false;
         for hint in candidates {
             let Ok(gid) = decode_hex_32(&hint.genesis, "genesisHash") else {
                 continue;
@@ -546,6 +566,7 @@ impl LoroE2eeRuntimeEngine {
             let Ok((_, view)) =
                 fetch_and_verify_ledger_from_cloud(self, &cloud, &hint.id, gid).await
             else {
+                fetch_failed = true;
                 continue;
             };
             let Some((&mid, _)) = view
@@ -561,7 +582,11 @@ impl LoroE2eeRuntimeEngine {
             pending.push(ws_entry);
         }
         if rows.is_empty() {
-            return Err(err_inv());
+            return Err(if fetch_failed {
+                err(PortErrorKind::Unavailable, "pairing-unavailable")
+            } else {
+                err_inv()
+            });
         }
 
         let expires_at = exp_opt.unwrap_or(now + PAIRING_REQUEST_MAX_LIFETIME_MS);
@@ -710,10 +735,10 @@ impl LoroE2eeRuntimeEngine {
                 };
                 active.terminal = Some(term);
                 active.secret = None;
-                let mut st = self.desktop_account_pairing.write();
-                st.settled.insert(active.lookup_id.clone(), term);
-                st.active = Some(active.clone());
-                return Ok(state_json(&active));
+                return Ok(self
+                    .desktop_account_pairing
+                    .write()
+                    .commit_poll(&acct, active));
             }
             let cloud = self.require_cloud_rpc()?;
             for dto in &claim.approvals {
@@ -785,14 +810,10 @@ impl LoroE2eeRuntimeEngine {
             active.terminal = Some("expired");
             active.secret = None;
         }
-        let mut st = self.desktop_account_pairing.write();
-        if st.account_id.as_deref() == Some(acct.as_str()) {
-            if let Some(term) = active.terminal {
-                st.settled.insert(active.lookup_id.clone(), term);
-            }
-            st.active = Some(active.clone());
-        }
-        Ok(state_json(&active))
+        Ok(self
+            .desktop_account_pairing
+            .write()
+            .commit_poll(&acct, active))
     }
 
     pub(super) async fn handle_desktop_cancel_account_pairing(

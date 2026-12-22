@@ -2210,6 +2210,14 @@ void test('e2eeRuntime routes account pairing and device management channels to 
     })
   })
 
+  const prevWindow = globalThis.window
+  globalThis.window = {
+    __LODY_PLATFORM__: {
+      machineName: 'Studio-Mac',
+      os: 'darwin',
+      osVersion: '15.4.1'
+    }
+  }
   try {
     const reqState = await router.invoke(
       'e2ee.requestAccountPairing',
@@ -2218,6 +2226,8 @@ void test('e2eeRuntime routes account pairing and device management channels to 
     )
     assert.equal(reqState.status, 'waiting')
     assert.equal(reqState.lookupId, '11'.repeat(16))
+    const reqCmd = seenCommands.find((c) => c.action === 'desktop_request_account_pairing')
+    assert.equal(reqCmd?.payload?.deviceName, 'Studio-Mac · macOS 15.4.1')
 
     const polled = await router.invoke('e2ee.accountPairingRequest', [sampleHint])
     assert.equal(polled.status, 'joined')
@@ -2294,6 +2304,11 @@ void test('e2eeRuntime routes account pairing and device management channels to 
     assert.equal(seenCommands[10].payload.signingPublicKey, sampleTransportKey)
     assert.equal(seenCommands[10].payload.confirmedRecoveryOnly, true)
   } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window
+    } else {
+      globalThis.window = prevWindow
+    }
     client.close('test_done')
   }
 })
