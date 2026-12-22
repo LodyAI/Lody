@@ -8297,7 +8297,7 @@
   "settings.beta.rustDaemon": "Rust daemon for new machines (experimental)",
   "settings.beta.rustDaemonHelper": "Install commands for new macOS and Linux machines use the experimental Rust daemon from the nightly channel. Windows commands are unchanged.",
   "settings.rustEngine.label": "Lody Rust Engine (experimental)",
-  "settings.rustEngine.helper": "Run this computer on the experimental Rust engine, including its local agent. Encrypted (E2EE) workspaces are not supported yet and cannot be opened while it is on. Workspaces and keys from the other mode do not carry over in either direction.",
+  "settings.rustEngine.helper": "Runs the local agent and encrypted (E2EE) workspace keys on the experimental Rust engine, while the session list, chat content, and Today still use the current implementation. Plaintext cloud workspaces carry over automatically; local-only workspaces do not. Only encrypted workspaces created in this mode open; adding devices, recovery, and member management are not available in it yet.",
   "settings.rustEngine.environment": "Set by the LODY_DESKTOP_APP_SERVER environment variable.",
   "settings.rustEngine.restartPending": "Restart Lody to apply this change.",
   "settings.rustEngine.restartNote": "Changes apply after Lody restarts.",

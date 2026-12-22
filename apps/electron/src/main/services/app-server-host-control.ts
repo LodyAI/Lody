@@ -50,6 +50,11 @@ export interface DaemonStopResult {
   message?: string
 }
 
+export interface DaemonConnectedWorkspace {
+  id: string
+  name: string
+}
+
 export interface DaemonStatusResult {
   running: boolean
   state: string
@@ -62,6 +67,7 @@ export interface DaemonStatusResult {
   pid?: number
   machineId?: string
   cloudSyncActive?: boolean
+  connectedWorkspaces?: DaemonConnectedWorkspace[]
 }
 
 export interface ServerShutdownParams {
@@ -168,6 +174,7 @@ export class AppServerHostControl {
         machineId?: string
         state?: string
         cloudSyncActive?: boolean
+        connectedWorkspaces?: DaemonConnectedWorkspace[]
       }>('agentSubsystem/enable', agentParams)
       if (!agent.enabled) throw new Error('app_server_agent_subsystem_disabled')
       return {
@@ -177,6 +184,9 @@ export class AppServerHostControl {
           : {}),
         ...(typeof agent.cloudSyncActive === 'boolean'
           ? { cloudSyncActive: agent.cloudSyncActive }
+          : {}),
+        ...(Array.isArray(agent.connectedWorkspaces)
+          ? { connectedWorkspaces: agent.connectedWorkspaces }
           : {})
       }
     },
@@ -197,6 +207,7 @@ export class AppServerHostControl {
         state?: string
         machineId?: string
         cloudSyncActive?: boolean
+        connectedWorkspaces?: DaemonConnectedWorkspace[]
       }>('agentSubsystem/status', {})
       const agentRunning = agent.enabled === true
       return {
@@ -211,7 +222,10 @@ export class AppServerHostControl {
         ...(typeof agent.machineId === 'string' && agent.machineId.length > 0
           ? { machineId: agent.machineId }
           : {}),
-        cloudSyncActive: agent.cloudSyncActive === true
+        cloudSyncActive: agent.cloudSyncActive === true,
+        ...(Array.isArray(agent.connectedWorkspaces)
+          ? { connectedWorkspaces: agent.connectedWorkspaces }
+          : {})
       }
     },
     setEnabled: (

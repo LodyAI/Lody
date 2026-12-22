@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "connected")]
+use lody_client::{ClientCommand, ClientReply, ClientStartConfig};
 use lody_ports::{SequentialIdGenerator, VirtualClock};
 use std::sync::atomic::AtomicUsize;
 

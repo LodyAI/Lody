@@ -2557,6 +2557,7 @@ dependencies = [
  "fd-lock",
  "flock-rs",
  "hex",
+ "lody",
  "lody-agent",
  "lody-app",
  "lody-app-protocol",

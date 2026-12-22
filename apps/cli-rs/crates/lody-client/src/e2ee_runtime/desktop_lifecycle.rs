@@ -43,6 +43,32 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
 
 const DESKTOP_CREATIONS_FILE: &str = "e2ee_desktop_creations.json";
+
+/// No-op keyring/wiper used when Desktop personal E2EE custody shares a process with an
+/// embedded machine daemon that owns `LoroEngineHub`'s namespace keyrings exclusively.
+pub(super) struct DetachedKeyringSync;
+
+#[async_trait::async_trait]
+impl loro_e2ee::KeyringSync for DetachedKeyringSync {
+    async fn apply(
+        &self,
+        _namespace: &str,
+        _state: &loro_e2ee::NamespaceKeyringState,
+    ) -> Result<(), loro_e2ee::KeyringError> {
+        Ok(())
+    }
+
+    async fn clear(&self, _namespace: &str) -> Result<(), loro_e2ee::KeyringError> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl loro_e2ee::NamespaceWiper for DetachedKeyringSync {
+    async fn drop_namespace(&self, _namespace: &str) -> Result<(), loro_e2ee::RuntimeError> {
+        Ok(())
+    }
+}
 const DESKTOP_RECORDS_DIR: &str = "e2ee_ledger_records";
 const MAX_HISTORY_PAGE_RECORDS: usize = 512;
 const MAX_RECORD_HEX_CHARS: usize = 16_384;
@@ -245,7 +271,7 @@ pub(super) fn wipe_reason_code(reason: WipeReason) -> &'static str {
     }
 }
 
-fn map_desktop_runtime_err(err: &RuntimeError) -> PortError {
+pub(super) fn map_desktop_runtime_err(err: &RuntimeError) -> PortError {
     match err {
         RuntimeError::PendingWipe { reason } => {
             PortError::new(PortErrorKind::Forbidden, wipe_reason_code(*reason))
@@ -265,6 +291,20 @@ fn is_transient_unwrap_err(err: &PortError) -> bool {
 }
 
 impl LoroE2eeRuntimeEngine {
+    pub(super) async fn resolve_desktop_runtime_for_command(
+        &self,
+        workspace_id: &WorkspaceId,
+        group_id: Option<GroupId>,
+    ) -> PortResult<Arc<E2eeRuntime>> {
+        super::lifecycle::resolve_runtime_for_command_with_keyring(
+            self,
+            workspace_id,
+            group_id,
+            true,
+        )
+        .await
+    }
+
     pub(super) fn desktop_creation_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
         let mut map = self.desktop_creation_locks.write();
         Arc::clone(
@@ -606,7 +646,7 @@ impl LoroE2eeRuntimeEngine {
         };
 
         let rt = self
-            .resolve_runtime_for_command(workspace_id, Some(gid))
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
         let snap = rt
             .status_snapshot()
@@ -835,7 +875,7 @@ impl LoroE2eeRuntimeEngine {
             Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
             Arc::clone(&self.store),
             Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
-            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+            self.active_keyring_sync(),
         );
         let rt_temp = Arc::new(E2eeRuntime::new(setup_cfg));
         let user_bytes = Self::account_user_id_bytes(&account_id);
@@ -1068,7 +1108,7 @@ impl LoroE2eeRuntimeEngine {
                 Arc::new(SimControlCloud::default()) as Arc<dyn E2eeBackend>,
                 Arc::clone(&self.store),
                 Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
-                Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+                self.active_keyring_sync(),
             );
             let rt_temp = E2eeRuntime::for_group(temp_cfg, gid);
             Box::pin(rt_temp.unlock())
@@ -1116,7 +1156,7 @@ impl LoroE2eeRuntimeEngine {
 
         // Step 5: Idempotent unlock & finalize progress marker.
         let real_rt = self
-            .resolve_runtime_for_command(&real_ws, Some(gid))
+            .resolve_desktop_runtime_for_command(&real_ws, Some(gid))
             .await?;
         if real_rt.is_locked().await || !self.is_workspace_unlocked(&real_ws) {
             Box::pin(real_rt.unlock()).await.map_err(|e| {
@@ -1239,7 +1279,7 @@ impl LoroE2eeRuntimeEngine {
         }
 
         let rt = self
-            .resolve_runtime_for_command(workspace_id, Some(gid))
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
         if rt.is_locked().await || !self.is_workspace_unlocked(workspace_id) {
             Box::pin(rt.unlock()).await.map_err(|e| {
@@ -1371,7 +1411,7 @@ impl LoroE2eeRuntimeEngine {
         {
             let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
             let rt = self
-                .resolve_runtime_for_command(workspace_id, Some(gid))
+                .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
                 .await?;
             match rt.sync_ledger().await {
                 Ok(_) => {
@@ -1769,7 +1809,7 @@ impl LoroE2eeRuntimeEngine {
         self.persist_workspace_records(workspace_id, known_records, Some(position_str))?;
 
         let rt = self
-            .resolve_runtime_for_command(workspace_id, Some(gid))
+            .resolve_desktop_runtime_for_command(workspace_id, Some(gid))
             .await?;
         drop(rt.unlock().await);
         self.build_desktop_runtime_status(workspace_id, None, None, None)
@@ -1812,8 +1852,97 @@ impl LoroE2eeRuntimeEngine {
             "recordPositions": record_positions,
         }))
     }
+
+    pub(super) async fn handle_desktop_e2ee_action(
+        &self,
+        workspace_id: &WorkspaceId,
+        action: &str,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        match action {
+            "desktop_prepare_creation" => self.handle_desktop_prepare_creation(payload).await,
+            "desktop_record_created" => {
+                self.handle_desktop_record_created(workspace_id, payload)
+                    .await
+            }
+            "desktop_open" => self.handle_desktop_open(workspace_id, payload).await,
+            "desktop_close" => self.handle_desktop_close(workspace_id, payload).await,
+            "desktop_status" => self.handle_desktop_status(workspace_id, payload).await,
+            "desktop_refresh" => self.handle_desktop_refresh(workspace_id, payload).await,
+            "desktop_read_identity" => {
+                self.handle_desktop_read_identity(workspace_id, payload)
+                    .await
+            }
+            "desktop_upgrade_halt" => self.handle_desktop_upgrade_halt(workspace_id).await,
+            "desktop_ingest_ledger_records" => {
+                self.handle_desktop_ingest_ledger_records(workspace_id, payload)
+                    .await
+            }
+            "desktop_ledger_view" => self.handle_desktop_ledger_view(workspace_id).await,
+            "desktop_reset_identity" => {
+                self.handle_desktop_reset_identity(workspace_id, payload)
+                    .await
+            }
+            "desktop_content_streams_token" => {
+                self.handle_desktop_content_streams_token(workspace_id, payload)
+                    .await
+            }
+            "desktop_seal" => self.handle_desktop_seal(workspace_id, payload).await,
+            "desktop_open_content" => {
+                self.handle_desktop_open_content(workspace_id, payload)
+                    .await
+            }
+            "desktop_prepare_dispatch" => {
+                self.handle_desktop_prepare_dispatch(workspace_id, payload)
+                    .await
+            }
+            "desktop_accept_dispatch_response" => {
+                self.handle_desktop_accept_dispatch_response(workspace_id, payload)
+                    .await
+            }
+            "desktop_prepare_feature_rpc" => {
+                self.handle_desktop_prepare_feature_rpc(workspace_id, payload)
+                    .await
+            }
+            "desktop_accept_feature_rpc_response" => {
+                self.handle_desktop_accept_feature_rpc_response(workspace_id, payload)
+                    .await
+            }
+            "desktop_sign_permission_response" => {
+                self.handle_desktop_sign_permission_response(workspace_id, payload)
+                    .await
+            }
+            "desktop_sign_schedule_declaration" => {
+                self.handle_desktop_sign_schedule_declaration(workspace_id, payload)
+                    .await
+            }
+            "desktop_sign_fork_claim_resolution" => {
+                self.handle_desktop_sign_fork_claim_resolution(workspace_id, payload)
+                    .await
+            }
+            "desktop_prepare_local_agent" => {
+                self.handle_desktop_prepare_local_agent(workspace_id).await
+            }
+            "desktop_admit_local_agent" => {
+                self.handle_desktop_admit_local_agent(workspace_id, payload)
+                    .await
+            }
+            "desktop_reset_local_agent" => {
+                self.handle_desktop_reset_local_agent(workspace_id, payload)
+                    .await
+            }
+            other => Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("unsupported e2ee action '{other}'"),
+            )),
+        }
+    }
 }
 
 pub(super) fn desktop_readers_map() -> BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>> {
     BTreeMap::new()
 }
+
+#[cfg(test)]
+#[path = "desktop_content_rpc_tests.rs"]
+mod desktop_content_rpc_tests;

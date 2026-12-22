@@ -52,7 +52,7 @@ export function RustEngineSettingRow() {
       : t('settings.rustEngine.restartNote', 'Changes apply after Lody restarts.');
   const helper = `${t(
     'settings.rustEngine.helper',
-    'Run this computer on the experimental Rust engine, including its local agent. Encrypted (E2EE) workspaces are not supported yet and cannot be opened while it is on. Workspaces and keys from the other mode do not carry over in either direction.'
+    'Runs the local agent and encrypted (E2EE) workspace keys on the experimental Rust engine, while the session list, chat content, and Today still use the current implementation. Plaintext cloud workspaces carry over automatically; local-only workspaces do not. Only encrypted workspaces created in this mode open; adding devices, recovery, and member management are not available in it yet.'
   )} ${status}`;
 
   return (

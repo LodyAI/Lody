@@ -287,6 +287,8 @@ export class AppServerRuntime {
   private agentSubsystemPhase: ElectronCliState['phase'] = 'stopped'
   private agentSubsystemMachineId: string | null = null
   private agentSubsystemCloudSyncActive = false
+  private agentSubsystemConnectedWorkspaces: Array<{ id: string; name: string }> | undefined =
+    undefined
   private agentSubsystemMessage: string | undefined = undefined
   private agentSubsystemUpdatedAtMs = Date.now()
   private agentControlQueue: Promise<void> = Promise.resolve()
@@ -578,6 +580,7 @@ export class AppServerRuntime {
       this.daemonPid = null
       this.agentSubsystemMachineId = null
       this.agentSubsystemCloudSyncActive = false
+      this.agentSubsystemConnectedWorkspaces = undefined
       this.agentSubsystemPhase = 'stopped'
       this.agentSubsystemMessage = undefined
       this.agentSubsystemUpdatedAtMs = Date.now()
@@ -602,6 +605,7 @@ export class AppServerRuntime {
   private markAgentSubsystemOffline(reason: string): void {
     this.agentSubsystemPhase = 'offline'
     this.agentSubsystemCloudSyncActive = false
+    this.agentSubsystemConnectedWorkspaces = undefined
     this.agentSubsystemMachineId = null
     this.daemonPid = null
     this.agentSubsystemMessage = reason
@@ -963,6 +967,9 @@ export class AppServerRuntime {
       this.workspaceEpoch += 1
     }
     this.manager?.updateAccessFence(this.accountEpoch, this.workspaceEpoch, reason)
+    if (reason !== 'account_signed_out') {
+      void this.manager?.reissueActiveWindowPorts?.(() => this.resolveWindowScope())
+    }
   }
 
   getAgentSubsystemCliState(options: {
@@ -1009,6 +1016,18 @@ export class AppServerRuntime {
         startupStage: 'ready',
         connectivity,
         ...(this.agentSubsystemMachineId ? { machineId: this.agentSubsystemMachineId } : {}),
+        ...(this.agentSubsystemConnectedWorkspaces
+          ? {
+              connectedWorkspaces: this.agentSubsystemConnectedWorkspaces.map((ws) => ({
+                id: ws.id,
+                name: ws.name,
+                slug: null,
+                role: 'member',
+                backendConnection:
+                  connectivity === 'online' ? ('connected' as const) : ('disconnected' as const)
+              }))
+            }
+          : {}),
         pid,
         updatedAtMs: this.agentSubsystemUpdatedAtMs,
         issues: [],
@@ -1062,15 +1081,21 @@ export class AppServerRuntime {
           typeof status.cloudSyncActive === 'boolean'
             ? status.cloudSyncActive
             : this.agentSubsystemCloudSyncActive
+        const nextConnectedWorkspaces = Array.isArray(status.connectedWorkspaces)
+          ? status.connectedWorkspaces
+          : this.agentSubsystemConnectedWorkspaces
         const changed =
           this.agentSubsystemPhase !== 'running' ||
           this.agentSubsystemCloudSyncActive !== nextCloudActive ||
           this.daemonPid !== nextPid ||
           this.agentSubsystemMachineId !== nextMachineId ||
+          JSON.stringify(this.agentSubsystemConnectedWorkspaces) !==
+            JSON.stringify(nextConnectedWorkspaces) ||
           this.agentSubsystemMessage !== undefined
         this.daemonPid = nextPid
         this.agentSubsystemMachineId = nextMachineId
         this.agentSubsystemCloudSyncActive = nextCloudActive
+        this.agentSubsystemConnectedWorkspaces = nextConnectedWorkspaces
         this.agentSubsystemPhase = 'running'
         this.agentSubsystemMessage = undefined
         if (changed) {
@@ -1081,6 +1106,7 @@ export class AppServerRuntime {
         this.daemonPid = null
         this.agentSubsystemMachineId = null
         this.agentSubsystemCloudSyncActive = false
+        this.agentSubsystemConnectedWorkspaces = undefined
         this.agentSubsystemPhase = 'stopped'
         this.agentSubsystemMessage = undefined
         this.agentSubsystemUpdatedAtMs = Date.now()
@@ -1176,11 +1202,15 @@ export class AppServerRuntime {
             typeof result.cloudSyncActive === 'boolean'
               ? result.cloudSyncActive
               : this.checkLocalPlatform()
+          this.agentSubsystemConnectedWorkspaces = Array.isArray(result.connectedWorkspaces)
+            ? result.connectedWorkspaces
+            : this.agentSubsystemConnectedWorkspaces
           this.agentSubsystemPhase = 'running'
         } else {
           this.daemonPid = null
           this.agentSubsystemMachineId = null
           this.agentSubsystemCloudSyncActive = false
+          this.agentSubsystemConnectedWorkspaces = undefined
           this.agentSubsystemPhase = 'stopped'
         }
         this.agentSubsystemUpdatedAtMs = Date.now()
@@ -1191,6 +1221,7 @@ export class AppServerRuntime {
       if (owner === this.hostControl) {
         this.agentSubsystemPhase = enabled ? 'offline' : 'stopped'
         this.agentSubsystemCloudSyncActive = false
+        this.agentSubsystemConnectedWorkspaces = undefined
         this.agentSubsystemMessage = error instanceof Error ? error.message : String(error)
         this.agentSubsystemUpdatedAtMs = Date.now()
         this.onAgentSubsystemStateChanged?.()

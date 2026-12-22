@@ -2670,6 +2670,10 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
             .collect()
     }
 
+    fn workspace_device_id(&self, workspace_id: &str) -> Option<[u8; 32]> {
+        Self::workspace_device_id(self, workspace_id)
+    }
+
     fn is_e2ee_workspace_removed(&self, workspace_id: &str) -> bool {
         self.workspaces
             .read()
