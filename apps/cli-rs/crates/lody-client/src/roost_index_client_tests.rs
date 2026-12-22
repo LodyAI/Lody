@@ -467,18 +467,18 @@ async fn out_of_order_supersession_duplicate_events_and_cursor_reset_preserve_su
     upsert_unconfirmed_upload(&roost, &supp_rec)
         .await
         .expect("upsert supp");
-    mark_burned_primary(
-        &roost,
-        &BurnedPrimaryRecord {
-            logical_turn_id: "burned-biz".to_string(),
-            physical_turn_id: hex_tid(88),
-            sealed_hash: "e".repeat(64),
-            burned_at_ms: 1_000,
-            supersession_sealed: false,
-        },
-    )
-    .await
-    .expect("mark burned");
+    // Existing stores omit the default supersession flag. A later seal must
+    // update these exact bytes without accepting a different physical turn.
+    state.lock().index_tables.insert(
+        (MC_IDX_SUPP_TABLE.to_string(), burn_key("burned-biz")),
+        serde_json::to_vec(&json!({
+            "logical_turn_id": "burned-biz",
+            "physical_turn_id": hex_tid(88),
+            "sealed_hash": "e".repeat(64),
+            "burned_at_ms": 1_000,
+        }))
+        .unwrap(),
+    );
 
     // Index supersession first -> persists tombstone `superseded: true` in `lody_mc_turn_v1`.
     ensure_client_roost_index_caught_up(&roost, true)

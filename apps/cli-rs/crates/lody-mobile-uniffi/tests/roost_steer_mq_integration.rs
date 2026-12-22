@@ -1,6 +1,16 @@
 //! Real-`RepoEngine` + deterministic `SimStreamsCloud` integration tests for PR-3B-3
 //! (`REQ-WRITE-04`, `REQ-WRITE-05`, `REQ-WRITE-07`, `REQ-WRITE-10`, `INV-6`).
 //!
+//! Covers:
+//! 1. Roost `controlTurn(steer, interrupt=true)`: paused item move/prep, double-pause
+//!    `queue-resend:queue-resend:*`, strictly monotonic `:meta.messageQueueUpdatedAt`,
+//!    `[doc]`/`[:meta]` upload gates blocking `session/cancel`, zero Roost primary writes,
+//!    and burned-primary retirement via sealed `supersession` + UUID v4 rotation.
+//! 2. Roost `controlTurn(steer, interrupt=false)` Step A/B/C/D ownership transfer:
+//!    Step A 403/503 (0 Roost writes, `mq` preserved), Step B 503 (immediate `mq` delete,
+//!    0 RPCs), Step C `mq` removal before Step D `session/steer` (strictly NO `e2eeIntent`),
+//!    zero client Roost `state:` patches on all branches, foreign-owner duplicate rejection,
+//!    and same-owner paused Step B->C crash retry idempotency.
 //! 4. Roost `manageMessageQueue` all 6 actions (`lock`, `unlock`, `reorder`, `remove`, `save`,
 //!    `send`) with REAL `LoroE2eeRuntimeEngine` (`SqliteE2eeStore` + `SimControlCloud`, zero mock
 //!    signers): role lookup from `{ws}:wf:workspace`, attachment retention (`original:{i}` &
@@ -29,8 +39,8 @@ use lody_core::{
     ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
 use lody_mobile_projection::{
-    ManageMessageQueueResult, ManageMessageQueueResultState, RawRoostTurn, RoostProjectionOptions,
-    reconstruct_roost_entries_with_options,
+    ControlTurnResult, ManageMessageQueueResult, ManageMessageQueueResultState, RawRoostTurn,
+    RoostProjectionOptions, reconstruct_roost_entries_with_options,
 };
 use lody_ports::{
     ClockPort, MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortResult,
@@ -43,7 +53,8 @@ use loro_repo_client::loro_repo_types::{
     RoostBatchWrite, RoostParentRef, RoostQuery, WirePatch, WirePatternSeg, WireValue,
 };
 use loro_repo_client::{
-    ClientOptions, DocHandle, Namespace, ReadMode, RepoClient, RoostHandle, RoostWriteBatchOpts,
+    ClientOptions, DocHandle, Namespace, NamespaceConfig, ReadMode, RepoClient, RoostHandle,
+    RoostWriteBatchOpts,
 };
 use loro_repo_engine::{
     LodyKeyringProtector, RepoEngine, SimFault, SimOp, SimStreamsCloud, StreamsBackend,
@@ -225,6 +236,10 @@ impl ScriptedRpcPort {
         }
     }
 
+    fn set_steer_reply(&self, reply: PortResult<Value>) {
+        *self.steer_reply.lock().expect("lock") = reply;
+    }
+
     fn take_calls(&self) -> Vec<RecordedRpc> {
         std::mem::take(&mut *self.calls.lock().expect("lock"))
     }
@@ -252,7 +267,7 @@ impl RemoteMachineRpcPort for ScriptedRpcPort {
             }
             "session/cancel" => {
                 let ok = *self.cancel_success.lock().expect("lock");
-                json!({ "success": ok, "sessionId": params["sessionId"] })
+                json!({ "type":"session/cancel_response", "success": ok, "sessionId": params["sessionId"] })
             }
             "session/steer" => self.steer_reply.lock().expect("lock").clone()?,
             _ => json!({ "ok": true }),
@@ -332,6 +347,69 @@ impl ClientHostBridge for TestHostBridge {
     }
     fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
         Some(self.kek.as_ref())
+    }
+}
+
+/// Plaintext-only test E2EE adapter (`REQ-GATE-03` Rule 1: ZERO mock signers!).
+struct PlaintextE2eeEngine {
+    modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    writer_seed: [u8; 32],
+}
+
+impl PlaintextE2eeEngine {
+    fn new(seed: [u8; 32]) -> Self {
+        Self {
+            modes: Mutex::new(BTreeMap::new()),
+            writer_seed: seed,
+        }
+    }
+
+    fn set_plaintext(&self, ws: &WorkspaceId) {
+        self.modes
+            .lock()
+            .expect("lock")
+            .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+    }
+}
+
+#[async_trait]
+impl ClientE2eeEngine for PlaintextE2eeEngine {
+    fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
+        self.modes
+            .lock()
+            .expect("lock")
+            .get(workspace_id)
+            .cloned()
+            .unwrap_or(WorkspaceSecurityMode::Unknown)
+    }
+    fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+        self.modes.lock().expect("lock").get(workspace_id).cloned()
+    }
+    fn verify_and_pin_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceSecurityMode,
+    ) -> PortResult<()> {
+        self.modes
+            .lock()
+            .expect("lock")
+            .insert(workspace_id.clone(), mode.clone());
+        Ok(())
+    }
+    async fn state_v2(&self, _ws: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+        Ok(None)
+    }
+    async fn open_inbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+    async fn seal_outbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+    async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
+        if method == "lodyInternal/roostWriterSeed" {
+            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        }
+        Err(PortError::capability_unavailable(method))
     }
 }
 
@@ -473,6 +551,50 @@ fn test_profile(streams_url: Option<String>) -> ServerProfile {
         },
         network: BackendNetworkPolicy::default(),
     }
+}
+
+async fn start_sim_runtime(
+    dir: &std::path::Path,
+    cloud: Arc<SimStreamsCloud>,
+    seed: [u8; 32],
+    user_id: &str,
+    rpc: Arc<ScriptedRpcPort>,
+) -> (
+    Arc<RepoEngine>,
+    Arc<RepoClient>,
+    Arc<LodyClientRuntime>,
+    Arc<PlaintextE2eeEngine>,
+) {
+    let engine =
+        RepoEngine::open_dir_with_streams_backend(dir, None, cloud as Arc<dyn StreamsBackend>)
+            .expect("open RepoEngine with SimStreamsCloud");
+    let client = engine.connect_in_process(ClientOptions::default());
+    let e2ee = Arc::new(PlaintextE2eeEngine::new(seed));
+    let profile = test_profile(Some("https://sim-streams.invalid".to_string()));
+    let bridge = Arc::new(TestHostBridge {
+        rpc,
+        kek: Arc::new(MemKekPort::default()),
+    });
+    let runtime = Arc::new(LodyClientRuntime::new(
+        client.clone(),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+            user_id: user_id.to_string(),
+        }),
+        bridge,
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+    (engine, client, runtime, e2ee)
 }
 
 async fn attach_workspace(runtime: &LodyClientRuntime, ws: &WorkspaceId) {
@@ -716,6 +838,18 @@ async fn sync_rooms_ok(ns: &Namespace, rooms: Vec<RoomKey>) {
         .expect("sync rooms");
 }
 
+async fn control_turn_res(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    payload: Value,
+) -> ControlTurnResult {
+    let raw = runtime
+        .runtime_call(Some(ws), "controlTurn", payload)
+        .await
+        .expect("controlTurn call");
+    serde_json::from_value(raw).expect("decode ControlTurnResult")
+}
+
 async fn mq_res(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
@@ -726,6 +860,630 @@ async fn mq_res(
         .await
         .expect("manageMessageQueue call");
     serde_json::from_value(raw).expect("decode ManageMessageQueueResult")
+}
+
+// ============================================================================
+// 1. Roost `controlTurn(steer, interrupt=true)`: prep, double-pause, monotonic
+//    `:meta.messageQueueUpdatedAt`, upload gates, and burned-primary retirement
+// ============================================================================
+
+#[tokio::test]
+async fn roost_steer_interrupt_prep_burn_retirement_and_upload_gates() {
+    let dir = make_temp_dir("interrupt-gates");
+    let cloud = SimStreamsCloud::new();
+    let rpc = Arc::new(ScriptedRpcPort::new());
+    let (_eng, client, rt, e2ee) = start_sim_runtime(
+        &dir,
+        Arc::clone(&cloud),
+        [0x21u8; 32],
+        "u-owner",
+        rpc.clone(),
+    )
+    .await;
+
+    let ws = WorkspaceId("ws-int-gates".to_string());
+    let sid = SessionId("22222222-2222-4222-8222-222222222201".to_string());
+    e2ee.set_plaintext(&ws);
+    attach_workspace(&rt, &ws).await;
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    seed_machine(&ns, &ws, "m-1", json!({ "sessionHistory": 5 }), "cfg-1").await;
+    seed_session_meta(&ns, &sid, "m-1", "roost").await;
+
+    let roost = ns.roost(session_roost_id(&ws, &sid));
+    let _asst = seal_roost_turn(
+        &roost,
+        [0x99u8; 32],
+        "message",
+        "asst-active",
+        "primary",
+        json!({
+            "id": "asst-active",
+            "role": "assistant",
+            "userTurnId": "u-0",
+            "finished": false,
+            "items": [],
+        }),
+        Vec::new(),
+    )
+    .await;
+
+    let doc = session_doc(&ns, &sid);
+    patch_doc(
+        &doc,
+        vec![
+            json!({ "op": "set", "path": ["meta"], "value": { "sessionId": sid.0, "queuePaused": true } }),
+            json!({
+                "op": "set",
+                "path": ["mq"],
+                "value": [
+                    {
+                        "userTurnId": "q-head",
+                        "operationId": "queue:q-head",
+                        "userId": "u-owner",
+                        "task": "first",
+                        "acpSessionConfig": { "prompt": "first", "cliType": "builtin", "agentType": "claude-code" }
+                    },
+                    {
+                        "userTurnId": "q-paused",
+                        "operationId": "queue:q-paused",
+                        "userId": "u-other",
+                        "paused": true,
+                        "task": "paused draft",
+                        "derivedFrom": { "source": "automation" },
+                        "acpSessionConfig": { "prompt": "paused draft", "_lodySteerMode": "native" }
+                    }
+                ]
+            }),
+        ],
+    )
+    .await;
+    sync_rooms_ok(
+        &ns,
+        vec![
+            RoomKey::meta(),
+            RoomKey::doc(session_doc_id(&sid)),
+            RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &sid)),
+        ],
+    )
+    .await;
+
+    let doc_filter = format!("%3As%3A{}", sid.0);
+    let roost_filter = format!("%3Ash%3A{}", sid.0);
+
+    // 1a. `[doc]` 503 upload failure blocks `session/cancel` RPC.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &doc_filter, Some(SimFault::Retryable))
+        .await;
+    let res_doc_503 = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "interrupt": true,
+            "turnId": "asst-active",
+            "messageId": "q-paused",
+        }),
+    )
+    .await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &doc_filter, None)
+        .await;
+    assert!(
+        matches!(res_doc_503, ControlTurnResult::NotApplied { .. }),
+        "doc 503 must block cancel and return NotApplied, got {res_doc_503:?}"
+    );
+    assert!(
+        rpc.take_calls().is_empty(),
+        "doc 503 must NOT invoke session/cancel"
+    );
+
+    // Sync doc so `q-paused` (now `queue-resend:q-paused` at mq[0]) is clean on remote.
+    sync_rooms_ok(&ns, vec![RoomKey::doc(session_doc_id(&sid))]).await;
+    let root_mid = read_doc_root(&doc).await;
+    assert_eq!(
+        root_mid["mq"][0]["userTurnId"],
+        json!("queue-resend:q-paused")
+    );
+    assert_eq!(root_mid["mq"][0]["paused"], json!(false));
+    assert!(root_mid["mq"][0].get("derivedFrom").is_none());
+    assert!(
+        root_mid["mq"][0]["acpSessionConfig"]
+            .get("_lodySteerMode")
+            .is_none()
+    );
+    assert_eq!(root_mid["meta"]["queuePaused"], json!(false));
+
+    // 1b. `[:meta]` 503 upload failure also blocks `session/cancel`.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    let res_meta_503 = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "interrupt": true,
+            "turnId": "asst-active",
+            "messageId": "queue-resend:q-paused",
+        }),
+    )
+    .await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", None)
+        .await;
+    assert!(
+        matches!(res_meta_503, ControlTurnResult::NotApplied { .. }),
+        "meta 503 must block cancel, got {res_meta_503:?}"
+    );
+    assert!(
+        rpc.take_calls().is_empty(),
+        "meta 503 must NOT invoke session/cancel"
+    );
+
+    // 1c. Healthy double-pause unconditionally yields `queue-resend:queue-resend:q-paused` and
+    // strictly monotonically bumps `:meta.messageQueueUpdatedAt` under a stationary VirtualClock,
+    // without touching `latestUserMsgId` or `lastCanceledTurn` and with ZERO Roost primary writes.
+    sync_rooms_ok(&ns, vec![RoomKey::meta()]).await;
+    let prev_mq_updated = load_session_meta_fields(&ns, &sid)
+        .await
+        .expect("meta")
+        .get("messageQueueUpdatedAt")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    patch_doc(
+        &doc,
+        vec![json!({ "op": "set", "path": ["mq", 0, "paused"], "value": true })],
+    )
+    .await;
+    sync_rooms_ok(&ns, vec![RoomKey::doc(session_doc_id(&sid))]).await;
+
+    let res_ok = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "interrupt": true,
+            "turnId": "asst-active",
+            "messageId": "queue-resend:q-paused",
+        }),
+    )
+    .await;
+    assert_eq!(res_ok, ControlTurnResult::Applied);
+    let root_after = read_doc_root(&doc).await;
+    assert_eq!(
+        root_after["mq"][0]["userTurnId"],
+        json!("queue-resend:queue-resend:q-paused")
+    );
+    let meta_after = load_session_meta_fields(&ns, &sid).await.expect("meta");
+    let next_mq_updated = meta_after
+        .get("messageQueueUpdatedAt")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    assert!(
+        next_mq_updated > prev_mq_updated,
+        "messageQueueUpdatedAt must advance strictly monotonically: {next_mq_updated} > {prev_mq_updated}"
+    );
+    assert!(!meta_after.contains_key("latestUserMsgId"));
+    assert!(!meta_after.contains_key("lastCanceledTurn"));
+    let calls = rpc.take_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, "session/cancel");
+    assert_eq!(calls[0].params["pauseInbox"], json!(false));
+    assert_eq!(
+        read_all_roost_turns(&roost).await.len(),
+        1,
+        "interrupt=true must NEVER write a Roost primary turn"
+    );
+
+    // 1d. Burned primary on mq[0] (via Roost-only 403 steer) is retired via sealed `supersession`
+    // + UUID v4 rotation when later invoking `interrupt=true`.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, Some(SimFault::Forbidden))
+        .await;
+    let res_burn = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "interrupt": false,
+            "turnId": "asst-active",
+            "messageId": "queue-resend:queue-resend:q-paused",
+        }),
+    )
+    .await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, None)
+        .await;
+    assert!(matches!(res_burn, ControlTurnResult::NotApplied { .. }));
+    assert_eq!(
+        read_supp_table_records(&roost, b"burn:", b"burn;")
+            .await
+            .len(),
+        1,
+        "Roost-only 403 must persist burn record"
+    );
+
+    let res_retire_int = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "interrupt": true,
+            "turnId": "asst-active",
+            "messageId": "queue-resend:queue-resend:q-paused",
+        }),
+    )
+    .await;
+    assert_eq!(res_retire_int, ControlTurnResult::Applied);
+    let rotated_id = read_doc_root(&doc).await["mq"][0]["userTurnId"]
+        .as_str()
+        .expect("rotated uuid")
+        .to_string();
+    assert_ne!(rotated_id, "queue-resend:queue-resend:q-paused");
+    assert!(
+        read_supp_table_records(&roost, b"burn:", b"burn;")
+            .await
+            .is_empty(),
+        "burn record must be cleared after supersession retirement"
+    );
+    let all_turns = read_all_roost_turns(&roost).await;
+    assert!(
+        all_turns
+            .iter()
+            .any(|t| t.content["lodyHistory"]["kind"] == json!("supersession")),
+        "interrupt=true on burned primary must seal a supersession turn"
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+// ============================================================================
+// 2. Roost `controlTurn(steer, interrupt=false)` Step A/B/C/D ownership,
+//    zero client `state:` patches, foreign duplicate guard, paused crash retry
+// ============================================================================
+
+#[tokio::test]
+async fn roost_steer_step_a_b_c_d_ownership_and_zero_client_state_patches() {
+    let dir = make_temp_dir("steer-abcd");
+    let cloud = SimStreamsCloud::new();
+    let rpc = Arc::new(ScriptedRpcPort::new());
+    let (_eng, client, rt, e2ee) = start_sim_runtime(
+        &dir,
+        Arc::clone(&cloud),
+        [0x31u8; 32],
+        "u-owner",
+        rpc.clone(),
+    )
+    .await;
+
+    let ws = WorkspaceId("ws-steer-abcd".to_string());
+    let sid = SessionId("33333333-3333-4333-8333-333333333301".to_string());
+    e2ee.set_plaintext(&ws);
+    attach_workspace(&rt, &ws).await;
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    seed_machine(&ns, &ws, "m-1", json!({ "sessionHistory": 5 }), "cfg-1").await;
+    seed_session_meta(&ns, &sid, "m-1", "roost").await;
+
+    let roost = ns.roost(session_roost_id(&ws, &sid));
+    let _asst = seal_roost_turn(
+        &roost,
+        [0x99u8; 32],
+        "message",
+        "asst-live",
+        "primary",
+        json!({
+            "id": "asst-live",
+            "role": "assistant",
+            "userTurnId": "u-0",
+            "finished": false,
+            "items": [],
+        }),
+        Vec::new(),
+    )
+    .await;
+    // Foreign-owner turn already in Roost to verify split-brain rejection.
+    let _foreign = seal_roost_turn(
+        &roost,
+        [0x88u8; 32],
+        "message",
+        "q-foreign-dup",
+        "primary",
+        json!({
+            "id": "q-foreign-dup",
+            "role": "user",
+            "status": "pending",
+            "items": [{ "type": "text", "text": "from peer" }],
+        }),
+        Vec::new(),
+    )
+    .await;
+    // Same-owner paused turn ALREADY sealed in Roost (`queue-resend:q-paused-retry`) while still
+    // in `mq`, simulating a Step B -> Step C crash on a paused item!
+    let _same_owner_paused = seal_roost_turn(
+        &roost,
+        [0x31u8; 32],
+        "message",
+        "queue-resend:q-paused-retry",
+        "primary",
+        json!({
+            "id": "queue-resend:q-paused-retry",
+            "role": "user",
+            "status": "pending_apply",
+            "items": [{ "type": "text", "text": "paused crash retry" }],
+        }),
+        Vec::new(),
+    )
+    .await;
+
+    let doc = session_doc(&ns, &sid);
+    patch_doc(
+        &doc,
+        vec![json!({
+            "op": "set",
+            "path": ["mq"],
+            "value": [
+                { "userTurnId": "q-step-a", "userId": "u-owner", "task": "step a", "acpSessionConfig": { "prompt": "step a" } },
+                { "userTurnId": "q-step-b-503", "userId": "u-owner", "task": "step b 503", "acpSessionConfig": { "prompt": "step b 503" } },
+                { "userTurnId": "q-recovery", "userId": "u-owner", "task": "recovery", "acpSessionConfig": { "prompt": "recovery" } },
+                { "userTurnId": "q-applied", "userId": "u-owner", "task": "applied", "acpSessionConfig": { "prompt": "applied" } },
+                { "userTurnId": "q-foreign-dup", "userId": "u-owner", "task": "dup", "acpSessionConfig": { "prompt": "dup" } },
+                { "userTurnId": "q-paused-retry", "paused": true, "userId": "u-owner", "task": "paused crash retry", "acpSessionConfig": { "prompt": "paused crash retry" } }
+            ]
+        })],
+    )
+    .await;
+    sync_rooms_ok(
+        &ns,
+        vec![
+            RoomKey::meta(),
+            RoomKey::doc(session_doc_id(&sid)),
+            RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &sid)),
+        ],
+    )
+    .await;
+    let initial_roost_count = read_all_roost_turns(&roost).await.len();
+    let doc_filter = format!("%3As%3A{}", sid.0);
+    let roost_filter = format!("%3Ash%3A{}", sid.0);
+
+    // 2a. Step A workspace-level 403 (`Doc` push 403) -> 0 Roost writes, `mq` intact, 0 RPCs.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &doc_filter, Some(SimFault::Forbidden))
+        .await;
+    let res_a_403 = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "turnId": "asst-live",
+            "messageId": "q-step-a",
+        }),
+    )
+    .await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &doc_filter, None)
+        .await;
+    assert!(matches!(res_a_403, ControlTurnResult::NotApplied { .. }));
+    assert_eq!(
+        read_all_roost_turns(&roost).await.len(),
+        initial_roost_count,
+        "Step A 403 must perform ZERO Roost writes"
+    );
+    assert_eq!(
+        read_doc_root(&doc).await["mq"].as_array().map(Vec::len),
+        Some(6)
+    );
+    assert!(rpc.take_calls().is_empty());
+
+    // Clear Step A receipt outbox cleanly before 2b.
+    sync_rooms_ok(&ns, vec![RoomKey::doc(session_doc_id(&sid))]).await;
+
+    // 2b. Step B `OfflineOrTimeout` (`RoostStream` 503) -> seals locally + suppresses, IMMEDIATELY
+    // deletes `mq` (no editable duplicate), and invokes ZERO `session/steer` RPCs!
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, Some(SimFault::Retryable))
+        .await;
+    let res_b_503 = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "turnId": "asst-live",
+            "messageId": "q-step-b-503",
+        }),
+    )
+    .await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, None)
+        .await;
+    assert!(matches!(res_b_503, ControlTurnResult::NotApplied { .. }));
+    assert!(
+        rpc.take_calls().is_empty(),
+        "Step B 503 must NOT invoke session/steer RPC"
+    );
+    assert_eq!(
+        read_doc_root(&doc).await["mq"].as_array().map(Vec::len),
+        Some(5),
+        "Step B 503 must immediately CAS-remove mq so no editable duplicate survives"
+    );
+    let supp_503 = read_supp_table_records(&roost, b"supp:", b"supp;").await;
+    assert_eq!(supp_503.len(), 1);
+    assert_eq!(supp_503[0]["last_error_403"], json!(false));
+
+    // 2c. Step B Confirmed -> Step C deletes `mq` -> Step D `recoveryOwned: true` (`no-active-turn`):
+    // strictly NO `e2eeIntent` in `session/steer` RPC, ZERO client Roost `state:` patches!
+    rpc.set_steer_reply(Ok(json!({
+        "type":"session/steer_response", "sessionId":sid.0, "userTurnId":"q-recovery",
+        "applied": false,
+        "recoveryOwned": true,
+        "disposition": "no-active-turn",
+    })));
+    let res_rec = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "turnId": "asst-live",
+            "messageId": "q-recovery",
+        }),
+    )
+    .await;
+    assert_eq!(
+        res_rec,
+        ControlTurnResult::NotApplied {
+            reason: Some("no-active-turn".to_string()),
+        }
+    );
+    let calls_rec = rpc.take_calls();
+    assert_eq!(calls_rec.len(), 1);
+    assert_eq!(calls_rec[0].method, "session/steer");
+    assert!(
+        calls_rec[0].params.get("e2eeIntent").is_none(),
+        "session/steer RPC params must NEVER carry e2eeIntent"
+    );
+    assert!(
+        calls_rec[0].params["inputConfig"]
+            .get("e2eeIntent")
+            .is_none(),
+        "inputConfig must NEVER carry e2eeIntent"
+    );
+    assert_eq!(
+        read_doc_root(&doc).await["mq"].as_array().map(Vec::len),
+        Some(4)
+    );
+
+    // 2d. Step D `applied: true` -> `Applied`, 0 client `state:` patches.
+    rpc.set_steer_reply(Ok(json!({
+        "type":"session/steer_response", "sessionId":sid.0, "userTurnId":"q-applied",
+        "applied": true, "disposition": "applied"
+    })));
+    let res_app = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "turnId": "asst-live",
+            "messageId": "q-applied",
+        }),
+    )
+    .await;
+    assert_eq!(res_app, ControlTurnResult::Applied);
+    assert_eq!(
+        read_doc_root(&doc).await["mq"].as_array().map(Vec::len),
+        Some(3)
+    );
+    let _ = rpc.take_calls();
+
+    // 2e. Foreign-owner duplicate `q-foreign-dup` -> rejected with `message_not_queued`, 0 writes.
+    let turns_before_foreign = read_all_roost_turns(&roost).await.len();
+    let res_foreign = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "turnId": "asst-live",
+            "messageId": "q-foreign-dup",
+        }),
+    )
+    .await;
+    assert_eq!(
+        res_foreign,
+        ControlTurnResult::NotApplied {
+            reason: Some("message_not_queued".to_string()),
+        }
+    );
+    assert_eq!(
+        read_all_roost_turns(&roost).await.len(),
+        turns_before_foreign
+    );
+    assert!(rpc.take_calls().is_empty());
+
+    // 2f. Same-owner paused Step B->C crash recovery (`q-paused-retry`): `CreateOnce` replays
+    // (0 new Roost turns!), Step C removes stuck `mq`, Step D skips duplicate `session/steer` RPC!
+    let turns_before_retry = read_all_roost_turns(&roost).await.len();
+    let res_paused_retry = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "action": "steer",
+            "turnId": "asst-live",
+            "messageId": "q-paused-retry",
+        }),
+    )
+    .await;
+    assert_eq!(
+        res_paused_retry,
+        ControlTurnResult::NotApplied {
+            reason: Some("steer_outcome_unknown".to_string()),
+        }
+    );
+    assert_eq!(
+        read_all_roost_turns(&roost).await.len(),
+        turns_before_retry,
+        "paused Step B->C crash retry must replay CreateOnce with 0 duplicate turns"
+    );
+    assert_eq!(
+        read_doc_root(&doc).await["mq"].as_array().map(Vec::len),
+        Some(2),
+        "paused Step B->C crash retry must remove stuck mq item"
+    );
+    assert!(
+        rpc.take_calls().is_empty(),
+        "replayed CreateOnce must NEVER re-fire session/steer RPC"
+    );
+
+    // A reply for another queued input cannot settle this one.
+    rpc.set_steer_reply(Ok(json!({
+        "type":"session/steer_response", "sessionId":sid.0,
+        "userTurnId":"q-applied", "applied":true, "disposition":"applied",
+    })));
+    let mismatched = control_turn_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId":sid.0, "machineId":"m-1", "action":"steer",
+            "turnId":"asst-live", "messageId":"q-step-a",
+        }),
+    )
+    .await;
+    assert_eq!(
+        mismatched,
+        ControlTurnResult::NotApplied {
+            reason: Some("steer_outcome_unknown".into()),
+        }
+    );
+
+    // Verify ZERO client `state:*` patches exist anywhere in Roost!
+    let all_turns = read_all_roost_turns(&roost).await;
+    assert!(
+        !all_turns.iter().any(|t| {
+            t.content["lodyHistory"]["segmentId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("state:"))
+        }),
+        "client must NEVER write Roost state:* patches on steer"
+    );
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[path = "roost_steer_mq_integration/decisions.rs"]
