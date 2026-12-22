@@ -7582,7 +7582,7 @@
   "e2ee.auto.awaiting.title": "ペアリングコードを準備中",
   "e2ee.auto.awaiting.help": "まもなくここにコードが表示されます。",
   "e2ee.auto.desktopQr.label": "このデバイスを承認するための QRコード",
-  "e2ee.auto.desktopQr.help": "サインイン済みのスマートフォンでスキャンすると入力を省けます",
+  "e2ee.auto.desktopQr.help": "このワークスペースを開けるスマートフォンで、Lody の「設定」から暗号化のページを開き、「デバイスを追加」をタップしてこのコードをスキャンしてください",
   "e2ee.auto.scanApprove": "新しいデバイスの画面をスキャンして入力を省く",
   "e2ee.auto.scan.unreadable": "Lodyのペアリングコードではありません。新しいデバイスのコードをスキャンしてください。",
   "e2ee.addDevice.title": "新しいデバイスを追加",
