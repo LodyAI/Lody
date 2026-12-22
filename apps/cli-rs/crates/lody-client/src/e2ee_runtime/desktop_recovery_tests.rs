@@ -352,6 +352,8 @@ struct SharedRecoveryCloud {
     security_events: SyncMutex<Vec<Value>>,
     fail_next_runtime_vault_read: AtomicBool,
     fail_next_cloud_rpc: AtomicBool,
+    fail_next_history_for_workspace: SyncMutex<Option<String>>,
+    fail_stage_epoch: AtomicBool,
 }
 
 impl SharedRecoveryCloud {
@@ -438,6 +440,11 @@ impl E2eeBackend for SharedRecoveryCloud {
         group: &[u8; 32],
         staged: loro_e2ee::StagedEpochBundle,
     ) -> Result<loro_e2ee::StageToken, BackendError> {
+        if self.fail_stage_epoch.load(Ordering::SeqCst) {
+            return Err(BackendError::Network(
+                "simulated offline during revoke".into(),
+            ));
+        }
         self.sim.stage_epoch(group, staged).await
     }
     async fn commit_staged_epoch(
@@ -462,6 +469,11 @@ impl E2eeBackend for SharedRecoveryCloud {
         group: &[u8; 32],
         staged: loro_e2ee::EpochStagedGroupDto,
     ) -> Result<loro_e2ee::StageToken, BackendError> {
+        if self.fail_stage_epoch.load(Ordering::SeqCst) {
+            return Err(BackendError::Network(
+                "simulated offline during revoke".into(),
+            ));
+        }
         self.sim.stage_epoch_group(group, staged).await
     }
     async fn pairing_post(&self, channel_id: &str, msg_cbor: Vec<u8>) -> Result<(), BackendError> {
@@ -633,6 +645,15 @@ impl E2eeCloudRpcPort for SharedRecoveryCloud {
                 from_index,
                 limit,
             } => {
+                if self.fail_next_history_for_workspace.lock().as_deref()
+                    == Some(workspace_id.as_str())
+                {
+                    *self.fail_next_history_for_workspace.lock() = None;
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "simulated network drop on second workspace",
+                    ));
+                }
                 let gid = self.gid_for(&workspace_id)?;
                 let all = self
                     .sim
@@ -1615,4 +1636,307 @@ async fn recovery_network_failure_after_vault_open_reports_unavailable_not_authe
     );
 
     drop(std::fs::remove_dir_all(&dir_a));
+}
+
+struct ToggleFailLoadStore {
+    inner: SqliteE2eeStore,
+    fail_load: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl E2eeStore for ToggleFailLoadStore {
+    async fn load(
+        &self,
+        scope: &loro_e2ee::CustodyScope,
+    ) -> Result<Option<loro_e2ee::GroupLocalState>, loro_e2ee::StoreError> {
+        if self.fail_load.load(Ordering::SeqCst) {
+            return Err(loro_e2ee::StoreError::Storage(
+                "simulated custody store read failure".into(),
+            ));
+        }
+        self.inner.load(scope).await
+    }
+    async fn save_atomic(
+        &self,
+        scope: &loro_e2ee::CustodyScope,
+        expected_rev: Option<u64>,
+        state: &loro_e2ee::GroupLocalState,
+    ) -> Result<u64, loro_e2ee::StoreError> {
+        self.inner.save_atomic(scope, expected_rev, state).await
+    }
+    async fn delete(&self, scope: &loro_e2ee::CustodyScope) -> Result<(), loro_e2ee::StoreError> {
+        self.inner.delete(scope).await
+    }
+}
+
+#[tokio::test]
+async fn replacement_midway_network_failure_then_abandon_preserves_old_vault_for_both_workspaces() {
+    let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let cloud = Arc::new(SharedRecoveryCloud::default());
+    let (dir_a, dev_a, dialog_a, _pk_a) = make_device("rep2-a", account, Arc::clone(&cloud)).await;
+    let (dir_b, dev_b, dialog_b, _pk_b) = make_device("rep2-b", account, Arc::clone(&cloud)).await;
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let ws1 = "ws-rep2-1";
+    let ws2 = "ws-rep2-2";
+
+    create_workspace_on(&dev_a, &cloud, account, ws1, "WS One", "req_rep2_0000001").await;
+    create_workspace_on(&dev_a, &cloud, account, ws2, "WS Two", "req_rep2_0000002").await;
+
+    // Vault 1 covers both workspaces.
+    let file1 = dir_a.join("vault-1.lodyrecovery");
+    dialog_a.push_save(Some(file1.to_string_lossy().to_string()));
+    let created1 = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_create_recovery_vault",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("create vault 1");
+    assert_eq!(created1["outcome"], "created");
+
+    dialog_a.push_open(Some(file1.to_string_lossy().to_string()));
+    let setup_both = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_setup_recovery_for_workspaces",
+        json!({ "workspaceIds": [ws1, ws2], "method": "file" }),
+    )
+    .await
+    .expect("setup vault 1 for both workspaces");
+    assert_eq!(setup_both["outcome"], "settled");
+    assert_eq!(setup_both["results"][0]["outcome"], "Committed");
+    assert_eq!(setup_both["results"][1]["outcome"], "Committed");
+
+    // Begin replacement -> file 2.
+    let file2 = dir_a.join("vault-2.lodyrecovery");
+    dialog_a.push_save(Some(file2.to_string_lossy().to_string()));
+    let begun = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_begin_recovery_replacement",
+        json!({}),
+    )
+    .await
+    .expect("begin replacement");
+    assert_eq!(begun["outcome"], "begun");
+
+    // Continue replacement, dropping the network when setting up ws2 (after ws1 succeeded).
+    *cloud.fail_next_history_for_workspace.lock() = Some(ws2.to_string());
+    dialog_a.push_open(Some(file2.to_string_lossy().to_string()));
+    let cont_err = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_continue_recovery_replacement",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect_err("continue must fail when network drops on second workspace");
+    assert_eq!(cont_err.message, "e2ee_recovery_unavailable");
+
+    // If offline while abandoning, revoking ws1's new R fails and MUST NOT retire vault 2.
+    cloud.fail_stage_epoch.store(true, Ordering::SeqCst);
+    let offline_abandon = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_abandon_recovery_replacement",
+        json!({}),
+    )
+    .await;
+    cloud.fail_stage_epoch.store(false, Ordering::SeqCst);
+    assert!(
+        offline_abandon.is_err(),
+        "abandon must fail when revoking newly admitted R fails offline"
+    );
+    assert!(
+        cloud.replacing_vault_id.lock().is_some(),
+        "abandon failure must leave replacement vault active for retry"
+    );
+
+    // Online abandon succeeds: revokes ws1's new R, then retires vault 2.
+    let abandoned = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_abandon_recovery_replacement",
+        json!({}),
+    )
+    .await
+    .expect("online abandon replacement");
+    assert_eq!(abandoned["outcome"], "Committed");
+    assert!(cloud.replacing_vault_id.lock().is_none());
+
+    // Fresh device B must restore BOTH workspaces from file 1!
+    dialog_b.push_open(Some(file1.to_string_lossy().to_string()));
+    let restored = exec_json(
+        &dev_b,
+        &acct_ws,
+        "desktop_restore_from_recovery_file",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("restore both workspaces from file 1");
+    assert_eq!(restored["outcome"], "restored");
+    let results = restored["results"].as_array().expect("results array");
+    let committed_ids: Vec<&str> = results
+        .iter()
+        .filter(|r| r["outcome"] == "Committed")
+        .filter_map(|r| r["workspaceId"].as_str())
+        .collect();
+    assert!(
+        committed_ids.contains(&ws1) && committed_ids.contains(&ws2),
+        "both workspaces must restore from file 1 after midway failure + abandon; got results={results:?}"
+    );
+
+    drop(std::fs::remove_dir_all(&dir_a));
+    drop(std::fs::remove_dir_all(&dir_b));
+}
+
+#[tokio::test]
+async fn replacement_propagates_custody_store_read_failure_instead_of_skipping_workspace() {
+    let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let cloud = Arc::new(SharedRecoveryCloud::default());
+    let dir = make_temp_dir("store-fail");
+    let fail_load = Arc::new(AtomicBool::new(false));
+    let store: Arc<dyn E2eeStore> = Arc::new(ToggleFailLoadStore {
+        inner: SqliteE2eeStore::open(dir.join("e2ee.sqlite")).expect("open sqlite"),
+        fail_load: Arc::clone(&fail_load),
+    });
+    let dialog = Arc::new(StubFileDialog::default());
+    let passkey = Arc::new(StubPasskeyPort::default());
+    let host = Arc::new(TestHostBridge {
+        kek: Arc::new(TestKekPort::default()),
+        dialog: Arc::clone(&dialog),
+        passkey: Arc::clone(&passkey),
+    });
+    let control: Arc<dyn LodyControlBackend> = Arc::new(TestControlBackend {
+        profile: test_profile(),
+        account_id: SyncMutex::new(Some(account.to_string())),
+    });
+    let dev = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            spawn_noop_repo_client(),
+            control,
+            host,
+            store,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        )
+        .with_at_rest_key_ring(crate::AtRestKeyRing::new())
+        .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
+        .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
+    );
+    dev.pins
+        .load_and_bind(&dir, "selfhost-recovery-test")
+        .expect("bind pins");
+    dev.set_detached_keyring(true);
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let ws1 = "ws-store-fail-1";
+
+    create_workspace_on(
+        &dev,
+        &cloud,
+        account,
+        ws1,
+        "Store Fail WS",
+        "req_storefail_0001",
+    )
+    .await;
+
+    let file1 = dir.join("vault-sf-1.lodyrecovery");
+    dialog.push_save(Some(file1.to_string_lossy().to_string()));
+    exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_create_recovery_vault",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("create vault 1");
+    dialog.push_open(Some(file1.to_string_lossy().to_string()));
+    exec_json(
+        &dev,
+        &WorkspaceId(ws1.to_string()),
+        "desktop_setup_workspace_recovery",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("setup ws1");
+
+    let file2 = dir.join("vault-sf-2.lodyrecovery");
+    dialog.push_save(Some(file2.to_string_lossy().to_string()));
+    exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_begin_recovery_replacement",
+        json!({}),
+    )
+    .await
+    .expect("begin replacement");
+
+    // Flip custody store reads to fail: replacement MUST error and MUST NOT retire vault 1!
+    fail_load.store(true, Ordering::SeqCst);
+    dialog.push_open(Some(file2.to_string_lossy().to_string()));
+    let err = exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_continue_recovery_replacement",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect_err("store read failure during replacement must propagate error");
+    assert_eq!(err.message, "e2ee_recovery_storage");
+    assert!(
+        cloud.replacing_vault_id.lock().is_some(),
+        "store read failure must not finish replacement or retire old vault"
+    );
+
+    // Plan view stays tolerant of unreadable custody.
+    let plan = exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_recovery_replacement_plan",
+        json!({}),
+    )
+    .await
+    .expect("plan view remains tolerant of store read failure");
+    assert_eq!(plan["replacing"], true);
+
+    fail_load.store(false, Ordering::SeqCst);
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn passkey_label_allows_up_to_64_unicode_characters_within_core_byte_limit() {
+    let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let cloud = Arc::new(SharedRecoveryCloud::default());
+    let (dir, dev, _dialog, _pk) = make_device("pk-label", account, Arc::clone(&cloud)).await;
+    let acct_ws = WorkspaceId("__account__".to_string());
+
+    // 25 Chinese characters = 75 UTF-8 bytes (> 64 bytes, <= 64 chars and <= 128-byte core limit).
+    let zh_label = "我的工作电脑安全密钥备份一二三四五六七八九零甲乙丙";
+    assert_eq!(zh_label.chars().count(), 25);
+    assert_eq!(zh_label.len(), 75);
+
+    let created = exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_create_recovery_vault",
+        json!({ "method": "passkey", "label": zh_label }),
+    )
+    .await
+    .expect("25-character Chinese passkey label must succeed");
+    assert_eq!(created["outcome"], "created");
+
+    // 65 ASCII characters must still be rejected.
+    let too_long = "a".repeat(65);
+    let err = exec_json(
+        &dev,
+        &acct_ws,
+        "desktop_add_recovery_passkey",
+        json!({ "label": too_long, "method": "passkey" }),
+    )
+    .await
+    .expect_err("65-character label must be rejected");
+    assert_eq!(err.message, "e2ee_recovery_invalid-input");
+
+    drop(std::fs::remove_dir_all(&dir));
 }

@@ -12,6 +12,7 @@ use super::recovery::{
     cloud_read_entry, cloud_read_index, cloud_replacement_state,
     fetch_and_verify_ledger_from_cloud, has_installed_custody, load_password_slots,
     resolve_genesis_record_bytes, resolve_locator, revoke_prior_recovery_devices,
+    revoke_specific_recovery_device,
 };
 use crate::e2ee::E2eeCloudRpcPort;
 use crate::e2ee_endpoints::E2eeConvexEndpoint as Ep;
@@ -141,7 +142,8 @@ fn validate_passkey_label(raw: Option<&str>, fallback: &str) -> PortResult<Strin
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    if collapsed.is_empty() || collapsed.len() > 64 {
+    // Match the 64-character desktop limit while respecting core's 128-byte UTF-8 ceiling.
+    if collapsed.is_empty() || collapsed.chars().count() > 64 || collapsed.len() > 128 {
         return Err(rec_err(PortErrorKind::InvalidInput, "invalid-input"));
     }
     Ok(collapsed)
@@ -1471,6 +1473,7 @@ impl LoroE2eeRuntimeEngine {
         compromised: bool,
     ) -> PortResult<Value> {
         let mut meta = load_account_meta(self, account_id);
+        let mut covered = Vec::new();
         for row in list_account_e2ee_workspaces(cloud).await? {
             let Some(ref gh) = row.genesis_hash else {
                 continue;
@@ -1479,7 +1482,10 @@ impl LoroE2eeRuntimeEngine {
                 continue;
             };
             let gid = genesis.into_bytes();
-            if !has_installed_custody(self, gid).await.unwrap_or(false) {
+            let held = has_installed_custody(self, gid)
+                .await
+                .map_err(|_| rec_err(PortErrorKind::Internal, "storage"))?;
+            if !held {
                 continue;
             }
             let ws = WorkspaceId(row.id.clone());
@@ -1500,30 +1506,51 @@ impl LoroE2eeRuntimeEngine {
                 .member_id()
                 .await
                 .ok_or_else(|| rec_err(PortErrorKind::Forbidden, "authentication"))?;
-            if compromised {
+            covered.push((row.id, gh.clone(), ws, gid, rt, member));
+        }
+
+        // Phase 1 (compromised only): revoke old recovery devices everywhere first.
+        if compromised {
+            for (_, _, ws, gid, rt, member) in &covered {
                 Box::pin(revoke_prior_recovery_devices(
-                    self, cloud, &ws, &rt, gid, member, [0u8; 32],
+                    self, cloud, ws, rt, *gid, *member, [0u8; 32],
                 ))
-                .await?;
-            }
-            let rec_meta = self
-                .desktop_seal_one_workspace(cloud, account_id, &row.id, gh, locator, &unlocked)
-                .await?;
-            meta.workspaces.insert(row.id.clone(), rec_meta.clone());
-            meta.replacing_admitted_r
-                .insert(row.id.clone(), rec_meta.recovery_device_id.clone());
-            save_account_meta(self, account_id, &meta)?;
-            if !compromised {
-                let keep_r: [u8; 32] = hex::decode(&rec_meta.recovery_device_id)
-                    .ok()
-                    .and_then(|v| v.try_into().ok())
-                    .unwrap_or([0u8; 32]);
-                Box::pin(revoke_prior_recovery_devices(
-                    self, cloud, &ws, &rt, gid, member, keep_r,
-                ))
-                .await?;
+                .await
+                .map_err(map_cloud_err)?;
             }
         }
+
+        // Phase 2: seal every covered workspace into the new vault before revoking any old R.
+        let mut admitted_keep: Vec<([u8; 32], usize)> = Vec::with_capacity(covered.len());
+        for (idx, (ws_id, gh, _, _, _, _)) in covered.iter().enumerate() {
+            let rec_meta = self
+                .desktop_seal_one_workspace(cloud, account_id, ws_id, gh, locator, &unlocked)
+                .await?;
+            let keep_r: [u8; 32] = hex::decode(&rec_meta.recovery_device_id)
+                .ok()
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or([0u8; 32]);
+            meta.workspaces.insert(ws_id.clone(), rec_meta.clone());
+            meta.replacing_admitted_r
+                .insert(ws_id.clone(), rec_meta.recovery_device_id);
+            save_account_meta(self, account_id, &meta)?;
+            admitted_keep.push((keep_r, idx));
+        }
+
+        // Phase 3 (non-compromised): only once every workspace is backed up in the new vault,
+        // revoke the superseded old recovery devices.
+        if !compromised {
+            for (keep_r, idx) in admitted_keep {
+                let (_, _, ws, gid, rt, member) = &covered[idx];
+                Box::pin(revoke_prior_recovery_devices(
+                    self, cloud, ws, rt, *gid, *member, keep_r,
+                ))
+                .await
+                .map_err(map_cloud_err)?;
+            }
+        }
+
+        // Phase 4: promote the new vault and retire the old one last.
         drop(
             cloud
                 .call_e2ee_endpoint(Ep::E2eeRecoveryVaultFinishReplacement {
@@ -1636,6 +1663,53 @@ impl LoroE2eeRuntimeEngine {
         else {
             return Ok(json!({ "outcome": "Committed" }));
         };
+        let mut meta = load_account_meta(self, &account_id);
+        if !meta.replacing_admitted_r.is_empty() {
+            let rows = list_account_e2ee_workspaces(&cloud).await?;
+            for (ws_id, new_r_hex) in meta.replacing_admitted_r.clone() {
+                let target_r: Option<[u8; 32]> =
+                    hex::decode(&new_r_hex).ok().and_then(|v| v.try_into().ok());
+                if let Some(target_r) = target_r
+                    && let Some(row) = rows.iter().find(|r| r.id == ws_id)
+                    && let Some(ref gh) = row.genesis_hash
+                    && let Ok(genesis) = GenesisHash::parse_lowercase_hex(gh)
+                {
+                    let gid = genesis.into_bytes();
+                    if has_installed_custody(self, gid).await.unwrap_or(false) {
+                        let ws = WorkspaceId(ws_id.clone());
+                        let rt = self
+                            .resolve_desktop_runtime_for_command(&ws, Some(gid))
+                            .await?;
+                        if rt.is_locked().await || !self.is_workspace_unlocked(&ws) {
+                            Box::pin(rt.unlock())
+                                .await
+                                .map_err(|e| self.handle_runtime_err(&ws, e))?;
+                            self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
+                                ws.clone(),
+                                genesis,
+                            ))?;
+                            self.finish_workspace_unlock(&ws).await?;
+                        }
+                        if let Some(member) = rt.member_id().await {
+                            Box::pin(revoke_specific_recovery_device(
+                                self, &cloud, &ws, &rt, gid, member, target_r,
+                            ))
+                            .await
+                            .map_err(map_cloud_err)?;
+                        }
+                    }
+                }
+                meta.replacing_admitted_r.remove(&ws_id);
+                if meta
+                    .workspaces
+                    .get(&ws_id)
+                    .is_some_and(|w| w.recovery_device_id == new_r_hex)
+                {
+                    meta.workspaces.remove(&ws_id);
+                }
+                save_account_meta(self, &account_id, &meta)?;
+            }
+        }
         drop(
             cloud
                 .call_e2ee_endpoint(Ep::E2eeRecoveryVaultAbandonReplacement {
@@ -1644,7 +1718,6 @@ impl LoroE2eeRuntimeEngine {
                 .await
                 .map_err(map_cloud_err)?,
         );
-        let mut meta = load_account_meta(self, &account_id);
         meta.replacing_vault_id = None;
         meta.replacing_methods = None;
         meta.replacing_admitted_r.clear();
