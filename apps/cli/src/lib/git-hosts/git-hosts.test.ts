@@ -2195,13 +2195,13 @@ describe('machine/git-host-control v3 PR and MR listing', () => {
               state: 'opened',
               draft: false,
               work_in_progress: false,
-              web_url: 'https://git.corp.internal/gitlab/team/sub/app/-/merge_requests/19',
+              web_url: 'javascript:alert(1)',
               source_branch: 'feat/overview',
               target_branch: 'main',
               detailed_merge_status: 'conflict',
               has_conflicts: true,
               head_pipeline: { status: 'failed' },
-              author: { username: 'bob', avatar_url: 'https://git.corp.internal/avatar/bob.png' },
+              author: { username: 'bob', avatar_url: '/uploads/-/system/user/avatar/7/bob.png' },
               user_notes_count: 5,
               created_at: '2026-12-22T09:00:00Z',
               updated_at: '2026-12-23T11:15:00Z',
@@ -2211,10 +2211,12 @@ describe('machine/git-host-control v3 PR and MR listing', () => {
               title: 'WIP: legacy draft',
               state: 'opened',
               work_in_progress: true,
+              web_url: 'https://evil.phishing.example/steal',
               source_branch: 'wip/legacy',
               target_branch: 'main',
               detailed_merge_status: 'draft_status',
               head_pipeline: { status: 'running' },
+              author: { username: 'mallory', avatar_url: 'javascript:alert(2)' },
               updated_at: '2026-12-23T10:00:00Z',
             },
             {
@@ -2277,6 +2279,7 @@ describe('machine/git-host-control v3 PR and MR listing', () => {
       expect(listed.pullRequests).toHaveLength(3);
       expect(listed.pullRequests?.[0]).toMatchObject({
         key: 'https://git.corp.internal/gitlab/team/sub/app/-/merge_requests/19',
+        url: 'https://git.corp.internal/gitlab/team/sub/app/-/merge_requests/19',
         provider: 'gitlab',
         baseUrl: 'https://git.corp.internal/gitlab',
         repoFullName: 'team/sub/app',
@@ -2287,17 +2290,20 @@ describe('machine/git-host-control v3 PR and MR listing', () => {
         ci: 'f',
         merge: 'd',
         authorLogin: 'bob',
+        authorAvatarUrl: 'https://git.corp.internal/uploads/-/system/user/avatar/7/bob.png',
         headRefName: 'feat/overview',
         baseRefName: 'main',
         commentCount: 5,
       });
       expect(listed.pullRequests?.[1]).toMatchObject({
         number: 18,
+        url: 'https://git.corp.internal/gitlab/team/sub/app/-/merge_requests/18',
         status: 'draft',
         displayStatus: 'draft',
         ci: 'p',
         merge: null,
       });
+      expect(listed.pullRequests?.[1]?.authorAvatarUrl).toBeUndefined();
       expect(listed.pullRequests?.[2]).toMatchObject({
         number: 17,
         status: 'merged',

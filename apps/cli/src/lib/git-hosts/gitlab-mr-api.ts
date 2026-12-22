@@ -1327,6 +1327,24 @@ function parseTimestampMs(raw: unknown): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+function resolveSafeGitLabAvatarUrl(raw: unknown, instanceBaseUrl: string): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const resolved =
+      trimmed.startsWith('/') && !trimmed.startsWith('//')
+        ? new URL(trimmed, new URL(instanceBaseUrl).origin)
+        : new URL(trimmed);
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      return undefined;
+    }
+    return resolved.toString().slice(0, 1024);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * List read-only Merge Request summaries for one GitLab repository using the
  * interactive transport lane and canonical `gitlab-protocol` classifiers.
@@ -1391,13 +1409,11 @@ export async function listGitLabMergeRequests(
       repoFullName: canonicalRepoPath,
       number: iid,
     });
-    const rawWebUrl = typeof mr.web_url === 'string' ? mr.web_url.trim() : '';
-    const url = (rawWebUrl || canonicalUrl).slice(0, 1024);
-    const key = (
-      parsePullRequestUrl(url)?.key ??
-      parsePullRequestUrl(canonicalUrl)?.key ??
-      canonicalUrl.toLowerCase()
-    ).slice(0, 1024);
+    const url = canonicalUrl.slice(0, 1024);
+    const key = (parsePullRequestUrl(canonicalUrl)?.key ?? canonicalUrl.toLowerCase()).slice(
+      0,
+      1024
+    );
 
     const headPipeline =
       mr.head_pipeline && typeof mr.head_pipeline === 'object'
@@ -1424,10 +1440,7 @@ export async function listGitLabMergeRequests(
       typeof author?.username === 'string' && author.username.trim()
         ? author.username.trim().slice(0, 256)
         : undefined;
-    const authorAvatarUrl =
-      typeof author?.avatar_url === 'string' && author.avatar_url.trim()
-        ? author.avatar_url.trim().slice(0, 1024)
-        : undefined;
+    const authorAvatarUrl = resolveSafeGitLabAvatarUrl(author?.avatar_url, args.instance.baseUrl);
     const headRefName =
       typeof mr.source_branch === 'string' && mr.source_branch.trim()
         ? mr.source_branch.trim().slice(0, 512)

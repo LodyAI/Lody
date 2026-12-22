@@ -21,7 +21,10 @@ import {
   PrOverviewContent,
   type PrOverviewRemoteStatus,
 } from '../src/components/prs/pr-overview-view';
-import { planRepoPullRequestFetches } from '../src/hooks/use-repo-pull-requests';
+import {
+  planRepoPullRequestFetches,
+  resolveMachinePrFetchCandidates,
+} from '../src/hooks/use-repo-pull-requests';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 (
@@ -770,5 +773,96 @@ describe('planRepoPullRequestFetches security and priority boundaries', () => {
       machineCandidates: [mRemote, mLocal],
     });
     expect(withoutPreferred[0]).toMatchObject({ mode: 'machine_github', machineId: 'm-local' });
+  });
+});
+
+describe('resolveMachinePrFetchCandidates workspace & E2EE guards', () => {
+  const mLocal = 'm-local' as MachineId;
+  const mOwnedE2ee = 'm-owned-e2ee' as MachineId;
+  const mOwnedNoRemoteCtrl = 'm-owned-no-rc' as MachineId;
+  const mShared = 'm-shared' as MachineId;
+
+  const visibleMachines = new Map([
+    [mLocal, { id: mLocal, protocolCapabilities: { gitHostControl: 3, e2eeRemoteControl: 1 } }],
+    [
+      mOwnedE2ee,
+      { id: mOwnedE2ee, protocolCapabilities: { gitHostControl: 3, e2eeRemoteControl: 1 } },
+    ],
+    [mOwnedNoRemoteCtrl, { id: mOwnedNoRemoteCtrl, protocolCapabilities: { gitHostControl: 3 } }],
+    [mShared, { id: mShared, protocolCapabilities: { gitHostControl: 3, e2eeRemoteControl: 1 } }],
+  ]);
+
+  it('drops all machine candidates when activeWorkspaceRuntime does not match workspaceId', () => {
+    expect(
+      resolveMachinePrFetchCandidates({
+        isLocalPlatform: false,
+        workspaceId: 'ws-b',
+        legacyStatus: 'blocked',
+        runtimeWorkspaceId: 'ws-a',
+        runtimeContentMode: 'e2ee',
+        localMachineId: mLocal,
+        localCliStarting: false,
+        realOnlineMachineIds: new Set([mLocal, mOwnedE2ee]),
+        visibleMachines,
+        ownedMachineIds: new Set([mLocal, mOwnedE2ee]),
+      })
+    ).toEqual([]);
+  });
+
+  it('excludes E2EE shared machines and remote machines lacking e2eeRemoteControl while admitting local and owned remote', () => {
+    const candidates = resolveMachinePrFetchCandidates({
+      isLocalPlatform: false,
+      workspaceId: 'ws-e2ee',
+      legacyStatus: 'blocked',
+      runtimeWorkspaceId: 'ws-e2ee',
+      runtimeContentMode: 'e2ee',
+      localMachineId: mLocal,
+      localCliStarting: false,
+      realOnlineMachineIds: new Set([mLocal, mOwnedE2ee, mOwnedNoRemoteCtrl, mShared]),
+      visibleMachines,
+      ownedMachineIds: new Set([mLocal, mOwnedE2ee, mOwnedNoRemoteCtrl]),
+      encryptedSharedMachineIds: new Set([mShared]),
+    });
+
+    expect(candidates).toEqual([
+      {
+        machineId: mLocal,
+        canListGitHubPrs: true,
+        canListGitLabMrs: true,
+        isLocal: true,
+        localRepoKeys: undefined,
+      },
+      {
+        machineId: mOwnedE2ee,
+        canListGitHubPrs: true,
+        canListGitLabMrs: true,
+        isLocal: false,
+        localRepoKeys: undefined,
+      },
+    ]);
+  });
+
+  it('restricts plaintext remote machines to GitLab only and waits while local CLI is starting', () => {
+    const startingCandidates = resolveMachinePrFetchCandidates({
+      isLocalPlatform: false,
+      workspaceId: 'ws-plain',
+      legacyStatus: 'allowed',
+      runtimeWorkspaceId: 'ws-plain',
+      runtimeContentMode: 'plaintext',
+      localMachineId: mLocal,
+      localCliStarting: true,
+      realOnlineMachineIds: new Set([mShared]),
+      visibleMachines,
+      ownedMachineIds: new Set([mLocal]),
+    });
+    expect(startingCandidates).toEqual([
+      {
+        machineId: mShared,
+        canListGitHubPrs: false,
+        canListGitLabMrs: true,
+        isLocal: false,
+        localRepoKeys: undefined,
+      },
+    ]);
   });
 });

@@ -58,7 +58,12 @@ import {
 import { setMobileDrawerOpenAtom } from '@/atoms';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
-import { onlineMachineIdsAtom, sessionLiveStatusesAtom } from '@/atoms/presence';
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import {
+  onlineMachineIdsAtom,
+  realOnlineMachineIdsAtom,
+  sessionLiveStatusesAtom,
+} from '@/atoms/presence';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { openExternalUrl } from '@/lib/native-browser';
@@ -679,6 +684,8 @@ export function PrOverviewView() {
   const setMobileDrawerOpen = useSetAtom(setMobileDrawerOpenAtom);
   const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
   const onlineMachineIds = useAtomValue(onlineMachineIdsAtom);
+  const realOnlineMachineIds = useAtomValue(realOnlineMachineIdsAtom);
+  const localMachineId = useAtomValue(localMachineIdAtom);
   const isElectronFullscreen = useElectronFullscreen();
   const hasMacOSTitlebarInset =
     !isMobile && !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
@@ -882,7 +889,10 @@ export function PrOverviewView() {
       const primaryMachine = primaryMachineId ? visibleMachines.get(primaryMachineId) : undefined;
       const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
         primaryMachineId,
-        primaryMachineId && onlineMachineIds.has(primaryMachineId) ? 'online' : 'offline',
+        primaryMachineId &&
+          (primaryMachineId === localMachineId || onlineMachineIds.has(primaryMachineId))
+          ? 'online'
+          : 'offline',
         primaryMachine
       );
 
@@ -904,6 +914,7 @@ export function PrOverviewView() {
       void openExternalUrl(item.url);
     },
     [
+      localMachineId,
       navigate,
       onlineMachineIds,
       remote.hostedRepoKeys,
@@ -931,21 +942,36 @@ export function PrOverviewView() {
   const handleStartConversation = useCallback(
     (item: PrOverviewItem) => {
       if (!workspaceSlug) return;
-      const matchingLocal = [...localProjectIndex.projects.values()].find((entry) => {
+      let matchingLocal:
+        | { machineId: MachineId; projectId: string; rank: number }
+        | undefined;
+      for (const entry of localProjectIndex.projects.values()) {
+        // Skip read-only Flock-only mirrors that are not in the store-backed visible machine set.
+        if (!visibleMachines.has(entry.machineId)) continue;
+        let entryRepoKey: string | null = null;
         if (entry.project.remoteRepo) {
-          return remoteRepoKey(entry.project.remoteRepo) === item.repoKey;
+          entryRepoKey = remoteRepoKey(entry.project.remoteRepo);
+        } else if (entry.project.githubRepoFullName) {
+          entryRepoKey = remoteRepoKey({
+            provider: 'github',
+            baseUrl: DEFAULT_GITHUB_BASE_URL,
+            repoPath: entry.project.githubRepoFullName,
+          });
         }
-        if (entry.project.githubRepoFullName) {
-          return (
-            remoteRepoKey({
-              provider: 'github',
-              baseUrl: DEFAULT_GITHUB_BASE_URL,
-              repoPath: entry.project.githubRepoFullName,
-            }) === item.repoKey
-          );
+        if (entryRepoKey !== item.repoKey) continue;
+        const rank =
+          entry.machineId === localMachineId
+            ? 0
+            : realOnlineMachineIds.has(entry.machineId)
+              ? 1
+              : onlineMachineIds.has(entry.machineId)
+                ? 2
+                : 3;
+        if (!matchingLocal || rank < matchingLocal.rank) {
+          matchingLocal = { machineId: entry.machineId, projectId: entry.project.id, rank };
+          if (rank === 0) break;
         }
-        return false;
-      });
+      }
       if (matchingLocal) {
         void navigate({
           to: '/$workspaceName/chat',
@@ -953,7 +979,7 @@ export function PrOverviewView() {
           search: {
             context: 'local',
             machine: matchingLocal.machineId,
-            project: matchingLocal.project.id,
+            project: matchingLocal.projectId,
           },
         });
         return;
@@ -962,7 +988,11 @@ export function PrOverviewView() {
         const machineId =
           item.primarySession?.machineId ??
           [...visibleMachines.entries()].find(([id, machine]) =>
-            canMachineHandleGitLabMrRpc(id, onlineMachineIds.has(id) ? 'online' : 'offline', machine)
+            canMachineHandleGitLabMrRpc(
+              id,
+              id === localMachineId || onlineMachineIds.has(id) ? 'online' : 'offline',
+              machine
+            )
           )?.[0];
         void navigate({
           to: '/$workspaceName/chat',
@@ -976,6 +1006,13 @@ export function PrOverviewView() {
         });
         return;
       }
+      if (platform.kind === 'local') {
+        void navigate({
+          to: '/$workspaceName/chat',
+          params: { workspaceName: workspaceSlug },
+        });
+        return;
+      }
       void navigate({
         to: '/$workspaceName/chat',
         params: { workspaceName: workspaceSlug },
@@ -985,7 +1022,16 @@ export function PrOverviewView() {
         },
       });
     },
-    [localProjectIndex.projects, navigate, onlineMachineIds, visibleMachines, workspaceSlug]
+    [
+      localMachineId,
+      localProjectIndex.projects,
+      navigate,
+      onlineMachineIds,
+      platform.kind,
+      realOnlineMachineIds,
+      visibleMachines,
+      workspaceSlug,
+    ]
   );
 
   const handleArchiveActiveSessions = useCallback(

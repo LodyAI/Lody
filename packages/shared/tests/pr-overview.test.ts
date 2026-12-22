@@ -759,5 +759,38 @@ describe('machine/git-host-control v3 protocol contracts', () => {
     expect(unavailable.ok && unavailable.pullRequestsUnavailableReason).toBe(
       'gh_not_authenticated'
     );
+
+    // Rejects non-http(s) pull request URLs and avatar URLs at the RPC boundary.
+    const basePr = {
+      key: 'https://github.com/lodyai/lody/pull/1',
+      provider: 'github' as const,
+      baseUrl: 'https://github.com',
+      repoFullName: 'LodyAI/Lody',
+      repoKey: 'github:lodyai/lody',
+      number: 1,
+      url: 'https://github.com/LodyAI/Lody/pull/1',
+      title: 'safe',
+      status: 'open' as const,
+      displayStatus: 'open' as const,
+      ci: null,
+      merge: null,
+      updatedAtMs: NOW_MS,
+    };
+    for (const unsafeUrl of ['javascript:alert(1)', 'file:///etc/passwd', 'lody://session/123']) {
+      expect(() =>
+        MachineGitHostControlResultSchema.parse({
+          type: 'machine/git-host-control',
+          ok: true,
+          pullRequests: [{ ...basePr, url: unsafeUrl }],
+        })
+      ).toThrow();
+      expect(() =>
+        MachineGitHostControlResultSchema.parse({
+          type: 'machine/git-host-control',
+          ok: true,
+          pullRequests: [{ ...basePr, authorAvatarUrl: unsafeUrl }],
+        })
+      ).toThrow();
+    }
   });
 });

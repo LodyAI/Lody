@@ -81,14 +81,29 @@ function sanitizeSecretError(error: unknown, secretToken?: string | null): strin
   return message.split(secretToken).join('[REDACTED]');
 }
 
+function sanitizeHttpUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    return trimmed.slice(0, 1024);
+  } catch {
+    return undefined;
+  }
+}
+
 function clampPullRequestSummary(pr: RemotePullRequestSummary): RemotePullRequestSummary {
+  const safeAvatarUrl = sanitizeHttpUrl(pr.authorAvatarUrl);
+  const { authorAvatarUrl: _ignored, ...rest } = pr;
   return {
-    ...pr,
+    ...rest,
     key: pr.key.slice(0, 1024),
     url: pr.url.slice(0, 1024),
     title: pr.title.slice(0, 1024),
     ...(pr.authorLogin ? { authorLogin: pr.authorLogin.slice(0, 256) } : {}),
-    ...(pr.authorAvatarUrl ? { authorAvatarUrl: pr.authorAvatarUrl.slice(0, 1024) } : {}),
+    ...(safeAvatarUrl ? { authorAvatarUrl: safeAvatarUrl } : {}),
     ...(pr.headRefName ? { headRefName: pr.headRefName.slice(0, 512) } : {}),
     ...(pr.baseRefName ? { baseRefName: pr.baseRefName.slice(0, 512) } : {}),
   };

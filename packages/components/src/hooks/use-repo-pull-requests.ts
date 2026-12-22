@@ -4,20 +4,23 @@ import { useAtomValue } from 'jotai';
 import {
   DEFAULT_GITHUB_BASE_URL,
   GitHubPermissionError,
+  MACHINE_PROTOCOL_CAPABILITIES,
   githubFetchRepoPullRequests,
   machineSupportsGitHostControl,
+  machineSupportsProtocolCapability,
   remoteRepoKey,
   type MachineId,
+  type MachineViewMeta,
   type PrOverviewKnownRepo,
   type PrOverviewStateFilter,
   type RemotePullRequestSummary,
 } from '@lody/shared';
 import { usePlatform } from '@lody/platform/react';
-import { userAtom } from '@/atoms';
 import { localCliStartingAtom, localMachineIdAtom } from '@/atoms/local-probe';
 import { realOnlineMachineIdsAtom } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { cloudOperations } from '@/lib/cloud-api-operations';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import {
   subscribeGitHubWorkspaceInvalidation,
   withGitHubTokenRetry,
@@ -297,6 +300,92 @@ export type UseRepoPullRequestsResult = {
   refetch: () => void;
 };
 
+export type ResolveMachinePrFetchCandidatesInput = {
+  isLocalPlatform: boolean;
+  workspaceId?: string | null;
+  legacyStatus: LegacyWorkspaceQueryStatus;
+  runtimeWorkspaceId?: string | null;
+  runtimeContentMode?: string | null;
+  localMachineId: MachineId | null;
+  localCliStarting: boolean;
+  realOnlineMachineIds: ReadonlySet<MachineId>;
+  visibleMachines: ReadonlyMap<MachineId, Pick<MachineViewMeta, 'id' | 'protocolCapabilities'>>;
+  ownedMachineIds: ReadonlySet<MachineId>;
+  encryptedSharedMachineIds?: ReadonlySet<MachineId>;
+  localRepoKeysByMachine?: ReadonlyMap<MachineId, ReadonlySet<string>>;
+};
+
+/**
+ * Pure machine-candidate resolver enforcing workspace binding, ownership, and
+ * E2EE capability contracts before any `machine/git-host-control` v3 RPC runs:
+ * - Drops all candidates if `activeWorkspaceRuntimeAtom` does not match `workspaceId`.
+ * - In E2EE workspaces, remote `machine/git-host-control` requires owned machines
+ *   advertising `e2eeRemoteControl` (non-owner requests are silently dropped by
+ *   `authorizeOwnedExecution`, so shared machines are excluded).
+ * - In plaintext cloud workspaces, remote machines may run `list-gitlab-mrs` via
+ *   sealed RPC, while `list-github-prs` stays strictly on same-computer local IPC.
+ */
+export function resolveMachinePrFetchCandidates({
+  isLocalPlatform,
+  workspaceId,
+  legacyStatus,
+  runtimeWorkspaceId,
+  runtimeContentMode,
+  localMachineId,
+  localCliStarting,
+  realOnlineMachineIds,
+  visibleMachines,
+  ownedMachineIds,
+  encryptedSharedMachineIds,
+  localRepoKeysByMachine,
+}: ResolveMachinePrFetchCandidatesInput): MachinePrFetchCandidate[] {
+  if (!runtimeWorkspaceId) return [];
+  if (workspaceId && runtimeWorkspaceId !== workspaceId) return [];
+
+  const isEncryptedWorkspace =
+    !isLocalPlatform && (legacyStatus === 'blocked' || runtimeContentMode === 'e2ee');
+  const list: MachinePrFetchCandidate[] = [];
+
+  for (const [machineId, machine] of visibleMachines) {
+    const isLocal = machineId === localMachineId;
+    const isReachable = (isLocal && !localCliStarting) || realOnlineMachineIds.has(machineId);
+    if (!isReachable || !machineSupportsGitHostControl(machine, 3)) {
+      continue;
+    }
+
+    const isOwned = isLocal || ownedMachineIds.has(machineId);
+    const isEncryptedShared = Boolean(encryptedSharedMachineIds?.has(machineId));
+    const canReachEncryptedRemote =
+      isEncryptedWorkspace &&
+      runtimeContentMode === 'e2ee' &&
+      isOwned &&
+      !isEncryptedShared &&
+      machineSupportsProtocolCapability(machine, MACHINE_PROTOCOL_CAPABILITIES.e2eeRemoteControl);
+
+    const canListGitHubPrs = isLocal || canReachEncryptedRemote;
+    const canListGitLabMrs = isLocal || (isEncryptedWorkspace ? canReachEncryptedRemote : true);
+    if (!canListGitHubPrs && !canListGitLabMrs) {
+      continue;
+    }
+
+    list.push({
+      machineId,
+      canListGitHubPrs,
+      canListGitLabMrs,
+      isLocal,
+      localRepoKeys: localRepoKeysByMachine?.get(machineId),
+    });
+  }
+  return list;
+}
+
+function isBenignMachineGitHostDenial(error: string): boolean {
+  return (
+    /^Verified machine owner required$/i.test(error.trim()) ||
+    /^Update Lody on this machine/i.test(error.trim())
+  );
+}
+
 async function fetchPublicGitHubPrsSafely(
   repoKey: string,
   repoFullName: string,
@@ -329,14 +418,19 @@ export function useRepoPullRequests({
 }: UseRepoPullRequestsOptions): UseRepoPullRequestsResult {
   const queryClient = useQueryClient();
   const platform = usePlatform();
-  const accountId = useAtomValue(userAtom)?.id ?? null;
+  const accountId = useWorkspaceLocalAccountId();
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localCliStarting = useAtomValue(localCliStartingAtom);
   const realOnlineMachineIds = useAtomValue(realOnlineMachineIdsAtom);
   const workspaceRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const { machines: visibleMachines } = useVisibleMachineMetas({ includeMachineFlock: false });
+  const visibleMachineIndex = useVisibleMachineMetas({ includeMachineFlock: false });
   const { ownedMachineIds } = useVisibleMachineIdSet();
   const localProjectIndex = useVisibleLocalProjects({ includeMachineFlock: false });
+
+  const matchedRuntime =
+    workspaceRuntime && (!workspaceId || workspaceRuntime.workspaceId === workspaceId)
+      ? workspaceRuntime
+      : null;
 
   const isLocalPlatform = platform.kind === 'local';
   const legacyStatus = useLegacyWorkspaceQueryStatus(workspaceId);
@@ -428,38 +522,42 @@ export function useRepoPullRequests({
     return map;
   }, [localProjectIndex.projects]);
 
-  const machineCandidates = useMemo<MachinePrFetchCandidate[]>(() => {
-    if (!workspaceRuntime) return [];
-    const list: MachinePrFetchCandidate[] = [];
-    for (const [machineId, machine] of visibleMachines) {
-      const isLocal = machineId === localMachineId;
-      const isReachable = (isLocal && !localCliStarting) || realOnlineMachineIds.has(machineId);
-      if (!isReachable || !machineSupportsGitHostControl(machine, 3)) {
-        continue;
-      }
-      const isOwned = isLocal || ownedMachineIds.has(machineId);
-      // Ambient `gh` listing requires verified local IPC or E2EE machine-owner identity.
-      const canListGitHubPrs = isLocal || (!isLocalPlatform && legacyStatus === 'blocked' && isOwned);
-      list.push({
-        machineId,
-        canListGitHubPrs,
-        canListGitLabMrs: true,
-        isLocal,
-        localRepoKeys: localRepoKeysByMachine.get(machineId),
-      });
-    }
-    return list;
-  }, [
-    isLocalPlatform,
-    legacyStatus,
-    localCliStarting,
-    localMachineId,
-    localRepoKeysByMachine,
-    ownedMachineIds,
-    realOnlineMachineIds,
-    visibleMachines,
-    workspaceRuntime,
-  ]);
+  const encryptedSharedMachineIds = useMemo<ReadonlySet<MachineId>>(
+    () => new Set(visibleMachineIndex.sharedProjectIdsByMachineId?.keys() ?? []),
+    [visibleMachineIndex.sharedProjectIdsByMachineId]
+  );
+
+  const machineCandidates = useMemo<MachinePrFetchCandidate[]>(
+    () =>
+      resolveMachinePrFetchCandidates({
+        isLocalPlatform,
+        workspaceId,
+        legacyStatus,
+        runtimeWorkspaceId: matchedRuntime?.workspaceId ?? null,
+        runtimeContentMode: matchedRuntime?.contentMode ?? null,
+        localMachineId,
+        localCliStarting,
+        realOnlineMachineIds,
+        visibleMachines: visibleMachineIndex.machines,
+        ownedMachineIds,
+        encryptedSharedMachineIds,
+        localRepoKeysByMachine,
+      }),
+    [
+      encryptedSharedMachineIds,
+      isLocalPlatform,
+      legacyStatus,
+      localCliStarting,
+      localMachineId,
+      localRepoKeysByMachine,
+      matchedRuntime?.contentMode,
+      matchedRuntime?.workspaceId,
+      ownedMachineIds,
+      realOnlineMachineIds,
+      visibleMachineIndex.machines,
+      workspaceId,
+    ]
+  );
 
   const hasHostedGitHub = !isLocalPlatform && githubStatus === 'allowed' && hostedRepoByKey.size > 0;
   const hostedReposSettled = !canQueryHostedRepos || workspaceRepos !== undefined;
@@ -530,7 +628,7 @@ export function useRepoPullRequests({
 
       return {
         queryKey,
-        enabled: enabled && (!isMachinePlan || workspaceRuntime !== null),
+        enabled: enabled && (!isMachinePlan || matchedRuntime !== null),
         staleTime: PR_OVERVIEW_STALE_TIME_MS,
         gcTime: PR_OVERVIEW_GC_TIME_MS,
         retry: false,
@@ -551,10 +649,10 @@ export function useRepoPullRequests({
           }
 
           if (plan.mode === 'machine_github') {
-            if (!workspaceRuntime) {
-              return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+            if (!matchedRuntime) {
+              throw new Error('Workspace runtime unavailable');
             }
-            const res = await workspaceRuntime.requestMachineGitHostControl(plan.machineId, {
+            const res = await matchedRuntime.requestMachineGitHostControl(plan.machineId, {
               action: 'list-github-prs',
               repoFullName: plan.repoFullName,
               states: stateFilter,
@@ -568,28 +666,43 @@ export function useRepoPullRequests({
                 publicReadable: false,
               };
             }
-            // In plaintext cloud desktop builds without `gh`, preserve Tier 3 public REST fallback.
-            if (
-              plan.allowPublicFallback &&
-              (!res.ok ||
-                res.pullRequestsUnavailableReason === 'gh_missing' ||
-                res.pullRequestsUnavailableReason === 'gh_not_authenticated')
-            ) {
-              return await fetchPublicGitHubPrsSafely(
+            if (res.ok) {
+              // In plaintext cloud desktop builds without `gh`, preserve Tier 3 public REST fallback.
+              if (
+                plan.allowPublicFallback &&
+                (res.pullRequestsUnavailableReason === 'gh_missing' ||
+                  res.pullRequestsUnavailableReason === 'gh_not_authenticated')
+              ) {
+                return await fetchPublicGitHubPrsSafely(
+                  plan.repoKey,
+                  plan.repoFullName,
+                  stateFilter,
+                  signal
+                );
+              }
+              return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+            }
+            if (plan.allowPublicFallback) {
+              const fallback = await fetchPublicGitHubPrsSafely(
                 plan.repoKey,
                 plan.repoFullName,
                 stateFilter,
                 signal
               );
+              if (fallback.accessible) return fallback;
             }
-            return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+            if (isBenignMachineGitHostDenial(res.error)) {
+              return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+            }
+            // Throw on transient upstream/RPC errors so TanStack Query preserves previously loaded PRs.
+            throw new Error(res.error);
           }
 
           if (plan.mode === 'machine_gitlab') {
-            if (!workspaceRuntime) {
-              return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+            if (!matchedRuntime) {
+              throw new Error('Workspace runtime unavailable');
             }
-            const res = await workspaceRuntime.requestMachineGitHostControl(plan.machineId, {
+            const res = await matchedRuntime.requestMachineGitHostControl(plan.machineId, {
               action: 'list-gitlab-mrs',
               remoteRepo: {
                 provider: 'gitlab',
@@ -607,7 +720,10 @@ export function useRepoPullRequests({
                 publicReadable: false,
               };
             }
-            return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+            if (res.ok || isBenignMachineGitHostDenial(res.error)) {
+              return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+            }
+            throw new Error(res.error);
           }
 
           return await fetchPublicGitHubPrsSafely(

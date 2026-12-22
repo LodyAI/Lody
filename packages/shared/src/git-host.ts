@@ -652,20 +652,37 @@ export type GitHostPullRequestsUnavailableReason = z.infer<
   typeof GitHostPullRequestsUnavailableReasonSchema
 >;
 
+function isHttpOrHttpsUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export const RemotePullRequestSummarySchema: z.ZodType<RemotePullRequestSummary> = z
   .object({
     key: z.string().trim().min(1).max(1024),
     provider: z.enum(['github', 'gitlab']),
-    baseUrl: z.string().trim().min(1).max(512),
+    baseUrl: NormalizedGitHostBaseUrlSchema,
     repoFullName: z.string().trim().min(1).max(256),
     repoKey: z.string().trim().min(1).max(512),
     number: z.number().int().positive(),
-    url: z.string().trim().min(1).max(1024),
+    url: z.string().trim().min(1).max(1024).refine(isHttpOrHttpsUrl, {
+      message: 'Pull request URL must use http or https',
+    }),
     title: z.string().max(1024),
     status: z.enum(['open', 'draft', 'merged', 'closed']),
     displayStatus: z.enum(['open', 'draft', 'queued', 'merged', 'closed']),
     authorLogin: z.string().max(256).optional(),
-    authorAvatarUrl: z.string().max(1024).optional(),
+    authorAvatarUrl: z
+      .string()
+      .max(1024)
+      .refine(isHttpOrHttpsUrl, {
+        message: 'Avatar URL must use http or https',
+      })
+      .optional(),
     headRefName: z.string().max(512).optional(),
     baseRefName: z.string().max(512).optional(),
     updatedAtMs: z.number().finite().nonnegative(),
