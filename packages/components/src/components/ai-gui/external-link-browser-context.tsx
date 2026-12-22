@@ -2,7 +2,6 @@
 
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import {
-  isQuickTunnelViewerUrl,
   parseBrowserAddress,
   PREVIEW_ACCESS_TOKEN_QUERY_PARAM,
   type BrowserAddress,
@@ -12,8 +11,6 @@ import { isElectronRenderer } from '@/lib/electron';
 export type BuiltInBrowserLinkTarget = {
   readonly logicalUrl: string;
   readonly engine: BrowserAddress['engine'];
-  /** Exact `host` (hostname + explicit port) shown in the menu so Markdown link text cannot spoof it. */
-  readonly displayHost: string;
 };
 
 export type BuiltInBrowserLinkCapabilities = {
@@ -66,11 +63,7 @@ function resolveBuiltInBrowserFromParsed(
 
   if (parsed.targetClass === 'private-lan') return null;
 
-  if (
-    isQuickTunnelHost(url.hostname) ||
-    isQuickTunnelViewerUrl(parsed.logicalUrl) ||
-    url.searchParams.has(PREVIEW_ACCESS_TOKEN_QUERY_PARAM)
-  ) {
+  if (isQuickTunnelHost(url.hostname) || url.searchParams.has(PREVIEW_ACCESS_TOKEN_QUERY_PARAM)) {
     return null;
   }
 
@@ -84,7 +77,6 @@ function resolveBuiltInBrowserFromParsed(
   return {
     logicalUrl: parsed.logicalUrl,
     engine: parsed.engine,
-    displayHost: url.host,
   };
 }
 
@@ -139,6 +131,7 @@ export function ExternalLinkBrowserProvider({
 
 export type ExternalLinkContextMenuState = {
   readonly url: string;
+  /** Exact `host` (hostname + explicit port) shown in the menu so Markdown link text cannot spoof it. */
   readonly displayHost: string;
   /** Present only when this link may safely open in Lody Browser. */
   readonly openInBuiltInBrowser: (() => void) | null;

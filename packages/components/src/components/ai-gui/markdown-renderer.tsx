@@ -698,14 +698,11 @@ function MarkdownExternalLinkMenuItems({
         <ContextMenu.GroupLabel title={menu.url} xstyle={markdownStyles.menuHostLabel}>
           <span {...stylex.props(markdownStyles.menuHostText)}>{menu.displayHost}</span>
         </ContextMenu.GroupLabel>
-        <ContextMenu.Item
-          icon={Copy}
-          onClick={() => {
-            void handleCopyUrl();
-          }}
-        >
-          {t('sessions.browser.copyLink', 'Copy link')}
-        </ContextMenu.Item>
+        {menu.openInBuiltInBrowser ? (
+          <ContextMenu.Item icon={Globe} onClick={menu.openInBuiltInBrowser}>
+            {t('sessions.browser.openInBuiltInBrowser', 'Open in Lody Browser')}
+          </ContextMenu.Item>
+        ) : null}
         <ContextMenu.Item
           icon={ExternalLink}
           onClick={() => {
@@ -714,15 +711,18 @@ function MarkdownExternalLinkMenuItems({
         >
           {t('sessions.browser.openInSystemBrowser', 'Open in system browser')}
         </ContextMenu.Item>
-        {menu.openInBuiltInBrowser ? (
-          <ContextMenu.Item icon={Globe} onClick={menu.openInBuiltInBrowser}>
-            {t('sessions.browser.openInBuiltInBrowser', 'Open in Lody Browser')}
-          </ContextMenu.Item>
-        ) : null}
       </ContextMenu.Group>
-      {selectedText ? (
-        <>
-          <ContextMenu.Separator />
+      <ContextMenu.Separator />
+      <ContextMenu.Group>
+        <ContextMenu.Item
+          icon={Copy}
+          onClick={() => {
+            void handleCopyUrl();
+          }}
+        >
+          {t('sessions.browser.copyLink', 'Copy link')}
+        </ContextMenu.Item>
+        {selectedText ? (
           <ContextMenu.Item
             icon={Copy}
             onClick={() => {
@@ -731,8 +731,8 @@ function MarkdownExternalLinkMenuItems({
           >
             {t('common.copy', 'Copy')}
           </ContextMenu.Item>
-        </>
-      ) : null}
+        ) : null}
+      </ContextMenu.Group>
     </>
   );
 }
@@ -743,52 +743,47 @@ function MarkdownExternalLinkMenuItems({
  * clicking opens the in-app destination. Falls back to the
  * default new-tab external link when no interceptor matches.
  */
-function MarkdownExternalLink({
+function MarkdownExternalLinkInner({
   href,
   rel,
   children,
   onClick,
+  sameWorkspaceSession,
   ...rest
-}: MarkdownExternalLinkProps) {
+}: MarkdownExternalLinkProps & {
+  readonly sameWorkspaceSession: {
+    readonly sessionId: SessionId;
+    readonly workspaceId: string;
+  } | null;
+}) {
   const prHandler = usePrLinkInterceptor(href);
   const navigateSession = useSessionLinkNavigator();
   const readonly = useContext(SessionReadonlyContext);
   const inMessageSelection = useContext(MessageSelectionContext) !== null;
-  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const currentWorkspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const [selectedText, setSelectedText] = useState('');
-  const sameWorkspaceSession = useMemo(() => {
-    if (!href || readonly || !currentWorkspaceId || !currentWorkspaceSlug) return null;
-    const session = parseAppSessionUrl(href);
-    if (!session || session.workspaceSlug !== currentWorkspaceSlug) return null;
-    return { sessionId: session.sessionId as SessionId, workspaceId: currentWorkspaceId };
-  }, [currentWorkspaceId, currentWorkspaceSlug, href, readonly]);
   const externalLinkMenu = useExternalLinkContextMenu(
     !readonly && !sameWorkspaceSession ? href : undefined
   );
-  const handleClick = useCallback(
-    (event: React.MouseEvent<HTMLAnchorElement>) => {
-      onClick?.(event);
-      if (event.defaultPrevented) return;
-      // Respect modifier-click / non-primary clicks — let the browser do its thing.
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      if (event.button !== 0) return;
-      if (navigateSession && sameWorkspaceSession) {
-        event.preventDefault();
-        navigateSession(sameWorkspaceSession);
-        return;
-      }
-      if (readonly || !prHandler) return;
+  const handleClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    onClick?.(event);
+    if (event.defaultPrevented) return;
+    // Respect modifier-click / non-primary clicks — let the browser do its thing.
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (event.button !== 0) return;
+    if (navigateSession && sameWorkspaceSession) {
       event.preventDefault();
-      prHandler();
-    },
-    [navigateSession, onClick, prHandler, readonly, sameWorkspaceSession]
-  );
-  const handleContextMenu = useCallback((event: React.MouseEvent<HTMLElement>) => {
+      navigateSession(sameWorkspaceSession);
+      return;
+    }
+    if (readonly || !prHandler) return;
+    event.preventDefault();
+    prHandler();
+  };
+  const handleContextMenu = (event: React.MouseEvent<HTMLElement>) => {
     const selection =
       event.currentTarget.ownerDocument.defaultView?.getSelection()?.toString() ?? '';
     setSelectedText(selection.trim() ? selection : '');
-  }, []);
+  };
 
   const anchor = (
     <a {...rest} href={href} target="_blank" rel={ensureLinkRel(rel)} onClick={handleClick}>
@@ -806,6 +801,39 @@ function MarkdownExternalLink({
       </ContextMenu.Content>
     </ContextMenu.Root>
   );
+}
+
+/** Subscribes to workspace atoms only for URLs that actually parse as app session links. */
+function MarkdownAppSessionLink({
+  parsedSession,
+  ...props
+}: MarkdownExternalLinkProps & {
+  readonly parsedSession: NonNullable<ReturnType<typeof parseAppSessionUrl>>;
+}) {
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const currentWorkspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const sameWorkspaceSession =
+    currentWorkspaceId &&
+    currentWorkspaceSlug &&
+    parsedSession.workspaceSlug === currentWorkspaceSlug
+      ? { sessionId: parsedSession.sessionId as SessionId, workspaceId: currentWorkspaceId }
+      : null;
+  return <MarkdownExternalLinkInner {...props} sameWorkspaceSession={sameWorkspaceSession} />;
+}
+
+function MarkdownExternalLink(props: MarkdownExternalLinkProps) {
+  const readonly = useContext(SessionReadonlyContext);
+  const parsedSession = useMemo(
+    () =>
+      !readonly && props.href && props.href.includes('/sessions/')
+        ? parseAppSessionUrl(props.href)
+        : null,
+    [props.href, readonly]
+  );
+  if (parsedSession) {
+    return <MarkdownAppSessionLink {...props} parsedSession={parsedSession} />;
+  }
+  return <MarkdownExternalLinkInner {...props} sameWorkspaceSession={null} />;
 }
 
 const SESSION_LINK_CHIP_CLASS_NAME = 'markdown-reference-chip';

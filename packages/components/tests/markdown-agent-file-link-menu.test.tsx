@@ -218,11 +218,11 @@ describe('markdown-agent-file-link-menu', () => {
       const labels = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].map((item) =>
         item.textContent?.trim()
       );
-      expect(labels).toEqual(['Copy link', 'Open in system browser', 'Open in Lody Browser']);
+      expect(labels).toEqual(['Open in Lody Browser', 'Open in system browser', 'Copy link']);
 
-      const openBuiltInItem = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].find(
-        (item) => item.textContent?.includes('Open in Lody Browser')
-      ) as HTMLElement | undefined;
+      const openBuiltInItem = [
+        ...(menu?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []),
+      ].find((item) => item.textContent?.includes('Open in Lody Browser'));
       expect(openBuiltInItem).toBeDefined();
       await act(async () => {
         openBuiltInItem?.click();
@@ -252,7 +252,7 @@ describe('markdown-agent-file-link-menu', () => {
       const labels = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])].map((item) =>
         item.textContent?.trim()
       );
-      expect(labels).toEqual(['Copy link', 'Open in system browser']);
+      expect(labels).toEqual(['Open in system browser', 'Copy link']);
       expect(onOpenUrl).not.toHaveBeenCalled();
     });
 
@@ -313,7 +313,6 @@ describe('markdown-agent-file-link-menu', () => {
       ).toEqual({
         logicalUrl: 'http://localhost:5173/app',
         engine: 'managed-preview',
-        displayHost: 'localhost:5173',
       });
 
       const onOpenUrl = vi.fn();

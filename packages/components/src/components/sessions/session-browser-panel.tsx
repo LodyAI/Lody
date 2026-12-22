@@ -584,6 +584,17 @@ function SessionBrowserPanelController(props: PanelProps) {
   const urlNavReqId = urlNavReq?.id ?? 0;
   const urlNavReqUrl = urlNavReq?.url ?? '';
   const urlNavReqFromPage = urlNavReq?.fromPage !== false;
+  let urlAddr: S.BrowserAddress | null = null;
+  let urlParseErr: unknown;
+  if (urlNavReqId > ctrl.handledUrlReq) {
+    try {
+      urlAddr = S.parseBrowserAddress(urlNavReqUrl);
+    } catch (e) {
+      urlParseErr = e;
+    }
+  }
+  const urlMgd = asManaged(urlAddr);
+  const urlReuse = isReusableManaged(urlMgd);
 
   useEffect(() => {
     if (!active) return;
@@ -598,20 +609,14 @@ function SessionBrowserPanelController(props: PanelProps) {
     }
     if (s.busy || s.navPhase) return;
     if (urlNavReqId > ctrl.handledUrlReq) {
-      let urlAddr: S.BrowserAddress | null = null;
-      let parseErr: unknown;
-      try {
-        urlAddr = S.parseBrowserAddress(urlNavReqUrl);
-      } catch (e) {
-        parseErr = e;
-      }
-      const urlMgd = asManaged(urlAddr);
-      if (!isLocal && urlMgd && !isReusableManaged(urlMgd) && s.checking) return;
+      if (!isLocal && urlMgd && !urlReuse && s.checking) return;
       ctrl.handledUrlReq = urlNavReqId;
       ctrl.resumeAddr = undefined;
       liveRef.current.onUrlNav?.(urlNavReqId);
       if (!urlAddr) {
-        return setErr(parseErr instanceof S.BrowserAddressError ? errMsg(parseErr) : E.badAddr);
+        return setErr(
+          urlParseErr instanceof S.BrowserAddressError ? errMsg(urlParseErr) : E.badAddr
+        );
       }
       return void openAddress(urlAddr, { fromPage: urlNavReqFromPage });
     }
@@ -768,7 +773,9 @@ function SessionBrowserPanelController(props: PanelProps) {
   );
 
   const awaitingCand = active && !candReuse && candReqId > ctrl.handledReq;
-  const navBusy = Boolean(s.busy || s.navPhase || awaitingCand);
+  const awaitingUrl =
+    active && !isLocal && Boolean(urlMgd) && !urlReuse && urlNavReqId > ctrl.handledUrlReq;
+  const navBusy = Boolean(s.busy || s.navPhase || awaitingCand || awaitingUrl);
   const onDiscOnly = () =>
     void (shareUrl
       ? revokePreview(false)
@@ -886,7 +893,7 @@ function SessionBrowserPanelController(props: PanelProps) {
       previewStatus={previewStatus}
       error={s.error ?? null}
       onDismissError={() => setErr(undefined)}
-      navigationPhase={s.navPhase ?? (awaitingCand ? 'resolving-machine' : null)}
+      navigationPhase={s.navPhase ?? (awaitingCand || awaitingUrl ? 'resolving-machine' : null)}
       suggestedAddress={suggested}
     >
       {isPub ? (

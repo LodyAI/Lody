@@ -4682,6 +4682,13 @@ const SessionDetail = ({
         targetBrowserTabId = activateSidebarTab('browser').tabId;
       }
       if (browserSessionId && navigateCandidate) {
+        setBrowserUrlNavigationRequest((current) =>
+          current &&
+          current.sessionId === browserSessionId &&
+          (targetBrowserTabId === null || current.tabId === targetBrowserTabId)
+            ? null
+            : current
+        );
         setBrowserCandidateNavigationRequest({
           sessionId: browserSessionId,
           tabId: targetBrowserTabId,
@@ -4723,6 +4730,13 @@ const SessionDetail = ({
     });
     if (!parsed) return;
     const targetBrowserTabId = activateSidebarTab('browser').tabId;
+    setBrowserCandidateNavigationRequest((current) =>
+      current &&
+      current.sessionId === activeBrowserSession.id &&
+      (current.tabId === null || current.tabId === targetBrowserTabId)
+        ? null
+        : current
+    );
     setBrowserUrlNavigationRequest({
       sessionId: activeBrowserSession.id,
       tabId: targetBrowserTabId,
@@ -8914,7 +8928,10 @@ const SessionDetail = ({
           contentDeps = [
             sideSession,
             activeSession,
-            activeBrowserSession?.id ?? null,
+            Boolean(activeBrowserSession),
+            Boolean(
+              activeBrowserSession && sideSession && activeBrowserSession.id === sideSession.id
+            ),
             sideSession ? forkController.isOptimisticFork(sideSession.id) : false,
             sideSession ? forkController.getForkingTurnId(sideSession.id) : undefined,
             previewAllowed,
