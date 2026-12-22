@@ -100,8 +100,10 @@ no turn proof. `freshness: synced` refers to the confirmed read, not daemon live
 or a guarantee that every room remains connected. For an attached history room,
 loss of its connection changes freshness to `unavailable`, retaining prior turn
 state and suppressing terminal events. Confirmed metadata/document catch-up restores
-freshness and reconciles outcomes. Initial sync failure or unrecoverable read error
-fails the command; it is never converted to completion or deletion.
+freshness and reconciles outcomes. For an explicitly selected Session, initial sync failure or an
+unrecoverable read error fails the command. Workspace follow isolates room
+failures and retries eligible rooms. Neither case implies completion or deletion.
+Catalog and output failures still stop the command.
 
 ## Workspace cost and observation limits
 
@@ -110,8 +112,9 @@ The watch is installed before listing, and changes arriving during enumeration
 are reconciled before catalog `ready`. That marker does not mean every history
 room has opened: consumers inspect `source` on each Session snapshot.
 
-Historical idle rooms remain unopened. Follow opens active/pending candidates,
-new Sessions and Sessions with a changed latest-turn identity, with at most four
+Archived Sessions remain in the catalog without opening their history.
+For unarchived Sessions, follow opens active/pending candidates, new Sessions
+and Sessions with a changed latest-turn identity, with at most two
 concurrent document opens. This bounds acquisition concurrency, not the number of
 simultaneously active Sessions. A room remains held until fresh durable terminal
 evidence is read; then only observation-owned resources are released. Catalog

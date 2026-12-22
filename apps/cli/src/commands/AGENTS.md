@@ -68,6 +68,8 @@ Read the [observe Spec](../../../../specs/cli-session-observe.md).
 Use isolated read-only scopes, scalar reads and bounded opens; preserve status.
 Projection/release share terminal proof for metadata's latest/processing User.
 Workspace queues child removal/close outside child emit callbacks.
+Keep archived history out of workspace admission. Isolate room failures and
+pause new opens on rate limits. Catalog and output failures remain fatal.
 Metadata idle/Presence loss is not completion; sequence is local.
 
 ## `lody app`

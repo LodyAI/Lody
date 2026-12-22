@@ -1,5 +1,5 @@
 import { createHistoryWriter } from '@lody/shared/history-writer';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoroDoc } from 'loro-crdt';
 import {
   type SessionHistoryInput,
@@ -10,6 +10,7 @@ import {
 import { createLoroSessionData, type SessionHistoryReader } from '@lody/shared/session-data';
 import { Writable } from 'node:stream';
 import {
+  ObserveSinkError,
   WorkspaceSessionObserver,
   projectSessionCatalog,
   type WorkspaceObservedSession,
@@ -698,5 +699,119 @@ describe('Workspace Session observation', () => {
     });
     expect(f.opened.size).toBe(0);
     expect(f.events.map((e) => e.type)).toEqual(['snapshot', 'ready']);
+  });
+
+  it('never bootstraps archived sessions even when metadata carries stale activation pointers', async () => {
+    const f = workspaceFixture([
+      meta('archived-stale-latest', {
+        isArchived: true,
+        status: { type: 'idle' },
+        latestUserMsgId: 'u2',
+        lastHandledUserMsgId: 'u1',
+      }),
+      meta('archived-stale-proc', {
+        isArchived: true,
+        status: { type: 'idle' },
+        processingUserMsgId: 'u3',
+      }),
+      meta('active-running', {
+        isArchived: false,
+        status: { type: 'running' },
+        processingUserMsgId: 'u4',
+      }),
+    ]);
+    await f.reader.start();
+    await f.reader.flush();
+    expect([...f.held]).toEqual(['active-running']);
+    expect(f.opened.has('archived-stale-latest' as SessionId)).toBe(false);
+    expect(f.opened.has('archived-stale-proc' as SessionId)).toBe(false);
+    expect(f.errors).toEqual([]);
+  });
+
+  it('isolates per-session HTTP 429 failures with cooldown instead of closing the workspace stream', async () => {
+    vi.useFakeTimers();
+    disposals.push(async () => {
+      vi.useRealTimers();
+    });
+    const opened: SessionId[] = [];
+    const sessionErrors: Array<{ id: SessionId; rateLimited: boolean; retryInMs: number }> = [];
+    const events: SessionObserveEvent[] = [];
+    const fatalErrors: unknown[] = [];
+    const catalog = new Map<SessionId, SessionMeta>([
+      ['s1' as SessionId, meta('s1', { status: { type: 'running' }, processingUserMsgId: 'u1' })],
+      ['s2' as SessionId, meta('s2', { status: { type: 'running' }, processingUserMsgId: 'u2' })],
+      ['s3' as SessionId, meta('s3', { status: { type: 'running' }, processingUserMsgId: 'u3' })],
+    ]);
+    const reader = new WorkspaceSessionObserver({
+      listMetas: async () => [...catalog.values()],
+      readMeta: async (id) => catalog.get(id) ?? null,
+      async open(id) {
+        if (id === 's1' && !sessionErrors.length) {
+          throw new Error(
+            'Streams sync failed: rate_limited ({"streamsContext":{"originalCode":"rate_limited","status":429}})'
+          );
+        }
+        opened.push(id);
+        return {
+          observer: {
+            current: {
+              ...projectSessionCatalog(catalog.get(id)!),
+              source: 'persisted',
+              state: 'running',
+            },
+            refresh() {},
+            async flush() {},
+          },
+          async close() {},
+        };
+      },
+      async emit(event) {
+        events.push(event);
+      },
+      onError(error) {
+        fatalErrors.push(error);
+      },
+      onSessionError(id, _error, info) {
+        sessionErrors.push({ id, ...info });
+      },
+      retryPolicy: { initialMs: 10, rateLimitInitialMs: 20, maxMs: 50 },
+      follow: true,
+    });
+    disposals.push(() => reader.close());
+    await reader.start();
+    await reader.flush();
+    expect(fatalErrors).toEqual([]);
+    expect(sessionErrors).toEqual([{ id: 's1', rateLimited: true, retryInMs: 20 }]);
+    expect(events.some((e) => e.type === 'ready')).toBe(true);
+    await vi.advanceTimersByTimeAsync(19);
+    expect(opened).toEqual(['s2']);
+    await vi.advanceTimersByTimeAsync(1);
+    await reader.flush();
+    expect(fatalErrors).toEqual([]);
+    expect(opened.sort()).toEqual(['s1', 's2', 's3']);
+  });
+
+  it('degrades a failing active session without aborting the workspace stream, while sink errors stay fatal', async () => {
+    const f = workspaceFixture([
+      meta('active', { status: { type: 'running' }, processingUserMsgId: 'u1' }),
+    ]);
+    await f.reader.start();
+    await f.reader.flush();
+    expect(f.held.has('active' as SessionId)).toBe(true);
+    f.reader.handleActiveSessionError(
+      'active' as SessionId,
+      new Error('Streams sync failed: server_error ({"streamsContext":{"status":429}})')
+    );
+    await f.reader.flush();
+    expect(f.errors).toEqual([]);
+    expect(f.held.has('active' as SessionId)).toBe(false);
+    expect(f.reader.current.find((s) => s.sessionId === 'active')?.freshness).toBe('unavailable');
+
+    f.reader.handleActiveSessionError(
+      'active' as SessionId,
+      new ObserveSinkError(new Error('EPIPE'))
+    );
+    expect(f.errors).toHaveLength(1);
+    expect((f.errors[0] as Error).message).toBe('EPIPE');
   });
 });
