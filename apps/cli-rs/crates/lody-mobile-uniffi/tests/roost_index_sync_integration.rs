@@ -182,15 +182,15 @@ impl ClientHostBridge for TestHostBridge {
 struct StaticE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
-    writer_seed: [u8; 32],
+    owner: [u8; 32],
 }
 
 impl StaticE2eeEngine {
-    fn new(writer_seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
-            writer_seed,
+            owner,
         }
     }
 
@@ -262,17 +262,17 @@ impl ClientE2eeEngine for StaticE2eeEngine {
         action: &str,
         _payload: Value,
     ) -> PortResult<lody_client::ClientReply> {
-        if action == "lodyInternal/roostWriterSeed" {
+        if action == "lodyInternal/roostWriterOwner" {
             return Ok(lody_client::ClientReply::Json {
                 schema_version: 1,
-                data: json!({ "seedB64": STANDARD.encode(self.writer_seed) }),
+                data: json!({ "ownerB64": STANDARD.encode(self.owner) }),
             });
         }
         Err(PortError::capability_unavailable(action))
     }
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        if method == "lodyInternal/roostWriterOwner" {
+            return Ok(json!({ "ownerB64": STANDARD.encode(self.owner) }));
         }
         Err(PortError::capability_unavailable(method))
     }
@@ -302,7 +302,7 @@ fn test_profile() -> ServerProfile {
 
 async fn seal_roost_turn(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -333,7 +333,7 @@ async fn seal_roost_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -750,9 +750,9 @@ fn real_repo_engine_deep_non_user_tail_preserves_composer_mcp_and_withholds_trun
         let client = engine.connect_in_process(ClientOptions::default());
         let ws = WorkspaceId("ws-deep-mcp".to_string());
         let sid = SessionId("sess-deep-mcp".to_string());
-        let seed = [0x44u8; 32];
+        let owner = [0x44u8; 32];
 
-        let e2ee = Arc::new(StaticE2eeEngine::new(seed));
+        let e2ee = Arc::new(StaticE2eeEngine::new(owner));
         e2ee.set_plaintext(&ws);
         let profile = test_profile();
         let runtime = Arc::new(LodyClientRuntime::new(
@@ -795,7 +795,7 @@ fn real_repo_engine_deep_non_user_tail_preserves_composer_mcp_and_withholds_trun
         // 1 user turn carrying `mcpServerIds: ["mcp-alpha", "mcp-beta"]`, followed by 45 assistant turns!
         let _ = seal_roost_turn(
             &roost,
-            seed,
+            owner,
             "message",
             "u-deep-1",
             "primary",
@@ -813,7 +813,7 @@ fn real_repo_engine_deep_non_user_tail_preserves_composer_mcp_and_withholds_trun
             let biz = format!("a-tail-{idx:02}");
             let _ = seal_roost_turn(
                 &roost,
-                seed,
+                owner,
                 "message",
                 &biz,
                 "primary",
@@ -1071,7 +1071,7 @@ fn mobile_lody_client_legacy_set_workspace_read_only_tracks_switched_active_work
 
 async fn write_unsealed_roost_turn(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -1096,7 +1096,7 @@ async fn write_unsealed_roost_turn(
                 content_json: serde_json::to_string(&envelope).expect("envelope json"),
             }],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1492,7 +1492,7 @@ async fn read_mc_index_meta_json(roost: &loro_repo_client::RoostHandle) -> Optio
 
 async fn seed_n_sealed_other_turns(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     prefix: &str,
     count: usize,
 ) -> Vec<(String, String)> {
@@ -1516,7 +1516,7 @@ async fn seed_n_sealed_other_turns(
         .write_batch(
             writes,
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1564,7 +1564,7 @@ async fn seed_n_sealed_other_turns(
 
 async fn seal_supersession_for_targets(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     business_id: &str,
     targets: &[(String, String)],
 ) {
@@ -1607,7 +1607,7 @@ async fn seal_supersession_for_targets(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1624,9 +1624,9 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
         let ws = WorkspaceId("ws-cas-500".to_string());
         let sid_tail = SessionId("sess-cas-500-tail".to_string());
         let sid_multi = SessionId("sess-cas-500-multi".to_string());
-        let seed = [0x61u8; 32];
+        let owner = [0x61u8; 32];
 
-        let e2ee = Arc::new(StaticE2eeEngine::new(seed));
+        let e2ee = Arc::new(StaticE2eeEngine::new(owner));
         e2ee.set_plaintext(&ws);
         let profile = test_profile();
         let runtime = Arc::new(LodyClientRuntime::new(
@@ -1670,7 +1670,7 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
         // Case 1 (`!has_more`): seed 499 sealed turns, catch up index, then append a single
         // 499-target supersession -> 1 turn + 499 superseded flips = EXACTLY 500 data keys!
         let roost_tail = ns.roost(session_roost_id(&ws, &sid_tail));
-        let tail_targets = seed_n_sealed_other_turns(&roost_tail, seed, "tail", 499).await;
+        let tail_targets = seed_n_sealed_other_turns(&roost_tail, owner, "tail", 499).await;
         let _ = runtime
             .runtime_call(
                 Some(&ws),
@@ -1696,7 +1696,7 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
             .as_u64()
             .expect("baseline generation");
 
-        seal_supersession_for_targets(&roost_tail, seed, "sup-tail-499", &tail_targets).await;
+        seal_supersession_for_targets(&roost_tail, owner, "sup-tail-499", &tail_targets).await;
 
         let _ = runtime
             .runtime_call(
@@ -1737,8 +1737,8 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
         // 30 user turns before catching up so `has_more == true` runs consecutive exact-500 and
         // exact-1000 chunked CAS batches without CAS retry exhaustion!
         let roost_multi = ns.roost(session_roost_id(&ws, &sid_multi));
-        let multi_targets_499 = seed_n_sealed_other_turns(&roost_multi, seed, "multi-a", 499).await;
-        let multi_targets_999 = seed_n_sealed_other_turns(&roost_multi, seed, "multi-b", 999).await;
+        let multi_targets_499 = seed_n_sealed_other_turns(&roost_multi, owner, "multi-a", 499).await;
+        let multi_targets_999 = seed_n_sealed_other_turns(&roost_multi, owner, "multi-b", 999).await;
         let _ = runtime
             .runtime_call(
                 Some(&ws),
@@ -1764,14 +1764,14 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
             .as_u64()
             .expect("baseline multi gen");
 
-        seal_supersession_for_targets(&roost_multi, seed, "sup-multi-499", &multi_targets_499)
+        seal_supersession_for_targets(&roost_multi, owner, "sup-multi-499", &multi_targets_499)
             .await;
-        seal_supersession_for_targets(&roost_multi, seed, "sup-multi-999", &multi_targets_999)
+        seal_supersession_for_targets(&roost_multi, owner, "sup-multi-999", &multi_targets_999)
             .await;
         for i in 1..=30u32 {
             let _ = seal_roost_turn(
                 &roost_multi,
-                seed,
+                owner,
                 "message",
                 &format!("u-after-mega-{i:02}"),
                 "primary",

@@ -2688,8 +2688,6 @@ pub(super) async fn handle_respond_permission(
             has_explicit_outcome,
             explicit_outcome: explicit_outcome.as_ref(),
             answers_val: answers_val.as_ref(),
-            writer_seed_b64: parsed.writer_seed_b64.as_deref(),
-            owner_hex: parsed.owner_hex.as_deref(),
         })
         .await?;
         return encode_result("respondPermission", RespondPermissionResult { state });

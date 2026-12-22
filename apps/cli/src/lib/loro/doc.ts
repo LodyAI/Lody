@@ -36,7 +36,7 @@ import {
   acquireRoostStreamsSyncOwner,
   defaultRoostDatabasePath,
 } from '@/session/roost-node-session';
-import { loadRoostOwnerSeedLegacy } from '@/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '@/session/roost-writer-identity';
 import {
   createRoostSessionBackendFactory,
   type RoostSessionBackendServices,
@@ -1958,9 +1958,9 @@ export class LoroDocumentManager {
     const identityPath = this.resolveNativeRoostIdentityPath(sessionDoc);
     let pending = state.adapters.get(identityPath);
     if (!pending) {
-      pending = loadRoostOwnerSeedLegacy(identityPath).then(
-        (seed) =>
-          new RepoRoostNativeClient(state.client, this.workspaceId, seed, {
+      pending = loadRoostOwnerLegacy(identityPath).then(
+        (owner) =>
+          new RepoRoostNativeClient(state.client, this.workspaceId, owner, {
             expectsCloudSync: () => this.expectsNativeRoostCloudSync(),
           })
       );

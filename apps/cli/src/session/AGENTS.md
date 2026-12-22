@@ -106,7 +106,7 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 
 - [Roost](README.md#roost-history-paging): gate owner/backend. Writers forbid keyring/rotation/fallback,
   removed-history revival, uncertain steer replay/retry and log/receipt pruning. Atomic edits/digests/metadata;
-  agent v2/renderer v3. Roost 0.4.0 `NodeLodyHistory` owns multi-writer input, `adoptPermissionOutcome` and
+  agent v2/renderer v3. Roost `NodeLodyHistory` owns multi-writer input, `adoptPermissionOutcome` and
   `supersede`/`supersedeAndAppend` (rollback unsupported); local causes+RPC stage/code/ID.
   Native proofs gate path reuse/goal read elision; head/watch replaces Loro cursor.
   Scan catch-up receipts outside the writer queue and yield between body pages.

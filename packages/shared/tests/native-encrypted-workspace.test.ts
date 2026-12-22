@@ -1688,12 +1688,12 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(await nativeSupportsRoost(clientA)).toBe(true);
 
     const roostRoom = { kind: 'roost_stream' as const, id: `${ws}:sh:sess-enc-roost-1` };
-    const roostSeed = new Uint8Array(32).fill(0x52);
+    const roostOwner = { ownerId: new Uint8Array(32).fill(0x52) };
     await clientA.createRoom(ws, roostRoom, 'encrypted');
     const first = await clientA.roostWriteBatch(
       ws,
       roostRoom,
-      roostSeed,
+      roostOwner,
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'enc-before-ipc-drop' }) }],
       nativeWriteOptions(clientA, ws)
     );
@@ -1728,7 +1728,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const second = await clientA.roostWriteBatch(
       ws,
       roostRoom,
-      roostSeed,
+      roostOwner,
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'enc-after-ipc-recovery' }) }],
       nativeWriteOptions(clientA, ws)
     );
@@ -2053,7 +2053,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
     const created = await rc.roostWriteBatch(
       offlineWs,
       localRoom,
-      new Uint8Array(32).fill(0x55),
+      { ownerId: new Uint8Array(32).fill(0x55) },
       [{ kind: 'create', contentJson: JSON.stringify({ msg: 'offline-encrypted-write' }) }],
       nativeWriteOptions(d.client, offlineWs)
     );

@@ -186,7 +186,7 @@ describe('createConversationSession backend seam', () => {
       const sessionId = 'roost-cloud-session' as SessionId;
       const machineId = 'roost-cloud-machine' as MachineId;
       const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
-      const author = Identity.fromSeed(new Uint8Array(32).fill(23));
+      const author = Identity.fromLegacySeed(new Uint8Array(32).fill(23));
       const storage = await IndexedDbStorage.open('roost-cloud-source');
       let entropy = 0;
       const store = new Store(storage, () => true, {

@@ -457,16 +457,16 @@ impl WorkspaceSessionCoordinator {
         if let Ok(reply) = self
             .e2ee_engine
             .execute_s5_rpc(
-                crate::e2ee_runtime::ROOST_WRITER_SEED,
+                crate::e2ee_runtime::ROOST_WRITER_OWNER,
                 serde_json::json!({}),
             )
             .await
-            && let Some(seed_b64) = reply
-                .get("seedB64")
+            && let Some(owner_b64) = reply
+                .get("ownerB64")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            && let Ok(owner_hex) = crate::rpc::derive_owner_hex_from_seed(seed_b64)
+            && let Ok(owner_hex) = crate::rpc::roost_owner_hex(owner_b64)
         {
             // Fence against concurrent `halt_for_logout` / `halt_for_e2ee` so an in-flight
             // foreground refresh cannot write a stale/deleted owner key back after logout.

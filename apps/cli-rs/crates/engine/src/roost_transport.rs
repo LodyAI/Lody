@@ -84,7 +84,7 @@ fn read_varint(input: &mut &[u8]) -> PortResult<u64> {
     ))
 }
 
-/// Packs raw Roost v1 update frames into the official `RST1` batch container.
+/// Packs raw Roost update frames into the official `RST1` batch container.
 pub fn pack_rst1_frames(frames: &[Vec<u8>]) -> PortResult<Vec<u8>> {
     if frames.len() > MAX_ROOST_BATCH_UPDATES {
         return Err(PortError::new(
@@ -126,7 +126,7 @@ pub fn pack_rst1_frames(frames: &[Vec<u8>]) -> PortResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Unpacks an `RST1` container into raw Roost v1 update frames.
+/// Unpacks an `RST1` container into raw Roost update frames.
 pub fn unpack_rst1_frames(bytes: &[u8]) -> PortResult<Vec<Vec<u8>>> {
     if bytes.len() > MAX_ROOST_BATCH_BYTES {
         return Err(PortError::new(
@@ -280,7 +280,7 @@ fn roost_events_head_cursor(
 }
 
 fn extract_roost_frame_turn_id_hex(frame: &[u8]) -> Option<String> {
-    if frame.len() < 17 || frame[0] != 1 {
+    if frame.len() < 17 || !matches!(frame[0], 1 | 2) {
         return None;
     }
     Some(hex::encode(&frame[1..17]))

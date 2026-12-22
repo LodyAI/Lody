@@ -2725,6 +2725,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
+ "ed25519-dalek 2.2.0",
  "flock-rs",
  "hex",
  "lody-ports",
@@ -3084,7 +3085,7 @@ dependencies = [
 [[package]]
 name = "loro-e2ee"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=abedba0ff211f00896c697c354b83c07ce1d5aa6#abedba0ff211f00896c697c354b83c07ce1d5aa6"
+source = "git+https://github.com/loro-dev/loro-repo?rev=8e2867230bd9d92f5ce6b582a764510a4af7fd15#8e2867230bd9d92f5ce6b582a764510a4af7fd15"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3106,7 +3107,7 @@ dependencies = [
 [[package]]
 name = "loro-e2ee-core"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=abedba0ff211f00896c697c354b83c07ce1d5aa6#abedba0ff211f00896c697c354b83c07ce1d5aa6"
+source = "git+https://github.com/loro-dev/loro-repo?rev=8e2867230bd9d92f5ce6b582a764510a4af7fd15#8e2867230bd9d92f5ce6b582a764510a4af7fd15"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3170,7 +3171,7 @@ dependencies = [
 [[package]]
 name = "loro-json-patch"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=abedba0ff211f00896c697c354b83c07ce1d5aa6#abedba0ff211f00896c697c354b83c07ce1d5aa6"
+source = "git+https://github.com/loro-dev/loro-repo?rev=8e2867230bd9d92f5ce6b582a764510a4af7fd15#8e2867230bd9d92f5ce6b582a764510a4af7fd15"
 dependencies = [
  "base64 0.22.1",
  "rmpv",
@@ -3182,7 +3183,7 @@ dependencies = [
 [[package]]
 name = "loro-json-patch-loro"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=abedba0ff211f00896c697c354b83c07ce1d5aa6#abedba0ff211f00896c697c354b83c07ce1d5aa6"
+source = "git+https://github.com/loro-dev/loro-repo?rev=8e2867230bd9d92f5ce6b582a764510a4af7fd15#8e2867230bd9d92f5ce6b582a764510a4af7fd15"
 dependencies = [
  "loro",
  "loro-json-patch",
@@ -3209,7 +3210,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-client"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=abedba0ff211f00896c697c354b83c07ce1d5aa6#abedba0ff211f00896c697c354b83c07ce1d5aa6"
+source = "git+https://github.com/loro-dev/loro-repo?rev=8e2867230bd9d92f5ce6b582a764510a4af7fd15#8e2867230bd9d92f5ce6b582a764510a4af7fd15"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3225,7 +3226,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-engine"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=abedba0ff211f00896c697c354b83c07ce1d5aa6#abedba0ff211f00896c697c354b83c07ce1d5aa6"
+source = "git+https://github.com/loro-dev/loro-repo?rev=8e2867230bd9d92f5ce6b582a764510a4af7fd15#8e2867230bd9d92f5ce6b582a764510a4af7fd15"
 dependencies = [
  "base64 0.22.1",
  "fast2s",
@@ -3258,7 +3259,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-ports"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=abedba0ff211f00896c697c354b83c07ce1d5aa6#abedba0ff211f00896c697c354b83c07ce1d5aa6"
+source = "git+https://github.com/loro-dev/loro-repo?rev=8e2867230bd9d92f5ce6b582a764510a4af7fd15#8e2867230bd9d92f5ce6b582a764510a4af7fd15"
 dependencies = [
  "aes-gcm",
  "getrandom 0.3.4",
@@ -3268,7 +3269,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-storage"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=abedba0ff211f00896c697c354b83c07ce1d5aa6#abedba0ff211f00896c697c354b83c07ce1d5aa6"
+source = "git+https://github.com/loro-dev/loro-repo?rev=8e2867230bd9d92f5ce6b582a764510a4af7fd15#8e2867230bd9d92f5ce6b582a764510a4af7fd15"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "getrandom 0.3.4",
@@ -3284,7 +3285,7 @@ dependencies = [
 [[package]]
 name = "loro-repo-types"
 version = "0.2.0"
-source = "git+https://github.com/loro-dev/loro-repo?rev=abedba0ff211f00896c697c354b83c07ce1d5aa6#abedba0ff211f00896c697c354b83c07ce1d5aa6"
+source = "git+https://github.com/loro-dev/loro-repo?rev=8e2867230bd9d92f5ce6b582a764510a4af7fd15#8e2867230bd9d92f5ce6b582a764510a4af7fd15"
 dependencies = [
  "loro-json-patch",
  "loro-repo-ports",
@@ -3307,7 +3308,7 @@ dependencies = [
 [[package]]
 name = "loro-roost"
 version = "0.4.0"
-source = "git+https://github.com/loro-dev/roost?rev=e607667ee794f9938132a69c6c75e924c9ca3d7b#e607667ee794f9938132a69c6c75e924c9ca3d7b"
+source = "git+https://github.com/loro-dev/roost?rev=591dafc5ba05803f17b087104e310150f133790a#591dafc5ba05803f17b087104e310150f133790a"
 dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",

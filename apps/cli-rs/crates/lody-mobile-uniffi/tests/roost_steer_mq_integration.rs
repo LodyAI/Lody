@@ -355,14 +355,14 @@ impl ClientHostBridge for TestHostBridge {
 /// Plaintext-only test E2EE adapter (`REQ-GATE-03` Rule 1: ZERO mock signers!).
 struct PlaintextE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    writer_seed: [u8; 32],
+    writer_owner: [u8; 32],
 }
 
 impl PlaintextE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
-            writer_seed: seed,
+            writer_owner: owner,
         }
     }
 
@@ -408,8 +408,8 @@ impl ClientE2eeEngine for PlaintextE2eeEngine {
         Ok(bytes.to_vec())
     }
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        if method == "lodyInternal/roostWriterOwner" {
+            return Ok(json!({ "ownerB64": STANDARD.encode(self.writer_owner) }));
         }
         Err(PortError::capability_unavailable(method))
     }
@@ -558,7 +558,7 @@ fn test_profile(streams_url: Option<String>) -> ServerProfile {
 async fn start_sim_runtime(
     dir: &std::path::Path,
     cloud: Arc<SimStreamsCloud>,
-    seed: [u8; 32],
+    owner: [u8; 32],
     user_id: &str,
     rpc: Arc<ScriptedRpcPort>,
 ) -> (
@@ -571,7 +571,7 @@ async fn start_sim_runtime(
         RepoEngine::open_dir_with_streams_backend(dir, None, cloud as Arc<dyn StreamsBackend>)
             .expect("open RepoEngine with SimStreamsCloud");
     let client = engine.connect_in_process(ClientOptions::default());
-    let e2ee = Arc::new(PlaintextE2eeEngine::new(seed));
+    let e2ee = Arc::new(PlaintextE2eeEngine::new(owner));
     let profile = test_profile(Some("https://sim-streams.invalid".to_string()));
     let bridge = Arc::new(TestHostBridge {
         rpc,
@@ -697,7 +697,7 @@ async fn load_session_meta_fields(
 
 async fn seal_roost_turn(
     roost: &RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -730,7 +730,7 @@ async fn seal_roost_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
