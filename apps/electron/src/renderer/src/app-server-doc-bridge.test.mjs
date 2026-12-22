@@ -221,7 +221,8 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
   )
   assert.equal(resolveCutoverModuleForIpcChannel('nativeWorkspaceMeta.openDoc'), 'todayBridge')
   assert.equal(resolveCutoverModuleForIpcChannel('e2ee.status'), 'e2eeRuntime')
-  assert.equal(resolveCutoverModuleForIpcChannel('e2ee.seal'), null)
+  assert.equal(resolveCutoverModuleForIpcChannel('e2ee.seal'), 'e2eeRuntime')
+  assert.equal(resolveCutoverModuleForIpcChannel('e2ee.createRecoveryVault'), null)
 
   // `available` probes `workspace/status` over the bridge when `workspaceMeta` is enabled
   const availRes = await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-1' })
@@ -234,7 +235,7 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
   })
 
   // Unimplemented `nativeWorkspaceMeta.open`, disabled `roostSessions`, disabled `e2eeRuntime`,
-  // and custody-only `e2ee.seal` all fall back to Main IPC
+  // and non-cutover `e2ee.createRecoveryVault` all fall back to Main IPC
   const metaOpenRes = await router.invoke('nativeWorkspaceMeta.open', { workspaceId: 'ws-1' })
   assert.equal(metaOpenRes.via, 'fallback')
 
@@ -244,12 +245,12 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
   const disabledE2eeStatus = await router.invoke('e2ee.status', 'ws-1')
   assert.equal(disabledE2eeStatus.via, 'fallback')
 
-  const sealRes = await router.invoke('e2ee.seal', { workspaceId: 'ws-1' })
-  assert.equal(sealRes.via, 'fallback')
+  const recoveryRes = await router.invoke('e2ee.createRecoveryVault', { workspaceId: 'ws-1' })
+  assert.equal(recoveryRes.via, 'fallback')
 
-  // With `e2eeRuntime` enabled, desktop E2EE lifecycle channels (such as `e2ee.status`)
-  // route over `METHOD_CLIENT_EXECUTE` (`domain: "e2ee"`), while not-yet-migrated channels
-  // (`e2ee.managementState`, `e2ee.seal`) stay on Main IPC fallback.
+  // With `e2eeRuntime` enabled, desktop E2EE lifecycle & content channels route over
+  // `METHOD_CLIENT_EXECUTE` (`domain: "e2ee"`), while not-yet-migrated channels
+  // (`e2ee.managementState`) stay on Main IPC fallback.
   cutoverState = {
     enabled: true,
     modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
@@ -1638,6 +1639,294 @@ void test('e2ee.resetIdentity attaches expectedAccountId from auth.getLoginState
       seenCommands[0].payload.expectedAccountId,
       'acct-from-login-state',
       'e2ee.resetIdentity must attach expectedAccountId from active auth session'
+    )
+  } finally {
+    client.close('test_done')
+  }
+})
+
+void test('E2EE-PR 2: renderer router routes content crypto, signed RPC, and local agent pairing channels through lody-app-server with zero Main fallback', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  const seenCommands = []
+  const fallbackInvocations = []
+  const fakeIntent = 'A'.repeat(227)
+
+  port2.on('message', (ev) => {
+    const msg = ev.data
+    if (msg.type !== 'rpc-request' || msg.method !== METHOD_CLIENT_EXECUTE) return
+    const cmd = msg.params.command
+    assert.equal(cmd.domain, 'e2ee', `expected e2ee domain, got ${cmd.domain}`)
+    assert.equal(typeof cmd.workspace_id, 'string', 'e2ee command must carry workspace_id')
+    assert.ok(cmd.workspace_id.length > 0, 'workspace_id must be non-empty')
+    seenCommands.push(cmd)
+
+    let data = {}
+    switch (cmd.action) {
+      case 'desktop_content_streams_token':
+        data = {
+          token: 'tok-e2ee-1',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.lody.example',
+          expiresIn: 300,
+          expiresAt: 1_800_000_000_000,
+          attachmentToken: 'att-tok-1'
+        }
+        break
+      case 'desktop_seal':
+        assert.equal(typeof cmd.payload.plaintextB64, 'string')
+        assert.equal(typeof cmd.payload.additionalDataB64, 'string')
+        data = {
+          headerB64: Buffer.from([3]).toString('base64'),
+          sealedB64: Buffer.from('sealed-frame-bytes').toString('base64')
+        }
+        break
+      case 'desktop_open_content':
+        assert.equal(typeof cmd.payload.sealedB64, 'string')
+        assert.equal(typeof cmd.payload.headerB64, 'string')
+        assert.equal(typeof cmd.payload.additionalDataB64, 'string')
+        data = {
+          plaintextB64: Buffer.from('opened-plaintext-bytes').toString('base64')
+        }
+        break
+      case 'desktop_prepare_dispatch':
+        data = {
+          requestId: '11'.repeat(16),
+          targetMachineId: 'machine-local-1',
+          frameHex: 'ab'.repeat(150),
+          requesterDevice: '22'.repeat(32),
+          requesterDeviceId: '33'.repeat(32),
+          expiresAt: 0,
+          e2eeIntent: fakeIntent
+        }
+        break
+      case 'desktop_accept_dispatch_response':
+        data = {
+          type: 'session/dispatch-turn_response',
+          sessionId: 'sess-1',
+          userTurnId: 'turn-1',
+          accepted: true,
+          disposition: 'accepted'
+        }
+        break
+      case 'desktop_prepare_feature_rpc':
+        data = {
+          requestId: '44'.repeat(16),
+          targetMachineId: 'machine-local-1',
+          frameHex: 'cd'.repeat(150),
+          frames: ['cd'.repeat(150)],
+          requesterDevice: '22'.repeat(32),
+          requesterDeviceId: '33'.repeat(32),
+          expiresAt: 1_800_000_000_000
+        }
+        break
+      case 'desktop_accept_feature_rpc_response':
+        data = { response: { ok: true, result: { pong: true } } }
+        break
+      case 'desktop_sign_permission_response':
+        data = { e2eeIntent: fakeIntent }
+        break
+      case 'desktop_sign_schedule_declaration':
+        data = { e2eeIntent: fakeIntent }
+        break
+      case 'desktop_sign_fork_claim_resolution':
+        data = { envelopeHex: 'ef'.repeat(64) }
+        break
+      case 'desktop_prepare_local_agent':
+        data = {
+          pairingSessionId: '55'.repeat(16),
+          protection: 'os-keystore',
+          admitted: false,
+          deviceId: '66'.repeat(32)
+        }
+        break
+      case 'desktop_admit_local_agent':
+        data = { admitted: true, ready: true }
+        break
+      case 'desktop_reset_local_agent':
+        data = { ok: true }
+        break
+      default:
+        port2.postMessage({
+          type: 'rpc-response',
+          id: msg.id,
+          error: { code: -32601, message: `unknown action ${cmd.action}` }
+        })
+        return
+    }
+    port2.postMessage({
+      type: 'rpc-response',
+      id: msg.id,
+      result: { reply: { kind: 'json', schema_version: 1, data } }
+    })
+  })
+
+  try {
+    const router = createAppServerIpcRouter({
+      docBridge: new AppServerDocBridgeAdapter({ client }),
+      getCutoverState: () => ({
+        enabled: true,
+        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      }),
+      fallbackIpc: {
+        invoke: async (channel) => {
+          if (channel === 'auth.getLoginState') {
+            return { phase: 'authenticated', session: { user: { id: 'acct-e2ee-pr2' } } }
+          }
+          if (channel === 'cli.getState') {
+            return { phase: 'running' }
+          }
+          fallbackInvocations.push(channel)
+          throw new Error(`unexpected Main fallback for ${channel}`)
+        },
+        on: () => () => {},
+        send() {}
+      }
+    })
+
+    const tok = await router.invoke('e2ee.contentStreamsToken', 'ws-e2ee-2', 'old-tok', true)
+    assert.equal(tok.bucketId, 'lody-ec')
+    assert.equal(tok.token, 'tok-e2ee-1')
+
+    const sealed = await router.invoke('e2ee.seal', 'ws-e2ee-2', {
+      epoch: 0,
+      room: { kind: 'doc', docId: 'today-1' },
+      context: {
+        protocol: 'loro-streams-crdt-payload-protection',
+        version: 2,
+        kind: 'update_batch'
+      },
+      plaintext: new Uint8Array([1, 2, 3]),
+      additionalData: new Uint8Array([4, 5])
+    })
+    assert.ok(sealed.header instanceof Uint8Array)
+    assert.deepEqual([...sealed.header], [3])
+    assert.ok(sealed.sealed instanceof Uint8Array)
+    assert.equal(Buffer.from(sealed.sealed).toString('utf8'), 'sealed-frame-bytes')
+
+    const opened = await router.invoke('e2ee.openContent', 'ws-e2ee-2', {
+      room: { kind: 'doc', docId: 'today-1' },
+      context: {
+        protocol: 'loro-streams-crdt-payload-protection',
+        version: 2,
+        kind: 'update_batch'
+      },
+      sealed: new Uint8Array([9, 8, 7]),
+      header: new Uint8Array([3]),
+      additionalData: new Uint8Array([4, 5])
+    })
+    assert.ok(opened instanceof Uint8Array)
+    assert.equal(Buffer.from(opened).toString('utf8'), 'opened-plaintext-bytes')
+
+    const dispatchInput = {
+      sessionId: 'sess-1',
+      userTurnId: 'turn-1',
+      userId: 'user-1',
+      timestamp: '2026-12-22T00:00:00.000Z',
+      inputConfig: { prompt: 'hello', agent: { type: 'acp', id: 'scripted' } }
+    }
+    const preparedDispatch = await router.invoke(
+      'e2ee.prepareDispatch',
+      'ws-e2ee-2',
+      'machine-local-1',
+      dispatchInput
+    )
+    assert.equal(preparedDispatch.e2eeIntent, fakeIntent)
+    assert.equal(preparedDispatch.targetMachineId, 'machine-local-1')
+
+    const ack = await router.invoke(
+      'e2ee.acceptDispatchResponse',
+      'ws-e2ee-2',
+      'machine-local-1',
+      dispatchInput,
+      'fe'.repeat(150)
+    )
+    assert.equal(ack.accepted, true)
+    assert.equal(ack.disposition, 'accepted')
+
+    const featureInput = {
+      requestId: '44'.repeat(16),
+      request: {
+        machineId: 'machine-local-1',
+        workspaceId: 'ws-e2ee-2',
+        method: 'machine/ping',
+        params: {}
+      }
+    }
+    const preparedFeature = await router.invoke('e2ee.prepareFeatureRpc', 'ws-e2ee-2', featureInput)
+    assert.equal(preparedFeature.requestId, '44'.repeat(16))
+    assert.deepEqual(preparedFeature.frames, ['cd'.repeat(150)])
+
+    const featureReply = await router.invoke(
+      'e2ee.acceptFeatureRpcResponse',
+      'ws-e2ee-2',
+      featureInput,
+      'de'.repeat(150)
+    )
+    assert.deepEqual(featureReply, { ok: true, result: { pong: true } })
+
+    const permIntent = await router.invoke('e2ee.signPermissionResponse', 'ws-e2ee-2', {
+      targetMachineId: 'machine-local-1',
+      sessionId: 'sess-1',
+      requestId: 'req-perm-1',
+      outcome: { kind: 'selected', optionId: 'allow' },
+      prompt: {
+        toolCallId: 'tc-1',
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }]
+      }
+    })
+    assert.equal(permIntent, fakeIntent)
+
+    const schedIntent = await router.invoke(
+      'e2ee.signScheduleDeclaration',
+      'ws-e2ee-2',
+      { definition: { scheduleId: 'sched-1', machineId: 'machine-local-1' }, prompt: 'hi' },
+      'manual-1'
+    )
+    assert.equal(schedIntent, fakeIntent)
+
+    const forkRes = await router.invoke('e2ee.signForkClaimResolution', 'ws-e2ee-2', {
+      targetMachineDeviceIdHex: '11'.repeat(32),
+      conflictSignerDeviceIdHex: '22'.repeat(32),
+      conflictPosition: 1,
+      localHeadHex: '33'.repeat(32),
+      claimedHeadHex: '44'.repeat(32)
+    })
+    assert.deepEqual(forkRes, { envelopeHex: 'ef'.repeat(64) })
+
+    const prepAgent = await router.invoke('e2ee.prepareLocalAgent', 'ws-e2ee-2')
+    assert.equal(prepAgent.pairingSessionId, '55'.repeat(16))
+    assert.equal(prepAgent.admitted, false)
+
+    const admitAgent = await router.invoke('e2ee.admitLocalAgent', 'ws-e2ee-2', '55'.repeat(16))
+    assert.deepEqual(admitAgent, { admitted: true, ready: true })
+
+    await router.invoke('e2ee.resetLocalAgent', {
+      workspaceId: 'ws-e2ee-2',
+      resetId: '11111111-2222-4333-8444-555555555555',
+      confirm: true
+    })
+
+    assert.deepEqual(fallbackInvocations, [])
+    assert.deepEqual(
+      seenCommands.map((c) => c.action),
+      [
+        'desktop_content_streams_token',
+        'desktop_seal',
+        'desktop_open_content',
+        'desktop_prepare_dispatch',
+        'desktop_accept_dispatch_response',
+        'desktop_prepare_feature_rpc',
+        'desktop_accept_feature_rpc_response',
+        'desktop_sign_permission_response',
+        'desktop_sign_schedule_declaration',
+        'desktop_sign_fork_claim_resolution',
+        'desktop_prepare_local_agent',
+        'desktop_admit_local_agent',
+        'desktop_reset_local_agent'
+      ]
     )
   } finally {
     client.close('test_done')

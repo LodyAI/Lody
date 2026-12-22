@@ -2558,3 +2558,180 @@ void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently
 
   await rt.shutdown('test_done')
 })
+
+void test('E2EE-PR 2: agentSubsystem connectedWorkspaces propagates into cli.getState().runtime.connectedWorkspaces', async () => {
+  const { runtime } = await loadRuntimeModules()
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    isLocalPlatform: () => false,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-e2ee-pr2-connected-ws.sock',
+      ipcPath: '/tmp/lody-e2ee-pr2-connected-ws.sock',
+      dataDir: '/tmp/lody-e2ee-pr2-connected-ws-data',
+      hostSecret: 'secret-e2ee-pr2',
+      uiToken: 'ui-e2ee-pr2',
+      metadata: { version: '0.1.0', pid: 7777 }
+    }),
+    createHostControl: () => ({
+      isConnected: true,
+      isPreempted: false,
+      connect: async () => ({
+        protocolVersion: 1,
+        serverVersion: '0.1.0',
+        serverInstanceId: 'srv-e2ee-pr2',
+        assignedConnectionId: 'conn-e2ee-pr2',
+        connectionEpoch: 1
+      }),
+      mintUiToken: async () => ({ uiToken: 'ui-e2ee-pr2' }),
+      startDaemon: async () => ({ running: true, state: 'running', pid: 7777, connectionEpoch: 1 }),
+      stopDaemon: async () => ({ stopped: true }),
+      agentSubsystem: {
+        setEnabled: async (enabled) =>
+          enabled
+            ? {
+                running: true,
+                state: 'running',
+                pid: 7777,
+                machineId: 'machine-e2ee-1',
+                cloudSyncActive: true,
+                connectedWorkspaces: [{ id: 'ws-e2ee-paired', name: 'ws-e2ee-paired' }]
+              }
+            : { stopped: true, connectedWorkspaces: [] },
+        status: async () => ({
+          running: true,
+          state: 'running',
+          pid: 7777,
+          machineId: 'machine-e2ee-1',
+          cloudSyncActive: true,
+          connectedWorkspaces: [{ id: 'ws-e2ee-paired', name: 'ws-e2ee-paired' }]
+        })
+      },
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    await rt.setAgentSubsystemEnabled(true)
+    const cliState = rt.getAgentSubsystemCliState({
+      localAgentEnabled: true,
+      preventSleepEnabled: false
+    })
+    assert.equal(cliState.phase, 'running')
+    assert.deepEqual(JSON.parse(JSON.stringify(cliState.runtime?.connectedWorkspaces)), [
+      {
+        id: 'ws-e2ee-paired',
+        name: 'ws-e2ee-paired',
+        slug: null,
+        role: 'member',
+        backendConnection: 'connected'
+      }
+    ])
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})
+
+void test('E2EE-PR 2: logout invalidates access fence without reissuing ports and re-login reissues ports at the new accountEpoch', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let activeAccount = { userId: 'user-a', generation: 1 }
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => activeAccount,
+    getVerifiedSessionAccountId: () => activeAccount.userId,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    }
+  }
+  const emitIdentity = (next) => {
+    activeAccount = next
+    for (const listener of identityListeners) listener()
+  }
+
+  const fenceUpdates = []
+  const reissuedScopes = []
+  const rt = new runtime.AppServerRuntime({
+    isLocalPlatform: () => false,
+    authService,
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'env',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      ipcPath: '/tmp/lody-reissue.sock',
+      dataDir: '/tmp/lody-reissue',
+      hostSecret: 'host-secret-reissue',
+      uiToken: 'ui-tok-reissue'
+    }),
+    createHostControl: () => ({
+      connect: async () => ({ serverInstanceId: 'srv-reissue', connectionEpoch: 1 }),
+      mintUiToken: async () => ({ uiToken: 'ui-tok-reissue' }),
+      startDaemon: async () => ({ running: true, pid: 8888 }),
+      stopDaemon: async () => ({ stopped: true }),
+      agentSubsystem: {
+        setEnabled: async (enabled) => (enabled ? { running: true, pid: 8888 } : { stopped: true }),
+        status: async () => ({ running: true, pid: 8888 })
+      },
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: (accountEpoch, workspaceEpoch, reason) => {
+        fenceUpdates.push({ accountEpoch, workspaceEpoch, reason })
+      },
+      reissueActiveWindowPorts: async (resolveScope) => {
+        const scope = await resolveScope({})
+        reissuedScopes.push(JSON.parse(JSON.stringify(scope)))
+        return 1
+      },
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  try {
+    assert.equal(await rt.start(), true)
+    emitIdentity({ userId: null, generation: 2 })
+    assert.deepEqual(fenceUpdates, [
+      { accountEpoch: 2, workspaceEpoch: 1, reason: 'account_signed_out' }
+    ])
+    assert.equal(reissuedScopes.length, 0, 'sign-out must not reissue ports')
+
+    emitIdentity({ userId: 'user-a', generation: 3 })
+    await new Promise((r) => setImmediate(r))
+    assert.deepEqual(fenceUpdates[1], {
+      accountEpoch: 3,
+      workspaceEpoch: 1,
+      reason: 'account_switched'
+    })
+    assert.equal(reissuedScopes.length, 1, 're-login must reissue ports at the new accountEpoch')
+    assert.deepEqual(reissuedScopes[0], {
+      accountId: 'user-a',
+      workspaceIds: ['*'],
+      accountEpoch: 3,
+      workspaceEpoch: 1
+    })
+  } finally {
+    await rt.shutdown('test_done')
+  }
+})

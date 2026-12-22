@@ -1,0 +1,1314 @@
+use super::*;
+use crate::ClientReply;
+use crate::e2ee::E2eeCloudRpcPort;
+use crate::e2ee_endpoints::E2eeConvexEndpoint;
+use crate::host_bridge::{ClientHostBridge, KekCustodyPort};
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
+use lody_core::{
+    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
+    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+};
+use lody_ports::{
+    MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
+    StreamsSyncToken, UserId as PortUserId, VirtualClock, WorkspaceId,
+};
+use loro_e2ee::loro_e2ee_core::content::{
+    ContentPurpose, derive_content_key_v1, parse_p384_signing_key, seal_content_v1_with_nonce,
+};
+use loro_e2ee::loro_e2ee_core::pq_sig::{derive_device_p384_key, device_verify};
+use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
+use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
+    DeviceEvidenceFields, sign_device_evidence_with_rnd,
+};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{DeviceKind, KeyBundle};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::{
+    Operation, hash_record_bytes, sign_ordinary_record_with_rng,
+};
+use loro_e2ee::loro_e2ee_core::{ProtocolProfile, cbor};
+use loro_e2ee::{E2eeStore, SqliteE2eeStore};
+use loro_repo_client::loro_repo_types::{
+    ClientEnvelope, KEYRING_SECRET_FRAME_TAG, RpcResult, ServerMessage, TxId, decode_json_body,
+    decode_keyring_secret_frame, encode_length_prefixed,
+};
+use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
+use parking_lot::Mutex as SyncMutex;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "lody-pr2-{label}-{}-{}",
+        std::process::id(),
+        hex::encode(random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+struct Pr2TestBackend {
+    profile: ServerProfile,
+    account_id: String,
+}
+
+#[async_trait]
+impl AuthAndAccessPort for Pr2TestBackend {
+    async fn verify_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+    async fn register_machine(&self, _w: &WorkspaceId, _m: &MachineId) -> PortResult<()> {
+        Ok(())
+    }
+    async fn current_user_id(&self) -> PortResult<Option<PortUserId>> {
+        Ok(Some(PortUserId(self.account_id.clone())))
+    }
+}
+
+#[async_trait]
+impl StreamsTokenPort for Pr2TestBackend {
+    async fn mint_streams_sync_token(&self, _w: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        Err(PortError::capability_unavailable("offline"))
+    }
+}
+
+impl LodyControlBackend for Pr2TestBackend {
+    fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+        self
+    }
+    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        self
+    }
+}
+
+#[derive(Default)]
+struct Pr2TestKekPort {
+    wrapped: SyncMutex<BTreeMap<(String, String), Vec<u8>>>,
+}
+
+#[async_trait]
+impl KekCustodyPort for Pr2TestKekPort {
+    async fn load_kek(&self, ns: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
+        Ok(self
+            .wrapped
+            .lock()
+            .get(&(ns.to_string(), key_id.to_string()))
+            .cloned())
+    }
+    async fn store_kek(&self, ns: &str, key_id: &str, wrapped_kek: &[u8]) -> PortResult<()> {
+        self.wrapped
+            .lock()
+            .insert((ns.to_string(), key_id.to_string()), wrapped_kek.to_vec());
+        Ok(())
+    }
+    async fn delete_kek(&self, ns: &str, key_id: &str) -> PortResult<()> {
+        self.wrapped
+            .lock()
+            .remove(&(ns.to_string(), key_id.to_string()));
+        Ok(())
+    }
+    async fn wrap_kek(
+        &self,
+        ns: &str,
+        key_id: &str,
+        plaintext_kek: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        let mut out = vec![0x5Au8];
+        out.extend_from_slice(plaintext_kek);
+        self.wrapped
+            .lock()
+            .insert((ns.to_string(), key_id.to_string()), out.clone());
+        Ok(Some(out))
+    }
+    async fn unwrap_kek(
+        &self,
+        ns: &str,
+        key_id: &str,
+        wrapped_kek: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        let key = (ns.to_string(), key_id.to_string());
+        if self.wrapped.lock().get(&key).map(Vec::as_slice) != Some(wrapped_kek)
+            || wrapped_kek.first() != Some(&0x5Au8)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "wrapped kek mismatch",
+            ));
+        }
+        Ok(Some(wrapped_kek[1..].to_vec()))
+    }
+}
+
+struct Pr2TestHostBridge {
+    kek: Arc<Pr2TestKekPort>,
+}
+
+#[async_trait]
+impl ClientHostBridge for Pr2TestHostBridge {
+    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+        Ok(Some("bearer-pr2-test".to_string()))
+    }
+    fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+        Some(self.kek.as_ref())
+    }
+}
+
+#[derive(Default)]
+struct Pr2CloudRpcStub {
+    token_requests: SyncMutex<Vec<String>>,
+    appended_records: SyncMutex<Vec<Value>>,
+    mailbox_puts: SyncMutex<Vec<Value>>,
+}
+
+#[async_trait]
+impl E2eeCloudRpcPort for Pr2CloudRpcStub {
+    async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
+        match endpoint {
+            E2eeConvexEndpoint::E2eeContentStreamsToken {
+                workspace_id,
+                credential,
+                ..
+            } => {
+                assert_eq!(
+                    credential.len(),
+                    64,
+                    "must send 32-byte hex device credential"
+                );
+                self.token_requests.lock().push(workspace_id);
+                Ok(json!({
+                    "token": "streams-grant-v2",
+                    "bucketId": "lody-ec",
+                    "gatewayBaseUrl": "https://streams.lody.test",
+                    "expiresIn": 300,
+                    "expiresAt": 1_800_000_000_000u64,
+                    "attachmentToken": "att-grant-v2",
+                }))
+            }
+            E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                workspace_id,
+                request_id,
+                record_hex,
+                credential_hash,
+                machine_pairing_session_id,
+                evidence_hex,
+            } => {
+                let raw = hex::decode(&record_hex).expect("record hex");
+                let hash = hex::encode(
+                    hash_record_bytes(&raw, &ProtocolProfile::LODY_V1).expect("hash record"),
+                );
+                self.appended_records.lock().push(json!({
+                    "workspaceId": workspace_id,
+                    "requestId": request_id,
+                    "recordHex": record_hex,
+                    "recordHash": hash,
+                    "credentialHash": credential_hash,
+                    "machinePairingSessionId": machine_pairing_session_id,
+                    "evidenceHex": evidence_hex,
+                }));
+                Ok(json!({
+                    "status": "committed",
+                    "recordHash": hash,
+                }))
+            }
+            E2eeConvexEndpoint::E2eeMailboxPut {
+                workspace_id,
+                id,
+                frame_hex,
+                ..
+            } => {
+                self.mailbox_puts.lock().push(json!({
+                    "workspaceId": workspace_id,
+                    "id": id,
+                    "frameHex": frame_hex,
+                }));
+                Ok(json!({
+                    "id": id,
+                    "frameHex": frame_hex,
+                }))
+            }
+            other => Err(PortError::capability_unavailable(&format!(
+                "unmocked endpoint {:?}",
+                other
+            ))),
+        }
+    }
+}
+
+fn spawn_pr2_repo_client() -> (Arc<RepoClient>, tokio::task::JoinHandle<()>) {
+    let (client_io, server_io) = duplex(128 * 1024);
+    let srv = tokio::spawn(async move {
+        let (mut r, mut w) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while r.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if r.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            if body.first() == Some(&KEYRING_SECRET_FRAME_TAG) {
+                if let Ok((k_env, _)) = decode_keyring_secret_frame(&body) {
+                    let reply = ServerMessage::Ok {
+                        req_id: k_env.req_id,
+                        data: RpcResult::Ack {
+                            tx_id: TxId(0),
+                            room_tx_id: TxId(0),
+                            receiving_held: false,
+                        },
+                    };
+                    if let Ok(frame) = encode_length_prefixed(&reply)
+                        && (w.write_all(&frame).await.is_err() || w.flush().await.is_err())
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(0),
+                    room_tx_id: TxId(0),
+                    receiving_held: false,
+                },
+            };
+            if let Ok(frame) = encode_length_prefixed(&reply)
+                && (w.write_all(&frame).await.is_err() || w.flush().await.is_err())
+            {
+                break;
+            }
+        }
+    });
+    let repo = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    (repo, srv)
+}
+
+fn pr2_profile() -> ServerProfile {
+    ServerProfile {
+        server_id: ServerId::official_cloud(),
+        server_origin: "https://api.lody.test".to_string(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "pr2-test".to_string(),
+            control_api_url: "https://api.lody.test".to_string(),
+            auth_issuer_url: "https://api.lody.test".to_string(),
+            site_origin: Some("https://api.lody.test".to_string()),
+            auth_methods: Vec::new(),
+            streams_sync_url: Some("https://streams.lody.test".to_string()),
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities::local_only(),
+        },
+        network: BackendNetworkPolicy::default(),
+    }
+}
+
+async fn setup_pr2_engine_with_workspace(
+    dir: &Path,
+    account_id: &str,
+    ws: &WorkspaceId,
+) -> (
+    Arc<LoroE2eeRuntimeEngine>,
+    Arc<Pr2CloudRpcStub>,
+    String,
+    tokio::task::JoinHandle<()>,
+) {
+    let (repo, srv) = spawn_pr2_repo_client();
+    let kek = Arc::new(Pr2TestKekPort::default());
+    let bridge = Arc::new(Pr2TestHostBridge { kek });
+    let cloud = Arc::new(Pr2CloudRpcStub::default());
+    let store: Arc<dyn E2eeStore> =
+        Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("open sqlite"));
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            repo,
+            Arc::new(Pr2TestBackend {
+                profile: pr2_profile(),
+                account_id: account_id.to_string(),
+            }),
+            bridge,
+            store,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        )
+        .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
+    );
+    engine
+        .pins
+        .load_and_bind(dir, ServerId::official_cloud().as_str())
+        .expect("bind pins dir");
+
+    let ClientReply::Json { data: prep, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": "req_pr2_content_001",
+                "name": "PR2 Vault",
+                "slug": "pr2-vault",
+            }),
+        )
+        .await
+        .expect("prepare creation")
+    else {
+        panic!("expected json");
+    };
+    let genesis_hex = prep["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .execute_e2ee_command(
+            ws,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws.0,
+                "genesisHash": genesis_hex,
+                "requestId": "req_pr2_content_001",
+            }),
+        )
+        .await
+        .expect("record created");
+    engine
+        .execute_e2ee_command(
+            ws,
+            "desktop_open",
+            json!({
+                "expectedAccountId": account_id,
+                "readerOwner": "win-1",
+            }),
+        )
+        .await
+        .expect("desktop open");
+
+    (engine, cloud, genesis_hex, srv)
+}
+
+#[tokio::test]
+async fn e2ee_pr2_content_crypto_seal_open_and_streams_token() {
+    let dir = make_temp_dir("content");
+    let ws = WorkspaceId("ws-pr2-content".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (engine, cloud, _genesis, srv) =
+        setup_pr2_engine_with_workspace(&dir, account_id, &ws).await;
+
+    // 1. contentStreamsToken passes device credential + rejectedToken + rpcOnly
+    let ClientReply::Json { data: tok, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_content_streams_token",
+            json!({ "rejectedToken": "stale-tok", "rpcOnly": true }),
+        )
+        .await
+        .expect("desktop_content_streams_token must succeed")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(tok["token"], "streams-grant-v2");
+    assert_eq!(tok["bucketId"], "lody-ec");
+    assert_eq!(*cloud.token_requests.lock(), vec![ws.0.clone()]);
+
+    // 2. seal + openContent round-trip across meta, doc, flock, and roost (update_batch + snapshot)
+    let rooms = vec![
+        (json!({ "kind": "meta" }), "update_batch", None),
+        (json!({ "kind": "meta" }), "snapshot", Some("0")),
+        (
+            json!({ "kind": "doc", "docId": "today:2026-12-22" }),
+            "update_batch",
+            None,
+        ),
+        (
+            json!({ "kind": "flock", "flockDocId": format!("{}:fl:main", ws.0) }),
+            "update_batch",
+            None,
+        ),
+        (
+            json!({ "kind": "roost", "streamId": format!("{}:sh:sess-1", ws.0) }),
+            "update_batch",
+            None,
+        ),
+    ];
+    for (room, kind, offset) in rooms {
+        let plaintext = format!("secret-payload-{kind}-{room}").into_bytes();
+        let aad = b"streams-envelope-aad".to_vec();
+        let mut ctx = json!({
+            "protocol": "loro-streams-crdt-payload-protection",
+            "version": 2,
+            "kind": kind,
+        });
+        if let Some(off) = offset {
+            ctx["continuationOffset"] = json!(off);
+        }
+        let ClientReply::Json { data: sealed, .. } = engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_seal",
+                json!({
+                    "epoch": 0,
+                    "room": room,
+                    "context": ctx,
+                    "plaintextB64": B64_STD.encode(&plaintext),
+                    "additionalDataB64": B64_STD.encode(&aad),
+                }),
+            )
+            .await
+            .expect("desktop_seal must succeed")
+        else {
+            panic!("expected json");
+        };
+        let header = B64_STD
+            .decode(sealed["headerB64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(header, if kind == "snapshot" { vec![4] } else { vec![3] });
+
+        let ClientReply::Json { data: opened, .. } = engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open_content",
+                json!({
+                    "room": room,
+                    "context": ctx,
+                    "headerB64": sealed["headerB64"],
+                    "sealedB64": sealed["sealedB64"],
+                    "additionalDataB64": B64_STD.encode(&aad),
+                }),
+            )
+            .await
+            .expect("desktop_open_content must succeed")
+        else {
+            panic!("expected json");
+        };
+        let roundtrip = B64_STD
+            .decode(opened["plaintextB64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(roundtrip, plaintext);
+
+        // Tampering with AAD must fail
+        let tamper_err = engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open_content",
+                json!({
+                    "room": room,
+                    "context": ctx,
+                    "headerB64": sealed["headerB64"],
+                    "sealedB64": sealed["sealedB64"],
+                    "additionalDataB64": B64_STD.encode(b"tampered-aad"),
+                }),
+            )
+            .await
+            .expect_err("tampered AAD must fail openContent");
+        assert!(tamper_err.message.contains("e2ee_"));
+    }
+
+    // 3. Roost snapshot must reject with e2ee_invalid-input
+    let roost_snap_err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_seal",
+            json!({
+                "epoch": 0,
+                "room": { "kind": "roost", "streamId": format!("{}:sh:sess-1", ws.0) },
+                "context": {
+                    "protocol": "loro-streams-crdt-payload-protection",
+                    "version": 2,
+                    "kind": "snapshot",
+                },
+                "plaintextB64": B64_STD.encode(b"bad"),
+                "additionalDataB64": B64_STD.encode(b"aad"),
+            }),
+        )
+        .await
+        .expect_err("roost snapshot must reject");
+    assert!(roost_snap_err.message.contains("e2ee_invalid-input"));
+
+    // 4. Future epoch hint on seal must reject
+    let future_epoch_err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_seal",
+            json!({
+                "epoch": 99,
+                "room": { "kind": "meta" },
+                "context": {
+                    "protocol": "loro-streams-crdt-payload-protection",
+                    "version": 2,
+                    "kind": "update_batch",
+                },
+                "plaintextB64": B64_STD.encode(b"bad"),
+                "additionalDataB64": B64_STD.encode(b"aad"),
+            }),
+        )
+        .await
+        .expect_err("future epoch must reject");
+    assert!(future_epoch_err.message.contains("e2ee_"));
+
+    // 5. Closing reader causes subsequent seal/token to fail with e2ee_not_open
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_close",
+            json!({ "expectedAccountId": account_id, "readerOwner": "win-1" }),
+        )
+        .await
+        .expect("close reader");
+    let closed_err = engine
+        .execute_e2ee_command(&ws, "desktop_content_streams_token", json!({}))
+        .await
+        .expect_err("closed workspace must fail with e2ee_not_open");
+    assert!(closed_err.message.contains("e2ee_not_open"));
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn e2ee_pr2_signed_rpc_dispatch_feature_and_intents() {
+    let dir = make_temp_dir("rpc");
+    let ws = WorkspaceId("ws-pr2-rpc".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let (engine, _cloud, genesis_hex, srv) =
+        setup_pr2_engine_with_workspace(&dir, account_id, &ws).await;
+    let genesis: [u8; 32] = hex::decode(&genesis_hex).unwrap().try_into().unwrap();
+    let machine_id = "machine-pr2-1";
+
+    // Admit a synthetic machine device directly into the verified ledger via desktop_ingest_ledger_records
+    let machine_secrets = NodeDeviceSecrets {
+        transport_seed: [0x11; 32],
+        encryption_seed: [0x22; 32],
+        signature_seed: [0x33; 32],
+    };
+    let profile = ProtocolProfile::LODY_V1;
+    let machine_ident = machine_secrets.derive_identity(&profile).unwrap();
+    let machine_kb = KeyBundle::from_parts(
+        &machine_ident.control_public_key,
+        &machine_ident.signing_public_key,
+        &machine_ident.encryption_public_key,
+        &machine_ident.transport_public_key,
+    )
+    .unwrap();
+    let custody = engine.unseal_workspace_custody(&ws).await.unwrap();
+    let (head, len) = custody.checkpoint.unwrap();
+    let ev_fields = DeviceEvidenceFields {
+        genesis,
+        kind: DeviceKind::Machine,
+        target_membership_id: custody.member_id,
+        machine_id: Some(machine_id.to_string()),
+        key_bundle: machine_kb.clone(),
+    };
+    let (_ev_bytes, ev_digest) = sign_device_evidence_with_rnd(
+        &machine_secrets.signature_seed,
+        &ev_fields,
+        &[0x44; 32],
+        &profile,
+    )
+    .unwrap();
+    let (caps_rec, caps_hash) = sign_ordinary_record_with_rng(
+        &custody.signature_seed(),
+        &custody.device_id,
+        &head,
+        &Operation::DeclareCapabilities {
+            capabilities: vec![1, 2],
+        },
+        &mut loro_e2ee::clock::OsCryptoRng,
+        &profile,
+    )
+    .unwrap();
+    let op = Operation::AdmitDevice {
+        kind: DeviceKind::Machine,
+        key_bundle: machine_kb,
+        possession_digest: ev_digest,
+        machine_id: Some(machine_id.to_string()),
+        replaces: None,
+    };
+    let (admit_rec, admit_hash) = sign_ordinary_record_with_rng(
+        &custody.signature_seed(),
+        &custody.device_id,
+        &caps_hash,
+        &op,
+        &mut loro_e2ee::clock::OsCryptoRng,
+        &profile,
+    )
+    .unwrap();
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_ingest_ledger_records",
+            json!({
+                "page": {
+                    "workspaceId": ws.0,
+                    "genesisHash": genesis_hex,
+                    "startIndex": len,
+                    "recordsHex": [hex::encode(&caps_rec), hex::encode(&admit_rec)],
+                    "checkpoint": {
+                        "length": len + 2,
+                        "headHash": hex::encode(admit_hash),
+                    },
+                    "position": format!("p1:{}:{}:{}", ws.0, len + 2, hex::encode(admit_hash)),
+                }
+            }),
+        )
+        .await
+        .expect("ingest machine admission record");
+
+    // 1. prepareDispatch -> verify original reuse -> machine seals ACK -> acceptDispatchResponse
+    let dispatch_input = json!({
+        "sessionId": "sess-pr2-1",
+        "userTurnId": "turn-pr2-1",
+        "userId": account_id,
+        "timestamp": "2026-12-22T00:00:00.000Z",
+        "inputConfig": {
+            "prompt": "hello encrypted world",
+            "cliType": "builtin",
+            "agentType": "claude-code",
+        }
+    });
+    let ClientReply::Json { data: prep1, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_prepare_dispatch",
+            json!({
+                "targetMachineId": machine_id,
+                "input": dispatch_input,
+            }),
+        )
+        .await
+        .expect("desktop_prepare_dispatch must succeed")
+    else {
+        panic!("expected json");
+    };
+    let ClientReply::Json { data: prep2, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_prepare_dispatch",
+            json!({
+                "targetMachineId": machine_id,
+                "input": dispatch_input,
+            }),
+        )
+        .await
+        .expect("second prepareDispatch must reuse original")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(prep1["requestId"], prep2["requestId"]);
+    assert_eq!(prep1["frameHex"], prep2["frameHex"]);
+    assert_eq!(prep1["e2eeIntent"].as_str().unwrap().len(), 227);
+
+    // Machine opens request frame and seals ACK response frame
+    let req_frame = hex::decode(prep1["frameHex"].as_str().unwrap()).unwrap();
+    let req_id_bytes = hex::decode(prep1["requestId"].as_str().unwrap()).unwrap();
+    let epoch_key = custody.open_epoch_by_number(0).unwrap().unwrap();
+    let resource = format!("rpc:{}", URL_SAFE_NO_PAD.encode(machine_id.as_bytes()));
+    let resp_key = derive_content_key_v1(
+        &epoch_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::RpcResponse,
+    )
+    .unwrap();
+    let machine_p384 = derive_device_p384_key(&machine_secrets.signature_seed, &profile);
+    let (machine_signer, _) = parse_p384_signing_key(machine_p384.private_scalar()).unwrap();
+    let req_digest: [u8; 32] = Sha256::digest(&req_frame).into();
+    let ack_json = serde_json::to_vec(&json!({
+        "type": "session/dispatch-turn_response",
+        "sessionId": "sess-pr2-1",
+        "userTurnId": "turn-pr2-1",
+        "accepted": true,
+        "disposition": "accepted",
+    }))
+    .unwrap();
+    let mut resp_body = vec![0u8];
+    resp_body.extend_from_slice(&req_id_bytes);
+    resp_body.extend_from_slice(&req_digest);
+    resp_body.push(0u8); // kind = progress
+    resp_body.extend_from_slice(&0u32.to_be_bytes());
+    resp_body.extend_from_slice(&(ack_json.len() as u32).to_be_bytes());
+    resp_body.extend_from_slice(&ack_json);
+    let resp_frame = seal_content_v1_with_nonce(
+        &resp_key,
+        &genesis,
+        0,
+        &resource,
+        ContentPurpose::RpcResponse,
+        None,
+        &machine_ident.device_id,
+        &machine_signer,
+        &[],
+        &resp_body,
+        &[0x77; 24],
+    )
+    .unwrap();
+
+    let ClientReply::Json { data: ack, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_accept_dispatch_response",
+            json!({
+                "targetMachineId": machine_id,
+                "input": dispatch_input,
+                "frameHex": hex::encode(&resp_frame),
+            }),
+        )
+        .await
+        .expect("acceptDispatchResponse must succeed")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(ack["accepted"], true);
+    assert_eq!(ack["disposition"], "accepted");
+
+    // 2. prepareFeatureRpc + multi-page acceptFeatureRpcResponse
+    let feat_req_id = "ab".repeat(16);
+    let feature_input = json!({
+        "requestId": feat_req_id,
+        "request": {
+            "workspaceId": ws.0,
+            "machineId": machine_id,
+            "method": "machine/ping",
+            "params": {},
+        }
+    });
+    let ClientReply::Json {
+        data: feat_prep, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_prepare_feature_rpc",
+            json!({ "input": feature_input }),
+        )
+        .await
+        .expect("prepareFeatureRpc must succeed")
+    else {
+        panic!("expected json");
+    };
+    let feat_frames: Vec<Vec<u8>> = feat_prep["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| hex::decode(v.as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(feat_frames.len(), 1);
+    let mut feat_hasher = Sha256::new();
+    for f in &feat_frames {
+        feat_hasher.update((f.len() as u32).to_be_bytes());
+        feat_hasher.update(f);
+    }
+    let feat_digest: [u8; 32] = feat_hasher.finalize().into();
+    let outcome_bytes =
+        serde_json::to_vec(&json!({ "ok": true, "result": { "pong": 42 } })).unwrap();
+    let split = outcome_bytes.len() / 2;
+    let pages = [&outcome_bytes[..split], &outcome_bytes[split..]];
+    let feat_req_id_bytes = hex::decode(&feat_req_id).unwrap();
+    let mut sealed_pages = Vec::new();
+    for (seq, chunk) in pages.iter().enumerate() {
+        let mut p_payload = Vec::new();
+        p_payload.extend_from_slice(&(pages.len() as u32).to_be_bytes());
+        p_payload.extend_from_slice(&(outcome_bytes.len() as u32).to_be_bytes());
+        p_payload.extend_from_slice(chunk);
+        let mut body = vec![0u8];
+        body.extend_from_slice(&feat_req_id_bytes);
+        body.extend_from_slice(&feat_digest);
+        body.push(if seq + 1 == pages.len() { 1u8 } else { 0u8 });
+        body.extend_from_slice(&(seq as u32).to_be_bytes());
+        body.extend_from_slice(&(p_payload.len() as u32).to_be_bytes());
+        body.extend_from_slice(&p_payload);
+        let frame = seal_content_v1_with_nonce(
+            &resp_key,
+            &genesis,
+            0,
+            &resource,
+            ContentPurpose::RpcResponse,
+            None,
+            &machine_ident.device_id,
+            &machine_signer,
+            &[],
+            &body,
+            &[0x80 + seq as u8; 24],
+        )
+        .unwrap();
+        sealed_pages.push(hex::encode(frame));
+    }
+    let ClientReply::Json { data: r0, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_accept_feature_rpc_response",
+            json!({ "input": feature_input, "frameHex": sealed_pages[0] }),
+        )
+        .await
+        .expect("page 0 accept")
+    else {
+        panic!("expected json");
+    };
+    assert!(
+        r0["response"].is_null(),
+        "page 0 must return null until page 1 arrives"
+    );
+    let ClientReply::Json { data: r1, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_accept_feature_rpc_response",
+            json!({ "input": feature_input, "frameHex": sealed_pages[1] }),
+        )
+        .await
+        .expect("page 1 accept")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(
+        r1["response"],
+        json!({ "ok": true, "result": { "pong": 42 } })
+    );
+
+    // 3. signPermissionResponse, signScheduleDeclaration, signForkClaimResolution
+    let ClientReply::Json { data: perm, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_sign_permission_response",
+            json!({
+                "input": {
+                    "targetMachineId": machine_id,
+                    "sessionId": "sess-pr2-1",
+                    "requestId": "perm-req-1",
+                    "outcome": { "outcome": "selected", "optionId": "allow" },
+                    "prompt": {
+                        "toolCallId": "tc-1",
+                        "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }],
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("signPermissionResponse")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(perm["e2eeIntent"].as_str().unwrap().len(), 227);
+
+    let ClientReply::Json { data: sched, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_sign_schedule_declaration",
+            json!({
+                "document": {
+                    "definition": {
+                        "scheduleId": "sched-1",
+                        "machineId": machine_id,
+                        "title": "Cosmetic",
+                        "enabled": true,
+                        "destination": { "kind": "new_session" },
+                    },
+                    "prompt": "Run daily check",
+                },
+                "manualRunKey": "run-1",
+            }),
+        )
+        .await
+        .expect("signScheduleDeclaration")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(sched["e2eeIntent"].as_str().unwrap().len(), 227);
+
+    let ClientReply::Json { data: fork, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_sign_fork_claim_resolution",
+            json!({
+                "input": {
+                    "targetMachineDeviceIdHex": hex::encode(machine_ident.device_id),
+                    "conflictSignerDeviceIdHex": "55".repeat(32),
+                    "conflictPosition": 1,
+                    "localHeadHex": hex::encode(admit_hash),
+                    "claimedHeadHex": "66".repeat(32),
+                    "requestIdHex": "77".repeat(16),
+                }
+            }),
+        )
+        .await
+        .expect("signForkClaimResolution")
+    else {
+        panic!("expected json");
+    };
+    let env_bytes = hex::decode(fork["envelopeHex"].as_str().unwrap()).unwrap();
+    let decoded = cbor::decode_bounded(&env_bytes, &cbor::CborLimits::default()).unwrap();
+    let cbor::CborValue::Array(items) = decoded else {
+        panic!("expected 2-element CBOR array");
+    };
+    assert_eq!(items.len(), 2);
+    let cbor::CborValue::Bytes(body_bytes) = &items[0] else {
+        panic!("body bytes");
+    };
+    let cbor::CborValue::Bytes(sig_bytes) = &items[1] else {
+        panic!("sig bytes");
+    };
+    assert_eq!(sig_bytes.len(), 96);
+    let personal_ident = custody.secrets.derive_identity(&profile).unwrap();
+    device_verify(
+        &personal_ident.signing_public_key,
+        b"lody-e2ee/fork-resolution/v1\0",
+        body_bytes,
+        sig_bytes,
+    )
+    .expect("fork resolution P-384 signature must verify");
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn e2ee_pr2_local_agent_prepare_admit_and_reset() {
+    use super::super::desktop_local_agent::LocalAgentE2eeControlPort;
+    use lody_core::e2ee::machine_pairing::{
+        LocalE2eePairingRequestV2, LocalE2eePrepareReplyV2, LocalE2eePrepareResponseV2,
+        LocalE2eePrepareSupersededResponse, MachineKeyProtection,
+    };
+    use loro_e2ee::E2eeBackend;
+    use loro_e2ee::loro_e2ee_core::pq_sig::SignatureSeed;
+    use loro_e2ee::loro_e2ee_core::protocol::pairing::{
+        DeviceCredentialBinding, sign_device_credential_binding,
+    };
+
+    struct MockLocalAgentControl {
+        machine_id: String,
+        secrets: NodeDeviceSecrets,
+        fail_first_superseded: std::sync::atomic::AtomicBool,
+        activated: SyncMutex<Vec<Value>>,
+        resets: SyncMutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl LocalAgentE2eeControlPort for MockLocalAgentControl {
+        async fn local_machine_id(&self) -> PortResult<String> {
+            Ok(self.machine_id.clone())
+        }
+
+        async fn local_e2ee_pairing(&self, payload: Value) -> PortResult<Value> {
+            let req: LocalE2eePairingRequestV2 = serde_json::from_value(payload).unwrap();
+            match req {
+                LocalE2eePairingRequestV2::Prepare(prep) => {
+                    if self
+                        .fail_first_superseded
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Ok(serde_json::to_value(LocalE2eePrepareReplyV2::Superseded(
+                            LocalE2eePrepareSupersededResponse {
+                                machine_id: self.machine_id.clone(),
+                                pairing_session_id: prep.pairing_session_id,
+                            },
+                        ))
+                        .unwrap());
+                    }
+                    let profile = ProtocolProfile::LODY_V1;
+                    let ident = self.secrets.derive_identity(&profile).unwrap();
+                    let kb = KeyBundle::from_parts(
+                        &ident.control_public_key,
+                        &ident.signing_public_key,
+                        &ident.encryption_public_key,
+                        &ident.transport_public_key,
+                    )
+                    .unwrap();
+                    let ev_fields = DeviceEvidenceFields {
+                        genesis: prep.genesis_hash,
+                        kind: DeviceKind::Machine,
+                        target_membership_id: prep.membership_id,
+                        machine_id: Some(self.machine_id.clone()),
+                        key_bundle: kb,
+                    };
+                    let (ev_bytes, _) = sign_device_evidence_with_rnd(
+                        &self.secrets.signature_seed,
+                        &ev_fields,
+                        &[0x91; 32],
+                        &profile,
+                    )
+                    .unwrap();
+                    let cred_hash: [u8; 32] = Sha256::digest(b"machine-cred-pr2").into();
+                    let binding = DeviceCredentialBinding {
+                        genesis: prep.genesis_hash,
+                        pairing_session_id: prep.pairing_session_id,
+                        device_id: ident.device_id,
+                        credential_hash: cred_hash,
+                    };
+                    let sig_seed = SignatureSeed::from_bytes(self.secrets.signature_seed);
+                    let sig =
+                        sign_device_credential_binding(&binding, &sig_seed, &profile).unwrap();
+                    let resp = LocalE2eePrepareResponseV2 {
+                        machine_id: self.machine_id.clone(),
+                        pairing_session_id: prep.pairing_session_id,
+                        device_id: ident.device_id,
+                        possession_evidence: ev_bytes,
+                        credential_hash: cred_hash,
+                        binding_signature: sig,
+                        protection: MachineKeyProtection::OsKeystore,
+                    };
+                    Ok(serde_json::to_value(LocalE2eePrepareReplyV2::Prepare(resp)).unwrap())
+                }
+                LocalE2eePairingRequestV2::Activate(act) => {
+                    self.activated
+                        .lock()
+                        .push(serde_json::to_value(&act).unwrap());
+                    Ok(json!({ "ok": true }))
+                }
+            }
+        }
+
+        async fn local_e2ee_reset_identity(&self, payload: Value) -> PortResult<Value> {
+            let reset_id = payload["resetId"].as_str().unwrap_or_default().to_string();
+            self.resets.lock().push(payload);
+            Ok(json!({ "resetId": reset_id, "archive": "/tmp/machine-reset-archive" }))
+        }
+    }
+
+    let dir = make_temp_dir("local-agent");
+    let ws = WorkspaceId("ws-pr2-local-agent".to_string());
+    let account_id = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+
+    // Use SimControlCloud as the blind backend so rt.sync_ledger() observes the appended AdmitDevice record!
+    let sim_cloud = Arc::new(loro_e2ee::SimControlCloud::default());
+    let (repo, srv) = spawn_pr2_repo_client();
+    let kek = Arc::new(Pr2TestKekPort::default());
+    let bridge = Arc::new(Pr2TestHostBridge { kek });
+    let store: Arc<dyn E2eeStore> =
+        Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("open sqlite"));
+
+    struct SimCloudRpcAdapter {
+        sim: Arc<loro_e2ee::SimControlCloud>,
+        gid: SyncMutex<Option<[u8; 32]>>,
+        appended: SyncMutex<Vec<Value>>,
+        mailbox_puts: SyncMutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl E2eeCloudRpcPort for SimCloudRpcAdapter {
+        async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
+            match endpoint {
+                E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                    workspace_id,
+                    request_id,
+                    record_hex,
+                    credential_hash,
+                    machine_pairing_session_id,
+                    evidence_hex,
+                } => {
+                    let raw = hex::decode(&record_hex).unwrap();
+                    let hash =
+                        hash_record_bytes(&raw, &ProtocolProfile::LODY_V1).expect("hash record");
+                    let gid = self.gid.lock().expect("gid set");
+                    let page = self
+                        .sim
+                        .fetch_ledger_events(&gid, 0, 128)
+                        .await
+                        .expect("fetch sim");
+                    let head_seq = page.events.len() as u64;
+                    let _res = self
+                        .sim
+                        .append_ledger_event(&gid, head_seq, raw)
+                        .await
+                        .expect("sim append");
+                    let hash_hex = hex::encode(hash);
+                    self.appended.lock().push(json!({
+                        "workspaceId": workspace_id,
+                        "requestId": request_id,
+                        "recordHash": hash_hex,
+                        "credentialHash": credential_hash,
+                        "machinePairingSessionId": machine_pairing_session_id,
+                        "evidenceHex": evidence_hex,
+                    }));
+                    Ok(json!({ "status": "committed", "recordHash": hash_hex }))
+                }
+                E2eeConvexEndpoint::E2eeMailboxPut {
+                    workspace_id,
+                    id,
+                    frame_hex,
+                    ..
+                } => {
+                    self.mailbox_puts.lock().push(json!({
+                        "workspaceId": workspace_id,
+                        "id": id,
+                        "frameHex": frame_hex,
+                    }));
+                    Ok(json!({ "id": id, "frameHex": frame_hex }))
+                }
+                other => Err(PortError::capability_unavailable(&format!(
+                    "unmocked {:?}",
+                    other
+                ))),
+            }
+        }
+    }
+
+    let cloud_adapter = Arc::new(SimCloudRpcAdapter {
+        sim: Arc::clone(&sim_cloud),
+        gid: SyncMutex::new(None),
+        appended: SyncMutex::new(Vec::new()),
+        mailbox_puts: SyncMutex::new(Vec::new()),
+    });
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(
+            repo,
+            Arc::new(Pr2TestBackend {
+                profile: pr2_profile(),
+                account_id: account_id.to_string(),
+            }),
+            bridge,
+            store,
+            Arc::new(VirtualClock::new(1_700_000_000_000)),
+        )
+        .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn loro_e2ee::E2eeBackend>)
+        .with_cloud_rpc(Arc::clone(&cloud_adapter) as Arc<dyn E2eeCloudRpcPort>),
+    );
+    engine
+        .pins
+        .load_and_bind(&dir, ServerId::official_cloud().as_str())
+        .expect("bind pins");
+
+    // Create + seed genesis into SimControlCloud + record + open
+    let ClientReply::Json { data: prep, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": "req_pr2_local_agent_001",
+                "name": "Local Agent Vault",
+                "slug": "local-agent-vault",
+            }),
+        )
+        .await
+        .expect("prepare creation")
+    else {
+        panic!("json");
+    };
+    let genesis_hex = prep["genesisHashHex"].as_str().unwrap().to_string();
+    let gid: [u8; 32] = hex::decode(&genesis_hex).unwrap().try_into().unwrap();
+    *cloud_adapter.gid.lock() = Some(gid);
+    let genesis_rec = hex::decode(prep["genesisRecordHex"].as_str().unwrap()).unwrap();
+    let _res = sim_cloud
+        .append_ledger_event(&gid, 0, genesis_rec)
+        .await
+        .unwrap();
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws.0,
+                "genesisHash": genesis_hex,
+                "requestId": "req_pr2_local_agent_001",
+            }),
+        )
+        .await
+        .expect("record created");
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_open",
+            json!({ "expectedAccountId": account_id, "readerOwner": "win-1" }),
+        )
+        .await
+        .expect("desktop open");
+
+    // Before attaching local_agent_control -> fails cleanly with e2ee_local_agent_unavailable
+    let unavail = engine
+        .execute_e2ee_command(&ws, "desktop_prepare_local_agent", json!({}))
+        .await
+        .expect_err("must reject when local agent is unavailable");
+    assert!(unavail.message.contains("e2ee_local_agent_unavailable"));
+
+    let mock_agent = Arc::new(MockLocalAgentControl {
+        machine_id: "machine-embedded-1".to_string(),
+        secrets: NodeDeviceSecrets {
+            transport_seed: [0xA1; 32],
+            encryption_seed: [0xA2; 32],
+            signature_seed: [0xA3; 32],
+        },
+        fail_first_superseded: std::sync::atomic::AtomicBool::new(true),
+        activated: SyncMutex::new(Vec::new()),
+        resets: SyncMutex::new(Vec::new()),
+    });
+    engine.set_local_agent_control(Some(
+        Arc::clone(&mock_agent) as Arc<dyn LocalAgentE2eeControlPort>
+    ));
+
+    // 1. prepareLocalAgent handles prepare-superseded by rotating session ID and succeeding
+    let ClientReply::Json {
+        data: prep_agent, ..
+    } = engine
+        .execute_e2ee_command(&ws, "desktop_prepare_local_agent", json!({}))
+        .await
+        .expect("desktop_prepare_local_agent must succeed after superseded retry")
+    else {
+        panic!("json");
+    };
+    let psid = prep_agent["pairingSessionId"].as_str().unwrap().to_string();
+    assert_eq!(psid.len(), 32);
+    assert_eq!(prep_agent["protection"], "os-keystore");
+    assert_eq!(prep_agent["admitted"], false);
+
+    // 2. admitLocalAgent appends AdmitDevice, delivers mailbox envelope, and activates embedded daemon
+    let ClientReply::Json {
+        data: admit_res, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_admit_local_agent",
+            json!({ "pairingSessionId": psid }),
+        )
+        .await
+        .expect("desktop_admit_local_agent must succeed")
+    else {
+        panic!("json");
+    };
+    assert_eq!(admit_res["admitted"], true);
+    assert_eq!(admit_res["ready"], true);
+    assert_eq!(cloud_adapter.appended.lock().len(), 2); // DeclareCapabilities([1, 2]) + AdmitDevice
+    assert_eq!(cloud_adapter.mailbox_puts.lock().len(), 1);
+    assert_eq!(mock_agent.activated.lock().len(), 1);
+
+    // 3. resetLocalAgent resets ONLY the embedded machine identity while personal desktop stays openable
+    let reset_id = "11111111-2222-4333-8444-555555555555";
+    let ClientReply::Json {
+        data: reset_res, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_reset_local_agent",
+            json!({ "workspaceId": ws.0, "resetId": reset_id, "confirm": true }),
+        )
+        .await
+        .expect("desktop_reset_local_agent must succeed")
+    else {
+        panic!("json");
+    };
+    assert_eq!(reset_res["ok"], true);
+    assert_eq!(mock_agent.resets.lock().len(), 1);
+    assert_eq!(mock_agent.resets.lock()[0]["resetId"], reset_id);
+
+    // Desktop personal workspace status must still report unlocked/hasCurrentKey=true!
+    let ClientReply::Json { data: st, .. } = engine
+        .execute_e2ee_command(&ws, "desktop_status", json!({}))
+        .await
+        .expect("desktop personal workspace must remain intact after resetLocalAgent")
+    else {
+        panic!("json");
+    };
+    assert_eq!(st["hasCurrentKey"], true);
+
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

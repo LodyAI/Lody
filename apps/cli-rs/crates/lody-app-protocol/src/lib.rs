@@ -727,6 +727,19 @@ mod tests {
             "desktop_ingest_ledger_records",
             "desktop_ledger_view",
             "desktop_reset_identity",
+            "desktop_content_streams_token",
+            "desktop_seal",
+            "desktop_open_content",
+            "desktop_prepare_dispatch",
+            "desktop_accept_dispatch_response",
+            "desktop_prepare_feature_rpc",
+            "desktop_accept_feature_rpc_response",
+            "desktop_sign_permission_response",
+            "desktop_sign_schedule_declaration",
+            "desktop_sign_fork_claim_resolution",
+            "desktop_prepare_local_agent",
+            "desktop_admit_local_agent",
+            "desktop_reset_local_agent",
         ];
         for action in desktop_lifecycle_actions {
             assert!(

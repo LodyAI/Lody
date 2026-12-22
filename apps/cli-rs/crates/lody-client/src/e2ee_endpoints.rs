@@ -61,6 +61,8 @@ pub enum E2eeConvexEndpoint {
     E2eeContentStreamsToken {
         workspace_id: String,
         credential: Zeroizing<String>,
+        rejected_token: Option<String>,
+        rpc_only: Option<bool>,
     },
     E2eeMachinePairingBegin {
         workspace_id: String,
@@ -463,10 +465,24 @@ impl E2eeConvexEndpoint {
             Self::E2eeContentStreamsToken {
                 workspace_id,
                 credential,
-            } => json!({
-                "workspaceId": workspace_id,
-                "credential": credential.as_str(),
-            }),
+                rejected_token,
+                rpc_only,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("workspaceId".to_string(), json!(workspace_id));
+                map.insert("credential".to_string(), json!(credential.as_str()));
+                if let Some(rej) = rejected_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    map.insert("rejectedToken".to_string(), json!(rej));
+                }
+                if rpc_only == Some(true) {
+                    map.insert("rpcOnly".to_string(), json!(true));
+                }
+                Value::Object(map)
+            }
             Self::E2eeMachinePairingBegin {
                 workspace_id,
                 credential,

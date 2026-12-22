@@ -93,9 +93,45 @@ impl WiredE2eeBundle {
         machine_id: impl Into<String>,
         clock: Arc<dyn ClockPort>,
     ) -> PortResult<Self> {
-        let machine_id = machine_id.into();
         let network = build_network_policy(host_env);
         let (profile, auth_token) = resolve_profile_and_token(host_env, &network)?;
+        Self::prepare_with_profile_and_token(
+            host_env,
+            effective_data_dir,
+            machine_id,
+            profile,
+            auth_token,
+            clock,
+        )
+    }
+
+    /// Creates all connected E2EE adapters using an explicit [`ServerProfile`] and optional
+    /// auth/CLI token (without reading persisted `server-profile.json` or `credentials.json`).
+    pub fn prepare_with_profile_and_token(
+        host_env: &HostEnv,
+        effective_data_dir: &Path,
+        machine_id: impl Into<String>,
+        mut profile: ServerProfile,
+        auth_token: Option<String>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
+        let machine_id = machine_id.into();
+        let env_network = build_network_policy(host_env);
+        if profile
+            .network
+            .custom_ca_bundle_path
+            .as_ref()
+            .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            profile.network.custom_ca_bundle_path = env_network.custom_ca_bundle_path.clone();
+        }
+        if profile.network.https_proxy.is_none() {
+            profile.network.https_proxy = env_network.https_proxy.clone();
+        }
+        if profile.network.no_proxy.is_empty() {
+            profile.network.no_proxy = env_network.no_proxy.clone();
+        }
+        let network = profile.network.clone();
         let custody_mode = resolve_custody_mode(host_env);
 
         let keyring_bridge = Arc::new(HubKeyringBridgeAdapter::deferred(

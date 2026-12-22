@@ -441,6 +441,8 @@ impl E2eeControlPort for MobileConvexControlBackend {
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeContentStreamsToken {
                 workspace_id: workspace_id.0.clone(),
                 credential: zeroize::Zeroizing::new(credential.to_string()),
+                rejected_token: None,
+                rpc_only: None,
             })
             .await?;
         let invalid =

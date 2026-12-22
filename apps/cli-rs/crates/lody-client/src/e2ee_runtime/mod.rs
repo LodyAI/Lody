@@ -16,7 +16,9 @@
 
 mod at_rest;
 mod custody;
+mod desktop_content_rpc;
 mod desktop_lifecycle;
+mod desktop_local_agent;
 mod desktop_reset;
 mod intent;
 mod lifecycle;
@@ -29,6 +31,7 @@ mod recovery;
 
 pub use at_rest::AtRestKeyRing;
 pub use custody::encode_key_bundle_cbor;
+pub use desktop_local_agent::LocalAgentE2eeControlPort;
 pub(crate) use intent::{
     ROOST_WRITER_SEED, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE, turn_execution_content,
 };
@@ -60,6 +63,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -206,6 +210,11 @@ pub struct LoroE2eeRuntimeEngine {
         AsyncMutex<BTreeMap<String, desktop_lifecycle::PendingDesktopCreation>>,
     pub(super) desktop_ledger_records: RwLock<BTreeMap<WorkspaceId, BTreeMap<u64, String>>>,
     pub(super) desktop_ledger_positions: RwLock<BTreeMap<WorkspaceId, String>>,
+    desktop_rpc_originals: RwLock<BTreeMap<WorkspaceId, desktop_content_rpc::DesktopRpcOriginals>>,
+    desktop_local_pairings:
+        RwLock<BTreeMap<String, desktop_local_agent::PersistedLocalPairingEntry>>,
+    local_agent_control: RwLock<Option<Arc<dyn LocalAgentE2eeControlPort>>>,
+    detached_keyring: AtomicBool,
 }
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
@@ -275,7 +284,38 @@ impl LoroE2eeRuntimeEngine {
             pending_desktop_creations: AsyncMutex::new(BTreeMap::new()),
             desktop_ledger_records: RwLock::new(BTreeMap::new()),
             desktop_ledger_positions: RwLock::new(BTreeMap::new()),
+            desktop_rpc_originals: RwLock::new(BTreeMap::new()),
+            desktop_local_pairings: RwLock::new(BTreeMap::new()),
+            local_agent_control: RwLock::new(None),
+            detached_keyring: AtomicBool::new(false),
         }
+    }
+
+    /// Detaches personal E2EE keyring/wipe calls from `RepoClient` so an embedded daemon in the
+    /// same process remains the sole keyring participant on the shared `LoroEngineHub`.
+    pub fn set_detached_keyring(&self, detached: bool) {
+        self.detached_keyring.store(detached, Ordering::SeqCst);
+    }
+
+    pub(super) fn active_keyring_sync(&self) -> Arc<dyn loro_e2ee::KeyringSync> {
+        if self.detached_keyring.load(Ordering::SeqCst) {
+            Arc::new(desktop_lifecycle::DetachedKeyringSync)
+        } else {
+            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>
+        }
+    }
+
+    pub(super) fn active_wiper(&self) -> Arc<dyn loro_e2ee::NamespaceWiper> {
+        if self.detached_keyring.load(Ordering::SeqCst) {
+            Arc::new(desktop_lifecycle::DetachedKeyringSync)
+        } else {
+            Arc::clone(&self.wiper) as Arc<dyn loro_e2ee::NamespaceWiper>
+        }
+    }
+
+    /// Attaches or replaces the embedded local-agent E2EE pairing/reset control port.
+    pub fn set_local_agent_control(&self, port: Option<Arc<dyn LocalAgentE2eeControlPort>>) {
+        *self.local_agent_control.write() = port;
     }
 
     /// Installs each unlocked encrypted workspace's legacy namespace migration key into `ring`,
@@ -455,6 +495,8 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             self.mark_workspace_unlocked(ws, false);
         }
         self.desktop_readers.write().clear();
+        self.desktop_rpc_originals.write().clear();
+        self.desktop_local_pairings.write().clear();
         *self.last_bound_account_id.write() = None;
         self.clear_slot_content_remotes();
         if let Some(ring) = self.at_rest_keys.as_ref() {
@@ -777,27 +819,8 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             "unlock" => self.handle_unlock(workspace_id, &payload).await?,
             "complete_pending_wipe" => self.handle_complete_pending_wipe(workspace_id).await?,
             "security_code" => self.handle_security_code(workspace_id, &payload).await?,
-            "desktop_prepare_creation" => self.handle_desktop_prepare_creation(&payload).await?,
-            "desktop_record_created" => {
-                self.handle_desktop_record_created(workspace_id, &payload)
-                    .await?
-            }
-            "desktop_open" => self.handle_desktop_open(workspace_id, &payload).await?,
-            "desktop_close" => self.handle_desktop_close(workspace_id, &payload).await?,
-            "desktop_status" => self.handle_desktop_status(workspace_id, &payload).await?,
-            "desktop_refresh" => self.handle_desktop_refresh(workspace_id, &payload).await?,
-            "desktop_read_identity" => {
-                self.handle_desktop_read_identity(workspace_id, &payload)
-                    .await?
-            }
-            "desktop_upgrade_halt" => self.handle_desktop_upgrade_halt(workspace_id).await?,
-            "desktop_ingest_ledger_records" => {
-                self.handle_desktop_ingest_ledger_records(workspace_id, &payload)
-                    .await?
-            }
-            "desktop_ledger_view" => self.handle_desktop_ledger_view(workspace_id).await?,
-            "desktop_reset_identity" => {
-                self.handle_desktop_reset_identity(workspace_id, &payload)
+            other if other.starts_with("desktop_") => {
+                self.handle_desktop_e2ee_action(workspace_id, other, &payload)
                     .await?
             }
             other => {

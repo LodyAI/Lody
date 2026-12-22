@@ -129,7 +129,7 @@ export interface AppServerDocBridgeAdapterOptions {
   }
 }
 
-function toUint8ArrayView(bytes: Uint8Array): Uint8Array {
+function toUint8ArrayView(bytes: ArrayBufferView): Uint8Array {
   return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
 
@@ -374,12 +374,44 @@ const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
   'ingestLedgerRecords',
   'ledgerView',
   'resetIdentity',
+  'contentStreamsToken',
+  'seal',
+  'openContent',
+  'prepareDispatch',
+  'acceptDispatchResponse',
+  'prepareFeatureRpc',
+  'acceptFeatureRpcResponse',
+  'signPermissionResponse',
+  'signScheduleDeclaration',
+  'signForkClaimResolution',
+  'prepareLocalAgent',
+  'admitLocalAgent',
+  'resetLocalAgent',
   'irohReady',
   'irohPath',
   'irohCall',
   'managementState',
   'recentAccountSecurityEvents'
 ])
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength))
+    binary += String.fromCharCode(...slice)
+  }
+  return btoa(binary)
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i)
+  }
+  return out
+}
 
 const E2EE_ACCESS_LOST_CHANNEL = 'e2ee.accessLost'
 const E2EE_SEALING_HELD_CHANNEL = 'e2ee.sealingHeld'
@@ -751,6 +783,184 @@ export function createAppServerIpcRouter(options: {
           }
         }
         return await executeE2ee('desktop_reset_identity', workspaceId, input)
+      }
+
+      if (channel === 'e2ee.contentStreamsToken') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_content_streams_token', workspaceId, {
+          ...(typeof args[1] === 'string' && args[1].length > 0 ? { rejectedToken: args[1] } : {}),
+          ...(args[2] === true ? { rpcOnly: true } : {})
+        })
+      }
+
+      if (channel === 'e2ee.seal') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        const input = (args[1] ?? {}) as {
+          epoch?: number
+          room?: unknown
+          context?: unknown
+          plaintext?: Uint8Array | ArrayBufferView
+          additionalData?: Uint8Array | ArrayBufferView
+        }
+        if (!workspaceId || !input.plaintext || !input.additionalData) {
+          throw new Error('e2ee_invalid-input')
+        }
+        const res = await executeE2ee<{ headerB64: string; sealedB64: string }>(
+          'desktop_seal',
+          workspaceId,
+          {
+            epoch: input.epoch,
+            room: input.room,
+            context: input.context,
+            plaintextB64: bytesToBase64(toUint8ArrayView(input.plaintext)),
+            additionalDataB64: bytesToBase64(toUint8ArrayView(input.additionalData))
+          }
+        )
+        return {
+          header: base64ToBytes(res.headerB64),
+          sealed: base64ToBytes(res.sealedB64)
+        }
+      }
+
+      if (channel === 'e2ee.openContent') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        const input = (args[1] ?? {}) as {
+          room?: unknown
+          context?: unknown
+          sealed?: Uint8Array | ArrayBufferView
+          header?: Uint8Array | ArrayBufferView
+          additionalData?: Uint8Array | ArrayBufferView
+        }
+        if (!workspaceId || !input.sealed || !input.header || !input.additionalData) {
+          throw new Error('e2ee_invalid-input')
+        }
+        const res = await executeE2ee<{ plaintextB64: string }>(
+          'desktop_open_content',
+          workspaceId,
+          {
+            room: input.room,
+            context: input.context,
+            sealedB64: bytesToBase64(toUint8ArrayView(input.sealed)),
+            headerB64: bytesToBase64(toUint8ArrayView(input.header)),
+            additionalDataB64: bytesToBase64(toUint8ArrayView(input.additionalData))
+          }
+        )
+        return base64ToBytes(res.plaintextB64)
+      }
+
+      if (channel === 'e2ee.prepareDispatch') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        const targetMachineId = typeof args[1] === 'string' ? args[1] : ''
+        if (!workspaceId || !targetMachineId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_prepare_dispatch', workspaceId, {
+          targetMachineId,
+          input: args[2]
+        })
+      }
+
+      if (channel === 'e2ee.acceptDispatchResponse') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        const targetMachineId = typeof args[1] === 'string' ? args[1] : ''
+        const frameHex = typeof args[3] === 'string' ? args[3] : ''
+        if (!workspaceId || !targetMachineId || !frameHex) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_accept_dispatch_response', workspaceId, {
+          targetMachineId,
+          input: args[2],
+          frameHex
+        })
+      }
+
+      if (channel === 'e2ee.prepareFeatureRpc') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_prepare_feature_rpc', workspaceId, {
+          input: args[1]
+        })
+      }
+
+      if (channel === 'e2ee.acceptFeatureRpcResponse') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        const frameHex = typeof args[2] === 'string' ? args[2] : ''
+        if (!workspaceId || !frameHex) throw new Error('e2ee_invalid-input')
+        const res = await executeE2ee<{ response: unknown }>(
+          'desktop_accept_feature_rpc_response',
+          workspaceId,
+          { input: args[1], frameHex }
+        )
+        return res?.response
+      }
+
+      if (channel === 'e2ee.signPermissionResponse') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        const res = await executeE2ee<{ e2eeIntent: string }>(
+          'desktop_sign_permission_response',
+          workspaceId,
+          { input: args[1] }
+        )
+        return res.e2eeIntent
+      }
+
+      if (channel === 'e2ee.signScheduleDeclaration') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        const res = await executeE2ee<{ e2eeIntent: string }>(
+          'desktop_sign_schedule_declaration',
+          workspaceId,
+          {
+            document: args[1],
+            ...(typeof args[2] === 'string' ? { manualRunKey: args[2] } : {})
+          }
+        )
+        return res.e2eeIntent
+      }
+
+      if (channel === 'e2ee.signForkClaimResolution') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_sign_fork_claim_resolution', workspaceId, {
+          input: args[1]
+        })
+      }
+
+      if (channel === 'e2ee.prepareLocalAgent') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_prepare_local_agent', workspaceId, {})
+      }
+
+      if (channel === 'e2ee.admitLocalAgent') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        const pairingSessionId = typeof args[1] === 'string' ? args[1] : ''
+        if (!workspaceId || !pairingSessionId) throw new Error('e2ee_invalid-input')
+        const res = await executeE2ee('desktop_admit_local_agent', workspaceId, {
+          pairingSessionId
+        })
+        void options.fallbackIpc.invoke('cli.getState').catch(() => {})
+        return res
+      }
+
+      if (channel === 'e2ee.resetLocalAgent') {
+        const input = { ...((args[0] ?? {}) as Record<string, unknown>) }
+        const workspaceId = extractWorkspaceIdArg(input)
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        if (typeof input.expectedAccountId !== 'string' && typeof input.accountId !== 'string') {
+          const loginState = (await options.fallbackIpc
+            .invoke('auth.getLoginState')
+            .catch(() => null)) as {
+            phase?: string
+            session?: { user?: { id?: string } } | null
+          } | null
+          const userId =
+            loginState?.phase === 'authenticated' ? loginState.session?.user?.id : undefined
+          if (typeof userId === 'string' && userId.trim().length > 0) {
+            input.expectedAccountId = userId.trim()
+          }
+        }
+        await executeE2ee('desktop_reset_local_agent', workspaceId, input)
+        void options.fallbackIpc.invoke('cli.getState').catch(() => {})
+        return undefined
       }
 
       if (channel === 'e2ee.irohReady') {
