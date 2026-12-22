@@ -197,7 +197,7 @@ pub struct LoroE2eeRuntimeEngine {
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
-    pub(super) desktop_readers: RwLock<BTreeMap<WorkspaceId, BTreeSet<String>>>,
+    pub(super) desktop_readers: RwLock<BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>>>,
     pending_desktop_creations:
         AsyncMutex<BTreeMap<String, desktop_lifecycle::PendingDesktopCreation>>,
     pub(super) desktop_ledger_records: RwLock<BTreeMap<WorkspaceId, BTreeMap<u64, String>>>,
@@ -447,6 +447,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         for (ws, _) in &mounted {
             self.mark_workspace_unlocked(ws, false);
         }
+        self.desktop_readers.write().clear();
         self.clear_slot_content_remotes();
         if let Some(ring) = self.at_rest_keys.as_ref() {
             ring.forget_all();

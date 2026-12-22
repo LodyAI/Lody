@@ -1330,7 +1330,8 @@ pub(super) fn map_runtime_err(err: &RuntimeError) -> PortError {
         RuntimeError::Backend(BackendError::RateLimited) => {
             PortError::with_code(ErrorCode::RateLimited, err.to_string())
         }
-        RuntimeError::Backend(BackendError::Network(msg)) => PortError::retryable(msg, None),
+        RuntimeError::Backend(BackendError::Network(msg))
+        | RuntimeError::Kek(KekError::Platform(msg)) => PortError::retryable(msg, None),
         RuntimeError::Kek(KekError::UnwrapFailed(msg)) => {
             PortError::new(PortErrorKind::Forbidden, msg)
         }

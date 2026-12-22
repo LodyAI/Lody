@@ -34,7 +34,7 @@ use loro_e2ee::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -43,9 +43,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const DESKTOP_CREATIONS_FILE: &str = "e2ee_desktop_creations.json";
 const DESKTOP_RECORDS_DIR: &str = "e2ee_ledger_records";
+const DESKTOP_RESET_ARCHIVES_DIR: &str = "e2ee_reset_archives";
+const DESKTOP_RESET_RECEIPTS_DIR: &str = "e2ee_reset_receipts";
 const MAX_HISTORY_PAGE_RECORDS: usize = 512;
 const MAX_RECORD_HEX_CHARS: usize = 16_384;
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Durable progress stage of a Desktop workspace creation across crashes/restarts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DesktopCreationStage {
+    #[default]
+    Prepared,
+    Rebinding,
+    Rebound,
+    Completed,
+}
 
 /// Public durable record of a Desktop `prepareCreation` intent.
 ///
@@ -63,6 +76,20 @@ pub(super) struct PendingDesktopCreation {
     pub(super) temp_workspace_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) bound_workspace_id: Option<String>,
+    #[serde(default)]
+    pub(super) stage: DesktopCreationStage,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetReceipt {
+    v: u32,
+    reset_id: String,
+    account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -236,6 +263,17 @@ fn map_desktop_runtime_err(err: &RuntimeError) -> PortError {
     }
 }
 
+fn is_transient_unwrap_err(err: &PortError) -> bool {
+    matches!(
+        err.kind,
+        PortErrorKind::Unavailable | PortErrorKind::Timeout
+    ) || err.disposition.is_retryable()
+}
+
+fn account_dir_hash(account_id: &str) -> String {
+    hex::encode(Sha256::digest(account_id.as_bytes()))
+}
+
 impl LoroE2eeRuntimeEngine {
     async fn load_creations_map(&self) -> PortResult<BTreeMap<String, PendingDesktopCreation>> {
         let mut mem = self.pending_desktop_creations.lock().await;
@@ -243,11 +281,37 @@ impl LoroE2eeRuntimeEngine {
             && let Some(dir) = self.pins.scoped_dir()
         {
             let path = dir.join(DESKTOP_CREATIONS_FILE);
-            if path.exists()
-                && let Ok(raw) = fs::read(&path)
-                && let Ok(parsed) = serde_json::from_slice::<PersistedDesktopCreations>(&raw)
-            {
-                *mem = parsed.entries;
+            if path.exists() {
+                let raw = fs::read(&path).map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("e2ee_creations_unreadable: {err}"),
+                    )
+                })?;
+                match serde_json::from_slice::<PersistedDesktopCreations>(&raw) {
+                    Ok(parsed) => {
+                        *mem = parsed.entries;
+                    }
+                    Err(parse_err) => {
+                        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let ts = self.clock.now_epoch_ms().as_u64();
+                        let quarantine =
+                            dir.join(format!("e2ee_desktop_creations.corrupt-{ts}-{seq}.json"));
+                        fs::rename(&path, &quarantine).map_err(|rename_err| {
+                            PortError::new(
+                                PortErrorKind::Internal,
+                                format!(
+                                    "e2ee_creations_corrupt_quarantine_failed: parse={parse_err}, rename={rename_err}"
+                                ),
+                            )
+                        })?;
+                        lody_telemetry::tracing::warn!(
+                            quarantine_path = %quarantine.display(),
+                            error = %parse_err,
+                            "quarantined corrupt desktop creations journal without overwriting"
+                        );
+                    }
+                }
             }
         }
         Ok(mem.clone())
@@ -338,8 +402,31 @@ impl LoroE2eeRuntimeEngine {
     }
 
     async fn resolve_effective_account_id(&self) -> Option<String> {
-        if let Ok(acct) = self.current_account_id().await {
-            return Some(acct);
+        match self
+            .control_backend
+            .auth_and_access()
+            .current_user_id()
+            .await
+        {
+            Ok(Some(uid)) => {
+                let trimmed = uid.0.trim();
+                if !trimmed.is_empty() {
+                    let acct = trimmed.to_string();
+                    *self.last_bound_account_id.write() = Some(acct.clone());
+                    return Some(acct);
+                }
+                return None;
+            }
+            Ok(None) => {
+                // Explicitly signed out: never fall back to a stale cached account.
+                return None;
+            }
+            Err(err) => {
+                lody_telemetry::tracing::debug!(
+                    error = %err,
+                    "resolve_effective_account_id falling back to cached identity"
+                );
+            }
         }
         if let Some(uid) = self.control_backend.auth_and_access().cached_user_id() {
             let trimmed = uid.0.trim();
@@ -360,6 +447,33 @@ impl LoroE2eeRuntimeEngine {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "e2ee_account_mismatch",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn verify_custody_owner_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+        container: &CustodyContainer,
+        expected_account: Option<&str>,
+    ) -> PortResult<()> {
+        if let Some(exp) = expected_account.map(str::trim).filter(|s| !s.is_empty()) {
+            self.check_expected_account(Some(exp)).await?;
+            if container.user_id != Self::account_user_id_bytes(exp) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "e2ee_missing-binding",
+                ));
+            }
+        }
+        if let Some(current) = self.resolve_effective_account_id().await
+            && container.user_id != Self::account_user_id_bytes(&current)
+        {
+            self.desktop_readers.write().remove(workspace_id);
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "e2ee_missing-binding",
             ));
         }
         Ok(())
@@ -420,6 +534,8 @@ impl LoroE2eeRuntimeEngine {
                 "e2ee_device_revoked",
             ));
         }
+        self.verify_custody_owner_for_workspace(workspace_id, &container, None)
+            .await?;
         let ckpt = if stored.ledger_checkpoint_cbor.is_empty() {
             None
         } else {
@@ -600,18 +716,39 @@ impl LoroE2eeRuntimeEngine {
                 .await
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
                 .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_incomplete-local"))?;
-            let kek_ws = existing
-                .bound_workspace_id
-                .as_deref()
-                .map(|w| WorkspaceId(w.to_string()))
-                .unwrap_or_else(|| WorkspaceId(existing.temp_workspace_id.clone()));
-            drop(
-                unseal_custody_blob(self, &kek_ws, &scope, &loaded, false)
-                    .await
-                    .map_err(|_| {
-                        PortError::new(PortErrorKind::Internal, "e2ee_incomplete-local")
-                    })?,
-            );
+            let temp_ws = WorkspaceId(existing.temp_workspace_id.clone());
+            let mut unwrap_ok = false;
+            let mut transient_err: Option<PortError> = None;
+            if let Some(bound_ws_str) = existing.bound_workspace_id.as_deref() {
+                let bound_ws = WorkspaceId(bound_ws_str.to_string());
+                match unseal_custody_blob(self, &bound_ws, &scope, &loaded, false).await {
+                    Ok(_) => unwrap_ok = true,
+                    Err(err) => {
+                        if is_transient_unwrap_err(&err) {
+                            transient_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if !unwrap_ok {
+                match unseal_custody_blob(self, &temp_ws, &scope, &loaded, false).await {
+                    Ok(_) => unwrap_ok = true,
+                    Err(err) => {
+                        if is_transient_unwrap_err(&err) {
+                            transient_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if !unwrap_ok {
+                if let Some(err) = transient_err {
+                    return Err(err);
+                }
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "e2ee_incomplete-local",
+                ));
+            }
             return Ok(json!({
                 "accountId": existing.account_id,
                 "requestId": existing.request_id,
@@ -727,6 +864,7 @@ impl LoroE2eeRuntimeEngine {
             device_credential_hash: device_credential_hash.clone(),
             temp_workspace_id: temp_ws.0,
             bound_workspace_id: None,
+            stage: DesktopCreationStage::Prepared,
         };
         entries.insert(key, entry);
         self.save_creations_map(entries).await?;
@@ -758,26 +896,15 @@ impl LoroE2eeRuntimeEngine {
         let request_id = optional_str(payload, "requestId").map(ToOwned::to_owned);
 
         let scope = self.custody_scope(gid);
-        if let Some(existing_mode) = self.pinned_mode(&real_ws) {
-            match existing_mode {
-                WorkspaceSecurityMode::Encrypted {
-                    genesis_hash: ref pinned,
-                } if pinned == &genesis_hash => {
-                    if let Ok(Some(loaded)) = self.store.load(&scope).await
-                        && !loaded.custody_blob.is_empty()
-                    {
-                        return Ok(json!({
-                            "workspaceId": real_ws.0,
-                            "genesisHash": genesis_hash,
-                            "recorded": true,
-                        }));
-                    }
-                }
-                _ => {
-                    return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
-                }
+        let existing_pin_matches = match self.pinned_mode(&real_ws) {
+            Some(WorkspaceSecurityMode::Encrypted {
+                genesis_hash: ref pinned,
+            }) if pinned == &genesis_hash => true,
+            Some(_) => {
+                return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
             }
-        }
+            None => false,
+        };
 
         let mut entries = self.load_creations_map().await?;
         let matched_key = entries
@@ -792,6 +919,16 @@ impl LoroE2eeRuntimeEngine {
             .map(|(k, _)| k.clone());
 
         let Some(entry_key) = matched_key else {
+            if existing_pin_matches
+                && let Ok(Some(loaded)) = self.store.load(&scope).await
+                && !loaded.custody_blob.is_empty()
+            {
+                return Ok(json!({
+                    "workspaceId": real_ws.0,
+                    "genesisHash": genesis_hash,
+                    "recorded": true,
+                }));
+            }
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 "e2ee_missing-binding",
@@ -810,47 +947,99 @@ impl LoroE2eeRuntimeEngine {
             return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
         }
 
-        let temp_ws = WorkspaceId(entry.temp_workspace_id.clone());
-        let temp_cfg = E2eeRuntimeConfig::new(
-            self.control_backend.profile().server_id.as_str(),
-            temp_ws.0.clone(),
-            Arc::new(SimControlCloud::default()) as Arc<dyn E2eeBackend>,
-            Arc::clone(&self.store),
-            Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
-            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
-        );
-        let rt_temp = E2eeRuntime::for_group(temp_cfg, gid);
-        Box::pin(rt_temp.unlock())
+        // Step 1: Persist target workspace ID and progress marker BEFORE rebinding KEK so
+        // any crash or failure during rebind/pin/record write can resume cleanly on retry.
+        let initial_stage = entry.stage;
+        if entry.bound_workspace_id.as_deref() != Some(real_ws.0.as_str())
+            || entry.stage == DesktopCreationStage::Prepared
+        {
+            if let Some(slot) = entries.get_mut(&entry_key) {
+                slot.bound_workspace_id = Some(real_ws.0.clone());
+                if slot.stage == DesktopCreationStage::Prepared {
+                    slot.stage = DesktopCreationStage::Rebinding;
+                }
+            }
+            self.save_creations_map(entries.clone()).await?;
+        }
+
+        // Step 2: Idempotent KEK rebind — on retry (stage != Prepared), detect if the custody
+        // blob is already wrapped under `real_ws`. Any mismatch error falls through to `temp_ws`
+        // rewrap (Electron `host/kek-unwrap` returns `-32005` on namespace mismatch).
+        let stored_before_rebind = self
+            .store
+            .load(&scope)
             .await
-            .map_err(|e| map_desktop_runtime_err(&e))?;
-        let real_kek = self.kek_adapter(&real_ws, "lody-host-kek");
-        rt_temp
-            .rewrap_kek(&real_kek, DEFAULT_KEK_ID)
-            .await
-            .map_err(|e| map_desktop_runtime_err(&e))?;
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "e2ee_incomplete-local"))?;
+        let already_rebound = if initial_stage == DesktopCreationStage::Prepared {
+            false
+        } else {
+            unseal_custody_blob(self, &real_ws, &scope, &stored_before_rebind, false)
+                .await
+                .is_ok()
+        };
+        if !already_rebound {
+            let temp_ws = WorkspaceId(entry.temp_workspace_id.clone());
+            let temp_cfg = E2eeRuntimeConfig::new(
+                self.control_backend.profile().server_id.as_str(),
+                temp_ws.0.clone(),
+                Arc::new(SimControlCloud::default()) as Arc<dyn E2eeBackend>,
+                Arc::clone(&self.store),
+                Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
+                Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+            );
+            let rt_temp = E2eeRuntime::for_group(temp_cfg, gid);
+            Box::pin(rt_temp.unlock())
+                .await
+                .map_err(|e| map_desktop_runtime_err(&e))?;
+            let real_kek = self.kek_adapter(&real_ws, "lody-host-kek");
+            rt_temp
+                .rewrap_kek(&real_kek, DEFAULT_KEK_ID)
+                .await
+                .map_err(|e| map_desktop_runtime_err(&e))?;
+        }
+        if matches!(
+            entries.get(&entry_key).map(|s| s.stage),
+            Some(DesktopCreationStage::Prepared | DesktopCreationStage::Rebinding)
+        ) {
+            if let Some(slot) = entries.get_mut(&entry_key) {
+                slot.stage = DesktopCreationStage::Rebound;
+            }
+            self.save_creations_map(entries.clone()).await?;
+        }
 
-        self.commit_verified_pin(VerifiedPinProof::from_verified_workspace_create(
-            real_ws.clone(),
-            GenesisHash::from_bytes(gid),
-        ))?;
+        // Step 3: Idempotent pin commit.
+        if !existing_pin_matches {
+            self.commit_verified_pin(VerifiedPinProof::from_verified_workspace_create(
+                real_ws.clone(),
+                GenesisHash::from_bytes(gid),
+            ))?;
+        }
 
-        let mut records = BTreeMap::new();
-        records.insert(0, entry.genesis_record_hex.clone());
-        self.persist_workspace_records(&real_ws, records, None)?;
+        // Step 4: Idempotent genesis ledger record persistence.
+        let (mut records, existing_pos) = self.load_workspace_records_and_position(&real_ws);
+        if let std::collections::btree_map::Entry::Vacant(vacant) = records.entry(0) {
+            vacant.insert(entry.genesis_record_hex.clone());
+            self.persist_workspace_records(&real_ws, records, existing_pos)?;
+        }
 
+        // Step 5: Idempotent unlock & finalize progress marker.
         let real_rt = self
             .resolve_runtime_for_command(&real_ws, Some(gid))
             .await?;
-        Box::pin(real_rt.unlock()).await.map_err(|e| {
-            let mapped = map_desktop_runtime_err(&e);
-            drop(self.handle_runtime_err(&real_ws, e));
-            mapped
-        })?;
-        self.finish_workspace_unlock(&real_ws).await?;
-        self.refresh_bound_account_id();
+        if real_rt.is_locked().await || !self.is_workspace_unlocked(&real_ws) {
+            Box::pin(real_rt.unlock()).await.map_err(|e| {
+                let mapped = map_desktop_runtime_err(&e);
+                drop(self.handle_runtime_err(&real_ws, e));
+                mapped
+            })?;
+            self.finish_workspace_unlock(&real_ws).await?;
+            self.refresh_bound_account_id();
+        }
 
         if let Some(slot) = entries.get_mut(&entry_key) {
             slot.bound_workspace_id = Some(real_ws.0.clone());
+            slot.stage = DesktopCreationStage::Completed;
         }
         self.save_creations_map(entries).await?;
         drop(self.refresh_and_emit_status(&real_ws).await);
@@ -930,6 +1119,8 @@ impl LoroE2eeRuntimeEngine {
                 "e2ee_device_revoked",
             ));
         }
+        self.verify_custody_owner_for_workspace(workspace_id, &container, None)
+            .await?;
         if let Some(exp_acct) = expected_account
             && container.user_id != Self::account_user_id_bytes(exp_acct)
         {
@@ -970,11 +1161,14 @@ impl LoroE2eeRuntimeEngine {
             Some(owner) => owner.to_owned(),
             None => random_uuid_v4()?,
         };
+        let reader_account = expected_account
+            .map(ToOwned::to_owned)
+            .or(self.resolve_effective_account_id().await);
         self.desktop_readers
             .write()
             .entry(workspace_id.clone())
             .or_default()
-            .insert(reader_owner.clone());
+            .insert(reader_owner.clone(), reader_account);
 
         self.build_desktop_runtime_status(workspace_id, Some(reader_owner))
             .await
@@ -996,13 +1190,13 @@ impl LoroE2eeRuntimeEngine {
 
         let reader_owner = optional_str(payload, "readerOwner");
         let mut readers_map = self.desktop_readers.write();
-        if let Some(set) = readers_map.get_mut(workspace_id) {
+        if let Some(entries) = readers_map.get_mut(workspace_id) {
             if let Some(owner) = reader_owner {
-                set.remove(owner);
+                entries.remove(owner);
             } else {
-                set.clear();
+                entries.clear();
             }
-            if set.is_empty() {
+            if entries.is_empty() {
                 readers_map.remove(workspace_id);
             }
         }
@@ -1017,12 +1211,26 @@ impl LoroE2eeRuntimeEngine {
         payload: &Value,
     ) -> PortResult<Value> {
         validate_workspace_id(&workspace_id.0)?;
-        let has_reader = self
-            .desktop_readers
-            .read()
-            .get(workspace_id)
-            .is_some_and(|s| !s.is_empty());
-        if !has_reader && !self.is_workspace_unlocked(workspace_id) {
+        let expected_account = optional_str(payload, "expectedAccountId");
+        self.check_expected_account(expected_account).await?;
+        let current_account = self.resolve_effective_account_id().await;
+
+        let has_matching_reader = {
+            let mut readers_map = self.desktop_readers.write();
+            if let Some(entries) = readers_map.get_mut(workspace_id) {
+                if let Some(ref curr) = current_account {
+                    entries.retain(|_, acct| acct.as_deref().is_none_or(|a| a == curr));
+                }
+                let matched = !entries.is_empty();
+                if !matched {
+                    readers_map.remove(workspace_id);
+                }
+                matched
+            } else {
+                false
+            }
+        };
+        if !has_matching_reader && !self.is_workspace_unlocked(workspace_id) {
             return match self.pinned_mode(workspace_id) {
                 Some(WorkspaceSecurityMode::Encrypted { .. }) => {
                     Err(PortError::new(PortErrorKind::Unavailable, "e2ee_not_open"))
@@ -1167,6 +1375,12 @@ impl LoroE2eeRuntimeEngine {
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
             .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        if !stored.custody_blob.is_empty()
+            && let Ok(container) = CustodyContainer::decode(&stored.custody_blob)
+        {
+            self.verify_custody_owner_for_workspace(workspace_id, &container, None)
+                .await?;
+        }
         let upgrade_required_at = stored
             .safety_flags
             .upgrade_halts
@@ -1493,6 +1707,23 @@ impl LoroE2eeRuntimeEngine {
             .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
         validate_uuid_v4_like(reset_id)?;
 
+        // Confirm active account identity before touching any key material.
+        let confirmed_account = self
+            .resolve_effective_account_id()
+            .await
+            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_account_unavailable"))?;
+        let explicit_account = optional_str(payload, "accountId")
+            .or_else(|| optional_str(payload, "expectedAccountId"));
+        if let Some(exp) = explicit_account
+            && exp != confirmed_account
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_account_mismatch",
+            ));
+        }
+        let expected_user_bytes = Self::account_user_id_bytes(&confirmed_account);
+
         let target_ws = optional_str(payload, "workspaceId")
             .map(|w| {
                 validate_workspace_id(w)?;
@@ -1504,52 +1735,248 @@ impl LoroE2eeRuntimeEngine {
                 (raw != "__account__" && !raw.is_empty()).then(|| workspace_id.clone())
             });
 
+        let scoped_dir = self.pins.scoped_dir().ok_or_else(|| {
+            PortError::new(PortErrorKind::Unavailable, "e2ee_reset-archive-unavailable")
+        })?;
+        let acct_hash = account_dir_hash(&confirmed_account);
+        let receipt_path = scoped_dir
+            .join(DESKTOP_RESET_RECEIPTS_DIR)
+            .join(&acct_hash)
+            .join(format!("{reset_id}.json"));
+
+        // Idempotent retry: same (account, resetId) returns the exact original result without
+        // deleting workspaces created after the original reset.
+        if receipt_path.exists() {
+            let raw = fs::read(&receipt_path).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("read reset receipt failed: {err}"),
+                )
+            })?;
+            let receipt: ResetReceipt = serde_json::from_slice(&raw).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("parse reset receipt failed: {err}"),
+                )
+            })?;
+            let req_target = target_ws.as_ref().map(|w| w.0.clone());
+            if receipt.account_id != confirmed_account || receipt.target_workspace_id != req_target
+            {
+                return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+            }
+            return Ok(json!({ "archive": receipt.archive }));
+        }
+
         let server_id = self
             .control_backend
             .profile()
             .server_id
             .as_str()
             .to_string();
-        let targets: Vec<(WorkspaceId, Option<GroupId>)> = match &target_ws {
+        let creations = self.load_creations_map().await?;
+        let pin_snapshot = self.pins.snapshot();
+
+        // Build candidate list strictly filtered to workspaces owned by `confirmed_account`.
+        let mut candidate_ws: BTreeMap<WorkspaceId, Option<String>> = BTreeMap::new();
+        match &target_ws {
             Some(ws) => {
-                let gid = match self.pinned_mode(ws) {
+                let gh = match pin_snapshot.get(ws) {
                     Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
-                        decode_hex_32(&genesis_hash, "genesisHash").ok()
+                        Some(genesis_hash.clone())
                     }
-                    _ => None,
+                    _ => creations
+                        .values()
+                        .find(|e| {
+                            e.account_id == confirmed_account
+                                && e.bound_workspace_id.as_deref() == Some(ws.0.as_str())
+                        })
+                        .map(|e| e.genesis_hash_hex.clone()),
                 };
-                vec![(ws.clone(), gid)]
+                candidate_ws.insert(ws.clone(), gh);
             }
-            None => self
-                .pins
-                .snapshot()
-                .into_iter()
-                .filter_map(|(ws, mode)| match mode {
-                    WorkspaceSecurityMode::Encrypted { genesis_hash } => {
-                        Some((ws, decode_hex_32(&genesis_hash, "genesisHash").ok()))
+            None => {
+                for (ws, mode) in &pin_snapshot {
+                    if let WorkspaceSecurityMode::Encrypted { genesis_hash } = mode {
+                        candidate_ws.insert(ws.clone(), Some(genesis_hash.clone()));
                     }
-                    _ => None,
-                })
-                .collect(),
-        };
+                }
+                for entry in creations.values() {
+                    if entry.account_id == confirmed_account
+                        && let Some(ref bws) = entry.bound_workspace_id
+                    {
+                        candidate_ws
+                            .entry(WorkspaceId(bws.clone()))
+                            .or_insert_with(|| Some(entry.genesis_hash_hex.clone()));
+                    }
+                }
+            }
+        }
 
-        let mut archived_any = false;
-        let archive_dir = self
-            .pins
-            .scoped_dir()
-            .map(|dir| dir.join("e2ee_reset_archives").join(reset_id));
+        struct OwnedResetTarget {
+            ws: WorkspaceId,
+            genesis_hash: Option<String>,
+            gid: Option<GroupId>,
+            stored: Option<GroupLocalState>,
+            records: BTreeMap<u64, String>,
+            position: Option<String>,
+            has_pin: bool,
+        }
 
-        for (ws, maybe_gid) in targets {
-            self.desktop_readers.write().remove(&ws);
-            let slot = self.workspaces.write().remove(&ws);
+        let mut owned_targets: Vec<OwnedResetTarget> = Vec::new();
+        for (ws, genesis_hash) in candidate_ws {
+            let gid = genesis_hash
+                .as_deref()
+                .and_then(|gh| decode_hex_32(gh, "genesisHash").ok());
+            let stored = match gid {
+                Some(g) => self
+                    .store
+                    .load(&self.custody_scope(g))
+                    .await
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
+                None => None,
+            };
+            let has_owned_creation = creations.values().any(|e| {
+                e.account_id == confirmed_account
+                    && (e.bound_workspace_id.as_deref() == Some(ws.0.as_str())
+                        || genesis_hash
+                            .as_deref()
+                            .is_some_and(|gh| e.genesis_hash_hex == gh))
+            });
+            let owned_by_confirmed = match stored
+                .as_ref()
+                .filter(|s| !s.custody_blob.is_empty())
+                .and_then(|s| CustodyContainer::decode(&s.custody_blob).ok())
+            {
+                // Authoritative check: CustodyContainer user_id MUST match confirmed account.
+                Some(container) => container.user_id == expected_user_bytes,
+                // Corrupt/missing custody: only touch if a creation journal entry links it to
+                // confirmed account, or (for explicit single-workspace reset) no foreign owner exists.
+                None => {
+                    has_owned_creation || (target_ws.is_some() && pin_snapshot.contains_key(&ws))
+                }
+            };
+            if !owned_by_confirmed {
+                continue;
+            }
+            let (records, position) = self.load_workspace_records_and_position(&ws);
+            let has_pin = matches!(
+                pin_snapshot.get(&ws),
+                Some(WorkspaceSecurityMode::Encrypted { .. })
+            );
+            if stored.is_none() && !has_pin && records.is_empty() && !has_owned_creation {
+                continue;
+            }
+            owned_targets.push(OwnedResetTarget {
+                ws,
+                genesis_hash,
+                gid,
+                stored,
+                records,
+                position,
+                has_pin,
+            });
+        }
+
+        // Collect matching pending creations owned strictly by `confirmed_account`.
+        let matching_creation_keys: Vec<String> = creations
+            .iter()
+            .filter(|(_, entry)| {
+                entry.account_id == confirmed_account
+                    && match &target_ws {
+                        Some(ws) => entry.bound_workspace_id.as_deref() == Some(ws.0.as_str()),
+                        None => true,
+                    }
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        // Phase 1 (Archive BEFORE Remove): write & fsync complete key material and metadata
+        // into the account-scoped archive directory before touching any active state.
+        let archive_dir = scoped_dir
+            .join(DESKTOP_RESET_ARCHIVES_DIR)
+            .join(&acct_hash)
+            .join(reset_id);
+        let archived_any = !owned_targets.is_empty() || !matching_creation_keys.is_empty();
+        if archived_any {
+            fs::create_dir_all(&archive_dir).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("create reset archive dir failed: {err}"),
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                drop(fs::set_permissions(
+                    &archive_dir,
+                    fs::Permissions::from_mode(0o700),
+                ));
+            }
+            let mut archived_workspaces: Vec<String> = Vec::with_capacity(owned_targets.len());
+            for target in &owned_targets {
+                let ws_file = archive_dir.join(format!(
+                    "workspace-{}.json",
+                    hex::encode(target.ws.0.as_bytes())
+                ));
+                let payload_json = json!({
+                    "v": 1,
+                    "serverId": server_id,
+                    "accountId": confirmed_account,
+                    "workspaceId": target.ws.0,
+                    "genesisHash": target.genesis_hash,
+                    "hasPin": target.has_pin,
+                    "rev": target.stored.as_ref().map(|s| s.rev),
+                    "custodyBlobHex": target.stored.as_ref().map(|s| hex::encode(&s.custody_blob)),
+                    "ledgerCheckpointCborHex": target.stored.as_ref().map(|s| hex::encode(&s.ledger_checkpoint_cbor)),
+                    "safetyFlags": target.stored.as_ref().map(|s| json!({
+                        "upgradeRequired": s.upgrade_required,
+                        "effectiveWipeReason": s.safety_flags.effective_wipe_reason().map(wipe_reason_code),
+                        "upgradeHaltPositions": s.safety_flags.upgrade_halts.iter().map(|h| h.position).collect::<Vec<_>>(),
+                    })),
+                    "ledgerRecords": target.records,
+                    "ledgerPosition": target.position,
+                });
+                write_private_json_atomic(&ws_file, &payload_json)?;
+                archived_workspaces.push(target.ws.0.clone());
+            }
+            if !matching_creation_keys.is_empty() {
+                let archived_creations: Vec<&PendingDesktopCreation> = matching_creation_keys
+                    .iter()
+                    .filter_map(|k| creations.get(k))
+                    .collect();
+                write_private_json_atomic(
+                    &archive_dir.join("pending-creations.json"),
+                    &json!({
+                        "v": 1,
+                        "accountId": confirmed_account,
+                        "entries": archived_creations,
+                    }),
+                )?;
+            }
+            write_private_json_atomic(
+                &archive_dir.join("manifest.json"),
+                &json!({
+                    "v": 1,
+                    "resetId": reset_id,
+                    "accountId": confirmed_account,
+                    "serverId": server_id,
+                    "targetWorkspaceId": target_ws.as_ref().map(|w| w.0.as_str()),
+                    "archivedWorkspaces": archived_workspaces,
+                    "archivedAtMs": self.clock.now_epoch_ms().as_u64(),
+                }),
+            )?;
+        }
+
+        // Phase 2: Archive is durably on disk — now remove only the confirmed account's active
+        // bindings, SQLite records, pins, ledger journals, and creations.
+        for target in &owned_targets {
+            self.desktop_readers.write().remove(&target.ws);
+            let slot = self.workspaces.write().remove(&target.ws);
             if let Some(WorkspaceE2eeSlot::Encrypted(enc)) = slot {
                 drop(enc.runtime.lock().await);
             }
-            if let Some(gid) = maybe_gid {
+            if let Some(gid) = target.gid {
                 let scope = self.custody_scope(gid);
-                if let Ok(Some(_)) = self.store.load(&scope).await {
-                    archived_any = true;
-                }
                 if let Err(err) = self.store.delete(&scope).await {
                     return Err(PortError::new(
                         PortErrorKind::Internal,
@@ -1557,49 +1984,40 @@ impl LoroE2eeRuntimeEngine {
                     ));
                 }
             }
-            if self
+            let _removed_pin = self
                 .pins
-                .remove_pin_for_explicit_reset(&server_id, Some(&ws))?
-            {
-                archived_any = true;
-            }
-            self.desktop_ledger_records.write().remove(&ws);
-            self.desktop_ledger_positions.write().remove(&ws);
-            if let Some(dir) = self.pins.scoped_dir() {
-                let rec_path = workspace_records_path(&dir, &ws);
-                if rec_path.exists() {
-                    if let Some(ref arch) = archive_dir {
-                        drop(fs::create_dir_all(arch));
-                        if let Some(fname) = rec_path.file_name() {
-                            drop(fs::rename(&rec_path, arch.join(fname)));
-                        }
-                    } else {
-                        drop(fs::remove_file(&rec_path));
-                    }
-                    archived_any = true;
-                }
+                .remove_pin_for_explicit_reset(&server_id, Some(&target.ws))?;
+            self.desktop_ledger_records.write().remove(&target.ws);
+            self.desktop_ledger_positions.write().remove(&target.ws);
+            let rec_path = workspace_records_path(&scoped_dir, &target.ws);
+            if rec_path.exists() {
+                drop(fs::remove_file(&rec_path));
             }
         }
 
-        // Prune matching pending creations so a reset workspace starts fresh.
-        let mut creations = self.load_creations_map().await?;
-        let before_len = creations.len();
-        creations.retain(|_, entry| match &target_ws {
-            Some(ws) => entry.bound_workspace_id.as_deref() != Some(ws.0.as_str()),
-            None => false,
-        });
-        if creations.len() != before_len {
-            self.save_creations_map(creations).await?;
-            archived_any = true;
+        if !matching_creation_keys.is_empty() {
+            let mut next_creations = creations;
+            for k in &matching_creation_keys {
+                next_creations.remove(k);
+            }
+            self.save_creations_map(next_creations).await?;
         }
 
-        let archive = archived_any
-            .then(|| archive_dir.map(|p| p.display().to_string()))
-            .flatten();
+        let archive = archived_any.then(|| archive_dir.display().to_string());
+        write_private_json_atomic(
+            &receipt_path,
+            &ResetReceipt {
+                v: 1,
+                reset_id: reset_id.to_string(),
+                account_id: confirmed_account,
+                target_workspace_id: target_ws.map(|w| w.0),
+                archive: archive.clone(),
+            },
+        )?;
         Ok(json!({ "archive": archive }))
     }
 }
 
-pub(super) fn desktop_readers_map() -> BTreeMap<WorkspaceId, BTreeSet<String>> {
+pub(super) fn desktop_readers_map() -> BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>> {
     BTreeMap::new()
 }

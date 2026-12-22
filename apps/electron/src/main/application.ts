@@ -480,7 +480,11 @@ export function startApplication(
         await appServerRuntime.start().catch(() => false)
         if (isAppQuitting()) return
         if (appServerRuntime.isHostControlActive) {
-          await appServerRuntime.setAgentSubsystemEnabled(cliService.getCliAutoStartEnabled())
+          const autoStart = cliService.getCliAutoStartEnabled()
+          if (!autoStart) {
+            await appServerRuntime.ensureWorkspaceClientStarted()
+          }
+          await appServerRuntime.setAgentSubsystemEnabled(autoStart)
           return
         }
       }
