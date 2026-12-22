@@ -42,6 +42,7 @@ export type ShortcutCommandId =
   | 'session.cycleModel'
   | 'session.cycleThinkEffort'
   | 'session.togglePlan'
+  | 'session.sendSteer'
   | 'mention.toggleSessionProjectScope';
 
 type CommandKeybindings = Array<string | KeyBinding>;
@@ -131,6 +132,9 @@ export const COMMAND_SHORTCUTS: Record<ShortcutCommandId, CommandKeybindings> = 
   // commits a mention, ⇧Tab cycles the agent mode, both mirrored in the
   // mention menu contract). Not taken by any other binding.
   'session.togglePlan': [whileComposerFocused('Alt+Shift+p')],
+  // Unbound by default: Mod+Enter already sends through the configured behavior, and
+  // Mod+Shift+Enter inverts it. A user binding here always steers a busy prompt.
+  'session.sendSteer': [],
   'mention.toggleSessionProjectScope': [],
 };
 
