@@ -5,6 +5,39 @@ Android shells. Invariants live in [`apps/cli-rs/AGENTS.md`](../../AGENTS.md#mob
 and the module docs of `src/lib.rs`; this page lists API surfaces native
 sessions build on.
 
+## Encrypted Roost sessions
+
+The iOS and Android shells use `runtime_call` for the same session operations.
+With `preferRoost` enabled, a new encrypted session uses Roost when the target
+advertises `sessionHistory >= 5` and `e2eeRoostStreams >= 1`. Otherwise it uses
+encrypted Loro history. An existing Roost session keeps its backend. Losing
+machine support blocks new Roost writes.
+
+The [self-hosted test](tests/selfhost_e2e_chat_turns.rs) pairs the mobile client
+with the TypeScript daemon using separate site, control and Streams origins.
+It waits for the machine in the catalog and encrypted presence, answers an edit
+request twice, checks the agent received one approval, and sends a follow-up.
+A fresh offline client opens the same session through `openSession`. The test
+checks that the `lody-ec` history stream contains data, that the workspace has
+no streams in `lody`, and that synthetic markers are absent from audited traffic
+and Riverrun and mailbox database files. The standard chat test covers the Rust
+daemon separately.
+
+Run from the repository root with Node 24, the CLI dependencies and the
+ACP runtime submodules installed.
+
+```sh
+LODY_PLATFORM=cloud pnpm --filter lody run dev:build
+cd apps/cli-rs
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo build --locked -p lody --features connected,dev-custody -p lody-scripted-acp
+export LODY_PARITY_RUST_BIN="$CARGO_TARGET_DIR/debug/lody"
+export LODY_SCRIPTED_ACP_BIN="$CARGO_TARGET_DIR/debug/lody-scripted-acp"
+cargo test --locked -p lody-mobile-uniffi --test selfhost_e2e_chat_turns
+cargo test --locked -p lody-mobile-uniffi --test selfhost_e2e_chat_turns \
+  -- --ignored --exact selfhost_e2e_encrypted_roost
+```
+
 ## Today rich nodes
 
 Contract: [Today rich nodes](../../../../.agents/docs/today-rich-nodes.md).
@@ -15,12 +48,12 @@ fields and functions are unchanged.
 `MobileTodayRow` (rows of `today_open_page`, `today_command`, `today_get_subtree`
 and `TodayPageUpdated`) gains:
 
-| Field   | Type                       | Meaning                                                             |
-| ------- | -------------------------- | ------------------------------------------------------------------- |
-| `kind`  | `MobileTodayNodeKind`      | `Text`, `Code` (monospace `text`, no wrap) or `Table`.              |
-| `lang`  | `Option<String>`           | Code blocks: lowercase fence language, may be empty.                |
-| `table` | `Option<MobileTodayTable>` | Table rows: the grid to render; `text` holds its GFM projection.    |
-| `image` | `Option<MobileTodayImage>` | One image shown below the row text.                                 |
+| Field   | Type                       | Meaning                                                          |
+| ------- | -------------------------- | ---------------------------------------------------------------- |
+| `kind`  | `MobileTodayNodeKind`      | `Text`, `Code` (monospace `text`, no wrap) or `Table`.           |
+| `lang`  | `Option<String>`           | Code blocks: lowercase fence language, may be empty.             |
+| `table` | `Option<MobileTodayTable>` | Table rows: the grid to render; `text` holds its GFM projection. |
+| `image` | `Option<MobileTodayImage>` | One image shown below the row text.                              |
 
 `MobileTodayTable`: `header: Vec<String>`, `align: Vec<Option<MobileTodayTableAlign>>`
 (`Left` / `Center` / `Right`, `None` = unaligned), `rows: Vec<Vec<String>>`. Every row
@@ -48,8 +81,7 @@ Functions:
 - `today_image_display_box_for(image, available, expanded) -> MobileTodayImageBox`:
   the §4 box (`width`, `height`, `full_height`, `cropped`); reserve it before the file
   loads so rows do not jump; `cropped` means show the bottom fade and "Expand".
-- `today_node_link(workspace_id, user_id, date, node_id, label_text, web_origin?,
-  workspace_slug?) -> MobileTodayNodeLink`: the "Copy link" payload — `plain_text`
+- `today_node_link(workspace_id, user_id, date, node_id, label_text, web_origin?, workspace_slug?) -> MobileTodayNodeLink` returns the "Copy link" payload with `plain_text`
   (the https address for cloud workspaces, else `lody://`), `html`, `markdown`,
   `label`, `lody_url`, `web_url?`. Pass the node's displayed text (mentions as titles)
   as `label_text`; pass `web_origin` and `workspace_slug` only for cloud workspaces.
