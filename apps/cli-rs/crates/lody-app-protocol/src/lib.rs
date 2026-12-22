@@ -740,6 +740,17 @@ mod tests {
             "desktop_prepare_local_agent",
             "desktop_admit_local_agent",
             "desktop_reset_local_agent",
+            "desktop_request_account_pairing",
+            "desktop_account_pairing_request",
+            "desktop_cancel_account_pairing",
+            "desktop_account_pairing_code",
+            "desktop_inspect_account_pairing",
+            "desktop_approve_account_pairing",
+            "desktop_decline_account_pairing",
+            "desktop_management_state",
+            "desktop_update_keys",
+            "desktop_revoke_device",
+            "desktop_revoke_device_and_rotate",
         ];
         for action in desktop_lifecycle_actions {
             assert!(

@@ -1324,6 +1324,17 @@ pub const UI_CLIENT_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_prepare_local_agent",
     "desktop_admit_local_agent",
     "desktop_reset_local_agent",
+    "desktop_request_account_pairing",
+    "desktop_account_pairing_request",
+    "desktop_cancel_account_pairing",
+    "desktop_account_pairing_code",
+    "desktop_inspect_account_pairing",
+    "desktop_approve_account_pairing",
+    "desktop_decline_account_pairing",
+    "desktop_management_state",
+    "desktop_update_keys",
+    "desktop_revoke_device",
+    "desktop_revoke_device_and_rotate",
 ];
 
 /// Explicit allowlist of E2EE actions permitted for `DesktopHost` (including `export_notification_keys`).
@@ -1384,6 +1395,17 @@ pub const DESKTOP_HOST_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "desktop_prepare_local_agent",
     "desktop_admit_local_agent",
     "desktop_reset_local_agent",
+    "desktop_request_account_pairing",
+    "desktop_account_pairing_request",
+    "desktop_cancel_account_pairing",
+    "desktop_account_pairing_code",
+    "desktop_inspect_account_pairing",
+    "desktop_approve_account_pairing",
+    "desktop_decline_account_pairing",
+    "desktop_management_state",
+    "desktop_update_keys",
+    "desktop_revoke_device",
+    "desktop_revoke_device_and_rotate",
 ];
 
 /// Explicit allowlist of read/presence `machine` actions permitted for `UiClient`.

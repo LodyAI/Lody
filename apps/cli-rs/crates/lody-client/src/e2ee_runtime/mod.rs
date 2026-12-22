@@ -1,24 +1,15 @@
-//! Real E2EE 0.21 client runtime split along deep domain boundaries:
-//! - [`custody`]: unified single-unwrap workspace custody unsealing & KEK-sealed local state
-//! - [`lifecycle`]: explicit [`WorkspaceE2eeSlot`] lifecycle, `RepoClient` I/O gates, ledger/epoch ops
-//! - [`pairing`]: account-device pairing, member admission, and remote machine offer lifecycle
-//! - [`recovery`]: Recovery Vault (`E2eeCloudRpcPort` + `E2eeRuntime` commands) & v2 JSON bundles
-//! - [`ops`]: S5 RPC dispatch, workspace status/refresh/create, member invites, machine sharing
-//! - [`pins`]: persistent `WorkspaceModePins` quarantine (`R46`)
-//! - [`projection`]: single-oracle `status_snapshot()`, notification keys, `rpc-secret v2`, device notes
-//! - [`intent`]: member-signed `ExecutionIntentV2` records and the per-installation Roost writer seed
-//!
-//! Hard invariants (`apps/cli-rs/AGENTS.md`):
-//! - Credential non-leakage & AAD binding: never expose 32B device credentials to Streams/`RepoClient`/logs;
-//!   KEK AAD binds `(server_id, group_id, device_id)`.
-//! - `e2eeMachineOffer(poll)` never auto-approves; `approve` fences `ClaimVerified -> Admitting` under lock.
-//! - Re-check workspace/generation fencing across `await`s; `WorkspaceModePins` quarantine corrupt pins (`R46`).
+//! Real E2EE 0.21 client runtime over [`loro_e2ee::E2eeRuntime`].
+//! Hard invariants (`apps/cli-rs/AGENTS.md`): never expose 32B device credentials to
+//! Streams/`RepoClient`/logs; KEK AAD binds `(server_id, group_id, device_id)`;
+//! `e2eeMachineOffer(poll)` never auto-approves; `WorkspaceModePins` quarantines corrupt pins.
 
 mod at_rest;
 mod custody;
 mod desktop_content_rpc;
 mod desktop_lifecycle;
 mod desktop_local_agent;
+mod desktop_management;
+mod desktop_pairing;
 mod desktop_reset;
 mod intent;
 mod lifecycle;
@@ -213,6 +204,7 @@ pub struct LoroE2eeRuntimeEngine {
     desktop_rpc_originals: RwLock<BTreeMap<WorkspaceId, desktop_content_rpc::DesktopRpcOriginals>>,
     desktop_local_pairings:
         RwLock<BTreeMap<String, desktop_local_agent::PersistedLocalPairingEntry>>,
+    desktop_account_pairing: RwLock<desktop_pairing::DesktopAccountPairingState>,
     local_agent_control: RwLock<Option<Arc<dyn LocalAgentE2eeControlPort>>>,
     detached_keyring: AtomicBool,
 }
@@ -286,6 +278,9 @@ impl LoroE2eeRuntimeEngine {
             desktop_ledger_positions: RwLock::new(BTreeMap::new()),
             desktop_rpc_originals: RwLock::new(BTreeMap::new()),
             desktop_local_pairings: RwLock::new(BTreeMap::new()),
+            desktop_account_pairing: RwLock::new(
+                desktop_pairing::DesktopAccountPairingState::default(),
+            ),
             local_agent_control: RwLock::new(None),
             detached_keyring: AtomicBool::new(false),
         }
@@ -497,6 +492,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.desktop_readers.write().clear();
         self.desktop_rpc_originals.write().clear();
         self.desktop_local_pairings.write().clear();
+        self.desktop_account_pairing.write().clear();
         *self.last_bound_account_id.write() = None;
         self.clear_slot_content_remotes();
         if let Some(ring) = self.at_rest_keys.as_ref() {

@@ -421,7 +421,7 @@ impl LoroE2eeRuntimeEngine {
         (BTreeMap::new(), cached_pos)
     }
 
-    fn persist_workspace_records(
+    pub(super) fn persist_workspace_records(
         &self,
         workspace_id: &WorkspaceId,
         records: BTreeMap<u64, String>,
@@ -508,7 +508,7 @@ impl LoroE2eeRuntimeEngine {
         Ok(res)
     }
 
-    fn verify_custody_owner_with_resolution(
+    pub(super) fn verify_custody_owner_with_resolution(
         &self,
         workspace_id: &WorkspaceId,
         container: &CustodyContainer,
@@ -1931,6 +1931,35 @@ impl LoroE2eeRuntimeEngine {
                 self.handle_desktop_reset_local_agent(workspace_id, payload)
                     .await
             }
+            "desktop_request_account_pairing" => {
+                self.handle_desktop_request_account_pairing(payload).await
+            }
+            "desktop_account_pairing_request" => {
+                self.handle_desktop_account_pairing_request(payload).await
+            }
+            "desktop_cancel_account_pairing" => {
+                self.handle_desktop_cancel_account_pairing(payload).await
+            }
+            "desktop_account_pairing_code" => self.handle_desktop_account_pairing_code().await,
+            "desktop_inspect_account_pairing" => {
+                self.handle_desktop_inspect_account_pairing(payload).await
+            }
+            "desktop_approve_account_pairing" => {
+                self.handle_desktop_approve_account_pairing(payload).await
+            }
+            "desktop_decline_account_pairing" => {
+                self.handle_desktop_decline_account_pairing(payload).await
+            }
+            "desktop_management_state" => self.handle_desktop_management_state(workspace_id).await,
+            "desktop_update_keys" => self.handle_desktop_update_keys(workspace_id).await,
+            "desktop_revoke_device" => {
+                self.handle_desktop_revoke_device(workspace_id, payload)
+                    .await
+            }
+            "desktop_revoke_device_and_rotate" => {
+                self.handle_desktop_revoke_device_and_rotate(workspace_id, payload)
+                    .await
+            }
             other => Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 format!("unsupported e2ee action '{other}'"),
@@ -1946,3 +1975,7 @@ pub(super) fn desktop_readers_map() -> BTreeMap<WorkspaceId, BTreeMap<String, Op
 #[cfg(test)]
 #[path = "desktop_content_rpc_tests.rs"]
 mod desktop_content_rpc_tests;
+
+#[cfg(test)]
+#[path = "desktop_pairing_management_tests.rs"]
+mod desktop_pairing_management_tests;
