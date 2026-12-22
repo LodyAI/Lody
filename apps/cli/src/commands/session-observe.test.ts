@@ -10,7 +10,6 @@ import {
 import { createLoroSessionData, type SessionHistoryReader } from '@lody/shared/session-data';
 import { Writable } from 'node:stream';
 import {
-  ObserveSinkError,
   WorkspaceSessionObserver,
   projectSessionCatalog,
   type WorkspaceObservedSession,
@@ -52,6 +51,7 @@ async function fixture(
     reader?: (reader: SessionHistoryReader) => SessionHistoryReader;
     readMeta?: () => Promise<SessionMeta | null>;
     emit?: (event: SessionObserveEvent) => Promise<void>;
+    onError?: (error: unknown) => void;
     start?: boolean;
   } = {}
 ) {
@@ -87,6 +87,7 @@ async function fixture(
     },
     onError(error) {
       errors.push(error);
+      options.onError?.(error);
     },
   });
   disposals.push(async () => {
@@ -443,8 +444,10 @@ describe('Workspace Session observation', () => {
       list?: () => Promise<SessionMeta[]>;
       open?: (
         id: SessionId,
-        emit: (event: SessionObserveEvent) => Promise<void>
+        emit: (event: SessionObserveEvent) => Promise<void>,
+        onError: (error: unknown) => void
       ) => Promise<WorkspaceObservedSession>;
+      emit?: (event: SessionObserveEvent) => Promise<void>;
       follow?: boolean;
     } = {}
   ) {
@@ -459,8 +462,8 @@ describe('Workspace Session observation', () => {
     const reader = new WorkspaceSessionObserver({
       listMetas: options.list ?? (async () => [...catalog.values()]),
       readMeta: async (id) => catalog.get(id) ?? null,
-      async open(id, emit) {
-        if (options.open) return options.open(id, emit);
+      async open(id, emit, onError) {
+        if (options.open) return options.open(id, emit, onError);
         const row = catalog.get(id);
         if (!row) throw new Error('Missing catalog row');
         const current: ObservedSession = {
@@ -487,6 +490,7 @@ describe('Workspace Session observation', () => {
       },
       async emit(event) {
         events.push(event);
+        await options.emit?.(event);
       },
       onError(error) {
         errors.push(error);
@@ -772,18 +776,17 @@ describe('Workspace Session observation', () => {
         fatalErrors.push(error);
       },
       onSessionError(id, _error, info) {
-        sessionErrors.push({ id, ...info });
+        if (info) sessionErrors.push({ id, ...info });
       },
-      retryPolicy: { initialMs: 10, rateLimitInitialMs: 20, maxMs: 50 },
       follow: true,
     });
     disposals.push(() => reader.close());
     await reader.start();
     await reader.flush();
     expect(fatalErrors).toEqual([]);
-    expect(sessionErrors).toEqual([{ id: 's1', rateLimited: true, retryInMs: 20 }]);
+    expect(sessionErrors).toEqual([{ id: 's1', rateLimited: true, retryInMs: 15_000 }]);
     expect(events.some((e) => e.type === 'ready')).toBe(true);
-    await vi.advanceTimersByTimeAsync(19);
+    await vi.advanceTimersByTimeAsync(14_999);
     expect(opened).toEqual(['s2']);
     await vi.advanceTimersByTimeAsync(1);
     await reader.flush();
@@ -791,27 +794,120 @@ describe('Workspace Session observation', () => {
     expect(opened.sort()).toEqual(['s1', 's2', 's3']);
   });
 
-  it('degrades a failing active session without aborting the workspace stream, while sink errors stay fatal', async () => {
-    const f = workspaceFixture([
-      meta('active', { status: { type: 'running' }, processingUserMsgId: 'u1' }),
-    ]);
+  it('reopens a throttled room to confirm a turn that finished during cooldown', async () => {
+    vi.useFakeTimers();
+    disposals.push(async () => {
+      vi.useRealTimers();
+    });
+    const id = 's' as SessionId;
+    const row = meta(id, {
+      latestUserMsgId: 'u',
+      processingUserMsgId: 'u',
+      status: { type: 'running' },
+    });
+    let failRoom!: (error: unknown) => void;
+    const f = workspaceFixture([row], {
+      async open(_id, emit, onError) {
+        failRoom = onError;
+        const done = row.status?.type === 'idle';
+        const { observer } = await fixture(
+          [
+            entry('u', { status: done ? 'handled' : 'processing' }),
+            entry('a', { role: 'assistant', userTurnId: 'u', finished: done }),
+          ],
+          { readMeta: async () => row, emit, onError }
+        );
+        return { observer, close: () => observer.close() };
+      },
+    });
     await f.reader.start();
     await f.reader.flush();
-    expect(f.held.has('active' as SessionId)).toBe(true);
-    f.reader.handleActiveSessionError(
-      'active' as SessionId,
-      new Error('Streams sync failed: server_error ({"streamsContext":{"status":429}})')
-    );
+    failRoom(new Error('Streams sync failed: server_error ({"streamsContext":{"status":429}})'));
+    row.status = { type: 'idle' };
+    row.processingUserMsgId = undefined;
+    row.lastHandledUserMsgId = 'u';
+    f.reader.refresh(id);
+    await f.reader.flush();
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(f.reader.current[0]).toMatchObject({ state: 'running', freshness: 'unavailable' });
+    await vi.advanceTimersByTimeAsync(1);
+    await f.reader.flush();
+    expect(f.reader.current[0]).toMatchObject({
+      state: 'idle',
+      freshness: 'synced',
+      latestTurn: { userTurnId: 'u', state: 'completed' },
+    });
+    expect(f.errors).toEqual([]);
+  });
+
+  it('keeps following other sessions when a history read fails during catalog refresh', async () => {
+    const id = 's' as SessionId;
+    const healthy = 'other' as SessionId;
+    const row = meta(id, { processingUserMsgId: 'u' });
+    const gate = deferred<void>();
+    const reading = deferred<void>();
+    let failRead = false;
+    let child!: Awaited<ReturnType<typeof fixture>>;
+    const f = workspaceFixture([row, meta(healthy)], {
+      async open(_id, emit, onError) {
+        child = await fixture([entry('u', { status: 'processing' })], {
+          readMeta: async () => row,
+          emit,
+          onError,
+          reader: (reader) => ({
+            ...reader,
+            async readDirectory(from, to) {
+              if (!failRead) return reader.readDirectory(from, to);
+              reading.resolve();
+              await gate.promise;
+              throw new Error('history temporarily unavailable');
+            },
+          }),
+        });
+        const { observer } = child;
+        return {
+          observer: {
+            get current() {
+              return observer.current;
+            },
+            refresh: () => observer.refresh(),
+            flush() {
+              if (failRead) gate.resolve();
+              return observer.flush();
+            },
+          },
+          close: () => observer.close(),
+        };
+      },
+    });
+    await f.reader.start();
+    await f.reader.flush();
+    failRead = true;
+    child.writer.updateEntry('u', (turn) => ({ ...turn, status: 'handled' }));
+    await reading.promise;
+    f.reader.refresh(id);
+    await f.reader.flushCatalog();
+    f.catalog.set(healthy, meta(healthy, { title: 'still following' }));
+    f.reader.refresh(healthy);
     await f.reader.flush();
     expect(f.errors).toEqual([]);
-    expect(f.held.has('active' as SessionId)).toBe(false);
-    expect(f.reader.current.find((s) => s.sessionId === 'active')?.freshness).toBe('unavailable');
+    expect(f.reader.current[0]).toMatchObject({ state: 'running', freshness: 'unavailable' });
+    expect(f.events.at(-1)).toMatchObject({
+      sessionId: healthy,
+      session: { title: 'still following' },
+    });
+  });
 
-    f.reader.handleActiveSessionError(
-      'active' as SessionId,
-      new ObserveSinkError(new Error('EPIPE'))
-    );
-    expect(f.errors).toHaveLength(1);
-    expect((f.errors[0] as Error).message).toBe('EPIPE');
+  it('stops the workspace when writing a child snapshot fails', async () => {
+    const broken = new Error('EPIPE');
+    const f = workspaceFixture([meta('s', { processingUserMsgId: 'u' })], {
+      async emit(event) {
+        if (event.type === 'snapshot' && event.session.source === 'persisted') throw broken;
+      },
+    });
+    await f.reader.start();
+    await f.reader.flush();
+    expect(f.errors).toEqual([broken]);
+    expect(f.held.size).toBe(0);
   });
 });

@@ -64,13 +64,10 @@ Parent rules apply; see [Session rules](../session/AGENTS.md).
 
 ## Session observation
 
-Read the [observe Spec](../../../../specs/cli-session-observe.md).
-Use isolated read-only scopes, scalar reads and bounded opens; preserve status.
-Projection/release share terminal proof for metadata's latest/processing User.
-Workspace queues child removal/close outside child emit callbacks.
-Keep archived history out of workspace admission. Isolate room failures and
-pause new opens on rate limits. Catalog and output failures remain fatal.
-Metadata idle/Presence loss is not completion; sequence is local.
+Follow the [observe Spec](../../../../specs/cli-session-observe.md) and [ownership rules](../../../../.agents/notes/implemented/feature/2026-10-08-cli-session-observe.md#ownership-and-cost).
+Projection and release require identical terminal evidence. Queue cleanup outside
+child callbacks. Skip archived histories. Isolate room failures. Rate limits
+pause new opens. Catalog and output failures remain fatal.
 
 ## `lody app`
 

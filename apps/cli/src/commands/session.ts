@@ -244,7 +244,7 @@ import {
 import { Effect } from 'effect';
 import { createSessionObserveWriter, resolveObserveSelection } from './session-observe';
 import { acquireSessionObservation } from './session-observe-runtime';
-import { ObserveSinkError, WorkspaceSessionObserver } from './session-observe-workspace';
+import { WorkspaceSessionObserver } from './session-observe-workspace';
 
 type CommonOptions = CommonCommandOptions;
 
@@ -6825,15 +6825,7 @@ const sessionObserveCommand = new Command('observe')
             now: getServerNow,
             signal: stop.signal,
           });
-          const emit = options.jsonl
-            ? async (event: Parameters<typeof write>[0]) => {
-                try {
-                  await write(event);
-                } catch (error) {
-                  throw new ObserveSinkError(error);
-                }
-              }
-            : async () => {};
+          const emit = options.jsonl ? write : async () => {};
           const attempt = <T>(run: () => Promise<T>) =>
             Effect.tryPromise({ try: run, catch: (error) => error });
           await Effect.runPromise(
@@ -6852,7 +6844,7 @@ const sessionObserveCommand = new Command('observe')
                 );
                 if (selection.all) {
                   const observeLogger = getLogger('session');
-                  const reader: WorkspaceSessionObserver = new WorkspaceSessionObserver({
+                  const reader = new WorkspaceSessionObserver({
                     listMetas: () => listSessionMetasForWorkspace(manager),
                     async readMeta(id) {
                       const raw = await manager.repo.getDocMeta(getSessionRoomId(id));
@@ -6860,19 +6852,22 @@ const sessionObserveCommand = new Command('observe')
                       if (!raw?.meta) throw new Error(`Session metadata is unavailable: ${id}`);
                       return raw.meta as SessionMeta;
                     },
-                    open: (id, onEvent) =>
+                    open: (id, onEvent, onError) =>
                       acquireSessionObservation({
                         manager,
                         sessionId: id,
                         signal: stop.signal,
                         emit: onEvent,
-                        onError: (error) => reader.handleActiveSessionError(id, error),
+                        onError,
                       }),
                     emit,
                     onError: fail,
-                    onSessionError: (id, error, { rateLimited, retryInMs }) => {
+                    onSessionError: (id, error, retry) => {
+                      const action = retry
+                        ? `${retry.rateLimited ? 'rate limited' : 'sync failed'}, retrying in ${Math.round(retry.retryInMs / 1000)}s`
+                        : 'reader cleanup failed';
                       observeLogger.warn(
-                        `[session.observe] [${id}] ${rateLimited ? 'rate-limited' : 'degraded'} room sync; continuing workspace stream and retrying in ${Math.round(retryInMs / 1000)}s: ${formatErrorMessage(error)}`
+                        `[session.observe] [${id}] ${action}: ${formatErrorMessage(error)}`
                       );
                     },
                     follow: options.follow === true,
