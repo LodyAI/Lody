@@ -11,6 +11,8 @@
 //!    0 RPCs), Step C `mq` removal before Step D `session/steer` (strictly NO `e2eeIntent`),
 //!    zero client Roost `state:` patches on all branches, foreign-owner duplicate rejection,
 //!    and same-owner paused Step B->C crash retry idempotency.
+//! 3. Burned-primary native sealed `supersession` global retirement across TWO real `RepoEngine`
+//!    peers (`Client A` & `Client B`) via Roost-only 403 -> `save`, `remove`, and `send` recovery.
 //! 4. Roost `manageMessageQueue` all 6 actions (`lock`, `unlock`, `reorder`, `remove`, `save`,
 //!    `send`) with REAL `LoroE2eeRuntimeEngine` (`SqliteE2eeStore` + `SimControlCloud`, zero mock
 //!    signers): role lookup from `{ws}:wf:workspace`, attachment retention (`original:{i}` &
@@ -1486,6 +1488,352 @@ async fn roost_steer_step_a_b_c_d_ownership_and_zero_client_state_patches() {
     drop(std::fs::remove_dir_all(&dir));
 }
 
+// ============================================================================
+// 3. Two-Peer Burned Primary Native Sealed `supersession` Global Retirement
+// ============================================================================
+
+#[tokio::test]
+async fn roost_burned_primary_supersession_retires_globally_across_two_peers() {
+    let dir_a = make_temp_dir("sup-peer-a");
+    let dir_b = make_temp_dir("sup-peer-b");
+    let cloud = SimStreamsCloud::new();
+    let rpc_a = Arc::new(ScriptedRpcPort::new());
+    let rpc_b = Arc::new(ScriptedRpcPort::new());
+    let (_eng_a, client_a, rt_a, e2ee_a) = start_sim_runtime(
+        &dir_a,
+        Arc::clone(&cloud),
+        [0x41u8; 32],
+        "u-owner",
+        rpc_a.clone(),
+    )
+    .await;
+    let (_eng_b, client_b, rt_b, e2ee_b) = start_sim_runtime(
+        &dir_b,
+        Arc::clone(&cloud),
+        [0x42u8; 32],
+        "u-peer",
+        rpc_b.clone(),
+    )
+    .await;
+
+    let ws = WorkspaceId("ws-sup-2peer".to_string());
+    let sid = SessionId("44444444-4444-4444-8444-444444444401".to_string());
+    e2ee_a.set_plaintext(&ws);
+    e2ee_b.set_plaintext(&ws);
+    attach_workspace(&rt_a, &ws).await;
+    attach_workspace(&rt_b, &ws).await;
+    let ns_a = client_a.namespace(&ws.0, NamespaceConfig::default());
+    let ns_b = client_b.namespace(&ws.0, NamespaceConfig::default());
+    seed_machine(&ns_a, &ws, "m-1", json!({ "sessionHistory": 5 }), "cfg-1").await;
+    seed_session_meta(&ns_a, &sid, "m-1", "roost").await;
+
+    let doc_a = session_doc(&ns_a, &sid);
+    patch_doc(
+        &doc_a,
+        vec![
+            json!({ "op": "set", "path": ["meta"], "value": { "sessionId": sid.0, "queuePaused": true } }),
+            json!({
+                "op": "set",
+                "path": ["mq"],
+                "value": [
+                    { "userTurnId": "q-burn-save", "userId": "u-owner", "task": "before edit", "acpSessionConfig": { "prompt": "before edit" } },
+                    { "userTurnId": "q-burn-remove", "paused": true, "userId": "u-owner", "task": "to delete", "acpSessionConfig": { "prompt": "to delete" } },
+                    { "userTurnId": "q-burn-send", "userId": "u-owner", "task": "to resend", "acpSessionConfig": { "prompt": "to resend" } }
+                ]
+            }),
+        ],
+    )
+    .await;
+    let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &sid));
+    let doc_room = RoomKey::doc(session_doc_id(&sid));
+    sync_rooms_ok(
+        &ns_a,
+        vec![RoomKey::meta(), doc_room.clone(), roost_room.clone()],
+    )
+    .await;
+
+    // Trigger Roost-only 403 sequentially for all 3 recovery paths (`save`, `remove`, `send`).
+    // After each Roost-only 403 sets remote `WriteDenied`, clearing the fault + retiring the
+    // burned primary restores healthy sync before burning the next item.
+    let roost_filter = format!("%3Ash%3A{}", sid.0);
+    let roost_a = ns_a.roost(session_roost_id(&ws, &sid));
+
+    // Path (a): Burn `q-burn-save` on Roost-only 403 -> `save` retires & rotates UUID v4.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, Some(SimFault::Forbidden))
+        .await;
+    let res_burn_save = mq_res(&rt_a, &ws, json!({"sessionId": sid.0, "machineId": "m-1", "userId": "u-owner", "action": "send", "itemId": "q-burn-save"})).await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, None)
+        .await;
+    assert_eq!(res_burn_save.state, ManageMessageQueueResultState::Unknown);
+    assert_eq!(
+        read_doc_root(&doc_a).await["mq"].as_array().map(Vec::len),
+        Some(3)
+    );
+    assert_eq!(
+        read_supp_table_records(&roost_a, b"burn:", b"burn;")
+            .await
+            .len(),
+        1
+    );
+
+    let save_res = mq_res(&rt_a, &ws, json!({"sessionId": sid.0, "action": "save", "itemId": "q-burn-save", "userId": "u-owner", "text": "after edit"})).await;
+    assert_eq!(save_res.state, ManageMessageQueueResultState::Ok);
+    let saved_id = read_doc_root(&doc_a).await["mq"][0]["userTurnId"]
+        .as_str()
+        .expect("rotated saved id")
+        .to_string();
+    assert_ne!(saved_id, "q-burn-save");
+    assert!(
+        read_supp_table_records(&roost_a, b"burn:", b"burn;")
+            .await
+            .is_empty()
+    );
+
+    // Path (b): Burn `q-burn-remove` on Roost-only 403 -> `remove` retires & clears `queuePaused`.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, Some(SimFault::Forbidden))
+        .await;
+    let res_burn_rem = mq_res(&rt_a, &ws, json!({"sessionId": sid.0, "machineId": "m-1", "userId": "u-owner", "action": "send", "itemId": "q-burn-remove"})).await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, None)
+        .await;
+    assert_eq!(res_burn_rem.state, ManageMessageQueueResultState::Unknown);
+    assert_eq!(
+        read_supp_table_records(&roost_a, b"burn:", b"burn;")
+            .await
+            .len(),
+        1
+    );
+
+    let rem_res = mq_res(
+        &rt_a,
+        &ws,
+        json!({"sessionId": sid.0, "action": "remove", "itemId": "q-burn-remove"}),
+    )
+    .await;
+    assert_eq!(rem_res.state, ManageMessageQueueResultState::Ok);
+    assert_eq!(
+        read_doc_root(&doc_a).await["meta"]["queuePaused"],
+        json!(false)
+    );
+    assert!(
+        read_supp_table_records(&roost_a, b"burn:", b"burn;")
+            .await
+            .is_empty()
+    );
+
+    // Path (c): Burn `q-burn-send` on Roost-only 403 -> immediate `supersession` + UUID v4 `send`.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, Some(SimFault::Forbidden))
+        .await;
+    let res_burn_send = mq_res(&rt_a, &ws, json!({"sessionId": sid.0, "machineId": "m-1", "userId": "u-owner", "action": "send", "itemId": "q-burn-send"})).await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, None)
+        .await;
+    assert_eq!(res_burn_send.state, ManageMessageQueueResultState::Unknown);
+    let burn_recs = read_supp_table_records(&roost_a, b"burn:", b"burn;").await;
+    assert_eq!(burn_recs.len(), 1);
+    assert_eq!(
+        burn_recs[0]["supersession_sealed"],
+        json!(true),
+        "P0-1: burned primary must immediately seal compensating supersession at outbox_seq = N+1"
+    );
+
+    // P0-1 regression: BEFORE user retries/touches `mq`, an immediate sync/refresh pushing the
+    // FIFO outbox MUST already deliver `T_sup` alongside `T_old` so NEITHER Client A NOR Client B
+    // ever exposes unretired `T_old` as a visible turn!
+    let roost_b = ns_b.roost(session_roost_id(&ws, &sid));
+    sync_rooms_ok(&ns_a, vec![roost_room.clone()]).await;
+    let _ = read_all_roost_turns(&roost_b).await;
+    ns_b.sync_rooms(vec![roost_room.clone()], Some("default"), true)
+        .await
+        .expect("pre-retry Client B roost pull");
+    for (label, roost_handle) in [
+        ("Client A pre-retry", &roost_a),
+        ("Client B pre-retry", &roost_b),
+    ] {
+        let pre_turns = read_all_roost_turns(roost_handle).await;
+        let pre_entries =
+            reconstruct_roost_entries_with_options(&pre_turns, &RoostProjectionOptions::default());
+        assert!(
+            pre_entries.is_empty(),
+            "{label} must hide burned T_old immediately on post-403 sync before mq retry, got {pre_entries:?}"
+        );
+    }
+
+    let send_res = mq_res(
+        &rt_a,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "userId": "u-owner",
+            "action": "send",
+            "itemId": "q-burn-send",
+        }),
+    )
+    .await;
+    assert_eq!(send_res.state, ManageMessageQueueResultState::Ok);
+    assert!(
+        read_supp_table_records(&roost_a, b"burn:", b"burn;")
+            .await
+            .is_empty(),
+        "all 3 burn records must be consumed"
+    );
+    assert!(
+        read_supp_table_records(&roost_a, b"supp:", b"supp;")
+            .await
+            .is_empty(),
+        "pre-sync UnconfirmedUpload records must be cleared after confirmed sync"
+    );
+    let new_sent_id = load_session_meta_fields(&ns_a, &sid).await.expect("meta")["latestUserMsgId"]
+        .as_str()
+        .expect("latestUserMsgId")
+        .to_string();
+    assert_ne!(new_sent_id, "q-burn-send");
+
+    // Sync Client B from the SAME `SimStreamsCloud` and reconstruct visible history on BOTH peers!
+    ns_b.sync_rooms(
+        vec![RoomKey::meta(), doc_room.clone(), roost_room.clone()],
+        Some("default"),
+        true,
+    )
+    .await
+    .expect("sync Client B from cloud");
+    for (label, roost_handle) in [("Client A", &roost_a), ("Client B", &roost_b)] {
+        let raw_turns = read_all_roost_turns(roost_handle).await;
+        // FIFO outbox pushed all 3 burned primaries + 3 supersessions + 1 replacement = 7 turns.
+        assert_eq!(
+            raw_turns.len(),
+            7,
+            "{label} should see all 7 raw Roost turns"
+        );
+        let entries =
+            reconstruct_roost_entries_with_options(&raw_turns, &RoostProjectionOptions::default());
+        let visible_ids: Vec<&str> = entries.iter().filter_map(|e| e["id"].as_str()).collect();
+        assert_eq!(
+            visible_ids,
+            vec![new_sent_id.as_str()],
+            "{label} must globally hide all 3 burned primaries and show ONLY replacement {new_sent_id}"
+        );
+    }
+
+    // P1-2 regression (two-peer 1-shot remote pull monotonic `:meta` guard):
+    // 1. Client A suffers Step B 503 on `q-a-older`, persisting a durable `disp:` record.
+    patch_doc(
+        &doc_a,
+        vec![json!({
+            "op": "set",
+            "path": ["mq"],
+            "value": [{
+                "userTurnId": "q-a-older",
+                "task": "older offline prompt",
+                "timestamp": "2026-12-18T00:05:00.000Z",
+                "userId": "u-owner",
+                "acpSessionConfig": { "prompt": "older offline prompt" }
+            }]
+        })],
+    )
+    .await;
+    sync_rooms_ok(&ns_a, vec![doc_room.clone()]).await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, Some(SimFault::Retryable))
+        .await;
+    let res_a_503 = mq_res(
+        &rt_a,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-1",
+            "userId": "u-owner",
+            "action": "send",
+            "itemId": "q-a-older",
+        }),
+    )
+    .await;
+    assert_eq!(res_a_503.state, ManageMessageQueueResultState::Unknown);
+    let disp_before = read_supp_table_records(&roost_a, b"disp:", b"disp;").await;
+    assert_eq!(disp_before.len(), 1);
+    let older_phys = disp_before[0]["physical_turn_id"]
+        .as_str()
+        .expect("older physical_turn_id")
+        .to_ascii_lowercase();
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &roost_filter, None)
+        .await;
+
+    // 2. Peer Client B seals & publishes a strictly newer active user turn to cloud
+    //    (guaranteed `peer_phys > older_phys` with zero wall-clock sleep flakiness).
+    let mut peer_biz = String::new();
+    for attempt in 0..16u32 {
+        let candidate = format!("u-peer-newer-{attempt}");
+        let peer_phys = seal_roost_turn(
+            &roost_b,
+            [2u8; 32],
+            "message",
+            &candidate,
+            "primary",
+            json!({
+                "id": candidate,
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "newer peer msg" }],
+                "timestamp": "2026-12-19T00:00:00.000Z"
+            }),
+            Vec::new(),
+        )
+        .await;
+        if peer_phys > older_phys {
+            peer_biz = candidate;
+            break;
+        }
+    }
+    assert!(
+        !peer_biz.is_empty(),
+        "must produce strictly newer peer UUIDv7"
+    );
+    let doc_id_str = session_doc_id(&sid);
+    let _ = ns_b
+        .meta()
+        .batch(
+            vec![set_doc_meta_field(
+                &doc_id_str,
+                "latestUserMsgId",
+                wire_val(&json!(peer_biz)),
+            )],
+            None,
+        )
+        .await
+        .expect("Client B set latestUserMsgId");
+    sync_rooms_ok(&ns_b, vec![roost_room.clone(), RoomKey::meta()]).await;
+
+    // 3. Client A opens session -> drains `disp:` via shared monotonic guard -> sees strictly
+    //    newer active peer turn -> MUST keep `peer_biz` and NEVER regress to `q-a-older`!
+    let _ = rt_a
+        .runtime_call(Some(&ws), "openSession", json!({ "sessionId": sid.0 }))
+        .await
+        .expect("Client A openSession P1-2 recovery");
+    assert_eq!(
+        load_session_meta_fields(&ns_a, &sid)
+            .await
+            .expect("meta after P1-2")
+            .get("latestUserMsgId"),
+        Some(&json!(peer_biz)),
+        "P1-2: disp: recovery must pull remote newer turn and NEVER regress :meta.latestUserMsgId"
+    );
+    assert!(
+        read_supp_table_records(&roost_a, b"disp:", b"disp;")
+            .await
+            .is_empty(),
+        "P1-2: disp: must be cleared after KeepNewer decision"
+    );
+
+    drop(std::fs::remove_dir_all(&dir_a));
+    drop(std::fs::remove_dir_all(&dir_b));
+}
+
 #[path = "roost_steer_mq_integration/decisions.rs"]
 mod decisions;
 
@@ -1899,6 +2247,735 @@ async fn roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign(
         rpc.take_calls().is_empty(),
         "meta 503 must NOT fire session/dispatch-turn"
     );
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+// ============================================================================
+// 5. Global Reconciliation Regressions (P1-1..P1-5 + Gaps A..D)
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roost_steer_and_mq_global_reconciliation_regressions() {
+    let dir = make_temp_dir("roost-global-reconcile");
+    let cloud = SimStreamsCloud::new();
+    let rpc = Arc::new(ScriptedRpcPort::new());
+    let kek = Arc::new(MemKekPort::default());
+    let ctrl = Arc::new(SimControlCloud::default());
+    let profile = test_profile(Some("https://sim-streams.invalid".to_string()));
+
+    let ws = WorkspaceId("ews-reconcile".to_string());
+    let sid = SessionId("66666666-6666-4666-8666-666666666601".to_string());
+    let doc_filter = format!("s%3A{}", sid.0);
+    let roost_filter = format!("{}%3Ash%3A{}", ws.0, sid.0);
+
+    // Boot Runtime #1 (Encrypted Roost + SimStreamsCloud + real LoroE2eeRuntimeEngine).
+    {
+        let (engine, client, e2ee, rt) = start_encrypted_sim_runtime(
+            &dir,
+            Arc::clone(&cloud),
+            Arc::clone(&rpc),
+            Arc::clone(&kek),
+            Arc::clone(&ctrl),
+            profile.clone(),
+            "u-enc",
+            "tok-reconcile",
+            1_760_000_000_000,
+        )
+        .await;
+
+        let _ = e2ee
+            .execute_e2ee_command(
+                &ws,
+                "create_group",
+                json!({ "userId": "u-enc", "membershipId": hex::encode([0x66u8; 16]) }),
+            )
+            .await
+            .expect("create encrypted group");
+        let enc_mode = e2ee.workspace_security_mode(&ws);
+        attach_workspace(&rt, &ws).await;
+        let ns_cfg = VerifiedNamespaceEncryption::from_security_mode(&ws, &enc_mode)
+            .expect("verified enc")
+            .into_namespace_config(None);
+        let ns = client.namespace(&ws.0, ns_cfg);
+        seed_machine(
+            &ns,
+            &ws,
+            "m-enc",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+            "cfg-1",
+        )
+        .await;
+        seed_session_meta(&ns, &sid, "m-enc", "roost").await;
+
+        // Seed a Role pinning modelId, modeId, reasoning_effort, and plan_mode.
+        let wf = ns.flock(workspace_flock_id(&ws));
+        wf.batch(
+            vec![FlockOp::Put {
+                key: flock_key(&["agentRole", "role-pinned"]),
+                value: wire_val(&json!({
+                    "v": 2,
+                    "id": "role-pinned",
+                    "ownerUserId": "u-enc",
+                    "visibility": "workspace",
+                    "name": "Pinned Architect",
+                    "emoji": "🏗",
+                    "revision": 4,
+                    "targets": [{
+                        "machineId": "m-enc",
+                        "agentConfigId": "cfg-1",
+                        "runConfig": {
+                            "modelId": "claude-opus-4",
+                            "modeId": "code",
+                            "configOptionValues": {
+                                "reasoning_effort": "high",
+                                "plan_mode": false,
+                                "api_key": "ignored-sensitive"
+                            }
+                        }
+                    }]
+                })),
+            }],
+            None,
+        )
+        .await
+        .expect("seed pinned role");
+
+        let roost = ns.roost(session_roost_id(&ws, &sid));
+        seal_roost_turn(
+            &roost,
+            [0x44u8; 32],
+            "message",
+            "asst-new",
+            "primary",
+            json!({
+                "id": "asst-new",
+                "role": "assistant",
+                "status": "processing",
+                "finished": false,
+                "timestamp": "2026-12-22T00:00:00Z",
+                "items": [{ "type": "text", "text": "active" }]
+            }),
+            Vec::new(),
+        )
+        .await;
+
+        let doc = session_doc(&ns, &sid);
+        patch_doc(
+            &doc,
+            vec![
+                json!({ "op": "set", "path": ["meta"], "value": { "sessionId": sid.0, "queuePaused": false } }),
+                json!({
+                    "op": "set",
+                    "path": ["mq"],
+                    "value": [
+                        {
+                            "userTurnId": "q-unsigned-head",
+                            "userId": "other-member",
+                            "task": "unsigned head",
+                            "acpSessionConfig": { "prompt": "unsigned head", "cliType": "builtin", "agentType": "claude-code" }
+                        },
+                        {
+                            "userTurnId": "q-stale-rcpt",
+                            "userId": "other-member",
+                            "task": "stale receipt steer",
+                            "acpSessionConfig": { "prompt": "stale receipt steer", "cliType": "builtin", "agentType": "claude-code" }
+                        },
+                        {
+                            "userTurnId": "q-role-test",
+                            "userId": "u-enc",
+                            "task": "role edit target",
+                            "acpSessionConfig": {
+                                "prompt": "role edit target",
+                                "modelId": "claude-opus-4",
+                                "modeId": "code",
+                                "configOptionValues": { "reasoning_effort": "high", "plan_mode": false }
+                            }
+                        },
+                        {
+                            "userTurnId": "q-bad-cfg",
+                            "userId": "u-enc",
+                            "task": "missing config"
+                        },
+                        {
+                            "userTurnId": "q-503-roost",
+                            "userId": "u-enc",
+                            "task": "step B 503 auto drain",
+                            "acpSessionConfig": { "prompt": "step B 503 auto drain", "cliType": "builtin", "agentType": "claude-code" }
+                        },
+                        {
+                            "userTurnId": "q-503-doc",
+                            "userId": "u-enc",
+                            "task": "step C 503 restart drain",
+                            "acpSessionConfig": { "prompt": "step C 503 restart drain", "cliType": "builtin", "agentType": "claude-code" }
+                        }
+                    ]
+                }),
+                json!({
+                    "op": "set",
+                    "path": ["humanInputReceipts", "q-unsigned-head"],
+                    "value": { "userId": "someone-else" }
+                }),
+                json!({
+                    "op": "set",
+                    "path": ["humanInputReceipts", "q-stale-rcpt"],
+                    "value": { "userId": "old-member" }
+                }),
+                json!({
+                    "op": "set",
+                    "path": ["lodySteerLinks", "q-stale-rcpt"],
+                    "value": { "targetId": "old-target", "mode": "legacy" }
+                }),
+                // Pre-seed receipt for `q-503-doc` so Step A is a no-op and the `[doc]` 503 fault
+                // isolates strictly to Step C (`remove_mq_item_doc_cas` + `[doc]` confirm).
+                json!({
+                    "op": "set",
+                    "path": ["humanInputReceipts", "q-503-doc"],
+                    "value": { "userId": "u-enc" }
+                }),
+            ],
+        )
+        .await;
+        sync_rooms_ok(
+            &ns,
+            vec![
+                RoomKey::meta(),
+                RoomKey::flock(workspace_flock_id(&ws)),
+                RoomKey::doc(session_doc_id(&sid)),
+                RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &sid)),
+            ],
+        )
+        .await;
+
+        // Open the session so `WorkspaceSessionCoordinator` tracks it for P1-4 recovery tests.
+        let _ = rt
+            .runtime_call(Some(&ws), "openSession", json!({ "sessionId": sid.0 }))
+            .await
+            .expect("openSession");
+
+        // (P1-3 + Gap-A) Mismatched `machineId` rejected with `session_owner_changed` on ALL 3
+        // machine-targeted Roost entrypoints (0 Roost writes, 0 RPCs).
+        for (method, payload) in [
+            (
+                "controlTurn",
+                json!({
+                    "sessionId": sid.0,
+                    "machineId": "stale-machine",
+                    "action": "steer",
+                    "interrupt": true,
+                    "turnId": "asst-new",
+                    "messageId": "q-unsigned-head",
+                }),
+            ),
+            (
+                "controlTurn",
+                json!({
+                    "sessionId": sid.0,
+                    "machineId": "stale-machine",
+                    "action": "steer",
+                    "interrupt": false,
+                    "turnId": "asst-new",
+                    "messageId": "q-stale-rcpt",
+                }),
+            ),
+            (
+                "manageMessageQueue",
+                json!({
+                    "sessionId": sid.0,
+                    "machineId": "stale-machine",
+                    "userId": "u-enc",
+                    "action": "send",
+                    "itemId": "q-503-roost",
+                }),
+            ),
+        ] {
+            let reply = rt
+                .runtime_call(Some(&ws), method, payload)
+                .await
+                .expect("mismatch machineId call");
+            assert_eq!(
+                reply["reason"],
+                json!("session_owner_changed"),
+                "{method} must reject stale machineId with session_owner_changed, got {reply}"
+            );
+        }
+        assert!(rpc.take_calls().is_empty());
+
+        // (Gap-B) Invalid/missing `acpSessionConfig` rejected cleanly.
+        let bad_send = mq_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "machineId": "m-enc",
+                "userId": "u-enc",
+                "action": "send",
+                "itemId": "q-bad-cfg",
+            }),
+        )
+        .await;
+        assert_eq!(bad_send.state, ManageMessageQueueResultState::Rejected);
+        assert_eq!(bad_send.reason.as_deref(), Some("invalid_queue"));
+        let bad_steer = control_turn_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "machineId": "m-enc",
+                "action": "steer",
+                "interrupt": false,
+                "turnId": "asst-new",
+                "messageId": "q-bad-cfg",
+            }),
+        )
+        .await;
+        assert_eq!(
+            bad_steer,
+            ControlTurnResult::NotApplied {
+                reason: Some("message_not_queued".to_string()),
+            }
+        );
+
+        // (Gap-D) Empty `reorder([])` rejected with `invalid_order`; `unlock` on unlocked item is
+        // a strict no-op (0 `:meta.messageQueueUpdatedAt` bump).
+        let empty_reorder = mq_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "action": "reorder",
+                "orderedIds": [],
+            }),
+        )
+        .await;
+        assert_eq!(empty_reorder.state, ManageMessageQueueResultState::Rejected);
+        assert_eq!(empty_reorder.reason.as_deref(), Some("invalid_order"));
+
+        let mq_ts_before_unlock = load_session_meta_fields(&ns, &sid)
+            .await
+            .expect("meta")
+            .get("messageQueueUpdatedAt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let noop_unlock = mq_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "action": "unlock",
+                "itemId": "q-role-test",
+            }),
+        )
+        .await;
+        assert_eq!(noop_unlock.state, ManageMessageQueueResultState::Ok);
+        let mq_ts_after_unlock = load_session_meta_fields(&ns, &sid)
+            .await
+            .expect("meta")
+            .get("messageQueueUpdatedAt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        assert_eq!(
+            mq_ts_after_unlock, mq_ts_before_unlock,
+            "unlock on already-unlocked item must NOT bump :meta.messageQueueUpdatedAt"
+        );
+
+        // (P1-5 + Gap-C) `manageMessageQueue(save)`:
+        // - `roleRunConfigApplied` rejects drifted pinned model with `role_changed` (0 writes);
+        // - allows independent `plan_mode` toggle while keeping pinned Role;
+        // - `configChanged: false` leaves origConfig runConfig & Role untouched.
+        let role_drifted = mq_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "action": "save",
+                "itemId": "q-role-test",
+                "userId": "u-enc",
+                "text": "drifted model",
+                "configChanged": true,
+                "modelId": "claude-sonnet-4",
+                "modeId": "code",
+                "reasoningEffort": "high",
+                "agentRoleId": "role-pinned",
+            }),
+        )
+        .await;
+        assert_eq!(role_drifted.state, ManageMessageQueueResultState::Rejected);
+        assert_eq!(role_drifted.reason.as_deref(), Some("role_changed"));
+
+        let role_plan_toggle = mq_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "action": "save",
+                "itemId": "q-role-test",
+                "userId": "u-enc",
+                "text": "plan toggled OK",
+                "configChanged": true,
+                "modelId": "claude-opus-4",
+                "modeId": "code",
+                "reasoningEffort": "high",
+                "configOptionValues": { "plan_mode": true },
+                "agentRoleId": "role-pinned",
+            }),
+        )
+        .await;
+        assert_eq!(role_plan_toggle.state, ManageMessageQueueResultState::Ok);
+        let role_row = read_doc_root(&doc).await["mq"][2].clone();
+        assert_eq!(
+            role_row["acpSessionConfig"]["agentRoleId"],
+            json!("role-pinned")
+        );
+        assert_eq!(
+            role_row["acpSessionConfig"]["configOptionValues"]["plan_mode"],
+            json!(true)
+        );
+
+        let cfg_unchanged = mq_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "action": "save",
+                "itemId": "q-role-test",
+                "userId": "u-enc",
+                "text": "text only edit",
+                "configChanged": false,
+                "modelId": "should-be-ignored",
+                "agentRoleId": null,
+            }),
+        )
+        .await;
+        assert_eq!(cfg_unchanged.state, ManageMessageQueueResultState::Ok);
+        let role_row_2 = read_doc_root(&doc).await["mq"][2].clone();
+        assert_eq!(role_row_2["task"], json!("text only edit"));
+        assert_eq!(
+            role_row_2["acpSessionConfig"]["modelId"],
+            json!("claude-opus-4")
+        );
+        assert_eq!(
+            role_row_2["acpSessionConfig"]["agentRoleId"],
+            json!("role-pinned")
+        );
+
+        // (P1-2) `steer_roost_interrupt` MUST enter `needs_row_prep` when unpaused `mq[0]` lacks
+        // `e2eeIntent` or has mismatched `humanInputReceipts`, taking caller authorship & signing!
+        let int_res = control_turn_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "machineId": "m-enc",
+                "action": "steer",
+                "interrupt": true,
+                "turnId": "asst-new",
+                "messageId": "q-unsigned-head",
+            }),
+        )
+        .await;
+        assert_eq!(int_res, ControlTurnResult::Applied);
+        let after_int = read_doc_root(&doc).await;
+        assert_eq!(after_int["mq"][0]["userId"], json!("u-enc"));
+        assert!(
+            after_int["mq"][0]["e2eeIntent"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "interrupt=true must sign unsigned mq[0] on encrypted workspace"
+        );
+        assert_eq!(
+            after_int["humanInputReceipts"]["q-unsigned-head"]["userId"],
+            json!("u-enc")
+        );
+        rpc.take_calls();
+
+        // (P1-3) Non-interrupt Roost steer rejects stale `turnId` (`stale_turn`) and locked
+        // `isEditing == true` items (`message_not_queued`) BEFORE any Roost write!
+        let stale_steer = control_turn_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "machineId": "m-enc",
+                "action": "steer",
+                "interrupt": false,
+                "turnId": "asst-stale-mismatch",
+                "messageId": "q-stale-rcpt",
+            }),
+        )
+        .await;
+        assert_eq!(
+            stale_steer,
+            ControlTurnResult::NotApplied {
+                reason: Some("stale_turn".to_string()),
+            }
+        );
+        let lock_res = mq_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "action": "lock",
+                "itemId": "q-stale-rcpt",
+            }),
+        )
+        .await;
+        assert_eq!(lock_res.state, ManageMessageQueueResultState::Ok);
+        let editing_steer = control_turn_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "machineId": "m-enc",
+                "action": "steer",
+                "interrupt": false,
+                "turnId": "asst-new",
+                "messageId": "q-stale-rcpt",
+            }),
+        )
+        .await;
+        assert_eq!(
+            editing_steer,
+            ControlTurnResult::NotApplied {
+                reason: Some("message_not_queued".to_string()),
+            }
+        );
+        let unlock_res = mq_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "action": "unlock",
+                "itemId": "q-stale-rcpt",
+            }),
+        )
+        .await;
+        assert_eq!(unlock_res.state, ManageMessageQueueResultState::Ok);
+
+        // (P1-1) `persist_roost_control_receipt` overwrites stale `humanInputReceipts` and stale
+        // `lodySteerLinks` when values differ!
+        rpc.set_steer_reply(Ok(json!({
+            "type":"session/steer_response", "sessionId":sid.0, "userTurnId":"q-stale-rcpt",
+            "applied":true, "disposition":"applied",
+        })));
+        let steer_res = control_turn_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "machineId": "m-enc",
+                "action": "steer",
+                "interrupt": false,
+                "turnId": "asst-new",
+                "messageId": "q-stale-rcpt",
+            }),
+        )
+        .await;
+        assert_eq!(steer_res, ControlTurnResult::Applied);
+        let after_steer = read_doc_root(&doc).await;
+        assert_eq!(
+            after_steer["humanInputReceipts"]["q-stale-rcpt"]["userId"],
+            json!("u-enc"),
+            "stale humanInputReceipts.userId must be overwritten with caller userId"
+        );
+        assert_eq!(
+            after_steer["lodySteerLinks"]["q-stale-rcpt"],
+            json!({ "targetId": "asst-new", "mode": "native" }),
+            "stale lodySteerLinks must be overwritten with current targetId + native mode"
+        );
+
+        // (P1-4 Case A) Step B `[roost]` 503 -> `Unknown`, `mq` deleted, `:meta.latestUserMsgId`
+        // withheld, durable `disp:` persisted; once 503 clears, `session_coord` auto-drains
+        // `[roost, doc]` -> clears `supp:` -> publishes `:meta.latestUserMsgId` -> clears `disp:`!
+        let mut meta_obs = ns.meta().observe();
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &roost_filter, Some(SimFault::Retryable))
+            .await;
+        let send_b_503 = mq_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "machineId": "m-enc",
+                "userId": "u-enc",
+                "action": "send",
+                "itemId": "q-503-roost",
+            }),
+        )
+        .await;
+        assert_eq!(send_b_503.state, ManageMessageQueueResultState::Unknown);
+        assert!(
+            !read_doc_root(&doc).await["mq"]
+                .as_array()
+                .expect("mq")
+                .iter()
+                .any(|item| item["userTurnId"] == json!("q-503-roost")),
+            "Step B 503 must delete mq to prevent duplicate bubbles"
+        );
+        assert_ne!(
+            load_session_meta_fields(&ns, &sid)
+                .await
+                .expect("meta")
+                .get("latestUserMsgId"),
+            Some(&json!("q-503-roost")),
+            "Step B 503 must withhold :meta.latestUserMsgId until [roost] lands on cloud"
+        );
+        assert_eq!(
+            read_supp_table_records(&roost, b"disp:", b"disp;")
+                .await
+                .len(),
+            1,
+            "Step B 503 must persist durable disp: record in lody_mc_supp_v1"
+        );
+
+        // (P1-1) Under persistent sticky 503 with active `disp:` backoff, foreground `openSession`
+        // MUST acquire `gate.lock` cleanly and complete promptly (proving zero 0ms self-reschedule
+        // deadlock inside `spawn_recovery_task`)!
+        let fg_open = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rt.runtime_call(Some(&ws), "openSession", json!({ "sessionId": sid.0 })),
+        )
+        .await;
+        assert!(
+            matches!(fg_open, Ok(Ok(_))),
+            "P1-1: foreground openSession must NOT deadlock under sticky 503 backoff, got {fg_open:?}"
+        );
+
+        // Lift 503 fault and wait event-driven via `meta_obs` + `event_bus` for automatic
+        // background recovery!
+        let mut events_rx = rt.subscribe_events().await.expect("subscribe events");
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &roost_filter, None)
+            .await;
+        let converged_a = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if load_session_meta_fields(&ns, &sid)
+                    .await
+                    .and_then(|m| m.get("latestUserMsgId").cloned())
+                    == Some(json!("q-503-roost"))
+                    && read_supp_table_records(&roost, b"disp:", b"disp;")
+                        .await
+                        .is_empty()
+                {
+                    return true;
+                }
+                tokio::select! {
+                    item = meta_obs.next() => {
+                        if item.is_none() {
+                            return false;
+                        }
+                    }
+                    _ = events_rx.recv() => {}
+                }
+            }
+        })
+        .await;
+        assert!(
+            matches!(converged_a, Ok(true)),
+            "Step B 503 must automatically converge :meta.latestUserMsgId and clear disp: (res={converged_a:?}, meta={:?}, disp={:?}, supp={:?})",
+            load_session_meta_fields(&ns, &sid).await,
+            read_supp_table_records(&roost, b"disp:", b"disp;").await,
+            read_supp_table_records(&roost, b"supp:", b"supp;").await,
+        );
+        assert!(
+            read_supp_table_records(&roost, b"supp:", b"supp;")
+                .await
+                .is_empty(),
+            "supp: must also be cleared once [roost] drained"
+        );
+
+        // (P1-4 Case B) Step C `[doc]` 503 -> `[roost]` confirmed, `mq` deleted locally, `Unknown`,
+        // durable `disp:` persisted in SQLite -> kill/drop Runtime #1 completely!
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &doc_filter, Some(SimFault::Retryable))
+            .await;
+        let send_c_503 = mq_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid.0,
+                "machineId": "m-enc",
+                "userId": "u-enc",
+                "action": "send",
+                "itemId": "q-503-doc",
+            }),
+        )
+        .await;
+        assert_eq!(send_c_503.state, ManageMessageQueueResultState::Unknown);
+        assert_ne!(
+            load_session_meta_fields(&ns, &sid)
+                .await
+                .expect("meta")
+                .get("latestUserMsgId"),
+            Some(&json!("q-503-doc"))
+        );
+        assert_eq!(
+            read_supp_table_records(&roost, b"disp:", b"disp;")
+                .await
+                .len(),
+            1,
+            "Step C 503 must persist durable disp: record in SQLite"
+        );
+        rt.stop().await.expect("stop runtime 1");
+        drop(rt);
+        drop(client);
+        drop(engine);
+    }
+
+    // Lift `[doc]` 503 fault and boot brand-new Runtime #2 over the SAME SQLite dir (app restart)!
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &doc_filter, None)
+        .await;
+    {
+        let (engine2, client2, e2ee2, rt2) = start_encrypted_sim_runtime(
+            &dir,
+            Arc::clone(&cloud),
+            Arc::clone(&rpc),
+            Arc::clone(&kek),
+            Arc::clone(&ctrl),
+            profile,
+            "u-enc",
+            "tok-reconcile",
+            1_760_000_050_000,
+        )
+        .await;
+        let _ = e2ee2
+            .execute_e2ee_command(&ws, "unlock", json!({}))
+            .await
+            .expect("unlock persisted E2EE state on restart");
+        attach_workspace(&rt2, &ws).await;
+        // Opening the session after restart must automatically drain SQLite `disp:` -> push `[doc]`
+        // -> publish `:meta.latestUserMsgId = "q-503-doc"` -> clear `disp:`!
+        let _ = rt2
+            .runtime_call(Some(&ws), "openSession", json!({ "sessionId": sid.0 }))
+            .await
+            .expect("openSession after restart");
+
+        let enc_mode2 = e2ee2.workspace_security_mode(&ws);
+        let ns_cfg2 = VerifiedNamespaceEncryption::from_security_mode(&ws, &enc_mode2)
+            .expect("verified enc 2")
+            .into_namespace_config(None);
+        let ns2 = client2.namespace(&ws.0, ns_cfg2);
+        let roost2 = ns2.roost(session_roost_id(&ws, &sid));
+        assert_eq!(
+            load_session_meta_fields(&ns2, &sid)
+                .await
+                .expect("meta after restart")
+                .get("latestUserMsgId"),
+            Some(&json!("q-503-doc")),
+            "Step C 503 durable disp: must converge :meta.latestUserMsgId across app restart"
+        );
+        assert!(
+            read_supp_table_records(&roost2, b"disp:", b"disp;")
+                .await
+                .is_empty(),
+            "disp: must be cleared after restart convergence"
+        );
+        rt2.stop().await.expect("stop runtime 2");
+        drop(rt2);
+        drop(client2);
+        drop(engine2);
+    }
 
     drop(std::fs::remove_dir_all(&dir));
 }
