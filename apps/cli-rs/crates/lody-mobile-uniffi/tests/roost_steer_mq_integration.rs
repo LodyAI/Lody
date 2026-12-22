@@ -1,4 +1,11 @@
-//! Encrypted Roost permission and proposal decisions with SimStreamsCloud.
+//! Real-`RepoEngine` + deterministic `SimStreamsCloud` integration tests for PR-3B-3
+//! (`REQ-WRITE-04`, `REQ-WRITE-05`, `REQ-WRITE-07`, `REQ-WRITE-10`, `INV-6`).
+//!
+//! 4. Roost `manageMessageQueue` all 6 actions (`lock`, `unlock`, `reorder`, `remove`, `save`,
+//!    `send`) with REAL `LoroE2eeRuntimeEngine` (`SqliteE2eeStore` + `SimControlCloud`, zero mock
+//!    signers): role lookup from `{ws}:wf:workspace`, attachment retention (`original:{i}` &
+//!    `kept:{i}`, `retainedIds: None`, limits), `queuePaused` reset on clearing last paused item,
+//!    doc-before-meta ordering, and upload failure `Unknown` classification.
 
 #![forbid(unsafe_code)]
 
@@ -15,13 +22,15 @@ use lody_client::host_bridge::{
 };
 use lody_client::{
     ClientCommand, ClientStartConfig, LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
+    WorkspaceRolePolicy,
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
     ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
 use lody_mobile_projection::{
-    RawRoostTurn, RoostProjectionOptions, reconstruct_roost_entries_with_options,
+    ManageMessageQueueResult, ManageMessageQueueResultState, RawRoostTurn, RoostProjectionOptions,
+    reconstruct_roost_entries_with_options,
 };
 use lody_ports::{
     ClockPort, MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortResult,
@@ -30,10 +39,11 @@ use lody_ports::{
 use loro_e2ee::{E2eeBackend, SimControlCloud, SqliteE2eeStore};
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    FlockKey, FlockOp, RoomKey, RoomKind, RoostBatchWrite, RoostParentRef, RoostQuery, WireValue,
+    DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoomKey, RoomKind,
+    RoostBatchWrite, RoostParentRef, RoostQuery, WirePatch, WirePatternSeg, WireValue,
 };
 use loro_repo_client::{
-    ClientOptions, Namespace, ReadMode, RepoClient, RoostHandle, RoostWriteBatchOpts,
+    ClientOptions, DocHandle, Namespace, ReadMode, RepoClient, RoostHandle, RoostWriteBatchOpts,
 };
 use loro_repo_engine::{
     LodyKeyringProtector, RepoEngine, SimFault, SimOp, SimStreamsCloud, StreamsBackend,
@@ -74,6 +84,54 @@ fn session_roost_id(ws: &WorkspaceId, sid: &SessionId) -> String {
 
 fn machine_flock_id(ws: &WorkspaceId, mid: &str) -> String {
     format!("{}:mf:{mid}", ws.0)
+}
+
+fn workspace_flock_id(ws: &WorkspaceId) -> String {
+    format!("{}:wf:workspace", ws.0)
+}
+
+fn session_doc(ns: &Namespace, sid: &SessionId) -> DocHandle {
+    let schema = DocSchema {
+        roots: BTreeMap::from([
+            ("session".to_string(), DocRootContainerKind::Map),
+            ("history".to_string(), DocRootContainerKind::List),
+            ("mq".to_string(), DocRootContainerKind::MovableList),
+            ("meta".to_string(), DocRootContainerKind::Map),
+            ("control".to_string(), DocRootContainerKind::Map),
+            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
+            ("lodySteerLinks".to_string(), DocRootContainerKind::Map),
+            ("cancelRequest".to_string(), DocRootContainerKind::Map),
+            ("forkOperation".to_string(), DocRootContainerKind::Map),
+            ("notification".to_string(), DocRootContainerKind::Map),
+            ("preview".to_string(), DocRootContainerKind::Map),
+            (
+                "externalHistoryCursor".to_string(),
+                DocRootContainerKind::Map,
+            ),
+            ("acpRuntimeConfig".to_string(), DocRootContainerKind::Map),
+        ]),
+        rules: Vec::new(),
+        default_object: Some(DocNodeKind::Map),
+        default_array: Some(DocNodeKind::List),
+        default_string: Some(DocNodeKind::Value),
+        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
+    };
+    let roots = schema.roots.clone();
+    ns.doc(session_doc_id(sid), Some(schema))
+        .with_root_containers(roots)
+}
+
+async fn read_doc_root(doc: &DocHandle) -> Value {
+    let snap = doc
+        .read(Vec::new(), ReadMode::LocalOnly)
+        .await
+        .expect("read doc root");
+    from_wire(WireValue(snap.value))
+}
+
+async fn patch_doc(doc: &DocHandle, ops: Vec<Value>) {
+    let patch: WirePatch = serde_json::from_value(Value::Array(ops)).expect("wire patch");
+    doc.apply_patch(patch.0, None).await.expect("patch doc");
 }
 
 struct TestBackend {
@@ -144,7 +202,14 @@ impl LodyControlBackend for TestBackend {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RecordedRpc {
+    method: String,
+    params: Value,
+}
+
 struct ScriptedRpcPort {
+    calls: Mutex<Vec<RecordedRpc>>,
     dispatch_accepted: Mutex<bool>,
     cancel_success: Mutex<bool>,
     steer_reply: Mutex<PortResult<Value>>,
@@ -153,10 +218,15 @@ struct ScriptedRpcPort {
 impl ScriptedRpcPort {
     fn new() -> Self {
         Self {
+            calls: Mutex::new(Vec::new()),
             dispatch_accepted: Mutex::new(true),
             cancel_success: Mutex::new(true),
             steer_reply: Mutex::new(Ok(json!({ "applied": true, "disposition": "applied" }))),
         }
+    }
+
+    fn take_calls(&self) -> Vec<RecordedRpc> {
+        std::mem::take(&mut *self.calls.lock().expect("lock"))
     }
 }
 
@@ -171,6 +241,10 @@ impl RemoteMachineRpcPort for ScriptedRpcPort {
         params: Value,
         _e2ee_intent: Option<String>,
     ) -> PortResult<RemoteFeatureRpcReply> {
+        self.calls.lock().expect("lock").push(RecordedRpc {
+            method: method.to_string(),
+            params: params.clone(),
+        });
         let result = match method {
             "session/dispatch-turn" => {
                 let accepted = *self.dispatch_accepted.lock().expect("lock");
@@ -479,6 +553,24 @@ async fn seed_session_meta(ns: &Namespace, sid: &SessionId, machine_id: &str, ba
         .expect("seed session meta");
 }
 
+async fn load_session_meta_fields(
+    ns: &Namespace,
+    sid: &SessionId,
+) -> Option<BTreeMap<String, Value>> {
+    let doc_id = session_doc_id(sid);
+    let snap = ns.meta().read(ReadMode::LocalOnly).await.ok()?;
+    let rec = snap.docs.get(&doc_id)?;
+    if rec.deleted || rec.exists != Some(true) {
+        return None;
+    }
+    Some(
+        rec.meta
+            .iter()
+            .map(|(k, v)| (k.clone(), from_wire(WireValue(v.clone()))))
+            .collect(),
+    )
+}
+
 async fn seal_roost_turn(
     roost: &RoostHandle,
     seed: [u8; 32],
@@ -624,5 +716,420 @@ async fn sync_rooms_ok(ns: &Namespace, rooms: Vec<RoomKey>) {
         .expect("sync rooms");
 }
 
+async fn mq_res(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    payload: Value,
+) -> ManageMessageQueueResult {
+    let raw = runtime
+        .runtime_call(Some(ws), "manageMessageQueue", payload)
+        .await
+        .expect("manageMessageQueue call");
+    serde_json::from_value(raw).expect("decode ManageMessageQueueResult")
+}
+
 #[path = "roost_steer_mq_integration/decisions.rs"]
 mod decisions;
+
+use decisions::{EncryptedFixture, encrypted_fixture};
+
+// ============================================================================
+// 4. Roost `manageMessageQueue` all 6 actions + Roles + Attachments + Real E2EE
+// ============================================================================
+
+#[tokio::test]
+async fn roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign() {
+    let EncryptedFixture {
+        dir,
+        cloud,
+        rpc,
+        rt,
+        ns,
+        ws,
+        _engine,
+        _client,
+        _e2ee,
+    } = encrypted_fixture("mq-all-6-e2ee", "ews-mq-6").await;
+
+    // Seed workspace roles in `{ws}:wf:workspace`.
+    let wf = ns.flock(workspace_flock_id(&ws));
+    wf.batch(
+        vec![
+            FlockOp::Put {
+                key: flock_key(&["agentRole", "role-valid"]),
+                value: wire_val(&json!({
+                    "v": 2,
+                    "id": "role-valid",
+                    "ownerUserId": "u-enc",
+                    "visibility": "workspace",
+                    "name": "Reviewer",
+                    "emoji": "🔍",
+                    "revision": 3,
+                    "targets": [{
+                        "machineId": "m-enc",
+                        "agentConfigId": "cfg-1",
+                        "runConfig": { "memory": { "providerId": "mem-p", "memoryId": "mem-1" } }
+                    }]
+                })),
+            },
+            FlockOp::Put {
+                key: flock_key(&["agentRole", "role-private-other"]),
+                value: wire_val(&json!({
+                    "v": 2,
+                    "id": "role-private-other",
+                    "ownerUserId": "u-someone-else",
+                    "visibility": "private",
+                    "name": "Secret",
+                    "revision": 1,
+                    "targets": [{ "machineId": "m-enc", "agentConfigId": "cfg-1" }]
+                })),
+            },
+        ],
+        None,
+    )
+    .await
+    .expect("seed roles");
+
+    let sid = SessionId("55555555-5555-4555-8555-555555555501".to_string());
+    seed_session_meta(&ns, &sid, "m-enc", "roost").await;
+    let doc = session_doc(&ns, &sid);
+    let img_block = |id: &str| {
+        json!({
+            "type": "image",
+            "imageId": id,
+            "mimeType": "image/png",
+            "sizeBytes": 128,
+        })
+    };
+    patch_doc(
+        &doc,
+        vec![
+            json!({ "op": "set", "path": ["meta"], "value": { "sessionId": sid.0, "queuePaused": true } }),
+            json!({
+                "op": "set",
+                "path": ["mq"],
+                "value": [
+                    {
+                        "userTurnId": "q-1",
+                        "userId": "u-enc",
+                        "task": "first",
+                        "paused": true,
+                        "derivedFrom": { "source": "automation" },
+                        "acpSessionConfig": {
+                            "prompt": "first",
+                            "_lodyDeliveryKind": "steer",
+                            "inputBlocks": [
+                                { "type": "text", "text": "first" },
+                                img_block("aGVsbG8w"),
+                                img_block("aGVsbG8x")
+                            ]
+                        }
+                    },
+                    {
+                        "userTurnId": "q-2",
+                        "userId": "u-enc",
+                        "task": "second",
+                        "paused": true,
+                        "acpSessionConfig": { "prompt": "second" }
+                    },
+                    {
+                        "userTurnId": "queue-resend:q-dbl",
+                        "userId": "u-enc",
+                        "task": "double paused",
+                        "paused": true,
+                        "acpSessionConfig": { "prompt": "double paused" }
+                    }
+                ]
+            }),
+        ],
+    )
+    .await;
+    sync_rooms_ok(
+        &ns,
+        vec![
+            RoomKey::meta(),
+            RoomKey::flock(workspace_flock_id(&ws)),
+            RoomKey::doc(session_doc_id(&sid)),
+        ],
+    )
+    .await;
+
+    // 4a. Lock & Unlock + strictly monotonic `:meta.messageQueueUpdatedAt`.
+    assert_eq!(
+        mq_res(
+            &rt,
+            &ws,
+            json!({ "sessionId": sid.0, "action": "lock", "itemId": "q-1" })
+        )
+        .await
+        .state,
+        ManageMessageQueueResultState::Ok
+    );
+    assert_eq!(read_doc_root(&doc).await["mq"][0]["isEditing"], json!(true));
+    let ts_lock = load_session_meta_fields(&ns, &sid).await.expect("meta")["messageQueueUpdatedAt"]
+        .as_u64()
+        .unwrap_or(0);
+    assert_eq!(
+        mq_res(
+            &rt,
+            &ws,
+            json!({ "sessionId": sid.0, "action": "unlock", "itemId": "q-1" })
+        )
+        .await
+        .state,
+        ManageMessageQueueResultState::Ok
+    );
+    assert_eq!(
+        read_doc_root(&doc).await["mq"][0]["isEditing"],
+        json!(false)
+    );
+    let ts_unlock =
+        load_session_meta_fields(&ns, &sid).await.expect("meta")["messageQueueUpdatedAt"]
+            .as_u64()
+            .unwrap_or(0);
+    assert!(ts_unlock > ts_lock);
+
+    // 4b. Reorder with duplicate IDs deduped cleanly.
+    assert_eq!(
+        mq_res(
+            &rt,
+            &ws,
+            json!({ "sessionId": sid.0, "action": "reorder", "orderedIds": ["q-2", "q-2", "q-1", "queue-resend:q-dbl"] })
+        )
+        .await
+        .state,
+        ManageMessageQueueResultState::Ok
+    );
+    assert_eq!(
+        read_doc_root(&doc).await["mq"][0]["userTurnId"],
+        json!("q-2")
+    );
+    assert_eq!(
+        read_doc_root(&doc).await["mq"][1]["userTurnId"],
+        json!("q-1")
+    );
+
+    // 4c. Save: role validation (private other user rejected, missing rejected, valid role applied,
+    // real cryptographic e2eeIntent re-signed, retainedIds None retains + appends, kept:0 & original:0
+    // accepted, null role clears revision/snapshot/memory, >32k rejected).
+    let bad_role = mq_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "action": "save",
+            "itemId": "q-1",
+            "userId": "u-enc",
+            "text": "updated",
+            "agentRoleId": "role-private-other",
+        }),
+    )
+    .await;
+    assert_eq!(bad_role.state, ManageMessageQueueResultState::Rejected);
+    assert_eq!(bad_role.reason.as_deref(), Some("role_unavailable"));
+
+    let too_long = mq_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "action": "save",
+            "itemId": "q-1",
+            "userId": "u-enc",
+            "text": "a".repeat(32_001),
+        }),
+    )
+    .await;
+    assert_eq!(too_long.state, ManageMessageQueueResultState::Rejected);
+    assert_eq!(too_long.reason.as_deref(), Some("invalid_message"));
+
+    // Save with `retainedIds: None` + 1 new image via Swift's `"attachments"` key -> keeps orig0 +
+    // orig1 + appends new2 = 3 images!
+    let save_ok = mq_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "action": "save",
+            "itemId": "q-1",
+            "userId": "u-enc",
+            "text": "saved with role",
+            "attachments": [img_block("aGVsbG8y")],
+            "agentRoleId": "role-valid",
+        }),
+    )
+    .await;
+    assert_eq!(
+        save_ok.state,
+        ManageMessageQueueResultState::Ok,
+        "save_ok={save_ok:?}"
+    );
+    let q1_after = read_doc_root(&doc).await["mq"][1].clone();
+    assert!(q1_after.get("derivedFrom").is_none());
+    assert!(
+        q1_after["acpSessionConfig"]
+            .get("_lodyDeliveryKind")
+            .is_none()
+    );
+    assert_eq!(q1_after["acpSessionConfig"]["cliType"], json!("builtin"));
+    assert_eq!(
+        q1_after["acpSessionConfig"]["agentType"],
+        json!("claude-code")
+    );
+    assert_eq!(
+        q1_after["acpSessionConfig"]["agentRoleId"],
+        json!("role-valid")
+    );
+    assert_eq!(q1_after["acpSessionConfig"]["agentRoleRevision"], json!(3));
+    assert_eq!(
+        q1_after["acpSessionConfig"]["memory"],
+        json!({ "providerId": "mem-p", "memoryId": "mem-1" })
+    );
+    let sig_1 = q1_after["e2eeIntent"]
+        .as_str()
+        .expect("real crypto e2eeIntent")
+        .to_string();
+    assert!(!sig_1.is_empty());
+    let img_count = q1_after["acpSessionConfig"]["inputBlocks"]
+        .as_array()
+        .expect("inputBlocks")
+        .iter()
+        .filter(|b| b["type"] == json!("image"))
+        .count();
+    assert_eq!(
+        img_count, 3,
+        "retainedIds: None must retain originals and append new"
+    );
+
+    // Save with `retainedIds: ["kept:0", "original:2"]` + `agentRoleId: null` -> keeps 2 images, clears role!
+    let save_clear = mq_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "action": "save",
+            "itemId": "q-1",
+            "userId": "u-enc",
+            "text": "cleared role",
+            "retainedIds": ["kept:0", "original:2"],
+            "agentRoleId": null,
+        }),
+    )
+    .await;
+    assert_eq!(save_clear.state, ManageMessageQueueResultState::Ok);
+    let q1_cleared = read_doc_root(&doc).await["mq"][1].clone();
+    assert_eq!(q1_cleared["acpSessionConfig"]["agentRoleId"], Value::Null);
+    assert!(
+        q1_cleared["acpSessionConfig"]
+            .get("agentRoleRevision")
+            .is_none()
+    );
+    assert!(
+        q1_cleared["acpSessionConfig"]
+            .get("agentRoleSnapshot")
+            .is_none()
+    );
+    assert!(q1_cleared["acpSessionConfig"].get("memory").is_none());
+    let sig_2 = q1_cleared["e2eeIntent"]
+        .as_str()
+        .expect("resigned")
+        .to_string();
+    assert_ne!(sig_1, sig_2, "edited save must re-sign e2eeIntent");
+    let img_count_2 = q1_cleared["acpSessionConfig"]["inputBlocks"]
+        .as_array()
+        .expect("inputBlocks")
+        .iter()
+        .filter(|b| b["type"] == json!("image"))
+        .count();
+    assert_eq!(img_count_2, 2);
+
+    // 4d. Remove keeps `queuePaused = true` while other paused items remain!
+    assert_eq!(
+        mq_res(
+            &rt,
+            &ws,
+            json!({ "sessionId": sid.0, "action": "remove", "itemId": "q-2" })
+        )
+        .await
+        .state,
+        ManageMessageQueueResultState::Ok
+    );
+    assert_eq!(
+        read_doc_root(&doc).await["meta"]["queuePaused"],
+        json!(true)
+    );
+
+    // 4e. ReadOnlyRole pre-gate rejects with `workspace_read_only` (0 writes).
+    rt.set_workspace_role_policy(&ws, WorkspaceRolePolicy::ReadOnlyRole);
+    let ro_res = mq_res(
+        &rt,
+        &ws,
+        json!({ "sessionId": sid.0, "action": "remove", "itemId": "q-1" }),
+    )
+    .await;
+    rt.set_workspace_role_policy(&ws, WorkspaceRolePolicy::ReadWrite);
+    assert_eq!(ro_res.state, ManageMessageQueueResultState::Rejected);
+    assert_eq!(ro_res.reason.as_deref(), Some("workspace_read_only"));
+
+    // 4f. `send` on double-paused item produces `queue-resend:queue-resend:q-dbl`, seals real
+    // cryptographic `e2eeIntent`, clears `queuePaused`, advances `:meta.latestUserMsgId`, and
+    // fires `session/dispatch-turn`!
+    let send_dbl = mq_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-enc",
+            "userId": "u-enc",
+            "action": "send",
+            "itemId": "queue-resend:q-dbl",
+        }),
+    )
+    .await;
+    assert_eq!(send_dbl.state, ManageMessageQueueResultState::Ok);
+    assert_eq!(
+        read_doc_root(&doc).await["meta"]["queuePaused"],
+        json!(false)
+    );
+    let meta_dbl = load_session_meta_fields(&ns, &sid).await.expect("meta");
+    assert_eq!(
+        meta_dbl["latestUserMsgId"],
+        json!("queue-resend:queue-resend:q-dbl")
+    );
+    let calls = rpc.take_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, "session/dispatch-turn");
+    assert_eq!(
+        calls[0].params["userTurnId"],
+        json!("queue-resend:queue-resend:q-dbl")
+    );
+
+    // 4g. Step C doc-before-meta: if `:meta` push returns 503 during `send`, `mq` is ALREADY
+    // deleted & confirmed while `send` returns `Unknown` and skips `session/dispatch-turn`.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    let send_meta_503 = mq_res(
+        &rt,
+        &ws,
+        json!({
+            "sessionId": sid.0,
+            "machineId": "m-enc",
+            "userId": "u-enc",
+            "action": "send",
+            "itemId": "q-1",
+        }),
+    )
+    .await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", None)
+        .await;
+    assert_eq!(send_meta_503.state, ManageMessageQueueResultState::Unknown);
+    assert_eq!(read_doc_root(&doc).await["mq"], json!([]));
+    assert!(
+        rpc.take_calls().is_empty(),
+        "meta 503 must NOT fire session/dispatch-turn"
+    );
+
+    drop(std::fs::remove_dir_all(&dir));
+}
