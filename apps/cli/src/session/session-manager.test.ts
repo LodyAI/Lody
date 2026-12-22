@@ -3,6 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -45,6 +46,7 @@ import {
   type GitCredentialBrokerAuth,
   type WorktreeManagerSource,
 } from './worktree/worktree-manager';
+import { getReclaimedFilesDir } from './worktree/worktree-reclaim';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
 import * as agentProfiles from '../agent/agent-profile-store';
@@ -1773,6 +1775,9 @@ describe('SessionManager worktree setup', () => {
       source: { kind: 'local-shared', originalRootPath: sourceDir },
       logger: createLogger(),
     });
+    const worktreePath = worktrees.getWorktreeHostPath(sessionId);
+    appendFileSync(path.join(sourceDir, '.git', 'info', 'exclude'), '.env\n');
+    writeFileSync(path.join(worktreePath, '.env'), 'TOKEN=local\n');
     const reclaimed = await worktrees.reclaimDormantWorktree(sessionId, {
       nowMs: 1,
       shouldAbort: async () => false,
@@ -1786,6 +1791,14 @@ describe('SessionManager worktree setup', () => {
     await expect(createSessionInner(manager, { ...config, resume: true })).rejects.toThrow(
       /reclaimed workspace/
     );
+
+    // The checkout comes back but its kept files cannot: the turn still fails.
+    renameSync(`${sourceDir}-moved`, sourceDir);
+    rmSync(path.join(getReclaimedFilesDir(worktreePath), 'files', '.env'));
+    await expect(createSessionInner(manager, { ...config, resume: true })).rejects.toThrow(
+      /reclaimed workspace/
+    );
+    expect(existsSync(worktreePath)).toBe(true);
     expect(warnings).toEqual([]);
   });
 

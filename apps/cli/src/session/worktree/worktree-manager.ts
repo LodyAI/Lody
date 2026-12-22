@@ -238,6 +238,13 @@ async function withRepoLock<T>(repoId: RepoId, fn: () => Promise<T>): Promise<T>
   });
 }
 
+/**
+ * Reclaims running in this process, keyed by repo and Session. A child Tab that finds
+ * its root's worktree waits for one to finish, so it never adopts a directory that is
+ * about to be removed.
+ */
+const reclaimsInFlight = new Map<string, Promise<unknown>>();
+
 const maskGitUrl = (raw?: string): string | undefined => {
   if (!raw) return raw;
   try {
@@ -1824,6 +1831,18 @@ export class WorktreeManager {
       recordBranch: (branchName: string) => Promise<void>;
     }
   ): Promise<DormantWorktreeReclaimResult> {
+    const key = `${this.repoId}:${sessionId}`;
+    const run = this.reclaimDormantWorktreeLocked(sessionId, options);
+    reclaimsInFlight.set(key, run);
+    return run.finally(() => {
+      if (reclaimsInFlight.get(key) === run) reclaimsInFlight.delete(key);
+    });
+  }
+
+  private reclaimDormantWorktreeLocked(
+    sessionId: SessionId,
+    options: Parameters<WorktreeManager['reclaimDormantWorktree']>[1]
+  ): Promise<DormantWorktreeReclaimResult> {
     return withRepoLock(this.repoId, async () => {
       assertSafeSessionId(sessionId);
       if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
@@ -1841,6 +1860,12 @@ export class WorktreeManager {
       if (!inspection.eligible) return { kind: 'retained', reason: inspection.reason };
       await options.recordBranch(inspection.branchName);
       await saveReclaimedFiles(worktreePath, inspection, options.nowMs);
+      // A turn may have started while Git ran; anything starting from here on waits
+      // for this reclaim (see `reclaimsInFlight`) and then sees the directory gone.
+      if (await options.shouldAbort()) {
+        await discardReclaimedFiles(worktreePath);
+        return { kind: 'retained', reason: 'aborted' };
+      }
       try {
         await this.removeWorktreeInternal(sessionId, {
           force: true,
@@ -1848,7 +1873,15 @@ export class WorktreeManager {
           branchName: inspection.branchName,
         });
       } catch (error) {
-        if (fs.existsSync(worktreePath)) await discardReclaimedFiles(worktreePath);
+        if (fs.existsSync(worktreePath)) {
+          // A partial removal may have deleted kept files: put them back. On failure the
+          // saved copy stays and the next creation of this worktree restores it.
+          await restoreReclaimedFiles(worktreePath, options.nowMs).catch((restoreError) => {
+            this.logger.warn(
+              `[${this.repoId}] Could not restore kept files after a failed reclaim of ${sessionId}: ${formatErrorMessage(restoreError)}`
+            );
+          });
+        }
         throw error;
       }
       return {
@@ -1858,6 +1891,18 @@ export class WorktreeManager {
         keptBytes: inspection.keptBytes,
       };
     });
+  }
+
+  /** Whether the worktree exists once any reclaim of it in this process has finished. */
+  async hasWorktreeAfterReclaim(sessionId: SessionId): Promise<boolean> {
+    await reclaimsInFlight.get(`${this.repoId}:${sessionId}`)?.catch(() => undefined);
+    return this.hasWorktree(sessionId);
+  }
+
+  /** Kept files of a reclaim still wait to be restored; the worktree may already exist again. */
+  hasPendingReclaim(sessionId: SessionId): boolean {
+    if (!SAFE_SESSION_ID_RE.test(sessionId) || this.worktreeSubdirectory) return false;
+    return hasReclaimedFiles(this.getWorktreeHostPath(sessionId));
   }
 
   /** A reclaimed worktree that has not been recreated yet. */

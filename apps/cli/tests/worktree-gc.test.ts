@@ -1217,6 +1217,21 @@ describe('WorktreeGarbageCollector', () => {
       fs.writeFileSync(path.join(large.root, '.env'), 'x'.repeat(2048));
       const nested = await createSettledGitHubWorktree(nestedId);
       runGit(nested.root, ['init', '-q', path.join(nested.root, '.artideck', 'scratch')]);
+      // A repository inside a build-artifact directory is not an artifact.
+      const nestedArtifactId = 'gc-reclaim-nested-artifact' as SessionId;
+      const nestedArtifact = await createSettledGitHubWorktree(nestedArtifactId);
+      runGit(nestedArtifact.root, [
+        'init',
+        '-q',
+        path.join(nestedArtifact.root, 'dist', 'scratch'),
+      ]);
+      // Skip-worktree hides a local edit from `git status`.
+      const hiddenId = 'gc-reclaim-hidden' as SessionId;
+      const hidden = await createSettledGitHubWorktree(hiddenId);
+      fs.writeFileSync(path.join(hidden.root, 'settings.json'), '{}');
+      gitCommit(hidden.root, 'add settings');
+      runGit(hidden.root, ['update-index', '--skip-worktree', 'settings.json']);
+      fs.writeFileSync(path.join(hidden.root, 'settings.json'), '{"local":true}');
 
       const { gc } = createGc(
         {
@@ -1224,18 +1239,24 @@ describe('WorktreeGarbageCollector', () => {
           [detachedId]: settled(detachedId),
           [largeId]: settled(largeId),
           [nestedId]: settled(nestedId),
+          [nestedArtifactId]: settled(nestedArtifactId),
+          [hiddenId]: settled(hiddenId),
         },
         { now: () => settledAt + SETTLED_WORKTREE_RECLAIM_GRACE_MS, reclaimKeptBytesLimit: 1024 }
       );
       const result = await gc.sweep();
 
       expect(result.removed).toEqual([]);
-      for (const { root } of [dirty, detached, large, nested]) {
+      for (const { root } of [dirty, detached, large, nested, nestedArtifact, hidden]) {
         expect(fs.existsSync(path.join(root, '.env'))).toBe(true);
         expect(fs.existsSync(path.join(root, 'node_modules'))).toBe(false);
         expect(hasReclaimedFiles(root)).toBe(false);
       }
       expect(fs.readFileSync(path.join(dirty.root, 'notes.md'), 'utf8')).toBe('untracked work');
+      expect(fs.existsSync(path.join(nestedArtifact.root, 'dist', 'scratch', '.git'))).toBe(true);
+      expect(fs.readFileSync(path.join(hidden.root, 'settings.json'), 'utf8')).toBe(
+        '{"local":true}'
+      );
     });
 
     it('keeps a worktree whose submodule holds commits that exist nowhere else', async () => {
@@ -1273,6 +1294,109 @@ describe('WorktreeGarbageCollector', () => {
       const reclaimed = await gc.sweep();
       expect(reclaimed.removed).toEqual([sessionId]);
       expect(fs.existsSync(root)).toBe(false);
+    });
+
+    it('keeps worktrees whose submodule Git data or files would not survive recreation', async () => {
+      const { remoteBareDir: submoduleRemote } = createRemoteRepo(
+        path.join(testDir, 'submodule-state-source'),
+        'main'
+      );
+      const addSubmodule = (root: string) => {
+        runGit(root, [
+          '-c',
+          'protocol.file.allow=always',
+          'submodule',
+          'add',
+          '-b',
+          'main',
+          toFileUrl(submoduleRemote),
+          'vendor/lib',
+        ]);
+        gitCommit(root, 'add submodule');
+        return path.join(root, 'vendor', 'lib');
+      };
+      // Deinitialized: the checkout is gone but its Git directory still holds a local branch.
+      const deinitId = 'gc-reclaim-submodule-deinit' as SessionId;
+      const deinit = await createSettledGitHubWorktree(deinitId);
+      const deinitSubmodule = addSubmodule(deinit.root);
+      runGit(deinitSubmodule, ['checkout', '-q', '-b', 'wip']);
+      fs.writeFileSync(path.join(deinitSubmodule, 'wip.txt'), 'only here');
+      gitCommit(deinitSubmodule, 'unpublished wip');
+      runGit(deinitSubmodule, ['checkout', '-q', 'main']);
+      runGit(deinit.root, ['submodule', 'deinit', '-q', '-f', 'vendor/lib']);
+      expect(runGit(deinit.root, ['status', '--porcelain'])).toBe('');
+      // Initialized and published, but holding an ignored file.
+      const keptId = 'gc-reclaim-submodule-kept' as SessionId;
+      const kept = await createSettledGitHubWorktree(keptId);
+      const keptSubmodule = addSubmodule(kept.root);
+      fs.appendFileSync(
+        path.resolve(
+          keptSubmodule,
+          runGit(keptSubmodule, ['rev-parse', '--git-path', 'info/exclude'])
+        ),
+        '.env\n'
+      );
+      fs.writeFileSync(path.join(keptSubmodule, '.env'), 'SUB=1\n');
+
+      const { gc } = createGc(
+        { [deinitId]: settled(deinitId), [keptId]: settled(keptId) },
+        { now: () => settledAt + SETTLED_WORKTREE_RECLAIM_GRACE_MS }
+      );
+      const result = await gc.sweep();
+
+      expect(result.removed).toEqual([]);
+      expect(fs.existsSync(deinit.root)).toBe(true);
+      expect(fs.readFileSync(path.join(keptSubmodule, '.env'), 'utf8')).toBe('SUB=1\n');
+    });
+
+    it('lets a turn that starts mid-reclaim keep the worktree, and makes child Tabs wait for it', async () => {
+      const wokeId = 'gc-reclaim-woke-late' as SessionId;
+      const woke = await createSettledGitHubWorktree(wokeId);
+      const fencedId = 'gc-reclaim-fenced' as SessionId;
+      const fenced = await createSettledGitHubWorktree(fencedId);
+      const states: Record<string, WorktreeOwnerState> = {
+        [wokeId]: settled(wokeId),
+        [fencedId]: settled(fencedId),
+      };
+      let childSawWorktree: Promise<boolean> | undefined;
+      const { gc } = createGc(states, {
+        now: () => settledAt + SETTLED_WORKTREE_RECLAIM_GRACE_MS,
+        // Runs after the clean-state inspection, while the reclaim holds the repo lock.
+        recordWorktreeBranch: async (sessionId) => {
+          if (sessionId === wokeId) {
+            states[wokeId] = { kind: 'active', meta: sessionMeta(wokeId) };
+          } else {
+            childSawWorktree = fenced.manager.hasWorktreeAfterReclaim(fencedId);
+          }
+        },
+      });
+
+      const result = await gc.sweep();
+
+      expect(result.removed).toEqual([fencedId]);
+      expect(fs.readFileSync(path.join(woke.root, '.env'), 'utf8')).toBe('TOKEN=local\n');
+      expect(hasReclaimedFiles(woke.root)).toBe(false);
+      expect(await childSawWorktree).toBe(false);
+    });
+
+    it('puts kept files back when removing the worktree fails part-way', async () => {
+      const sessionId = 'gc-reclaim-partial' as SessionId;
+      const { manager, root } = await createSettledGitHubWorktree(sessionId);
+      const internals = manager as unknown as { removeWorktreeInternal: () => Promise<void> };
+      vi.spyOn(internals, 'removeWorktreeInternal').mockImplementation(async () => {
+        fs.rmSync(path.join(root, '.env'));
+        throw new Error('ENOTEMPTY: directory not empty');
+      });
+      const { gc } = createGc(
+        { [sessionId]: settled(sessionId) },
+        { now: () => settledAt + SETTLED_WORKTREE_RECLAIM_GRACE_MS }
+      );
+
+      const result = await gc.sweep();
+
+      expect(result.failed).toEqual([sessionId]);
+      expect(fs.readFileSync(path.join(root, '.env'), 'utf8')).toBe('TOKEN=local\n');
+      expect(hasReclaimedFiles(root)).toBe(false);
     });
 
     it('records a branch renamed in the worktree before removing it', async () => {

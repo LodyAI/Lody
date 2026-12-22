@@ -134,21 +134,29 @@ it from the preserved branch exactly as restore does. Reclaim is not archive; no
 the conversation changes, and there is no backup commit because only clean worktrees qualify.
 
 - The worktree is reclaimed only when nothing in it exists solely on this disk: no
-  uncommitted or untracked changes (submodules included), no merge, rebase or similar
-  operation in progress, a named branch checked out, and every initialized submodule's local
-  commits and stashes already on one of its remotes (a submodule's Git data is removed with
-  the worktree). Unpushed commits of the worktree's own branch are fine: the branch is kept.
+  uncommitted or untracked changes (submodules included), no tracked file marked
+  skip-worktree or assume-unchanged, no merge, rebase or similar operation in progress, a
+  named branch checked out, and the local commits and stashes of every submodule Git
+  directory, deinitialized ones included, already on one of its remotes (submodule Git data
+  is removed with the worktree). A Git repository anywhere in the worktree, inside
+  build-artifact directories too, keeps it. Unpushed commits of the worktree's own branch
+  are fine: the branch is kept.
 - Gitignored files outside known build-artifact directories (for example `.env`, design
   artifacts, attachments, generated files) are copied beside the repository data first and put
   back when the worktree is recreated, before setup runs. Build artifacts are discarded. If the
-  kept files exceed 20 MB or contain a nested Git repository, the worktree is not reclaimed.
+  kept files exceed 20 MB, or a submodule holds any (they would be restored before the
+  submodule is checked out again), the worktree is not reclaimed.
 - The configured cleanup script runs before removal; setup runs again on recreation, also when
   a child Tab's turn recreates its root's worktree. If the conversation wakes up after the
   cleanup script ran, the worktree stays and its next turn reruns setup.
 - The branch name Git reports is written back before removal; a failed write keeps the worktree.
 - Pinned, child-Tab, running and project-group worktrees, and worktrees with an open terminal,
   are never reclaimed. A worktree found ineligible is inspected again later.
-- When recreation fails, the turn fails instead of running the agent in another directory.
+- A turn that starts while a reclaim runs keeps the worktree if it starts before the final
+  check; a child Tab that starts later waits for the reclaim and recreates the worktree. If
+  removal fails part-way, the kept files are put back immediately.
+- When recreation fails, including restoring the kept files into a recreated checkout, the
+  turn fails instead of running the agent in another directory; the next turn retries.
   Reading files or opening a terminal before the next turn reports that the workspace was
   reclaimed and that sending a message restores it.
 - Archiving or deleting a reclaimed conversation discards its kept files, matching the archive

@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { rethrowWorktreeGitInfrastructureFailure } from './git-execution-legacy';
-import { DEFAULT_ARTIFACT_DIR_NAMES } from './worktree-artifact-cleaner';
+import { containsNestedGitRepo, DEFAULT_ARTIFACT_DIR_NAMES } from './worktree-artifact-cleaner';
 
 /**
  * Dormant worktree reclaim: a settled Session's clean worktree is removed and recreated
@@ -23,6 +23,8 @@ export type ReclaimRetainReason =
   | 'dirty'
   | 'operation-in-progress'
   | 'submodule-unpublished'
+  | 'submodule-kept-files'
+  | 'hidden-local-changes'
   | 'nested-repository'
   | 'kept-files-over-limit'
   | 'kept-files-pending';
@@ -113,23 +115,47 @@ export async function inspectDormantWorktree(
     return { eligible: false, reason: 'operation-in-progress' };
   }
 
-  // A submodule's Git directory lives in this worktree's admin directory and is
-  // removed with it, so every local commit and stash there must already be on a remote.
+  // Submodule Git directories live in this worktree's admin directory and are removed
+  // with it, including those of deinitialized submodules, so every local commit and
+  // stash in each of them must already be on a remote.
+  for (const moduleGitDir of await listModuleGitDirs(path.join(gitDir, 'modules'))) {
+    const unpublished = await gitSucceeds(
+      runGit,
+      [
+        `--git-dir=${moduleGitDir}`,
+        'rev-list',
+        '-n',
+        '1',
+        'HEAD',
+        '--branches',
+        '--not',
+        '--remotes',
+      ],
+      worktreePath
+    );
+    const stashes = await gitSucceeds(
+      runGit,
+      [`--git-dir=${moduleGitDir}`, 'stash', 'list'],
+      worktreePath
+    );
+    if (unpublished !== '' || stashes !== '') {
+      return { eligible: false, reason: 'submodule-unpublished' };
+    }
+  }
+
   const submodules = splitNul(
     await runGit(
       ['submodule', 'foreach', '--quiet', '--recursive', 'printf "%s\\0" "$displaypath"'],
       worktreePath
     )
   );
-  for (const submodule of submodules) {
-    const cwd = path.join(worktreePath, submodule);
-    const unpublished = await runGit(
-      ['rev-list', '-n', '1', 'HEAD', '--branches', '--not', '--remotes'],
-      cwd
+  for (const root of ['', ...submodules]) {
+    // Skip-worktree and assume-unchanged entries hide local edits from `git status`.
+    const tracked = splitNul(
+      await runGit(['ls-files', '-z', '-v'], root ? path.join(worktreePath, root) : worktreePath)
     );
-    const stashes = await runGit(['stash', 'list'], cwd);
-    if (unpublished.length > 0 || stashes.length > 0) {
-      return { eligible: false, reason: 'submodule-unpublished' };
+    if (tracked.some((entry) => entry[0] === 'S' || /^[a-z]$/.test(entry[0] ?? ''))) {
+      return { eligible: false, reason: 'hidden-local-changes' };
     }
   }
 
@@ -144,7 +170,15 @@ export async function inspectDormantWorktree(
     );
     for (const listed of ignored) {
       const relative = path.posix.join(root, listed.replace(/\/$/, ''));
-      if (isArtifactPath(relative)) continue;
+      if (isArtifactPath(relative)) {
+        if (await artifactHidesRepository(path.join(worktreePath, relative))) {
+          return { eligible: false, reason: 'nested-repository' };
+        }
+        continue;
+      }
+      // Files inside a submodule would be restored before the submodule is initialized
+      // again and then block its checkout, so such worktrees are kept instead.
+      if (root) return { eligible: false, reason: 'submodule-kept-files' };
       const verdict = await collectKept(worktreePath, relative, entries, limit - keptBytes);
       if (verdict === 'nested-repository' || verdict === 'over-limit') {
         return {
@@ -156,6 +190,39 @@ export async function inspectDormantWorktree(
     }
   }
   return { eligible: true, branchName, entries, keptBytes };
+}
+
+/** Build-artifact directories are discarded, but a repository inside one is not theirs to lose. */
+async function artifactHidesRepository(absolute: string): Promise<boolean> {
+  const stat = await fs.promises.lstat(absolute);
+  if (!stat.isDirectory()) return false;
+  return (await containsNestedGitRepo(absolute)).hasGit;
+}
+
+/** Every Git directory under `<git-dir>/modules`, nested submodules included. */
+async function listModuleGitDirs(modulesDir: string): Promise<string[]> {
+  const found: string[] = [];
+  const stack = [modulesDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined) continue;
+    let children: fs.Dirent[];
+    try {
+      children = await fs.promises.readdir(current, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    if (children.some((child) => child.name === 'HEAD' && child.isFile())) {
+      found.push(current);
+      stack.push(path.join(current, 'modules'));
+      continue;
+    }
+    for (const child of children) {
+      if (child.isDirectory()) stack.push(path.join(current, child.name));
+    }
+  }
+  return found;
 }
 
 async function collectKept(
@@ -180,7 +247,10 @@ async function collectKept(
   if (children.includes('.git')) return 'nested-repository';
   let used = 0;
   for (const child of children.sort()) {
-    if (DEFAULT_ARTIFACT_DIR_NAMES.has(child)) continue;
+    if (DEFAULT_ARTIFACT_DIR_NAMES.has(child)) {
+      if (await artifactHidesRepository(path.join(absolute, child))) return 'nested-repository';
+      continue;
+    }
     const verdict = await collectKept(
       worktreePath,
       path.posix.join(relative, child),

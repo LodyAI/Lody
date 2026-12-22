@@ -181,7 +181,7 @@ async function verifyRealDirectoryWithinBoundary(
   return isStrictDescendant(realBoundaryRoot, realTarget) ? 'ok' : 'unsafe';
 }
 
-async function containsNestedGitRepo(
+export async function containsNestedGitRepo(
   dirPath: string,
   shouldAbort?: () => boolean | Promise<boolean>
 ): Promise<{ hasGit: boolean; aborted: boolean }> {

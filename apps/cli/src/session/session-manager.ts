@@ -1981,7 +1981,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         },
         logger: this.logger,
       });
-      if (!worktreeManager.hasWorktree(config.parentSessionId)) {
+      if (!(await worktreeManager.hasWorktreeAfterReclaim(config.parentSessionId))) {
         config.onPresencePhase?.('git-clone', 'Preparing worktree');
         this.logger.debug(
           `[${config.sessionId}] Shared local parent worktree missing for ${config.parentSessionId}; creating it now`
@@ -2081,7 +2081,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       };
     }
 
-    if (!worktreeManager.hasWorktree(config.parentSessionId)) {
+    if (!(await worktreeManager.hasWorktreeAfterReclaim(config.parentSessionId))) {
       config.onPresencePhase?.('git-clone', 'Cloning repository');
       this.logger.debug(
         `[${config.sessionId}] Shared parent worktree missing for ${config.parentSessionId}; creating it now`
@@ -2314,7 +2314,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         this.resolveSessionWorktreeTarget({
           ...config,
           parentSessionId: undefined,
-        })?.manager.isWorktreeReclaimed(ownerId) === true
+        })?.manager.hasPendingReclaim(ownerId) === true
       );
     } catch {
       return false;
