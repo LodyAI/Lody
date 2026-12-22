@@ -220,6 +220,9 @@ export const createAccountRecoveryVaultWithPasskey = (
     readonly exists: Effect.Effect<boolean, unknown>
     readonly port: E2eePasskeyPort
     readonly label: string
+    /** Workspaces to back up with the vault this call just opened, so creating the
+     * passkey vault and backing up This workspace take two passkey prompts, not three. */
+    readonly targets?: readonly RecoveryWorkspaceTarget[]
   }
 ) =>
   Effect.scoped(
@@ -247,7 +250,19 @@ export const createAccountRecoveryVaultWithPasskey = (
         hasPasskey: true,
         hasPassword: false
       })
-      return { vaultId: created.vault.vaultId }
+      if (!io.targets) return { vaultId: created.vault.vaultId }
+      // The vault exists from here on, so a setup failure is reported per workspace and
+      // never fails the creation the person just confirmed.
+      const results = yield* Effect.catch(setupTargetsWithVault(created.vault, io.targets), () =>
+        Effect.succeed(
+          io.targets!.map((target) => ({
+            workspaceId: target.id,
+            outcome: 'Failed' as const,
+            recoverable: false
+          }))
+        )
+      )
+      return { vaultId: created.vault.vaultId, results }
     }).pipe(Effect.provide(vaults(io)))
   )
 
@@ -783,6 +798,50 @@ export const setupWorkspaceRecovery = (
     }).pipe(Effect.provide(vaults(io)))
   )
 
+/** Set up each target with a vault that is already open. Each workspace settles on its
+ * own: a failure is reported for that workspace and the rest continue. */
+const setupTargetsWithVault = (
+  vault: Parameters<typeof openWorkspaceOwner>[1],
+  targets: readonly RecoveryWorkspaceTarget[]
+) =>
+  Effect.gen(function* () {
+    const local = yield* RecoveryVaultLocalStore
+    const lanes = new Map<string, Array<{ target: RecoveryWorkspaceTarget; position: number }>>()
+    targets.forEach((target, position) => {
+      const lane = lanes.get(target.id) ?? []
+      lane.push({ target, position })
+      lanes.set(target.id, lane)
+    })
+    const results = new Map<
+      number,
+      { workspaceId: string; outcome: string; recoverable: boolean }
+    >()
+    yield* Effect.forEach(
+      lanes.values(),
+      (lane) =>
+        Effect.gen(function* () {
+          for (const { target, position } of lane) {
+            const result = Effect.map(
+              Effect.exit(
+                Effect.flatMap(openWorkspaceOwner(target, vault, local), (owner) => owner.setup())
+              ),
+              (exit) =>
+                Exit.isSuccess(exit)
+                  ? {
+                      workspaceId: target.id,
+                      outcome: exit.value.outcome,
+                      recoverable: exit.value.status.recoverable
+                    }
+                  : { workspaceId: target.id, outcome: 'Failed' as const, recoverable: false }
+            )
+            results.set(position, yield* result)
+          }
+        }),
+      { concurrency: 4, discard: true }
+    )
+    return [...results].sort(([a], [b]) => a - b).map(([, result]) => result)
+  })
+
 /** Set up recovery for several workspaces with one vault open, so a passkey, file or
  * password unlocks once. Each workspace settles on its own: a failure is reported for that
  * workspace and the rest continue. A vault that is not the current one fails the call. */
@@ -799,41 +858,7 @@ export const setupWorkspacesRecovery = (
       const { current } = yield* io.replacement.state()
       if (vault.vaultId !== current) return yield* Effect.fail({ code: 'authentication' })
       yield* syncVaultMethodsSummary(vault)
-      const local = yield* RecoveryVaultLocalStore
-      const lanes = new Map<string, Array<{ target: RecoveryWorkspaceTarget; position: number }>>()
-      io.targets.forEach((target, position) => {
-        const lane = lanes.get(target.id) ?? []
-        lane.push({ target, position })
-        lanes.set(target.id, lane)
-      })
-      const results = new Map<
-        number,
-        { workspaceId: string; outcome: string; recoverable: boolean }
-      >()
-      yield* Effect.forEach(
-        lanes.values(),
-        (lane) =>
-          Effect.gen(function* () {
-            for (const { target, position } of lane) {
-              const result = Effect.map(
-                Effect.exit(
-                  Effect.flatMap(openWorkspaceOwner(target, vault, local), (owner) => owner.setup())
-                ),
-                (exit) =>
-                  Exit.isSuccess(exit)
-                    ? {
-                        workspaceId: target.id,
-                        outcome: exit.value.outcome,
-                        recoverable: exit.value.status.recoverable
-                      }
-                    : { workspaceId: target.id, outcome: 'Failed' as const, recoverable: false }
-              )
-              results.set(position, yield* result)
-            }
-          }),
-        { concurrency: 4, discard: true }
-      )
-      return [...results].sort(([a], [b]) => a - b).map(([, result]) => result)
+      return yield* setupTargetsWithVault(vault, io.targets)
     }).pipe(Effect.provide(vaults(io)))
   )
 

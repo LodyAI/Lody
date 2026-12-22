@@ -1282,6 +1282,97 @@ describe('recovery vault settings actions', () => {
     }
   });
 
+  it('backs up This workspace inside the passkey creation when the host can, with no separate setup prompt', async () => {
+    let planState: RecoveryPlan = {
+      hasVault: false,
+      replacing: false,
+      covered: [workspace('a', { kind: 'notSet' })],
+      uncovered: [],
+    };
+    const calls: unknown[] = [];
+    const port = fakeRecoveryPort(planState, {
+      plan: async () => planState,
+      passkeyAvailable: async () => true,
+      passkeyDefaultLabel: async () => 'Work Mac',
+      createWithPasskey: async (label, backupWorkspaceId) => {
+        calls.push(['createWithPasskey', label, backupWorkspaceId]);
+        planState = {
+          hasVault: true,
+          replacing: false,
+          methods: { hasFile: false, hasPassword: false, hasPasskey: true },
+          covered: [workspace('a', { kind: 'verified', update: 1 })],
+          uncovered: [],
+        };
+        return {
+          outcome: 'created',
+          vaultId: 'v'.repeat(32),
+          backup: { outcome: 'Committed', recoverable: true },
+        };
+      },
+      setupWorkspace: async (id, method) => {
+        calls.push(['setupWorkspace', id, method]);
+        return { outcome: 'Committed', recoverable: true };
+      },
+    });
+    const view = await mount(undefined, {}, port, { workspaceId: 'a' });
+    try {
+      await view.clickId('e2ee-recovery-backup-here');
+      for (let tick = 0; tick < 5; tick++) await act(async () => {});
+      // Before any system sheet appears, the dialog says the passkey is confirmed twice.
+      expect(document.querySelector('[data-testid="e2ee-passkey-prompts"]')?.textContent).toBe(
+        'e2ee.recovery.passkeyPromptsCreate'
+      );
+      await act(async () => dialogButton('e2ee.recovery.createWithPasskey')!.click());
+      for (let tick = 0; tick < 20; tick++) await act(async () => {});
+      expect(calls).toEqual([['createWithPasskey', 'Work Mac', 'a']]);
+      expect(view.text).toContain('e2ee.recovery.setupDone');
+      expect(view.statuses).toEqual({ here: 'done' });
+    } finally {
+      view.done();
+    }
+  });
+
+  it('keeps This workspace to back up when the host created the passkey vault but could not back it up', async () => {
+    let planState: RecoveryPlan = {
+      hasVault: false,
+      replacing: false,
+      covered: [workspace('a', { kind: 'notSet' })],
+      uncovered: [],
+    };
+    const port = fakeRecoveryPort(planState, {
+      plan: async () => planState,
+      passkeyAvailable: async () => true,
+      passkeyDefaultLabel: async () => 'Work Mac',
+      createWithPasskey: async () => {
+        planState = {
+          hasVault: true,
+          replacing: false,
+          methods: { hasFile: false, hasPassword: false, hasPasskey: true },
+          covered: [workspace('a', { kind: 'notSet' })],
+          uncovered: [],
+        };
+        return {
+          outcome: 'created',
+          vaultId: 'v'.repeat(32),
+          backup: { outcome: 'Failed', recoverable: false },
+        };
+      },
+    });
+    const view = await mount(undefined, {}, port, { workspaceId: 'a' });
+    try {
+      await view.clickId('e2ee-recovery-backup-here');
+      for (let tick = 0; tick < 5; tick++) await act(async () => {});
+      await act(async () => dialogButton('e2ee.recovery.createWithPasskey')!.click());
+      for (let tick = 0; tick < 20; tick++) await act(async () => {});
+      // Not "still waiting for keys": nothing is pending, the backup simply has not run.
+      expect(view.text).not.toContain('e2ee.recovery.replacePending');
+      expect(view.text).not.toContain('e2ee.recovery.setupDone');
+      expect(document.querySelector('[data-testid="e2ee-recovery-backup-here"]')).not.toBeNull();
+    } finally {
+      view.done();
+    }
+  });
+
   it('chains workspace backup when creating a vault from This workspace and avoids a false ready message', async () => {
     let planState: RecoveryPlan = {
       hasVault: false,
@@ -2289,6 +2380,58 @@ describe('encrypted workspace settings', () => {
       expect(container.textContent).not.toContain('Restart daemon');
     }
   );
+  it('keeps the sharing switch steady while it re-reads in the background', async () => {
+    let answer: ((view: unknown) => void) | undefined;
+    const view = {
+      machineId: 'synthetic-machine',
+      generation: '55'.repeat(32),
+      ownerMembershipId: '11'.repeat(16),
+      head: { revision: 2, digest: '33'.repeat(32) },
+      sharedWithTeam: true,
+      projects: [],
+      sessions: [],
+      canManage: true,
+      signer: '44'.repeat(32),
+      needsResign: false,
+    };
+    let first = true;
+    platform.e2eeWorkspaces!.runtime!.readMachineSharing = async () => {
+      if (first) {
+        first = false;
+        return view;
+      }
+      return (await new Promise((resolve) => {
+        answer = resolve;
+      })) as typeof view;
+    };
+    await renderSharing();
+    const toggle = () => container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(toggle().getAttribute('aria-checked')).toBe('true');
+    // The switch already says shared; no badge repeats it.
+    expect(container.textContent).not.toContain('e2ee.machineSharing.state.shared');
+    // Refreshing is a diagnostic step inside the technical details, not a page action.
+    const details = container.querySelector('[data-testid="machine-sharing-details"]');
+    expect(details?.textContent).toContain('e2ee.machineSharing.refresh');
+    // A focus re-read in flight neither locks the switch nor shows progress.
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    expect(answer).toBeDefined();
+    expect(toggle().disabled).toBe(false);
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    await act(async () => answer!(view));
+  });
+  it('puts Refresh next to the message when the sharing policy cannot be read', async () => {
+    platform.e2eeWorkspaces!.runtime!.readMachineSharing = async () => {
+      throw new Error('e2ee_machine_sharing_unavailable');
+    };
+    await renderSharing();
+    for (let tick = 0; tick < 5; tick++) await act(async () => {});
+    const refresh = [...container.querySelectorAll('button')].filter(
+      (button) => button.textContent === 'e2ee.machineSharing.refresh'
+    );
+    // Visible as the next step, not hidden in the collapsed technical details.
+    expect(refresh).toHaveLength(1);
+    expect(refresh[0]!.closest('[data-testid="machine-sharing-details"]')).toBeNull();
+  });
   it('drops an unknown sharing intent when the verified machine generation changes', async () => {
     let generation = '55'.repeat(32);
     let shared = false;

@@ -30,7 +30,7 @@ import { PasswordInput } from '@lody/ui/password-input';
 import { Spinner } from '@lody/ui/spinner';
 import { AlertDialog } from '@/ui/dialog';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { duration, space, text } from '@lody/ui/tokens/scales.stylex';
+import { duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { e2eeRecoveryVaultFeatureEnabledAtom } from '@/atoms/settings';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { CompactRow, CompactSection } from '../compact-layout';
@@ -46,6 +46,7 @@ import {
   type RecoveryReplacementStep,
   RecoverySectionPlacementContext,
   type RecoverySecurityEvent,
+  type RecoverySetupResult,
   type RecoveryUnlockMethod,
   type RecoveryUnlockOptions,
 } from './recovery-port';
@@ -155,6 +156,17 @@ const styles = stylex.create({
   },
   methodMetaSuccess: { color: colors.success },
   methodMetaWarning: { color: colors.warning },
+  // Said before the system's passkey sheets appear, so a second (or third) sheet reads
+  // as an expected step rather than a fault.
+  promptNote: {
+    margin: 0,
+    padding: space[3],
+    borderRadius: radius.medium,
+    backgroundColor: colors.secondaryBackground,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: colors.secondaryLabel,
+  },
   methodNote: {
     margin: 0,
     fontSize: text.footnoteSize,
@@ -1396,7 +1408,12 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
 
   const createAndOptionallyBackUp = async (
     createFn: () => Promise<
-      { readonly outcome: 'cancelled' } | { readonly outcome: 'created'; readonly vaultId: string }
+      | { readonly outcome: 'cancelled' }
+      | {
+          readonly outcome: 'created';
+          readonly vaultId: string;
+          readonly backup?: RecoverySetupResult;
+        }
     >,
     method: 'file' | 'passkey' | 'password',
     backupWorkspaceId?: string,
@@ -1408,6 +1425,18 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     if (method === 'file') markChecked(Date.now());
     onVaultCreated?.();
     if (!backupWorkspaceId) return { kind: 'created', vaultId: created.vaultId, method };
+    // The host already backed the workspace up from the vault it created. A backup that
+    // could not even start leaves the vault created with This workspace still to back up.
+    if (created.backup?.outcome === 'Failed')
+      return { kind: 'created', vaultId: created.vaultId, method, pendingBackup: true };
+    if (created.backup)
+      return {
+        kind: 'notice',
+        key:
+          created.backup.outcome === 'Committed' && created.backup.recoverable
+            ? 'e2ee.recovery.setupDone'
+            : 'e2ee.recovery.replacePending',
+      };
     try {
       const done = setupOptions
         ? await port.setupWorkspace(backupWorkspaceId, method, setupOptions)
@@ -1834,7 +1863,13 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                         ? 'e2ee.recovery.here.revoked'
                         : 'e2ee.recovery.here.revokedElsewhere'
                     )
-                  : t('e2ee.recovery.here.help')}
+                  : // The ways below can already open the backup; say that this workspace is
+                    // what is missing, so a saved passkey does not read as "backed up".
+                    t(
+                      mode === 'ready' && here.state === 'missing'
+                        ? 'e2ee.recovery.here.notIncluded'
+                        : 'e2ee.recovery.here.help'
+                    )}
               </p>
             </div>
             {here.revoked
@@ -2235,6 +2270,13 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
               setNaming((prev) => (prev ? { ...prev, label: event.target.value } : prev))
             }
           />
+          <p data-testid="e2ee-passkey-prompts" {...stylex.props(styles.promptNote)}>
+            {t(
+              naming?.mode === 'create'
+                ? 'e2ee.recovery.passkeyPromptsCreate'
+                : 'e2ee.recovery.passkeyPromptsAdd'
+            )}
+          </p>
           <AlertDialog.Footer>
             <AlertDialog.Cancel disabled={busy}>{t('common.cancel')}</AlertDialog.Cancel>
             <Button
@@ -2248,7 +2290,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                   void run(
                     () =>
                       createAndOptionallyBackUp(
-                        () => createWithPasskey(target.label),
+                        () => createWithPasskey(target.label, target.backupWorkspaceId),
                         'passkey',
                         target.backupWorkspaceId
                       ),
