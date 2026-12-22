@@ -1871,6 +1871,7 @@ export class LodyFleet {
             manager: startedLody.documentManager,
             logger: workspaceLogger,
             enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
+            imageStore: startedLody.getBotChannelImageStore?.(),
             credentialProviders: [
               {
                 authKind: 'github',

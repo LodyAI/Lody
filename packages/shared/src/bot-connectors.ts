@@ -212,6 +212,14 @@ interface ExternalConversationRef {
   readonly messageId: string;
 }
 
+export interface ExternalMessageImageRef {
+  /** Provider-owned image resource identifier (e.g. Feishu `image_key`). */
+  readonly imageKey: string;
+  /** Provider message ID that owns this resource. */
+  readonly messageId: string;
+  readonly fileName?: string;
+}
+
 export interface ExternalQuotedMessage {
   readonly messageId: string;
   readonly messageType: string;
@@ -221,6 +229,7 @@ export interface ExternalQuotedMessage {
   readonly senderName?: string;
   readonly createdAt?: number;
   readonly deleted?: boolean;
+  readonly images?: readonly ExternalMessageImageRef[];
 }
 
 export interface ExternalConversationMessage {
@@ -230,6 +239,7 @@ export interface ExternalConversationMessage {
   readonly text: string;
   readonly messageType: string;
   readonly mentionedBot?: boolean;
+  readonly images?: readonly ExternalMessageImageRef[];
   readonly quotedMessage?: ExternalQuotedMessage;
 }
 
@@ -346,6 +356,9 @@ interface BotChannelMessageHeader {
   senderId: string;
   senderName?: string;
   verifiedOwner: boolean;
+  attachedImageCount?: number;
+  attachedQuotedImageCount?: number;
+  imageWarnings?: readonly string[];
 }
 
 const CHANNEL_MSG_TAG = 'bot_channel_message';
@@ -355,13 +368,17 @@ const QUOTED_MSG_OPEN = '<quoted_message>';
 const QUOTED_MSG_CLOSE = '</quoted_message>';
 const MAX_QUOTED_MESSAGE_CHARS = 2_000;
 
-function formatQuotedMessageBlock(quoted: ExternalQuotedMessage): string | null {
+function formatQuotedMessageBlock(
+  quoted: ExternalQuotedMessage,
+  attachedQuotedImageCount?: number
+): string | null {
   const rawText = quoted.deleted ? '[deleted message]' : quoted.text.trim();
-  if (!rawText) return null;
+  if (!rawText && !attachedQuotedImageCount) return null;
+  const effectiveText = rawText || '[图片]';
   const boundedText =
-    rawText.length > MAX_QUOTED_MESSAGE_CHARS
-      ? `${rawText.slice(0, MAX_QUOTED_MESSAGE_CHARS - 1).trimEnd()}…`
-      : rawText;
+    effectiveText.length > MAX_QUOTED_MESSAGE_CHARS
+      ? `${effectiveText.slice(0, MAX_QUOTED_MESSAGE_CHARS - 1).trimEnd()}…`
+      : effectiveText;
   const safeText = boundedText
     .replaceAll(CHANNEL_MSG_OPEN, '&lt;bot_channel_message&gt;')
     .replaceAll(CHANNEL_MSG_CLOSE, '&lt;/bot_channel_message&gt;')
@@ -375,6 +392,9 @@ function formatQuotedMessageBlock(quoted: ExternalQuotedMessage): string | null 
     ...(quoted.senderName ? { senderName: quoted.senderName } : {}),
     ...(quoted.senderId ? { senderId: quoted.senderId } : {}),
     ...(quoted.deleted ? { deleted: true } : {}),
+    ...(attachedQuotedImageCount && attachedQuotedImageCount > 0
+      ? { attachedImageCount: attachedQuotedImageCount }
+      : {}),
   };
   return [
     `${QUOTED_MSG_OPEN}${escapeJsonForXmlTag(JSON.stringify(meta))}`,
@@ -386,8 +406,18 @@ function formatQuotedMessageBlock(quoted: ExternalQuotedMessage): string | null 
 export function formatBotChannelMessagePrompt(args: {
   message: ExternalConversationMessage;
   verifiedOwner: boolean;
+  attachedImageCount?: number;
+  attachedQuotedImageCount?: number;
+  imageWarnings?: readonly string[];
 }): string {
   const { ref } = args.message;
+  const attachedImageCount =
+    args.attachedImageCount && args.attachedImageCount > 0 ? args.attachedImageCount : undefined;
+  const attachedQuotedImageCount =
+    args.attachedQuotedImageCount && args.attachedQuotedImageCount > 0
+      ? args.attachedQuotedImageCount
+      : undefined;
+  const imageWarnings = args.imageWarnings?.filter(Boolean);
   const header: BotChannelMessageHeader = {
     v: 1,
     pluginId: ref.pluginId,
@@ -399,10 +429,13 @@ export function formatBotChannelMessagePrompt(args: {
     senderId: ref.senderId,
     ...(ref.senderName ? { senderName: ref.senderName } : {}),
     verifiedOwner: args.verifiedOwner,
+    ...(attachedImageCount !== undefined ? { attachedImageCount } : {}),
+    ...(attachedQuotedImageCount !== undefined ? { attachedQuotedImageCount } : {}),
+    ...(imageWarnings && imageWarnings.length > 0 ? { imageWarnings } : {}),
   };
   const parts = [formatJsonTagEnvelope(CHANNEL_MSG_TAG, header)];
   const quotedBlock = args.message.quotedMessage
-    ? formatQuotedMessageBlock(args.message.quotedMessage)
+    ? formatQuotedMessageBlock(args.message.quotedMessage, attachedQuotedImageCount)
     : null;
   if (quotedBlock) {
     parts.push(quotedBlock);

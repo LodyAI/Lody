@@ -10,7 +10,62 @@ import type {
   ExternalConversationMessage,
   ExternalQuotedMessage,
   NormalizedTriggerEvent,
+  SESSION_IMAGE_ALLOWED_MIME_TYPES,
+  SessionFilePayload,
+  SessionId,
+  SessionImagePayload,
 } from '@lody/shared';
+
+export type AllowedSessionImageMimeType = (typeof SESSION_IMAGE_ALLOWED_MIME_TYPES)[number];
+
+export type ConnectorMediaErrorCode =
+  | 'permission_denied'
+  | 'too_large'
+  | 'unsupported_format'
+  | 'download_failed'
+  | 'upload_failed';
+
+export class ConnectorMediaError extends Error {
+  readonly code: ConnectorMediaErrorCode;
+
+  constructor(code: ConnectorMediaErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'ConnectorMediaError';
+    this.code = code;
+  }
+}
+
+export interface ConnectorDownloadedImage {
+  readonly bytes: Buffer;
+  readonly mimeType: AllowedSessionImageMimeType;
+  readonly fileName: string;
+  readonly width?: number;
+  readonly height?: number;
+}
+
+export type BotOutboundImageRef =
+  | { readonly kind: 'image'; readonly payload: SessionImagePayload }
+  | { readonly kind: 'file'; readonly payload: SessionFilePayload };
+
+export interface BotChannelImageStore {
+  storeInboundImage(args: {
+    readonly sessionId: SessionId;
+    readonly bytes: Buffer;
+    readonly mimeType: AllowedSessionImageMimeType;
+    readonly fileName: string;
+    readonly width?: number;
+    readonly height?: number;
+  }): Promise<SessionImagePayload>;
+
+  readOutboundImage(args: {
+    readonly sessionId: SessionId;
+    readonly image: BotOutboundImageRef;
+  }): Promise<{
+    readonly bytes: Buffer;
+    readonly mimeType: string;
+    readonly fileName: string;
+  }>;
+}
 
 export type ConnectorAuthKind = ConnectorPluginManifest['authKind'];
 
@@ -139,6 +194,29 @@ export interface ConnectorMessenger {
   listChats?(): Promise<ReadonlyArray<{ readonly chatId: string; readonly title?: string }>>;
   /** Optional best-effort lookup for a referenced/quoted message by provider message ID. */
   getMessage?(messageId: string): Promise<ExternalQuotedMessage | undefined>;
+  /** Optional download for an inbound message image resource (e.g. Feishu message resource API). */
+  downloadMessageImage?(args: {
+    messageId: string;
+    imageKey: string;
+    maxBytes?: number;
+  }): Promise<ConnectorDownloadedImage>;
+  /** Optional outbound image send directly into a chat/group. */
+  sendImage?(args: {
+    chatId: string;
+    bytes: Buffer;
+    mimeType: string;
+    fileName: string;
+    idempotencyKey?: string;
+  }): Promise<{ messageId?: string }>;
+  /** Optional outbound image reply anchored to an originating message/thread. */
+  replyImage?(args: {
+    messageId: string;
+    bytes: Buffer;
+    mimeType: string;
+    fileName: string;
+    replyInThread?: boolean;
+    idempotencyKey?: string;
+  }): Promise<{ messageId?: string }>;
   /** Optional best-effort emoji reaction on an inbound message (e.g. Feishu `OnIt`). */
   addReaction?(args: { messageId: string; emoji: string }): Promise<{ reactionId?: string }>;
 }

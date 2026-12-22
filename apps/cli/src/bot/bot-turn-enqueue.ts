@@ -3,6 +3,8 @@ import {
   normalizeSessionTurnInputConfig,
   type MachineId,
   type SessionId,
+  type SessionImagePayload,
+  type SessionInputBlock,
   type SessionMeta,
   type SessionTurnInputConfig,
 } from '@lody/shared';
@@ -22,6 +24,7 @@ export interface EnqueueBotSessionTurnOptions {
   readonly doc?: SessionDocument;
   readonly userId: string;
   readonly prompt: string;
+  readonly images?: readonly SessionImagePayload[];
   readonly operationId: string;
   readonly userTurnId?: string;
   readonly now?: number;
@@ -95,12 +98,20 @@ export async function enqueueBotSessionTurn(
     sourceMeta
   );
 
+  const inputBlocks: SessionInputBlock[] = [
+    ...(prompt ? [{ type: 'text' as const, text: prompt }] : []),
+    ...(options.images ?? []).map((image) => ({
+      type: 'image' as const,
+      ...image,
+    })),
+  ];
+
   const acpSessionConfig = {
     ...normalizeSessionTurnInputConfig(defaults),
     ...(meta.acpSessionId ? { resume: meta.acpSessionId } : {}),
     ...(options.overrides ?? {}),
     prompt,
-    inputBlocks: [{ type: 'text' as const, text: prompt }],
+    inputBlocks,
     cliType,
     agentType,
   };

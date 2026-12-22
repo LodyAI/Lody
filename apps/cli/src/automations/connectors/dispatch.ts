@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
+  SESSION_IMAGE_ALLOWED_MIME_TYPES,
+  SESSION_IMAGE_MAX_COUNT,
   SessionStatusFactory,
   createSessionBotMarker,
   getSessionRoomId,
@@ -8,10 +10,13 @@ import {
   type BotProactiveCardSpec,
   type BotWorkItemDoc,
   type MachineId,
+  type SessionFilePayload,
   type SessionId,
+  type SessionImagePayload,
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
+import { SessionImagePayloadSchema } from '@lody/shared/message-schemas';
 import { resolveSessionBotIdFromRepo, upsertBotWorkItemInRepo } from '@/bot/bot-catalog';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
@@ -20,12 +25,71 @@ import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import type {
+  BotOutboundImageRef,
   ConnectorAuthKind,
   ConnectorCredentialProvider,
   ConnectorHostContext,
   ConnectorWorkspaceHints,
   ResolvedConnectorCredential,
 } from './types';
+
+const OUTBOUND_IMAGE_FILE_MAX_BYTES = 10 * 1024 * 1024;
+const ALLOWED_IMAGE_MIME_SET = new Set<string>(SESSION_IMAGE_ALLOWED_MIME_TYPES);
+
+export function isDeliverableImageFile(file: SessionFilePayload): boolean {
+  return (
+    ALLOWED_IMAGE_MIME_SET.has(file.mimeType.trim().toLowerCase()) &&
+    file.sizeBytes > 0 &&
+    file.sizeBytes <= OUTBOUND_IMAGE_FILE_MAX_BYTES
+  );
+}
+
+export function collectBotMessageOutboundImages(args: {
+  readonly images?: readonly SessionImagePayload[];
+  readonly files?: readonly SessionFilePayload[];
+}): BotOutboundImageRef[] {
+  const result: BotOutboundImageRef[] = [];
+  const seen = new Set<string>();
+  for (const image of args.images ?? []) {
+    if (result.length >= SESSION_IMAGE_MAX_COUNT) break;
+    const key = `image:${image.imageId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({ kind: 'image', payload: image });
+  }
+  for (const file of args.files ?? []) {
+    if (result.length >= SESSION_IMAGE_MAX_COUNT) break;
+    if (!isDeliverableImageFile(file)) continue;
+    const key = `file:${file.fileId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({ kind: 'file', payload: file });
+  }
+  return result;
+}
+
+function parseSessionImageRecord(raw: unknown): SessionImagePayload | null {
+  const parsed = SessionImagePayloadSchema.safeParse(raw);
+  return parsed.success ? (parsed.data as SessionImagePayload) : null;
+}
+
+function parseSessionFileImageRecord(raw: unknown): SessionFilePayload | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    rec.type !== 'file' ||
+    typeof rec.fileId !== 'string' ||
+    !rec.fileId.trim() ||
+    typeof rec.fileName !== 'string' ||
+    !rec.fileName.trim() ||
+    typeof rec.mimeType !== 'string' ||
+    typeof rec.sizeBytes !== 'number'
+  ) {
+    return null;
+  }
+  const candidate = rec as unknown as SessionFilePayload;
+  return isDeliverableImageFile(candidate) ? candidate : null;
+}
 
 export type LifecycleState = 'idle' | 'running' | 'disposing' | 'disposed';
 
@@ -113,11 +177,14 @@ export interface ExtractedBotMessage {
   readonly id: string;
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
+  readonly images?: readonly BotOutboundImageRef[];
 }
 
 export interface ExtractedAssistantReply {
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
+  /** Outbound images attached to `bot_message` bubbles or standalone assistant image items. */
+  readonly images: readonly BotOutboundImageRef[];
   /** Individual `bot_message` bubbles emitted in this turn (used to skip bubbles already sent live mid-turn). */
   readonly botMessages: readonly ExtractedBotMessage[];
   /** True when the turn invoked `lody_session_create` or `lody_session_chat`. */
@@ -370,6 +437,7 @@ export function createConnectorHostContext(args: {
 
 const EMPTY_ASSISTANT_REPLY: ExtractedAssistantReply = {
   body: '',
+  images: [],
   botMessages: [],
   dispatchedWork: false,
 };
@@ -388,10 +456,27 @@ export async function extractAssistantTurnOutcome(
     if (read.state !== 'ready') return EMPTY_ASSISTANT_REPLY;
 
     const botBodies: string[] = [];
+    const botImages: BotOutboundImageRef[] = [];
+    const botImageKeys = new Set<string>();
     const botMessages: ExtractedBotMessage[] = [];
     const fallbackTexts: string[] = [];
+    const fallbackImages: BotOutboundImageRef[] = [];
+    const fallbackImageKeys = new Set<string>();
     let card: BotProactiveCardSpec | undefined;
     let dispatchedWork = false;
+
+    const pushUniqueImage = (
+      target: BotOutboundImageRef[],
+      seen: Set<string>,
+      ref: BotOutboundImageRef
+    ) => {
+      if (target.length >= SESSION_IMAGE_MAX_COUNT) return;
+      const key =
+        ref.kind === 'image' ? `image:${ref.payload.imageId}` : `file:${ref.payload.fileId}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      target.push(ref);
+    };
 
     for (const item of read.turn.items ?? []) {
       if (!item || typeof item !== 'object') continue;
@@ -408,12 +493,46 @@ export async function extractAssistantTurnOutcome(
             card = candidateCard;
           }
         }
-        if (itemId && (itemBody || itemCard)) {
+        const itemImages: BotOutboundImageRef[] = [];
+        const itemImageKeys = new Set<string>();
+        if (Array.isArray(rec.images)) {
+          for (const candidate of rec.images) {
+            const parsed = parseSessionImageRecord(candidate);
+            if (!parsed) continue;
+            const ref: BotOutboundImageRef = { kind: 'image', payload: parsed };
+            pushUniqueImage(itemImages, itemImageKeys, ref);
+            pushUniqueImage(botImages, botImageKeys, ref);
+          }
+        }
+        if (Array.isArray(rec.files)) {
+          for (const candidate of rec.files) {
+            const parsed = parseSessionFileImageRecord(candidate);
+            if (!parsed) continue;
+            const ref: BotOutboundImageRef = { kind: 'file', payload: parsed };
+            pushUniqueImage(itemImages, itemImageKeys, ref);
+            pushUniqueImage(botImages, botImageKeys, ref);
+          }
+        }
+        if (itemId && (itemBody || itemCard || itemImages.length > 0)) {
           botMessages.push({
             id: itemId,
             body: itemBody,
             ...(itemCard ? { card: itemCard } : {}),
+            ...(itemImages.length > 0 ? { images: itemImages } : {}),
           });
+        }
+      } else if (rec.type === 'image') {
+        const { type: _, ...imageCandidate } = rec;
+        const parsed = parseSessionImageRecord(imageCandidate);
+        if (parsed) {
+          pushUniqueImage(fallbackImages, fallbackImageKeys, { kind: 'image', payload: parsed });
+        }
+      } else if (rec.type === 'image_group' && Array.isArray(rec.images)) {
+        for (const candidate of rec.images) {
+          const parsed = parseSessionImageRecord(candidate);
+          if (parsed) {
+            pushUniqueImage(fallbackImages, fallbackImageKeys, { kind: 'image', payload: parsed });
+          }
         }
       } else if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
         fallbackTexts.push(rec.text.trim());
@@ -434,6 +553,7 @@ export async function extractAssistantTurnOutcome(
     return {
       body: botBodies.length > 0 ? botBodies.join('\n\n') : fallbackTexts.join('\n\n'),
       ...(card ? { card } : {}),
+      images: botImages.length > 0 ? botImages : fallbackImages,
       botMessages,
       dispatchedWork,
     };

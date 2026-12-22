@@ -8,6 +8,7 @@ import { formatErrorMessage } from '@/utils/format-error';
 import { FeishuApiClient } from './feishu-api';
 import {
   buildFeishuCardJson2Payloads,
+  extractFeishuMessageImages,
   extractFeishuReadableMessageText,
   type FeishuDomain,
 } from './feishu-format';
@@ -121,19 +122,47 @@ export function parseFeishuInboundMessage(args: {
   }
 
   const tenantKey = payload.header?.tenant_key?.trim() || sender.tenant_key?.trim() || '';
-  const messageType = message.message_type?.trim() || 'unknown';
+  const messageType = message.message_type?.trim().toLowerCase() || 'unknown';
+  const stripMentionIds = new Set<string>();
+  for (const mention of mentions) {
+    if (mention.key) stripMentionIds.add(mention.key);
+    if (!args.remoteBotOpenId && mention.id?.open_id) {
+      stripMentionIds.add(mention.id.open_id);
+    }
+  }
+  if (args.remoteBotOpenId) {
+    stripMentionIds.add(args.remoteBotOpenId);
+  }
   const text =
-    messageType === 'text' && message.content
-      ? extractFeishuReadableMessageText({
+    (messageType === 'text' || messageType === 'post') && message.content
+      ? messageType === 'text'
+        ? extractFeishuReadableMessageText({
+            messageType,
+            rawContent: message.content,
+            mentions,
+            keepMentionNames: false,
+            fallbackOnEmpty: false,
+          })
+            .replace(/\s+/g, ' ')
+            .trim()
+        : extractFeishuReadableMessageText({
+            messageType,
+            rawContent: message.content,
+            mentions,
+            keepMentionNames: false,
+            fallbackOnEmpty: false,
+            omitImagePlaceholders: true,
+            stripMentionIds,
+          }).trim()
+      : '';
+  const images =
+    (messageType === 'image' || messageType === 'post') && message.content
+      ? extractFeishuMessageImages({
+          messageId,
           messageType,
           rawContent: message.content,
-          mentions,
-          keepMentionNames: false,
-          fallbackOnEmpty: false,
         })
-          .replace(/\s+/g, ' ')
-          .trim()
-      : '';
+      : [];
   const parsedTime = Number(message.create_time ?? payload.header?.create_time);
   const occurredAt =
     Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : (args.now ?? Date.now)();
@@ -163,6 +192,7 @@ export function parseFeishuInboundMessage(args: {
     text,
     messageType,
     ...(chatType === 'group' ? { mentionedBot } : {}),
+    ...(images.length > 0 ? { images } : {}),
   };
 }
 
@@ -356,6 +386,9 @@ export function createFeishuConnectorPlugin(options?: {
         getChatTitle: api.getChatName.bind(api),
         listChats: api.listChats.bind(api),
         getMessage: api.getMessage.bind(api),
+        downloadMessageImage: api.downloadMessageImage.bind(api),
+        sendImage: api.sendImage.bind(api),
+        replyImage: api.replyImage.bind(api),
         addReaction: api.addReaction.bind(api),
       };
 

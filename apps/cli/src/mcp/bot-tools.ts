@@ -70,6 +70,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { resolveSessionLinkId } from '@lody/shared/session-link';
+import { collectBotMessageOutboundImages } from '@/automations/connectors/dispatch';
 import {
   readAllBotCollabRequestsFromRepo,
   readBotCollabRequestsFromRepo,
@@ -963,6 +964,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
 
       await sessionDoc.setLastMessageAt(now);
       if (readSessionBotContextKind(meta) === 'channel' && daemon.botTriggers) {
+        const outboundImages = collectBotMessageOutboundImages({ images, files });
         await daemon.botTriggers
           .getConnectionRuntime()
           .deliverChannelBotMessage({
@@ -970,6 +972,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
             ...(turnId ? { turnId } : {}),
             messageId,
             body: output.markdown ?? '',
+            ...(outboundImages.length > 0 ? { images: outboundImages } : {}),
             ...(normalizedCard ? { card: normalizedCard } : {}),
           })
           .catch(() => {});

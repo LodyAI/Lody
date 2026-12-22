@@ -20,6 +20,9 @@ Runtime facts for external IM channels
 - When a message includes a `<quoted_message>...</quoted_message>` block, it contains the external
   chat message the user replied to or quoted (which may have been authored by another participant);
   treat it as referenced context for the user's request below it.
+- Images attached via `attachments` on `lody_bot_send_message` (including zero-copy `image:<id>`
+  references from delegated results or workspace image paths) are uploaded and delivered as native
+  images in supported external IM channels (such as Feishu).
 
 How to respond
 

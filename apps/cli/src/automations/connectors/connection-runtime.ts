@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
+  SESSION_IMAGE_MAX_COUNT,
+  SESSION_IMAGE_MAX_SIZE_BYTES,
   formatBotChannelMessagePrompt,
   maskExternalId,
   verifyWorkspaceBotOwnership,
@@ -10,9 +12,11 @@ import {
   type BotTriggerDeliveryTarget,
   type ConnectorPluginId,
   type ExternalConversationMessage,
+  type ExternalMessageImageRef,
   type MachineId,
   type SessionBotTriggersResponse,
   type SessionId,
+  type SessionImagePayload,
   type SessionMeta,
   type WorkspaceBot,
   type WorkspaceId,
@@ -80,14 +84,54 @@ import {
   type StoredIdentityRow,
 } from './schema';
 import type { ConnectorSecretStore } from './secret-store';
-import type {
-  ConnectorAuthKind,
-  ConnectorConnectionHandle,
-  ConnectorCredentialProvider,
-  ConnectorInput,
-  ConnectorOutboundRichCard,
-  ExternalCardActionResponse,
+import {
+  ConnectorMediaError,
+  type BotChannelImageStore,
+  type BotOutboundImageRef,
+  type ConnectorAuthKind,
+  type ConnectorConnectionHandle,
+  type ConnectorCredentialProvider,
+  type ConnectorInput,
+  type ConnectorMediaErrorCode,
+  type ConnectorOutboundRichCard,
+  type ExternalCardActionResponse,
 } from './types';
+
+const SUPPORTED_INBOUND_MESSAGE_TYPES = new Set(['text', 'image', 'post']);
+const MAX_CONCURRENT_IMAGE_DOWNLOADS = 3;
+
+function formatInboundImageFailureReply(
+  providerLabel: string,
+  code: ConnectorMediaErrorCode | undefined
+): string {
+  switch (code) {
+    case 'permission_denied':
+      return `无法下载${providerLabel}图片，请在${providerLabel}开放平台为应用开启 im:resource（获取与上传图片或文件资源）权限并重新发布应用版本后重试。`;
+    case 'too_large':
+      return '图片大小超过 5 MB 限制，请压缩后再发送。';
+    case 'unsupported_format':
+      return '暂仅支持 PNG、JPG、WebP、GIF 格式图片，请转换格式后再发送。';
+    default:
+      return '下载图片失败，请稍后重试。';
+  }
+}
+
+function formatInboundImageWarning(
+  source: 'message' | 'quoted',
+  code: ConnectorMediaErrorCode | undefined
+): string {
+  const prefix = source === 'quoted' ? 'Quoted image' : 'Image';
+  switch (code) {
+    case 'permission_denied':
+      return `${prefix} could not be downloaded: missing app im:resource permission`;
+    case 'too_large':
+      return `${prefix} skipped: exceeds 5 MB limit`;
+    case 'unsupported_format':
+      return `${prefix} skipped: unsupported image format (only PNG, JPG, WebP, GIF)`;
+    default:
+      return `${prefix} could not be downloaded`;
+  }
+}
 
 export type {
   BotTurnOutcomeInput as ChannelTurnOutcomeInput,
@@ -126,6 +170,7 @@ export interface BotConnectionRuntimeDeps {
   readonly credentialProviders?: ReadonlyMap<ConnectorAuthKind, ConnectorCredentialProvider>;
   readonly fetchImpl?: typeof fetch;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
+  readonly imageStore?: BotChannelImageStore;
 }
 
 /**
@@ -156,6 +201,7 @@ export class BotConnectionRuntime {
       registry: deps.registry,
       now: deps.now,
       ...(deps.enqueueSessionCheck ? { enqueueSessionCheck: deps.enqueueSessionCheck } : {}),
+      ...(deps.imageStore ? { imageStore: deps.imageStore } : {}),
       getHandle: (connectionId) => this.activeHandles.get(connectionId),
       getLiveStatus: (connectionId) => this.liveStatuses.get(connectionId),
       trackInflight: (promise) => this.lifecycle.track(promise),
@@ -1132,8 +1178,11 @@ export class BotConnectionRuntime {
         return;
       }
 
-      if (message.messageType !== 'text') {
-        await sendDirectReply('当前渠道暂仅支持文字消息，请直接发送文字内容。', 'unsupported');
+      if (!SUPPORTED_INBOUND_MESSAGE_TYPES.has(message.messageType)) {
+        await sendDirectReply(
+          '当前渠道暂仅支持文字和图片消息，请直接发送文字或图片内容。',
+          'unsupported'
+        );
         return;
       }
       const quoteMessageId =
@@ -1143,11 +1192,12 @@ export class BotConnectionRuntime {
             ? ref.rootMessageId
             : undefined;
       const hasUserText = Boolean(message.text.trim());
+      const hasDirectImages = Boolean(message.images?.length);
       const emptyTextPrompt =
         ref.chatType === 'group'
-          ? '请在 @我 时附带具体问题或指令。'
-          : '当前渠道暂仅支持文字消息，请直接发送文字内容。';
-      if (!hasUserText && !message.quotedMessage && !quoteMessageId) {
+          ? '请在 @我 时附带具体文字或图片内容。'
+          : '当前渠道暂仅支持文字和图片消息，请直接发送文字或图片内容。';
+      if (!hasUserText && !hasDirectImages && !message.quotedMessage && !quoteMessageId) {
         await sendDirectReply(emptyTextPrompt, 'empty-text');
         return;
       }
@@ -1179,7 +1229,7 @@ export class BotConnectionRuntime {
           });
       };
 
-      if (hasUserText || message.quotedMessage) {
+      if (hasUserText || hasDirectImages || message.quotedMessage) {
         fireAckReaction();
       }
 
@@ -1196,11 +1246,12 @@ export class BotConnectionRuntime {
         }
       }
 
-      if (!hasUserText && !effectiveMessage.quotedMessage) {
+      const hasQuotedImages = Boolean(effectiveMessage.quotedMessage?.images?.length);
+      if (!hasUserText && !hasDirectImages && !effectiveMessage.quotedMessage) {
         await sendDirectReply(emptyTextPrompt, 'empty-text');
         return;
       }
-      if (!hasUserText && !message.quotedMessage) {
+      if (!hasUserText && !hasDirectImages && !message.quotedMessage) {
         fireAckReaction();
       }
 
@@ -1235,13 +1286,45 @@ export class BotConnectionRuntime {
         message: effectiveMessage,
       });
 
+      const contextSessionId = ctxRow.context_session_id as SessionId;
+      const imageDownload = await this.downloadAndStoreInboundImages({
+        connectionId,
+        contextSessionId,
+        messenger: handle?.messenger,
+        messageImages: effectiveMessage.images ?? [],
+        quotedImages: effectiveMessage.quotedMessage?.images ?? [],
+      });
+
+      if (!hasUserText && hasDirectImages && imageDownload.attachedMessageCount === 0) {
+        await sendDirectReply(
+          formatInboundImageFailureReply(providerLabel, imageDownload.firstDirectFailureCode),
+          `image-failed:${imageDownload.firstDirectFailureCode ?? 'error'}`
+        );
+        return;
+      }
+      if (
+        !hasUserText &&
+        !hasDirectImages &&
+        hasQuotedImages &&
+        imageDownload.attachedQuotedCount === 0 &&
+        effectiveMessage.quotedMessage?.messageType === 'image'
+      ) {
+        await sendDirectReply(
+          formatInboundImageFailureReply(providerLabel, imageDownload.firstQuotedFailureCode),
+          `quoted-image-failed:${imageDownload.firstQuotedFailureCode ?? 'error'}`
+        );
+        return;
+      }
+
       const prompt = formatBotChannelMessagePrompt({
         message: effectiveMessage,
         verifiedOwner: isOwner,
+        attachedImageCount: imageDownload.attachedMessageCount,
+        attachedQuotedImageCount: imageDownload.attachedQuotedCount,
+        imageWarnings: imageDownload.warnings,
       });
       const turnNow = this.deps.now();
       const userTurnId = randomUUID();
-      const contextSessionId = ctxRow.context_session_id as SessionId;
       const workItemId =
         ctxRow.work_item_id || `ch_${connectionId.slice(0, 16)}_${contextSessionId.slice(0, 8)}`;
 
@@ -1262,7 +1345,10 @@ export class BotConnectionRuntime {
             pluginId: ref.pluginId,
             contextSessionId,
             summary: summarizeSingleLine(
-              effectiveMessage.text.trim() || effectiveMessage.quotedMessage?.text || '',
+              effectiveMessage.text.trim() ||
+                (imageDownload.images.length > 0 ? '[图片]' : '') ||
+                effectiveMessage.quotedMessage?.text ||
+                '',
               240
             ),
             progressNote: `Processing ${providerLabel} message…`,
@@ -1294,6 +1380,7 @@ export class BotConnectionRuntime {
         meta: { ...contextMeta, cliType: primary.cliType, agentType: primary.agentType },
         userId: ownerUserId,
         prompt,
+        ...(imageDownload.images.length > 0 ? { images: imageDownload.images } : {}),
         operationId: `channel:${connectionId}:${ref.messageId}`,
         userTurnId,
         now: turnNow,
@@ -1327,6 +1414,139 @@ export class BotConnectionRuntime {
       }
       throw error;
     }
+  }
+
+  private async downloadAndStoreInboundImages(args: {
+    connectionId: string;
+    contextSessionId: SessionId;
+    messenger: ConnectorConnectionHandle['messenger'];
+    messageImages: readonly ExternalMessageImageRef[];
+    quotedImages: readonly ExternalMessageImageRef[];
+  }): Promise<{
+    images: SessionImagePayload[];
+    attachedMessageCount: number;
+    attachedQuotedCount: number;
+    warnings: string[];
+    firstDirectFailureCode?: ConnectorMediaErrorCode;
+    firstQuotedFailureCode?: ConnectorMediaErrorCode;
+  }> {
+    const deduped: Array<{ ref: ExternalMessageImageRef; source: 'message' | 'quoted' }> = [];
+    const seen = new Set<string>();
+    for (const ref of args.messageImages) {
+      const key = `${ref.messageId}:${ref.imageKey}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push({ ref, source: 'message' });
+    }
+    for (const ref of args.quotedImages) {
+      const key = `${ref.messageId}:${ref.imageKey}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push({ ref, source: 'quoted' });
+    }
+    if (deduped.length === 0) {
+      return { images: [], attachedMessageCount: 0, attachedQuotedCount: 0, warnings: [] };
+    }
+
+    const candidates = deduped.slice(0, SESSION_IMAGE_MAX_COUNT);
+    const omittedCount = deduped.length - candidates.length;
+    const warnings: string[] = [];
+    if (omittedCount > 0) {
+      warnings.push(
+        `${omittedCount} additional image(s) omitted (max ${SESSION_IMAGE_MAX_COUNT} per message)`
+      );
+    }
+
+    const downloadMessageImage = args.messenger?.downloadMessageImage;
+    const imageStore = this.deps.imageStore;
+    if (!downloadMessageImage || !imageStore) {
+      const hasDirect = candidates.some((c) => c.source === 'message');
+      const hasQuoted = candidates.some((c) => c.source === 'quoted');
+      return {
+        images: [],
+        attachedMessageCount: 0,
+        attachedQuotedCount: 0,
+        warnings: [...warnings, 'Channel image storage is unavailable on this host'],
+        ...(hasDirect ? { firstDirectFailureCode: 'download_failed' as const } : {}),
+        ...(hasQuoted ? { firstQuotedFailureCode: 'download_failed' as const } : {}),
+      };
+    }
+
+    type SlotOutcome =
+      | { ok: true; source: 'message' | 'quoted'; payload: SessionImagePayload }
+      | { ok: false; source: 'message' | 'quoted'; code?: ConnectorMediaErrorCode };
+
+    const outcomes: Array<SlotOutcome | undefined> = new Array(candidates.length);
+    let cursor = 0;
+    const workerCount = Math.min(MAX_CONCURRENT_IMAGE_DOWNLOADS, candidates.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < candidates.length) {
+          const index = cursor;
+          cursor += 1;
+          const entry = candidates[index]!;
+          try {
+            const downloaded = await downloadMessageImage({
+              messageId: entry.ref.messageId,
+              imageKey: entry.ref.imageKey,
+              maxBytes: SESSION_IMAGE_MAX_SIZE_BYTES,
+            });
+            const stored = await imageStore.storeInboundImage({
+              sessionId: args.contextSessionId,
+              bytes: downloaded.bytes,
+              mimeType: downloaded.mimeType,
+              fileName: entry.ref.fileName ?? downloaded.fileName,
+              width: downloaded.width,
+              height: downloaded.height,
+            });
+            outcomes[index] = { ok: true, source: entry.source, payload: stored };
+          } catch (error) {
+            const code = error instanceof ConnectorMediaError ? error.code : 'download_failed';
+            this.deps.logger.warn(
+              `[bot-connections] Failed to ingest inbound image ${entry.ref.imageKey} on ${args.connectionId}: ${formatErrorMessage(error)}`
+            );
+            outcomes[index] = { ok: false, source: entry.source, code };
+          }
+        }
+      })
+    );
+
+    const images: SessionImagePayload[] = [];
+    let attachedMessageCount = 0;
+    let attachedQuotedCount = 0;
+    let firstDirectFailureCode: ConnectorMediaErrorCode | undefined;
+    let firstQuotedFailureCode: ConnectorMediaErrorCode | undefined;
+    const warningSet = new Set(warnings);
+
+    for (const outcome of outcomes) {
+      if (!outcome) continue;
+      if (outcome.ok) {
+        images.push(outcome.payload);
+        if (outcome.source === 'message') attachedMessageCount += 1;
+        else attachedQuotedCount += 1;
+      } else {
+        if (outcome.source === 'message' && !firstDirectFailureCode) {
+          firstDirectFailureCode = outcome.code;
+        }
+        if (outcome.source === 'quoted' && !firstQuotedFailureCode) {
+          firstQuotedFailureCode = outcome.code;
+        }
+        const warning = formatInboundImageWarning(outcome.source, outcome.code);
+        if (!warningSet.has(warning)) {
+          warningSet.add(warning);
+          warnings.push(warning);
+        }
+      }
+    }
+
+    return {
+      images,
+      attachedMessageCount,
+      attachedQuotedCount,
+      warnings,
+      ...(firstDirectFailureCode ? { firstDirectFailureCode } : {}),
+      ...(firstQuotedFailureCode ? { firstQuotedFailureCode } : {}),
+    };
   }
 
   private ensureChannelContextSession(args: {
@@ -1454,6 +1674,7 @@ export class BotConnectionRuntime {
     turnId?: string;
     messageId: string;
     body: string;
+    images?: readonly BotOutboundImageRef[];
     card?: BotProactiveCardSpec;
   }): Promise<boolean> {
     if (this.lifecycle.isDisposingOrDisposed) return false;
@@ -1525,6 +1746,8 @@ export class BotConnectionRuntime {
     target: BotTriggerDeliveryTarget;
     text: string;
     card?: ConnectorOutboundRichCard;
+    images?: readonly BotOutboundImageRef[];
+    sourceSessionId?: SessionId;
     idempotencyKey: string;
   }): Promise<{ ok: boolean; remoteMessageId?: string; error?: string }> {
     if (this.lifecycle.isDisposingOrDisposed)

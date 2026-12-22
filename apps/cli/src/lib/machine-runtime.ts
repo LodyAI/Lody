@@ -547,6 +547,12 @@ export class MachineRuntime {
     return handler.readBotStoreDiagnostics(sessionId);
   }
 
+  getBotChannelImageStore():
+    | import('@/automations/connectors/types').BotChannelImageStore
+    | undefined {
+    return this.handler?.getBotChannelImageStore();
+  }
+
   async dispatchRemoteMachineRpcProxy(
     message: LocalMachineRpcRequestValidated,
     signal?: AbortSignal,

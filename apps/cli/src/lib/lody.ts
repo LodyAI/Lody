@@ -1075,6 +1075,12 @@ export class Lody {
     return this.runtime.readBotStoreDiagnostics(sessionId);
   }
 
+  getBotChannelImageStore():
+    | import('@/automations/connectors/types').BotChannelImageStore
+    | undefined {
+    return this.runtime.getBotChannelImageStore();
+  }
+
   async dispatchLocalMachineRpc(
     message: LocalMachineRpcRequestValidated,
     signal?: AbortSignal

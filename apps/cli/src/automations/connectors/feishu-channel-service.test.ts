@@ -25,6 +25,7 @@ import {
 } from './connector-test-harness.test-support';
 import { MAX_KNOWN_GROUPS_PER_CONNECTION, pruneKnownGroups, recordKnownGroup } from './pairing';
 import { initBotConnectorSchema } from './schema';
+import { ConnectorMediaError } from './types';
 
 afterEach(disposeTrackedServices);
 
@@ -627,7 +628,7 @@ describe('BotTriggerService Feishu channel integration', () => {
     );
     await h.service.awaitPendingWork();
     expect(h.enqueuedSessions).toHaveLength(5);
-    expect(feishu.sent.at(-1)?.text).toContain('附带具体问题或指令');
+    expect(feishu.sent.at(-1)?.text).toContain('附带具体文字或图片内容');
 
     await h.settleTurn({
       sessionId: groupSessionId,
@@ -1326,5 +1327,400 @@ describe('BotTriggerService Feishu channel integration', () => {
     } finally {
       connection.close();
     }
+  });
+
+  it('ingests inbound pure image, rich-text post images, and quoted images into Bot inputBlocks with clear failure containment', async () => {
+    const pngA = Buffer.from(
+      '89504e470d0a1a0a0000000d4948445200000008000000060806000000000000',
+      'hex'
+    );
+    const pngB = Buffer.from(
+      '89504e470d0a1a0a0000000d494844520000000a0000000a0806000000000000',
+      'hex'
+    );
+    const downloadedKeys: string[] = [];
+
+    const h = await createTriggerHarness({
+      start: true,
+      withFeishu: {
+        ackReactionEmoji: 'OnIt',
+        getMessage: async (messageId) => {
+          if (messageId === 'om_quoted_img_src') {
+            return {
+              messageId: 'om_quoted_img_src',
+              messageType: 'image',
+              text: '[图片]',
+              senderId: 'ou_colleague',
+              senderType: 'user',
+              images: [{ imageKey: 'img_quoted_1', messageId: 'om_quoted_img_src' }],
+            };
+          }
+          return undefined;
+        },
+        downloadMessageImage: async ({ messageId, imageKey }) => {
+          downloadedKeys.push(`${messageId}:${imageKey}`);
+          if (imageKey === 'img_denied') {
+            throw new ConnectorMediaError('permission_denied', 'missing im:resource');
+          }
+          if (imageKey === 'img_too_big') {
+            throw new ConnectorMediaError('too_large', 'exceeds 5 MB');
+          }
+          return {
+            bytes: imageKey === 'img_post_2' ? pngB : pngA,
+            mimeType: 'image/png',
+            fileName: `${imageKey}.png`,
+            width: 8,
+            height: 6,
+          };
+        },
+      },
+    });
+    const feishu = h.feishu!;
+    const { connectionId } = await connectAndPairFeishu(h, {
+      connectionId: 'conn_feishu_img_in',
+      enableDm: true,
+      enableGroupAt: true,
+    });
+
+    // 1. Pure image DM message
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        messageId: 'om_img_dm_1',
+        eventId: 'evt_img_dm_1',
+        occurredAt: h.now() + 1_000,
+        messageType: 'image',
+        text: '',
+        images: [{ imageKey: 'img_pure_1', messageId: 'om_img_dm_1' }],
+      })
+    );
+    await h.service.awaitPendingWork();
+
+    const dmSession = h.findChannelContextSession(connectionId, 'p2p:t1:ou_owner')!;
+    expect(dmSession).toBeDefined();
+    expect(feishu.addedReactions).toContainEqual({ messageId: 'om_img_dm_1', emoji: 'OnIt' });
+    const mq1 = await h.getQueue(dmSession.id);
+    expect(mq1).toHaveLength(1);
+    const parsed1 = parseChannelPrompt(mq1[0]!.acpSessionConfig.prompt);
+    expect(parsed1?.header.attachedImageCount).toBe(1);
+    const blocks1 = mq1[0]!.acpSessionConfig.inputBlocks as Array<Record<string, unknown>>;
+    expect(blocks1).toHaveLength(2);
+    expect(blocks1[1]).toMatchObject({
+      type: 'image',
+      mimeType: 'image/png',
+      fileName: 'img_pure_1.png',
+      sizeBytes: pngA.length,
+    });
+
+    // 2. Group @Bot post message with text + 2 images
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_img_grp',
+        messageId: 'om_post_grp_1',
+        eventId: 'evt_post_grp_1',
+        occurredAt: h.now() + 2_000,
+        messageType: 'post',
+        text: '请对比这两张截图',
+        mentionedBot: true,
+        images: [
+          { imageKey: 'img_post_1', messageId: 'om_post_grp_1' },
+          { imageKey: 'img_post_2', messageId: 'om_post_grp_1' },
+        ],
+      })
+    );
+    await h.service.awaitPendingWork();
+    const grpSession = h.findChannelContextSession(connectionId, 'group:t1:oc_img_grp')!;
+    const grpMq = await h.getQueue(grpSession.id);
+    expect(grpMq).toHaveLength(1);
+    expect(parseChannelPrompt(grpMq[0]!.acpSessionConfig.prompt)).toMatchObject({
+      header: { attachedImageCount: 2 },
+      body: '请对比这两张截图',
+    });
+    const grpBlocks = grpMq[0]!.acpSessionConfig.inputBlocks as Array<Record<string, unknown>>;
+    expect(grpBlocks.filter((b) => b.type === 'image')).toHaveLength(2);
+
+    // 3. Text message quoting an image message downloads & attaches the quoted image
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        messageId: 'om_quote_img_2',
+        eventId: 'evt_quote_img_2',
+        parentMessageId: 'om_quoted_img_src',
+        occurredAt: h.now() + 3_000,
+        messageType: 'text',
+        text: '这张引用图里的报错怎么修？',
+      })
+    );
+    await h.service.awaitPendingWork();
+    const mq2 = await h.getQueue(dmSession.id);
+    expect(mq2).toHaveLength(2);
+    expect(parseChannelPrompt(mq2[1]!.acpSessionConfig.prompt)).toMatchObject({
+      header: { attachedQuotedImageCount: 1 },
+      body: '这张引用图里的报错怎么修？',
+      quotedMessage: { messageId: 'om_quoted_img_src', attachedImageCount: 1 },
+    });
+    const blocks2 = mq2[1]!.acpSessionConfig.inputBlocks as Array<Record<string, unknown>>;
+    expect(blocks2.filter((b) => b.type === 'image')).toHaveLength(1);
+    expect(downloadedKeys).toContain('om_quoted_img_src:img_quoted_1');
+
+    // 4. Pure image failures return clear Chinese feedback without enqueueing empty turns
+    feishu.sent.length = 0;
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        messageId: 'om_img_denied',
+        eventId: 'evt_img_denied',
+        occurredAt: h.now() + 4_000,
+        messageType: 'image',
+        text: '',
+        images: [{ imageKey: 'img_denied', messageId: 'om_img_denied' }],
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(await h.getQueue(dmSession.id)).toHaveLength(2);
+    expect(feishu.sent[0]?.text).toContain('im:resource');
+
+    feishu.sent.length = 0;
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        messageId: 'om_img_big',
+        eventId: 'evt_img_big',
+        occurredAt: h.now() + 5_000,
+        messageType: 'image',
+        text: '',
+        images: [{ imageKey: 'img_too_big', messageId: 'om_img_big' }],
+      })
+    );
+    await h.service.awaitPendingWork();
+    expect(await h.getQueue(dmSession.id)).toHaveLength(2);
+    expect(feishu.sent[0]?.text).toContain('5 MB');
+
+    // 5. Partial failure (text + denied image in post) still enqueues text with imageWarnings
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        messageId: 'om_post_partial',
+        eventId: 'evt_post_partial',
+        occurredAt: h.now() + 6_000,
+        messageType: 'post',
+        text: '文字依然要处理',
+        images: [{ imageKey: 'img_denied', messageId: 'om_post_partial' }],
+      })
+    );
+    await h.service.awaitPendingWork();
+    const mq3 = await h.getQueue(dmSession.id);
+    expect(mq3).toHaveLength(3);
+    expect(parseChannelPrompt(mq3[2]!.acpSessionConfig.prompt)).toMatchObject({
+      body: '文字依然要处理',
+      header: {
+        imageWarnings: ['Image could not be downloaded: missing app im:resource permission'],
+      },
+    });
+  });
+
+  it('delivers outbound Bot images to Feishu across live bubbles, settled turns (including local image files), proactive messages, and permission fallback', async () => {
+    const pngOut = Buffer.from(
+      '89504e470d0a1a0a0000000d4948445200000008000000060806000000000000',
+      'hex'
+    );
+    let denyOutboundImage = false;
+    const h = await createTriggerHarness({
+      start: true,
+      withFeishu: {
+        replyImage: async (img) => {
+          if (denyOutboundImage) {
+            throw new ConnectorMediaError('permission_denied', 'missing im:resource');
+          }
+          h.feishu!.sentImages.push({
+            kind: 'reply',
+            target: img.messageId,
+            bytes: img.bytes,
+            mimeType: img.mimeType,
+            fileName: img.fileName,
+            ...(img.replyInThread ? { replyInThread: true } : {}),
+            ...(img.idempotencyKey ? { idempotencyKey: img.idempotencyKey } : {}),
+          });
+          return { messageId: `om_img_reply_${h.feishu!.sentImages.length}` };
+        },
+        sendImage: async (img) => {
+          if (denyOutboundImage) {
+            throw new ConnectorMediaError('permission_denied', 'missing im:resource');
+          }
+          h.feishu!.sentImages.push({
+            kind: 'send',
+            target: img.chatId,
+            bytes: img.bytes,
+            mimeType: img.mimeType,
+            fileName: img.fileName,
+            ...(img.idempotencyKey ? { idempotencyKey: img.idempotencyKey } : {}),
+          });
+          return { messageId: `om_img_send_${h.feishu!.sentImages.length}` };
+        },
+      },
+    });
+    const feishu = h.feishu!;
+    const { connectionId } = await connectAndPairFeishu(h, {
+      connectionId: 'conn_feishu_img_out',
+      enableDm: true,
+      enableGroupAt: true,
+    });
+
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        messageId: 'om_req_img_1',
+        eventId: 'evt_req_img_1',
+        occurredAt: h.now() + 1_000,
+        text: '给我一张截图',
+      })
+    );
+    await h.service.awaitPendingWork();
+    const dmSession = h.findChannelContextSession(connectionId, 'p2p:t1:ou_owner')!;
+    const turnId1 = (await h.getQueue(dmSession.id))[0]!.userTurnId!;
+
+    const imagePayload = {
+      imageId: '11111111-1111-4111-8111-111111111111',
+      localImageId: '11111111-1111-4111-8111-111111111111',
+      transport: 'local' as const,
+      machineId: h.machineId,
+      storageSessionId: dmSession.id,
+      mimeType: 'image/png' as const,
+      fileName: 'preview.png',
+      sizeBytes: pngOut.length,
+    };
+    h.seedOutboundImage(imagePayload.imageId, {
+      bytes: pngOut,
+      mimeType: 'image/png',
+      fileName: 'preview.png',
+    });
+
+    // 1. Live mid-turn bubble with text + image delivers both and does not double-send on settle
+    feishu.sent.length = 0;
+    feishu.sentImages.length = 0;
+    const delivered = await h.service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: dmSession.id,
+      turnId: turnId1,
+      messageId: 'bm_live_img_1',
+      body: '这是最新截图',
+      images: [{ kind: 'image', payload: imagePayload }],
+    });
+    expect(delivered).toBe(true);
+    expect(feishu.sent).toHaveLength(1);
+    expect(feishu.sent[0]!.text).toBe('这是最新截图');
+    expect(feishu.sentImages).toHaveLength(1);
+    expect(feishu.sentImages[0]).toMatchObject({
+      kind: 'reply',
+      target: 'om_req_img_1',
+      mimeType: 'image/png',
+      fileName: 'preview.png',
+    });
+
+    await h.settleTurn({
+      sessionId: dmSession.id,
+      turnId: turnId1,
+      items: [
+        {
+          type: 'bot_message',
+          id: 'bm_live_img_1',
+          body: '这是最新截图',
+          images: [imagePayload],
+          createdAt: h.now(),
+        },
+      ],
+    });
+    expect(feishu.sent).toHaveLength(1);
+    expect(feishu.sentImages).toHaveLength(1);
+
+    // 2. Settled image-only bot_message carrying a local-only image file payload (as produced without cloud relay)
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        messageId: 'om_req_img_2',
+        eventId: 'evt_req_img_2',
+        occurredAt: h.now() + 2_000,
+        text: '再来一张本地文件图',
+      })
+    );
+    await h.service.awaitPendingWork();
+    const turnId2 = (await h.getQueue(dmSession.id))[1]!.userTurnId!;
+    const localFileImage = {
+      type: 'file' as const,
+      fileId: 'file-22222222-2222-4222-8222-222222222222',
+      fileName: 'local-chart.png',
+      mimeType: 'image/png',
+      sizeBytes: pngOut.length,
+      sha256: 'a'.repeat(64),
+      textPreview: false,
+      transport: 'local' as const,
+      machineId: h.machineId,
+      uploadedAt: h.now(),
+    };
+    h.seedOutboundImage(
+      localFileImage.fileId,
+      { bytes: pngOut, mimeType: 'image/png', fileName: 'local-chart.png' },
+      'file'
+    );
+    feishu.sent.length = 0;
+    feishu.sentImages.length = 0;
+    await h.settleTurn({
+      sessionId: dmSession.id,
+      turnId: turnId2,
+      items: [
+        {
+          type: 'bot_message',
+          id: 'bm_settled_file_img',
+          body: '',
+          files: [localFileImage],
+          createdAt: h.now(),
+        },
+      ],
+    });
+    expect(feishu.sent).toHaveLength(0);
+    expect(feishu.sentImages).toHaveLength(1);
+    expect(feishu.sentImages[0]).toMatchObject({
+      kind: 'reply',
+      target: 'om_req_img_2',
+      fileName: 'local-chart.png',
+    });
+
+    // 3. Proactive channel delivery sends text + image
+    feishu.sent.length = 0;
+    feishu.sentImages.length = 0;
+    const proactiveRes = await h.service.getConnectionRuntime().deliverProactiveMessage({
+      botSessionId: h.coordinatorId,
+      botId: h.botId,
+      target: { kind: 'connection_chat', connectionId, chatId: 'oc_alert_grp' },
+      text: '日报图表已生成',
+      images: [{ kind: 'image', payload: imagePayload }],
+      sourceSessionId: dmSession.id,
+      idempotencyKey: 'proactive-img-1',
+    });
+    expect(proactiveRes.ok).toBe(true);
+    expect(feishu.sent).toHaveLength(1);
+    expect(feishu.sentImages).toHaveLength(1);
+    expect(feishu.sentImages[0]).toMatchObject({
+      kind: 'send',
+      target: 'oc_alert_grp',
+      fileName: 'preview.png',
+    });
+
+    // 4. Outbound permission_denied surfaces a clear im:resource guidance message
+    denyOutboundImage = true;
+    feishu.sent.length = 0;
+    feishu.sentImages.length = 0;
+    const permRes = await h.service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: dmSession.id,
+      turnId: turnId2,
+      messageId: 'bm_img_perm_denied',
+      body: '',
+      images: [{ kind: 'image', payload: imagePayload }],
+    });
+    expect(permRes).toBe(false);
+    expect(feishu.sentImages).toHaveLength(0);
+    expect(feishu.sent).toHaveLength(1);
+    expect(feishu.sent[0]!.text).toContain('im:resource');
   });
 });
