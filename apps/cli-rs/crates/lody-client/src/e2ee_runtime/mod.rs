@@ -17,6 +17,7 @@
 mod at_rest;
 mod custody;
 mod desktop_lifecycle;
+mod desktop_reset;
 mod intent;
 mod lifecycle;
 mod member_admission;

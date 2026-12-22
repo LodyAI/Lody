@@ -14,7 +14,7 @@
 //! - Zero private key material crosses the JSON-RPC boundary.
 
 use super::custody::unseal_custody_blob;
-use super::lifecycle::{WorkspaceE2eeSlot, map_runtime_err};
+use super::lifecycle::map_runtime_err;
 use super::pins::VerifiedPinProof;
 use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
 use crate::e2ee::ClientE2eeEngine;
@@ -34,7 +34,7 @@ use loro_e2ee::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -44,12 +44,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 const DESKTOP_CREATIONS_FILE: &str = "e2ee_desktop_creations.json";
 const DESKTOP_RECORDS_DIR: &str = "e2ee_ledger_records";
-const DESKTOP_RESET_INTENTS_DIR: &str = "e2ee_reset_intents";
-const DESKTOP_RESET_ARCHIVES_DIR: &str = "e2ee_reset_archives";
-const DESKTOP_RESET_RECEIPTS_DIR: &str = "e2ee_reset_receipts";
 const MAX_HISTORY_PAGE_RECORDS: usize = 512;
 const MAX_RECORD_HEX_CHARS: usize = 16_384;
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+pub(super) static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Durable progress stage of a Desktop workspace creation across crashes/restarts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,72 +79,7 @@ pub(super) struct PendingDesktopCreation {
     pub(super) stage: DesktopCreationStage,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ResetSkippedTarget {
-    kind: String,
-    id: String,
-    reason: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ResetReceipt {
-    v: u32,
-    reset_id: String,
-    account_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    target_workspace_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    archive: Option<String>,
-    #[serde(default)]
-    skipped: Vec<ResetSkippedTarget>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ResetIntentWorkspace {
-    workspace_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    genesis_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    custody_rev: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    custody_blob_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    ledger_checkpoint_sha256: Option<String>,
-    #[serde(default)]
-    has_pin: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ResetIntentCreation {
-    key: String,
-    account_id: String,
-    request_id: String,
-    genesis_hash_hex: String,
-    device_credential_hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    bound_workspace_id: Option<String>,
-    #[serde(default)]
-    stage: DesktopCreationStage,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ResetIntent {
-    v: u32,
-    reset_id: String,
-    account_id: String,
-    server_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    target_workspace_id: Option<String>,
-    workspaces: Vec<ResetIntentWorkspace>,
-    creations: Vec<ResetIntentCreation>,
-}
-
-enum AccountResolution {
+pub(super) enum AccountResolution {
     Confirmed(String),
     OfflineCached(String),
     OfflineUnknown,
@@ -161,18 +93,18 @@ struct PersistedDesktopCreations {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct PersistedLedgerRecords {
-    v: u32,
-    records: BTreeMap<u64, String>,
+pub(super) struct PersistedLedgerRecords {
+    pub(super) v: u32,
+    pub(super) records: BTreeMap<u64, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    position: Option<String>,
+    pub(super) position: Option<String>,
 }
 
 fn creation_key(account_id: &str, request_id: &str) -> String {
     format!("{account_id}\0{request_id}")
 }
 
-fn validate_workspace_id(raw: &str) -> PortResult<()> {
+pub(super) fn validate_workspace_id(raw: &str) -> PortResult<()> {
     if (1..=128).contains(&raw.len())
         && raw
             .bytes()
@@ -227,7 +159,7 @@ fn validate_slug(raw: &str) -> PortResult<()> {
     Ok(())
 }
 
-fn validate_uuid_v4_like(raw: &str) -> PortResult<()> {
+pub(super) fn validate_uuid_v4_like(raw: &str) -> PortResult<()> {
     if raw.len() == 36
         && raw
             .bytes()
@@ -241,7 +173,7 @@ fn validate_uuid_v4_like(raw: &str) -> PortResult<()> {
     ))
 }
 
-fn write_private_json_atomic<T: Serialize>(path: &Path, value: &T) -> PortResult<()> {
+pub(super) fn write_private_json_atomic<T: Serialize>(path: &Path, value: &T) -> PortResult<()> {
     let parent = path.parent().ok_or_else(|| {
         PortError::new(
             PortErrorKind::Internal,
@@ -283,60 +215,7 @@ fn write_private_json_atomic<T: Serialize>(path: &Path, value: &T) -> PortResult
     Ok(())
 }
 
-/// Atomically writes a private `0600` JSON file only if it does not already exist.
-/// Returns `Ok(true)` if created by this call, or `Ok(false)` if the path already existed.
-/// Used for reset intents and per-target archive files so retried or racing resets never
-/// overwrite an existing intent or archived key material.
-fn write_private_json_once<T: Serialize>(path: &Path, value: &T) -> PortResult<bool> {
-    if path.exists() {
-        return Ok(false);
-    }
-    let parent = path.parent().ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::Internal,
-            format!("invalid path: {}", path.display()),
-        )
-    })?;
-    fs::create_dir_all(parent)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("mkdir failed: {e}")))?;
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("serialize failed: {e}")))?;
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".{}.once.{}.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("e2ee"),
-        std::process::id(),
-        seq
-    ));
-    let write_res = (|| -> std::io::Result<bool> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        match fs::hard_link(&tmp, path) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(err) => Err(err),
-        }
-    })();
-    drop(fs::remove_file(&tmp));
-    match write_res {
-        Ok(created) => Ok(created),
-        Err(err) => Err(PortError::new(
-            PortErrorKind::Internal,
-            format!("write {} failed: {err}", path.display()),
-        )),
-    }
-}
-
-fn workspace_records_path(scoped_dir: &Path, workspace_id: &WorkspaceId) -> PathBuf {
+pub(super) fn workspace_records_path(scoped_dir: &Path, workspace_id: &WorkspaceId) -> PathBuf {
     scoped_dir
         .join(DESKTOP_RECORDS_DIR)
         .join(format!("{}.json", hex::encode(workspace_id.0.as_bytes())))
@@ -359,7 +238,7 @@ fn device_kind_str(kind: DeviceKind) -> &'static str {
     }
 }
 
-fn wipe_reason_code(reason: WipeReason) -> &'static str {
+pub(super) fn wipe_reason_code(reason: WipeReason) -> &'static str {
     match reason {
         WipeReason::DeviceRevoked => "e2ee_device_revoked",
         WipeReason::MemberRemoved => "e2ee_member_removed",
@@ -385,236 +264,8 @@ fn is_transient_unwrap_err(err: &PortError) -> bool {
     ) || err.disposition.is_retryable()
 }
 
-fn account_dir_hash(account_id: &str) -> String {
-    hex::encode(Sha256::digest(account_id.as_bytes()))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-fn read_workspace_records_strict(
-    scoped_dir: &Path,
-    workspace_id: &WorkspaceId,
-) -> Result<Option<PersistedLedgerRecords>, String> {
-    let path = workspace_records_path(scoped_dir, workspace_id);
-    match fs::read(&path) {
-        Ok(raw) => serde_json::from_slice::<PersistedLedgerRecords>(&raw)
-            .map(Some)
-            .map_err(|err| format!("ledger_parse_error: {err}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("ledger_read_error: {err}")),
-    }
-}
-
-/// Strictly inspects the on-disk ledger records file for `expected_genesis_hash`.
-/// Returns `Ok(None)` ONLY on `NotFound`, `Ok(Some(matches))` when parsed cleanly, and
-/// `Err(reason)` on any I/O, parse, or record-decoding error so unreadable ledgers are never deleted.
-fn workspace_records_match_genesis_strict(
-    rec_path: &Path,
-    expected_genesis_hash: Option<&str>,
-) -> Result<Option<bool>, String> {
-    let raw = match fs::read(rec_path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("ledger_read_error: {err}")),
-    };
-    let parsed: PersistedLedgerRecords =
-        serde_json::from_slice(&raw).map_err(|err| format!("ledger_parse_error: {err}"))?;
-    let Some(expected_gh) = expected_genesis_hash else {
-        return Ok(Some(true));
-    };
-    let Some(genesis_hex) = parsed.records.get(&0) else {
-        return Ok(Some(true));
-    };
-    let genesis_bytes =
-        hex::decode(genesis_hex).map_err(|err| format!("ledger_parse_error: {err}"))?;
-    let computed = hash_record_bytes(&genesis_bytes, &ProtocolProfile::LODY_V1)
-        .map_err(|err| format!("ledger_parse_error: {err}"))?;
-    Ok(Some(hex::encode(computed) == expected_gh))
-}
-
-fn creation_entry_matches_target(
-    curr: &PendingDesktopCreation,
-    target: &ResetIntentCreation,
-) -> bool {
-    curr.account_id == target.account_id
-        && curr.request_id == target.request_id
-        && curr.genesis_hash_hex == target.genesis_hash_hex
-        && curr.device_credential_hash == target.device_credential_hash
-        && curr.stage == target.stage
-        && curr.bound_workspace_id == target.bound_workspace_id
-}
-
-fn workspace_archive_filename(target: &ResetIntentWorkspace) -> String {
-    let version_input = format!(
-        "{}:{}:{}",
-        target.genesis_hash.as_deref().unwrap_or(""),
-        target
-            .custody_rev
-            .map(|r| r.to_string())
-            .unwrap_or_default(),
-        target.custody_blob_sha256.as_deref().unwrap_or(""),
-    );
-    let ver = &sha256_hex(version_input.as_bytes())[..16];
-    format!(
-        "workspace-{}-{ver}.json",
-        hex::encode(target.workspace_id.as_bytes())
-    )
-}
-
-fn creation_archive_filename(target: &ResetIntentCreation) -> String {
-    let version_input = format!(
-        "{}:{}:{:?}:{}",
-        target.genesis_hash_hex,
-        target.device_credential_hash,
-        target.stage,
-        target.bound_workspace_id.as_deref().unwrap_or(""),
-    );
-    let ver = &sha256_hex(version_input.as_bytes())[..16];
-    format!(
-        "creation-{}-{ver}.json",
-        hex::encode(target.request_id.as_bytes())
-    )
-}
-
-fn validate_workspace_archive(
-    path: &Path,
-    account_id: &str,
-    target: &ResetIntentWorkspace,
-) -> bool {
-    let Ok(raw) = fs::read(path) else {
-        return false;
-    };
-    let Ok(obj) = serde_json::from_slice::<Value>(&raw) else {
-        return false;
-    };
-    if obj.get("accountId").and_then(Value::as_str) != Some(account_id)
-        || obj.get("workspaceId").and_then(Value::as_str) != Some(target.workspace_id.as_str())
-        || obj.get("genesisHash").and_then(Value::as_str) != target.genesis_hash.as_deref()
-        || obj.get("rev").and_then(Value::as_u64) != target.custody_rev
-    {
-        return false;
-    }
-    let custody_ok = match (
-        target.custody_blob_sha256.as_deref(),
-        obj.get("custodyBlobHex"),
-    ) {
-        (Some(expected_sha), Some(Value::String(hex_str))) => {
-            let Ok(bytes) = hex::decode(hex_str) else {
-                return false;
-            };
-            sha256_hex(&bytes) == expected_sha
-                && (bytes.is_empty() || CustodyContainer::decode(&bytes).is_ok())
-        }
-        (None, Some(Value::Null) | None) => true,
-        _ => false,
-    };
-    if !custody_ok {
-        return false;
-    }
-    match (
-        target.ledger_checkpoint_sha256.as_deref(),
-        obj.get("ledgerCheckpointCborHex"),
-    ) {
-        (Some(expected_sha), Some(Value::String(hex_str))) => {
-            let Ok(bytes) = hex::decode(hex_str) else {
-                return false;
-            };
-            sha256_hex(&bytes) == expected_sha
-        }
-        (None, Some(Value::Null) | None) => true,
-        _ => false,
-    }
-}
-
-fn load_and_validate_reset_intent(
-    intent_path: &Path,
-    reset_id: &str,
-    confirmed_account: &str,
-    req_target: &Option<String>,
-) -> PortResult<ResetIntent> {
-    let raw = fs::read(intent_path).map_err(|err| {
-        PortError::retryable(format!("e2ee_reset_intent_unreadable: {err}"), None)
-    })?;
-    let loaded: ResetIntent = serde_json::from_slice(&raw)
-        .map_err(|err| PortError::retryable(format!("e2ee_reset_intent_corrupt: {err}"), None))?;
-    if loaded.reset_id != reset_id || loaded.server_id.is_empty() {
-        return Err(PortError::retryable("e2ee_reset_intent_corrupt", None));
-    }
-    if loaded.account_id != confirmed_account || &loaded.target_workspace_id != req_target {
-        return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
-    }
-    Ok(loaded)
-}
-
-fn validate_creation_archive(path: &Path, target: &ResetIntentCreation) -> bool {
-    let Ok(raw) = fs::read(path) else {
-        return false;
-    };
-    let Ok(obj) = serde_json::from_slice::<Value>(&raw) else {
-        return false;
-    };
-    if obj.get("accountId").and_then(Value::as_str) != Some(target.account_id.as_str()) {
-        return false;
-    }
-    let Some(entry_val) = obj.get("entry") else {
-        return false;
-    };
-    let Ok(entry) = serde_json::from_value::<PendingDesktopCreation>(entry_val.clone()) else {
-        return false;
-    };
-    creation_entry_matches_target(&entry, target)
-}
-
-fn move_invalid_archive_file_aside(path: &Path) -> PortResult<()> {
-    let parent = path.parent().ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::Internal,
-            format!("invalid archive path: {}", path.display()),
-        )
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("archive.json");
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nonce = hex::encode(random_bytes::<4>()?);
-    let aside = parent.join(format!("{name}.invalid-{nonce}-{seq}"));
-    fs::rename(path, &aside).map_err(|err| {
-        PortError::new(
-            PortErrorKind::Internal,
-            format!(
-                "move invalid archive file {} aside failed: {err}",
-                path.display()
-            ),
-        )
-    })
-}
-
-fn ensure_archive_dir(archive_dir: &Path) -> PortResult<()> {
-    if archive_dir.exists() {
-        return Ok(());
-    }
-    fs::create_dir_all(archive_dir).map_err(|err| {
-        PortError::new(
-            PortErrorKind::Internal,
-            format!("create reset archive dir failed: {err}"),
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        drop(fs::set_permissions(
-            archive_dir,
-            fs::Permissions::from_mode(0o700),
-        ));
-    }
-    Ok(())
-}
-
 impl LoroE2eeRuntimeEngine {
-    fn desktop_creation_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
+    pub(super) fn desktop_creation_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
         let mut map = self.desktop_creation_locks.write();
         Arc::clone(
             map.entry(key.to_string())
@@ -630,7 +281,7 @@ impl LoroE2eeRuntimeEngine {
         )
     }
 
-    fn desktop_reset_lock(&self, account_id: &str) -> Arc<AsyncMutex<()>> {
+    pub(super) fn desktop_reset_lock(&self, account_id: &str) -> Arc<AsyncMutex<()>> {
         let mut map = self.desktop_reset_locks.write();
         Arc::clone(
             map.entry(account_id.to_string())
@@ -638,7 +289,7 @@ impl LoroE2eeRuntimeEngine {
         )
     }
 
-    async fn read_creations_map_strict(
+    pub(super) async fn read_creations_map_strict(
         &self,
     ) -> Result<BTreeMap<String, PendingDesktopCreation>, String> {
         let _mem = self.pending_desktop_creations.lock().await;
@@ -700,7 +351,9 @@ impl LoroE2eeRuntimeEngine {
         Ok(())
     }
 
-    async fn load_creations_map(&self) -> PortResult<BTreeMap<String, PendingDesktopCreation>> {
+    pub(super) async fn load_creations_map(
+        &self,
+    ) -> PortResult<BTreeMap<String, PendingDesktopCreation>> {
         let mut mem = self.pending_desktop_creations.lock().await;
         self.ensure_creations_loaded_locked(&mut mem)?;
         Ok(mem.clone())
@@ -708,7 +361,7 @@ impl LoroE2eeRuntimeEngine {
 
     /// Atomic read-modify-write over the creations journal under a single lock so
     /// concurrent requests never clobber each other from stale snapshots.
-    async fn mutate_creations_map<F, R>(&self, mutate: F) -> PortResult<R>
+    pub(super) async fn mutate_creations_map<F, R>(&self, mutate: F) -> PortResult<R>
     where
         F: FnOnce(&mut BTreeMap<String, PendingDesktopCreation>) -> PortResult<R>,
     {
@@ -795,7 +448,7 @@ impl LoroE2eeRuntimeEngine {
         Ok(())
     }
 
-    async fn resolve_account(&self) -> AccountResolution {
+    pub(super) async fn resolve_account(&self) -> AccountResolution {
         match self
             .control_backend
             .auth_and_access()
@@ -914,7 +567,7 @@ impl LoroE2eeRuntimeEngine {
         Ok(())
     }
 
-    fn custody_scope(&self, group_id: GroupId) -> CustodyScope {
+    pub(super) fn custody_scope(&self, group_id: GroupId) -> CustodyScope {
         CustodyScope {
             server_id: self
                 .control_backend
@@ -2197,788 +1850,6 @@ impl LoroE2eeRuntimeEngine {
             "recordsHex": records_hex,
             "recordPositions": record_positions,
         }))
-    }
-
-    pub(super) async fn handle_desktop_reset_identity(
-        &self,
-        workspace_id: &WorkspaceId,
-        payload: &Value,
-    ) -> PortResult<Value> {
-        if payload.get("confirm").and_then(Value::as_bool) != Some(true) {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "e2ee_invalid-input",
-            ));
-        }
-        let reset_id = require_str(payload, "resetId")
-            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid-input"))?;
-        validate_uuid_v4_like(reset_id)?;
-
-        // Destructive reset MUST bind to a live-confirmed current account; never fall back
-        // to cached or previous-generation account state.
-        let confirmed_account = match self.resolve_account().await {
-            AccountResolution::Confirmed(acct) => acct,
-            AccountResolution::SignedOut => {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "e2ee_account_unavailable",
-                ));
-            }
-            AccountResolution::OfflineCached(_) | AccountResolution::OfflineUnknown => {
-                return Err(PortError::retryable("e2ee_account_unconfirmed", None));
-            }
-        };
-        let explicit_account = optional_str(payload, "accountId")
-            .or_else(|| optional_str(payload, "expectedAccountId"));
-        if let Some(exp) = explicit_account
-            && exp != confirmed_account
-        {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_account_mismatch",
-            ));
-        }
-        let expected_user_bytes = Self::account_user_id_bytes(&confirmed_account);
-
-        let target_ws = optional_str(payload, "workspaceId")
-            .map(|w| {
-                validate_workspace_id(w)?;
-                Ok::<_, PortError>(WorkspaceId(w.to_string()))
-            })
-            .transpose()?
-            .or_else(|| {
-                let raw = workspace_id.0.as_str();
-                (raw != "__account__" && !raw.is_empty()).then(|| workspace_id.clone())
-            });
-        let req_target = target_ws.as_ref().map(|w| w.0.clone());
-
-        // Serialize concurrent resets for the same account against each other without blocking
-        // non-reset workspace operations (`prepare`/`record`/`open`/`rewrap`) on other workspaces.
-        let reset_lock = self.desktop_reset_lock(&confirmed_account);
-        let _reset_guard = reset_lock.lock().await;
-
-        let scoped_dir = self.pins.scoped_dir().ok_or_else(|| {
-            PortError::new(PortErrorKind::Unavailable, "e2ee_reset-archive-unavailable")
-        })?;
-        let acct_hash = account_dir_hash(&confirmed_account);
-        let receipt_path = scoped_dir
-            .join(DESKTOP_RESET_RECEIPTS_DIR)
-            .join(&acct_hash)
-            .join(format!("{reset_id}.json"));
-
-        // Idempotent retry: same (account, resetId) returns the exact original result without
-        // touching state created after the original reset.
-        if receipt_path.exists() {
-            let raw = fs::read(&receipt_path).map_err(|err| {
-                PortError::new(
-                    PortErrorKind::Internal,
-                    format!("read reset receipt failed: {err}"),
-                )
-            })?;
-            let receipt: ResetReceipt = serde_json::from_slice(&raw).map_err(|err| {
-                PortError::new(
-                    PortErrorKind::Internal,
-                    format!("parse reset receipt failed: {err}"),
-                )
-            })?;
-            if receipt.account_id != confirmed_account || receipt.target_workspace_id != req_target
-            {
-                return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
-            }
-            return Ok(json!({ "archive": receipt.archive, "skipped": receipt.skipped }));
-        }
-
-        let intent_path = scoped_dir
-            .join(DESKTOP_RESET_INTENTS_DIR)
-            .join(&acct_hash)
-            .join(format!("{reset_id}.json"));
-        let archive_dir = scoped_dir
-            .join(DESKTOP_RESET_ARCHIVES_DIR)
-            .join(&acct_hash)
-            .join(reset_id);
-        let server_id = self
-            .control_backend
-            .profile()
-            .server_id
-            .as_str()
-            .to_string();
-
-        // Phase 1 (Single Source of Truth — Durable Intent BEFORE any side effect):
-        // Once an intent file exists for `resetId`, its target list is final and active state is
-        // never re-scanned. An unreadable or corrupt intent fails closed with a retryable error.
-        let intent_exists = intent_path.try_exists().map_err(|err| {
-            PortError::retryable(format!("e2ee_reset_intent_unreadable: {err}"), None)
-        })?;
-        let intent: ResetIntent = if intent_exists {
-            load_and_validate_reset_intent(&intent_path, reset_id, &confirmed_account, &req_target)?
-        } else {
-            let creations = self.load_creations_map().await?;
-            let pin_snapshot = self.pins.snapshot();
-
-            let mut candidate_ws: BTreeMap<WorkspaceId, Option<String>> = BTreeMap::new();
-            match &target_ws {
-                Some(ws) => {
-                    let gh = match pin_snapshot.get(ws) {
-                        Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
-                            Some(genesis_hash.clone())
-                        }
-                        _ => creations
-                            .values()
-                            .find(|e| {
-                                e.account_id == confirmed_account
-                                    && e.bound_workspace_id.as_deref() == Some(ws.0.as_str())
-                            })
-                            .map(|e| e.genesis_hash_hex.clone()),
-                    };
-                    candidate_ws.insert(ws.clone(), gh);
-                }
-                None => {
-                    for (ws, mode) in &pin_snapshot {
-                        if let WorkspaceSecurityMode::Encrypted { genesis_hash } = mode {
-                            candidate_ws.insert(ws.clone(), Some(genesis_hash.clone()));
-                        }
-                    }
-                    for entry in creations.values() {
-                        if entry.account_id == confirmed_account
-                            && let Some(ref bws) = entry.bound_workspace_id
-                        {
-                            candidate_ws
-                                .entry(WorkspaceId(bws.clone()))
-                                .or_insert_with(|| Some(entry.genesis_hash_hex.clone()));
-                        }
-                    }
-                }
-            }
-
-            let mut workspaces = Vec::new();
-            for (ws, genesis_hash) in candidate_ws {
-                let gid = genesis_hash
-                    .as_deref()
-                    .and_then(|gh| decode_hex_32(gh, "genesisHash").ok());
-                let stored = match gid {
-                    Some(g) => self
-                        .store
-                        .load(&self.custody_scope(g))
-                        .await
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
-                    None => None,
-                };
-                let has_owned_creation = creations.values().any(|e| {
-                    e.account_id == confirmed_account
-                        && (e.bound_workspace_id.as_deref() == Some(ws.0.as_str())
-                            || genesis_hash
-                                .as_deref()
-                                .is_some_and(|gh| e.genesis_hash_hex == gh))
-                });
-                let owned_by_confirmed = match stored
-                    .as_ref()
-                    .filter(|s| !s.custody_blob.is_empty())
-                    .and_then(|s| CustodyContainer::decode(&s.custody_blob).ok())
-                {
-                    Some(container) => container.user_id == expected_user_bytes,
-                    None => {
-                        has_owned_creation
-                            || (target_ws.is_some() && pin_snapshot.contains_key(&ws))
-                    }
-                };
-                if !owned_by_confirmed {
-                    continue;
-                }
-                let ledger_confirmed_empty =
-                    matches!(read_workspace_records_strict(&scoped_dir, &ws), Ok(None));
-                let has_pin = matches!(
-                    pin_snapshot.get(&ws),
-                    Some(WorkspaceSecurityMode::Encrypted { .. })
-                );
-                if stored.is_none() && !has_pin && ledger_confirmed_empty && !has_owned_creation {
-                    continue;
-                }
-                workspaces.push(ResetIntentWorkspace {
-                    workspace_id: ws.0,
-                    genesis_hash,
-                    custody_rev: stored.as_ref().map(|s| s.rev),
-                    custody_blob_sha256: stored.as_ref().map(|s| sha256_hex(&s.custody_blob)),
-                    ledger_checkpoint_sha256: stored
-                        .as_ref()
-                        .map(|s| sha256_hex(&s.ledger_checkpoint_cbor)),
-                    has_pin,
-                });
-            }
-
-            let intent_creations: Vec<ResetIntentCreation> = creations
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.account_id == confirmed_account
-                        && match &target_ws {
-                            Some(ws) => entry.bound_workspace_id.as_deref() == Some(ws.0.as_str()),
-                            None => true,
-                        }
-                })
-                .map(|(k, entry)| ResetIntentCreation {
-                    key: k.clone(),
-                    account_id: entry.account_id.clone(),
-                    request_id: entry.request_id.clone(),
-                    genesis_hash_hex: entry.genesis_hash_hex.clone(),
-                    device_credential_hash: entry.device_credential_hash.clone(),
-                    bound_workspace_id: entry.bound_workspace_id.clone(),
-                    stage: entry.stage,
-                })
-                .collect();
-
-            let new_intent = ResetIntent {
-                v: 1,
-                reset_id: reset_id.to_string(),
-                account_id: confirmed_account.clone(),
-                server_id,
-                target_workspace_id: req_target.clone(),
-                workspaces,
-                creations: intent_creations,
-            };
-            let created = write_private_json_once(&intent_path, &new_intent).map_err(|err| {
-                PortError::retryable(format!("write reset intent failed: {err}"), None)
-            })?;
-            if created {
-                new_intent
-            } else {
-                load_and_validate_reset_intent(
-                    &intent_path,
-                    reset_id,
-                    &confirmed_account,
-                    &req_target,
-                )?
-            }
-        };
-
-        // Phase 2 (Archive per target from the intent):
-        // Keep valid existing archive files, write missing/invalid ones from matching active state
-        // (moving invalid files aside without deleting them), and skip any target whose archive is
-        // missing/invalid and whose artifacts either fail to read or no longer match the intent.
-        let mut skipped: Vec<ResetSkippedTarget> = Vec::new();
-        let mut valid_ws_archives: BTreeSet<String> = BTreeSet::new();
-        let mut valid_creation_archives: BTreeSet<String> = BTreeSet::new();
-        let mut skipped_ws_ids: BTreeSet<String> = BTreeSet::new();
-        let mut skipped_genesis_hashes: BTreeSet<String> = BTreeSet::new();
-
-        for target in &intent.workspaces {
-            let ws = WorkspaceId(target.workspace_id.clone());
-            let ws_file = archive_dir.join(workspace_archive_filename(target));
-            if ws_file.exists() && validate_workspace_archive(&ws_file, &intent.account_id, target)
-            {
-                valid_ws_archives.insert(target.workspace_id.clone());
-                continue;
-            }
-
-            let mut skip_ws = |reason: String| {
-                skipped.push(ResetSkippedTarget {
-                    kind: "workspace".to_string(),
-                    id: target.workspace_id.clone(),
-                    reason,
-                });
-                skipped_ws_ids.insert(target.workspace_id.clone());
-                if let Some(ref gh) = target.genesis_hash {
-                    skipped_genesis_hashes.insert(gh.clone());
-                }
-            };
-
-            let current_pin = match self.pins.read_pin_strict(&intent.server_id, &ws) {
-                Ok(pin) => pin,
-                Err(reason) => {
-                    skip_ws(reason);
-                    continue;
-                }
-            };
-            let pin_matches = match (&current_pin, target.genesis_hash.as_deref()) {
-                (Some(WorkspaceSecurityMode::Encrypted { genesis_hash }), Some(gh)) => {
-                    genesis_hash == gh
-                }
-                (Some(WorkspaceSecurityMode::Encrypted { .. }), None) => true,
-                (None, _) => !target.has_pin,
-                _ => false,
-            };
-            let current_row = match target
-                .genesis_hash
-                .as_deref()
-                .and_then(|gh| decode_hex_32(gh, "genesisHash").ok())
-            {
-                Some(gid) => match self.store.load(&self.custody_scope(gid)).await {
-                    Ok(row) => row,
-                    Err(err) => {
-                        skip_ws(format!("custody_read_error: {err}"));
-                        continue;
-                    }
-                },
-                None => None,
-            };
-            let custody_matches = match (&current_row, target.custody_blob_sha256.as_deref()) {
-                (Some(row), Some(expected_sha)) => {
-                    sha256_hex(&row.custody_blob) == expected_sha
-                        && target.custody_rev.is_none_or(|r| row.rev == r)
-                }
-                (None, None) => true,
-                _ => false,
-            };
-
-            if pin_matches && custody_matches {
-                let (records, position) = match read_workspace_records_strict(&scoped_dir, &ws) {
-                    Ok(Some(parsed)) => (parsed.records, parsed.position),
-                    Ok(None) => (BTreeMap::new(), None),
-                    Err(reason) => {
-                        skip_ws(reason);
-                        continue;
-                    }
-                };
-                if ws_file.exists() {
-                    move_invalid_archive_file_aside(&ws_file)?;
-                }
-                ensure_archive_dir(&archive_dir)?;
-                let payload_json = json!({
-                    "v": 1,
-                    "serverId": intent.server_id,
-                    "accountId": intent.account_id,
-                    "workspaceId": target.workspace_id,
-                    "genesisHash": target.genesis_hash,
-                    "hasPin": target.has_pin,
-                    "rev": current_row.as_ref().map(|s| s.rev),
-                    "custodyBlobHex": current_row.as_ref().map(|s| hex::encode(&s.custody_blob)),
-                    "ledgerCheckpointCborHex": current_row.as_ref().map(|s| hex::encode(&s.ledger_checkpoint_cbor)),
-                    "safetyFlags": current_row.as_ref().map(|s| json!({
-                        "upgradeRequired": s.upgrade_required,
-                        "effectiveWipeReason": s.safety_flags.effective_wipe_reason().map(wipe_reason_code),
-                        "upgradeHaltPositions": s.safety_flags.upgrade_halts.iter().map(|h| h.position).collect::<Vec<_>>(),
-                    })),
-                    "ledgerRecords": records,
-                    "ledgerPosition": position,
-                });
-                let created = write_private_json_once(&ws_file, &payload_json)?;
-                if !created && !validate_workspace_archive(&ws_file, &intent.account_id, target) {
-                    return Err(PortError::retryable(
-                        "e2ee_reset_archive_concurrent_invalid",
-                        None,
-                    ));
-                }
-                valid_ws_archives.insert(target.workspace_id.clone());
-            } else {
-                skip_ws(
-                    if ws_file.exists() {
-                        "archive_invalid_and_state_changed"
-                    } else {
-                        "archive_missing_and_state_changed"
-                    }
-                    .to_string(),
-                );
-            }
-        }
-
-        if !intent.creations.is_empty() {
-            let current_creations_res = self.read_creations_map_strict().await;
-            for target in &intent.creations {
-                let c_file = archive_dir.join(creation_archive_filename(target));
-                if c_file.exists() && validate_creation_archive(&c_file, target) {
-                    valid_creation_archives.insert(target.key.clone());
-                    continue;
-                }
-                let current_creations = match &current_creations_res {
-                    Ok(map) => map,
-                    Err(reason) => {
-                        skipped.push(ResetSkippedTarget {
-                            kind: "creation".to_string(),
-                            id: target.request_id.clone(),
-                            reason: reason.clone(),
-                        });
-                        if let Some(ref bws) = target.bound_workspace_id {
-                            valid_ws_archives.remove(bws);
-                            if skipped_ws_ids.insert(bws.clone()) {
-                                skipped.push(ResetSkippedTarget {
-                                    kind: "workspace".to_string(),
-                                    id: bws.clone(),
-                                    reason: reason.clone(),
-                                });
-                            }
-                            skipped_genesis_hashes.insert(target.genesis_hash_hex.clone());
-                        }
-                        continue;
-                    }
-                };
-                let active_matches = current_creations
-                    .get(&target.key)
-                    .filter(|curr| creation_entry_matches_target(curr, target));
-                if let Some(curr) = active_matches {
-                    if c_file.exists() {
-                        move_invalid_archive_file_aside(&c_file)?;
-                    }
-                    ensure_archive_dir(&archive_dir)?;
-                    let created = write_private_json_once(
-                        &c_file,
-                        &json!({
-                            "v": 1,
-                            "accountId": target.account_id,
-                            "entry": curr,
-                        }),
-                    )?;
-                    if !created && !validate_creation_archive(&c_file, target) {
-                        return Err(PortError::retryable(
-                            "e2ee_reset_archive_concurrent_invalid",
-                            None,
-                        ));
-                    }
-                    valid_creation_archives.insert(target.key.clone());
-                } else {
-                    let reason = if c_file.exists() {
-                        "archive_invalid_and_state_changed"
-                    } else {
-                        "archive_missing_and_state_changed"
-                    };
-                    skipped.push(ResetSkippedTarget {
-                        kind: "creation".to_string(),
-                        id: target.request_id.clone(),
-                        reason: reason.to_string(),
-                    });
-                }
-            }
-        }
-
-        // Phase 3 (Unified workspace + linked-creation delete groups, atomic & all-or-nothing):
-        // Each workspace target and all creation records linked to it (by `bound_workspace_id` or
-        // `genesis_hash`) form one delete group. Acquire linked creation locks (sorted by key)
-        // first, then the workspace lock — matching `record_created`'s exact lock order — validate
-        // every member before any deletion, and either keep or delete the entire group together.
-        let mut handled_creation_keys: BTreeSet<String> = BTreeSet::new();
-        for target in &intent.workspaces {
-            let mut linked_creations: Vec<&ResetIntentCreation> = intent
-                .creations
-                .iter()
-                .filter(|c| {
-                    c.bound_workspace_id.as_deref() == Some(target.workspace_id.as_str())
-                        || target
-                            .genesis_hash
-                            .as_deref()
-                            .is_some_and(|gh| c.genesis_hash_hex == gh)
-                })
-                .collect();
-            linked_creations.sort_by(|a, b| a.key.cmp(&b.key));
-            for c in &linked_creations {
-                handled_creation_keys.insert(c.key.clone());
-            }
-
-            if !valid_ws_archives.contains(&target.workspace_id) {
-                for c in &linked_creations {
-                    if valid_creation_archives.contains(&c.key) {
-                        skipped.push(ResetSkippedTarget {
-                            kind: "creation".to_string(),
-                            id: c.request_id.clone(),
-                            reason: "workspace_kept".to_string(),
-                        });
-                    }
-                }
-                continue;
-            }
-            if linked_creations
-                .iter()
-                .any(|c| !valid_creation_archives.contains(&c.key))
-            {
-                if skipped_ws_ids.insert(target.workspace_id.clone()) {
-                    skipped.push(ResetSkippedTarget {
-                        kind: "workspace".to_string(),
-                        id: target.workspace_id.clone(),
-                        reason: "linked_creation_not_archived".to_string(),
-                    });
-                }
-                if let Some(ref gh) = target.genesis_hash {
-                    skipped_genesis_hashes.insert(gh.clone());
-                }
-                for c in &linked_creations {
-                    if valid_creation_archives.contains(&c.key) {
-                        skipped.push(ResetSkippedTarget {
-                            kind: "creation".to_string(),
-                            id: c.request_id.clone(),
-                            reason: "workspace_kept".to_string(),
-                        });
-                    }
-                }
-                continue;
-            }
-
-            let creation_locks: Vec<Arc<AsyncMutex<()>>> = linked_creations
-                .iter()
-                .map(|c| self.desktop_creation_lock(&c.key))
-                .collect();
-            let mut _creation_guards = Vec::with_capacity(creation_locks.len());
-            for lock in &creation_locks {
-                _creation_guards.push(lock.lock().await);
-            }
-            let ws = WorkspaceId(target.workspace_id.clone());
-            let ws_lock = self.desktop_workspace_lock(&ws);
-            let _ws_guard = ws_lock.lock().await;
-
-            let mut skip_group = |reason: String| {
-                skipped_ws_ids.insert(target.workspace_id.clone());
-                if let Some(ref gh) = target.genesis_hash {
-                    skipped_genesis_hashes.insert(gh.clone());
-                }
-                skipped.push(ResetSkippedTarget {
-                    kind: "workspace".to_string(),
-                    id: target.workspace_id.clone(),
-                    reason: reason.clone(),
-                });
-                for c in &linked_creations {
-                    skipped.push(ResetSkippedTarget {
-                        kind: "creation".to_string(),
-                        id: c.request_id.clone(),
-                        reason: reason.clone(),
-                    });
-                }
-            };
-
-            let current_pin = match self.pins.read_pin_strict(&intent.server_id, &ws) {
-                Ok(pin) => pin,
-                Err(reason) => {
-                    skip_group(reason);
-                    continue;
-                }
-            };
-            let pin_belongs_to_intent = match (&current_pin, target.genesis_hash.as_deref()) {
-                (Some(WorkspaceSecurityMode::Encrypted { genesis_hash }), Some(gh)) => {
-                    genesis_hash == gh
-                }
-                (Some(WorkspaceSecurityMode::Encrypted { .. }), None) => true,
-                _ => false,
-            };
-            let pin_replaced_by_newer = match (&current_pin, target.genesis_hash.as_deref()) {
-                (Some(WorkspaceSecurityMode::Encrypted { genesis_hash }), Some(gh)) => {
-                    genesis_hash != gh
-                }
-                (Some(WorkspaceSecurityMode::Plaintext), _) => true,
-                _ => false,
-            };
-
-            let scope = target
-                .genesis_hash
-                .as_deref()
-                .and_then(|gh| decode_hex_32(gh, "genesisHash").ok())
-                .map(|gid| self.custody_scope(gid));
-            let current_row = match scope.as_ref() {
-                Some(s) => match self.store.load(s).await {
-                    Ok(row) => row,
-                    Err(err) => {
-                        skip_group(format!("custody_read_error: {err}"));
-                        continue;
-                    }
-                },
-                None => None,
-            };
-            let is_resuming_tombstone = current_row.as_ref().is_some_and(|row| {
-                row.custody_blob.is_empty()
-                    && row.ledger_checkpoint_cbor.is_empty()
-                    && target
-                        .custody_rev
-                        .is_some_and(|exp_rev| row.rev == exp_rev.saturating_add(1))
-            });
-            let custody_mismatch = !is_resuming_tombstone
-                && match (&current_row, target.custody_blob_sha256.as_deref()) {
-                    (Some(row), Some(expected_sha)) => {
-                        sha256_hex(&row.custody_blob) != expected_sha
-                            || target.custody_rev.is_some_and(|r| row.rev != r)
-                    }
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                };
-            if pin_replaced_by_newer || custody_mismatch {
-                skip_group(if custody_mismatch {
-                    "custody_version_mismatch".to_string()
-                } else {
-                    "workspace_replaced".to_string()
-                });
-                continue;
-            }
-
-            let rec_path = workspace_records_path(&scoped_dir, &ws);
-            let ledger_should_delete = match workspace_records_match_genesis_strict(
-                &rec_path,
-                target.genesis_hash.as_deref(),
-            ) {
-                Ok(Some(matches)) => matches,
-                Ok(None) => false,
-                Err(reason) => {
-                    skip_group(reason);
-                    continue;
-                }
-            };
-
-            // Validate every linked creation record's readability and version BEFORE any delete.
-            if !linked_creations.is_empty() {
-                let current_creations = match self.read_creations_map_strict().await {
-                    Ok(map) => map,
-                    Err(reason) => {
-                        skip_group(reason);
-                        continue;
-                    }
-                };
-                let creation_changed = linked_creations.iter().any(|c| {
-                    current_creations
-                        .get(&c.key)
-                        .is_some_and(|curr| !creation_entry_matches_target(curr, c))
-                });
-                if creation_changed {
-                    skip_group("creation_version_mismatch".to_string());
-                    continue;
-                }
-            }
-
-            if let (Some(s), Some(row)) = (scope.as_ref(), current_row.as_ref()) {
-                if !is_resuming_tombstone {
-                    let tombstone = GroupLocalState {
-                        rev: row.rev,
-                        upgrade_required: false,
-                        custody_blob: Vec::new(),
-                        ledger_checkpoint_cbor: Vec::new(),
-                        member_id: None,
-                        safety_flags: Default::default(),
-                    };
-                    match self.store.save_atomic(s, Some(row.rev), &tombstone).await {
-                        Ok(_) => {}
-                        Err(loro_e2ee::StoreError::Conflict { .. }) => {
-                            skip_group("custody_version_mismatch".to_string());
-                            continue;
-                        }
-                        Err(err) => {
-                            return Err(PortError::new(
-                                PortErrorKind::Internal,
-                                format!("conditional custody delete fence failed: {err}"),
-                            ));
-                        }
-                    }
-                }
-                if let Err(err) = self.store.delete(s).await {
-                    return Err(PortError::new(
-                        PortErrorKind::Internal,
-                        format!("delete custody failed: {err}"),
-                    ));
-                }
-            }
-
-            self.desktop_readers.write().remove(&ws);
-            let slot = self.workspaces.write().remove(&ws);
-            if let Some(WorkspaceE2eeSlot::Encrypted(enc)) = slot {
-                drop(enc.runtime.lock().await);
-            }
-
-            if pin_belongs_to_intent {
-                let _removed_pin = self.pins.remove_pin_if_matches_for_explicit_reset(
-                    &intent.server_id,
-                    &ws,
-                    target.genesis_hash.as_deref(),
-                )?;
-            }
-
-            self.desktop_ledger_records.write().remove(&ws);
-            self.desktop_ledger_positions.write().remove(&ws);
-            if ledger_should_delete
-                && let Err(err) = fs::remove_file(&rec_path)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Internal,
-                    format!("remove ledger records failed: {err}"),
-                ));
-            }
-
-            if !linked_creations.is_empty() {
-                let linked_owned: Vec<ResetIntentCreation> =
-                    linked_creations.iter().map(|c| (*c).clone()).collect();
-                self.mutate_creations_map(|map| {
-                    for c in &linked_owned {
-                        if map
-                            .get(&c.key)
-                            .is_some_and(|curr| creation_entry_matches_target(curr, c))
-                        {
-                            map.remove(&c.key);
-                        }
-                    }
-                    Ok(())
-                })
-                .await?;
-            }
-        }
-
-        // Phase 3b (Standalone creation records with no linked workspace):
-        // Take each target's per-(accountId, requestId) lock for atomic check-and-delete.
-        for target in &intent.creations {
-            if handled_creation_keys.contains(&target.key)
-                || !valid_creation_archives.contains(&target.key)
-            {
-                continue;
-            }
-            if skipped_genesis_hashes.contains(&target.genesis_hash_hex)
-                || target
-                    .bound_workspace_id
-                    .as_ref()
-                    .is_some_and(|ws_id| skipped_ws_ids.contains(ws_id))
-            {
-                skipped.push(ResetSkippedTarget {
-                    kind: "creation".to_string(),
-                    id: target.request_id.clone(),
-                    reason: "workspace_kept".to_string(),
-                });
-                continue;
-            }
-            let op_lock = self.desktop_creation_lock(&target.key);
-            let _op_guard = op_lock.lock().await;
-            if let Err(reason) = self.read_creations_map_strict().await {
-                skipped.push(ResetSkippedTarget {
-                    kind: "creation".to_string(),
-                    id: target.request_id.clone(),
-                    reason,
-                });
-                continue;
-            }
-            let target_clone = target.clone();
-            let maybe_skip = self
-                .mutate_creations_map(|map| {
-                    if let Some(curr) = map.get(&target_clone.key) {
-                        if creation_entry_matches_target(curr, &target_clone) {
-                            map.remove(&target_clone.key);
-                            Ok(None)
-                        } else {
-                            Ok(Some(ResetSkippedTarget {
-                                kind: "creation".to_string(),
-                                id: target_clone.request_id.clone(),
-                                reason: "creation_version_mismatch".to_string(),
-                            }))
-                        }
-                    } else {
-                        Ok(None)
-                    }
-                })
-                .await?;
-            if let Some(skip_item) = maybe_skip {
-                skipped.push(skip_item);
-            }
-        }
-
-        // Phase 4 (Receipt last): every target is now either deleted or skipped.
-        let archive = (!valid_ws_archives.is_empty() || !valid_creation_archives.is_empty())
-            .then(|| archive_dir.display().to_string());
-        write_private_json_atomic(
-            &receipt_path,
-            &ResetReceipt {
-                v: 1,
-                reset_id: reset_id.to_string(),
-                account_id: confirmed_account,
-                target_workspace_id: req_target,
-                archive: archive.clone(),
-                skipped: skipped.clone(),
-            },
-        )?;
-        if let Err(err) = fs::remove_file(&intent_path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            lody_telemetry::tracing::debug!(
-                error = %err,
-                intent = %intent_path.display(),
-                "best-effort cleanup of completed reset intent failed"
-            );
-        }
-        Ok(json!({ "archive": archive, "skipped": skipped }))
     }
 }
 

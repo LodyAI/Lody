@@ -6360,6 +6360,7 @@ struct PauseHookDiskKekPort {
     pause_ns: parking_lot::Mutex<Option<String>>,
     paused_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     resume_rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    fail_load_transient: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(unix)]
@@ -6371,6 +6372,7 @@ impl PauseHookDiskKekPort {
             pause_ns: parking_lot::Mutex::new(None),
             paused_tx: parking_lot::Mutex::new(None),
             resume_rx: tokio::sync::Mutex::new(None),
+            fail_load_transient: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -6408,6 +6410,15 @@ impl lody_client::KekCustodyPort for PauseHookDiskKekPort {
             if let Some(rx) = rx {
                 drop(rx.await);
             }
+        }
+        if self
+            .fail_load_transient
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(lody_ports::PortError::retryable(
+                "injected transient KEK error",
+                None,
+            ));
         }
         let _g = self.lock.lock();
         let Ok(raw) = std::fs::read(&self.path) else {
@@ -6923,4 +6934,466 @@ async fn p1_r7_repro_b_unreadable_creations_after_archive_keeps_workspace_and_cr
         panic!("expected json");
     };
     assert_eq!(reprep["genesisHashHex"], json!(gh));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_r8_single_workspace_reset_includes_genesis_linked_prepared_creation_on_sqlite() {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use lody_ports::WorkspaceSecurityMode;
+    use loro_e2ee::{E2eeStore, SqliteE2eeStore};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite =
+        Arc::new(SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("open sqlite"));
+    let kek = Arc::new(PauseHookDiskKekPort::new(dir.path().join("r8_kek.json")));
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let ws = WorkspaceId("ws-r8-pin-before-rec".to_string());
+    let req_id = "req_r8_genesis_link_1";
+
+    let gh = {
+        let (_hub, engine) = build_r7_sqlite_e2ee_engine(
+            dir.path(),
+            "hub-r8-repro-1",
+            "acct-a",
+            Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+            Arc::clone(&kek),
+        );
+
+        // 1. Prepare R -> G (Prepared, bound_workspace_id: None).
+        let ClientReply::Json { data: prep, .. } = engine
+            .execute_e2ee_command(
+                &acct_ws,
+                "desktop_prepare_creation",
+                json!({
+                    "accountId": "acct-a",
+                    "requestId": req_id,
+                    "name": "Genesis Linked Vault",
+                    "slug": "genesis-linked-vault",
+                }),
+            )
+            .await
+            .expect("prepare")
+        else {
+            panic!("expected json");
+        };
+        let gh = prep["genesisHashHex"].as_str().unwrap().to_string();
+
+        // 2. Pin W to G before record_created runs.
+        engine
+            .seed_pin(
+                ws.clone(),
+                WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: gh.clone(),
+                },
+            )
+            .expect("pin W to G");
+
+        // 3. Single-workspace reset of W.
+        let ClientReply::Json { data: res, .. } = engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws.0,
+                    "resetId": "aaaa8888-2222-4333-8444-555555555501",
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("single-workspace reset of W")
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(res["skipped"], json!([]));
+        gh
+    };
+
+    // 4. Restart and verify custody, pin AND the genesis-linked creation record were ALL deleted
+    // (re-prepare yields a fresh genesis cleanly, NOT e2ee_incomplete-local!).
+    let (_hub2, engine2) = build_r7_sqlite_e2ee_engine(
+        dir.path(),
+        "hub-r8-repro-2",
+        "acct-a",
+        Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+        Arc::clone(&kek),
+    );
+    assert!(
+        engine2
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": "acct-a" }),
+            )
+            .await
+            .is_err(),
+        "reset workspace must not be openable"
+    );
+    let ClientReply::Json { data: reprep, .. } = engine2
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": req_id,
+                "name": "Genesis Linked Vault",
+                "slug": "genesis-linked-vault",
+            }),
+        )
+        .await
+        .expect("re-prepare after single-workspace reset MUST NOT return e2ee_incomplete-local")
+    else {
+        panic!("expected json");
+    };
+    assert_ne!(
+        reprep["genesisHashHex"],
+        json!(gh),
+        "old genesis-linked creation record must have been deleted with workspace W"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_r8_single_workspace_reset_retry_after_rebinding_kek_failure_keeps_group_on_sqlite() {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use lody_ports::WorkspaceSecurityMode;
+    use loro_e2ee::{E2eeStore, SqliteE2eeStore};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite =
+        Arc::new(SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("open sqlite"));
+    let kek = Arc::new(PauseHookDiskKekPort::new(
+        dir.path().join("r8_var_kek.json"),
+    ));
+    let (_hub, engine) = build_r7_sqlite_e2ee_engine(
+        dir.path(),
+        "hub-r8-rebinding",
+        "acct-a",
+        Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+        Arc::clone(&kek),
+    );
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let acct_hash = hex::encode(Sha256::digest(b"acct-a"));
+    let ws = WorkspaceId("ws-r8-rebinding".to_string());
+    let req_id = "req_r8_rebinding_001";
+
+    // 1. Prepare R -> G (Prepared) and pin W to G.
+    let ClientReply::Json { data: prep, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": req_id,
+                "name": "Rebinding Vault",
+                "slug": "rebinding-vault",
+            }),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("expected json");
+    };
+    let gh = prep["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .seed_pin(
+            ws.clone(),
+            WorkspaceSecurityMode::Encrypted {
+                genesis_hash: gh.clone(),
+            },
+        )
+        .expect("pin W to G");
+
+    // 2. Write single-workspace reset intent (interrupt before archives).
+    let reset_id = "bbbb8888-2222-4333-8444-555555555501";
+    let archives_acct_dir = dir.path().join("e2ee_reset_archives").join(&acct_hash);
+    std::fs::create_dir_all(&archives_acct_dir).expect("mkdir archives acct dir");
+    std::fs::set_permissions(&archives_acct_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod archives read-only");
+    let first_err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws.0,
+                "resetId": reset_id,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await;
+    std::fs::set_permissions(&archives_acct_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restore archives perms");
+    assert!(first_err.is_err(), "intent written; archive interrupted");
+
+    // 3. `record_created` enters `Rebinding` (binding R to W) and fails on a transient KEK error.
+    kek.fail_load_transient
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let rec_err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws.0,
+                "genesisHash": gh,
+                "requestId": req_id,
+            }),
+        )
+        .await;
+    kek.fail_load_transient
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        rec_err.is_err(),
+        "record_created must fail on transient KEK error while in Rebinding"
+    );
+
+    // 4. Retry the single-workspace reset with the same resetId: MUST skip the entire group (NOT
+    // delete custody while leaving R stranded in Rebinding!).
+    let ClientReply::Json {
+        data: retry_res, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws.0,
+                "resetId": reset_id,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await
+        .expect("retry reset completes with group skipped")
+    else {
+        panic!("expected json");
+    };
+    let skipped = retry_res["skipped"].as_array().expect("skipped array");
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["kind"] == "workspace" && s["id"] == ws.0),
+        "workspace W must be skipped when linked creation progressed to Rebinding: {skipped:?}"
+    );
+
+    // 5. After KEK recovers, retrying record_created and opening W MUST succeed cleanly!
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws.0,
+                "genesisHash": gh,
+                "requestId": req_id,
+            }),
+        )
+        .await
+        .expect("record_created retry MUST succeed (custody not deleted while R progressed)");
+    let ClientReply::Json { data: open_res, .. } = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("open W must succeed")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(open_res["hasCurrentKey"], json!(true));
+    assert_eq!(open_res["genesisHash"], json!(gh));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_r8_genesis_conflict_between_two_workspaces_keeps_both_intact_on_sqlite() {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use lody_ports::WorkspaceSecurityMode;
+    use loro_e2ee::{E2eeStore, SqliteE2eeStore};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite =
+        Arc::new(SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("open sqlite"));
+    let kek = Arc::new(PauseHookDiskKekPort::new(
+        dir.path().join("r8_conf_kek.json"),
+    ));
+    let (_hub, engine) = build_r7_sqlite_e2ee_engine(
+        dir.path(),
+        "hub-r8-conflict",
+        "acct-a",
+        Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+        Arc::clone(&kek),
+    );
+    let acct_ws = WorkspaceId("__account__".to_string());
+
+    // Seed W1 with genesis G, and non-conflicting sibling W3 with its own genesis G3.
+    let ClientReply::Json { data: prep1, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r8_conflict_w1_1",
+                "name": "Conflict W1",
+                "slug": "conflict-w1",
+            }),
+        )
+        .await
+        .expect("prepare W1")
+    else {
+        panic!("expected json");
+    };
+    let gh1 = prep1["genesisHashHex"].as_str().unwrap().to_string();
+    let ws1 = WorkspaceId("ws-r8-conflict-1".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws1.0,
+                "genesisHash": gh1,
+                "requestId": "req_r8_conflict_w1_1",
+            }),
+        )
+        .await
+        .expect("record W1");
+
+    // Explicitly pin a second workspace W2 to the EXACT SAME genesis G!
+    let ws2 = WorkspaceId("ws-r8-conflict-2".to_string());
+    engine
+        .seed_pin(
+            ws2.clone(),
+            WorkspaceSecurityMode::Encrypted {
+                genesis_hash: gh1.clone(),
+            },
+        )
+        .expect("pin W2 to same genesis G");
+
+    // Also create an unrelated non-conflicting workspace W3.
+    let ClientReply::Json { data: prep3, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r8_conflict_w3_3",
+                "name": "Healthy W3",
+                "slug": "healthy-w3",
+            }),
+        )
+        .await
+        .expect("prepare W3")
+    else {
+        panic!("expected json");
+    };
+    let gh3 = prep3["genesisHashHex"].as_str().unwrap().to_string();
+    let ws3 = WorkspaceId("ws-r8-healthy-3".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws3,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws3.0,
+                "genesisHash": gh3,
+                "requestId": "req_r8_conflict_w3_3",
+            }),
+        )
+        .await
+        .expect("record W3");
+
+    // 1. Single-workspace reset of W1 MUST detect genesis_conflict and preserve custody for W1 & W2!
+    let ClientReply::Json {
+        data: single_res, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws1.0,
+                "resetId": "cccc8888-2222-4333-8444-555555555501",
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await
+        .expect("single-workspace reset completes with genesis_conflict skip")
+    else {
+        panic!("expected json");
+    };
+    let single_skipped = single_res["skipped"].as_array().expect("skipped array");
+    assert!(
+        single_skipped.iter().any(|s| {
+            s["kind"] == "workspace" && s["id"] == ws1.0 && s["reason"] == "genesis_conflict"
+        }),
+        "single-workspace reset must skip W1 with reason genesis_conflict: {single_skipped:?}"
+    );
+    let ClientReply::Json { data: open1, .. } = engine
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("W1 must remain openable after genesis_conflict")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(open1["hasCurrentKey"], json!(true));
+    assert_eq!(open1["genesisHash"], json!(gh1));
+
+    // 2. Full-account reset MUST skip BOTH W1 and W2 with `genesis_conflict` while deleting W3!
+    let ClientReply::Json { data: full_res, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_reset_identity",
+            json!({
+                "resetId": "cccc8888-2222-4333-8444-555555555502",
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await
+        .expect("full-account reset skips conflicting pair and resets healthy W3")
+    else {
+        panic!("expected json");
+    };
+    let full_skipped = full_res["skipped"].as_array().expect("skipped array");
+    for ws_id in [&ws1.0, &ws2.0] {
+        assert!(
+            full_skipped.iter().any(|s| {
+                s["kind"] == "workspace" && s["id"] == *ws_id && s["reason"] == "genesis_conflict"
+            }),
+            "full reset must skip {ws_id} with reason genesis_conflict: {full_skipped:?}"
+        );
+    }
+    let ClientReply::Json {
+        data: open1_after, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("W1 must stay openable after full-account reset")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(open1_after["hasCurrentKey"], json!(true));
+    assert!(
+        engine
+            .execute_e2ee_command(
+                &ws3,
+                "desktop_open",
+                json!({ "expectedAccountId": "acct-a" }),
+            )
+            .await
+            .is_err(),
+        "non-conflicting sibling W3 must still be deleted"
+    );
 }

@@ -233,14 +233,13 @@ impl WorkspaceModePins {
         self.pins.read().is_empty()
     }
 
-    /// Strict read of a workspace's pin distinguishing confirmed absence (`NotFound`)
-    /// from any I/O, parse, or isolation error. Used during reset archive/delete so an
-    /// unreadable or corrupt pin file is never treated as empty.
-    pub(super) fn read_pin_strict(
+    /// Strict read of all persisted pins distinguishing confirmed absence (`NotFound`)
+    /// from any I/O, parse, or per-workspace isolation error.
+    pub(super) fn read_all_pins_strict(
         &self,
         expected_server_id: &str,
         workspace_id: &WorkspaceId,
-    ) -> Result<Option<WorkspaceSecurityMode>, String> {
+    ) -> Result<BTreeMap<WorkspaceId, WorkspaceSecurityMode>, String> {
         {
             let iso = self.isolation.read();
             if iso.whole_file_error.is_some() {
@@ -261,17 +260,28 @@ impl WorkspaceModePins {
                     if disk_iso.corrupt_entries.contains_key(workspace_id) {
                         return Err("pin_entry_corrupt".to_string());
                     }
-                    return Ok(disk_pins.get(workspace_id).cloned());
+                    return Ok(disk_pins);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(None);
+                    return Ok(BTreeMap::new());
                 }
                 Err(err) => {
                     return Err(format!("pin_read_error: {err}"));
                 }
             }
         }
-        Ok(self.pins.read().get(workspace_id).cloned())
+        Ok(self.pins.read().clone())
+    }
+
+    /// Strict read of a single workspace's pin distinguishing confirmed absence (`NotFound`)
+    /// from any I/O, parse, or isolation error.
+    pub(super) fn read_pin_strict(
+        &self,
+        expected_server_id: &str,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<WorkspaceSecurityMode>, String> {
+        self.read_all_pins_strict(expected_server_id, workspace_id)
+            .map(|pins| pins.get(workspace_id).cloned())
     }
 
     /// Atomically removes a single workspace's pin under the pin write lock ONLY if both the
