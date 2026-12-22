@@ -3671,6 +3671,8 @@
   "sessions.retryUpload": "Повторить загрузку",
   "sessions.route.loadingDescription": "Подготовка истории диалога.",
   "sessions.route.loadingTitle": "Загрузка сессии",
+  "sessions.route.reconnectingDescription": "Ожидание подключения к рабочему пространству перед загрузкой этой сессии.",
+  "sessions.route.reconnectingTitle": "Переподключение…",
   "sessions.scrollToLatest": "Прокрутить к последнему сообщению",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",

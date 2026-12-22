@@ -331,6 +331,7 @@ import {
   type SessionFileOpenPathKind,
 } from '@/lib/session-file-open-target';
 import { isSessionMarkdownPath } from '@/lib/session-file-language';
+import { CollapsedSidebarShellFrame } from './collapsed-sidebar-shell-frame';
 import { SessionNotFound } from './session-not-found';
 import { SessionSyncingIndicator } from './session-syncing-indicator';
 import { SessionMobileDiffDrawer, type MobileDiffView } from './session-mobile-diff-drawer';
@@ -7254,15 +7255,6 @@ const SessionDetail = ({
   }, [mobileSurfaceResolved, sessionId, onMobilePresented]);
   const detachedPanelBridgeRef = useRef<DetachedPanelWindowBridge | null>(null);
 
-  if (sessionPresenceState === 'loading') {
-    return (
-      <LoadingPlaceholder
-        title={t('sessions.route.loadingTitle', 'Loading session')}
-        description={t('sessions.route.loadingDescription', 'Preparing conversation history.')}
-      />
-    );
-  }
-
   if (sessionPresenceState === 'not-found') {
     return (
       <div {...stylex.props(detailStyles.rootFill)} data-window-session-ready={sessionId}>
@@ -7271,12 +7263,27 @@ const SessionDetail = ({
     );
   }
 
-  if (!activeSession) {
+  if (sessionPresenceState === 'loading' || !activeSession) {
+    const isReconnecting = controlConnectionState === 'reconnecting';
     return (
-      <LoadingPlaceholder
-        title={t('sessions.route.loadingTitle', 'Loading session')}
-        description={t('sessions.route.loadingDescription', 'Preparing conversation history.')}
-      />
+      <CollapsedSidebarShellFrame>
+        <LoadingPlaceholder
+          variant="content"
+          title={
+            isReconnecting
+              ? t('sessions.route.reconnectingTitle', 'Reconnecting…')
+              : t('sessions.route.loadingTitle', 'Loading session')
+          }
+          description={
+            isReconnecting
+              ? t(
+                  'sessions.route.reconnectingDescription',
+                  'Waiting for the workspace connection before loading this session.'
+                )
+              : t('sessions.route.loadingDescription', 'Preparing conversation history.')
+          }
+        />
+      </CollapsedSidebarShellFrame>
     );
   }
 

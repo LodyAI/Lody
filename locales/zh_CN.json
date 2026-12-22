@@ -3839,6 +3839,8 @@
   "sessions.retryUpload": "重试上传",
   "sessions.route.loadingDescription": "正在准备对话历史。",
   "sessions.route.loadingTitle": "正在加载会话",
+  "sessions.route.reconnectingDescription": "正在等待工作区连接恢复，随后将加载此会话。",
+  "sessions.route.reconnectingTitle": "正在重新连接…",
   "sessions.scrollToLatest": "回到底部",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
