@@ -41,7 +41,7 @@ export function RustEngineSettingRow() {
 
   if (!view?.settingAvailable) return null;
   const locked = view.nextSource === 'environment';
-  const label = t('settings.rustEngine.label', 'Lody Rust Engine (experimental)');
+  const label = t('settings.rustEngine.label', 'Use Rust engine (experimental)');
   const status = locked
     ? t(
         'settings.rustEngine.environment',
