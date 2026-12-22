@@ -1670,6 +1670,107 @@ void test('Round 2 #2: when safeStorage is unavailable, three restarts within on
   )
 })
 
+void test('offline launch reuses an existing sealed CLI key via getVerifiedSessionAccountId and mints nothing when absent', async (t) => {
+  const base = await profile(t)
+  const emptyDir = await mkdtemp(join(tmpdir(), 'lody-offline-empty-'))
+  t.after(() => rm(emptyDir, { recursive: true, force: true }))
+  const calls = []
+
+  const fakeFetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? 'GET' })
+    if (String(url).endsWith('/api/cli/api-key/create')) {
+      return new Response(
+        JSON.stringify({ apiKey: 'lody_cli_sealed_offline', apiKeyId: 'kid-offline-1' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    return new Response(JSON.stringify({ success: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    })
+  }
+
+  // 1. Online sign-in seals user-a's CLI key on disk.
+  const onlineHandler = createHostRequestHandlers({
+    ...base,
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    authService: {
+      getCachedSessionIdentity: () => ({ userId: 'user-a', generation: 1 }),
+      getVerifiedSessionAccountId: () => 'user-a',
+      getBootstrapSession: async () => ({ token: 'cookie-a', userId: 'user-a' })
+    }
+  })['host/auth-token']
+
+  assert.deepEqual(
+    await onlineHandler({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example',
+      credentialKind: 'cli_api_key'
+    }),
+    { token: 'lody_cli_sealed_offline', userId: 'user-a' }
+  )
+  assert.equal(calls.length, 1)
+
+  // 2. Offline cold launch (getBootstrapSession returns userId: null, persisted cookie confirms user-a):
+  //    reuses the existing sealed key without calling the network.
+  const offlineAuth = {
+    getCachedSessionIdentity: () => ({ userId: null, generation: 1 }),
+    getVerifiedSessionAccountId: () => 'user-a',
+    getBootstrapSession: async () => ({ token: 'cookie-a', userId: null })
+  }
+  const offlineWithKey = createHostRequestHandlers({
+    ...base,
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    authService: offlineAuth
+  })['host/auth-token']
+
+  assert.deepEqual(
+    await offlineWithKey({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example',
+      credentialKind: 'cli_api_key'
+    }),
+    { token: 'lody_cli_sealed_offline', userId: 'user-a' }
+  )
+  assert.deepEqual(
+    await offlineWithKey({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example',
+      credentialKind: 'cli_api_key',
+      forceRefresh: true
+    }),
+    {}
+  )
+
+  // 3. Offline cold launch with no sealed key returns {} and mints nothing.
+  const offlineNoKey = createHostRequestHandlers({
+    ...base,
+    dataDir: emptyDir,
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    authService: offlineAuth
+  })['host/auth-token']
+
+  assert.deepEqual(
+    await offlineNoKey({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://auth.lody.example',
+      credentialKind: 'cli_api_key'
+    }),
+    {}
+  )
+  assert.equal(
+    calls.length,
+    1,
+    `offline launch must not mint or revoke, got ${JSON.stringify(calls)}`
+  )
+})
+
 void test('refreshAgentSubsystemStatus reads live cloudSyncActive and stopped state on demand without polling', async () => {
   const { runtime } = await loadRuntimeModules()
   let liveStatus = {

@@ -223,7 +223,11 @@ impl LoroE2eeRuntimeEngine {
                 let mut custody_rev: Option<u64> = None;
                 if let Some(gh) = gh_opt
                     && let Ok(gid) = decode_hex_32(gh, "genesisHash")
-                    && let Ok(Some(stored)) = self.store.load(&self.custody_scope(gid)).await
+                    && let Some(stored) = self
+                        .store
+                        .load(&self.custody_scope(gid))
+                        .await
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
                 {
                     custody_rev = Some(stored.rev);
                     if !stored.custody_blob.is_empty() {
@@ -281,19 +285,28 @@ impl LoroE2eeRuntimeEngine {
                 && let Ok(gid) = decode_hex_32(gh, "genesisHash")
             {
                 let scope = self.custody_scope(gid);
-                drop(self.store.delete(&scope).await);
+                self.store
+                    .delete(&scope)
+                    .await
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
             drop(self.wiper.drop_namespace(&ws.0).await);
-            drop(
-                self.pins
-                    .remove_pin_for_reset(self.control_backend.profile().server_id.as_str(), ws),
-            );
+            self.pins
+                .remove_pin_for_reset(self.control_backend.profile().server_id.as_str(), ws)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             self.desktop_ledger_records.write().remove(ws);
             self.desktop_ledger_positions.write().remove(ws);
             if let Some(ref dir) = scoped_dir {
                 let rec_path = workspace_records_path(dir, ws);
-                if rec_path.exists() {
-                    drop(fs::remove_file(&rec_path));
+                match fs::remove_file(&rec_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            format!("remove ledger records: {e}"),
+                        ));
+                    }
                 }
             }
         }
@@ -303,7 +316,10 @@ impl LoroE2eeRuntimeEngine {
                 if let Some(entry) = all_creations.get(key)
                     && let Ok(gid) = decode_hex_32(&entry.genesis_hash_hex, "genesisHash")
                 {
-                    drop(self.store.delete(&self.custody_scope(gid)).await);
+                    self.store
+                        .delete(&self.custody_scope(gid))
+                        .await
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
             }
             self.mutate_creations_map(|map| {

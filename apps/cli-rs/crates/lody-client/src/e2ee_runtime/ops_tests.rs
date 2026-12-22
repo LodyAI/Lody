@@ -2541,3 +2541,136 @@ async fn p1_1_r2_concurrent_prepare_same_request_returns_identical_genesis() {
     wire_srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn reset_returns_error_and_deletes_nothing_when_archive_custody_load_fails() {
+    use crate::ClientReply;
+    use loro_e2ee::{CustodyScope, E2eeStore, GroupLocalState, StoreError};
+
+    struct FailNthLoadStore {
+        inner: MemE2eeStore,
+        fail_on_load: AtomicUsize,
+        loads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl E2eeStore for FailNthLoadStore {
+        async fn load(&self, scope: &CustodyScope) -> Result<Option<GroupLocalState>, StoreError> {
+            let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
+            let target = self.fail_on_load.load(Ordering::SeqCst);
+            if target != 0 && n == target {
+                return Err(StoreError::Storage("simulated custody load failure".into()));
+            }
+            self.inner.load(scope).await
+        }
+        async fn save_atomic(
+            &self,
+            scope: &CustodyScope,
+            expected_rev: Option<u64>,
+            state: &GroupLocalState,
+        ) -> Result<u64, StoreError> {
+            self.inner.save_atomic(scope, expected_rev, state).await
+        }
+        async fn delete(&self, scope: &CustodyScope) -> Result<(), StoreError> {
+            self.inner.delete(scope).await
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "lody-desktop-e2ee-reset-load-err-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (wire, wire_srv) = spawn_dummy_wire();
+    let backend = Arc::new(OfferTestBackend(test_profile()));
+    let kek = Arc::new(TestKekPort::default());
+    let bridge = Arc::new(OfferTestBridge {
+        kek: Arc::clone(&kek),
+    });
+    let store = Arc::new(FailNthLoadStore {
+        inner: MemE2eeStore::new(),
+        fail_on_load: AtomicUsize::new(0),
+        loads: AtomicUsize::new(0),
+    });
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let server_id = test_profile().server_id.as_str().to_string();
+    let engine = LoroE2eeRuntimeEngine::new(
+        wire,
+        backend,
+        bridge,
+        Arc::clone(&store) as Arc<dyn E2eeStore>,
+        clock,
+    )
+    .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>);
+    engine
+        .pins
+        .load_and_bind(&dir, &server_id)
+        .expect("bind pins");
+
+    let ws = WorkspaceId("ws-load-fail".to_string());
+    let account_ws = WorkspaceId("__account__".to_string());
+    let ClientReply::Json { data: prep, .. } = engine
+        .execute_e2ee_command(
+            &account_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "user-race-owner",
+                "requestId": "req_reset_load_fail_0001",
+                "name": "Vault",
+                "slug": "vault",
+            }),
+        )
+        .await
+        .expect("prepare")
+    else {
+        panic!("json");
+    };
+    let genesis_hash = prep["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws.0,
+                "genesisHash": genesis_hash,
+                "requestId": "req_reset_load_fail_0001",
+            }),
+        )
+        .await
+        .expect("record");
+
+    // Fail the 2nd load during reset (1st is scope ownership check, 2nd is archive read).
+    store.loads.store(0, Ordering::SeqCst);
+    store.fail_on_load.store(2, Ordering::SeqCst);
+    let err = engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws.0,
+                "resetId": "11111111-2222-4333-8444-555555555555",
+                "confirm": true,
+                "expectedAccountId": "user-race-owner",
+            }),
+        )
+        .await
+        .expect_err("archive custody load failure must return an error");
+    assert_eq!(err.kind, PortErrorKind::Internal);
+
+    // Clear fault: custody, pin, and open must still be intact.
+    store.fail_on_load.store(0, Ordering::SeqCst);
+    let ClientReply::Json { data: opened, .. } = engine
+        .execute_e2ee_command(&ws, "desktop_open", json!({}))
+        .await
+        .expect("workspace must remain openable when reset failed before delete")
+    else {
+        panic!("json");
+    };
+    assert_eq!(opened["hasCurrentKey"], true);
+    assert_eq!(opened["memberRole"], "owner");
+
+    wire_srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

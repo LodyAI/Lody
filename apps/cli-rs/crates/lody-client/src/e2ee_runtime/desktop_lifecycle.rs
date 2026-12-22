@@ -826,7 +826,8 @@ impl LoroE2eeRuntimeEngine {
             }));
         }
 
-        let temp_ws = WorkspaceId(format!("create-{request_id}"));
+        let temp_nonce = hex::encode(random_bytes::<8>()?);
+        let temp_ws = WorkspaceId(format!("create-{request_id}-{temp_nonce}"));
         let setup_cloud = Arc::new(SimControlCloud::default());
         let setup_cfg = E2eeRuntimeConfig::new(
             self.control_backend.profile().server_id.as_str(),

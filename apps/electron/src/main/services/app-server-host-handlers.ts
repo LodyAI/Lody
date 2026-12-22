@@ -559,11 +559,14 @@ export function createHostRequestHandlers(
         return verifiedUserId ? { token, userId: verifiedUserId } : { token }
       }
 
-      // Never mint or seal a CLI API key when the token's owner could not be verified.
-      if (!verifiedUserId) return {}
+      // Offline launch: allow reusing an existing in-memory or sealed CLI key for the
+      // confirmed persisted account, but never mint, force-refresh, or revoke offline.
+      const allowOnlineMutation = Boolean(verifiedUserId)
+      const userId = verifiedUserId ?? source.getVerifiedSessionAccountId?.() ?? null
+      if (!userId || (before.userId && before.userId !== userId)) return {}
+      if (p.forceRefresh && !allowOnlineMutation) return {}
 
       const authSiteOrigin = expectedAuthSiteOrigin!
-      const userId = verifiedUserId
       const slotKey = `${expectedServerId}\0${authSiteOrigin}\0${userId}`
       // If sealing was unavailable or failed earlier in this run, keep reusing the single
       // in-memory key for this run and never mint a second permanent key.
@@ -600,6 +603,8 @@ export function createHostRequestHandlers(
             return { token: cached.apiKey, userId }
           }
         }
+
+        if (!allowOnlineMutation) return {}
 
         const fetchImpl = await resolveDefaultFetch(options)
         if (p.forceRefresh && canSeal && cached?.apiKeyId) {
