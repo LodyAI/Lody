@@ -359,6 +359,25 @@ fn load_and_validate_reset_intent(
     Ok(loaded)
 }
 
+fn load_and_validate_unfinished_intent(
+    intent_path: &Path,
+    expected_reset_id: &str,
+    confirmed_account: &str,
+) -> PortResult<ResetIntent> {
+    let raw = fs::read(intent_path).map_err(|err| {
+        PortError::retryable(format!("e2ee_reset_intent_unreadable: {err}"), None)
+    })?;
+    let loaded: ResetIntent = serde_json::from_slice(&raw)
+        .map_err(|err| PortError::retryable(format!("e2ee_reset_intent_corrupt: {err}"), None))?;
+    if loaded.reset_id != expected_reset_id
+        || loaded.server_id.is_empty()
+        || loaded.account_id != confirmed_account
+    {
+        return Err(PortError::retryable("e2ee_reset_intent_corrupt", None));
+    }
+    Ok(loaded)
+}
+
 fn validate_creation_archive(path: &Path, target: &ResetIntentCreation) -> bool {
     let Ok(raw) = fs::read(path) else {
         return false;
@@ -514,14 +533,17 @@ impl LoroE2eeRuntimeEngine {
             return Ok(json!({ "archive": receipt.archive, "skipped": receipt.skipped }));
         }
 
+        // Before Phase 1 of this request, finish every unfinished intent for the confirmed account
+        // (oldest first) so an interrupted reset is always completed even after a restart picks a
+        // new `resetId`. Intents belonging to other accounts are never touched.
+        let prior_skipped = self
+            .drain_unfinished_intents(&scoped_dir, &acct_hash, &confirmed_account, reset_id)
+            .await?;
+
         let intent_path = scoped_dir
             .join(DESKTOP_RESET_INTENTS_DIR)
             .join(&acct_hash)
             .join(format!("{reset_id}.json"));
-        let archive_dir = scoped_dir
-            .join(DESKTOP_RESET_ARCHIVES_DIR)
-            .join(&acct_hash)
-            .join(reset_id);
         let server_id = self
             .control_backend
             .profile()
@@ -688,11 +710,120 @@ impl LoroE2eeRuntimeEngine {
             }
         };
 
+        let (archive, skipped) = self
+            .execute_reset_intent(
+                &scoped_dir,
+                &acct_hash,
+                &intent,
+                &intent_path,
+                &prior_skipped,
+            )
+            .await?;
+        Ok(json!({ "archive": archive, "skipped": skipped }))
+    }
+
+    /// Finishes every unfinished intent for `confirmed_account` (those without a receipt), oldest
+    /// first, running Phase 2-4 identically to a same-ID retry. Returns the merged `skipped`
+    /// entries, or fails closed with a retryable error before the caller writes any new intent.
+    async fn drain_unfinished_intents(
+        &self,
+        scoped_dir: &Path,
+        acct_hash: &str,
+        confirmed_account: &str,
+        current_reset_id: &str,
+    ) -> PortResult<Vec<ResetSkippedTarget>> {
+        let intents_dir = scoped_dir.join(DESKTOP_RESET_INTENTS_DIR).join(acct_hash);
+        let entries = match fs::read_dir(&intents_dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(PortError::retryable(
+                    format!("e2ee_reset_intent_list_failed: {err}"),
+                    None,
+                ));
+            }
+        };
+
+        let receipts_dir = scoped_dir.join(DESKTOP_RESET_RECEIPTS_DIR).join(acct_hash);
+        let mut pending: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = Vec::new();
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                PortError::retryable(format!("e2ee_reset_intent_list_failed: {err}"), None)
+            })?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let Some(old_reset_id) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if old_reset_id == current_reset_id {
+                continue;
+            }
+            let old_receipt_path = receipts_dir.join(format!("{old_reset_id}.json"));
+            let has_receipt = old_receipt_path.try_exists().map_err(|err| {
+                PortError::retryable(format!("e2ee_reset_receipt_check_failed: {err}"), None)
+            })?;
+            if has_receipt {
+                continue;
+            }
+            let mtime = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .map_err(|err| {
+                    PortError::retryable(format!("e2ee_reset_intent_unreadable: {err}"), None)
+                })?;
+            pending.push((mtime, old_reset_id.to_string(), path));
+        }
+
+        pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut merged_skipped = Vec::new();
+        for (_, old_reset_id, old_intent_path) in pending {
+            let old_intent = load_and_validate_unfinished_intent(
+                &old_intent_path,
+                &old_reset_id,
+                confirmed_account,
+            )?;
+            let (_, old_skipped) = self
+                .execute_reset_intent(scoped_dir, acct_hash, &old_intent, &old_intent_path, &[])
+                .await
+                .map_err(|err| {
+                    if err.disposition().is_retryable() {
+                        err
+                    } else {
+                        PortError::retryable(err.message, None)
+                    }
+                })?;
+            merged_skipped.extend(old_skipped);
+        }
+        Ok(merged_skipped)
+    }
+
+    async fn execute_reset_intent(
+        &self,
+        scoped_dir: &Path,
+        acct_hash: &str,
+        intent: &ResetIntent,
+        intent_path: &Path,
+        prior_skipped: &[ResetSkippedTarget],
+    ) -> PortResult<(Option<String>, Vec<ResetSkippedTarget>)> {
+        let archive_dir = scoped_dir
+            .join(DESKTOP_RESET_ARCHIVES_DIR)
+            .join(acct_hash)
+            .join(&intent.reset_id);
+        let receipt_path = scoped_dir
+            .join(DESKTOP_RESET_RECEIPTS_DIR)
+            .join(acct_hash)
+            .join(format!("{}.json", intent.reset_id));
+
         // Phase 2 (Archive per target from the intent):
         // Keep valid existing archive files, write missing/invalid ones from matching active state
         // (moving invalid files aside without deleting them), and skip any target whose archive is
         // missing/invalid and whose artifacts either fail to read or no longer match the intent.
-        let mut skipped: Vec<ResetSkippedTarget> = Vec::new();
+        let mut skipped: Vec<ResetSkippedTarget> = prior_skipped.to_vec();
         let mut valid_ws_archives: BTreeSet<String> = BTreeSet::new();
         let mut valid_creation_archives: BTreeSet<String> = BTreeSet::new();
         let mut skipped_ws_ids: BTreeSet<String> = BTreeSet::new();
@@ -759,7 +890,7 @@ impl LoroE2eeRuntimeEngine {
             };
 
             if pin_matches && custody_matches {
-                let (records, position) = match read_workspace_records_strict(&scoped_dir, &ws) {
+                let (records, position) = match read_workspace_records_strict(scoped_dir, &ws) {
                     Ok(Some(parsed)) => (parsed.records, parsed.position),
                     Ok(None) => (BTreeMap::new(), None),
                     Err(reason) => {
@@ -1042,7 +1173,7 @@ impl LoroE2eeRuntimeEngine {
                 continue;
             }
 
-            let rec_path = workspace_records_path(&scoped_dir, &ws);
+            let rec_path = workspace_records_path(scoped_dir, &ws);
             let ledger_should_delete = match workspace_records_match_genesis_strict(
                 &rec_path,
                 target.genesis_hash.as_deref(),
@@ -1236,14 +1367,14 @@ impl LoroE2eeRuntimeEngine {
             &receipt_path,
             &ResetReceipt {
                 v: 1,
-                reset_id: reset_id.to_string(),
-                account_id: confirmed_account,
-                target_workspace_id: req_target,
+                reset_id: intent.reset_id.clone(),
+                account_id: intent.account_id.clone(),
+                target_workspace_id: intent.target_workspace_id.clone(),
                 archive: archive.clone(),
                 skipped: skipped.clone(),
             },
         )?;
-        if let Err(err) = fs::remove_file(&intent_path)
+        if let Err(err) = fs::remove_file(intent_path)
             && err.kind() != std::io::ErrorKind::NotFound
         {
             lody_telemetry::tracing::debug!(
@@ -1252,6 +1383,6 @@ impl LoroE2eeRuntimeEngine {
                 "best-effort cleanup of completed reset intent failed"
             );
         }
-        Ok(json!({ "archive": archive, "skipped": skipped }))
+        Ok((archive, skipped))
     }
 }
