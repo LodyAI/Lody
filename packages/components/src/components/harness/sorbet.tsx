@@ -19,6 +19,7 @@ import {
   SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
@@ -106,6 +107,7 @@ export interface SorbetHostSettingsState {
   feedbackSupported: boolean;
   clearSupported: boolean;
   localeSupported: boolean;
+  toolsSupported: boolean;
   saving: boolean;
   update: (patch: SorbetHostSettingsUpdate) => Promise<void>;
   retry: () => void;
@@ -164,6 +166,7 @@ const defaultHostSettingsState: SorbetHostSettingsState = {
   feedbackSupported: false,
   clearSupported: false,
   localeSupported: false,
+  toolsSupported: false,
   saving: false,
   update: noopUpdateHostSettings,
   retry: () => {},
@@ -368,6 +371,18 @@ export function supportsSorbetHostSettingsLocale(
     machine,
     localMachineId,
     SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the machine's Host settings carry the `tools` execution policy (protocol v5+). */
+export function supportsSorbetToolPolicy(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return supportsSorbetHostSettings(
+    machine,
+    localMachineId,
+    SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION
   );
 }
 
@@ -584,6 +599,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   const hostLocaleCapable = Boolean(
     machine && supportsSorbetHostSettingsLocale(machine, localMachineId)
   );
+  const hostToolsCapable = Boolean(machine && supportsSorbetToolPolicy(machine, localMachineId));
 
   const hostSettings = useSorbetHostSettingsQuery({
     runtime,
@@ -594,6 +610,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     hostFeedbackCapable,
     hostClearCapable,
     hostLocaleCapable,
+    hostToolsCapable,
   });
 
   const sorbetState = useMemo<SorbetState>(() => {

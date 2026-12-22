@@ -22,7 +22,7 @@
     "build:debug": "node scripts/build.mjs --debug",
     "test": "vitest run",
     "test:rust": "cargo test --locked -p lody-iroh -p lody-iroh-uniffi",
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsrs --noEmit --fast",
     "build:ios": "node scripts/build-mobile.mjs ios",
     "build:android": "node scripts/build-mobile.mjs android"
   },

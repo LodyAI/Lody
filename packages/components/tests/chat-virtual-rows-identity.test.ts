@@ -1,6 +1,19 @@
-import { describe, expect, it } from 'vitest';
+import { buildAssistantTurnRenderLayout } from '../src/components/ai-gui/assistant-turn-render-blocks';
+import { LoroDoc, LoroText, type LoroList, LoroMap } from 'loro-crdt';
+import { createLoroSessionData } from '@lody/shared/session-data';
+import { createHistoryWriter } from '@lody/shared/history-writer';
+import { summarizeTurn } from '../src/lib/conversation-view/turn-summary';
+import { fenceOrdinal } from '../src/plugins/transcript-surfaces';
+import { describe, expect, it, vi } from 'vitest';
 import type { MessageContent, SessionHistoryParsed, SessionId } from '@lody/shared';
-import { getMessageItemPrefix } from '../src/lib/session-chat-search';
+import {
+  collectReplyText,
+  getTextContentFromMessageItems,
+} from '../src/components/ai-gui/message-copy';
+import {
+  extractSearchBlocksForMessage,
+  getMessageItemPrefix,
+} from '../src/lib/session-chat-search';
 import { buildChatVirtualRows, type ChatStreamItem } from '../src/components/ai-gui/view';
 import {
   collectStickyWorkGroups,
@@ -118,6 +131,267 @@ describe('Thought visibility', () => {
         },
       ],
     ]);
+
+  it('keeps streamed groups, item positions and outline identical to reopening after edits and completion', async () => {
+    const doc = new LoroDoc();
+    const writer = createHistoryWriter(doc);
+    const id = 'streamed';
+    writer.append({
+      id,
+      role: 'assistant',
+      timestamp: 'synthetic',
+      finished: false,
+      items: Array.from({ length: 150 }, (_, i) => text('step ' + i)),
+    });
+    doc.commit();
+    const data = createLoroSessionData({ doc, sessionId, writer });
+    const stored = (doc.getList('history').get(0) as LoroMap).get('items') as LoroList;
+    const check = async (finished = false) => {
+      doc.commit();
+      const result = await data.history.readTurnForDisplay(id);
+      if (result.state !== 'ready') throw new Error('missing streamed turn');
+      const items = result.turn.items as MessageContent[];
+      const reopened = stored.toJSON() as MessageContent[];
+      const render = (content: MessageContent[]) =>
+        buildChatVirtualRows({
+          items: [
+            {
+              type: 'message',
+              sessionId,
+              turnIndex: 0,
+              message: makeMessage(id, 'assistant', content, finished),
+            },
+          ],
+          lastAssistantMessageId: id,
+          expansionVersion: 0,
+        });
+      expect(render(items)).toEqual(render(reopened));
+      expect(summarizeTurn({ items })).toEqual(summarizeTurn({ items: reopened }));
+      expect(buildAssistantTurnRenderLayout(id, items, finished)).toEqual(
+        buildAssistantTurnRenderLayout(id, reopened, finished)
+      );
+    };
+    try {
+      await check();
+      const command = {
+        type: 'tool_call',
+        kind: 'execute',
+        status: 'completed',
+        toolCallId: 'one',
+      };
+      stored.push(command);
+      await check();
+      stored.push({ type: 'available_commands', commands: [] });
+      stored.push({ ...command, toolCallId: 'two' });
+      await check();
+      const tail = stored.pushContainer(new LoroMap());
+      tail.set('type', 'thought');
+      const prose = tail.setContainer('text', new LoroText());
+      await check();
+      prose.insert(0, 'thinking');
+      await check();
+      tail.set('type', 'text');
+      tail.set('messagePhase', 'commentary');
+      await check();
+      prose.insert(prose.length, ' more');
+      await check();
+      tail.delete('messagePhase');
+      await check();
+      prose.insert(prose.length, ' answer');
+      await check();
+      stored.push({ type: 'text', text: 'new last paragraph' });
+      await check();
+      (stored.get(0) as LoroMap).set('text', 'corrected');
+      await check();
+      stored.delete(2, 1);
+      await check();
+      await check(true);
+    } finally {
+      data.dispose();
+      doc.free();
+    }
+  });
+
+  it('keeps changed tools, child progress and code block positions aligned with a fresh reply', async () => {
+    const doc = new LoroDoc();
+    const writer = createHistoryWriter(doc);
+    const id = 'activities';
+    const items = Array.from({ length: 260 }, (_, i) => text('line ' + i));
+    items[4] = text('~~~ts\nfirst\n~~~');
+    items[259] = text('~~~report\nlast');
+    for (const index of [93, 94, 180])
+      items[index] = {
+        type: 'tool_call',
+        toolCallId: String(index),
+        kind: 'execute',
+        status: 'in_progress',
+        title: 'running',
+      };
+    items[111] = {
+      type: 'subagent_task',
+      taskId: 'child',
+      description: 'checking',
+      status: 'in_progress',
+      actor: 'agent',
+    };
+    writer.append({ id, role: 'assistant', timestamp: 'synthetic', finished: false, items });
+    doc.commit();
+    const data = createLoroSessionData({ doc, sessionId, writer });
+    const stored = (doc.getList('history').get(0) as LoroMap).get('items') as LoroList;
+    const at = (i: number) => stored.get(i) as LoroMap;
+    const render = (content: MessageContent[]) =>
+      buildChatVirtualRows({
+        items: [
+          {
+            type: 'message',
+            turnIndex: 0,
+            sessionId,
+            message: makeMessage(id, 'assistant', content, false),
+          },
+        ],
+        lastAssistantMessageId: id,
+        expansionVersion: 0,
+        copyContextAvailable: true,
+      });
+    const check = async (ordinal: number) => {
+      doc.commit();
+      const result = await data.history.readTurnForDisplay(id);
+      if (result.state !== 'ready') throw new Error('missing reply');
+      const projected = result.turn.items as MessageContent[];
+      const fresh = stored.toJSON() as MessageContent[];
+      expect(fenceOrdinal(projected, 259)).toBe(ordinal);
+      expect(render(projected)).toEqual(render(fresh));
+      expect(summarizeTurn({ items: projected })).toEqual(summarizeTurn({ items: fresh }));
+    };
+    try {
+      await check(1);
+      at(93).set('status', 'completed');
+      at(94).set('title', 'next');
+      at(180).set('status', 'failed');
+      await check(1);
+      at(111).set('description', 'checked');
+      await check(1);
+      at(111).set('skipTranscript', true);
+      await check(1);
+      (at(259).get('text') as LoroText).insert(0, 'progress\n');
+      await check(1);
+      (at(4).get('text') as LoroText).update('removed');
+      await check(0);
+      at(93).set('kind', 'read');
+      await check(0);
+    } finally {
+      data.dispose();
+      doc.free();
+    }
+  });
+
+  it('loads offscreen prose only on demand and keeps search, copy and fence ids aligned after scrolling and edits', async () => {
+    const doc = new LoroDoc();
+    const writer = createHistoryWriter(doc);
+    const id = 'virtual-prose';
+    const prose = Array.from({ length: 260 }, (_, i) => ({
+      type: 'text' as const,
+      text: i === 76 ? '~~~js\nfirst\n~~~\n```ts\nsecond\n```' : `step ${i} 🙂`,
+    }));
+    const command = {
+      type: 'tool_call' as const,
+      toolCallId: 'cmd',
+      kind: 'execute' as const,
+      status: 'completed' as const,
+      content: [{ type: 'terminal_output' as const, output: 'private tool output' }],
+    };
+    const items = [...prose, command, { type: 'text' as const, text: '```report\nlast\n```' }];
+    writer.append({ id, role: 'assistant', timestamp: 'synthetic', finished: true, items });
+    doc.commit();
+    const data = createLoroSessionData({ doc, sessionId, writer });
+    const stored = (doc.getList('history').get(0) as LoroMap).get('items') as LoroList;
+    const hidden = (stored.get(76) as LoroMap).get('text') as LoroText;
+    const original = LoroText.prototype.toJSON;
+    let allowHidden = false;
+    const guard = vi
+      .spyOn(LoroText.prototype, 'toJSON')
+      .mockImplementation(function (this: LoroText) {
+        if (!allowHidden && this.id === hidden.id)
+          throw new Error('Loaded offscreen text before demand');
+        return original.call(this);
+      });
+    const read = async () => {
+      const result = await data.history.readTurnForDisplay(id);
+      if (result.state !== 'ready' || !result.turn.items) throw new Error('missing long reply');
+      return result.turn.items as MessageContent[];
+    };
+    try {
+      const projected = await read();
+      expect(summarizeTurn({ items: projected })).toEqual(summarizeTurn({ items }));
+      const args = fixture(id, projected, true);
+      expect(visibleContents(buildChatVirtualRows(args))).toEqual(items.slice(-1));
+      const expanded = buildChatVirtualRows({
+        ...args,
+        selectionLayouts: expansion(id, {}, { [`segment:${id}:0`]: true }),
+      });
+      expect(visibleContents(expanded).at(-1)).toEqual(items.at(-1));
+      allowHidden = true;
+      expect(projected[76]).toEqual(items[76]);
+      const asTurn = (values: MessageContent[]) => ({
+        id,
+        role: 'assistant' as const,
+        timestamp: 'synthetic',
+        items: values,
+      });
+      expect(extractSearchBlocksForMessage(asTurn(projected), 3)).toEqual(
+        extractSearchBlocksForMessage(asTurn(items), 3)
+      );
+      expect(await collectReplyText(projected)).toBe(getTextContentFromMessageItems(items));
+      expect(fenceOrdinal(projected, 261)).toBe(2);
+      expect(fenceOrdinal(projected, 76)).toBe(0);
+      expect(projected[76]).toEqual(items[76]);
+      hidden.update('replaced');
+      doc.commit();
+      const changed = await read();
+      expect(fenceOrdinal(changed, 261)).toBe(0);
+      expect(extractSearchBlocksForMessage(asTurn(changed), 3)[76]).toMatchObject({
+        text: 'replaced',
+        itemIndex: 76,
+      });
+      expect(getTextContentFromMessageItems(changed)).toContain('replaced');
+    } finally {
+      guard.mockRestore();
+      data.dispose();
+      doc.free();
+    }
+  });
+
+  it('keeps folded prose searchable and copyable without opening command output', () => {
+    const id = 'deferred';
+    const command: MessageContent = {
+      type: 'tool_call',
+      kind: 'execute',
+      status: 'completed',
+      toolCallId: 'shell',
+      title: 'command',
+    };
+    Object.defineProperty(command, 'content', {
+      enumerable: true,
+      get() {
+        throw new Error('read hidden output');
+      },
+    });
+    const items = [text('Progress'), command, text('Answer'), text('More')];
+    const args = fixture(id, items, true);
+    expect(visibleContents(buildChatVirtualRows(args))).toEqual(items.slice(2));
+    const expanded = buildChatVirtualRows({
+      ...args,
+      selectionLayouts: expansion(id, {}, { [`segment:${id}:0`]: true }),
+    });
+    expect(visibleContents(expanded)).toEqual([items[0], ...items.slice(2)]);
+    expect(
+      extractSearchBlocksForMessage(
+        { id, role: 'assistant', items, timestamp: 'synthetic' },
+        0
+      ).map((b) => b.itemIndex)
+    ).toEqual([0, 2, 3]);
+    expect(getTextContentFromMessageItems(items)).toBe('Progress\n\nAnswer\n\nMore');
+  });
 
   it('keeps one collapsed group and its key when tools and thoughts stream into the turn', () => {
     const id = 'dsh-streaming';

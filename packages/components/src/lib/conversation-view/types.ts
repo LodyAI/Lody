@@ -18,7 +18,7 @@ export type TurnSummary = {
    *  {@link TURN_SUMMARY_HEAD_CHARS}. Empty when the turn has no prose. */
   headText: string;
   /** Prose characters (`text`, `thought`, `proposed_plan` markdown) — the same
-   *  measure the outline uses for its tick weight. */
+   *  measure the outline uses for its tick weight. Capped once neither the tick nor the placeholder can grow. */
   textChars: number;
   toolCalls: number;
   thoughts: number;

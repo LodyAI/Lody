@@ -22,6 +22,7 @@ import {
   resolveInFlightTurnAgentConfigId,
   type ConversationView,
 } from '@/lib/conversation-view';
+import { encryptedRemoteSteerAvailable } from '@/lib/encrypted-machine-controls';
 import { toast } from '@/lib/toast';
 
 /** Inputs for resolving an existing session's effective run config, selectors, and steer support. */
@@ -43,7 +44,13 @@ export interface UseSessionRunConfigOptions {
   conversationVersion: number;
   sessionTailFrom: number;
   documentReady: boolean;
-  runtime: Pick<WorkspaceRuntime, 'accountId' | 'workspaceId' | 'pendingSends'> | null | undefined;
+  runtime:
+    | Pick<
+        WorkspaceRuntime,
+        'accountId' | 'workspaceId' | 'pendingSends' | 'contentMode' | 'protectedRpcAvailable'
+      >
+    | null
+    | undefined;
   updateSessionMetadata: SessionActions['updateSessionMetadata'];
   isChildSession?: boolean;
   /** Allows changing the session's agent metadata while the conversation is still empty (e.g. child tabs and freshly reset Bot conversations). */
@@ -209,8 +216,18 @@ export function useSessionRunConfig({
   const steerCapability = effectiveAgentConfigId
     ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(effectiveAgentConfigId)]
     : undefined;
+  // Encrypted remote machines cannot take ordinary RPC, but `session/steer`
+  // rides the signed feature channel once this host has encrypted RPC ready
+  // and the machine advertises `e2eeRemoteControl`.
+  const steerAllowed =
+    allowNativeSteer ||
+    encryptedRemoteSteerAvailable({
+      contentMode: runtime?.contentMode,
+      protectedRpcAvailable: runtime?.protectedRpcAvailable,
+      machine: sessionMachine,
+    });
   const nativeSteerSupport =
-    !switchesCommittedAgent && allowNativeSteer
+    !switchesCommittedAgent && steerAllowed
       ? resolveNativeSteerSupport(capabilityAuthority, steerCapability)
       : 'unknown';
 

@@ -45,6 +45,25 @@ const expand = (rows: SimRow[], key: string, parts: number, height: number): Sim
       : [row]
   );
 
+it('keeps the last reply visible when earlier estimates change during a streamed insertion before the footer', () => {
+  const rows = turnRows(
+    100,
+    () => 100,
+    () => 100
+  );
+  const sim = new ScrollSim(rows, V);
+  sim.render();
+  sim.settle();
+  const prior = sim.maxTop();
+  const footer = rows.at(-1)!;
+  const next = rows.slice(0, -1).map((row, i) => (i === 0 ? { ...row, estimate: 350 } : row));
+  sim.render([...next, { ...footer, key: 'streaming', height: 100 }, footer]);
+  sim.settle();
+  expect(sim.maxTop()).toBe(prior + 350);
+  expect(sim.screenTop(footer.key)).not.toBeNull();
+  expectHealthy(sim);
+});
+
 describe('native touch layout growth', () => {
   function readingFling() {
     const sim = new ScrollSim(

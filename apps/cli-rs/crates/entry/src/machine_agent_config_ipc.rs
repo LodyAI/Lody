@@ -30,7 +30,7 @@ fn validate_outer_envelope(
                 "userId must be a string",
             ));
         };
-        if raw.trim() != st.local_user_id {
+        if raw.trim() != st.current_local_user_id() {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "caller user does not own this machine",
@@ -57,7 +57,7 @@ pub(crate) async fn handle_agent_config_rpc(
 
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: Some(UserId(st.local_user_id.clone())),
+        account_id: Some(UserId(st.current_local_user_id())),
     };
 
     match dispatch_machine_rpc_value(

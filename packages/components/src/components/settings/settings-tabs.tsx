@@ -23,6 +23,7 @@ import {
   GitBranch,
   Info,
   Keyboard,
+  MessageSquareText,
   Monitor,
   Plug,
   FileText,
@@ -85,6 +86,7 @@ export type SettingsTabId =
   | 'billing'
   | 'data'
   | 'plugins'
+  | 'feedback'
   | 'about';
 
 export type SettingsPath =
@@ -109,6 +111,7 @@ export type SettingsPath =
   | '/$workspaceName/settings/billing'
   | '/$workspaceName/settings/data'
   | '/$workspaceName/settings/plugins'
+  | '/$workspaceName/settings/feedback'
   | '/$workspaceName/settings/about';
 
 export type SettingsTabIcon =
@@ -330,6 +333,15 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     path: '/$workspaceName/settings/plugins',
   },
   {
+    id: 'feedback',
+    section: 'other',
+    labelKey: 'settings.tabs.feedback',
+    descriptionKey: 'settings.categories.feedback.description',
+    icon: MessageSquareText,
+    capability: 'bugReport',
+    path: '/$workspaceName/settings/feedback',
+  },
+  {
     id: 'about',
     section: 'other',
     labelKey: 'settings.tabs.about',
@@ -395,6 +407,7 @@ export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
     ['/settings/stats', 'ai-usage'],
     ['/settings/billing', 'billing'],
     ['/settings/plugins', 'plugins'],
+    ['/settings/feedback', 'feedback'],
     ['/settings/about', 'about'],
   ];
   if (/\/settings\/plugins\/[^/]+\/?$/.test(pathname)) return 'plugins';

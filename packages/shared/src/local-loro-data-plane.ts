@@ -76,6 +76,35 @@ export const LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES = 32 * 1024 * 1024;
 export const LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES =
   LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES - 64 * 1024;
 
+// Fixed JSON overhead added when attaching a `payload` wrapper (including
+// `doc-update-chunk` metadata and trailing newline) to a data-plane envelope.
+const DATA_PLANE_PAYLOAD_WRAPPER_OVERHEAD_BYTES = 256;
+
+export function measureDataPlaneJsonBytes(value: unknown): number {
+  return utf8ByteLength(JSON.stringify(value));
+}
+
+export function measureDataPlaneFrameBytes(frame: Record<string, unknown>): number {
+  return measureDataPlaneJsonBytes(frame) + 1;
+}
+
+export function computeDataPlanePayloadBudget(options: {
+  maxPayloadBytes: number;
+  maxFrameBytes?: number;
+  envelope: Record<string, unknown>;
+  payloadWrapperOverheadBytes?: number;
+}): number {
+  const maxFrameBytes = options.maxFrameBytes ?? LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES;
+  const envelopeBytes = measureDataPlaneFrameBytes(options.envelope);
+  const wrapperOverhead =
+    options.payloadWrapperOverheadBytes ?? DATA_PLANE_PAYLOAD_WRAPPER_OVERHEAD_BYTES;
+  const remaining = maxFrameBytes - envelopeBytes - wrapperOverhead;
+  if (remaining <= 0) {
+    return 0;
+  }
+  return Math.min(options.maxPayloadBytes, remaining);
+}
+
 /**
  * Terminal room error code for a sync payload that exceeds the frame budget.
  * Since doc-update chunking landed this is reachable only for the pathological
@@ -229,8 +258,11 @@ const LocalLoroJoinedMessageSchema = z.object({
   // here.
   serverVersion: z.string().optional(),
   // Down-sync delta the client was missing; absent when the client is already
-  // up to date.
+  // up to date or when the catch-up is streamed in trailing `update` frames.
   payload: LocalLoroDataPlanePayloadSchema.optional(),
+  // Number of trailing catch-up `update` frames carrying `requestId` that must
+  // finish importing before the client marks this join first-synced.
+  catchUpChunks: z.number().int().nonnegative().optional(),
 });
 
 const LocalLoroServerUpdateMessageSchema = z.object({
@@ -240,6 +272,7 @@ const LocalLoroServerUpdateMessageSchema = z.object({
   // Target peer: deltas are exported per peer (from that peer's lastSentVV), so
   // updates are always addressed, never ambient.
   peerId: z.string().min(1),
+  requestId: z.string().min(1).optional(),
   room: LocalLoroDataPlaneRoomSchema,
   serverVersion: z.string().optional(),
   payload: LocalLoroDataPlanePayloadSchema,
@@ -581,8 +614,11 @@ export function extractFlockBundleVersion(bundle: unknown): FlockVersionVector |
 }
 
 export function chunkFlockBundle(bundle: unknown, maxBytes: number): unknown[] | null {
+  if (maxBytes <= 0) {
+    return null;
+  }
   const json = JSON.stringify(bundle);
-  if (json.length <= maxBytes) {
+  if (utf8ByteLength(json) <= maxBytes) {
     return [bundle];
   }
   if (typeof bundle !== 'object' || bundle === null) {
@@ -606,13 +642,17 @@ export function chunkFlockBundle(bundle: unknown, maxBytes: number): unknown[] |
       }
       return 0;
     });
-  const baseBytes = JSON.stringify({ ...rest, entries: {} }).length;
+  const baseBytes = utf8ByteLength(JSON.stringify({ ...rest, entries: {} }));
+  if (baseBytes > maxBytes) {
+    return null;
+  }
   const chunks: unknown[] = [];
   let current: Record<string, unknown> = {};
   let currentBytes = baseBytes;
   let currentCount = 0;
   for (const { key, record } of orderedEntries) {
-    const entryBytes = JSON.stringify(key).length + JSON.stringify(record).length + 2;
+    const entryBytes =
+      utf8ByteLength(JSON.stringify(key)) + utf8ByteLength(JSON.stringify(record)) + 2;
     if (baseBytes + entryBytes > maxBytes) {
       return null;
     }
@@ -823,12 +863,40 @@ export function createJsonLineSplitter(options: {
 
 type GlobalWithBuffer = typeof globalThis & {
   Buffer?: {
+    byteLength(input: string, encoding?: 'utf8'): number;
     from(
       input: Uint8Array | string,
       encoding?: 'base64'
     ): Uint8Array & { toString(encoding?: 'base64'): string };
   };
 };
+
+function utf8ByteLength(text: string): number {
+  const buffer = (globalThis as GlobalWithBuffer).Buffer;
+  if (buffer) {
+    return buffer.byteLength(text, 'utf8');
+  }
+  let bytes = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 
 export function bytesToBase64(bytes: Uint8Array): string {
   const buffer = (globalThis as GlobalWithBuffer).Buffer;

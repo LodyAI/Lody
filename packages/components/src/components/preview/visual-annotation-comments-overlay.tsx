@@ -264,7 +264,9 @@ function OpenComment({
     <>
       <button
         type="button"
-        aria-label={`Visual comment by ${comment.authorName ?? 'reviewer'}`}
+        aria-label={t('sessions.preview.annotation.commentBy', 'Visual comment by {{name}}', {
+          name: comment.authorName ?? t('sessions.preview.annotation.reviewerLower', 'reviewer'),
+        })}
         {...stylex.props(styles.pin)}
         style={{ left: layout.pinX, top: layout.pinY, zIndex: isActive ? 80 : 40 + index }}
         onClick={(event) => {
@@ -294,7 +296,9 @@ function OpenComment({
           </span>
           <div {...stylex.props(styles.textColumn)}>
             <p {...stylex.props(styles.author)}>
-              <span {...stylex.props(styles.truncate)}>{comment.authorName ?? 'Reviewer'}</span>
+              <span {...stylex.props(styles.truncate)}>
+                {comment.authorName ?? t('sessions.preview.annotation.reviewer', 'Reviewer')}
+              </span>
               {isDraft ? (
                 <Badge tone="warning">
                   {t('sessions.preview.annotation.statusDraft', 'Draft')}
@@ -313,7 +317,7 @@ function OpenComment({
               icon
               width="24px"
               height="24px"
-              aria-label="Collapse comment"
+              aria-label={t('sessions.preview.annotation.collapse', 'Collapse comment')}
               xstyle={styles.collapseButton}
               onClick={(event) => {
                 event.stopPropagation();
@@ -345,7 +349,11 @@ function OpenComment({
                 ) : (
                   <SendHorizontal {...stylex.props(styles.sendIcon)} />
                 )}
-                {isSubmitted ? 'Sent' : isStaged ? 'Added' : 'Send'}
+                {isSubmitted
+                  ? t('sessions.preview.annotation.statusSent', 'Sent')
+                  : isStaged
+                    ? t('sessions.preview.annotation.added', 'Added')
+                    : t('sessions.preview.annotation.send', 'Send')}
               </Button>
             ) : (
               <span />
@@ -361,7 +369,7 @@ function OpenComment({
                 }}
               >
                 <Check {...stylex.props(styles.actionIcon)} />
-                Resolve
+                {t('sessions.preview.annotation.resolve', 'Resolve')}
               </Button>
             ) : (
               <span />
@@ -381,6 +389,7 @@ type CollapsedCommentProps = {
 };
 
 function CollapsedComment({ comment, viewport, resolvedAnchor, onOpen }: CollapsedCommentProps) {
+  const { t } = useTranslation();
   const pin = getPinPosition(comment, viewport, resolvedAnchor);
   // Decide which corner the peek expands from so it stays inside the viewport.
   // We anchor the transform-origin to the corner closest to the dot, which
@@ -410,7 +419,13 @@ function CollapsedComment({ comment, viewport, resolvedAnchor, onOpen }: Collaps
     >
       <button
         type="button"
-        aria-label={`Collapsed comment by ${comment.authorName ?? 'reviewer'}`}
+        aria-label={t(
+          'sessions.preview.annotation.collapsedCommentBy',
+          'Collapsed comment by {{name}}',
+          {
+            name: comment.authorName ?? t('sessions.preview.annotation.reviewerLower', 'reviewer'),
+          }
+        )}
         {...stylex.props(styles.collapsedPin)}
         onClick={(event) => {
           event.stopPropagation();
@@ -438,7 +453,9 @@ function CollapsedComment({ comment, viewport, resolvedAnchor, onOpen }: Collaps
             </span>
             <div {...stylex.props(styles.textColumn)}>
               <p {...stylex.props(styles.peekAuthor)}>
-                <span {...stylex.props(styles.truncate)}>{comment.authorName ?? 'Reviewer'}</span>
+                <span {...stylex.props(styles.truncate)}>
+                  {comment.authorName ?? t('sessions.preview.annotation.reviewer', 'Reviewer')}
+                </span>
               </p>
               <p {...stylex.props(styles.peekBody)}>{comment.body}</p>
             </div>

@@ -103,6 +103,7 @@ import type {
   LoroStreamsMachineRpcClient,
   LocalProjectGitStateRpcResponse,
   LocalProjectListBranchesRpcResponse,
+  SealedControlRpcFailure,
 } from '@lody/loro-streams-rpc';
 import {
   McpToolListResultSchema,
@@ -115,6 +116,7 @@ import {
   SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -310,6 +312,21 @@ const toCodeCollabTransportError = (error: unknown): CodeCollabV2Error => ({
 
 const getPlatformLocalMachineRpcSender = (): LocalMachineRpcSender | undefined =>
   getIpcServices()?.machineRpc.send;
+
+const isSealedControlFailure = (response: object): response is SealedControlRpcFailure =>
+  'success' in response && response.success === false;
+
+/** Why a sealed control request (Sorbet, Git host) did not reach a working machine handler. */
+function sealedControlFailureMessage(
+  label: string,
+  failure: SealedControlRpcFailure | null
+): string {
+  if (!failure) return `${label}: the machine did not respond in time.`;
+  if (failure.error === 'machine_rpc_unavailable') {
+    return `${label}: the machine is not accepting requests. A cloud machine may be asleep; wake it and try again.`;
+  }
+  return `${label} request failed on the machine: ${failure.message}`;
+}
 
 export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeDeps) {
   /** Refuses with an update message when the machine cannot take part in `rpc-secret`. */
@@ -3297,6 +3314,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             Awaited<ReturnType<typeof createRpcSecretRecipient>>['decrypt']
           >[0];
         }
+      | SealedControlRpcFailure
       | null
     >;
     parseResult: (raw: unknown) => TResult;
@@ -3314,7 +3332,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       requestId,
       rpcSecretVersion: 2 as const,
     });
-    if (!prepared || prepared.action !== 'prepare' || prepared.machineId !== args.machineId) {
+    if (!prepared || isSealedControlFailure(prepared)) {
+      throw new Error(sealedControlFailureMessage(args.label, prepared));
+    }
+    if (prepared.action !== 'prepare' || prepared.machineId !== args.machineId) {
       throw new Error(`${args.label} remote request could not be prepared.`);
     }
     const responseRecipient = await createRpcSecretRecipient();
@@ -3339,8 +3360,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         operationEnvelope,
         responseKey: responseRecipient.publicKey,
       });
+      if (!executed || isSealedControlFailure(executed)) {
+        throw new Error(sealedControlFailureMessage(args.label, executed));
+      }
       if (
-        !executed ||
         executed.action !== 'execute' ||
         executed.machineId !== args.machineId ||
         executed.requestId !== requestId
@@ -3665,6 +3688,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION
     );
     const supportsLocale = supportsVersion(SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION);
+    const supportsTools = supportsVersion(SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION);
     if (
       request.method === 'sorbet/host-settings-update' &&
       request.params.patch.harnessFeedback &&
@@ -3678,6 +3702,13 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       !supportsLocale
     ) {
       throw new Error('Language setting is unsupported on this machine.');
+    }
+    if (
+      request.method === 'sorbet/host-settings-update' &&
+      request.params.patch.tools !== undefined &&
+      !supportsTools
+    ) {
+      throw new Error('Tool policy is unsupported on this machine.');
     }
     if (
       request.method === 'sorbet/host-settings-update' &&
@@ -3696,6 +3727,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             params: {
               ...(supportsFeedback ? { includeHarnessFeedback: true as const } : {}),
               ...(supportsLocale ? { includeLocale: true as const } : {}),
+              ...(supportsTools ? { includeTools: true as const } : {}),
             },
           }
         : {
@@ -3703,6 +3735,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             params: {
               ...request.params,
               ...(supportsLocale ? { includeLocale: true as const } : {}),
+              ...(supportsTools ? { includeTools: true as const } : {}),
             },
           };
     const rpcRequest = { ...operation, machineId, workspaceId, timeoutMs: 35_000 };

@@ -424,7 +424,7 @@ the automatic receipt; other targets retain normal result delivery. If all
 targets are omitted, no receipt or wake is created. Errors, deadlines, and
 explicit requester Operation cancellation keep their existing behavior.
 
-## Subtask vs. standalone creation, unread suppression, and proactive settle
+## Subtask vs. standalone creation, unread suppression, and explicit settle
 
 - **Receipt symmetry (`standalone: true`)**: By default, `lody_session_create`
   spawns a sub-conversation under the calling session and delivers its completion
@@ -452,12 +452,11 @@ explicit requester Operation cancellation keep their existing behavior.
   (`Waiting`) and unseen failed turns (`hasFailedTurn`) still surface. Standalone
   creates (`_lodyStandaloneCreate: true`) and human-authored turns advance
   `unreadMessageAt` normally.
-- **Proactive settle (`lody_session_manage(action: "settle")`)**: Orchestrating
+- **Explicit settle (`lody_session_manage(action: "settle")`)**: Orchestrating
   Agents can settle one or up to 20 finished sub-conversations (defaulting to the
   calling session when omitted) by writing `settledAt = max(serverNow, lastMessageAt)`
   and clearing `snoozedUntil`. When settling a locally running
   session, the daemon also stamps `settledAt` at turn completion so the final
-  activity timestamp does not bounce it back into Focus. Product-owner-approved
-  one-sentence standing guidance in MCP help notes preferring native subagents for
-  quick read-only research and settling finished sub-conversations
+  activity timestamp does not bounce it back into Focus. MCP help does not prompt Agents to settle
+  completed sub-conversations, so users can review them in Focus
   ([decision note](../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md)).

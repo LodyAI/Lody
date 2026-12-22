@@ -1,7 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { yieldConversationWork } from '@/lib/yield-conversation-work';
+import { useEffect, useState } from 'react';
 import type { SessionHistory } from '@lody/shared';
 import { loadedStart, subscribeOnFrame, type ConversationView } from '@/lib/conversation-view';
-import { extractSearchBlocksForMessage, type SessionSearchBlock } from '@/lib/session-chat-search';
+import {
+  extractSearchBlocksForMessage,
+  isHiddenBotSearchTurn,
+  searchBlockForItem,
+  type SessionSearchBlock,
+} from '@/lib/session-chat-search';
 
 const EMPTY_BLOCKS: SessionSearchBlock[] = [];
 
@@ -22,10 +28,6 @@ export function useIncrementalSearchBlocks(
 ): SessionSearchBlock[] {
   const bot = options?.bot === true;
   const [blocks, setBlocks] = useState<SessionSearchBlock[]>(EMPTY_BLOCKS);
-  const cacheRef = useRef(
-    new WeakMap<SessionHistory, { index: number; bot: boolean; blocks: SessionSearchBlock[] }>()
-  );
-
   useEffect(() => {
     if (!isSearchOpen || !view) {
       setBlocks(EMPTY_BLOCKS);
@@ -36,20 +38,66 @@ export function useIncrementalSearchBlocks(
     const directory = view.acquireDirectory?.();
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const rebuild = () => {
+    // Keep searchable strings only for the life of the open search. Streaming
+    // replaces the turn array but normally reuses all except the last item.
+    const cache = new WeakMap<SessionHistory, { index: number; blocks: SessionSearchBlock[] }>();
+    const byItem = new WeakMap<
+      object,
+      {
+        id: string;
+        role: SessionHistory['role'];
+        turn: number;
+        item: number;
+        block?: SessionSearchBlock;
+      }
+    >();
+    let generation = 0;
+    const rebuild = async () => {
       if (cancelled) return;
-      const cache = cacheRef.current;
+      const current = ++generation;
+      let started = performance.now();
       const next: SessionSearchBlock[] = [];
       for (let i = loadedStart(view); i < view.turnCount; i += 1) {
         const turn = view.turn(i);
         if (!turn) continue;
         let cached = cache.get(turn);
-        if (!cached || cached.index !== i || cached.bot !== bot) {
-          cached = {
-            index: i,
-            bot,
-            blocks: extractSearchBlocksForMessage(turn, i, { bot }),
-          };
+        if (!cached || cached.index !== i) {
+          const items = turn.items;
+          if (bot && isHiddenBotSearchTurn(turn)) {
+            cached = { index: i, blocks: [] };
+          } else if (!Array.isArray(items) || items.length <= 128) {
+            cached = { index: i, blocks: extractSearchBlocksForMessage(turn, i, { bot }) };
+          } else {
+            const found: SessionSearchBlock[] = [];
+            for (let j = 0; j < items.length; j++) {
+              const item = items[j];
+              if (!item || typeof item !== 'object') continue;
+              let hit = byItem.get(item);
+              if (
+                !hit ||
+                hit.turn !== i ||
+                hit.item !== j ||
+                hit.id !== turn.id ||
+                hit.role !== turn.role
+              ) {
+                hit = {
+                  id: turn.id,
+                  role: turn.role,
+                  turn: i,
+                  item: j,
+                  block: searchBlockForItem(turn, i, item, j, { bot }),
+                };
+                byItem.set(item, hit);
+              }
+              if (hit.block) found.push(hit.block);
+              if (j + 1 < items.length && performance.now() - started >= 4) {
+                await yieldConversationWork();
+                if (cancelled || generation !== current || view.turn(i) !== turn) return;
+                started = performance.now();
+              }
+            }
+            cached = { index: i, blocks: found };
+          }
           cache.set(turn, cached);
         }
         for (const block of cached.blocks) next.push(block);

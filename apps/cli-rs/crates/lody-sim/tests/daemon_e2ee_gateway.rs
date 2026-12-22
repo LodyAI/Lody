@@ -924,9 +924,9 @@ async fn loop_7_daemon_e2ee_gateway_sorbet_rpc_secret_v2_and_zero_secret_mirror(
     }
     collect_bytes_recursive(&h.data_dir, b"sk-sim-unsealed-secret-42");
 
-    // 4. All 12 E2EE_LOCAL_ONLY_METHODS fail closed with Forbidden without touching SorbetControlPort!
+    // 4. All E2EE_LOCAL_ONLY_METHODS fail closed with Forbidden without touching SorbetControlPort!
     let count_before_neg = h.sorbet.recorded_commands().len();
-    assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 12);
+    assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
     for local_method in E2EE_LOCAL_ONLY_METHODS {
         let m = local_method.as_str();
         let params = json!({ "sessionId": "s-1" });

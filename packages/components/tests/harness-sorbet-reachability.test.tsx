@@ -2356,17 +2356,17 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
         if (request.method === 'sorbet/host-settings-update') {
           writes.push(request.params.patch);
           const nextLocale = request.params.patch?.locale;
+          // Simulate an older v2-v5 daemon omitting harnessFeedback on a non-feedback write.
           return Promise.resolve({
             type: 'sorbet/host-settings-update',
             settings: {
-              harnessFeedback: { enabled: false },
               ...(typeof nextLocale === 'string' ? { locale: nextLocale } : {}),
             },
           });
         }
         return Promise.resolve({
           type: 'sorbet/host-settings-get',
-          settings: { harnessFeedback: { enabled: false }, locale: 'zh-CN' },
+          settings: { harnessFeedback: { enabled: true }, locale: 'zh-CN' },
         });
       },
     } as never);
@@ -2405,6 +2405,12 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     await act(async () => englishBtn?.click());
     expect(writes).toEqual([{ locale: null }, { locale: 'en' }]);
     expect(langGroup?.querySelector('[aria-checked="true"]')?.textContent).toBe('English');
+    // Preserves previously read harnessFeedback so Support does not falsely claim an outdated daemon.
+    expect(observed.host?.settings?.harnessFeedback).toEqual({ enabled: true });
+    expect(
+      container.querySelector<HTMLButtonElement>('[role="switch"]')?.getAttribute('aria-checked')
+    ).toBe('true');
+    expect(container.textContent).not.toContain('Update Lody on MyMac');
 
     // Older v3 daemon disables language control cleanly.
     mounted.machine = machine({

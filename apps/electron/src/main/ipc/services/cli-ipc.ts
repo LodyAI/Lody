@@ -13,8 +13,14 @@ export class CliIpc extends ProductWindowIpcService {
   @IpcMethod()
   async getState() {
     const { event } = getIpcContext()
-    const { cliService } = getIpcServiceDeps()
+    const { cliService, appServerRuntime } = getIpcServiceDeps()
     cliService.attachCliStateSender(event.sender)
+    if (appServerRuntime?.isHostControlActive) {
+      return appServerRuntime.getAgentSubsystemCliState({
+        localAgentEnabled: cliService.getCliAutoStartEnabled(),
+        preventSleepEnabled: cliService.getCliState().preventSleepEnabled
+      })
+    }
     return cliService.getCliState()
   }
 
@@ -24,10 +30,7 @@ export class CliIpc extends ProductWindowIpcService {
     const { cliService, appServerRuntime } = getIpcServiceDeps()
     cliService.attachCliStateSender(event.sender)
     if (appServerRuntime?.isHostControlActive) {
-      await appServerRuntime.setAgentSubsystemEnabled(false)
-      if (cliService.getCliAutoStartEnabled()) {
-        await appServerRuntime.setAgentSubsystemEnabled(true)
-      }
+      await appServerRuntime.restartAgentSubsystem(() => cliService.getCliAutoStartEnabled())
       return { ok: true }
     }
     return await cliService.restartAutoStart()

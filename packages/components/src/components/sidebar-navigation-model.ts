@@ -53,6 +53,12 @@ export type SidebarNavigationLocalSection = {
    */
   projectGroups?: SessionListProjectGroupState[];
   projectGroupSessions?: SessionListRow[];
+  /**
+   * Repositories whose conversations run on a machine with no registered
+   * folders, listed after its project groups.
+   */
+  repos?: SessionListRepoState[];
+  repoSessions?: SessionListRow[];
 };
 
 export type SidebarNavigationModelOptions = {
@@ -145,6 +151,11 @@ function emitLocalSections(
         undefined,
         section.projectGroups
       )) {
+        emitSessionGroup(items, group, revealedRowsByGroup, collapsedOpenedBySessions);
+      }
+    }
+    if (section.repos?.length) {
+      for (const group of buildGroups(section.repoSessions ?? [], section.repos, false)) {
         emitSessionGroup(items, group, revealedRowsByGroup, collapsedOpenedBySessions);
       }
     }

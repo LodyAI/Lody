@@ -1,4 +1,19 @@
-import type { MessageContent, SessionHistoryParsed } from '@lody/shared';
+import type { SessionHistoryParsed } from '@lody/shared';
+import { assistantItemIndex } from './assistant-item-index';
+import {
+  firstTextOf,
+  proseLengthOf,
+  SUMMARY_SOURCE_WINDOW,
+  WEIGHT_THRESHOLDS,
+} from './conversation-prose';
+export {
+  firstTextOf,
+  proseLengthOf,
+  SUMMARY_SOURCE_WINDOW,
+  SUMMARY_PROSE_LIMIT,
+  PLACEHOLDER_CHARS_PER_LINE,
+  MAX_ASSISTANT_LINES,
+} from './conversation-prose';
 import type { TurnIndexRow } from './conversation-view/types';
 import { getSearchableMarkdownText } from './session-chat-search';
 
@@ -39,18 +54,6 @@ export const OUTLINE_TITLE_MAX_LENGTH = 72;
 export const OUTLINE_PREVIEW_MAX_LENGTH = 240;
 
 /**
- * How much RAW text is fed to the markdown cleanup before truncation.
- *
- * `getSearchableMarkdownText` runs eight regexes over its input. A streaming
- * turn's message object changes on every delta, so running it over the whole
- * answer would rescan tens of KB at token rate. We only ever render the first
- * {@link OUTLINE_PREVIEW_MAX_LENGTH} characters, so slicing FIRST makes the
- * cost constant and independent of answer length. The window is generous
- * enough that markdown syntax removed by the cleanup cannot starve the result.
- */
-export const SUMMARY_SOURCE_WINDOW = 960;
-
-/**
  * The rail stays hidden until the conversation reaches this many USER rounds.
  * Below it a table of contents decorates a short conversation rather than
  * navigating one. A leading agent round — an agent-initiated session such as
@@ -64,18 +67,6 @@ export const OUTLINE_MIN_USER_ROUNDS = 4;
  * in it, which is what makes the rail scannable rather than a uniform comb.
  */
 export type ConversationOutlineWeight = 0 | 1 | 2 | 3;
-
-/**
- * Calibrated against 1000 rounds sampled from 218 real local sessions, not
- * guessed. Those rounds run p25≈690, p50≈1530, p75≈3080 characters of prose, so
- * these cut the population into near-quarters (25/24/25/26).
- *
- * The first guess here was 400/2000/8000, which put 79% of rounds in the middle
- * two buckets and only 4% in the top one — the widest tick almost never
- * appeared, so the rail spent its whole range on three widths. Round numbers
- * near the measured quartiles are what make all four carry information.
- */
-const WEIGHT_THRESHOLDS = { light: 700, medium: 1_500, heavy: 3_000 } as const;
 
 export interface ConversationOutlineEntry {
   /** Stable across rebuilds: the id of the message the round starts at. */
@@ -127,41 +118,6 @@ const truncateToLength = (value: string, maxLength: number): string => {
 /** Collapse to one line so wrapping is left to the hover card's line clamps. */
 const collapseWhitespace = (value: string): string => value.replace(/\s+/g, ' ').trim();
 
-export const firstTextOf = (items: readonly MessageContent[]): string | null => {
-  for (const item of items) {
-    if (item.type !== 'bot_message') continue;
-    const raw = item.body;
-    if (typeof raw !== 'string' || !raw.trim()) continue;
-    return raw.slice(0, SUMMARY_SOURCE_WINDOW);
-  }
-  for (const item of items) {
-    if (item.type !== 'text') continue;
-    const raw = item.text;
-    if (typeof raw !== 'string' || !raw.trim()) continue;
-    return raw.slice(0, SUMMARY_SOURCE_WINDOW);
-  }
-  return null;
-};
-
-/**
- * Approximate how much was said in a round. Counts prose only — tool payloads
- * and terminal output would make every implementation turn max out, which
- * defeats the point of a weight signal.
- */
-export const proseLengthOf = (message: Pick<SessionHistoryParsed, 'items'>): number => {
-  let total = 0;
-  for (const item of message.items) {
-    if (item.type === 'text' || item.type === 'thought') {
-      total += typeof item.text === 'string' ? item.text.length : 0;
-    } else if (item.type === 'proposed_plan') {
-      total += typeof item.markdown === 'string' ? item.markdown.length : 0;
-    } else if (item.type === 'bot_message') {
-      total += typeof item.body === 'string' ? item.body.length : 0;
-    }
-  }
-  return total;
-};
-
 const weightForLength = (length: number): ConversationOutlineWeight => {
   if (length >= WEIGHT_THRESHOLDS.heavy) return 3;
   if (length >= WEIGHT_THRESHOLDS.medium) return 2;
@@ -205,7 +161,10 @@ const digestFromSource = (source: string | null, proseLength: number): MessageDi
 const getMessageDigest = (message: SessionHistoryParsed): MessageDigest => {
   const cached = digestByMessage.get(message);
   if (cached) return cached;
-  const digest = digestFromSource(firstTextOf(message.items), proseLengthOf(message));
+  const indexed = assistantItemIndex(message.items);
+  const digest = indexed
+    ? digestFromSource(indexed.headText || null, indexed.textChars)
+    : digestFromSource(firstTextOf(message.items), proseLengthOf(message));
   digestByMessage.set(message, digest);
   return digest;
 };

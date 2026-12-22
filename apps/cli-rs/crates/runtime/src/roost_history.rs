@@ -69,6 +69,10 @@ impl RoostHistoryService {
         *self.push_sink.write() = Some(sink);
     }
 
+    pub(crate) fn clear_push_sink(&self) {
+        *self.push_sink.write() = None;
+    }
+
     pub(crate) fn attach_dispatch_notifier(&self, notifier: DispatchNotifier) {
         *self.dispatch_notifier.write() = Some(notifier);
     }

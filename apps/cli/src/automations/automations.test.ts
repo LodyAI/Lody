@@ -30,7 +30,9 @@ import {
   sessionPolicySettings,
 } from './policies/session';
 import {
+  DeliveryCoordinator,
   advanceDelivery,
+  deliveryCheckpointId,
   deliveryStepCurrent,
   reconcileDeliveryProgressOnConfigure,
   readDeliveryProgress,
@@ -1892,14 +1894,12 @@ describe('Auto delivery', () => {
     expect(
       advanceDelivery({
         ledger,
-        meta: { ...linked, workspaceUnpushed: true },
+        meta: { ...linked, workspaceDirty: true, workspaceUnpushed: true },
         options,
         now: 103,
-      }).status
-    ).toEqual({ state: 'stalled', reason: 'workspace_unpushed', prUrl });
-    expect(deliver(ledger, 103)).toEqual([]);
-    expect(advanceDelivery({ ledger, meta: linked, options, now: 104 }).status.state).toBe('merge');
-    const receipts = deliver(ledger, 104);
+      }).status.state
+    ).toBe('merge');
+    const receipts = deliver(ledger, 103);
     expect(requested(receipts)).toEqual(['delivery:merge']);
     const merge = required(receipts[0]);
     expect(deliveryStepCurrent(ledger, 'session', merge.event.id).value).toBe('yes');
@@ -2361,7 +2361,6 @@ describe('Auto delivery', () => {
               expect(++epoch.create).toBe(1);
               continue;
             }
-            expect(current.workspaceDirty || current.workspaceUnpushed).toBe(false);
             if (data.step === 'mark_ready') {
               expect(pr).toMatchObject({ status: 'draft' });
               const readyUrl = String(data.prUrl);
@@ -2751,7 +2750,7 @@ describe('Auto delivery', () => {
     }
   });
 
-  it('defers an unsent mark_ready step when workspace becomes unpushed and resumes without burning the attempt', () => {
+  it('does not stall on dirty or unpushed local workspaces and wakes legacy workspace-blocked receipts', () => {
     const opts = { fixCi: true, resolveConflicts: true, merge: true };
     const ledger = enabled(opts);
     try {
@@ -2763,15 +2762,19 @@ describe('Auto delivery', () => {
         [{ ...pr(head, 'p', 'u'), status: 'draft' }],
         100
       );
-      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      const dirtyMeta = { ...linked, workspaceDirty: true, workspaceUnpushed: true };
+      const first = advanceDelivery({ ledger, meta: dirtyMeta, options: opts, now: 101 });
       expect(first.step?.step).toBe('mark_ready');
       const receipt = required(deliver(ledger, 102)[0]);
 
-      // Admission guard defers while workspace has unpublished local changes.
-      expect(
-        deliveryStepCurrent(ledger, 'session', receipt.event.id, { workspacePending: true })
-      ).toEqual({ value: 'unknown', reason: 'delivery_workspace_unpushed' });
+      // Admission guard remains current regardless of local workspace dirty/unpushed flags.
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'yes',
+        reason: 'delivery_current',
+      });
 
+      // Legacy receipt persisted as blocked on guard:delivery_workspace_unpushed before upgrade
+      // wakes immediately instead of stalling as workspace_unpushed or request_blocked.
       ledger.update(
         receipt.id,
         'accepted',
@@ -2779,20 +2782,193 @@ describe('Auto delivery', () => {
         103
       );
 
-      const unpushedMeta = { ...linked, workspaceUnpushed: true };
-      const paused = advanceDelivery({ ledger, meta: unpushedMeta, options: opts, now: 104 });
-      expect(paused.step).toBeUndefined();
-      expect(paused.status).toMatchObject({ state: 'stalled', reason: 'workspace_unpushed' });
-      expect(ledger.receipt(receipt.id)?.retryAt).toBe(20_000);
-
-      // Once pushed, retryAt wakes immediately and the original mark_ready receipt is eligible again.
-      const resumed = advanceDelivery({ ledger, meta: linked, options: opts, now: 105 });
+      const resumed = advanceDelivery({ ledger, meta: dirtyMeta, options: opts, now: 104 });
       expect(resumed.step).toBeUndefined();
       expect(resumed.status).toMatchObject({ state: 'pr', prUrl });
-      expect(ledger.receipt(receipt.id)?.retryAt).toBe(105);
-      expect(
-        deliveryStepCurrent(ledger, 'session', receipt.event.id, { workspacePending: false })
-      ).toEqual({ value: 'yes', reason: 'delivery_current' });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(104);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('keeps a legacy workspace-blocked merge waiting for a fresh observation across guard retries', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'e'.repeat(40);
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      expect(first.step?.step).toBe('merge');
+      const receipt = required(deliver(ledger, 102)[0]);
+      ledger.update(
+        receipt.id,
+        'accepted',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 20_000 },
+        105
+      );
+
+      // The guard persists the legacy block timestamp before the engine can replace the receipt reason.
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 105,
+      });
+
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 20_000 },
+        106
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+
+      // A later legacy receipt timestamp wins over the older persisted progress timestamp.
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 20_000 },
+        110
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 110,
+      });
+
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 20_000 },
+        111
+      );
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 106);
+      const stale = advanceDelivery({ ledger, meta: linked, options: opts, now: 112 });
+      expect(stale.status).toEqual({ state: 'ci', prUrl });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(20_000);
+
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 110);
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 111);
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'yes',
+        reason: 'delivery_current',
+      });
+      advanceDelivery({ ledger, meta: linked, options: opts, now: 114 });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(114);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('persists legacy merge freshness before a due receipt reason is replaced', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'f'.repeat(40);
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      expect(first.step?.step).toBe('merge');
+      const receipt = required(deliver(ledger, 102)[0]);
+      ledger.update(
+        receipt.id,
+        'accepted',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 100 },
+        105
+      );
+
+      advanceDelivery({ ledger, meta: linked, options: opts, now: 106 });
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 105,
+      });
+
+      // Authorization replaces the due receipt's reason before the guard can run.
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'target_stopped', retryAt: 0 },
+        107
+      );
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 0 },
+        108
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 110);
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'yes',
+        reason: 'delivery_current',
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('persists legacy merge freshness when session metadata is unavailable', async () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'a'.repeat(40);
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      expect(first.step?.step).toBe('merge');
+      const receipt = required(deliver(ledger, 102)[0]);
+      ledger.update(
+        receipt.id,
+        'accepted',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 100 },
+        105
+      );
+
+      const coordinator = new DeliveryCoordinator({
+        ledger,
+        manager: {
+          repo: {
+            getDocMeta: async () => {
+              throw new Error('metadata unavailable');
+            },
+          },
+        } as never,
+        machineId: 'machine' as never,
+        logger: { debug: () => {}, warn: () => {} } as never,
+      });
+      await Effect.runPromise(coordinator.advanceAll());
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 105,
+      });
+
+      // Authorization replaces the receipt reason while metadata was unavailable.
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'target_unavailable', retryAt: 0 },
+        106
+      );
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 0 },
+        107
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
     } finally {
       ledger.close();
     }

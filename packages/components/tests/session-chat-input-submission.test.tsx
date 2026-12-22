@@ -402,11 +402,63 @@ describe('SessionChatInputArea submission feedback', () => {
     return composerIn(container!);
   }
 
+  it('confirms removal separately from cancelling or saving a queued edit', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    const rows = ['Keep', 'Remove'];
+    const submitted: SessionInputBlock[][] = [];
+    const props = {
+      composerRef,
+      sessionId: 'queue-delete',
+      onSendMessage: async (blocks: SessionInputBlock[]) => {
+        submitted.push(blocks);
+        return true;
+      },
+    };
+    await renderComposer({ ...props, overrides: { initialInputText: 'Draft' } });
+    await act(async () => composerRef.current!.beginQueueEdit('Remove'));
+    const textarea = await renderComposer({
+      ...props,
+      overrides: {
+        queueEdit: {
+          cid: 'second',
+          position: 2,
+          keptBlocks: [],
+          onRemoveKeptBlock: () => undefined,
+        },
+        onQueueEditDelete: async () => {
+          rows.pop();
+          composerRef.current!.finishQueueEdit('restore');
+        },
+      },
+    });
+    const trigger = container!.querySelector<HTMLButtonElement>(
+      '[data-queue-edit-banner] button[aria-haspopup="dialog"]'
+    )!;
+    const answer = (label: string) =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')).find(
+        (button) => button.textContent === label
+      )!;
+    await act(async () => trigger.click());
+    await act(async () => answer('Cancel').click());
+    expect(rows).toEqual(['Keep', 'Remove']);
+    expect(textarea.value).toBe('Remove');
+    await act(async () => trigger.click());
+    await act(async () => answer('Delete').click());
+    expect(rows).toEqual(['Keep']);
+    expect(textarea.value).toBe('Draft');
+    expect(submitted).toEqual([]);
+  });
+
   it('edits a queued message in the composer and hands the stashed draft back', async () => {
     const composerRef = createRef<SessionChatInputAreaHandle>();
     const submitted: SessionInputBlock[][] = [];
     let cancelled = 0;
-    const queueEdit = { position: 2, keptBlocks: [], onRemoveKeptBlock: () => undefined };
+    const queueEdit = {
+      cid: 'second',
+      position: 2,
+      keptBlocks: [],
+      onRemoveKeptBlock: () => undefined,
+    };
     const props = (editing: boolean) => ({
       composerRef,
       onSendMessage: async (blocks: SessionInputBlock[]) => {
@@ -470,7 +522,12 @@ describe('SessionChatInputArea submission feedback', () => {
       onSendMessage: async () => true,
       overrides: {
         initialInputText: '',
-        queueEdit: { position: 1, keptBlocks: [], onRemoveKeptBlock: () => undefined },
+        queueEdit: {
+          cid: 'first',
+          position: 1,
+          keptBlocks: [],
+          onRemoveKeptBlock: () => undefined,
+        },
         onQueueEditCancel: () => {
           cancelled += 1;
         },

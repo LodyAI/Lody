@@ -718,7 +718,7 @@ export interface LoroSidebarProps {
   /**
    * In-flow content rendered after {@link sessionListProps} inside the scroll
    * viewport (workspace mode only). LoroAppSidebar uses this to place the Chats
-   * section below the GitHub Worktrees list so Chats reads as the last section.
+   * section below the Repositories list so Chats reads as the last section.
    * When present without top or pinned content, that section owns the desktop
    * filter action; the preceding list must not mount a second fallback action.
    */
@@ -731,7 +731,7 @@ export interface LoroSidebarProps {
 
   /**
    * How sidebar contents are grouped. 'workspace' (default) keeps the existing Chats /
-   * Local Projects / GitHub Worktrees layout. 'updated' renders {@link updatedItems} as
+   * Local Projects / Repositories layout. 'updated' renders {@link updatedItems} as
    * a single flat recency-sorted "Chats" list; 'status' renders the same items split
    * into status groups. In either, {@link topContent} and {@link sessionListProps}
    * are not rendered.
@@ -1628,6 +1628,8 @@ export const LoroSidebar = memo(function LoroSidebar({
       onRenameItem: onRenameUpdatedItem,
       onSetItemParentConversation: onSetUpdatedItemParentConversation,
       onTogglePinItem: onToggleUpdatedItemPinned,
+      onMoveItemToFocus: onMoveUpdatedItemToFocus,
+      onSnoozeItem: onSnoozeUpdatedItem,
       onCopyItemUrl: onCopyUpdatedItemUrl,
       onShareItemWithTeam: onShareUpdatedItemWithTeam,
       onOpenPullRequest: onOpenUpdatedItemPullRequest,
@@ -1646,6 +1648,8 @@ export const LoroSidebar = memo(function LoroSidebar({
       onRenameUpdatedItem,
       onSetUpdatedItemParentConversation,
       onToggleUpdatedItemPinned,
+      onMoveUpdatedItemToFocus,
+      onSnoozeUpdatedItem,
       onCopyUpdatedItemUrl,
       onShareUpdatedItemWithTeam,
       onOpenUpdatedItemPullRequest,
@@ -1692,6 +1696,7 @@ export const LoroSidebar = memo(function LoroSidebar({
     !topContent &&
     !hasPinnedItems &&
     !afterSessionListContent &&
+    !statusTiers?.settled.length &&
     !sessionListProps?.isLoading;
   const chatScopeIsFiltered = chatScope === 'my' || chatScopeNarrowed;
   const workspaceEmptyState = isWorkspaceEmpty ? (
@@ -2273,9 +2278,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     headerAction={sectionHeaderFilterAction ?? undefined}
                     actions={pinSectionActions}
                     onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
-                    onSettleSectionItem={
-                      organizeMode === 'status' ? onSettleUpdatedItem : undefined
-                    }
+                    onSettleSectionItem={onSettleUpdatedItem}
                     emptyTitle={mergedLabels.updated.emptyTitle}
                     emptyDescription={mergedLabels.updated.emptyDescription}
                     listProps={pinnedListProps}
@@ -2284,7 +2287,10 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : null}
               {organizeMode !== 'workspace' ? (
                 // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
-                !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
+                statusTiers ||
+                !hasPinnedItems ||
+                updatedIsLoading ||
+                Boolean(updatedItems?.length) ? (
                   <div
                     className={
                       hasPinnedItems ? undefined : stylex.props(shellStyles.pinnedStack).className
@@ -2330,7 +2336,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 ) : null
               ) : (
                 <>
-                  {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
+                  {/* pb-1 (not pb-3): the Repositories section, header and
                   repo list, renders just below as the sibling SessionList. */}
                   {topContent ? (
                     <div
@@ -2359,7 +2365,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   ) : null}
                   {afterSessionListContent}
-                  {statusTiers?.settled.length ? (
+                  {statusTiers ? (
                     // Settled conversations leave their groups for one section at the end.
                     <SidebarUpdatedSessionList
                       items={updatedItems ?? []}

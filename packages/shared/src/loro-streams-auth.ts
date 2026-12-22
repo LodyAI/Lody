@@ -21,6 +21,9 @@ export const LoroStreamsTokenResponseSchema = z.object({
   // sibling subdomains under this suffix instead of piling every SSE stream
   // onto the gateway origin. Validated again client-side before use.
   shardHostSuffix: z.string().min(1).max(253).optional(),
+  // Server-selected alternative Streams routes for this user (currently `tokyo`).
+  // Absent means the logical gateway only; unknown names are ignored by clients.
+  routeCandidates: z.array(z.string().max(32)).max(8).optional(),
 });
 
 export type LoroStreamsTokenRequest = z.infer<typeof LoroStreamsTokenRequestSchema>;
@@ -33,6 +36,7 @@ export type CachedLoroStreamsToken = {
   expiresAtMs: number;
   gatewayBaseUrl?: string;
   shardHostSuffix?: string;
+  routeCandidates?: readonly string[];
 };
 
 export const LORO_STREAMS_TOKEN_REFRESH_SKEW_MS = 30_000;
@@ -49,6 +53,7 @@ const CachedLoroStreamsTokenSchema = z.object({
   expiresAtMs: z.number().finite(),
   gatewayBaseUrl: z.string().url().optional(),
   shardHostSuffix: z.string().min(1).max(253).optional(),
+  routeCandidates: z.array(z.string().max(32)).max(8).optional(),
 });
 
 const EncryptedLoroStreamsTokenStorageSchema = z.object({

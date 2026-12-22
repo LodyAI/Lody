@@ -218,7 +218,7 @@ export function PluginSidebar({
       {active ? active.render(props, () => select(undefined)) : children}
       {list.filter((s) => s.kind === 'footer').map((s) => s.render(props))}
       {list.some((s) => s.kind === 'statusItem') && (
-        <footer aria-label="Plugin status">
+        <footer aria-label={t('plugins.statusBar', 'Plugin status')}>
           {list
             .filter((s) => s.kind === 'statusItem')
             .map((s) => s.render({ workspace: props.workspace }))}
@@ -488,11 +488,13 @@ export function useHasPluginInstallationSettings(
 
 export function PluginInstallationSettings({
   workspacePages = true,
+  hideSingleTitle = false,
   page,
   entry,
 }: {
   page?: string;
   workspacePages?: boolean;
+  hideSingleTitle?: boolean;
   entry: import('./client-host-provider').ClientCatalogInstallation;
 }) {
   const { t } = useTranslation();
@@ -504,9 +506,12 @@ export function PluginInstallationSettings({
       </Alert.Description>
     </Alert.Root>
   );
-  return installationSettingsSlots(entry, { workspacePages, page }).map((s) => (
+  const slots = installationSettingsSlots(entry, { workspacePages, page });
+  return slots.map((s) => (
     <section key={s.key}>
-      {s.title ? <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3> : null}
+      {s.title && !(hideSingleTitle && slots.length === 1) ? (
+        <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3>
+      ) : null}
       <div {...stylex.props(pluginPageStyles.body)}>
         {s.render(
           {

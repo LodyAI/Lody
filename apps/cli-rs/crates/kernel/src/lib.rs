@@ -21,10 +21,11 @@ pub use automation::{
     pull_request_checkpoint_id, workflow_checkpoint_id,
 };
 pub use delivery::{
-    AutoDeliverOptions, DELIVERY_EVENT_SOURCE, DELIVERY_EVENT_TYPE, DecideDeliveryInput,
-    DeliveryDecision, DeliveryGuardNoReason, DeliveryGuardOutcome, DeliveryGuardUnknownReason,
-    DeliveryLastStep, DeliveryPrAttempts, DeliveryProgress, DeliveryState, DeliveryStatus,
-    DeliveryStepDecision, DeliveryStepKind, PrCheckStatus, PrMergeability, PrProvider, PrStatus,
+    AutoDeliverOptions, DELIVERY_EVENT_SOURCE, DELIVERY_EVENT_TYPE,
+    DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON, DecideDeliveryInput, DeliveryDecision,
+    DeliveryGuardNoReason, DeliveryGuardOutcome, DeliveryGuardUnknownReason, DeliveryLastStep,
+    DeliveryPrAttempts, DeliveryProgress, DeliveryState, DeliveryStatus, DeliveryStepDecision,
+    DeliveryStepKind, PrCheckStatus, PrMergeability, PrProvider, PrStatus,
     PullRequestMergeQueueFailure, PullRequestSnapshot, StepOutcome, UnreportedCi,
     build_delivery_request_prompt, build_delivery_step_event_id, decide_delivery,
     delivery_checkpoint_id, delivery_step_current, is_session_busy_block_reason,

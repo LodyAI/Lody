@@ -394,7 +394,7 @@ export const localProjectsSectionCollapseStateAtom = atomWithStorage<Record<stri
 );
 
 /**
- * Whether the "GitHub Worktrees" section header is collapsed - persisted.
+ * Whether the "Repositories" section header is collapsed - persisted.
  */
 export const githubWorktreesSectionCollapsedAtom = atomWithStorage<boolean>(
   'lody-sidebar-github-worktrees-section-collapsed',
@@ -474,7 +474,7 @@ export type SidebarOrganizeMode = 'workspace' | 'updated' | 'status';
 
 /**
  * How the sidebar groups items.
- * - 'workspace' = group by Chats / Local Projects / GitHub Worktrees (default)
+ * - 'workspace' = group by Chats / Local Projects / Repositories (default)
  * - 'updated'   = single flat list sorted by latest-update recency
  * - 'status'    = the Status view: Pinned, then Focus / Later / Settled
  *                 (`specs/sidebar-status-view.md`)

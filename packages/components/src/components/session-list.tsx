@@ -33,6 +33,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import {
   Archive,
+  CheckCircle2,
   Trash2,
   ChevronDown,
   GitBranch,
@@ -66,6 +67,7 @@ import { useTranslation } from 'react-i18next';
 import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import {
   parsePullRequestUrl,
+  type GitHostKind,
   type LocalProjectHistoryProvider,
   type MachineId,
   type PrDisplayStatus,
@@ -99,11 +101,12 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
 import {
-  GitHubOwnerIcon,
+  RemoteRepoIcon,
   SessionPrIcon,
   SessionRowAuthorAvatar,
   SessionRowLeadingSlot,
   SessionRowMenuButton,
+  SidebarRowActionButton,
   SidebarRowArchiveButton,
   SidebarRowEndSlot,
   SessionMergeablePill,
@@ -628,6 +631,7 @@ export type SessionListRow = {
   machineName?: string | null;
   historyBackend?: SessionHistoryBackendKind;
   repoFullName?: string | null;
+  repoProvider?: GitHostKind | null;
   branchName: string;
   prUrl?: string | null;
   prNumber?: number | null;
@@ -725,6 +729,7 @@ export type SessionListProps = {
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSession?: (sessionId: string) => void;
+  onSettleSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
   /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
@@ -762,7 +767,7 @@ export type SessionListProps = {
   /** Content rendered below the standalone header action when no groups remain. */
   emptyState?: ReactNode;
   /**
-   * Header of the top-level section this list forms (GitHub Worktrees). The
+   * Header of the top-level section this list forms (Repositories). The
    * list renders it first in every state, inside its own root, so it pins while
    * the groups scroll beneath it and leaves with the list's last row.
    */
@@ -774,6 +779,7 @@ export type SessionRowGroup = {
   label: string;
   kind: 'repo' | 'chat' | 'projectGroup';
   repoFullName: string | null;
+  repoProvider?: GitHostKind | null;
   /** Set for `projectGroup` groups. */
   projectId?: string;
   /** A deleted Project group still listing its conversations: nothing to edit or start. */
@@ -847,6 +853,10 @@ export function sessionGroupOverflowsPreview(group: SessionRowGroup): boolean {
 function normalizeRepoFullName(value: SessionListRow['repoFullName']): string | null {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   return trimmed ? trimmed : null;
+}
+
+function resolveGroupRepoProvider(sessions: readonly SessionListRow[]): GitHostKind | null {
+  return sessions.find((session) => session.repoProvider)?.repoProvider ?? null;
 }
 
 function normalizePrUrl(value: SessionListRow['prUrl']): string | null {
@@ -963,13 +973,13 @@ export function buildGroups(
     const repoSessions = sessionsByRepoLower.get(lower);
     if (!repoSessions || repoSessions.length === 0) continue;
     const sortedSessions = sortSessionRowsByLatestMessage(repoSessions);
-    const displayRepoName =
-      normalizeRepoFullName(sortedSessions[0]?.repoFullName) || repoName;
+    const displayRepoName = normalizeRepoFullName(sortedSessions[0]?.repoFullName) || repoName;
     ordered.push({
       key: displayRepoName,
       label: displayRepoName,
       kind: 'repo',
       repoFullName: displayRepoName,
+      repoProvider: resolveGroupRepoProvider(repoSessions),
       collapsed: repo.collapsed,
       sessions: sortedSessions,
     });
@@ -990,6 +1000,7 @@ export function buildGroups(
       label: displayRepoName,
       kind: 'repo',
       repoFullName: displayRepoName,
+      repoProvider: resolveGroupRepoProvider(sortedSessions),
       collapsed: false,
       sessions: sortedSessions,
     });
@@ -1099,6 +1110,7 @@ type SessionGroupSectionProps = {
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSession?: (sessionId: string) => void;
+  onSettleSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
   /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
@@ -1156,6 +1168,7 @@ type SessionGroupRowProps = Pick<
   | 'onSelectSession'
   | 'onNavigateSessionTab'
   | 'onArchiveSession'
+  | 'onSettleSession'
   | 'onMarkSessionUnread'
   | 'onRenameSession'
   | 'onSetSessionParentConversation'
@@ -1175,6 +1188,7 @@ type SessionGroupRowProps = Pick<
   isSelected: boolean;
   groupKind: SessionRowGroup['kind'];
   groupRepoFullName: SessionRowGroup['repoFullName'];
+  groupRepoProvider?: SessionRowGroup['repoProvider'];
   showTreeGutter: boolean;
   /** The previous visible row is a top-level one, so this child is the first under its opener. */
   followsOpener: boolean;
@@ -1237,6 +1251,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   isSelected,
   groupKind,
   groupRepoFullName,
+  groupRepoProvider,
   showTreeGutter,
   followsOpener,
   isMobile,
@@ -1246,6 +1261,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   onSelectSession,
   onNavigateSessionTab,
   onArchiveSession,
+  onSettleSession,
   onMarkSessionUnread,
   onRenameSession,
   onSetSessionParentConversation,
@@ -1765,7 +1781,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
             }
             menu={hasMenuActions ? <SessionRowMenuButton label={moreActionsLabel} /> : undefined}
             archive={
-              showInlineArchive ? (
+              showInlineArchive && onSettleSession ? (
+                <SidebarRowActionButton
+                  label={t('sessions.contextMenu.settle', 'Settle')}
+                  icon={<CheckCircle2 size={14} aria-hidden="true" />}
+                  onConfirm={() => onSettleSession(session.sessionId)}
+                />
+              ) : showInlineArchive ? (
                 <SidebarRowArchiveButton
                   label={archiveTooltipLabel}
                   confirmLabel={archiveConfirmLabel}
@@ -1966,6 +1988,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
   // The hover info card (right side) carries the time / repo / branch / PR /
   // diff pulled out of the now single-line row. It is a hoverable card, so the
   // branch is copyable and the PR opens on click.
+  const rowRepoProvider: GitHostKind =
+    groupKind === 'repo'
+      ? (groupRepoProvider ?? session.repoProvider ?? 'github')
+      : (session.repoProvider ?? 'github');
+  const rowRepo = groupRepoFullName
+    ? { fullName: groupRepoFullName, provider: rowRepoProvider }
+    : null;
   const desktopRow = showInfoCard ? (
     <SessionInfoHoverCard
       extraContent={
@@ -1973,12 +2002,12 @@ const SessionGroupRow = memo(function SessionGroupRow({
       }
       key={session.sessionId}
       menuOpen={hasMenuActions && rowMenuOpen}
-      kind={isChatSession ? 'chat' : 'github'}
+      kind={isChatSession ? 'chat' : rowRepo?.provider === 'gitlab' ? 'gitlab' : 'github'}
       author={session.owner ?? undefined}
       title={session.title}
       isWorktree={session.isWorktree}
       latestMessageAt={session.latestMessageAt}
-      repoFullName={groupRepoFullName}
+      repo={rowRepo}
       machineName={session.machineName}
       historyBackend={session.historyBackend}
       branchName={session.branchName}
@@ -2256,6 +2285,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onArchiveRepoChats,
   onMarkSectionRead,
   onArchiveSession,
+  onSettleSession,
   onMarkSessionUnread,
   onRenameSession,
   onSetSessionParentConversation,
@@ -2378,7 +2408,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   const resolvedTrailingContent = trailingContent ?? (group.collapsed ? null : dragHandle);
   // A repo ("loro-dev/loro") is a second-level row like a project: 14px
   // regular in the sidebar row color with a 16px avatar and a hover fill.
-  // "Chats" is a top-level group label like a machine or GitHub Worktrees:
+  // "Chats" is a top-level group label like a machine or Repositories:
   // the shared group label type (small, bold, faint, no icon), no hover fill,
   // and it sticks over its conversations while they scroll.
   const isGroupLabel = group.kind === 'chat';
@@ -2517,8 +2547,9 @@ const SessionGroupSection = memo(function SessionGroupSection({
                         : undefined
                     }
                   >
-                    <GitHubOwnerIcon
+                    <RemoteRepoIcon
                       repoFullName={group.repoFullName}
+                      provider={group.repoProvider}
                       className={
                         stylex.props(
                           rowStyles.groupMark,
@@ -2625,7 +2656,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
             <button
               type="button"
               {...stylex.props(rowStyles.groupNewButton, rowStyles.groupControlReveal)}
-              aria-label="New session"
+              aria-label={t('sessions.sidebar.newSessionInGroup', 'New session')}
               onClick={() => onNew?.(group.repoFullName ?? undefined)}
             >
               <Plus {...stylex.props(rowStyles.smallGlyph)} />
@@ -2673,6 +2704,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 isSelected={node.item.sessionId === selectedSessionId}
                 groupKind={group.kind}
                 groupRepoFullName={group.repoFullName}
+                groupRepoProvider={group.repoProvider}
                 showTreeGutter={showTreeGutter}
                 followsOpener={visibleNodes[nodeIndex - 1]?.depth === 0}
                 isMobile={isMobile}
@@ -2682,6 +2714,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 onSelectSession={onSelectSession}
                 onNavigateSessionTab={onNavigateSessionTab}
                 onArchiveSession={onArchiveSession}
+                onSettleSession={onSettleSession}
                 onMarkSessionUnread={onMarkSessionUnread}
                 onRenameSession={onRenameSession}
                 onSetSessionParentConversation={onSetSessionParentConversation}
@@ -2818,6 +2851,7 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
   group: SessionRowGroup & { kind: 'repo'; repoFullName: string };
   canReorderRepos: boolean;
 }) {
+  const { t } = useTranslation();
   const {
     attributes,
     listeners,
@@ -2847,7 +2881,7 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
       type="button"
       ref={setActivatorNodeRef}
       {...stylex.props(rowStyles.dragHandle, rowStyles.groupControlReveal)}
-      aria-label="Reorder repo"
+      aria-label={t('sessions.sidebar.reorderRepo', 'Reorder repo')}
       {...attributes}
       {...listeners}
     >
@@ -2911,6 +2945,7 @@ export const SessionList = memo(function SessionList({
   onToggleRepoCollapsed,
   onToggleChatsCollapsed,
   onArchiveSession,
+  onSettleSession,
   onMarkSessionUnread,
   onRenameSession,
   onSetSessionParentConversation,
@@ -3064,7 +3099,9 @@ export const SessionList = memo(function SessionList({
     const nextRepoFullNames = arrayMove(repoIds, fromIndex, toIndex);
     const nextRepos: SessionListRepoState[] = nextRepoFullNames.map((repoFullName) => {
       const existing = repoStateByFullName.get(repoFullName.toLowerCase());
-      return existing ? { repoFullName, collapsed: existing.collapsed } : { repoFullName, collapsed: false };
+      return existing
+        ? { repoFullName, collapsed: existing.collapsed }
+        : { repoFullName, collapsed: false };
     });
 
     onMoveRepo?.({ activeRepoFullName, overRepoFullName, fromIndex, toIndex, nextRepos });
@@ -3111,6 +3148,7 @@ export const SessionList = memo(function SessionList({
                     onArchiveRepoChats={onArchiveRepoChats}
                     onMarkSectionRead={onMarkSectionRead}
                     onArchiveSession={onArchiveSession}
+                    onSettleSession={onSettleSession}
                     onMarkSessionUnread={onMarkSessionUnread}
                     onRenameSession={onRenameSession}
                     onSetSessionParentConversation={onSetSessionParentConversation}
@@ -3158,6 +3196,7 @@ export const SessionList = memo(function SessionList({
                   onToggleRepoCollapsed={onToggleRepoCollapsed}
                   onToggleChatsCollapsed={onToggleChatsCollapsed}
                   onArchiveSession={onArchiveSession}
+                  onSettleSession={onSettleSession}
                   onMarkSessionUnread={onMarkSessionUnread}
                   onRenameSession={onRenameSession}
                   onSetSessionParentConversation={onSetSessionParentConversation}

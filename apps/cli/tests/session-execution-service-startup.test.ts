@@ -236,6 +236,31 @@ describe('SessionExecutionService', () => {
     });
   });
 
+  it('resumes a conversation whose local project is no longer registered on this machine', async () => {
+    // One registration read: the retry only waits for a late sync, which never comes here.
+    vi.stubEnv('LODY_LOCAL_PROJECT_RESOLVE_MAX_ATTEMPTS', '1');
+    try {
+      const started: SessionConfig[] = [];
+      const result = await runSilentPromptTurn({
+        sessionId: 'unregistered-project-session',
+        hasPromptEventsForTurn: true,
+        meta: { project: { kind: 'local', localProjectId: 'removed-project' } },
+        restore: started,
+      });
+      // The session manager warns and degrades; the turn is not halted before it.
+      expect(result.failureMessages.join('\n')).not.toContain('Local project not found');
+      expect(started).toEqual([
+        expect.objectContaining({
+          resume: true,
+          workdir: undefined,
+          project: expect.objectContaining({ localProjectId: 'removed-project' }),
+        }),
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('keeps a snapshot turn pending until its original signed update becomes available', async () => {
     const f = encryptedExecutionFixture();
     let originalAvailable = false;

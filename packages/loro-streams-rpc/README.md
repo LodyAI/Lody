@@ -14,7 +14,7 @@ The package owns:
 - The web RPC client.
 - The CLI RPC server.
 
-## Code Collab v3 reads
+## Code Collab v3 reads and saves
 
 The [v3 protocol](../../specs/code-collab-v3.md) limits each request and reply
 to 256 KiB including the final encoded envelope. Files and Diff add body reads
@@ -22,7 +22,11 @@ to the Browse and DiffList capabilities. E2EE uses one signed frame. Ordinary
 Streams requires a verified target, a session grant and a device signature that
 also binds the reply stream. The owner-session content key alone cannot
 authenticate a caller. The public daemon leaves the ordinary adapter off
-without a trusted grant verifier. E2EE v3 Save stays disabled.
+without a trusted grant verifier. Encrypted saves require both Files and Save
+on the encrypted plane. The owner signs each operation, including status, and
+the daemon journals each original. Before delivering a reply, including a cached
+save result, the daemon checks the workspace and signer again. A lost commit
+reply is reconciled by save ID on that same plane.
 
 An opt-in Node Host injects its own read handler at the ordinary Streams boundary.
 It checks the signed device identity and requires HTTPS authorization scoped to

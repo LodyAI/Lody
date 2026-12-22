@@ -87,7 +87,7 @@ import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import {
-  GitHubOwnerIcon,
+  RemoteRepoIcon,
   SessionOpenedByTreeRow,
   SessionPrIcon,
   SessionMergeablePill,
@@ -149,6 +149,7 @@ import { CustomSnoozeDialog, type CustomSnoozeDialogTarget } from './sidebar-sta
 import { SidebarFocusDndContainer } from './sidebar-status-focus-dnd';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
 import type {
+  GitHostKind,
   LocalProjectHistoryProvider,
   PrDisplayStatus,
   SessionHistoryBackendKind,
@@ -207,16 +208,19 @@ export type SidebarUpdatedItem = {
   /**
    * Optional second-line label. Free-form per kind:
    *   - github: repo full name (e.g. "loro-dev/loro")
+   *   - gitlab: project path (e.g. "acme/platform")
    *   - local:  project name
    *   - chat:   nothing (falls back to sectionLabel)
    */
   subtitle?: string | null;
-  /** Repo full name; set for `kind === 'github'`, and for `kind === 'local'`
-   * rows whose project is linked to a GitHub repo. */
+  /** Repo full name; set for `kind === 'github'` / `kind === 'gitlab'`, and for
+   * `kind === 'local'` rows whose project is linked to a remote repo. */
   repoFullName?: string | null;
+  /** Remote Git host provider for `repoFullName`, including linked local rows. */
+  repoProvider?: GitHostKind | null;
   /**
    * Branch name surfaced via the row's context menu (Copy Current Branch).
-   * Only populated for `kind === 'github'` rows; absent otherwise.
+   * Populated for GitHub, GitLab, and local worktree rows.
    */
   branchName?: string | null;
   /** Name of the machine the session runs on, shown in the hover info card. */
@@ -362,7 +366,7 @@ export function buildSidebarUpdatedBuckets(
 ): SidebarUpdatedBucket[] {
   // A pin section keeps its header while empty: it is still a drop target.
   if (grouping === 'manual') return [{ key: 'all', items: [...items] }];
-  if (!items.length) return [];
+  if (!items.length && !tiers) return [];
   const byId = new Map(items.map((item) => [item.id, item]));
   const rowsOf = (rows: readonly StatusViewRow[]) =>
     flattenStatusViewRows(rows).flatMap((row) => {
@@ -371,7 +375,7 @@ export function buildSidebarUpdatedBuckets(
     });
   if (grouping === 'settled') {
     const settled = tiers ? rowsOf(tiers.settled) : [];
-    return settled.length ? [{ key: 'settled', items: settled }] : [];
+    return [{ key: 'settled', items: settled }];
   }
   if (grouping === 'recency') {
     if (!tiers) return [{ key: 'all', items: sortUpdatedItems(items) }];
@@ -380,14 +384,14 @@ export function buildSidebarUpdatedBuckets(
     const rest = items.filter((item) => !settledIds.has(item.id));
     return [
       ...(rest.length ? [{ key: 'all' as const, items: sortUpdatedItems(rest) }] : []),
-      ...(settled.length ? [{ key: 'settled' as const, items: settled }] : []),
+      { key: 'settled' as const, items: settled },
     ];
   }
   const resolved = tiers ?? buildStatusViewTiers(items.map(toStatusViewSession), nowMs);
   return STATUS_VIEW_TIERS.flatMap<SidebarUpdatedBucket>((key) => {
     const rows = rowsOf(resolved[key]);
     // Keep Focus mounted even when empty so Later/Settled rows can be dragged back into it.
-    if (!rows.length) return key === 'focus' ? [{ key, items: [] }] : [];
+    if (!rows.length && key === 'later') return [];
     return [{ key, items: rows }];
   });
 }
@@ -576,9 +580,9 @@ export type SidebarUpdatedSessionListProps = {
   /** Open the share-with-team confirmation for a private session. */
   onShareItemWithTeam?: (id: string) => void;
   /**
-   * Open the GitHub PR for a row. Only invoked for `kind === 'github'` items
-   * with a `prUrl`. Mirrors `SessionList.onOpenPullRequest` so both organize
-   * modes route PR opens through the same internal navigation path.
+   * Open the pull/merge request for a row carrying a `prUrl`. Mirrors
+   * `SessionList.onOpenPullRequest` so both organize modes route PR/MR opens
+   * through the same internal navigation path.
    */
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
   /**
@@ -669,6 +673,10 @@ const defaultLabels: SidebarUpdatedSessionListLabels = {
  * flags ignore nesting: `UpdatedItemRow` drops them for nested children,
  * while the connector asks about the opener, which is never nested.
  */
+function isRemoteRepoKind(kind: SidebarUpdatedItemKind): boolean {
+  return kind === 'github' || kind === 'gitlab';
+}
+
 function updatedItemMetaLines(
   item: SidebarUpdatedItem,
   showProjectContext: boolean,
@@ -677,7 +685,9 @@ function updatedItemMetaLines(
   const branchName = typeof item.branchName === 'string' ? item.branchName.trim() : '';
   const project = showProjectContext;
   const branch =
-    showBranchContext && (item.kind === 'github' || item.isWorktree === true) && branchName !== '';
+    showBranchContext &&
+    (isRemoteRepoKind(item.kind) || item.isWorktree === true) &&
+    branchName !== '';
   return { project, branch, meta: project || branch };
 }
 
@@ -893,7 +903,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
     );
   }
 
-  if (!items.length && !preserveOrder) {
+  if (!items.length && !preserveOrder && !statusTiers) {
     return (
       <div {...stylex.props(updatedStyles.listStack)}>
         {headerAction ? <HeaderActionRow action={headerAction} /> : null}
@@ -999,8 +1009,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
             nodes: EMPTY_TREE_NODES,
             collapsedActivity: null,
           };
-          const showBucketCount =
-            (bucket.key === 'later' || bucket.key === 'settled') && bucket.items.length > 0;
+          const showBucketCount = bucket.key === 'later' || bucket.key === 'settled';
           const headerLabel = showBucketCount ? (
             <span {...stylex.props(themeStyles.row)}>
               <span>{bucketLabels[bucket.key]}</span>
@@ -1118,17 +1127,13 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             onSetParentConversation={onSetItemParentConversation}
                             onTogglePin={onTogglePinItem}
                             onSnooze={bucketStatusActions ? onSnoozeItem : undefined}
-                            onSettle={
-                              bucketStatusActions && (!isPinSection || node.item.isPinned)
-                                ? onSettleItem
-                                : undefined
-                            }
+                            onSettle={bucket.key === 'settled' ? undefined : onSettleItem}
                             onMoveToFocus={bucketStatusActions ? onMoveItemToFocus : undefined}
                             onBeginCustomSnooze={
                               bucketStatusActions ? beginCustomSnooze : undefined
                             }
                             showSnoozeCountdown={bucketStatusActions && !isPinSection}
-                            showStatusActions={bucketStatusActions}
+                            inNamedSection={isPinSection && pinSectionId != null}
                             onCopyUrl={onCopyItemUrl}
                             onShareWithTeam={onShareItemWithTeam}
                             onOpenPullRequest={onOpenPullRequest}
@@ -1251,8 +1256,45 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
 
 SidebarUpdatedSessionList.displayName = 'SidebarUpdatedSessionList';
 
-function UpdatedGitHubOwnerMark({ repoFullName }: { repoFullName: string | null }) {
-  return <GitHubOwnerIcon repoFullName={repoFullName} {...stylex.props(updatedStyles.ownerIcon)} />;
+function renderUpdatedItemProjectMark(
+  item: SidebarUpdatedItem,
+  repoFullName: string | null
+): React.ReactNode {
+  if (item.projectGroup) {
+    return (
+      <Folders
+        {...stylex.props(updatedStyles.projectGroupGlyph)}
+        strokeWidth={1.75}
+        aria-hidden="true"
+      />
+    );
+  }
+  switch (item.kind) {
+    case 'github':
+    case 'gitlab':
+      return (
+        <RemoteRepoIcon
+          repoFullName={repoFullName}
+          provider={item.kind}
+          className={
+            stylex.props(item.kind === 'github' ? updatedStyles.ownerIcon : updatedStyles.glyph12)
+              .className
+          }
+        />
+      );
+    case 'local':
+      return (
+        <Folder {...stylex.props(updatedStyles.glyph12)} strokeWidth={1.75} aria-hidden="true" />
+      );
+    case 'chat':
+      return (
+        <MessageCircle
+          {...stylex.props(updatedStyles.glyph12)}
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+      );
+  }
 }
 
 function UpdatedItemProjectLine({ item }: { item: SidebarUpdatedItem }) {
@@ -1260,19 +1302,7 @@ function UpdatedItemProjectLine({ item }: { item: SidebarUpdatedItem }) {
   if (!label) return null;
   const repoFullName = item.repoFullName ?? (item.kind === 'github' ? label : null);
   const isGithub = item.kind === 'github';
-  const mark = item.projectGroup ? (
-    <Folders
-      {...stylex.props(updatedStyles.projectGroupGlyph)}
-      strokeWidth={1.75}
-      aria-hidden="true"
-    />
-  ) : isGithub ? (
-    <UpdatedGitHubOwnerMark repoFullName={repoFullName} />
-  ) : item.kind === 'local' ? (
-    <Folder {...stylex.props(updatedStyles.glyph12)} strokeWidth={1.75} aria-hidden="true" />
-  ) : (
-    <MessageCircle {...stylex.props(updatedStyles.glyph12)} strokeWidth={1.75} aria-hidden="true" />
-  );
+  const mark = renderUpdatedItemProjectMark(item, repoFullName);
   return (
     <div
       data-sidebar-updated-project={item.kind}
@@ -1319,11 +1349,7 @@ type UpdatedItemRowProps = {
   onMoveToFocus?: (id: string) => void;
   onBeginCustomSnooze?: (id: string, title: string) => void;
   showSnoozeCountdown?: boolean;
-  /**
-   * Status view: Focus and Later rows replace the hover Archive button with a
-   * one-click Settle ("mark as completed") action; Settled rows keep Archive.
-   */
-  showStatusActions?: boolean;
+  inNamedSection: boolean;
   onCopyUrl?: (id: string) => void;
   onShareWithTeam?: (id: string) => void;
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
@@ -1391,7 +1417,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   onMoveToFocus,
   onBeginCustomSnooze,
   showSnoozeCountdown = false,
-  showStatusActions = false,
+  inNamedSection,
   onCopyUrl,
   onShareWithTeam,
   onOpenPullRequest,
@@ -1423,11 +1449,10 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   const showPr = Boolean(prUrl);
   const addedLines = typeof item.addedLines === 'number' ? item.addedLines : 0;
   const deletedLines = typeof item.deletedLines === 'number' ? item.deletedLines : 0;
-  // +/- diff stats only exist for repo (worktree) sessions. Local-project and
-  // chat rows never have a meaningful change count; rendering 0/0 there would
-  // be noise. Workspace mode reaches the same conclusion structurally because
-  // only github rows pass through SessionList's diff path.
-  const hasChanges = item.kind === 'github' && (addedLines !== 0 || deletedLines !== 0);
+  // +/- diff stats only exist for remote repo (worktree) sessions. Local-project
+  // and chat rows never have a meaningful change count; rendering 0/0 there would
+  // be noise.
+  const hasChanges = isRemoteRepoKind(item.kind) && (addedLines !== 0 || deletedLines !== 0);
   // A merged/closed PR can leave a stale "clean/mergeable" record in
   // `pullRequestState` (the webhook fan-out sets status='merged' but can't
   // clear that field, and the poller stops observing terminal PRs). Gate the
@@ -1474,19 +1499,16 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     showSnoozeCountdown && typeof item.snoozedUntil === 'number'
       ? formatSnoozeCountdown(item.snoozedUntil, nowMs)
       : null;
-  const canSnooze = !readOnly && typeof onSnooze === 'function';
+  const canSnooze =
+    !readOnly && typeof onSnooze === 'function' && (!item.isPinned || inNamedSection);
   const canSettle =
     !readOnly &&
     typeof onSettle === 'function' &&
     (Boolean(item.isPinned) || statusGroup !== 'settled');
-  // The Status view trades Archive's two-step destructive action for a
-  // one-click Settle on Focus/Later rows and pinned rows in custom pin
-  // sections; Settled rows and the default Pinned section keep Archive in
-  // the hover slot. Other organize modes always show Archive.
-  const showInlineSettle = canSettle && !isMobile && showStatusActions;
+  const showInlineSettle = canSettle && !isMobile;
   const showInlineArchive = canArchive && !isMobile && !showInlineSettle;
   const canMoveToFocus =
-    !readOnly && typeof onMoveToFocus === 'function' && statusGroup !== 'focus';
+    !readOnly && typeof onMoveToFocus === 'function' && (inNamedSection || statusGroup !== 'focus');
   const canCopyUrl = typeof onCopyUrl === 'function';
   // Copy URL stays available for private sessions (the link still works for
   // the owner); sharing is a separate menu item shown only while the
@@ -1852,6 +1874,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
           now={now}
           openedByOpener={openedByOpener}
           canTogglePin={canTogglePin}
+          isDefaultPin={Boolean(item.isPinned) && !inNamedSection}
           pinSectionMenu={pinSectionMenu}
           canSnooze={canSnooze}
           canSettle={canSettle}
@@ -1889,6 +1912,14 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     row
   );
 
+  const rowRepoProvider: GitHostKind =
+    item.kind === 'gitlab'
+      ? 'gitlab'
+      : item.kind === 'github'
+        ? 'github'
+        : (item.repoProvider ?? 'github');
+  const rowRepo = repoFullName ? { fullName: repoFullName, provider: rowRepoProvider } : null;
+
   return (
     <SessionInfoHoverCard
       menuOpen={rowMenuOpen}
@@ -1899,7 +1930,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       isWorktree={item.isWorktree}
       latestMessageAt={item.latestMessageAt}
       now={now}
-      repoFullName={repoFullName}
+      repo={rowRepo}
       // Local items carry the folder name as their subtitle; surface it in the card
       // so a local session in the Updated list isn't left with only title + time.
       folderName={item.kind === 'local' ? (item.subtitle ?? undefined) : undefined}
@@ -1932,6 +1963,7 @@ function UpdatedItemRowMenuItems({
   now,
   openedByOpener,
   canTogglePin,
+  isDefaultPin,
   pinSectionMenu,
   canSnooze,
   canSettle,
@@ -1967,6 +1999,7 @@ function UpdatedItemRowMenuItems({
   now: Date;
   openedByOpener: Extract<SessionRowOpenedByTreeSlot, { kind: 'opener' }> | null;
   canTogglePin: boolean;
+  isDefaultPin: boolean;
   pinSectionMenu?: SidebarPinSectionMenu;
   canSnooze: boolean;
   canSettle: boolean;
@@ -2009,12 +2042,12 @@ function UpdatedItemRowMenuItems({
       />
       {canTogglePin ? (
         <ContextMenu.Item
-          icon={item.isPinned ? PinOff : Pin}
+          icon={isDefaultPin ? PinOff : Pin}
           onClick={() => {
-            onTogglePin?.(item.id, !item.isPinned);
+            onTogglePin?.(item.id, !isDefaultPin);
           }}
         >
-          {item.isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
+          {isDefaultPin ? contextMenuLabels.unpin : contextMenuLabels.pin}
         </ContextMenu.Item>
       ) : null}
       {pinSectionMenu ? (

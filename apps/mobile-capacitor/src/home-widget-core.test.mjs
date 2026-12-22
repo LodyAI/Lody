@@ -799,6 +799,16 @@ void test('quota projection keeps actual percentages, named windows and distinct
   const missing = source('missing', 'claude');
   missing.windows = [{ label: '5h', remainingPercent: NaN, resetsAt: null }];
   assert.deepEqual(buildProviderQuotaWidgetSummary({ ...input, sources: [missing] }).providers, []);
+  // An unnamed machine is named in the widget's language, not always in English.
+  const unnamed = source('unnamed', 'claude');
+  unnamed.machineName = '  ';
+  const machineNameIn = (locale) =>
+    buildProviderQuotaWidgetSummary({ ...input, locale, sources: [unnamed] }).providers[0]
+      .machineName;
+  assert.equal(machineNameIn('zh_Hant'), '電腦');
+  assert.equal(machineNameIn('ja'), 'コンピュータ');
+  assert.equal(machineNameIn('en'), 'Computer');
+  assert.equal(machineNameIn('unknown'), 'Computer');
 });
 
 function quotaFixtureSource(usedPercent = 24) {

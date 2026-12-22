@@ -13,6 +13,8 @@ export type E2eeContentToken = {
   token: string;
   bucketId: string;
   gatewayBaseUrl: string;
+  /** Server-selected alternative Streams routes (currently `tokyo`); absent means the gateway only. */
+  routeCandidates?: string[];
   expiresIn: number;
   expiresAt: number;
 };

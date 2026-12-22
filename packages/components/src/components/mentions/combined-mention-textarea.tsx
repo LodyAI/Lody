@@ -80,7 +80,11 @@ import {
 } from '@/components/mentions/mention-skill-source';
 import { getAgentRoleEmoji, type AcpCommandSummary, type MachineId } from '@lody/shared';
 import { Mention, MentionInput, MentionLabel, useMentionContext } from '@/ui/mention';
-import type { Mention as MentionRange, MentionChipResolver } from '@/ui/mention/index';
+import type {
+  Mention as MentionRange,
+  MentionChipResolver,
+  PreparedMention,
+} from '@/ui/mention/index';
 import { Textarea, type TextareaProps } from '@lody/ui/textarea';
 import type { ComposerInputElement } from '@/ui/mention/composer-input';
 import { parseMentionNamespaceSearch } from '@/ui/mention/mention-trigger';
@@ -738,6 +742,16 @@ export type CombinedMentionTextareaHandle = {
     replaceEnd: number;
   }) => boolean;
   /**
+   * Replace `[at, replaceEnd]` with prepared text and its own ranges (used by
+   * Slash Hub Prompt Shortcuts), so a body's Role, file or skill references stay
+   * mentions instead of plain text.
+   */
+  insertPreparedMentions: (request: {
+    prepared: PreparedMention;
+    at: number;
+    replaceEnd: number;
+  }) => boolean;
+  /**
    * Insert a committed `/command` mention replacing `[at, replaceEnd]` (used by Slash Hub ACP commands).
    */
   insertCommandMention: (request: {
@@ -832,6 +846,17 @@ function MentionActionsBridge({
           at,
           replaceEnd,
           suffix: ' ',
+        });
+        return true;
+      },
+      insertPreparedMentions: ({ prepared, at, replaceEnd }) => {
+        if (context.disabled || context.readonly) return false;
+        onMentionInsert({
+          text: prepared.text,
+          value: '',
+          mentions: prepared.mentions,
+          at,
+          replaceEnd,
         });
         return true;
       },
@@ -1345,6 +1370,15 @@ export const CombinedMentionTextarea = React.forwardRef<
       },
       []
     );
+    const handleInsertPreparedPrompt = React.useCallback(
+      (prepared: PreparedMention, replaceStart: number, replaceEnd: number) =>
+        internalActionsBridgeRef.current?.insertPreparedMentions({
+          prepared,
+          at: replaceStart,
+          replaceEnd,
+        }) ?? false,
+      []
+    );
     const enableMentions =
       enableAtMentions ||
       enableCommandMentions ||
@@ -1551,6 +1585,7 @@ export const CombinedMentionTextarea = React.forwardRef<
             promptShortcutSource={promptShortcutSource}
             onInsertAgentRoleMention={handleInsertAgentRoleMention}
             onInsertCommandMention={handleInsertCommandMention}
+            onInsertPreparedPrompt={handleInsertPreparedPrompt}
             disabled={props.disabled || props.readOnly}
           />
         ) : null}

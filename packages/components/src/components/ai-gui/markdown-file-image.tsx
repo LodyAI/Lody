@@ -22,6 +22,7 @@ import {
   ZoomableImageViewer,
   useImageExportContextMenu,
 } from '@/components/shared/zoomable-image-viewer';
+import { getSessionFileErrorPresentation } from '@/components/sessions/session-file-error-state';
 import { MessageSelectionContext } from './message-selection';
 import { SessionReadonlyContext } from './session-readonly-context';
 
@@ -186,7 +187,12 @@ function FileImage({
       try {
         const result = await provider.openFile(path);
         if (cancelled) return;
-        if (result.status === 'unavailable') throw new Error(result.message ?? result.reason);
+        if (result.status === 'unavailable') {
+          throw new Error(
+            getSessionFileErrorPresentation(result.message ?? '', result.reason, tRef.current)
+              .title
+          );
+        }
         const { snapshot } = result;
         const mime = getImageMimeTypeForPath(result.entry.path);
         if (!mime)

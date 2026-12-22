@@ -1517,10 +1517,16 @@ describe('useCodeCollabSessionFileProvider', () => {
     }
   });
 
-  const remoteModes = ['e2ee', 'streams', 'streams-save', 'streams-read-role'] as const;
+  const remoteModes = [
+    'e2ee',
+    'e2ee-save',
+    'streams',
+    'streams-save',
+    'streams-read-role',
+  ] as const;
   it.each(remoteModes)('%s v3 reads and save gates', async (mode) => {
-    const canSave = mode === 'streams-save';
-    const expectedPlane = mode === 'e2ee' ? 'e2ee' : 'streams';
+    const canSave = mode === 'streams-save' || mode === 'e2ee-save';
+    const expectedPlane = mode.startsWith('e2ee') ? 'e2ee' : 'streams';
     const ordinary = expectedPlane === 'streams';
     const saves: CodeCollabV3SaveRequest[] = [];
     const draft = 'x'.repeat(65536) + '世界';
@@ -1599,7 +1605,7 @@ describe('useCodeCollabSessionFileProvider', () => {
           machine: MachineId,
           req: CodeCollabV3SaveRequest
         ): Promise<CodeCollabV3SaveResponse | null> => {
-          expect(plane).toBe('streams');
+          expect(plane).toBe(expectedPlane);
           expect(machine).toBe(machineId);
           saves.push(req);
           switch (req.op) {
@@ -1646,6 +1652,7 @@ describe('useCodeCollabSessionFileProvider', () => {
                   codeCollabV3E2eeFiles: 1,
                   codeCollabV3E2eeDiffList: 1,
                   codeCollabV3E2eeDiff: 1,
+                  ...(canSave ? { codeCollabV3E2eeSave: 1 } : {}),
                 },
           };
         },

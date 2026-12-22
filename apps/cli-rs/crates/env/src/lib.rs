@@ -32,6 +32,12 @@ pub mod keys {
     pub const LODY_ELECTRON_SESSION_TOKEN: &str = "LODY_ELECTRON_SESSION_TOKEN";
     pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
     pub const LODY_SERVER_URL: &str = "LODY_SERVER_URL";
+    pub const LODY_LORO_STREAMS_BASE_URL: &str = "LODY_LORO_STREAMS_BASE_URL";
+    pub const LODY_DESKTOP_SELFHOST_ORIGIN: &str = "LODY_DESKTOP_SELFHOST_ORIGIN";
+    pub const LODY_CA_BUNDLE: &str = "LODY_CA_BUNDLE";
+    pub const NODE_EXTRA_CA_CERTS: &str = "NODE_EXTRA_CA_CERTS";
+    pub const SSL_CERT_FILE: &str = "SSL_CERT_FILE";
+    pub const LODY_E2E_CA_CERT: &str = "LODY_E2E_CA_CERT";
     pub const LODY_CODE_COLLAB_V3_STREAMS_SAVE: &str = "LODY_CODE_COLLAB_V3_STREAMS_SAVE";
     pub const LODY_CODE_COLLAB_V3_STREAMS_READ: &str = "LODY_CODE_COLLAB_V3_STREAMS_READ";
     pub const LODY_LORO_STREAMS_WS_ENABLED: &str = "LODY_LORO_STREAMS_WS_ENABLED";
@@ -292,6 +298,9 @@ pub struct HostEnv {
     pub auth_url: Option<String>,
     pub auth_site_url: Option<String>,
     pub server_url: Option<String>,
+    pub loro_streams_base_url: Option<String>,
+    pub desktop_selfhost_origin: Option<String>,
+    pub custom_ca_bundle_path: Option<PathBuf>,
     pub loro_streams_ws_enabled: bool,
     pub loro_max_heap_mb: Option<u64>,
     pub https_proxy: Option<String>,
@@ -335,6 +344,9 @@ impl std::fmt::Debug for HostEnv {
             .field("auth_url", &self.auth_url)
             .field("auth_site_url", &self.auth_site_url)
             .field("server_url", &self.server_url)
+            .field("loro_streams_base_url", &self.loro_streams_base_url)
+            .field("desktop_selfhost_origin", &self.desktop_selfhost_origin)
+            .field("custom_ca_bundle_path", &self.custom_ca_bundle_path)
             .field("loro_streams_ws_enabled", &self.loro_streams_ws_enabled)
             .field("loro_max_heap_mb", &self.loro_max_heap_mb)
             .field("https_proxy", &self.https_proxy)
@@ -347,6 +359,24 @@ impl std::fmt::Debug for HostEnv {
             .field("inherited_env", &redacted_inherited)
             .finish()
     }
+}
+
+/// Cloud composition a release build may embed so a standalone install, which has no deployer
+/// environment, still connects to the cloud it was published for. Every value is `None` unless
+/// the packaging step exports the `LODY_BUILD_*` variables, so ordinary builds stay local-only.
+fn build_defaults() -> Vec<(&'static str, &'static str)> {
+    [
+        (keys::LODY_PLATFORM, option_env!("LODY_BUILD_PLATFORM")),
+        (keys::LODY_AUTH_URL, option_env!("LODY_BUILD_AUTH_URL")),
+        (
+            keys::LODY_AUTH_SITE_URL,
+            option_env!("LODY_BUILD_AUTH_SITE_URL"),
+        ),
+        (keys::LODY_SERVER_URL, option_env!("LODY_BUILD_SERVER_URL")),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key, value)))
+    .collect()
 }
 
 impl HostEnv {
@@ -362,6 +392,26 @@ impl HostEnv {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::from_lookup_with_build_defaults(lookup, &build_defaults())
+    }
+
+    /// Resolves the host environment where `defaults` supply only the variables `lookup` leaves
+    /// unset, so a deployer's environment always overrides what the binary was built with.
+    pub fn from_lookup_with_build_defaults<F>(
+        lookup: F,
+        defaults: &[(&str, &str)],
+    ) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let lookup = |key: &str| {
+            lookup(key).or_else(|| {
+                defaults
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
         let trimmed = |key: &str| {
             lookup(key)
                 .map(|v| v.trim().to_string())
@@ -415,14 +465,22 @@ impl HostEnv {
             .filter(|&n| n >= 1)
             .unwrap_or(DEFAULT_MAX_CONCURRENT_ACP_SESSION_STARTS);
         let electron_run_as_node = trimmed(keys::ELECTRON_RUN_AS_NODE);
-        let (auth_url, auth_site_url, server_url) = match platform {
-            InstallationPlatform::Local => (None, None, None),
-            InstallationPlatform::Cloud => (
-                trimmed(keys::LODY_AUTH_URL),
-                trimmed(keys::LODY_AUTH_SITE_URL),
-                trimmed(keys::LODY_SERVER_URL),
-            ),
-        };
+        let (auth_url, auth_site_url, server_url, loro_streams_base_url, desktop_selfhost_origin) =
+            match platform {
+                InstallationPlatform::Local => (None, None, None, None, None),
+                InstallationPlatform::Cloud => (
+                    trimmed(keys::LODY_AUTH_URL),
+                    trimmed(keys::LODY_AUTH_SITE_URL),
+                    trimmed(keys::LODY_SERVER_URL),
+                    trimmed(keys::LODY_LORO_STREAMS_BASE_URL),
+                    trimmed(keys::LODY_DESKTOP_SELFHOST_ORIGIN),
+                ),
+            };
+        let custom_ca_bundle_path = trimmed(keys::LODY_CA_BUNDLE)
+            .or_else(|| trimmed(keys::NODE_EXTRA_CA_CERTS))
+            .or_else(|| trimmed(keys::SSL_CERT_FILE))
+            .or_else(|| trimmed(keys::LODY_E2E_CA_CERT))
+            .map(PathBuf::from);
         let loro_streams_ws_enabled = trimmed(keys::LODY_LORO_STREAMS_WS_ENABLED)
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
             .unwrap_or(true);
@@ -496,6 +554,9 @@ impl HostEnv {
             auth_url,
             auth_site_url,
             server_url,
+            loro_streams_base_url,
+            desktop_selfhost_origin,
+            custom_ca_bundle_path,
             loro_streams_ws_enabled,
             loro_max_heap_mb,
             https_proxy,
@@ -614,6 +675,15 @@ impl HostEnv {
             pid,
             launch_mode: launch_mode.to_string(),
         })
+    }
+
+    /// Whether terminal ANSI colors are permitted by `NO_COLOR` and `TERM`.
+    #[must_use]
+    pub fn terminal_color_allowed(&self) -> bool {
+        if self.inherited_env.contains_key(keys::NO_COLOR) {
+            return false;
+        }
+        self.inherited_env.get(keys::TERM).map(String::as_str) != Some("dumb")
     }
 
     pub fn automation_command_env(&self) -> BTreeMap<String, String> {
@@ -1207,6 +1277,44 @@ mod tests {
         let unset = HostEnv::from_lookup(|_| None).unwrap();
         assert!(!unset.e2ee_dev_custody);
         assert_eq!(unset.e2ee_offer_env, None);
+    }
+
+    /// A standalone install has no deployer environment: its build-time cloud composition
+    /// applies, and anything the caller does set (even a different platform) wins.
+    #[test]
+    fn build_defaults_fill_only_what_the_environment_leaves_unset() {
+        let defaults = [
+            (keys::LODY_PLATFORM, "cloud"),
+            (keys::LODY_AUTH_URL, "https://auth.example.test"),
+            (keys::LODY_AUTH_SITE_URL, "https://site.example.test"),
+            (keys::LODY_SERVER_URL, "https://server.example.test"),
+        ];
+        let bare = HostEnv::from_lookup_with_build_defaults(|_| None, &defaults).unwrap();
+        assert_eq!(bare.platform, InstallationPlatform::Cloud);
+        assert_eq!(bare.auth_url.as_deref(), Some("https://auth.example.test"));
+        assert_eq!(
+            bare.server_url.as_deref(),
+            Some("https://server.example.test")
+        );
+
+        let overridden = BTreeMap::from([
+            (keys::LODY_PLATFORM.to_string(), "local".to_string()),
+            (
+                keys::LODY_SERVER_URL.to_string(),
+                "https://other.test".to_string(),
+            ),
+        ]);
+        let local =
+            HostEnv::from_lookup_with_build_defaults(|k| overridden.get(k).cloned(), &defaults)
+                .unwrap();
+        assert_eq!(local.platform, InstallationPlatform::Local);
+        assert_eq!(local.server_url, None);
+        let mut cloud = overridden;
+        cloud.insert(keys::LODY_PLATFORM.to_string(), "cloud".to_string());
+        let cloud =
+            HostEnv::from_lookup_with_build_defaults(|k| cloud.get(k).cloned(), &defaults).unwrap();
+        assert_eq!(cloud.server_url.as_deref(), Some("https://other.test"));
+        assert_eq!(cloud.auth_url.as_deref(), Some("https://auth.example.test"));
     }
 
     #[test]

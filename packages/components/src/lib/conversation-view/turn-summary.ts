@@ -1,6 +1,7 @@
+import { assistantItemIndex } from '../assistant-item-index';
 import type { MessageContent, SessionHistory } from '@lody/shared';
 import { normalizeMessageContent } from '../../components/ai-gui/message-content-guards';
-import { firstTextOf, proseLengthOf } from '../conversation-outline';
+import { firstTextOf, proseLengthOf, SUMMARY_PROSE_LIMIT } from '../conversation-outline';
 import type { LoroList, LoroMap, LoroText } from 'loro-crdt';
 import { TURN_SUMMARY_HEAD_CHARS, type TurnSummary } from './types';
 
@@ -13,6 +14,11 @@ import { TURN_SUMMARY_HEAD_CHARS, type TurnSummary } from './types';
  * make a round's title and tick weight change the moment it is evicted.
  */
 export function summarizeTurn(entry: Pick<SessionHistory, 'items'>): TurnSummary {
+  const indexed = assistantItemIndex(entry.items);
+  if (indexed) {
+    const { headText, textChars, toolCalls, thoughts } = indexed;
+    return { headText, textChars, toolCalls, thoughts };
+  }
   const items = (Array.isArray(entry.items) ? entry.items : [])
     .map(normalizeMessageContent)
     .filter((item): item is MessageContent => item !== null);
@@ -69,7 +75,7 @@ export function summarizeTurnShallow(turnMap: LoroMap): TurnSummary {
       const type = map.get('type');
       if (type === 'text') {
         const text = map.get('text');
-        textChars += textLength(text);
+        if (textChars < SUMMARY_PROSE_LIMIT) textChars += textLength(text);
         if (!headText) {
           const head =
             typeof text === 'string'
@@ -84,20 +90,25 @@ export function summarizeTurnShallow(turnMap: LoroMap): TurnSummary {
         }
       } else if (type === 'bot_message') {
         const body = map.get('body');
-        textChars += textLength(body);
+        if (textChars < SUMMARY_PROSE_LIMIT) textChars += textLength(body);
         if (!coordinatorHeadText && typeof body === 'string') {
           const head = body.slice(0, TURN_SUMMARY_HEAD_CHARS);
           if (head.trim()) coordinatorHeadText = head;
         }
       } else if (type === 'thought') {
         thoughts += 1;
-        textChars += textLength(map.get('text'));
+        if (textChars < SUMMARY_PROSE_LIMIT) textChars += textLength(map.get('text'));
       } else if (type === 'tool_call') {
         toolCalls += 1;
       } else if (type === 'proposed_plan') {
-        textChars += textLength(map.get('markdown'));
+        if (textChars < SUMMARY_PROSE_LIMIT) textChars += textLength(map.get('markdown'));
       }
     }
   }
-  return { headText: coordinatorHeadText || headText, textChars, toolCalls, thoughts };
+  return {
+    headText: coordinatorHeadText || headText,
+    textChars: Math.min(SUMMARY_PROSE_LIMIT, textChars),
+    toolCalls,
+    thoughts,
+  };
 }

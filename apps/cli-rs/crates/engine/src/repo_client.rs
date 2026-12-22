@@ -1,7 +1,7 @@
 use crate::hub::{LoroEngineHub, map_v2_err, value_to_wire, wire_to_value};
 use crate::session_loro::{
     list_session_meta_snapshots_paged, meta_fields_to_snapshot, read_session_meta_fields,
-    write_session_meta_entry,
+    resolve_session_pull_request_links, write_session_meta_entry,
 };
 use lody_ports::{
     DataPlaneRoom, EnginePort, EpochKeyMaterial, MachineSignTurnRequest, MachineSignedTurnIntent,
@@ -240,6 +240,32 @@ impl EnginePort for RepoEngineClient {
             &session_id.0,
             &fields,
         )))
+    }
+
+    fn read_effective_linked_pull_requests(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Option<Vec<lody_ports::SessionPullRequestLink>>> {
+        let Some(fields) = read_session_meta_fields(&self.hub, workspace_id, &session_id.0)? else {
+            return Ok(None);
+        };
+        let own = resolve_session_pull_request_links(&fields);
+        if !own.is_empty() {
+            return Ok(Some(own));
+        }
+        let Some(parent) = fields
+            .get("parentSessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|parent| !parent.is_empty())
+        else {
+            return Ok(Some(Vec::new()));
+        };
+        let Some(parent_fields) = read_session_meta_fields(&self.hub, workspace_id, parent)? else {
+            return Ok(None);
+        };
+        Ok(Some(resolve_session_pull_request_links(&parent_fields)))
     }
 
     fn list_session_metas(

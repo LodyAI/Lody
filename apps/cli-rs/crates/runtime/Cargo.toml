@@ -49,6 +49,7 @@ zip.workspace = true
 
 [dev-dependencies]
 lody-engine.workspace = true
+lody-sqlite.workspace = true
 lody-worktree.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

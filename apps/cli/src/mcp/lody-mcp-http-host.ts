@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { writeSync } from 'node:fs';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import type { Readable } from 'node:stream';
 import { NodeStreamableHTTPServerTransport, toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { SessionIdSchema } from '@lody/shared';
@@ -68,13 +69,25 @@ const HANDSHAKE_FD = 3;
 const HEADERS_TIMEOUT_MS = 10_000;
 const REQUEST_RECEIPT_TIMEOUT_MS = 30_000;
 const MAX_CONNECTIONS = 256;
+const SHUTDOWN_CLOSE_BACKSTOP_MS = 3_000;
+const FORCED_EXIT_BACKSTOP_MS = 2_000;
 
-export async function runLodyMcpHttpHost(): Promise<void> {
-  const logger = createFileLogger('mcp-http-%DATE%.log');
+export interface RunLodyMcpHttpHostOptions {
+  readonly logger?: Logger;
+  readonly stdin?: Readable;
+  readonly signals?: Pick<NodeJS.Process, 'on' | 'off'>;
+  readonly writeHandshake?: (line: string) => void;
+  readonly exitBackstopMs?: number;
+  readonly onForcedExit?: (code: number) => void;
+}
+
+export async function runLodyMcpHttpHost(options: RunLodyMcpHttpHostOptions = {}): Promise<void> {
+  const logger = options.logger ?? createFileLogger('mcp-http-%DATE%.log');
   const token = process.env[MCP_HTTP_TOKEN_ENV];
   if (!token || token.length < 16) {
     process.stderr.write(`${MCP_HTTP_TOKEN_ENV} is required\n`);
     process.exitCode = 2;
+    await logger.close();
     return;
   }
   if (process.platform === 'linux' && !canReadProcNetTcp()) {
@@ -82,43 +95,100 @@ export async function runLodyMcpHttpHost(): Promise<void> {
     // supervisor this environment cannot host HTTP MCP at all.
     process.stderr.write('cannot read /proc/net/tcp; refusing to serve MCP over TCP\n');
     process.exitCode = 3;
+    await logger.close();
     return;
   }
   const preferredPortRaw = process.env[MCP_HTTP_PREFERRED_PORT_ENV];
   const preferredPort = preferredPortRaw ? Number.parseInt(preferredPortRaw, 10) : 0;
 
+  const stdin = options.stdin ?? process.stdin;
+  const signals = options.signals ?? process;
   const server = createMcpHttpServer(token, logger);
   const port = await listen(server, Number.isNaN(preferredPort) ? 0 : preferredPort);
   logger.info(`[mcp-http-host] listening on 127.0.0.1:${port}`);
 
   const handshake: McpHttpHostHandshake = { type: 'lody-mcp-http-listening', port };
-  try {
-    writeSync(HANDSHAKE_FD, `${JSON.stringify(handshake)}\n`);
-  } catch {
-    // Started by hand without the handshake pipe; print it for humans.
-    process.stdout.write(`${JSON.stringify(handshake)}\n`);
+  const handshakeLine = `${JSON.stringify(handshake)}\n`;
+  if (options.writeHandshake) {
+    options.writeHandshake(handshakeLine);
+  } else {
+    try {
+      writeSync(HANDSHAKE_FD, handshakeLine);
+    } catch {
+      // Started by hand without the handshake pipe; print it for humans.
+      process.stdout.write(handshakeLine);
+    }
   }
 
+  let serverFailed = false;
   await new Promise<void>((resolve) => {
+    let shuttingDown = false;
+    let settled = false;
+    let closeBackstop: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (closeBackstop !== undefined) {
+        clearTimeout(closeBackstop);
+        closeBackstop = undefined;
+      }
+      resolve();
+    };
+    const cleanupListeners = () => {
+      stdin.off('end', onStdinEnd);
+      stdin.off('close', onStdinClose);
+      stdin.off('error', onStdinError);
+      signals.off('SIGTERM', onSigterm);
+      signals.off('SIGINT', onSigint);
+      server.off('error', onServerError);
+    };
     const shutdown = (reason: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      cleanupListeners();
       logger.info(`[mcp-http-host] shutting down (${reason})`);
-      server.close(() => resolve());
+      closeBackstop = setTimeout(finish, SHUTDOWN_CLOSE_BACKSTOP_MS);
+      closeBackstop.unref?.();
+      server.close(finish);
       server.closeAllConnections();
-      // Backstop in case close callbacks never fire.
-      setTimeout(() => resolve(), 3_000).unref();
+    };
+    const onStdinEnd = () => shutdown('stdin closed');
+    const onStdinClose = () => shutdown('stdin closed');
+    const onStdinError = () => shutdown('stdin error');
+    const onSigterm = () => shutdown('SIGTERM');
+    const onSigint = () => shutdown('SIGINT');
+    const onServerError = (error: Error) => {
+      serverFailed = true;
+      process.exitCode = 1;
+      logger.error(`[mcp-http-host] server error: ${formatErrorMessage(error)}`);
+      shutdown('server error');
     };
     // The daemon holds our stdin open; its death is our exit signal.
-    process.stdin.resume();
-    process.stdin.on('end', () => shutdown('stdin closed'));
-    process.stdin.on('close', () => shutdown('stdin closed'));
-    process.stdin.on('error', () => shutdown('stdin error'));
-    process.on('SIGTERM', () => shutdown('SIGTERM'));
-    process.on('SIGINT', () => shutdown('SIGINT'));
+    stdin.on('end', onStdinEnd);
+    stdin.on('close', onStdinClose);
+    stdin.on('error', onStdinError);
+    signals.on('SIGTERM', onSigterm);
+    signals.on('SIGINT', onSigint);
+    server.on('error', onServerError);
+    if (stdin.readableEnded || stdin.destroyed) {
+      shutdown('stdin closed');
+      return;
+    }
+    stdin.resume();
   });
   // The resumed stdin stream would otherwise keep the event loop alive after
   // the server closed and the process would never exit on SIGTERM.
-  process.stdin.destroy();
+  stdin.destroy();
   await logger.close();
+  // Unref'd forced-exit backstop: if no leaked handle remains, Node exits
+  // immediately after CLI teardown; if an in-flight tool call holds a ref'd
+  // handle after daemon death, this guarantees the old MCP host still exits.
+  const exitBackstopMs = options.exitBackstopMs ?? FORCED_EXIT_BACKSTOP_MS;
+  if (exitBackstopMs > 0) {
+    const forcedExit = options.onForcedExit ?? ((code: number) => process.exit(code));
+    const exitCode = serverFailed ? 1 : Number(process.exitCode ?? 0);
+    setTimeout(() => forcedExit(exitCode), exitBackstopMs).unref?.();
+  }
 }
 
 const listen = (server: http.Server, preferredPort: number): Promise<number> =>

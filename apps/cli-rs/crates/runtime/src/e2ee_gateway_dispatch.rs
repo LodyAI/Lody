@@ -59,6 +59,15 @@ impl DaemonE2eeBusinessRpcExecutor {
     }
 }
 
+enum CodeCollabAccess {
+    Member,
+    Owner,
+    Save {
+        genesis: [u8; 32],
+        generation: String,
+    },
+}
+
 #[async_trait]
 impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
     async fn execute(
@@ -68,8 +77,14 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
-        self.execute_inner(principal, false, workspace_id, method, params)
-            .await
+        self.execute_inner(
+            principal,
+            CodeCollabAccess::Member,
+            workspace_id,
+            method,
+            params,
+        )
+        .await
     }
 
     async fn execute_authorized(
@@ -79,14 +94,22 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
-        self.execute_inner(
-            &authorized.principal,
-            authorized.caller_is_owner,
-            workspace_id,
-            method,
-            params,
-        )
-        .await
+        let access = if !authorized.caller_is_owner {
+            CodeCollabAccess::Member
+        } else if let Some(admission) = authorized.code_collab_v3.as_deref()
+            && authorized.policy.lane == lody_core::E2eeRpcLane::Write
+            && authorized.policy.scope == lody_core::E2eeRpcScope::Machine
+            && &admission.workspace_id == workspace_id
+        {
+            CodeCollabAccess::Save {
+                genesis: admission.genesis,
+                generation: admission.generation.clone(),
+            }
+        } else {
+            CodeCollabAccess::Owner
+        };
+        self.execute_inner(&authorized.principal, access, workspace_id, method, params)
+            .await
     }
 }
 
@@ -94,7 +117,7 @@ impl DaemonE2eeBusinessRpcExecutor {
     async fn execute_inner(
         &self,
         principal: &VerifiedPrincipal,
-        caller_is_owner: bool,
+        access: CodeCollabAccess,
         workspace_id: &WorkspaceId,
         method: &str,
         params: &Value,
@@ -116,7 +139,7 @@ impl DaemonE2eeBusinessRpcExecutor {
                     data_dir,
                 },
                 &principal,
-                caller_is_owner,
+                access,
                 &workspace_id,
                 &method,
                 &params,
@@ -136,7 +159,7 @@ impl DaemonE2eeBusinessRpcExecutor {
 fn dispatch(
     context: DispatchContext,
     principal: &VerifiedPrincipal,
-    caller_is_owner: bool,
+    access: CodeCollabAccess,
     workspace_id: &WorkspaceId,
     method: &str,
     params: &Value,
@@ -247,7 +270,7 @@ fn dispatch(
             dispatch_code_collab(
                 port,
                 principal,
-                caller_is_owner,
+                access,
                 workspace_id,
                 &context.machine_id,
                 method,
@@ -825,13 +848,37 @@ struct OpenTextParams {
 fn dispatch_code_collab(
     rpc: Arc<dyn CodeCollabRpcPort>,
     caller: &VerifiedPrincipal,
-    caller_is_owner: bool,
+    access: CodeCollabAccess,
     workspace_id: &WorkspaceId,
     machine_id: &MachineId,
     method: &str,
     params: &Value,
 ) -> PortResult<Value> {
+    let ctx = CodeCollabCallContext {
+        caller,
+        workspace_id,
+        owner_session_id_hint: None,
+    };
+    let caller_is_owner = matches!(access, CodeCollabAccess::Owner);
     match method {
+        "code-collab/v3-save" => {
+            let CodeCollabAccess::Save {
+                genesis,
+                generation,
+            } = access
+            else {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_machine_not_owned",
+                ));
+            };
+            let Ok(req) = lody_ports::CodeCollabV3SaveRequest::deserialize(params) else {
+                return json_value(lody_ports::CodeCollabV3SaveResponse::error(
+                    CodeCollabV3ErrorCode::InvalidRequest,
+                ));
+            };
+            json_value(rpc.v3_e2ee_save(ctx, &req, &genesis, &generation)?)
+        }
         "code-collab/v3-query" => {
             let Ok(request) = CodeCollabV3QueryRequest::deserialize(params) else {
                 return json_value(CodeCollabV3QueryResponse::error(
@@ -843,11 +890,6 @@ fn dispatch_code_collab(
                     CodeCollabV3ErrorCode::InvalidRequest,
                 ));
             }
-            let ctx = CodeCollabCallContext {
-                caller,
-                workspace_id,
-                owner_session_id_hint: None,
-            };
             let response =
                 rpc.v3_query(ctx, &request, CodeCollabV3MessageBudget::E2EE_FEATURE_RPC)?;
             json_value(response)
@@ -863,11 +905,6 @@ fn dispatch_code_collab(
                     CodeCollabV3ErrorCode::InvalidRequest,
                 ));
             }
-            let ctx = CodeCollabCallContext {
-                caller,
-                workspace_id,
-                owner_session_id_hint: None,
-            };
             let response =
                 rpc.v3_read(ctx, &request, CodeCollabV3MessageBudget::E2EE_FEATURE_RPC)?;
             json_value(response)
@@ -876,11 +913,6 @@ fn dispatch_code_collab(
             let request = match lody_app::parse_v3_diff_request(params) {
                 Ok(req) => req,
                 Err(err_resp) => return json_value(*err_resp),
-            };
-            let ctx = CodeCollabCallContext {
-                caller,
-                workspace_id,
-                owner_session_id_hint: None,
             };
             let needs_exclusive_root =
                 matches!(request.source, CodeCollabV3DiffSource::Current { .. })
@@ -913,11 +945,6 @@ fn dispatch_code_collab(
             let request = match lody_ports::parse_v3_diff_read_request(params) {
                 Ok(req) => req,
                 Err(err_resp) => return json_value(*err_resp),
-            };
-            let ctx = CodeCollabCallContext {
-                caller,
-                workspace_id,
-                owner_session_id_hint: None,
             };
             // Handle/comparison principal binding and current-root exclusivity for non-owner
             // SessionRead callers are enforced by `CodeCollabRpcPort::v3_e2ee_diff_read` using `ctx`;

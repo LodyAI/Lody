@@ -8,7 +8,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 
 ## Sidebar and session rows
 
-- Sidebar top-level groups (machines, GitHub Worktrees, Chats) all use
+- Sidebar top-level groups (machines, Repositories, Chats) all use
   `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon. Each top-level header sticks through
   `SIDEBAR_STICKY_SECTION_HEADER_CLASS` on a direct child of its own section container,
   so the next section pushes it out; project folders and repos pin below it through
@@ -18,6 +18,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
 
 - Sidebar rows represent Sessions, never Tasks.
+- Sidebar and hover-card repository marks resolve `{ fullName, provider }` via `resolveSessionRepoIdentity` and render through `RemoteRepoIcon` so GitLab namespaces never request GitHub avatars.
 - Desktop project grouping applies `selectVisibleLocalProjectSections`; its
   "Hide Empty Projects" switch is documented in the [README](README.md).
 - Desktop Workspace, Local Project, Updated and Pinned rows support mention drag
@@ -73,8 +74,8 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 - Never hide a Session through nesting: missing, cross-section, cycling, or
   deeper-than-one-level openers render top-level. In Workspace mode,
   `placeWorkspaceSessionsWithOpeners` first moves a Session whose opener renders in
-  another group into that group. Before splitting desktop sections, pinned openers bring
-  their visible opened-by descendants into Pinned without changing descendant pin flags. `MAX_VISIBLE_SESSIONS` /
+  another group into that group. Partition each conversation by its own section before
+  nesting. Only default pins show a pin icon and Unpin. `MAX_VISIBLE_SESSIONS` /
   `UPDATED_BUCKET_PREVIEW_MAX` count top-level rows. Every list passes `rootRank` for
   latest-activity sorting; rank an opener by its freshest opened Session.
 - Collapse state uses `sidebarCollapsedOpenedBySessionsAtom`, default expanded. Keep

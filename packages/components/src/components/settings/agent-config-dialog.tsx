@@ -17,6 +17,10 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import type { AgentCreateLinkTarget } from '@lody/shared/session-link';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from '@/lib/toast';
+import {
+  localizeAcpConfigOptionSelectors,
+  localizeAcpSelectorOptions,
+} from '@/lib/acp-selector-i18n';
 import { usePostHog } from '@/lib/posthog-context';
 import {
   computeTitleGenerationDefaults,
@@ -2271,15 +2275,17 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       : null;
   const titleSelectors = useMemo<AcpConfigOptionSelector[]>(() => {
     if (!capabilitiesReady || acpProvidesSessionTitle) return [];
-    return buildAllConfigOptionSelectors({
+    const target = {
       configId: agentConfigId,
       cliType: formData.cliType,
       agentType: formData.agentType,
       selectedModelId: selectedTitleModelId,
       runtimeOverrides: formData.runtimeOverrides,
       machine,
-    });
+    };
+    return localizeAcpConfigOptionSelectors(buildAllConfigOptionSelectors(target), t, target);
   }, [
+    t,
     machine,
     agentConfigId,
     formData.cliType,
@@ -2292,13 +2298,14 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
 
   const permissionDefaultField = useMemo(() => {
     if (!capabilitiesReady || mode.kind !== 'edit') return null;
-    const selectorOptions = buildAcpSelectorOptions({
+    const target = {
       configId: agentConfigId,
       cliType: formData.cliType,
       agentType: formData.agentType,
       runtimeOverrides: formData.runtimeOverrides,
       machine,
-    });
+    };
+    const selectorOptions = localizeAcpSelectorOptions(buildAcpSelectorOptions(target), t, target);
     const face = resolvePermissionModeFace({
       modeOptions: selectorOptions.modeOptions,
       selectedModeId: null,

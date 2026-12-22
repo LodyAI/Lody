@@ -6609,7 +6609,7 @@ const SESSION_COLLABORATION_GUIDANCE = [
   'Delegated work returns its result automatically. Finish with your result in your own conversation instead of sending the same result back through a session tool. On receiving a completion, follow up only if substantive work remains; otherwise report to the user and stop.',
   'During a turn started by another Session, do not send a new chat back to that sender. REVERSE_CHAT_FORBIDDEN is not retryable; finish with your result instead.',
   `The causal delegation chain is limited to ${LODY_MAX_CHAIN_DEPTH} hops. If CHAIN_DEPTH_EXCEEDED is returned, stop delegating and report the remaining work to the user; do not retry or create another session to evade the limit.`,
-  'Use standalone=true when spawning an independent conversation whose completion receipt you do not need; after a sub-conversation finishes its delegated work, proactively mark it settled with lody_session_manage(action="settle").',
+  'Use standalone=true when spawning an independent conversation whose completion receipt you do not need.',
 ].join(' ');
 
 const SESSION_CHAT_EFFECTS_GUIDANCE = [

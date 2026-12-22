@@ -1,3 +1,4 @@
+import { displayItemHints } from '@lody/shared';
 import { SessionLocalAttachmentSchema } from '@lody/shared/message-schemas';
 import {
   LOCAL_WORKTREE_BASE_WARNING_SOURCES,
@@ -128,7 +129,7 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
   switch (type) {
     case 'text':
     case 'thought':
-      return typeof value.text === 'string';
+      return displayItemHints(value)?.proseLength !== undefined || typeof value.text === 'string';
     case 'image':
       return (
         typeof value.imageId === 'string' &&
@@ -166,7 +167,8 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
     case 'proposed_plan':
       return (
         typeof value.turnId === 'string' &&
-        typeof value.markdown === 'string' &&
+        (displayItemHints(value)?.proseLength !== undefined ||
+          typeof value.markdown === 'string') &&
         typeof value.status === 'string' &&
         typeof value.isLatest === 'boolean'
       );

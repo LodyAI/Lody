@@ -624,6 +624,7 @@ fn append_pr_session(
     }
 
     let linked_pull_requests = resolve_session_pull_request_links(fields);
+    let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
     let mut unlinked_pr_keys = BTreeSet::new();
     let mut pr_link_raw_keys = Vec::new();
     for (field, val) in fields {
@@ -640,7 +641,8 @@ fn append_pr_session(
             _ => {}
         }
     }
-    if linked_pull_requests.is_empty() && pr_link_raw_keys.is_empty() {
+    if linked_pull_requests.is_empty() && pr_link_raw_keys.is_empty() && parent_session_id.is_none()
+    {
         return;
     }
     let owner_user_id = UserId(
@@ -649,6 +651,7 @@ fn append_pr_session(
     out.push(MachinePrPollSessionMeta {
         session_id: SessionId(sid.to_string()),
         owner_user_id,
+        parent_session_id,
         linked_pull_requests,
         unlinked_pr_keys,
         pr_link_raw_keys,

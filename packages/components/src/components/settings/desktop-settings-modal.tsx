@@ -12,6 +12,7 @@ import {
   loadIntegrationsSettingsComponent,
   loadKeyboardShortcutsSetting,
   loadPluginsSettings,
+  loadFeedbackSettingsComponent,
   loadAboutSettingsComponent,
   loadAgentRolesSetting,
   loadPromptShortcutsSetting,
@@ -33,7 +34,7 @@ import {
   type ComponentProps,
   type CSSProperties,
 } from 'react';
-import { Bug, ChevronRight, X } from 'lucide-react';
+import { ChevronRight, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
@@ -43,7 +44,6 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { useTranslation } from 'react-i18next';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import {
-  bugReportDialogOpenAtom,
   settingsActiveTabAtom,
   settingsPluginTargetAtom,
   settingsContextAtom,
@@ -56,7 +56,6 @@ import { ScrollArea } from '@lody/ui/scroll-area';
 import { Dialog } from '@/ui/dialog';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { isNativeAppShell } from '@/lib/native-platform';
-import { useAppCapability } from '@/lib/app-platform';
 import { useStableSession } from '@/hooks/useStableSession';
 import { SettingsDataCacheProvider } from './settings-data-cache';
 import {
@@ -80,6 +79,7 @@ const BotSetting = lazy(loadBotSetting);
 const IntegrationsSettingsComponent = lazy(loadIntegrationsSettingsComponent);
 const KeyboardShortcutsSetting = lazy(loadKeyboardShortcutsSetting);
 const PluginsSettings = lazy(loadPluginsSettings);
+const FeedbackSettingsComponent = lazy(loadFeedbackSettingsComponent);
 const AboutSettingsComponent = lazy(loadAboutSettingsComponent);
 const AgentRolesSetting = lazy(loadAgentRolesSetting);
 const PromptShortcutsSetting = lazy(loadPromptShortcutsSetting);
@@ -204,11 +204,6 @@ const styles = stylex.create({
   navRowRail: { justifyContent: { default: null, [NARROW]: 'center' } },
   /** A rail row's words leave the rail; its name still reaches the a11y tree. */
   navRowLabelRail: { display: { default: null, [NARROW]: 'none' } },
-  navFooter: {
-    marginTop: 'auto',
-    padding: space[3],
-    paddingInline: { default: space[3], [NARROW]: space[1.5] },
-  },
   content: {
     position: 'relative',
     display: 'flex',
@@ -340,18 +335,12 @@ function SettingsModalBody() {
   const [activeTab, setActiveTab] = useAtom(settingsActiveTabAtom);
   const resetPlugin = useSetAtom(settingsPluginTargetAtom);
   const setSettingsContext = useSetAtom(settingsContextAtom);
-  const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
-  const canReportBug = useAppCapability('bugReport');
   const { data: session } = useStableSession();
   const resolvedTheme = useResolvedTheme();
   const platformTabs = useVisibleSettingsTabs();
   const visibleTabs = isNativeAppShell()
     ? platformTabs.filter((tab) => tab.id !== 'billing')
     : platformTabs;
-
-  const handleReportBug = useCallback(() => {
-    setBugReportDialogOpen(true);
-  }, [setBugReportDialogOpen]);
 
   const activeTabConfig = visibleTabs.find((tab) => tab.id === activeTab) ?? visibleTabs[0];
   const resolvedActiveTab = activeTabConfig.id;
@@ -418,7 +407,6 @@ function SettingsModalBody() {
               activeTab={resolvedActiveTab}
               onSelect={selectTab}
               user={session?.user}
-              onReportBug={canReportBug ? handleReportBug : undefined}
             />
           </FocusScope>
 
@@ -549,13 +537,11 @@ export function SettingsModalNav({
   activeTab,
   onSelect,
   user,
-  onReportBug,
 }: {
   tabs: SettingsTabConfig[];
   activeTab: SettingsTabId;
   onSelect: (tabId: SettingsTabId) => void;
   user: ComponentProps<typeof SettingsAccountEntry>['user'];
-  onReportBug?: () => void;
 }) {
   const { t } = useTranslation();
   const activeConfig = tabs.find((tab) => tab.id === activeTab);
@@ -679,32 +665,6 @@ export function SettingsModalNav({
           );
         })}
       </nav>
-      {onReportBug ? (
-        <div {...stylex.props(styles.navFooter)}>
-          <Tooltip.Root>
-            <Tooltip.Trigger
-              render={
-                <button
-                  type="button"
-                  aria-label={t('bugReport.title', 'Report a bug')}
-                  data-id="settings:report-bug"
-                  data-scope-item="row"
-                  {...stylex.props(surface.listRow, styles.navRowRail)}
-                  onClick={onReportBug}
-                >
-                  <Bug {...stylex.props(surface.listRowIcon)} strokeWidth={1.75} />
-                  <span {...stylex.props(surface.listRowLabel, styles.navRowLabelRail)}>
-                    {t('bugReport.title', 'Report a bug')}
-                  </span>
-                </button>
-              }
-            />
-            {navIsRail ? (
-              <Tooltip.Content side="right">{t('bugReport.title', 'Report a bug')}</Tooltip.Content>
-            ) : null}
-          </Tooltip.Root>
-        </div>
-      ) : null}
     </Tooltip.Provider>
   );
 }
@@ -773,6 +733,8 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
       return <KeyboardShortcutsSetting />;
     case 'plugins':
       return <PluginsSettings />;
+    case 'feedback':
+      return <FeedbackSettingsComponent />;
     case 'about':
       return <AboutSettingsComponent />;
   }

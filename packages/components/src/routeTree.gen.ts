@@ -82,6 +82,9 @@ const WorkspaceNameAuthSettingsBotLazyRouteImport = createFileRoute(
 const WorkspaceNameAuthSettingsDataLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/data'
 )();
+const WorkspaceNameAuthSettingsFeedbackLazyRouteImport = createFileRoute(
+  '/$workspaceName/_auth/settings/feedback'
+)();
 const WorkspaceNameAuthSettingsGeneralLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/general'
 )();
@@ -382,6 +385,14 @@ const WorkspaceNameAuthSettingsEncryptionRoute =
   } as any).lazy(() =>
     import('./routes/$workspaceName/_auth/settings/encryption.lazy').then((d) => d.Route)
   );
+const WorkspaceNameAuthSettingsFeedbackLazyRoute =
+  WorkspaceNameAuthSettingsFeedbackLazyRouteImport.update({
+    id: '/feedback',
+    path: '/feedback',
+    getParentRoute: () => WorkspaceNameAuthSettingsRoute,
+  } as any).lazy(() =>
+    import('./routes/$workspaceName/_auth/settings/feedback.lazy').then((d) => d.Route)
+  );
 const WorkspaceNameAuthSettingsGeneralLazyRoute =
   WorkspaceNameAuthSettingsGeneralLazyRouteImport.update({
     id: '/general',
@@ -575,6 +586,7 @@ export interface FileRoutesByFullPath {
   '/$workspaceName/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
   '/$workspaceName/settings/bot': typeof WorkspaceNameAuthSettingsBotLazyRoute;
   '/$workspaceName/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
+  '/$workspaceName/settings/feedback': typeof WorkspaceNameAuthSettingsFeedbackLazyRoute;
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   '/$workspaceName/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
@@ -639,6 +651,7 @@ export interface FileRoutesByTo {
   '/$workspaceName/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
   '/$workspaceName/settings/bot': typeof WorkspaceNameAuthSettingsBotLazyRoute;
   '/$workspaceName/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
+  '/$workspaceName/settings/feedback': typeof WorkspaceNameAuthSettingsFeedbackLazyRoute;
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   '/$workspaceName/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
@@ -708,6 +721,7 @@ export interface FileRoutesById {
   '/$workspaceName/_auth/settings/billing': typeof WorkspaceNameAuthSettingsBillingLazyRoute;
   '/$workspaceName/_auth/settings/bot': typeof WorkspaceNameAuthSettingsBotLazyRoute;
   '/$workspaceName/_auth/settings/data': typeof WorkspaceNameAuthSettingsDataLazyRoute;
+  '/$workspaceName/_auth/settings/feedback': typeof WorkspaceNameAuthSettingsFeedbackLazyRoute;
   '/$workspaceName/_auth/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/_auth/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   '/$workspaceName/_auth/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
@@ -777,6 +791,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/billing'
     | '/$workspaceName/settings/bot'
     | '/$workspaceName/settings/data'
+    | '/$workspaceName/settings/feedback'
     | '/$workspaceName/settings/general'
     | '/$workspaceName/settings/github'
     | '/$workspaceName/settings/keyboard-shortcuts'
@@ -841,6 +856,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/billing'
     | '/$workspaceName/settings/bot'
     | '/$workspaceName/settings/data'
+    | '/$workspaceName/settings/feedback'
     | '/$workspaceName/settings/general'
     | '/$workspaceName/settings/github'
     | '/$workspaceName/settings/keyboard-shortcuts'
@@ -909,6 +925,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/_auth/settings/billing'
     | '/$workspaceName/_auth/settings/bot'
     | '/$workspaceName/_auth/settings/data'
+    | '/$workspaceName/_auth/settings/feedback'
     | '/$workspaceName/_auth/settings/general'
     | '/$workspaceName/_auth/settings/github'
     | '/$workspaceName/_auth/settings/keyboard-shortcuts'
@@ -1276,6 +1293,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WorkspaceNameAuthSettingsEncryptionRouteImport;
       parentRoute: typeof WorkspaceNameAuthSettingsRoute;
     };
+    '/$workspaceName/_auth/settings/feedback': {
+      id: '/$workspaceName/_auth/settings/feedback';
+      path: '/feedback';
+      fullPath: '/$workspaceName/settings/feedback';
+      preLoaderRoute: typeof WorkspaceNameAuthSettingsFeedbackLazyRouteImport;
+      parentRoute: typeof WorkspaceNameAuthSettingsRoute;
+    };
     '/$workspaceName/_auth/settings/general': {
       id: '/$workspaceName/_auth/settings/general';
       path: '/general';
@@ -1447,6 +1471,7 @@ interface WorkspaceNameAuthSettingsRouteChildren {
   WorkspaceNameAuthSettingsBillingLazyRoute: typeof WorkspaceNameAuthSettingsBillingLazyRoute;
   WorkspaceNameAuthSettingsBotLazyRoute: typeof WorkspaceNameAuthSettingsBotLazyRoute;
   WorkspaceNameAuthSettingsDataLazyRoute: typeof WorkspaceNameAuthSettingsDataLazyRoute;
+  WorkspaceNameAuthSettingsFeedbackLazyRoute: typeof WorkspaceNameAuthSettingsFeedbackLazyRoute;
   WorkspaceNameAuthSettingsGeneralLazyRoute: typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   WorkspaceNameAuthSettingsGithubLazyRoute: typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute: typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
@@ -1480,6 +1505,7 @@ const WorkspaceNameAuthSettingsRouteChildren: WorkspaceNameAuthSettingsRouteChil
   WorkspaceNameAuthSettingsBillingLazyRoute: WorkspaceNameAuthSettingsBillingLazyRoute,
   WorkspaceNameAuthSettingsBotLazyRoute: WorkspaceNameAuthSettingsBotLazyRoute,
   WorkspaceNameAuthSettingsDataLazyRoute: WorkspaceNameAuthSettingsDataLazyRoute,
+  WorkspaceNameAuthSettingsFeedbackLazyRoute: WorkspaceNameAuthSettingsFeedbackLazyRoute,
   WorkspaceNameAuthSettingsGeneralLazyRoute: WorkspaceNameAuthSettingsGeneralLazyRoute,
   WorkspaceNameAuthSettingsGithubLazyRoute: WorkspaceNameAuthSettingsGithubLazyRoute,
   WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute:

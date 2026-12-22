@@ -106,15 +106,14 @@ const markdownNodeText = (node: SearchMarkdownNode): string => {
 export const getSearchableMarkdownText = (value: string): string =>
   markdownNodeText(searchMarkdownParser.parse(normalizeNewlines(value))).trim();
 
-const pushBlock = (
-  blocks: SessionSearchBlock[],
+const searchBlock = (
   block: Omit<SessionSearchBlock, 'text'> & { text: string | null | undefined }
 ) => {
   const text = normalizeNewlines(block.text ?? '').trim();
   if (!text) {
     return;
   }
-  blocks.push({ ...block, text });
+  return { ...block, text };
 };
 
 export const getMessageItemPrefix = (messageId: string, itemIndex: number) =>
@@ -136,6 +135,22 @@ export const getBotMessageSearchBlockId = (messageId: string, itemIndex: number)
  * Extract search blocks from a single message at a given index.
  * This is the building block for both batch and incremental extraction.
  */
+export function isHiddenBotSearchTurn(message: SessionHistory): boolean {
+  if (message.role !== 'user') return false;
+  if (!isHumanOrLegacyMessageAuthor(message.author)) {
+    return true;
+  }
+  const rawItems = Array.isArray(message.items) ? message.items : [];
+  const rawUserText = rawItems
+    .flatMap((entry) =>
+      isRecord(entry) && entry.type === 'text' ? [getString(entry.text) ?? ''] : []
+    )
+    .join('\n');
+  return Boolean(
+    parseBotWatchdogWakePrompt(rawUserText) || parseBotCollabResultWakePrompt(rawUserText)
+  );
+}
+
 export const extractSearchBlocksForMessage = (
   message: SessionHistory,
   messageIndex: number,
@@ -143,78 +158,77 @@ export const extractSearchBlocksForMessage = (
 ): SessionSearchBlock[] => {
   const blocks: SessionSearchBlock[] = [];
   const rawItems = Array.isArray(message.items) ? message.items : [];
-  if (options?.bot === true && message.role === 'user') {
-    if (!isHumanOrLegacyMessageAuthor(message.author)) {
-      return blocks;
-    }
-    const rawUserText = rawItems
-      .flatMap((entry) =>
-        isRecord(entry) && entry.type === 'text' ? [getString(entry.text) ?? ''] : []
-      )
-      .join('\n');
-    if (parseBotWatchdogWakePrompt(rawUserText) || parseBotCollabResultWakePrompt(rawUserText)) {
-      return blocks;
-    }
+  if (options?.bot === true && isHiddenBotSearchTurn(message)) {
+    return blocks;
   }
-  const hideInternalAssistantText = options?.bot === true && message.role === 'assistant';
   rawItems.forEach((item, itemIndex) => {
-    if (!isRecord(item) || typeof item.type !== 'string') {
-      return;
-    }
-
-    switch (item.type) {
-      case 'text':
-        if (hideInternalAssistantText) return;
-        pushBlock(blocks, {
-          blockId: getTextSearchBlockId(message.id, itemIndex),
-          messageId: message.id,
-          messageIndex,
-          itemIndex,
-          blockType: message.role === 'user' ? 'user_text' : 'assistant_markdown',
-          text:
-            message.role === 'user'
-              ? getString(item.text)
-              : getSearchableMarkdownText(getString(item.text) ?? ''),
-        });
-        return;
-      case 'thought':
-        if (hideInternalAssistantText) return;
-        pushBlock(blocks, {
-          blockId: getThoughtSearchBlockId(message.id, itemIndex),
-          messageId: message.id,
-          messageIndex,
-          itemIndex,
-          blockType: 'thought',
-          text: getSearchableMarkdownText(getString(item.text) ?? ''),
-        });
-        return;
-      case 'proposed_plan':
-        if (hideInternalAssistantText) return;
-        pushBlock(blocks, {
-          blockId: getProposedPlanSearchBlockId(message.id, itemIndex),
-          messageId: message.id,
-          messageIndex,
-          itemIndex,
-          blockType: 'assistant_markdown',
-          text: getSearchableMarkdownText(getString(item.markdown) ?? ''),
-        });
-        return;
-      case 'bot_message':
-        pushBlock(blocks, {
-          blockId: getBotMessageSearchBlockId(message.id, itemIndex),
-          messageId: message.id,
-          messageIndex,
-          itemIndex,
-          blockType: 'assistant_markdown',
-          text: getSearchableMarkdownText(getString(item.body) ?? ''),
-        });
-        return;
-      default:
-        return;
-    }
+    const block = searchBlockForItem(message, messageIndex, item, itemIndex, options);
+    if (block) blocks.push(block);
   });
   return blocks;
 };
+
+// The index always refers to the original turn, even when a search scans
+// it in chunks or a work group is hidden.
+export function searchBlockForItem(
+  message: SessionHistory,
+  messageIndex: number,
+  item: unknown,
+  itemIndex: number,
+  options?: { bot?: boolean }
+): SessionSearchBlock | undefined {
+  if (!isRecord(item) || typeof item.type !== 'string') {
+    return;
+  }
+  const hideInternalAssistantText = options?.bot === true && message.role === 'assistant';
+
+  switch (item.type) {
+    case 'text':
+      if (hideInternalAssistantText) return;
+      return searchBlock({
+        blockId: getTextSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: message.role === 'user' ? 'user_text' : 'assistant_markdown',
+        text:
+          message.role === 'user'
+            ? getString(item.text)
+            : getSearchableMarkdownText(getString(item.text) ?? ''),
+      });
+    case 'thought':
+      if (hideInternalAssistantText) return;
+      return searchBlock({
+        blockId: getThoughtSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: 'thought',
+        text: getSearchableMarkdownText(getString(item.text) ?? ''),
+      });
+    case 'proposed_plan':
+      if (hideInternalAssistantText) return;
+      return searchBlock({
+        blockId: getProposedPlanSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: 'assistant_markdown',
+        text: getSearchableMarkdownText(getString(item.markdown) ?? ''),
+      });
+    case 'bot_message':
+      return searchBlock({
+        blockId: getBotMessageSearchBlockId(message.id, itemIndex),
+        messageId: message.id,
+        messageIndex,
+        itemIndex,
+        blockType: 'assistant_markdown',
+        text: getSearchableMarkdownText(getString(item.body) ?? ''),
+      });
+    default:
+      return;
+  }
+}
 
 export const extractSessionSearchBlocks = (
   history: readonly SessionHistory[] | undefined,

@@ -2025,128 +2025,142 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       );
     }
 
-    const rowElements: ReactElement[] = virtualRows.map((row) => {
-      if (row.type === 'placeholder') {
-        return <TurnPlaceholderRow key={row.key} row={row.item.row} />;
-      }
-      if (row.type === 'local-user') {
+    const engineRowMeta: EngineRow[] = virtualRows.map(botEngineRowOf);
+    const workingRowIndex = activeCoordinatorStatus ? engineRowMeta.length : -1;
+    if (activeCoordinatorStatus) {
+      engineRowMeta.push(WORKING_ENGINE_ROW);
+    }
+    const trailingRowIndex = effectiveTrailingContent ? engineRowMeta.length : -1;
+    if (effectiveTrailingContent) {
+      engineRowMeta.push(TRAILING_ENGINE_ROW);
+    }
+
+    const renderRow = (rowIndex: number): ReactElement | null => {
+      if (rowIndex < virtualRows.length) {
+        const row = virtualRows[rowIndex];
+        if (!row) return null;
+        if (row.type === 'placeholder') {
+          return <TurnPlaceholderRow key={row.key} row={row.item.row} />;
+        }
+        if (row.type === 'local-user') {
+          return (
+            <ConversationColumn
+              key={row.key}
+              className={stylex.props(styles.userMessagePad).className}
+            >
+              {row.content}
+            </ConversationColumn>
+          );
+        }
+        if (row.type === 'message') {
+          const msg = row.item.message;
+          const isUser = msg.role === 'user';
+          return (
+            <div key={row.key} {...stylex.props(styles.rowMessageWrap)}>
+              <ConversationColumn
+                className={
+                  stylex.props(
+                    conversationSurface.message,
+                    isUser ? styles.userMessagePad : styles.systemStripPad
+                  ).className
+                }
+              >
+                {isUser ? (
+                  <BotUserMessageRow
+                    message={msg}
+                    sessionId={sessionId}
+                    showSenderIdentity={showSenderIdentity}
+                    conversationFontSize={conversationFontSize}
+                    onNavigateSession={onNavigateSession}
+                  />
+                ) : (
+                  <BotSystemMessageRow
+                    message={msg}
+                    sessionId={sessionId}
+                    onNavigateSession={onNavigateSession}
+                  />
+                )}
+              </ConversationColumn>
+            </div>
+          );
+        }
+
+        const { content } = row;
+        const gapStyle =
+          content.kind === 'bot_read_group_header'
+            ? styles.readGroupGap
+            : content.kind === 'bot_card'
+              ? styles.cardGap
+              : row.isFirstRowForMessage
+                ? styles.firstRow
+                : styles.siblingGap;
+        const endStyle = row.endsRound
+          ? styles.roundLastRow
+          : row.isLastRowForMessage
+            ? styles.lastRow
+            : undefined;
+
         return (
-          <ConversationColumn
-            key={row.key}
-            className={stylex.props(styles.userMessagePad).className}
-          >
-            {row.content}
+          <ConversationColumn key={row.key} className={stylex.props(gapStyle, endStyle).className}>
+            {content.kind === 'bot_bubble' ? (
+              <BotReplyBubble
+                messageId={row.item.message.id}
+                entry={content.entry}
+                itemIndex={content.itemIndex}
+                isRunStart={content.isRunStart}
+                isRead={content.isRead === true}
+                onToggleRead={handleBubbleToggleRead}
+                fallbackTimestamp={row.item.message.timestamp}
+                sessionId={sessionId}
+                conversationFontSize={conversationFontSize}
+              />
+            ) : content.kind === 'bot_read_group_header' ? (
+              <CoordinatorReadGroupRow
+                groupKey={content.groupKey}
+                count={content.count}
+                expanded={content.expanded}
+                onToggleExpanded={() =>
+                  handleReadGroupToggle(content.bubbleKeys, !content.expanded)
+                }
+              />
+            ) : content.kind === 'bot_card' ? (
+              <BotProactiveCardRow messageId={row.item.message.id} entry={content.entry} />
+            ) : (
+              renderBotSystemNotice({
+                notice: content.notice,
+                turnId: row.item.message.id,
+                sessionId,
+                itemIndex: content.itemIndex,
+                inTurn: true,
+                onOpenTask: coordinator?.openTask,
+                onNavigateSession,
+              })
+            )}
           </ConversationColumn>
         );
       }
-      if (row.type === 'message') {
-        const msg = row.item.message;
-        const isUser = msg.role === 'user';
+
+      if (rowIndex === workingRowIndex && activeCoordinatorStatus) {
         return (
-          <div key={row.key} {...stylex.props(styles.rowMessageWrap)}>
-            <ConversationColumn
-              className={
-                stylex.props(
-                  conversationSurface.message,
-                  isUser ? styles.userMessagePad : styles.systemStripPad
-                ).className
-              }
-            >
-              {isUser ? (
-                <BotUserMessageRow
-                  message={msg}
-                  sessionId={sessionId}
-                  showSenderIdentity={showSenderIdentity}
-                  conversationFontSize={conversationFontSize}
-                  onNavigateSession={onNavigateSession}
-                />
-              ) : (
-                <BotSystemMessageRow
-                  message={msg}
-                  sessionId={sessionId}
-                  onNavigateSession={onNavigateSession}
-                />
-              )}
-            </ConversationColumn>
-          </div>
+          <CoordinatorWorkingRow
+            key={WORKING_ENGINE_ROW.key}
+            label={activeCoordinatorStatus.label}
+            tone={activeCoordinatorStatus.tone}
+            conversationFontSize={conversationFontSize}
+          />
         );
       }
 
-      const { content } = row;
-      const gapStyle =
-        content.kind === 'bot_read_group_header'
-          ? styles.readGroupGap
-          : content.kind === 'bot_card'
-            ? styles.cardGap
-            : row.isFirstRowForMessage
-              ? styles.firstRow
-              : styles.siblingGap;
-      const endStyle = row.endsRound
-        ? styles.roundLastRow
-        : row.isLastRowForMessage
-          ? styles.lastRow
-          : undefined;
+      if (rowIndex === trailingRowIndex && effectiveTrailingContent) {
+        return (
+          <ConversationColumn key={TRAILING_ENGINE_ROW.key}>
+            {effectiveTrailingContent}
+          </ConversationColumn>
+        );
+      }
 
-      return (
-        <ConversationColumn key={row.key} className={stylex.props(gapStyle, endStyle).className}>
-          {content.kind === 'bot_bubble' ? (
-            <BotReplyBubble
-              messageId={row.item.message.id}
-              entry={content.entry}
-              itemIndex={content.itemIndex}
-              isRunStart={content.isRunStart}
-              isRead={content.isRead === true}
-              onToggleRead={handleBubbleToggleRead}
-              fallbackTimestamp={row.item.message.timestamp}
-              sessionId={sessionId}
-              conversationFontSize={conversationFontSize}
-            />
-          ) : content.kind === 'bot_read_group_header' ? (
-            <CoordinatorReadGroupRow
-              groupKey={content.groupKey}
-              count={content.count}
-              expanded={content.expanded}
-              onToggleExpanded={() => handleReadGroupToggle(content.bubbleKeys, !content.expanded)}
-            />
-          ) : content.kind === 'bot_card' ? (
-            <BotProactiveCardRow messageId={row.item.message.id} entry={content.entry} />
-          ) : (
-            renderBotSystemNotice({
-              notice: content.notice,
-              turnId: row.item.message.id,
-              sessionId,
-              itemIndex: content.itemIndex,
-              inTurn: true,
-              onOpenTask: coordinator?.openTask,
-              onNavigateSession,
-            })
-          )}
-        </ConversationColumn>
-      );
-    });
-
-    const engineRowMeta: EngineRow[] = virtualRows.map(botEngineRowOf);
-
-    if (activeCoordinatorStatus) {
-      rowElements.push(
-        <CoordinatorWorkingRow
-          key={WORKING_ENGINE_ROW.key}
-          label={activeCoordinatorStatus.label}
-          tone={activeCoordinatorStatus.tone}
-          conversationFontSize={conversationFontSize}
-        />
-      );
-      engineRowMeta.push(WORKING_ENGINE_ROW);
-    }
-
-    if (effectiveTrailingContent) {
-      rowElements.push(
-        <ConversationColumn key={TRAILING_ENGINE_ROW.key}>
-          {effectiveTrailingContent}
-        </ConversationColumn>
-      );
-      engineRowMeta.push(TRAILING_ENGINE_ROW);
-    }
+      return null;
+    };
 
     const isWorking = Boolean(
       activeCoordinatorStatus && activeCoordinatorStatus.tone !== 'warning'
@@ -2163,7 +2177,7 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
               <EngineConversationScroller
                 key={scrollerSessionId}
                 sessionId={scrollerSessionId}
-                rows={rowElements}
+                renderRow={renderRow}
                 rowMeta={engineRowMeta}
                 item={BotVirtualRowShell}
                 initialWindowReady={initialWindowReady}

@@ -240,6 +240,17 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<SessionMetaSnapshot>>;
+    /// Read-only PR linkage for a Session, including owner linkage for child Tabs.
+    /// Writable `SessionMetaSnapshot` keeps only the Session's own links.
+    fn read_effective_linked_pull_requests(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Option<Vec<SessionPullRequestLink>>> {
+        Ok(self
+            .read_session_meta(workspace_id, session_id)?
+            .map(|meta| meta.linked_pull_requests))
+    }
     fn list_session_metas(
         &self,
         _workspace_id: &WorkspaceId,
@@ -984,6 +995,8 @@ pub struct MachineSessionLifecycleScan {
 pub struct MachinePrPollSessionMeta {
     pub session_id: SessionId,
     pub owner_user_id: UserId,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
     pub linked_pull_requests: Vec<SessionPullRequestLink>,
     pub unlinked_pr_keys: std::collections::BTreeSet<String>,
     pub pr_link_raw_keys: Vec<String>,
@@ -1390,6 +1403,32 @@ pub struct TsScheduleAuthSnapshot {
     pub selected_manual: Option<Value>,
 }
 
+/// Whether an `acpCapability` entry reports no usable catalog — no model, mode or config
+/// option at all, or a model select with no choices — as agents do when a network blip or
+/// an auth lag kept them from reading it. Mirrors the TS `isEmptyAcpCapabilityCatalog`.
+pub fn is_empty_acp_capability_catalog(entry: &Value) -> bool {
+    let non_empty = |key: &str| {
+        entry
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    };
+    let empty_model_select = entry
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .is_some_and(|options| {
+            options.iter().any(|option| {
+                option.get("category").and_then(Value::as_str) == Some("model")
+                    && option.get("type").and_then(Value::as_str) == Some("select")
+                    && option
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+            })
+        });
+    empty_model_select || !(non_empty("modes") || non_empty("models") || non_empty("configOptions"))
+}
+
 /// A writer owned by one active turn. Dropping it releases any private replica.
 pub type LoroSessionWriter =
     dyn Fn(&LoroSessionDocMutation) -> PortResult<Option<String>> + Send + Sync;
@@ -1398,6 +1437,10 @@ pub trait DataPlaneSyncPort: Send + Sync {
     /// Register the daemon's push sink so direct engine writes outside `runtime`
     /// still wake local and remote data-plane listeners.
     fn set_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
+
+    /// Detaches any previously installed push sink during daemon shutdown so
+    /// long-lived hosts sharing the hub do not retain an `Arc` cycle.
+    fn clear_push_sink(&self) {}
 
     /// Optionally reuse a replica across appends within a single plaintext Loro turn.
     /// Writes must be durable on return, even if the writer is never called again.
@@ -1651,6 +1694,9 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Writes a machine's `acpCapability` row. An entry for which
+    /// [`is_empty_acp_capability_catalog`] holds never replaces a usable row with the same
+    /// `sourceVersion`: that row is kept and nothing is written.
     fn write_acp_capabilities(
         &self,
         _workspace_id: &WorkspaceId,

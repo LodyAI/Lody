@@ -1,6 +1,24 @@
 export type { E2eeAccountPairingMailboxPreview } from './e2ee-account-pairing';
 import type { E2eeWorkspaceBatchReply } from './e2ee-workspaces';
 export type { E2eeWorkspaceBatchReply } from './e2ee-workspaces';
+export type UserFeedbackSource = 'app' | 'mcp' | 'cli';
+
+export type UserFeedbackStatus = 'open' | 'in_progress' | 'fixed' | 'wontfix';
+
+export interface UserFeedbackItem {
+  id: string;
+  source: UserFeedbackSource;
+  description: string;
+  status: UserFeedbackStatus;
+  publicPrUrl: string | null;
+  publicPrNumber: number | null;
+  fixedInVersion: string | null;
+  note: string | null;
+  hasDiagnostics: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export type WorkspaceDirectoryMember = {
   userId: string;
   name: string | null;
@@ -1361,6 +1379,13 @@ export type CloudApi = {
         systemInfo: { cliVersion: string; platform: string; arch: string };
         cliToken: string;
       },
+      { ok: true; feedbackId: string }
+    >;
+  };
+  feedback: {
+    listMine: Query<{ limit?: number }, UserFeedbackItem[]>;
+    submit: Mutation<
+      { description: string; appVersion?: string; platform?: string },
       { ok: true; feedbackId: string }
     >;
   };

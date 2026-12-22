@@ -95,6 +95,7 @@ const contentToken = z.object({
     .optional(),
   bucketId: z.string().min(1),
   gatewayBaseUrl: z.string().url(),
+  routeCandidates: z.array(z.string().max(32)).max(8).optional(),
   expiresIn: z.number().int().positive().max(900),
   expiresAt: nonnegative
 })

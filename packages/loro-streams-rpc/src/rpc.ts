@@ -630,6 +630,21 @@ const GitHostSealedControlRpcParamsSchema = createSealedControlRpcParamsSchema(
 );
 type SealedControlRpcParams = z.infer<typeof SealedControlRpcParamsSchema>;
 
+/**
+ * A sealed control request (Sorbet, Git host) that the machine refused or that never
+ * reached it. `error` is the RPC error code and `message` its text, so callers can say
+ * why instead of reporting a generic preparation failure.
+ */
+export type SealedControlRpcFailure = {
+  type: 'machine/sorbet-control_response' | 'machine/git-host-control_response';
+  machineId: string;
+  success: false;
+  /** Absent, so `response.action` narrows a sealed control response without a guard. */
+  action?: never;
+  error: string;
+  message: string;
+};
+
 export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/sorbet-control'),
   params: SealedControlRpcParamsSchema,
@@ -2242,6 +2257,7 @@ export type LoroMachineRpcResult =
   | MachineBugReportResponse
   | SorbetRemoteControlResponse
   | MachineGitHostRemoteControlResponse
+  | SealedControlRpcFailure
   | AgentConfigRpcResult
   | SessionCancelResponse
   | LoroSessionLiveStatusRpcResponse
@@ -2314,6 +2330,14 @@ const toLegacyRpcErrorResponse = (
   historyContext?: { sessionId: string; operation?: SessionHistoryWriteOperation },
   historyFailure?: SessionHistoryRpcFailure
 ): LoroMachineRpcResult => {
+  if (method === 'machine/sorbet-control' || method === 'machine/git-host-control')
+    return {
+      type: `${method}_response`,
+      machineId,
+      success: false,
+      error: error.code,
+      message: error.message,
+    };
   if (method === 'machine/automation-control')
     return {
       type: 'machine/automation-control_response',
@@ -4196,23 +4220,23 @@ export class LoroStreamsMachineRpcClient {
           responseKey: z.infer<typeof RpcSecretPublicKeyV2Schema>;
         },
     timeoutMs = 35_000
-  ): Promise<SorbetRemoteControlResponse | null> {
+  ): Promise<SorbetRemoteControlResponse | SealedControlRpcFailure | null> {
     return (await this.sendRequest({
       method: 'machine/sorbet-control',
       params,
       timeoutMs,
-    })) as SorbetRemoteControlResponse | null;
+    })) as SorbetRemoteControlResponse | SealedControlRpcFailure | null;
   }
 
   async requestMachineGitHostControl(
     params: SealedControlRpcParams,
     timeoutMs = 35_000
-  ): Promise<MachineGitHostRemoteControlResponse | null> {
+  ): Promise<MachineGitHostRemoteControlResponse | SealedControlRpcFailure | null> {
     return (await this.sendRequest({
       method: 'machine/git-host-control',
       params,
       timeoutMs,
-    })) as MachineGitHostRemoteControlResponse | null;
+    })) as MachineGitHostRemoteControlResponse | SealedControlRpcFailure | null;
   }
 
   /** This route names no requesting device, so both sides bind an empty one. */

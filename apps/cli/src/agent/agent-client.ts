@@ -574,7 +574,7 @@ function extractImageGenerationContentFields(content: unknown): {
  */
 export interface AgentClientOptions {
   /** Resolve logical project identity only after worktreeProject capability negotiation. */
-  resolveWorktreeProject?: () => Promise<LodyWorktreeProject>;
+  resolveWorktreeProject?: () => Promise<LodyWorktreeProject | undefined>;
   resolveAdditionalDirectories?: (supported: boolean) => Promise<string[]>;
   sessionId: SessionId;
   workspaceId?: WorkspaceId;

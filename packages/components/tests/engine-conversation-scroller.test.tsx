@@ -252,26 +252,29 @@ function mount(
     return (
       <EngineConversationScroller
         sessionId={sessionId}
-        rows={shown.map((key): ReactElement => (
-          <div key={key} data-row-key={key}>
-            {disclosure?.key === key ? (
-              <>
-                <button
-                  data-conversation-disclosure="inline"
-                  aria-expanded={expanded}
-                  onClick={() => {
-                    if (!deferDisclosure) publishDisclosure();
-                  }}
-                >
-                  Synthetic command
-                </button>
-                {expanded ? <div data-disclosure-detail="">Synthetic detail</div> : null}
-              </>
-            ) : (
-              key
-            )}
-          </div>
-        ))}
+        renderRow={(index): ReactElement => {
+          const key = shown[index]!;
+          return (
+            <div key={key} data-row-key={key}>
+              {disclosure?.key === key ? (
+                <>
+                  <button
+                    data-conversation-disclosure="inline"
+                    aria-expanded={expanded}
+                    onClick={() => {
+                      if (!deferDisclosure) publishDisclosure();
+                    }}
+                  >
+                    Synthetic command
+                  </button>
+                  {expanded ? <div data-disclosure-detail="">Synthetic detail</div> : null}
+                </>
+              ) : (
+                key
+              )}
+            </div>
+          );
+        }}
         rowMeta={shown.map((key, index) => meta(key, index))}
         item={Row}
         initialWindowReady

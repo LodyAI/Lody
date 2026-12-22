@@ -1,3 +1,4 @@
+use super::auth_reload::InMemoryCredentialReloader;
 use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::E2eeWorkspaceAccessProvider;
@@ -29,6 +30,8 @@ pub struct CloudSyncBridge {
     e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
     pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
+    in_memory_credentials: bool,
+    in_memory_reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
 }
 
 impl CloudSyncBridge {
@@ -61,6 +64,52 @@ impl CloudSyncBridge {
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+            in_memory_credentials: false,
+            in_memory_reloader: None,
+        }))
+    }
+
+    /// Builds a [`CloudSyncBridge`] backed by in-memory credentials (for example supplied by
+    /// `DesktopHost`'s `host/auth-token` reverse RPC) so `credentials.json` is never written to
+    /// or read from disk.
+    pub fn from_in_memory_session(
+        env: CloudEnvConfig,
+        cfg: CloudSessionConfig,
+        fixed_profile: Option<lody_core::ServerProfile>,
+        data_dir: &Path,
+    ) -> PortResult<Arc<Self>> {
+        Self::from_in_memory_session_with_reloader(env, cfg, fixed_profile, data_dir, None)
+    }
+
+    /// Like [`Self::from_in_memory_session`], with an optional DesktopHost credential reloader
+    /// used by background auth reload instead of reading standalone CLI `credentials.json`.
+    pub fn from_in_memory_session_with_reloader(
+        env: CloudEnvConfig,
+        cfg: CloudSessionConfig,
+        fixed_profile: Option<lody_core::ServerProfile>,
+        data_dir: &Path,
+        reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+    ) -> PortResult<Arc<Self>> {
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone())?);
+        let api_base_url = cfg.api_base_url.clone();
+        let convex_base_url = cfg.convex_base_url.clone();
+        let auth_base_url = cfg.auth_base_url.clone();
+        Ok(Arc::new(Self {
+            env,
+            cfg: Arc::new(RwLock::new(cfg)),
+            reload_lock: Arc::new(Mutex::new(())),
+            api_base_url,
+            convex_base_url,
+            auth_base_url,
+            fixed_profile,
+            data_dir: data_dir.to_path_buf(),
+            convex: Arc::new(RwLock::new(convex)),
+            auth_revoked: Arc::new(AtomicBool::new(false)),
+            e2ee_provider: Arc::new(RwLock::new(None)),
+            pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
+            e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+            in_memory_credentials: true,
+            in_memory_reloader: reloader,
         }))
     }
 
@@ -93,6 +142,8 @@ impl CloudSyncBridge {
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+            in_memory_credentials: false,
+            in_memory_reloader: None,
         })))
     }
 
@@ -123,6 +174,9 @@ impl CloudSyncBridge {
     }
 
     fn resolve_current_session(&self, data_dir: &Path) -> PortResult<Option<CloudSessionConfig>> {
+        if self.in_memory_credentials {
+            return Ok(Some(self.cfg.read().clone()));
+        }
         let _guard = self.reload_lock.lock();
         let active_cfg = self.cfg.read().clone();
         let expectation = active_cfg.binding_expectation(
@@ -334,6 +388,8 @@ impl RemoteSyncBridge for CloudSyncBridge {
             Some(self.env.clone()),
             self.fixed_profile.clone(),
             self.data_dir.clone(),
+            self.in_memory_credentials,
+            self.in_memory_reloader.clone(),
         );
         let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
         let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);

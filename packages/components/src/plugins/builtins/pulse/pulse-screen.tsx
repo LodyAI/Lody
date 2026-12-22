@@ -683,9 +683,11 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
         schedules: schedulesQuery.status === 'ready' ? schedulesQuery.data.items : [],
         range,
         nowMs,
+        labels: copy.modelLabels,
       }),
     [
       allSessions,
+      copy.modelLabels,
       machinesQuery,
       nowMs,
       projectsQuery,

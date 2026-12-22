@@ -657,7 +657,6 @@ pub enum E2eeLocalOnlyMethod {
     SessionPreviewEndpointAcquire,
     SessionPreviewEndpointRelease,
     CodeCollabV3Context,
-    CodeCollabV3Save,
 }
 
 impl E2eeLocalOnlyMethod {
@@ -675,13 +674,12 @@ impl E2eeLocalOnlyMethod {
             Self::SessionPreviewEndpointAcquire => "session/preview-endpoint-acquire",
             Self::SessionPreviewEndpointRelease => "session/preview-endpoint-release",
             Self::CodeCollabV3Context => "code-collab/v3-context",
-            Self::CodeCollabV3Save => "code-collab/v3-save",
         }
     }
 }
 
-/// Exhaustive 12-entry remote denial table (`E2eeLocalOnlyMethod` in `e2ee-rpc.ts`).
-pub const E2EE_LOCAL_ONLY_METHODS: [E2eeLocalOnlyMethod; 12] = [
+/// Exhaustive 11-entry remote denial table (`E2eeLocalOnlyMethod` in `e2ee-rpc.ts`).
+pub const E2EE_LOCAL_ONLY_METHODS: [E2eeLocalOnlyMethod; 11] = [
     E2eeLocalOnlyMethod::IosSimulatorAgentControl,
     E2eeLocalOnlyMethod::AndroidEmulatorAgentControl,
     E2eeLocalOnlyMethod::McpListTools,
@@ -693,10 +691,9 @@ pub const E2EE_LOCAL_ONLY_METHODS: [E2eeLocalOnlyMethod; 12] = [
     E2eeLocalOnlyMethod::SessionPreviewEndpointAcquire,
     E2eeLocalOnlyMethod::SessionPreviewEndpointRelease,
     E2eeLocalOnlyMethod::CodeCollabV3Context,
-    E2eeLocalOnlyMethod::CodeCollabV3Save,
 ];
 
-/// Returns `true` iff `method` is in the 12-method local-only remote-denial table.
+/// Returns `true` iff `method` is in the 11-method local-only remote-denial table.
 pub fn is_e2ee_local_only_method(method: &str) -> bool {
     E2EE_LOCAL_ONLY_METHODS.iter().any(|m| m.as_str() == method)
 }
@@ -759,8 +756,8 @@ const SESSION_WRITE: E2eeRpcPolicy = E2eeRpcPolicy::new(E2eeRpcLane::Write, E2ee
 const SESSION_CONTROL: E2eeRpcPolicy =
     E2eeRpcPolicy::new(E2eeRpcLane::Write, E2eeRpcScope::Session).with_remote_control();
 
-/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (73 methods).
-pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 73] = [
+/// Complete `E2EE_RPC_POLICIES` table matching `packages/shared/src/e2ee-rpc.ts` (74 methods).
+pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 74] = [
     ("plugin/control", MACHINE_WRITE),
     ("plugin/catalog", MACHINE_WRITE),
     ("plugin/session-create", MACHINE_WRITE),
@@ -791,6 +788,7 @@ pub const E2EE_RPC_POLICIES: [(&str, E2eeRpcPolicy); 73] = [
     ("code-collab/check-paths", MACHINE_READ),
     ("code-collab/v3-query", MACHINE_READ),
     ("code-collab/v3-read", MACHINE_READ),
+    ("code-collab/v3-save", MACHINE_WRITE),
     ("code-collab/lsp-definition", MACHINE_READ),
     ("code-collab/lsp-references", MACHINE_READ),
     ("local-project/list-branches", PROJECT_READ),
@@ -1183,8 +1181,8 @@ mod tests {
 
     #[test]
     fn e2ee_rpc_policies_cover_all_scopes_lanes_and_reject_all_local_only_methods() {
-        assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 12);
-        assert_eq!(E2EE_RPC_POLICIES.len(), 73);
+        assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
+        assert_eq!(E2EE_RPC_POLICIES.len(), 74);
         assert_eq!(e2ee_rpc_policy("machine/agent-config"), Some(MACHINE_WRITE));
         assert_eq!(
             e2ee_rpc_policy("machine/git-host-control"),
@@ -1197,9 +1195,9 @@ mod tests {
             e2ee_rpc_policy("code-collab/v3-diff-read"),
             Some(SESSION_READ)
         );
-        assert_eq!(e2ee_rpc_policy("code-collab/v3-save"), None);
+        assert_eq!(e2ee_rpc_policy("code-collab/v3-save"), Some(MACHINE_WRITE));
         assert!(is_e2ee_local_only_method("code-collab/v3-context"));
-        assert!(is_e2ee_local_only_method("code-collab/v3-save"));
+        assert!(!is_e2ee_local_only_method("code-collab/v3-save"));
         assert!(!is_code_collab_v3_e2ee_method("code-collab/v3-context"));
         assert!(is_code_collab_v3_e2ee_method("code-collab/v3-query"));
         assert!(is_code_collab_v3_e2ee_method("code-collab/v3-diff"));
