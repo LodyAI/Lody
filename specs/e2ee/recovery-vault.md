@@ -527,8 +527,9 @@ new vault has an index.
   from opening. It cannot delete retired ciphertext through this flow.
 - _So a hijacked login_ can make the product show the wrong vault, or block ordinary
   creation, but cannot remove real recovery. The real file still opens the real vault and
-  its R still works. Beginning and finishing a replacement create the same kind of
-  notice as a [restore](#new-device-recovery-and-retention), with the same delivery limits.
+  its R still works. Beginning and finishing a replacement each create their own
+  account security notice, delivered like the one for a
+  [restore](#new-device-recovery-and-retention) and with the same delivery limits.
   This informs the user, and a hostile service can suppress it.
 
 **What the old file can still do.** The warning must say this plainly before step 2 and

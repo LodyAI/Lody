@@ -819,8 +819,8 @@ cannot sign for stay pending for another approver.
 
 **The 0.21 revision supersedes this increment.** Checkpoint joins treat every approver
 alike: no row carries a snapshot invitation, and a device approved by a Member joins
-from the latest checkpoint before its admission record, as described above, instead of
-verifying the full history from genesis. The rest of this section records the approved
+from the latest checkpoint before its admission record, as described above. It verifies
+the full history from genesis only when that checkpoint is genesis. The rest of this section records the approved
 increment for the earlier endorsement-based implementation.
 
 **Problem.** Any active personal device of the user may approve, whatever the user's
