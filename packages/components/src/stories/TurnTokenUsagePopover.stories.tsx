@@ -1,8 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 /**
  * The turn details popover (ⓘ in a finished assistant turn's footer) with the
- * per-turn token section, including the cost-estimate row: compact
- * product-language units, exact values on hover.
+ * per-turn token section, including average output speed (TPS) and the
+ * cost-estimate row: compact product-language units, exact values on hover.
  */
 import type { Meta, StoryObj } from '@storybook/react';
 import type { SessionHistoryParsed, SessionId } from '@lody/shared';
