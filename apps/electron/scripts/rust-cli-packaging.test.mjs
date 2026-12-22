@@ -110,10 +110,30 @@ function elfSectionNames(filePath) {
   return [...res.stdout.matchAll(/\]\s+(\S+)\s+\w+\s+[0-9a-f]+/g)].map((match) => match[1])
 }
 
+const hasReadelf = spawnSync('readelf', ['--version']).status === 0
 const hasGnuStrip =
-  process.platform === 'linux' &&
-  spawnSync('strip', ['--version']).status === 0 &&
-  spawnSync('readelf', ['--version']).status === 0
+  process.platform === 'linux' && hasReadelf && spawnSync('strip', ['--version']).status === 0
+
+const EM_X86_64 = 62
+const EM_AARCH64 = 183
+
+/**
+ * The target a real, host-native GNU `strip` can read: it understands only its own architecture,
+ * so the fixture's `e_machine` and the staged `arch` must follow the host (an arm64 runner cannot
+ * strip an x86_64 file).
+ */
+function elfFixtureTargetFor(hostArch) {
+  if (hostArch === 'x64') return { arch: 'x64', machine: EM_X86_64 }
+  if (hostArch === 'arm64') return { arch: 'arm64', machine: EM_AARCH64 }
+  return null
+}
+
+const hostElfTarget = elfFixtureTargetFor(process.arch)
+const realStripSkip = !hasGnuStrip
+  ? 'needs Linux with GNU strip and readelf'
+  : hostElfTarget
+    ? false
+    : `no ELF fixture for host architecture ${process.arch}`
 
 void test('resolveRustBuildTargets maps all CI Electron matrix targets and fails closed on unknown ones', () => {
   assert.deepEqual(resolveRustBuildTargets({ target: 'mac', buildScript: 'build:mac:release' }), [
@@ -218,36 +238,66 @@ void test('stageRustCliBinaryForTarget cleans stale binaries, enforces 0o755, an
 
 void test(
   'Linux desktop packages ship a stripped lody: staging removes DWARF from the packed copy only',
-  { skip: !hasGnuStrip },
+  { skip: realStripSkip },
   () => {
     const root = makeTempDir('lody-rust-strip-')
     try {
+      const { arch, machine } = hostElfTarget
       const stageDir = path.join(root, 'stage')
       const destDir = path.join(root, 'resources-cli')
-      const source = writeElf(path.join(stageDir, 'linux-x64', 'lody'), {
-        debugBytes: 2 * 1024 * 1024
+      const source = writeElf(path.join(stageDir, `linux-${arch}`, 'lody'), {
+        debugBytes: 2 * 1024 * 1024,
+        machine
       })
       const sourceBytes = readFileSync(source)
 
       const result = stageRustCliBinaryForTarget({
         platform: 'linux',
-        arch: 'x64',
+        arch,
         destDir,
         env: { LODY_RUST_CLI_STAGE_DIR: stageDir, LODY_REQUIRE_RUST_CLI: '1' }
       })
 
       assert.equal(result.staged, true)
-      const stagedSections = elfSectionNames(result.destPath)
       assert.deepEqual(
-        stagedSections.filter((name) => /^\.z?debug_/.test(name)),
-        // Rust's 34-byte gdb marker is allocated, so GNU strip keeps it in real binaries too.
-        ['.debug_gdb_scripts'],
+        // Rust's 34-byte gdb marker is allocated, not DWARF, and GNU strip keeps it.
+        elfSectionNames(result.destPath).filter((name) => /^\.z?debug_(?!gdb_scripts$)/.test(name)),
+        [],
         'the staged Linux lody still carries DWARF sections'
       )
+      assert.equal(result.strip.stripped, true)
       assert.ok(statSync(result.destPath).size < sourceBytes.length / 2)
       assert.equal(statSync(result.destPath).mode & 0o777, 0o755)
       // The CI stage directory (and a developer's cargo target) keep their original bytes.
       assert.deepEqual(readFileSync(source), sourceBytes)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+)
+
+void test(
+  'the real-strip fixture follows the host architecture, with the e_machine readelf reports',
+  { skip: hasReadelf ? false : 'needs readelf' },
+  () => {
+    assert.deepEqual(elfFixtureTargetFor('x64'), { arch: 'x64', machine: EM_X86_64 })
+    assert.deepEqual(elfFixtureTargetFor('arm64'), { arch: 'arm64', machine: EM_AARCH64 })
+    for (const unsupported of ['ia32', 'arm', 'riscv64', 'ppc64']) {
+      assert.equal(elfFixtureTargetFor(unsupported), null)
+    }
+
+    const root = makeTempDir('lody-elf-machine-')
+    try {
+      for (const [hostArch, reported] of [
+        ['x64', /Machine:\s+Advanced Micro Devices X86-64/],
+        ['arm64', /Machine:\s+AArch64/]
+      ]) {
+        const { machine } = elfFixtureTargetFor(hostArch)
+        const file = writeElf(path.join(root, `${hostArch}.elf`), { debugBytes: 16, machine })
+        const header = spawnSync('readelf', ['--file-header', file], { encoding: 'utf8' })
+        assert.equal(header.status, 0, header.stderr)
+        assert.match(header.stdout, reported)
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
