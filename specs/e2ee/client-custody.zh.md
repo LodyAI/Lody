@@ -139,10 +139,14 @@ NUL 结尾 domain、规范文本/字节串 AAD 和本地版本 1 包装字节，
 [保管适配器](../../apps/mobile-capacitor/e2ee-native-adapter.md)。iOS 16.4 WebKit 上的
 WebCrypto P-384 签名与 PKCS#8 导入、原生首次解锁/重装及最低 OS 真机验收仍须单独的证据，不表示已部署。
 
-独立的原生 iOS 和 Android 应用不使用这个包装格式、用途集合和安装 store。它们运行 Rust 客户端：
-每个工作区一个保管容器，用随机数据密钥密封；数据密钥再用一把新的包装密钥密封；这把包装密钥由应用的
-Keychain 或 Keystore 密钥包装。最后这一步沿用 `0x01 || nonce || ciphertext || tag` 的字节框架，
-但 AAD 由各平台自定，因此本 Spec 的 AAD 和向量不描述它。
+独立的原生 iOS 和 Android 应用不使用这个包装格式、用途集合和安装 store，因此本 Spec 的 AAD 和向量不描述它们：
+
+- **iOS 默认的 WebView 运行时：** 每个账号一把 AES-256-GCM 密钥，保存在 Keychain，直接密封每个工作区的
+  设备状态；AAD 是 `lody-ios-custody-v2` 加账号、工作区和槽位。
+- **iOS 和 Android 可选的 Rust 运行时：** 每个工作区一个保管容器，用随机数据密钥密封；数据密钥再用一把新的
+  包装密钥密封；这把包装密钥由应用的 Keychain 或 Keystore 密钥包装。最后这一步沿用
+  `0x01 || nonce || ciphertext || tag` 的字节框架，AAD 由各平台自定。
+- **Android 默认的 WebView 运行时：** 不打开加密工作区。
 
 确认移除或设备撤销后删除本设备身份，目前由[桌面端](desktop-custody.zh.md)实现，不要假定其他客户端也如此。
 

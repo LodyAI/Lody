@@ -698,7 +698,7 @@ ClientCustodyAad = encodeDagCbor([
 ])
 ```
 
-This is the wrapping format of the Web client and of the Capacitor mobile plugins named below. The native iOS and Android apps wrap their local key-encryption keys in platform formats that this section does not define (labels in §20).
+This is the wrapping format of the Web client and of the Capacitor mobile plugins named below. The native iOS and Android apps protect their local keys in their own formats, which this section does not define ([client custody](client-custody.md) says which runtime uses which; labels in §20).
 
 **Decision on `signing-private-key` rename**: **Rename `signing-private-key` to `transport-private-key`** and add `signature-seed`.
 

@@ -210,13 +210,15 @@ no new capability.
 restoring from a recovery file, a passkey or a recovery password sits next to pairing. It
 opens the vault, verifies the ledger from the package's genesis, decrypts the newest
 envelope R has, checks its commitment, then has R admit a new personal device C. After C's admission
-commits, the service notifies every active device of the account and the account
-email that workspace X was restored on a new device with the recovery file. There
+commits, the design has the service tell the account's active devices and email that
+workspace X was restored on a new device with the recovery file. There
 is no forced R replacement, owner approval or cooldown. The notification informs
 the user; it is not a security control, and a hostile service can suppress it.
 Known gap, checked 2026-12-22: the event carries only its kind and time, so it names
-neither the workspace nor the unlock method. This repository cannot establish which
-devices and addresses receive it.
+neither the workspace nor the unlock method.
+Today the service only attempts delivery, to eligible notification subscriptions and a
+verified account email. It may merge or limit repeated notices and does not guarantee
+that one arrives, so a missing notice does not prove that nothing was restored.
 The R-signed admission remains visible in the verified ledger.
 
 **Passkey PRF.** Desktop passkey support uses a native macOS AuthenticationServices
@@ -525,15 +527,19 @@ new vault has an index.
   from opening. It cannot delete retired ciphertext through this flow.
 - _So a hijacked login_ can make the product show the wrong vault, or block ordinary
   creation, but cannot remove real recovery. The real file still opens the real vault and
-  its R still works. Beginning and finishing a replacement notify the account's active
-  devices and email. This informs the user, and a hostile service can suppress it.
+  its R still works. Beginning and finishing a replacement create the same kind of
+  notice as a [restore](#new-device-recovery-and-retention), with the same delivery limits.
+  This informs the user, and a hostile service can suppress it.
 
 **What the old file can still do.** The warning must say this plainly before step 2 and
 again before step 4: for the workspaces replaced, the old file can no longer admit new
 devices and receives no new keys, but anyone holding the old file and the account can still
 open the keys it already has.
 That covers history up to the revocation. Revocation marks the workspace for key rotation,
-and content stays readable to that holder until the rotation is published. Replacement
+and content sealed with a key that holder has stays readable to them. Publishing the rotation
+protects only content sealed with the new key: a device still missing it may keep sealing
+with the earlier key for at most 15 minutes after it first verifies the new epoch
+([whitepaper §4.2](whitepaper.md)). Replacement
 does not erase copies, as [deleting ciphertext](#new-device-recovery-and-retention) never did.
 Known gap, checked 2026-12-22: the one-step flow warns only before step 2. The warning
 appears again only when the user continues an interrupted replacement.

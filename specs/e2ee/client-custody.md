@@ -183,11 +183,16 @@ P-384 signing and PKCS#8 import on iOS 16.4 WebKit, native first unlock/reinstal
 minimum-OS device acceptance remain separate evidence. No deployment is established.
 
 The standalone native iOS and Android apps don't use this wrapper, its purposes or its
-installation store. They run the Rust client, which seals one custody container per
-workspace under a random data key, seals that data key under a fresh wrapping key, and
-has the app's Keychain or Keystore key wrap the wrapping key. That last step uses the
-same `0x01 || nonce || ciphertext || tag` framing with a platform-specific AAD, so the
-AAD and vectors in this Spec don't describe it.
+installation store, so the AAD and vectors in this Spec don't describe them:
+
+- **iOS, default WebView runtime:** one AES-256-GCM key per account, kept in the Keychain,
+  seals each workspace's device state directly. The AAD is `lody-ios-custody-v2` with the
+  account, workspace and slot.
+- **Optional Rust runtime on iOS and Android:** it seals one custody container per
+  workspace under a random data key, seals that data key under a fresh wrapping key, and
+  has the app's Keychain or Keystore key wrap the wrapping key. That last step uses the
+  same `0x01 || nonce || ciphertext || tag` framing with a platform-specific AAD.
+- **Android, default WebView runtime:** it does not open encrypted workspaces.
 
 Erasing this device's identity after confirmed removal or device revocation is
 implemented on [desktop](desktop-custody.md). Do not assume it on other clients.

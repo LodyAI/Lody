@@ -503,12 +503,14 @@ clearing originals or identity. It is structurally compatible with the portable
 RPC implementation's `E2eeRpcStore`.
 
 `ClientApprovalEvidenceStore` and `indexedDbClientApprovalEvidence` retain one
-immutable public full-history proof per actual 16-byte pairing session, with the
-same complete binding. All pages and metadata commit atomically: at most 1,024
+immutable public proof per actual 16-byte pairing session, with the
+same complete binding. The host stores one of three kinds: the full history from genesis,
+a checkpoint join's origin (its snapshot and the records after it), or the state retained
+by a vault restore. All pages and metadata commit atomically: at most 1,024
 pages, 2 MiB each and 1 GiB total. Missing, extra,
 fractional, malformed or digest-mismatched pages fail without repair or deletion.
-Checksums detect storage damage; only fixed signed-ledger replay establishes
-trust. This separate paged store leaves the existing 16 MiB single-message
+Checksums detect storage damage; trust comes only from the host verifying the proof
+for its kind against the pinned genesis or anchor. This separate paged store leaves the existing 16 MiB single-message
 `ClientPairingOriginalStore` contract unchanged.
 
 These ports contain no private credentials, authorization decision, network

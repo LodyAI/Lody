@@ -8,12 +8,13 @@ Translation: current
 
 ## Where checkpoint trust comes from
 
-A new device does not replay the ledger from genesis. It joins from a checkpoint:
-a ledger record at a position that is a multiple of 129, which commits to a digest
-of the authorization state after its parent record. Genesis counts as checkpoint
-0, and before the first checkpoint the anchor chain starts there. The device
-downloads the checkpoint's snapshot from hosted storage, checks it against the
-digest and then verifies every following record. The hosted backend builds and
+Once the ledger has a checkpoint after genesis, a new device does not replay it from
+genesis. It joins from a checkpoint: a ledger record at a position that is a multiple of
+129, which commits to a digest of the authorization state after its parent record.
+Genesis counts as checkpoint 0 and has no snapshot: when the entry path selects it, the
+device replays from there. Otherwise the device downloads the checkpoint's snapshot from
+hosted storage, checks it against the digest and then verifies every following record.
+The hosted backend builds and
 stores the snapshot before it accepts the checkpoint, so no device uploads one and
 no join message carries the authorization state.
 

@@ -697,7 +697,7 @@ ClientCustodyAad = encodeDagCbor([
 ])
 ```
 
-这是 Web 客户端和下文所列 Capacitor 移动端插件的包装格式。原生 iOS 与 Android 应用用平台格式包装本地密钥加密密钥，本节不定义这些格式（标签见 §20）。
+这是 Web 客户端和下文所列 Capacitor 移动端插件的包装格式。原生 iOS 与 Android 应用用各自的格式保护本地密钥，本节不定义这些格式（各运行时用哪种见[客户端保管](client-custody.zh.md)，标签见 §20）。
 
 **关于 `signing-private-key` 是否改名的决定**：**改名为 `transport-private-key`**，同时新增 `signature-seed`。
 
