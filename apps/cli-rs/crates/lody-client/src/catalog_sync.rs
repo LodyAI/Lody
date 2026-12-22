@@ -436,6 +436,10 @@ pub(crate) struct LegacyCatalogSnapshot {
 }
 
 impl WorkspaceCatalogCoordinator {
+    pub(crate) fn repo_client(&self) -> &RepoClient {
+        &self.repo_client
+    }
+
     pub(crate) fn status_summary(&self) -> (bool, usize) {
         let data = self.data.lock();
         let meta = project_rows(

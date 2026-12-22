@@ -1389,8 +1389,39 @@ pub(super) async fn handle_forget_pending_input(
     // Local-only cleanup must stay permitted even when the workspace is locked, revoked,
     // upgrade_required, or unpinned so stuck iOS outbox items can always be dismissed (#202).
     if let Some(session_coord) = runtime.get_s2_workspace(&ws) {
-        session_coord.clear_uncertain_input(&sid, parsed.input_id.trim());
+        let input_id = parsed.input_id.trim();
+        session_coord.clear_steer_receipt(&sid, input_id);
+        session_coord.clear_uncertain_input(&sid, input_id);
         session_coord.flush_session_now(&sid);
+        // Never attach or pull a workspace for a local dismissal.
+        if !input_id.is_empty()
+            && runtime.is_workspace_attached_for_local_probe(&ws)
+            && matches!(
+                super::roost_access::resolve_e2ee_custody_state(
+                    runtime.e2ee_engine().as_ref(),
+                    &ws
+                )
+                .await,
+                super::roost_access::CustodyVerdict::Plaintext
+                    | super::roost_access::CustodyVerdict::Active(
+                        crate::e2ee::E2eeStateV2::Unlocked { .. }
+                    )
+            )
+            && let Some(ns) = session_coord.local_namespace_for_cleanup()
+            && let Ok((_, fields)) = load_session_meta_fields_cas(runtime, &ws, &sid).await
+            && is_roost_session(&fields)
+        {
+            let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+            match crate::roost_index_client::forget_unconfirmed_input(&roost, input_id, || {
+                session_coord.in_flight_uploads_for(&sid)
+            })
+            .await
+            {
+                Ok(true) => drop(session_coord.refresh_session(&sid, false, true).await),
+                Ok(false) => {}
+                Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
+            }
+        }
     }
     Ok(json!({}))
 }
