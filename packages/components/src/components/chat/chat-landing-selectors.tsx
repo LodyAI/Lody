@@ -26,18 +26,18 @@ const styles = stylex.create({
  * Get icon for permission mode
  */
 export const getModeIcon = (modeId: string | null): ReactNode => {
-  const glyph = stylex.props(composerSurface.glyph14);
+  const glyph = stylex.props(composerSurface.glyph16);
   switch (modeId ? normalizePermissionModeId(modeId) : modeId) {
     case 'plan':
-      return <Compass {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
+      return <Compass {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
     case 'accept-edits':
-      return <PenLine {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
+      return <PenLine {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
     case 'dont-ask':
-      return <ShieldOff {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
+      return <ShieldOff {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
     case 'read-only':
-      return <Eye {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
+      return <Eye {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
     default:
-      return <ShieldCheck {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} />;
+      return <ShieldCheck {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
   }
 };
 
