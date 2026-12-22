@@ -34,9 +34,9 @@ Parent instructions apply. Background: [README.md](README.md).
 - Create tools resolve explicit Role ids from the catalog without mention authorization.
   Before accepting an Operation, freeze the Role target, Prompt prefix, revision and run
   config. Recovery uses the frozen canonical Prompt and dispatch config, never rereading
-  the Role. Roles may target any reachable Machine; Local
-  Projects default to child Sessions only for same-Machine Roles; a remote Role
-  defaults to the Local Project's linked GitHub repository only when the workspace enables it. `readDelegatedMachineAccess`
+  the Role. Roles may target any reachable Machine: managed remote Sessions
+  (`github`/`gitlab`) inherit their `workContext`; Local Projects default to child
+  Sessions only for same-Machine Roles, or a workspace-enabled linked GitHub repository remotely. `readDelegatedMachineAccess`
   requires access for both executing Machine owner and driving human (owned, or shared with
   shared project), never trusting synced `MachineMeta.ownerUserId`.
 - Operation identity comes only from active Host dispatch; reject absent runtime/userId.

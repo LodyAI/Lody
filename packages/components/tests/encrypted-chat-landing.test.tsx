@@ -1679,3 +1679,141 @@ it('mounts E2eeRemoteMachinePairingDialog in mobile home so mobile E2EE onboardi
   expect(dialog).not.toBeNull();
   expect(dialog!.textContent).toContain('Remote machine pairing');
 });
+
+function seedGitLabLandingStore(
+  store: ReturnType<typeof createTourStore>,
+  prompt: string,
+  defaultBranch: string
+) {
+  store.set(runtimeAtom, {
+    ...store.get(runtimeAtom)!,
+    requestMachineGitHostControl: async () => ({
+      ok: true,
+      type: 'machine/git-host-control',
+      branches: { branches: [defaultBranch], defaultBranch },
+    }),
+  } as never);
+  store.set(runtimeInitializingAtom, false);
+  store.set(docMetaCacheReadyAtom, true);
+  store.set(localProbeAttemptedAtom, true);
+  store.set(localProbeResultAtom, {
+    ok: true,
+    machineId: TOUR_MACHINE_ID,
+    workspaceId: TOUR_WORKSPACE_ID,
+  });
+  store.set(chatLandingSessionStateAtomFamily(PAGE_DRAFT_KEY), {
+    prompt,
+    pastedTextDrafts: [],
+    mentionRanges: [],
+  });
+  store.set(chatLandingDraftSessionIdAtomFamily(PAGE_DRAFT_KEY), RESERVED_ID);
+}
+
+it('restores a remembered desktop GitLab project on plain /chat instead of creating a plain chat', async () => {
+  localStorage.clear();
+  const gitlabRepo = {
+    provider: 'gitlab' as const,
+    baseUrl: 'https://git.corp.internal',
+    repoPath: 'platform/api',
+  };
+  localStorage.setItem(
+    'lody-gitlab-projects',
+    JSON.stringify({
+      [JSON.stringify([TOUR_USER_ID, TOUR_WORKSPACE_ID, TOUR_MACHINE_ID])]: [
+        {
+          instanceId: 'gl-inst-1',
+          remoteRepo: gitlabRepo,
+          defaultBranch: 'main',
+        },
+      ],
+    })
+  );
+
+  const turns: SessionId[] = [];
+  const landing = await renderEmbeddedLanding(
+    async (sessionId) => {
+      turns.push(sessionId as SessionId);
+    },
+    (store) => {
+      seedGitLabLandingStore(store, 'Investigate GitLab CI failure', 'main');
+      writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+        contextType: 'chat',
+        agentId: TOUR_AGENT_CONFIG_ID,
+        machineId: TOUR_MACHINE_ID,
+        lastUsedProject: {
+          kind: 'gitlab',
+          machineId: TOUR_MACHINE_ID,
+          remoteRepo: gitlabRepo,
+          defaultBranch: 'main',
+        },
+      });
+    },
+    () => <ChatLanding workspaceSlug={TOUR_WORKSPACE_SLUG} />
+  );
+  try {
+    await landing.send();
+    expect(turns).toEqual([RESERVED_ID]);
+    expect((await landing.repo.getDocMeta(getSessionRoomId(RESERVED_ID)))?.meta).toMatchObject({
+      id: RESERVED_ID,
+      isWorktree: true,
+      baseBranch: 'main',
+      project: {
+        kind: 'gitlab',
+        remoteRepo: gitlabRepo,
+        branch: 'main',
+      },
+    });
+  } finally {
+    await landing.repo.destroy();
+    localStorage.clear();
+  }
+});
+
+it('preserves a sidebar-preselected GitLab repo even without device-local project cache or GitHub repos', async () => {
+  localStorage.clear();
+  const gitlabRepo = {
+    provider: 'gitlab' as const,
+    baseUrl: 'https://git.corp.internal/gitlab',
+    repoPath: 'team/sub/service',
+  };
+  const turns: SessionId[] = [];
+  const syncedSearches: unknown[] = [];
+  const landing = await renderEmbeddedLanding(
+    async (sessionId) => {
+      turns.push(sessionId as SessionId);
+    },
+    (store) => {
+      seedGitLabLandingStore(store, 'Fix GitLab worktree bug', 'release');
+    },
+    () => (
+      <ChatLanding
+        workspaceSlug={TOUR_WORKSPACE_SLUG}
+        preSelection={{
+          context: 'gitlab',
+          machine: TOUR_MACHINE_ID,
+          repo: gitlabRepo.repoPath,
+          baseUrl: gitlabRepo.baseUrl,
+        }}
+        onSelectionUrlSync={(next) => syncedSearches.push(next)}
+      />
+    )
+  );
+  try {
+    await landing.send();
+    expect(turns).toEqual([RESERVED_ID]);
+    expect(syncedSearches).toEqual([]);
+    expect((await landing.repo.getDocMeta(getSessionRoomId(RESERVED_ID)))?.meta).toMatchObject({
+      id: RESERVED_ID,
+      isWorktree: true,
+      baseBranch: 'release',
+      project: {
+        kind: 'gitlab',
+        remoteRepo: gitlabRepo,
+        branch: 'release',
+      },
+    });
+  } finally {
+    await landing.repo.destroy();
+    localStorage.clear();
+  }
+});

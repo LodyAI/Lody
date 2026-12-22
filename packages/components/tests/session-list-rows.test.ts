@@ -16,7 +16,7 @@ import {
   selectSidebarTaskSessions,
   getEffectiveSessionActivitySummary,
 } from '../src/components/sessions/session-list-rows';
-import type { SessionListRow } from '../src/components/session-list';
+import { buildGroups, type SessionListRow } from '../src/components/session-list';
 
 const machineId = 'machine-1' as MachineId;
 
@@ -716,5 +716,57 @@ describe('partitionRepoSessionsByMachine', () => {
       (id) => groupedMachines.has(id)
     );
     expect(ids(byMachine.get(cloud)).length + ids(rest).length).toBe(2);
+  });
+});
+
+describe('GitLab sidebar repo group navigation target', () => {
+  test('derives GitLab host and machineId from the latest-activity session in a multi-machine group', () => {
+    const olderSession = makeSession({
+      id: 'gl-old',
+      machineId: 'old-machine' as MachineId,
+      lastMessageAt: 1_000,
+      project: {
+        kind: 'gitlab',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://old.corp.internal',
+          repoPath: 'platform/web',
+        },
+        branch: 'main',
+      },
+      isWorktree: true,
+    });
+    const newerSession = makeSession({
+      id: 'gl-new',
+      machineId: 'new-machine' as MachineId,
+      lastMessageAt: 5_000,
+      project: {
+        kind: 'gitlab',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'platform/web',
+        },
+        branch: 'main',
+      },
+      isWorktree: true,
+    });
+    const rows = buildSessionListRows([olderSession, newerSession], {
+      scope: 'my',
+      currentUserId: 'user-1',
+      defaultTitle: 'Untitled',
+    });
+
+    const groups = buildGroups(rows, [], false);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.repoNavigationTarget).toEqual({
+      provider: 'gitlab',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://git.corp.internal/gitlab',
+        repoPath: 'platform/web',
+      },
+      machineId: 'new-machine',
+    });
   });
 });

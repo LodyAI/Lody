@@ -86,6 +86,7 @@ import {
   type CloudMachineWakeMemo,
   MachineOfflineError,
   readSessionLiveStatusesMany,
+  parseCreateProjectSelection,
   validateSessionCreateOptions,
   resolveSessionCommandRequesterUserId,
   resolveTurnDispatchConfigFromInputConfig,
@@ -3768,5 +3769,152 @@ describe('Focus orderKey placement during CLI session creation', () => {
       { targetMachine: baseMachine, agentConfig: baseAgent }
     );
     expect(replayedLegacy.meta.orderKey).toBeUndefined();
+  });
+});
+
+describe('GitLab worktree session creation', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('parses and normalizes GitLab flags purely and rejects invalid flag combinations', () => {
+    expect(
+      parseCreateProjectSelection(
+        { gitlabRepo: '/team/sub/service.git', branch: 'release/2.0' },
+        { hasParent: false }
+      )
+    ).toEqual({
+      kind: 'gitlab',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://gitlab.com',
+        repoPath: 'team/sub/service',
+      },
+      branch: 'release/2.0',
+    });
+
+    expect(() =>
+      parseCreateProjectSelection({ gitlabRepo: 'invalid-single-segment' }, { hasParent: false })
+    ).toThrow(/Invalid GitLab repository reference/);
+    expect(() =>
+      parseCreateProjectSelection(
+        { gitlabBaseUrl: 'https://git.corp.internal' },
+        { hasParent: false }
+      )
+    ).toThrow(/--gitlab-base-url together with --gitlab-repo/);
+    expect(() =>
+      parseCreateProjectSelection(
+        { repo: 'org/repo', gitlabRepo: 'group/repo' },
+        { hasParent: false }
+      )
+    ).toThrow(/at most one/);
+    expect(() =>
+      parseCreateProjectSelection({ gitlabRepo: 'group/repo' }, { hasParent: true })
+    ).toThrow(/--parent cannot be used/);
+  });
+
+  it('gates GitLab creation on gitHostControl capability and omits repoFullName on SessionMeta', async () => {
+    const workspaceId = 'ws-gitlab-create' as WorkspaceId;
+    const callerMachineId = 'machine-caller' as MachineId;
+    const machineId = 'machine-gitlab-1' as MachineId;
+    const legacyMachineId = 'machine-gitlab-old' as MachineId;
+    const auth = {
+      machineId: callerMachineId,
+      userId: 'user-1',
+      token: '',
+      userName: 'User',
+      userEmail: 'user@example.test',
+      machineName: 'Caller Host',
+    };
+    const workspace = { id: workspaceId, name: 'Workspace', slug: 'ws', role: 'owner' };
+    const repo = await LoroRepo.create({});
+    try {
+      const manager = {
+        repo,
+        isEncryptedWorkspace: () => false,
+        getMachinePresenceView: async () => ({
+          online: new Set<MachineId>([machineId, legacyMachineId]),
+          synced: true,
+        }),
+        syncFlockDocOrThrow: async () => {},
+        syncMetaOrThrow: async () => {},
+        hasWorkspaceCatalogReader: () => false,
+        hasPersistedCatalogRemoteState: () => true,
+        persistPendingChanges: async () => {},
+      } as never;
+      await repo.upsertDocMeta(getMachineRoomId(machineId), {
+        id: machineId,
+        name: 'GitLab Host',
+        ownerUserId: auth.userId,
+        protocolCapabilities: { gitHostControl: 2 },
+      });
+      await repo.upsertDocMeta(getMachineRoomId(legacyMachineId), {
+        id: legacyMachineId,
+        name: 'Legacy Host',
+        ownerUserId: auth.userId,
+        protocolCapabilities: { gitHostControl: 1 },
+      });
+      for (const targetId of [machineId, legacyMachineId]) {
+        const flock = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, targetId));
+        writeAgentConfigToFlock(flock.flock, {
+          id: `agent-${targetId}` as AgentConfigMeta['id'],
+          machineId: targetId,
+          name: 'Agent',
+          cliType: 'custom',
+          agentType: 'claude',
+          env: {},
+        });
+      }
+      vi.spyOn(ConvexHttpClient.prototype, 'query').mockResolvedValue({
+        allowed: true,
+        requesterUserId: auth.userId,
+      });
+
+      await expect(
+        validateSessionCreateOptions({
+          auth,
+          workspace,
+          manager,
+          options: {
+            machine: legacyMachineId,
+            agentConfig: `agent-${legacyMachineId}`,
+            gitlabRepo: 'team/sub/service',
+            gitlabBaseUrl: 'https://git.corp.internal/gitlab',
+          },
+          dispatchConfig: { inheritSessionDefaults: false, mcpServerIds: [] },
+        })
+      ).rejects.toThrow(/does not support managed GitLab worktrees/);
+
+      const prepared = await prepareSessionInput(
+        auth,
+        workspace,
+        manager,
+        'Run GitLab worktree task',
+        {
+          machine: machineId,
+          agentConfig: `agent-${machineId}`,
+          gitlabRepo: '/team/sub/service.git',
+          gitlabBaseUrl: 'https://git.corp.internal/gitlab/',
+          branch: 'release/2.0',
+          workspaceMetaPrewriteSatisfied: true,
+          bypassSessionQuota: true,
+          historyBackend: 'loro',
+        },
+        { inheritSessionDefaults: false, mcpServerIds: [] }
+      );
+      expect(prepared.meta.project).toEqual({
+        kind: 'gitlab',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'team/sub/service',
+        },
+        branch: 'release/2.0',
+      });
+      expect(prepared.meta.baseBranch).toBe('release/2.0');
+      expect(prepared.meta.repoFullName).toBeUndefined();
+    } finally {
+      await repo.destroy();
+    }
   });
 });

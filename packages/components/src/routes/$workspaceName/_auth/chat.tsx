@@ -5,6 +5,7 @@ import { useSetAtom } from 'jotai';
 import { ChatLanding } from '@/components/chat/chat-landing';
 import {
   parseChatLandingSearch,
+  pickChatLandingSelectionParams,
   type ChatLandingSearch,
 } from '@/components/chat/chat-landing-derived';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -55,13 +56,17 @@ function ChatRoute() {
      drills into a session and the chat search is no longer in the URL. */
   useEffect(() => {
     if (!isMobile) return;
-    setMobileBaseContext({
-      context: search.context,
-      machine: search.machine,
-      project: search.project,
-      repo: search.repo,
-    });
-  }, [isMobile, search.context, search.machine, search.project, search.repo, setMobileBaseContext]);
+    setMobileBaseContext(pickChatLandingSelectionParams(search));
+  }, [
+    isMobile,
+    search.baseUrl,
+    search.context,
+    search.group,
+    search.machine,
+    search.project,
+    search.repo,
+    setMobileBaseContext,
+  ]);
 
   // The stack renders the landing on mobile; this route is just the context
   // publisher there. Desktop renders the landing inline.
@@ -73,11 +78,7 @@ function ChatRoute() {
     <div {...stylex.props(styles.root)} data-window-workspace-ready={workspaceName}>
       <ChatLanding
         workspaceSlug={workspaceName}
-        preSelectedContext={search.context}
-        preSelectedMachine={search.machine}
-        preSelectedProject={search.project}
-        preSelectedRepo={search.repo}
-        preSelectedGroup={search.group}
+        preSelection={search}
         pinSectionId={search.pinSection}
         onClearPinSection={handleClearPinSection}
         onSelectionUrlSync={handleSelectionUrlSync}
