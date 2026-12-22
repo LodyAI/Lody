@@ -14,6 +14,8 @@ pub(super) struct MemberRelay {
     requests: Vec<Value>,
     failing_mailbox_puts: u32,
     cancel_pending_retires: u32,
+    /// Holds the next admission append until released: `(entered, release)`.
+    pub(super) admission_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 fn relay_missing(code: &str) -> PortError {
@@ -694,4 +696,24 @@ async fn desktop_member_key_delivery_survives_a_dropped_network_and_a_restart() 
         .await;
     assert_eq!(claim["ready"], true);
     task.abort();
+}
+
+#[tokio::test]
+async fn desktop_member_key_delivery_survives_a_list_poll_during_approval() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let id = team.request_join(&bob).await;
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    team.cloud.members.lock().admission_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+    // Team settings poll while the admission is still on its way to the ledger.
+    let poll = async {
+        entered.notified().await;
+        team.ok(&team.owner, "desktop_member_join_requests", json!({}))
+            .await;
+        release.notify_one();
+    };
+    let (approved, ()) = tokio::join!(team.approve(&id), poll);
+    assert_eq!(approved["keyDelivery"], "delivered");
 }

@@ -498,6 +498,11 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                 ..
             } => {
                 if let Some(evidence) = &evidence_hex {
+                    let gate = self.members.lock().admission_gate.take();
+                    if let Some((entered, release)) = gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
                     self.members.lock().commit_admission(evidence);
                 }
                 let gid = self.gid_for(&workspace_id)?;

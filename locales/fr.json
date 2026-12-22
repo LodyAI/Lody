@@ -8300,7 +8300,7 @@
   "settings.beta.rustDaemon": "Installer la version Rust de Lody sur les nouvelles machines (expérimental)",
   "settings.beta.rustDaemonHelper": "Les commandes d'installation copiées pour macOS et Linux installeront la version Rust expérimentale du canal nightly. Cet ordinateur n'est pas modifié et les commandes Windows restent inchangées.",
   "settings.rustEngine.label": "Utiliser le moteur Rust (expérimental)",
-  "settings.rustEngine.helper": "Exécute l’agent local et les clés des espaces de travail chiffrés (E2EE) sur le moteur Rust expérimental, tandis que la liste des sessions, le contenu des discussions et Today utilisent encore l’implémentation actuelle. Les espaces de travail cloud en clair sont repris automatiquement, mais pas les espaces locaux uniquement. Les espaces chiffrés existants s’ouvrent après avoir de nouveau appairé cet ordinateur ; la récupération et la gestion des membres ne sont pas encore disponibles dans ce mode.",
+  "settings.rustEngine.helper": "Exécute l’agent local et les clés des espaces de travail chiffrés (E2EE) sur le moteur Rust expérimental, tandis que la liste des sessions, le contenu des discussions et Today utilisent encore l’implémentation actuelle. Les espaces de travail cloud en clair sont repris automatiquement, mais pas les espaces locaux uniquement. Les espaces chiffrés existants s’ouvrent après avoir de nouveau appairé cet ordinateur ; la récupération n’est pas encore disponible dans ce mode.",
   "settings.rustEngine.environment": "Défini par la variable d’environnement LODY_DESKTOP_APP_SERVER.",
   "settings.rustEngine.restartPending": "Redémarrez Lody pour appliquer ce changement.",
   "settings.rustEngine.restartNote": "Les changements s’appliquent après le redémarrage de Lody.",

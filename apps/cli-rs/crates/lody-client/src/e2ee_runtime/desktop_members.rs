@@ -427,7 +427,7 @@ impl LoroE2eeRuntimeEngine {
             }
         }
         let delivery = self.deliver_member_keys(ws, &key).await?;
-        drop(self.refresh_and_emit_status(ws).await?);
+        drop(self.refresh_and_emit_status(ws).await);
         Ok(json!({
             "admitted": true,
             "keyPending": true,
@@ -518,6 +518,12 @@ impl LoroE2eeRuntimeEngine {
     }
 
     async fn retry_undelivered_member_keys(&self, ws: &WorkspaceId) -> PortResult<()> {
+        // An approval in progress has recorded a member the ledger does not show yet, so
+        // a poll must not judge that record now; the next one does.
+        let ws_lock = self.desktop_workspace_lock(ws);
+        let Ok(_guard) = ws_lock.try_lock() else {
+            return Ok(());
+        };
         for (key, delivery) in self.member_key_deliveries_for(ws).await? {
             if !delivery.delivered {
                 drop(self.deliver_member_keys(ws, &key).await?);
@@ -552,6 +558,8 @@ impl LoroE2eeRuntimeEngine {
         self.require_open_desktop_reader(ws).await?;
         let account_id = self.current_account_id().await?;
         let key = delivery_key(&account_id, &ws.0, request_id);
+        let ws_lock = self.desktop_workspace_lock(ws);
+        let _guard = ws_lock.lock().await;
         self.deliver_member_keys(ws, &key)
             .await?
             .ok_or_else(invalid_input)
@@ -648,7 +656,7 @@ impl LoroE2eeRuntimeEngine {
             )
             .await?;
         }
-        drop(self.refresh_and_emit_status(ws).await?);
+        drop(self.refresh_and_emit_status(ws).await);
         Ok(json!({ "ok": true }))
     }
 
@@ -684,7 +692,7 @@ impl LoroE2eeRuntimeEngine {
                 },
             )
             .await?;
-            drop(self.refresh_and_emit_status(ws).await?);
+            drop(self.refresh_and_emit_status(ws).await);
         }
         Ok(json!({ "ok": true }))
     }
@@ -716,7 +724,7 @@ impl LoroE2eeRuntimeEngine {
             },
         )
         .await?;
-        drop(self.refresh_and_emit_status(ws).await?);
+        drop(self.refresh_and_emit_status(ws).await);
         Ok(json!({ "ok": true }))
     }
 }
