@@ -549,8 +549,8 @@ fn chat_turns_journey() {
         streams_sync_url: Some(url("workerUrl")),
         user_id: Some(user.clone()),
     };
-    let client =
-        open_mobile_lody_client_with_ca(config, Some(ca_path)).expect("open production client");
+    let client = open_mobile_lody_client_with_ca(config.clone(), Some(ca_path))
+        .expect("open production client");
     client
         .start(
             Box::new(Auth(token)),
@@ -573,8 +573,16 @@ fn chat_turns_journey() {
                 .expect("register canary");
             assert_eq!(registered.status().as_u16(), 201);
         }
-        encrypted_roost(&client, &events, &ready);
+        let (ws, sid) = encrypted_roost(&client, &events, &ready);
         client.stop().expect("stop");
+        drop(client);
+        reopen_encrypted_offline(config, &ws, sid);
+        let sandbox = Path::new(
+            ready["daemonControl"]["workdir"]
+                .as_str()
+                .expect("server sandbox"),
+        );
+        assert_encrypted_storage(sandbox, &ws, sid);
         let violations: Value = rt.block_on(async {
             http.get(format!("{control}/__audit/violations"))
                 .send()
@@ -1067,7 +1075,108 @@ const TOOL: &str = "roost-tool-79ab135d52444528bf83d14f72ad1b52";
 const REPLY: &str = "roost-reply-79352318bc9c436faa46ea9dfdfa413a";
 const ROOST_CANARIES: [(&str, &str); 3] = [("prompt", PROMPT), ("tool", TOOL), ("reply", REPLY)];
 
-fn encrypted_roost(client: &MobileLodyClient, events: &Events, ready: &Value) {
+/// A fresh client and listener must recover the visible session without the
+/// daemon, a network grant, a preload via history.read, or a retained snapshot.
+fn reopen_encrypted_offline(mut config: MobileProductionConfig, ws: &str, sid: &str) {
+    config.read_only_offline = true;
+    config.control_api_url = "https://127.0.0.1:1".into();
+    config.streams_sync_url = Some("https://127.0.0.1:1".into());
+    let events = Arc::new(Events::default());
+    let client =
+        lody_mobile_uniffi::open_mobile_lody_client_production(config).expect("reopen offline");
+    client
+        .start(
+            Box::new(Auth(String::new())),
+            Some(Box::new(Keychain)),
+            None,
+            Box::new(Listener(Arc::clone(&events))),
+        )
+        .expect("start offline");
+    e2ee(&client, ws, "unlock");
+    assert_eq!(
+        must(&client, "e2eeStatus", json!({"workspaceId":ws}))["state"],
+        "unlocked"
+    );
+    client.set_active(true).expect("active offline");
+    attach(&client, &events, ws, 1);
+    let from = events.len();
+    must(
+        &client,
+        "openSession",
+        json!({"workspaceId":ws,"sessionId":sid}),
+    );
+    for expected in [REPLY, "Permission outcome: allow-once"] {
+        events
+            .try_wait(|| {
+                projected_assistant_item(&events, from, sid, |item| {
+                    item.to_string().contains(expected)
+                })
+            })
+            .expect("encrypted assistant item restored offline");
+    }
+    assert!(client.verify_plaintext_workspace(ws.to_owned()).is_err());
+    client.stop().expect("stop offline client");
+    eprintln!("[encrypted-roost] offline openSession restored approval and reply");
+}
+
+/// Check the remote store independently of the client's backend flag and local outbox.
+fn assert_encrypted_storage(sandbox: &Path, ws: &str, sid: &str) {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
+    let db = rusqlite::Connection::open_with_flags(
+        sandbox.join("riverrun.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("read self-hosted Riverrun");
+    let offset: i64 = db
+        .query_row(
+            "SELECT next_offset FROM streams WHERE bucket_id = 'lody-ec' AND stream_id = ?1",
+            [format!("{ws}:sh:{sid}")],
+            |row| row.get(0),
+        )
+        .expect("encrypted Roost stream");
+    assert!(offset > 0, "empty remote history");
+    let public: i64 = db
+        .query_row(
+            "SELECT count(*) FROM streams WHERE bucket_id = 'lody' AND instr(stream_id, ?1) = 1",
+            [format!("{ws}:")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(public, 0, "encrypted workspace in the plaintext bucket");
+    eprintln!("[encrypted-roost] lody-ec history offset {offset}, plaintext streams {public}");
+    for entry in std::fs::read_dir(sandbox).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if !(name.starts_with("riverrun.sqlite")
+            || name.starts_with("mailbox-") && name.contains(".sqlite"))
+        {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let contents = String::from_utf8_lossy(&bytes);
+        for (label, value) in ROOST_CANARIES {
+            for needle in [
+                value.to_owned(),
+                hex::encode(value),
+                hex::encode_upper(value),
+                STANDARD.encode(value),
+                URL_SAFE_NO_PAD.encode(value),
+                serde_json::to_string(value).unwrap(),
+            ] {
+                assert!(!contents.contains(&needle), "{label} leaked to {name}");
+            }
+        }
+    }
+}
+
+fn encrypted_roost(
+    client: &MobileLodyClient,
+    events: &Events,
+    ready: &Value,
+) -> (String, &'static str) {
     let created = must(client, "e2eeCreateWorkspace", json!({"name":"Roost Vault"}));
     let ws = created["workspaceId"].as_str().unwrap();
     e2ee(client, ws, "sync_ledger");
@@ -1205,7 +1314,7 @@ fn encrypted_roost(client: &MobileLodyClient, events: &Events, ready: &Value) {
     let create = json!({
         "workspaceId":ws,"sessionId":sid,"machineId":mid,"agentConfigId":cfg,
         "projectId": format!("{mid}:local:{project}"), "title":"Encrypted Roost",
-        "prompt":format!("[MARK:{PROMPT}] [SCRIPTED:PERMISSION:{TOOL}]"), "preferRoost":true,
+        "prompt":format!("[MARK:{PROMPT}] [SCRIPTED:PERMISSION_RICH:{TOOL}]"), "preferRoost":true,
         "billingEntitlement":null
     });
     let mut result = must(client, "createSession", create.clone());
@@ -1242,17 +1351,23 @@ fn encrypted_roost(client: &MobileLodyClient, events: &Events, ready: &Value) {
         .expect("encrypted permission request in mobile session events");
     let allow = &request["permission"]["options"][0];
     assert_eq!(allow["optionId"], "allow-once");
+    assert_eq!(allow["_meta"], json!({"hint":null}));
     let request_id = request["permission"]["requestId"]
         .as_str()
         .expect("permission id");
-    let answer = must(
-        client,
-        "respondPermission",
-        json!({
-            "workspaceId":ws, "sessionId":sid, "requestId":request_id, "optionId":"allow-once"
-        }),
-    );
-    assert_eq!(answer["state"], "accepted", "{answer}");
+    let approve = || {
+        let answer = must(
+            client,
+            "respondPermission",
+            json!({
+                "workspaceId":ws, "sessionId":sid, "requestId":request_id, "optionId":"allow-once"
+            }),
+        );
+        assert_eq!(answer["state"], "accepted", "{answer}");
+    };
+    approve();
+    // A replay of this answer must not send a second decision to the agent.
+    approve();
     events
         .try_wait(|| {
             projected_assistant_item(events, from, sid, |item| {
@@ -1300,10 +1415,27 @@ fn encrypted_roost(client: &MobileLodyClient, events: &Events, ready: &Value) {
         .lines()
         .map(|s| serde_json::from_str(s).expect("ACP event"))
         .collect();
+    for (marker, expected) in [(PROMPT, "permission"), (REPLY, "reply")] {
+        // The separate title generator also sees the original prompt's marker.
+        let starts: Vec<_> = records
+            .iter()
+            .filter(|e| e["event"] == "prompt-start" && e["marker"] == marker)
+            .map(|e| e["mode"].as_str().expect("prompt mode"))
+            .collect();
+        eprintln!("[encrypted-roost] {expected} prompt modes {starts:?}");
+        assert_eq!(
+            starts
+                .into_iter()
+                .filter(|mode| *mode != "title")
+                .collect::<Vec<_>>(),
+            [expected]
+        );
+    }
     let approvals: Vec<_> = records
         .iter()
         .filter(|e| e["event"] == "permission-outcome")
         .map(|e| (e["marker"].as_str(), e["outcome"].as_str()))
         .collect();
     assert_eq!(approvals, [(Some(PROMPT), Some("allow-once"))]);
+    (ws.to_owned(), sid)
 }
