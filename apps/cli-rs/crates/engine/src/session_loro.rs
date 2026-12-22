@@ -536,8 +536,8 @@ pub(in crate::session_loro) use roost::{
 };
 use roost::{
     retry_roost_locked_write, roost_append_raw_entry_locked, roost_find_queued_turn_status,
-    roost_promote_pending_apply_user_turn_locked, roost_update_entry_by_id_locked,
-    roost_upsert_raw_entry_locked,
+    roost_promote_pending_apply_user_turn_locked, roost_replace_tail_locked,
+    roost_update_entry_by_id_locked, roost_upsert_raw_entry_locked,
 };
 
 mod admission;
@@ -878,6 +878,49 @@ fn mutate_roost_session_entries_locked(
     doc_guard: &parking_lot::MutexGuard<'_, ()>,
 ) -> PortResult<Option<String>> {
     match mutation {
+        LoroSessionDocMutation::SetAssistantAcpTurnId {
+            assistant_id,
+            acp_turn_id,
+        } => {
+            roost_update_entry_by_id_locked(
+                hub,
+                workspace_id,
+                session_id,
+                assistant_id,
+                |found| {
+                    found.as_object_mut().is_some_and(|entry| {
+                        entry
+                            .insert("acpTurnId".to_string(), json!(acp_turn_id))
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            != Some(acp_turn_id)
+                    })
+                },
+                doc_guard,
+            )?;
+            Ok(None)
+        }
+        LoroSessionDocMutation::ReplaceEditableTail {
+            from_turn_id,
+            turn_id,
+            user_id,
+            text,
+            input_config,
+            timestamp,
+        } => {
+            let entry = write::user_turn_entry(
+                turn_id,
+                user_id,
+                None,
+                "pending",
+                text,
+                None,
+                input_config,
+                timestamp,
+            );
+            roost_replace_tail_locked(hub, workspace_id, session_id, from_turn_id, &entry)?;
+            Ok(None)
+        }
         LoroSessionDocMutation::SetUserTurnStatus {
             turn_id,
             status,
@@ -1673,6 +1716,53 @@ pub(crate) fn mutate_loro_session_doc(
                     )
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
+        }
+        LoroSessionDocMutation::SetAssistantAcpTurnId {
+            assistant_id,
+            acp_turn_id,
+        } => {
+            if let Some(map) = find_history_entry_map(&history, assistant_id) {
+                map.insert("acpTurnId", acp_turn_id.as_str())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            }
+        }
+        LoroSessionDocMutation::ReplaceEditableTail {
+            from_turn_id,
+            turn_id,
+            user_id,
+            text,
+            input_config,
+            timestamp,
+        } => {
+            let (start, _) =
+                find_history_entry_index_and_map(&history, from_turn_id).ok_or_else(|| {
+                    PortError::new(PortErrorKind::Conflict, "the edited turn is gone")
+                })?;
+            let later_user = (start + 1..history.len()).any(|index| {
+                history
+                    .get(index)
+                    .is_some_and(|entry| loro_to_json(&entry.get_deep_value())["role"] == "user")
+            });
+            if later_user {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "a newer message arrived during the edit",
+                ));
+            }
+            history
+                .delete(start, history.len() - start)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            write::append_user_turn_to_loro_history(
+                &history,
+                turn_id,
+                user_id,
+                None,
+                "pending",
+                text,
+                None,
+                input_config,
+                timestamp,
+            )?;
         }
         LoroSessionDocMutation::FinishAssistantTurn {
             assistant_id,

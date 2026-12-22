@@ -1150,6 +1150,22 @@ pub enum LoroSessionDocMutation {
         ended_at: u64,
         error_text: Option<String>,
     },
+    /// Records the adapter's turn id on an assistant entry: the boundary a later
+    /// `session/fork` or edit-and-resend forks at.
+    SetAssistantAcpTurnId {
+        assistant_id: String,
+        acp_turn_id: String,
+    },
+    /// Atomically replaces the history from user turn `from_turn_id` to the end with a
+    /// new pending user turn.
+    ReplaceEditableTail {
+        from_turn_id: String,
+        turn_id: String,
+        user_id: String,
+        text: String,
+        input_config: Value,
+        timestamp: String,
+    },
     PromoteFirstQueuedMessage {
         new_turn_id: String,
         timestamp: String,

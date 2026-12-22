@@ -152,6 +152,13 @@ pub(crate) fn is_resumable_session_fallback_error(err: &PortError) -> bool {
     }
 }
 
+fn is_auth_failure(err: &PortError) -> bool {
+    matches!(
+        err.acp_failure(),
+        Some(AcpFailure::AuthRequired { .. } | AcpFailure::AgentRpc { code: -32000, .. })
+    )
+}
+
 /// Check whether the entry immediately preceding `trigger_turn_id` (or the latest user turn if
 /// `trigger_turn_id` is not yet present) is already a `resume_from_external_chat_history` notice.
 pub(crate) fn has_recent_resume_notice(entries: &[Value], trigger_turn_id: &str) -> bool {
@@ -578,6 +585,12 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             )
         })
         .flatten();
+    let replay_failed_fork = pending_fork.is_some()
+        && crate::session_fork::pending_fork_replays_on_failure(
+            data_plane.as_ref(),
+            req.workspace_id,
+            req.session_id,
+        );
     let create_replay_plan = if !switching_agent && resume_owned.is_none() && pending_fork.is_none()
     {
         prepare_create_history_replay(
@@ -637,9 +650,10 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             })
         }
         Err(err)
-            if !switching_agent
+            if (!switching_agent
                 && resume_owned.is_some()
-                && is_resumable_session_fallback_error(&err) =>
+                && is_resumable_session_fallback_error(&err))
+                || (replay_failed_fork && !is_auth_failure(&err)) =>
         {
             let assistant_id = format!("assistant-{trigger_turn_id}");
 
@@ -717,12 +731,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             })
         }
         Err(err) => {
-            if matches!(err.acp_failure(), Some(AcpFailure::AuthRequired { .. }))
-                || matches!(
-                    err.acp_failure(),
-                    Some(AcpFailure::AgentRpc { code: -32000, .. })
-                )
-            {
+            if is_auth_failure(&err) {
                 let assistant_id = format!("assistant-{trigger_turn_id}");
                 sink.record_chat_failed_notice(
                     trigger_turn_id,

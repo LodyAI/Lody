@@ -1977,6 +1977,83 @@ mod moved_tests {
     }
 
     #[tokio::test]
+    async fn machine_rpc_serves_session_terminate_and_edit_and_resend() {
+        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
+
+        struct ControlService;
+        impl ApplicationService for ControlService {
+            fn execute(&self, _: &VerifiedPrincipal, _: AppCommand) -> PortResult<AppResponse> {
+                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+            }
+            fn query(&self, _: &VerifiedPrincipal, _: AppQuery) -> PortResult<AppResponse> {
+                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+            }
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::new(VirtualClock::new(1))
+            }
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::new(SequentialIdGenerator::new(1))
+            }
+            fn verified_session_control(
+                &self,
+                _: &VerifiedPrincipal,
+                workspace_id: &lody_app::WorkspaceId,
+                method: &str,
+                params: Value,
+            ) -> PortResult<Value> {
+                Ok(json!([workspace_id.0, method, params]))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc: Arc<dyn ApplicationService> = Arc::new(ControlService);
+        let shared = Arc::new(ServerState {
+            mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
+                Arc::clone(&svc),
+                "0.1.0",
+            )),
+            service: svc,
+            data_plane: None,
+            supervisor: None,
+            machine_id: "m-local".to_string(),
+            local_user_id: Arc::new(parking_lot::RwLock::new("u-local".to_string())),
+            data_dir: dir.path().to_path_buf(),
+            home_dir: dir.path().to_string_lossy().into_owned(),
+            version: "0.1.0".to_string(),
+            token: "tok".to_string(),
+            shutdown: CancellationToken::new(),
+            task_tracker: TaskTracker::new(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(IPC_TOKEN_HEADER, "tok".parse().expect("header"));
+        for method in ["session/terminate", "session/edit-and-resend"] {
+            let raw_body = serde_json::to_vec(&json!({
+                "machineId": "m-local",
+                "workspaceId": "ws-control",
+                "method": method,
+                "params": { "sessionId": "s1" },
+            }))
+            .expect("serialize request");
+            let resp = crate::machine_rpc_ipc::handle_machine_rpc(
+                State(Arc::clone(&shared)),
+                headers.clone(),
+                axum::body::Bytes::from(raw_body),
+            )
+            .await
+            .into_response();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let body: Value = serde_json::from_slice(&bytes).expect("json body");
+            assert_eq!(body["ok"], true, "{body}");
+            assert_eq!(
+                body["result"],
+                json!(["ws-control", method, { "sessionId": "s1" }])
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn disable_racing_deferred_cloud_bridge_start_shuts_down_handle_and_releases_lock() {
         use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

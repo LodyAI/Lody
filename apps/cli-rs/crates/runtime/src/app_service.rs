@@ -4,6 +4,8 @@ mod mcp_feedback_runtime;
 mod mcp_simulator_runtime;
 #[path = "mcp_today_runtime.rs"]
 mod mcp_today_runtime;
+#[path = "session_edit.rs"]
+mod session_edit;
 
 use crate::invocation_context::{
     resolve_active_invocation_context, resolve_session_exists_in_workspace,
@@ -45,6 +47,10 @@ impl ApplicationService for DaemonRuntime {
             "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
             "session/steer" => rpc::session_steer(self, caller, ws, &params),
             "session/withdraw-input" => rpc::session_withdraw_input(self, caller, ws, &params),
+            "session/terminate" => session_edit::session_terminate(self, caller, ws, params),
+            "session/edit-and-resend" => {
+                session_edit::session_edit_and_resend(self, caller, ws, params)
+            }
             _ => Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "unsupported session control",

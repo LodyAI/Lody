@@ -905,6 +905,14 @@ pub async fn dispatch_machine_rpc_value(
             ))
         }
         "machine/status" => execute_machine_status(service, machine_id, caller, params, None).await,
+        control @ ("session/terminate" | "session/edit-and-resend") => {
+            let (control, params) = (control.to_string(), params.clone());
+            tokio::task::spawn_blocking(move || {
+                service.verified_session_control(&caller, &workspace_id, &control, params)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        }
         "machine/acp-binary-status" => {
             let agent_type = params
                 .get("agentType")
