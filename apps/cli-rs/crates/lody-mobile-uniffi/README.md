@@ -16,9 +16,12 @@ machine support blocks new Roost writes.
 The [self-hosted test](tests/selfhost_e2e_chat_turns.rs) pairs the mobile client
 with the TypeScript daemon using separate site, control and Streams origins.
 It waits for the machine in the catalog and encrypted presence, answers an edit
-request, checks that the agent received the approval and sends a follow-up.
-The server audits traffic for synthetic markers. The standard chat test covers
-the Rust daemon separately.
+request twice, checks the agent received one approval, and sends a follow-up.
+A fresh offline client opens the same session through `openSession`. The test
+checks that the `lody-ec` history stream contains data, that the workspace has
+no streams in `lody`, and that synthetic markers are absent from audited traffic
+and Riverrun and mailbox database files. The standard chat test covers the Rust
+daemon separately.
 
 Run from the repository root with Node 24, the CLI dependencies and the
 ACP runtime submodules installed.
