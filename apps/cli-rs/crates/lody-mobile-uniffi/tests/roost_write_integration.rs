@@ -1487,7 +1487,16 @@ async fn interrupt_preserves_the_queue_across_rejection_and_retries_without_stee
             json!({
                 "op": "set", "path": ["mq"],
                 "value": [
-                    {"userTurnId": "q-head", "userId": "user-1", "acpSessionConfig": {"prompt": "first"}},
+                    {
+                        "userTurnId": "q-head", "userId": "user-1",
+                        "acpSessionConfig": {
+                            "prompt": "first", "cliType": "builtin", "agentType": "codex"
+                        },
+                        "e2eeIntent": format!(
+                            "sig:ws-interrupt:m-1:{}:q-head:builtin:codex:first",
+                            sid.0
+                        )
+                    },
                     {
                         "userTurnId": "draft", "operationId": "queue:draft",
                         "userId": "other", "paused": true,
@@ -1500,8 +1509,13 @@ async fn interrupt_preserves_the_queue_across_rejection_and_retries_without_stee
                     }
                 ]
             }),
+            json!({
+                "op": "set", "path": ["humanInputReceipts", "q-head"],
+                "value": {"userId": "user-1"}
+            }),
         ],
-    ).await;
+    )
+    .await;
     let head = read_doc_root(&doc).await["mq"][0].clone();
     let interrupt = |target: &str, message: &str| {
         runtime.runtime_call(
@@ -1608,7 +1622,11 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
         &doc,
         vec![
             json!({ "op": "set", "path": ["meta"], "value": { "sessionId": sid.0, "queuePaused": true } }),
-            json!({ "op": "set", "path": ["history"], "value": [] }),
+            json!({
+                "op": "set",
+                "path": ["history"],
+                "value": [{ "id": "asst-running", "role": "assistant", "finished": false }]
+            }),
             json!({
                 "op": "set",
                 "path": ["mq"],
@@ -1657,7 +1675,8 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
     )
     .await;
 
-    // 1a. Non-recoveryOwned steer rejection preserves mq item.
+    // 1a. REQ-WRITE-05 Step C removes mq BEFORE session/steer RPC once the Roost primary is
+    // confirmed (preventing editable duplicates), and NEVER writes client Roost `state:` patches.
     rpc.set_steer_reply(Ok(
         json!({ "applied": false, "recoveryOwned": false, "disposition": "busy" }),
     ));
@@ -1685,11 +1704,12 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
     );
     assert_eq!(
         read_doc_root(&doc).await["mq"].as_array().map(Vec::len),
-        Some(4),
-        "non-recoveryOwned steer rejection must preserve mq item"
+        Some(3),
+        "REQ-WRITE-05 Step C must transfer ownership out of mq before session/steer RPC"
     );
 
-    // 1b. recoveryOwned=true replays sealed Roost turn (0 duplicates) and removes mq item.
+    // 1b. Calling steer again for the already-removed q-steer-1 returns message_not_queued and
+    // leaves the single sealed pending_apply turn untouched (0 duplicate turns, 0 state patches).
     rpc.set_steer_reply(Ok(
         json!({ "applied": false, "recoveryOwned": true, "disposition": "no-active-turn" }),
     ));
@@ -1706,13 +1726,13 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
                 }),
             )
             .await
-            .expect("controlTurn steer"),
+            .expect("controlTurn steer repeat"),
     )
-    .expect("decode steer");
+    .expect("decode steer repeat");
     assert_eq!(
         steer_res,
         ControlTurnResult::NotApplied {
-            reason: Some("no-active-turn".to_string()),
+            reason: Some("message_not_queued".to_string()),
         }
     );
 
@@ -1740,7 +1760,10 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
 
     let doc_after_steer = read_doc_root(&doc).await;
     assert_eq!(doc_after_steer["mq"].as_array().map(Vec::len), Some(3));
-    assert_eq!(doc_after_steer["history"], json!([]));
+    assert_eq!(
+        doc_after_steer["history"],
+        json!([{ "id": "asst-running", "role": "assistant", "finished": false }])
+    );
     assert_eq!(
         doc_after_steer["lodySteerLinks"]["q-steer-1"],
         json!({ "targetId": "asst-running", "mode": "native" })
@@ -2307,11 +2330,18 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     let doc_403 = session_doc(&ns_403, &sid_403);
     patch_doc(
         &doc_403,
-        vec![json!({
-            "op": "set",
-            "path": ["mq"],
-            "value": [{ "userTurnId": "q-403-1", "task": "blocked promote", "acpSessionConfig": { "prompt": "blocked promote" } }]
-        })],
+        vec![
+            json!({
+                "op": "set",
+                "path": ["history"],
+                "value": [{ "id": "asst-active-403", "role": "assistant", "finished": false }]
+            }),
+            json!({
+                "op": "set",
+                "path": ["mq"],
+                "value": [{ "userTurnId": "q-403-1", "task": "blocked promote", "acpSessionConfig": { "prompt": "blocked promote" } }]
+            }),
+        ],
     )
     .await;
 

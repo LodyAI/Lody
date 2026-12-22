@@ -2328,10 +2328,17 @@ pub(super) async fn handle_control_turn(
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
-    let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
+    let (_meta_tx, mut meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
     let is_roost = is_roost_session(&meta_fields);
     if is_roost {
+        let prev_machine_id = trimmed_str(meta_fields.get("machineId"));
         assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+        if let Ok((_, refreshed)) = load_session_meta_fields_cas(runtime, &ws, &sid).await {
+            meta_fields = refreshed;
+            if trimmed_str(meta_fields.get("machineId")) != prev_machine_id {
+                assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+            }
+        }
     } else if is_encrypted_workspace(runtime, &ws) {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
@@ -2382,19 +2389,36 @@ pub(super) async fn handle_control_turn(
     };
     if parsed.action == ControlTurnAction::Steer && parsed.interrupt == Some(true) {
         let current = find_active_assistant_turn_id(Some(&root_val), &effective_roost, &roost_opts);
-        let out = super::steer::interrupt_queued_input(
-            runtime,
-            &ws,
-            &ns,
-            &sid,
-            &doc,
-            control_tx,
-            &root_val,
-            &meta_fields,
-            &parsed,
-            current.as_deref(),
-        )
-        .await?;
+        let out = if is_roost {
+            super::roost_steer::steer_roost_interrupt(
+                runtime,
+                &ws,
+                &ns,
+                &sid,
+                &doc,
+                &root_val,
+                &meta_fields,
+                &catalog_coord,
+                &session_coord,
+                &parsed,
+                current.as_deref(),
+            )
+            .await?
+        } else {
+            super::steer::interrupt_queued_input(
+                runtime,
+                &ws,
+                &ns,
+                &sid,
+                &doc,
+                control_tx,
+                &root_val,
+                &meta_fields,
+                &parsed,
+                current.as_deref(),
+            )
+            .await?
+        };
         drop(session_coord.refresh_session(&sid, false, true).await);
         return encode_result("controlTurn", out);
     }
@@ -2415,20 +2439,38 @@ pub(super) async fn handle_control_turn(
         });
 
     if parsed.action == ControlTurnAction::Steer {
-        let out = steer_queued_input(
-            runtime,
-            &ws,
-            &ns,
-            &sid,
-            &doc,
-            mode,
-            &root_val,
-            &meta_fields,
-            &session_coord,
-            &parsed,
-            active_turn_id.as_deref(),
-        )
-        .await?;
+        let out = if is_roost {
+            let current =
+                find_active_assistant_turn_id(Some(&root_val), &effective_roost, &roost_opts);
+            super::roost_steer::steer_roost_queued_input(
+                runtime,
+                &ws,
+                &ns,
+                &sid,
+                &doc,
+                &root_val,
+                &meta_fields,
+                &session_coord,
+                &parsed,
+                current.as_deref(),
+            )
+            .await?
+        } else {
+            steer_queued_input(
+                runtime,
+                &ws,
+                &ns,
+                &sid,
+                &doc,
+                mode,
+                &root_val,
+                &meta_fields,
+                &session_coord,
+                &parsed,
+                active_turn_id.as_deref(),
+            )
+            .await?
+        };
         drop(session_coord.refresh_session(&sid, false, true).await);
         return encode_result("controlTurn", out);
     }

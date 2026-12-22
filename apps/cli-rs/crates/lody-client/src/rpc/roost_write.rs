@@ -216,6 +216,7 @@ pub(crate) async fn resolve_roost_e2ee_intent(
 /// cross-member receipt forgery and signer/author divergence are impossible.
 pub(crate) struct MqAuthorshipPlan {
     pub is_paused: bool,
+    pub has_derived_from: bool,
     pub item_user_id: Option<String>,
     pub takes_caller_authorship: bool,
 }
@@ -271,6 +272,7 @@ pub(crate) fn evaluate_mq_caller_authorship(
         || will_resign;
     Ok(MqAuthorshipPlan {
         is_paused,
+        has_derived_from,
         item_user_id,
         takes_caller_authorship,
     })
