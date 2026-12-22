@@ -2995,8 +2995,9 @@ fn cli_defer_agent_subsystem_flag_defaults_false_for_standalone_and_parses_for_e
 }
 
 #[cfg(unix)]
-fn build_r3_sqlite_e2ee_engine(
-    dir: &Path,
+fn build_r3_sqlite_e2ee_engine_with_hub_dir(
+    data_dir: &Path,
+    hub_dir: &Path,
     account_id: &str,
 ) -> (
     Arc<LoroEngineHub>,
@@ -3135,10 +3136,11 @@ fn build_r3_sqlite_e2ee_engine(
         },
         network: BackendNetworkPolicy::default(),
     };
-    let hub = LoroEngineHub::open_dir(dir, MachineId("m-r3-p0".to_string())).expect("open hub");
+    std::fs::create_dir_all(hub_dir).expect("mkdir hub dir");
+    let hub = LoroEngineHub::open_dir(hub_dir, MachineId("m-r3-p0".to_string())).expect("open hub");
     let repo_client = hub.engine().connect_in_process(ClientOptions::default());
     let sqlite_store: Arc<dyn E2eeStore> =
-        Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("open sqlite"));
+        Arc::new(SqliteE2eeStore::open(data_dir.join("e2ee.sqlite3")).expect("open sqlite"));
     let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
     let backend: Arc<dyn LodyControlBackend> = Arc::new(StaticAccountBackend {
         profile,
@@ -3158,8 +3160,20 @@ fn build_r3_sqlite_e2ee_engine(
         clock,
     )
     .with_blind_backend(sim_cloud as Arc<dyn E2eeBackend>);
-    engine.set_pin_store_dir(dir).expect("bind pins");
+    engine.set_pin_store_dir(data_dir).expect("bind pins");
     (hub, engine, sqlite_store)
+}
+
+#[cfg(unix)]
+fn build_r3_sqlite_e2ee_engine(
+    dir: &Path,
+    account_id: &str,
+) -> (
+    Arc<LoroEngineHub>,
+    lody_client::LoroE2eeRuntimeEngine,
+    Arc<dyn loro_e2ee::E2eeStore>,
+) {
+    build_r3_sqlite_e2ee_engine_with_hub_dir(dir, dir, account_id)
 }
 
 #[cfg(unix)]
@@ -3555,4 +3569,510 @@ async fn p0_r3_repro_b_reset_retry_after_receipt_failure_preserves_reprepared_cr
     };
     assert_eq!(open_recreated["hasCurrentKey"], json!(true));
     assert_eq!(open_recreated["genesisHash"], json!(gh_ws_new));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_r4_interrupted_archive_quarantines_partial_and_completes_full_reset_on_sqlite() {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use lody_core::ServerId;
+    use loro_e2ee::CustodyScope;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let acct_hash = hex::encode(Sha256::digest(b"acct-a"));
+    let server_id = ServerId::official_cloud().as_str().to_string();
+
+    let (gh_a, gh_b, ws_a_custody_hex, ws_a_ckpt_hex, ws_a_rev) = {
+        let (_hub, engine, sqlite) = build_r3_sqlite_e2ee_engine_with_hub_dir(
+            dir.path(),
+            &dir.path().join("hub-run-1"),
+            "acct-a",
+        );
+        let ClientReply::Json { data: prep_a, .. } = engine
+            .execute_e2ee_command(
+                &acct_ws,
+                "desktop_prepare_creation",
+                json!({
+                    "accountId": "acct-a",
+                    "requestId": "req_r4_p1_ws_a_00001",
+                    "name": "Vault A",
+                    "slug": "vault-a",
+                }),
+            )
+            .await
+            .expect("prepare A")
+        else {
+            panic!("expected json");
+        };
+        let gh_a = prep_a["genesisHashHex"].as_str().unwrap().to_string();
+        let ws_a = WorkspaceId("ws-r4-a".to_string());
+        engine
+            .execute_e2ee_command(
+                &ws_a,
+                "desktop_record_created",
+                json!({
+                    "workspaceId": ws_a.0,
+                    "genesisHash": gh_a,
+                    "requestId": "req_r4_p1_ws_a_00001",
+                }),
+            )
+            .await
+            .expect("record A");
+
+        let ClientReply::Json { data: prep_b, .. } = engine
+            .execute_e2ee_command(
+                &acct_ws,
+                "desktop_prepare_creation",
+                json!({
+                    "accountId": "acct-a",
+                    "requestId": "req_r4_p1_ws_b_00002",
+                    "name": "Vault B",
+                    "slug": "vault-b",
+                }),
+            )
+            .await
+            .expect("prepare B")
+        else {
+            panic!("expected json");
+        };
+        let gh_b = prep_b["genesisHashHex"].as_str().unwrap().to_string();
+        let ws_b = WorkspaceId("ws-r4-b".to_string());
+        engine
+            .execute_e2ee_command(
+                &ws_b,
+                "desktop_record_created",
+                json!({
+                    "workspaceId": ws_b.0,
+                    "genesisHash": gh_b,
+                    "requestId": "req_r4_p1_ws_b_00002",
+                }),
+            )
+            .await
+            .expect("record B");
+
+        let gid_a: [u8; 32] = hex::decode(&gh_a).unwrap().try_into().unwrap();
+        let row_a = sqlite
+            .load(&CustodyScope {
+                server_id: server_id.clone(),
+                group_id: gid_a,
+            })
+            .await
+            .unwrap()
+            .expect("row A in sqlite");
+        (
+            gh_a,
+            gh_b,
+            hex::encode(&row_a.custody_blob),
+            hex::encode(&row_a.ledger_checkpoint_cbor),
+            row_a.rev,
+        )
+    };
+
+    // Simulate an interrupted archive right after writing workspace A and failing on workspace B:
+    // workspace-A.json exists, with NO workspace-B.json, NO pending-creations.json, NO manifest.json,
+    // and NO reset plan.
+    let reset_id = "cccc4444-2222-4333-8444-555555555551";
+    let archives_acct_dir = dir.path().join("e2ee_reset_archives").join(&acct_hash);
+    let partial_archive_dir = archives_acct_dir.join(reset_id);
+    std::fs::create_dir_all(&partial_archive_dir).expect("mkdir partial archive");
+    let ws_a_archive_file = partial_archive_dir.join(format!(
+        "workspace-{}.json",
+        hex::encode("ws-r4-a".as_bytes())
+    ));
+    std::fs::write(
+        &ws_a_archive_file,
+        serde_json::to_vec(&json!({
+            "v": 1,
+            "serverId": server_id,
+            "accountId": "acct-a",
+            "workspaceId": "ws-r4-a",
+            "genesisHash": gh_a,
+            "hasPin": true,
+            "rev": ws_a_rev,
+            "custodyBlobHex": ws_a_custody_hex,
+            "ledgerCheckpointCborHex": ws_a_ckpt_hex,
+            "ledgerRecords": {},
+            "ledgerPosition": null,
+        }))
+        .unwrap(),
+    )
+    .expect("write partial ws-a archive");
+
+    // Restart engine on the same data dir and retry the same resetId twice.
+    let (_hub, engine, sqlite) = build_r3_sqlite_e2ee_engine_with_hub_dir(
+        dir.path(),
+        &dir.path().join("hub-run-2"),
+        "acct-a",
+    );
+    let ClientReply::Json { data: retry1, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_reset_identity",
+            json!({
+                "resetId": reset_id,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await
+        .expect("retry 1 must succeed after quarantining partial archive")
+    else {
+        panic!("expected json");
+    };
+    let ClientReply::Json { data: retry2, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_reset_identity",
+            json!({
+                "resetId": reset_id,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await
+        .expect("retry 2 must return idempotent receipt")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(retry1, retry2);
+
+    // 1. The partial archive must have been moved aside (not deleted).
+    let quarantined_dirs: Vec<PathBuf> = std::fs::read_dir(&archives_acct_dir)
+        .expect("read archives acct dir")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{reset_id}.incomplete-")))
+        })
+        .collect();
+    assert_eq!(
+        quarantined_dirs.len(),
+        1,
+        "partial archive must be quarantined to <resetId>.incomplete-* without deleting it"
+    );
+    assert!(
+        quarantined_dirs[0]
+            .join(format!(
+                "workspace-{}.json",
+                hex::encode("ws-r4-a".as_bytes())
+            ))
+            .exists(),
+        "quarantined partial archive must retain original workspace-A file"
+    );
+
+    // 2. BOTH workspaces A and B must now be fully archived and deleted (SQLite + pins + creations).
+    let gid_a: [u8; 32] = hex::decode(&gh_a).unwrap().try_into().unwrap();
+    let gid_b: [u8; 32] = hex::decode(&gh_b).unwrap().try_into().unwrap();
+    assert!(
+        sqlite
+            .load(&CustodyScope {
+                server_id: server_id.clone(),
+                group_id: gid_a,
+            })
+            .await
+            .unwrap()
+            .is_none(),
+        "workspace A custody must be deleted"
+    );
+    assert!(
+        sqlite
+            .load(&CustodyScope {
+                server_id: server_id.clone(),
+                group_id: gid_b,
+            })
+            .await
+            .unwrap()
+            .is_none(),
+        "workspace B custody must ALSO be deleted, not left untouched by partial archive"
+    );
+    assert!(
+        engine
+            .execute_e2ee_command(
+                &WorkspaceId("ws-r4-b".to_string()),
+                "desktop_open",
+                json!({ "expectedAccountId": "acct-a" }),
+            )
+            .await
+            .is_err(),
+        "workspace B must no longer be openable after full account reset"
+    );
+
+    // Re-preparing workspace A's original requestId must succeed cleanly (not e2ee_incomplete-local).
+    let ClientReply::Json {
+        data: reprep_a_fresh,
+        ..
+    } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r4_p1_ws_a_00001",
+                "name": "Vault A",
+                "slug": "vault-a",
+            }),
+        )
+        .await
+        .expect(
+            "re-preparing A's request after full reset must NOT fail with e2ee_incomplete-local",
+        )
+    else {
+        panic!("expected json");
+    };
+    assert_ne!(reprep_a_fresh["genesisHashHex"], json!(gh_a));
+
+    // 3. Complete archive manifest must exist and list SHA-256 hashes for both workspaces + creations.
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(partial_archive_dir.join("manifest.json")).expect("read final manifest"),
+    )
+    .expect("parse manifest");
+    let files_map = manifest["files"]
+        .as_object()
+        .expect("manifest must contain files SHA-256 map");
+    assert!(files_map.contains_key(&format!(
+        "workspace-{}.json",
+        hex::encode("ws-r4-a".as_bytes())
+    )));
+    assert!(files_map.contains_key(&format!(
+        "workspace-{}.json",
+        hex::encode("ws-r4-b".as_bytes())
+    )));
+    assert!(files_map.contains_key("pending-creations.json"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_r4_corrupted_archive_custody_blob_and_per_workspace_all_or_nothing_on_sqlite() {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use lody_core::ServerId;
+    use loro_e2ee::CustodyScope;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_hub, engine, sqlite) = build_r3_sqlite_e2ee_engine(dir.path(), "acct-a");
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let acct_hash = hex::encode(Sha256::digest(b"acct-a"));
+    let server_id = ServerId::official_cloud().as_str().to_string();
+
+    // --- Variant Part 1: archive written (plan write failed), then archived custodyBlobHex corrupted ---
+    let ClientReply::Json { data: prep1, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r4_corrupt_ws_001",
+                "name": "Corrupt Variant 1",
+                "slug": "corrupt-variant-1",
+            }),
+        )
+        .await
+        .expect("prepare 1")
+    else {
+        panic!("expected json");
+    };
+    let gh1 = prep1["genesisHashHex"].as_str().unwrap().to_string();
+    let ws1 = WorkspaceId("ws-r4-corrupt-1".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws1.0,
+                "genesisHash": gh1,
+                "requestId": "req_r4_corrupt_ws_001",
+            }),
+        )
+        .await
+        .expect("record 1");
+
+    let plans_acct_dir = dir.path().join("e2ee_reset_plans").join(&acct_hash);
+    std::fs::create_dir_all(&plans_acct_dir).expect("mkdir plans dir");
+    std::fs::set_permissions(&plans_acct_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod plans read-only");
+    let reset_id_1 = "dddd4444-2222-4333-8444-555555555551";
+    let fail1 = engine
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws1.0,
+                "resetId": reset_id_1,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await;
+    std::fs::set_permissions(&plans_acct_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restore plans perms");
+    assert!(fail1.is_err(), "first attempt must fail at plan write");
+
+    // Corrupt `custodyBlobHex` inside the archived JSON (still valid JSON!).
+    let archive1_dir = dir
+        .path()
+        .join("e2ee_reset_archives")
+        .join(&acct_hash)
+        .join(reset_id_1);
+    let ws1_arch_path =
+        archive1_dir.join(format!("workspace-{}.json", hex::encode(ws1.0.as_bytes())));
+    let mut ws1_arch: Value =
+        serde_json::from_slice(&std::fs::read(&ws1_arch_path).expect("read ws1 archive")).unwrap();
+    ws1_arch["custodyBlobHex"] = json!("not-valid-hex!!!");
+    std::fs::write(&ws1_arch_path, serde_json::to_vec(&ws1_arch).unwrap())
+        .expect("write corrupted archive json");
+
+    // Retry reset_id_1: must quarantine the corrupted archive, re-archive valid key bytes,
+    // and cleanly delete BOTH SQLite row and pin/ledger (never leaving SQLite row orphaned!).
+    engine
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws1.0,
+                "resetId": reset_id_1,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await
+        .expect("retry after corrupted archive must quarantine and complete cleanly");
+
+    let gid1: [u8; 32] = hex::decode(&gh1).unwrap().try_into().unwrap();
+    assert!(
+        sqlite
+            .load(&CustodyScope {
+                server_id: server_id.clone(),
+                group_id: gid1,
+            })
+            .await
+            .unwrap()
+            .is_none(),
+        "corrupted-archive retry must NOT leave SQLite custody row orphaned after deleting pin"
+    );
+    let fresh_ws1_arch: Value =
+        serde_json::from_slice(&std::fs::read(&ws1_arch_path).expect("read fresh ws1 archive"))
+            .unwrap();
+    let fresh_blob_hex = fresh_ws1_arch["custodyBlobHex"]
+        .as_str()
+        .expect("fresh archive must hold valid custodyBlobHex");
+    assert!(
+        hex::decode(fresh_blob_hex).is_ok() && fresh_blob_hex.len() > 64,
+        "fresh archive must contain real decoded custody bytes"
+    );
+
+    // --- Variant Part 2: per-workspace all-or-nothing in Phase 2 when custody row is kept ---
+    let ClientReply::Json { data: prep2, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r4_allornothing_2",
+                "name": "All Or Nothing 2",
+                "slug": "all-or-nothing-2",
+            }),
+        )
+        .await
+        .expect("prepare 2")
+    else {
+        panic!("expected json");
+    };
+    let gh2 = prep2["genesisHashHex"].as_str().unwrap().to_string();
+    let cred_hash2 = prep2["deviceCredentialHash"].as_str().unwrap().to_string();
+    let ws2 = WorkspaceId("ws-r4-allornothing-2".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws2,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws2.0,
+                "genesisHash": gh2,
+                "requestId": "req_r4_allornothing_2",
+            }),
+        )
+        .await
+        .expect("record 2");
+
+    // Seed a ResetPlan whose custodyBlobSha256 is null (or mismatched) while ws2's SQLite row exists.
+    let reset_id_2 = "eeee4444-2222-4333-8444-555555555552";
+    let plan2_path = plans_acct_dir.join(format!("{reset_id_2}.json"));
+    std::fs::write(
+        &plan2_path,
+        serde_json::to_vec(&json!({
+            "v": 1,
+            "resetId": reset_id_2,
+            "accountId": "acct-a",
+            "serverId": server_id,
+            "targetWorkspaceId": ws2.0,
+            "targets": [{
+                "workspaceId": ws2.0,
+                "genesisHash": gh2,
+                "custodyRev": null,
+                "custodyBlobSha256": null,
+            }],
+            "matchingCreations": [{
+                "key": "acct-a\0req_r4_allornothing_2",
+                "accountId": "acct-a",
+                "requestId": "req_r4_allornothing_2",
+                "genesisHashHex": gh2,
+                "deviceCredentialHash": cred_hash2,
+            }],
+            "archive": null,
+        }))
+        .unwrap(),
+    )
+    .expect("write mismatched plan 2");
+
+    engine
+        .execute_e2ee_command(
+            &ws2,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws2.0,
+                "resetId": reset_id_2,
+                "confirm": true,
+                "expectedAccountId": "acct-a",
+            }),
+        )
+        .await
+        .expect("reset 2");
+
+    // Because ws2's custody row was kept, its pin, ledger AND creation record MUST all be kept too!
+    let ClientReply::Json { data: open2, .. } = engine
+        .execute_e2ee_command(
+            &ws2,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("when custody row is kept, workspace MUST remain openable (all-or-nothing)")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(open2["hasCurrentKey"], json!(true));
+    assert_eq!(open2["genesisHash"], json!(gh2));
+
+    let ClientReply::Json { data: reprep2, .. } = engine
+        .execute_e2ee_command(
+            &acct_ws,
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r4_allornothing_2",
+                "name": "All Or Nothing 2",
+                "slug": "all-or-nothing-2",
+            }),
+        )
+        .await
+        .expect("creation record must also be kept when workspace custody is kept")
+    else {
+        panic!("expected json");
+    };
+    assert_eq!(reprep2["genesisHashHex"], json!(gh2));
 }

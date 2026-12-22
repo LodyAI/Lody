@@ -34,7 +34,7 @@ use loro_e2ee::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -268,12 +268,19 @@ fn write_private_json_atomic<T: Serialize>(path: &Path, value: &T) -> PortResult
     Ok(())
 }
 
-/// Atomically writes a private `0600` JSON file only if it does not already exist.
+/// Atomically writes a private `0600` JSON file only if it does not already exist,
+/// returning the lowercase SHA-256 hex digest of the file bytes on disk.
 /// Used for reset archives and durable reset plans so retried resets can never
 /// overwrite original key material with post-delete empty/null snapshots.
-fn write_private_json_once<T: Serialize>(path: &Path, value: &T) -> PortResult<()> {
+fn write_private_json_once_sha256<T: Serialize>(path: &Path, value: &T) -> PortResult<String> {
     if path.exists() {
-        return Ok(());
+        let existing = fs::read(path).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("read {} failed: {e}", path.display()),
+            )
+        })?;
+        return Ok(sha256_hex(&existing));
     }
     let parent = path.parent().ok_or_else(|| {
         PortError::new(
@@ -292,6 +299,7 @@ fn write_private_json_once<T: Serialize>(path: &Path, value: &T) -> PortResult<(
         std::process::id(),
         seq
     ));
+    let mut existed = false;
     let write_res = (|| -> std::io::Result<()> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -306,7 +314,10 @@ fn write_private_json_once<T: Serialize>(path: &Path, value: &T) -> PortResult<(
         drop(file);
         match fs::hard_link(&tmp, path) {
             Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                existed = true;
+                Ok(())
+            }
             Err(err) => Err(err),
         }
     })();
@@ -317,6 +328,20 @@ fn write_private_json_once<T: Serialize>(path: &Path, value: &T) -> PortResult<(
             format!("write {} failed: {err}", path.display()),
         ));
     }
+    if existed {
+        let existing = fs::read(path).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("read {} failed: {e}", path.display()),
+            )
+        })?;
+        return Ok(sha256_hex(&existing));
+    }
+    Ok(sha256_hex(&bytes))
+}
+
+fn write_private_json_once<T: Serialize>(path: &Path, value: &T) -> PortResult<()> {
+    let _sha = write_private_json_once_sha256(path, value)?;
     Ok(())
 }
 
@@ -396,116 +421,221 @@ fn workspace_records_match_genesis(rec_path: &Path, expected_genesis_hash: &str)
     hex::encode(computed) == expected_genesis_hash
 }
 
-fn reconstruct_plan_from_archive(
+enum ArchiveReconstruction {
+    Valid(ResetPlan),
+    Conflict,
+    IncompleteOrInvalid(String),
+}
+
+fn quarantine_incomplete_archive(archive_dir: &Path, reset_id: &str) -> PortResult<PathBuf> {
+    let parent = archive_dir.parent().ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("invalid archive dir: {}", archive_dir.display()),
+        )
+    })?;
+    let nonce = hex::encode(random_bytes::<6>()?);
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let target = parent.join(format!("{reset_id}.incomplete-{nonce}-{seq}"));
+    fs::rename(archive_dir, &target).map_err(|err| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!(
+                "quarantine incomplete reset archive {} -> {} failed: {err}",
+                archive_dir.display(),
+                target.display()
+            ),
+        )
+    })?;
+    Ok(target)
+}
+
+fn try_reconstruct_plan_from_archive(
     archive_dir: &Path,
     reset_id: &str,
     confirmed_account: &str,
-    default_server_id: &str,
     req_target: Option<&str>,
-) -> PortResult<ResetPlan> {
+) -> ArchiveReconstruction {
     let manifest_path = archive_dir.join("manifest.json");
-    let (server_id, ws_files): (String, Vec<PathBuf>) = if manifest_path.exists() {
-        let raw = fs::read(&manifest_path).map_err(|err| {
-            PortError::new(
-                PortErrorKind::Internal,
-                format!("read reset archive manifest failed: {err}"),
-            )
-        })?;
-        let manifest: Value = serde_json::from_slice(&raw).map_err(|err| {
-            PortError::new(
-                PortErrorKind::Internal,
-                format!("parse reset archive manifest failed: {err}"),
-            )
-        })?;
-        let manifest_account = manifest.get("accountId").and_then(Value::as_str);
-        let manifest_target = manifest.get("targetWorkspaceId").and_then(Value::as_str);
-        if manifest_account != Some(confirmed_account) || manifest_target != req_target {
-            return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+    if !manifest_path.exists() {
+        return ArchiveReconstruction::IncompleteOrInvalid("missing manifest.json".to_string());
+    }
+    let raw_manifest = match fs::read(&manifest_path) {
+        Ok(b) => b,
+        Err(err) => {
+            return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                "read manifest.json failed: {err}"
+            ));
         }
-        let srv = manifest
-            .get("serverId")
-            .and_then(Value::as_str)
-            .unwrap_or(default_server_id)
-            .to_string();
-        let mut files = Vec::new();
-        if let Some(arr) = manifest.get("archivedWorkspaces").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(ws_id) = item.as_str() {
-                    files.push(
-                        archive_dir
-                            .join(format!("workspace-{}.json", hex::encode(ws_id.as_bytes()))),
-                    );
-                }
-            }
+    };
+    let manifest: Value = match serde_json::from_slice(&raw_manifest) {
+        Ok(v) => v,
+        Err(err) => {
+            return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                "parse manifest.json failed: {err}"
+            ));
         }
-        (srv, files)
-    } else {
-        let mut files = Vec::new();
-        let entries = fs::read_dir(archive_dir).map_err(|err| {
-            PortError::new(
-                PortErrorKind::Internal,
-                format!("read reset archive dir failed: {err}"),
-            )
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|err| {
-                PortError::new(
-                    PortErrorKind::Internal,
-                    format!("scan reset archive dir failed: {err}"),
-                )
-            })?;
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && name.starts_with("workspace-")
-                && name.ends_with(".json")
-            {
-                files.push(path);
-            }
+    };
+    if manifest.get("resetId").and_then(Value::as_str) != Some(reset_id) {
+        return ArchiveReconstruction::IncompleteOrInvalid("manifest resetId mismatch".to_string());
+    }
+    let Some(manifest_account) = manifest.get("accountId").and_then(Value::as_str) else {
+        return ArchiveReconstruction::IncompleteOrInvalid(
+            "manifest missing accountId".to_string(),
+        );
+    };
+    let manifest_target = match manifest.get("targetWorkspaceId") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Null) | None => None,
+        _ => {
+            return ArchiveReconstruction::IncompleteOrInvalid(
+                "manifest invalid targetWorkspaceId".to_string(),
+            );
         }
-        files.sort();
-        (default_server_id.to_string(), files)
+    };
+    if manifest_account != confirmed_account || manifest_target != req_target {
+        return ArchiveReconstruction::Conflict;
+    }
+    let Some(server_id) = manifest
+        .get("serverId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return ArchiveReconstruction::IncompleteOrInvalid("manifest missing serverId".to_string());
+    };
+    let Some(archived_ws_arr) = manifest.get("archivedWorkspaces").and_then(Value::as_array) else {
+        return ArchiveReconstruction::IncompleteOrInvalid(
+            "manifest missing archivedWorkspaces".to_string(),
+        );
+    };
+    let Some(has_pending_creations) = manifest.get("hasPendingCreations").and_then(Value::as_bool)
+    else {
+        return ArchiveReconstruction::IncompleteOrInvalid(
+            "manifest missing hasPendingCreations".to_string(),
+        );
+    };
+    let Some(files_obj) = manifest.get("files").and_then(Value::as_object) else {
+        return ArchiveReconstruction::IncompleteOrInvalid(
+            "manifest missing files SHA-256 map".to_string(),
+        );
     };
 
-    let mut targets = Vec::with_capacity(ws_files.len());
-    for ws_file in ws_files {
-        if !ws_file.exists() {
-            continue;
-        }
-        let raw = fs::read(&ws_file).map_err(|err| {
-            PortError::new(
-                PortErrorKind::Internal,
-                format!("read archived workspace failed: {err}"),
-            )
-        })?;
-        let obj: Value = serde_json::from_slice(&raw).map_err(|err| {
-            PortError::new(
-                PortErrorKind::Internal,
-                format!("parse archived workspace failed: {err}"),
-            )
-        })?;
-        if obj.get("accountId").and_then(Value::as_str) != Some(confirmed_account) {
-            return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
-        }
-        let Some(ws_id) = obj.get("workspaceId").and_then(Value::as_str) else {
-            continue;
+    let mut archived_ws_ids: Vec<String> = Vec::with_capacity(archived_ws_arr.len());
+    let mut expected_file_names: BTreeSet<String> = BTreeSet::new();
+    for item in archived_ws_arr {
+        let Some(ws_id) = item.as_str() else {
+            return ArchiveReconstruction::IncompleteOrInvalid(
+                "manifest archivedWorkspaces contains non-string".to_string(),
+            );
         };
+        let fname = format!("workspace-{}.json", hex::encode(ws_id.as_bytes()));
+        expected_file_names.insert(fname);
+        archived_ws_ids.push(ws_id.to_string());
+    }
+    if has_pending_creations {
+        expected_file_names.insert("pending-creations.json".to_string());
+    }
+    if files_obj.len() != expected_file_names.len()
+        || !expected_file_names
+            .iter()
+            .all(|name| files_obj.contains_key(name))
+    {
+        return ArchiveReconstruction::IncompleteOrInvalid(
+            "manifest files map does not match expected archived entries".to_string(),
+        );
+    }
+
+    let read_and_verify_file = |fname: &str| -> Result<Vec<u8>, String> {
+        let Some(expected_sha) = files_obj.get(fname).and_then(Value::as_str) else {
+            return Err(format!("manifest missing SHA-256 for {fname}"));
+        };
+        if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("manifest invalid SHA-256 for {fname}"));
+        }
+        let path = archive_dir.join(fname);
+        let raw = fs::read(&path).map_err(|err| format!("read {fname} failed: {err}"))?;
+        if sha256_hex(&raw) != expected_sha {
+            return Err(format!("SHA-256 mismatch for {fname}"));
+        }
+        Ok(raw)
+    };
+
+    let mut targets = Vec::with_capacity(archived_ws_ids.len());
+    for ws_id in &archived_ws_ids {
+        let fname = format!("workspace-{}.json", hex::encode(ws_id.as_bytes()));
+        let raw = match read_and_verify_file(&fname) {
+            Ok(b) => b,
+            Err(reason) => return ArchiveReconstruction::IncompleteOrInvalid(reason),
+        };
+        let obj: Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                    "parse {fname} failed: {err}"
+                ));
+            }
+        };
+        if obj.get("accountId").and_then(Value::as_str) != Some(confirmed_account)
+            || obj.get("workspaceId").and_then(Value::as_str) != Some(ws_id.as_str())
+        {
+            return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                "{fname} identity fields invalid"
+            ));
+        }
         if let Some(target_ws) = req_target
             && ws_id != target_ws
         {
-            return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+            return ArchiveReconstruction::Conflict;
         }
-        let genesis_hash = obj
-            .get("genesisHash")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let custody_rev = obj.get("rev").and_then(Value::as_u64);
-        let custody_blob_sha256 = obj
-            .get("custodyBlobHex")
-            .and_then(Value::as_str)
-            .and_then(|h| hex::decode(h).ok())
-            .map(|bytes| sha256_hex(&bytes));
+        let genesis_hash = match obj.get("genesisHash") {
+            Some(Value::String(gh)) => {
+                if decode_hex_32(gh, "genesisHash").is_err() {
+                    return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                        "{fname} invalid genesisHash"
+                    ));
+                }
+                Some(gh.clone())
+            }
+            Some(Value::Null) | None => None,
+            _ => {
+                return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                    "{fname} malformed genesisHash"
+                ));
+            }
+        };
+        let custody_rev = match obj.get("rev") {
+            Some(Value::Number(n)) => n.as_u64(),
+            Some(Value::Null) | None => None,
+            _ => {
+                return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                    "{fname} malformed rev"
+                ));
+            }
+        };
+        let custody_blob_sha256 = match obj.get("custodyBlobHex") {
+            Some(Value::String(hex_str)) => {
+                let Ok(bytes) = hex::decode(hex_str) else {
+                    return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                        "{fname} invalid custodyBlobHex"
+                    ));
+                };
+                if !bytes.is_empty() && CustodyContainer::decode(&bytes).is_err() {
+                    return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                        "{fname} corrupt custody container"
+                    ));
+                }
+                Some(sha256_hex(&bytes))
+            }
+            Some(Value::Null) | None => None,
+            _ => {
+                return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                    "{fname} malformed custodyBlobHex"
+                ));
+            }
+        };
         targets.push(ResetPlanTarget {
-            workspace_id: ws_id.to_string(),
+            workspace_id: ws_id.clone(),
             genesis_hash,
             custody_rev,
             custody_blob_sha256,
@@ -513,54 +643,64 @@ fn reconstruct_plan_from_archive(
     }
 
     let mut matching_creations = Vec::new();
-    let creations_file = archive_dir.join("pending-creations.json");
-    if creations_file.exists() {
-        let raw = fs::read(&creations_file).map_err(|err| {
-            PortError::new(
-                PortErrorKind::Internal,
-                format!("read archived creations failed: {err}"),
-            )
-        })?;
-        let obj: Value = serde_json::from_slice(&raw).map_err(|err| {
-            PortError::new(
-                PortErrorKind::Internal,
-                format!("parse archived creations failed: {err}"),
-            )
-        })?;
-        if obj.get("accountId").and_then(Value::as_str) != Some(confirmed_account) {
-            return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
-        }
-        if let Some(entries_val) = obj.get("entries") {
-            let entries: Vec<PendingDesktopCreation> = serde_json::from_value(entries_val.clone())
-                .map_err(|err| {
-                    PortError::new(
-                        PortErrorKind::Internal,
-                        format!("parse archived creation entries failed: {err}"),
-                    )
-                })?;
-            for entry in entries {
-                if entry.account_id != confirmed_account {
-                    continue;
-                }
-                if let Some(target_ws) = req_target
-                    && entry.bound_workspace_id.as_deref() != Some(target_ws)
-                {
-                    continue;
-                }
-                let key = creation_key(&entry.account_id, &entry.request_id);
-                matching_creations.push(ResetPlanCreation {
-                    key,
-                    account_id: entry.account_id,
-                    request_id: entry.request_id,
-                    genesis_hash_hex: entry.genesis_hash_hex,
-                    device_credential_hash: entry.device_credential_hash,
-                });
+    if has_pending_creations {
+        let raw = match read_and_verify_file("pending-creations.json") {
+            Ok(b) => b,
+            Err(reason) => return ArchiveReconstruction::IncompleteOrInvalid(reason),
+        };
+        let obj: Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                    "parse pending-creations.json failed: {err}"
+                ));
             }
+        };
+        if obj.get("accountId").and_then(Value::as_str) != Some(confirmed_account) {
+            return ArchiveReconstruction::IncompleteOrInvalid(
+                "pending-creations.json accountId mismatch".to_string(),
+            );
+        }
+        let Some(entries_val) = obj.get("entries") else {
+            return ArchiveReconstruction::IncompleteOrInvalid(
+                "pending-creations.json missing entries".to_string(),
+            );
+        };
+        let entries: Vec<PendingDesktopCreation> = match serde_json::from_value(entries_val.clone())
+        {
+            Ok(e) => e,
+            Err(err) => {
+                return ArchiveReconstruction::IncompleteOrInvalid(format!(
+                    "parse pending-creations entries failed: {err}"
+                ));
+            }
+        };
+        for entry in entries {
+            if entry.account_id != confirmed_account
+                || decode_hex_32(&entry.genesis_hash_hex, "genesisHashHex").is_err()
+            {
+                return ArchiveReconstruction::IncompleteOrInvalid(
+                    "pending-creations entry invalid".to_string(),
+                );
+            }
+            if let Some(target_ws) = req_target
+                && entry.bound_workspace_id.as_deref() != Some(target_ws)
+            {
+                return ArchiveReconstruction::Conflict;
+            }
+            let key = creation_key(&entry.account_id, &entry.request_id);
+            matching_creations.push(ResetPlanCreation {
+                key,
+                account_id: entry.account_id,
+                request_id: entry.request_id,
+                genesis_hash_hex: entry.genesis_hash_hex,
+                device_credential_hash: entry.device_credential_hash,
+            });
         }
     }
 
     let archived_any = !targets.is_empty() || !matching_creations.is_empty();
-    Ok(ResetPlan {
+    ArchiveReconstruction::Valid(ResetPlan {
         v: 1,
         reset_id: reset_id.to_string(),
         account_id: confirmed_account.to_string(),
@@ -2215,7 +2355,8 @@ impl LoroE2eeRuntimeEngine {
             .as_str()
             .to_string();
 
-        let plan: ResetPlan = if plan_path.exists() {
+        let mut plan_from_disk: Option<ResetPlan> = None;
+        if plan_path.exists() {
             // Interrupted reset retry: reuse the durable plan and skip archiving completely so
             // existing archive files are never overwritten with post-delete empty/null values.
             let raw = fs::read(&plan_path).map_err(|err| {
@@ -2235,20 +2376,38 @@ impl LoroE2eeRuntimeEngine {
             {
                 return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
             }
-            loaded_plan
+            plan_from_disk = Some(loaded_plan);
         } else if archive_dir.exists() {
-            // Archive was already written before plan persistence failed: derive the delete
-            // scope strictly from the existing archive without re-scanning current state,
-            // so creations made after the original reset are never pulled in.
-            let reconstructed = reconstruct_plan_from_archive(
+            // Reconstruct ONLY from a complete, SHA-256-verified manifest. If the archive is
+            // incomplete or invalid (no deletes have run yet because no plan exists), move it
+            // aside without deleting it and redo the full archive from current state.
+            match try_reconstruct_plan_from_archive(
                 &archive_dir,
                 reset_id,
                 &confirmed_account,
-                &default_server_id,
                 req_target.as_deref(),
-            )?;
-            write_private_json_once(&plan_path, &reconstructed)?;
-            reconstructed
+            ) {
+                ArchiveReconstruction::Valid(reconstructed) => {
+                    write_private_json_once(&plan_path, &reconstructed)?;
+                    plan_from_disk = Some(reconstructed);
+                }
+                ArchiveReconstruction::Conflict => {
+                    return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
+                }
+                ArchiveReconstruction::IncompleteOrInvalid(reason) => {
+                    let quarantined = quarantine_incomplete_archive(&archive_dir, reset_id)?;
+                    lody_telemetry::tracing::warn!(
+                        reset_id = %reset_id,
+                        reason = %reason,
+                        quarantined = %quarantined.display(),
+                        "moved incomplete or invalid reset archive aside before redoing archive"
+                    );
+                }
+            }
+        }
+
+        let plan: ResetPlan = if let Some(loaded_plan) = plan_from_disk {
+            loaded_plan
         } else {
             let server_id = default_server_id;
             let creations = self.load_creations_map().await?;
@@ -2374,9 +2533,9 @@ impl LoroE2eeRuntimeEngine {
                 })
                 .collect();
 
-            // Phase 1 (Archive BEFORE Plan BEFORE Remove): write & fsync complete key material
-            // write-once into the account-scoped archive directory before persisting the reset plan
-            // and before touching any active state.
+            // Phase 1 (Archive BEFORE Manifest BEFORE Plan BEFORE Remove): write & fsync every
+            // archive file, then write `manifest.json` atomically LAST with per-file SHA-256
+            // digests as the completion marker, before persisting the reset plan.
             let archived_any = !owned_targets.is_empty() || !matching_creations.is_empty();
             if archived_any {
                 fs::create_dir_all(&archive_dir).map_err(|err| {
@@ -2394,11 +2553,11 @@ impl LoroE2eeRuntimeEngine {
                     ));
                 }
                 let mut archived_workspaces: Vec<String> = Vec::with_capacity(owned_targets.len());
+                let mut archived_files: BTreeMap<String, String> = BTreeMap::new();
                 for target in &owned_targets {
-                    let ws_file = archive_dir.join(format!(
-                        "workspace-{}.json",
-                        hex::encode(target.ws.0.as_bytes())
-                    ));
+                    let ws_filename =
+                        format!("workspace-{}.json", hex::encode(target.ws.0.as_bytes()));
+                    let ws_file = archive_dir.join(&ws_filename);
                     let payload_json = json!({
                         "v": 1,
                         "serverId": server_id,
@@ -2417,7 +2576,8 @@ impl LoroE2eeRuntimeEngine {
                         "ledgerRecords": target.records,
                         "ledgerPosition": target.position,
                     });
-                    write_private_json_once(&ws_file, &payload_json)?;
+                    let sha = write_private_json_once_sha256(&ws_file, &payload_json)?;
+                    archived_files.insert(ws_filename, sha);
                     archived_workspaces.push(target.ws.0.clone());
                 }
                 if !matching_creations.is_empty() {
@@ -2425,7 +2585,7 @@ impl LoroE2eeRuntimeEngine {
                         .iter()
                         .filter_map(|c| creations.get(&c.key))
                         .collect();
-                    write_private_json_once(
+                    let sha = write_private_json_once_sha256(
                         &archive_dir.join("pending-creations.json"),
                         &json!({
                             "v": 1,
@@ -2433,16 +2593,19 @@ impl LoroE2eeRuntimeEngine {
                             "entries": archived_creations,
                         }),
                     )?;
+                    archived_files.insert("pending-creations.json".to_string(), sha);
                 }
                 write_private_json_once(
                     &archive_dir.join("manifest.json"),
                     &json!({
-                        "v": 1,
+                        "v": 2,
                         "resetId": reset_id,
                         "accountId": confirmed_account,
                         "serverId": server_id,
                         "targetWorkspaceId": target_ws.as_ref().map(|w| w.0.as_str()),
                         "archivedWorkspaces": archived_workspaces,
+                        "hasPendingCreations": !matching_creations.is_empty(),
+                        "files": archived_files,
                         "archivedAtMs": self.clock.now_epoch_ms().as_u64(),
                     }),
                 )?;
@@ -2471,7 +2634,11 @@ impl LoroE2eeRuntimeEngine {
         };
 
         // Phase 2: Archive and plan are durably on disk — execute/resume idempotent deletes
-        // strictly for entries that still match the archived snapshot.
+        // strictly per-workspace all-or-nothing: if a workspace's custody row is kept for any
+        // reason (version/hash mismatch or missing archived digest), keep its pin, ledger, and
+        // creation record too so no workspace is ever left half-deleted.
+        let mut kept_workspace_ids: BTreeSet<String> = BTreeSet::new();
+        let mut kept_genesis_hashes: BTreeSet<String> = BTreeSet::new();
         for target in &plan.targets {
             let ws = WorkspaceId(target.workspace_id.clone());
             let current_pin = self.pinned_mode(&ws);
@@ -2490,11 +2657,9 @@ impl LoroE2eeRuntimeEngine {
                 _ => false,
             };
 
-            let mut custody_replaced_by_newer = false;
-            if let (Some(gh), Some(expected_sha)) = (
-                target.genesis_hash.as_deref(),
-                target.custody_blob_sha256.as_deref(),
-            ) && let Ok(gid) = decode_hex_32(gh, "genesisHash")
+            let mut custody_kept = false;
+            if let Some(gh) = target.genesis_hash.as_deref()
+                && let Ok(gid) = decode_hex_32(gh, "genesisHash")
             {
                 let scope = self.custody_scope(gid);
                 let current_row = self
@@ -2503,9 +2668,15 @@ impl LoroE2eeRuntimeEngine {
                     .await
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 if let Some(row) = current_row {
-                    let blob_matches = sha256_hex(&row.custody_blob) == expected_sha;
-                    let rev_matches = target.custody_rev.is_none_or(|r| row.rev == r);
-                    if blob_matches && rev_matches {
+                    let matches_archived =
+                        target
+                            .custody_blob_sha256
+                            .as_deref()
+                            .is_some_and(|expected_sha| {
+                                sha256_hex(&row.custody_blob) == expected_sha
+                                    && target.custody_rev.is_none_or(|r| row.rev == r)
+                            });
+                    if matches_archived {
                         if let Err(err) = self.store.delete(&scope).await {
                             return Err(PortError::new(
                                 PortErrorKind::Internal,
@@ -2513,46 +2684,47 @@ impl LoroE2eeRuntimeEngine {
                             ));
                         }
                     } else {
-                        custody_replaced_by_newer = true;
+                        custody_kept = true;
                     }
                 }
             }
 
-            let workspace_replaced = pin_replaced_by_newer || custody_replaced_by_newer;
-            if !workspace_replaced {
-                self.desktop_readers.write().remove(&ws);
-                let slot = self.workspaces.write().remove(&ws);
-                if let Some(WorkspaceE2eeSlot::Encrypted(enc)) = slot {
-                    drop(enc.runtime.lock().await);
+            if pin_replaced_by_newer || custody_kept {
+                kept_workspace_ids.insert(target.workspace_id.clone());
+                if let Some(ref gh) = target.genesis_hash {
+                    kept_genesis_hashes.insert(gh.clone());
                 }
+                continue;
             }
 
-            if pin_belongs_to_archived && !custody_replaced_by_newer {
+            self.desktop_readers.write().remove(&ws);
+            let slot = self.workspaces.write().remove(&ws);
+            if let Some(WorkspaceE2eeSlot::Encrypted(enc)) = slot {
+                drop(enc.runtime.lock().await);
+            }
+
+            if pin_belongs_to_archived {
                 let _removed_pin = self
                     .pins
                     .remove_pin_for_explicit_reset(&plan.server_id, Some(&ws))?;
             }
 
-            if !workspace_replaced {
-                self.desktop_ledger_records.write().remove(&ws);
-                self.desktop_ledger_positions.write().remove(&ws);
-                let rec_path = workspace_records_path(&scoped_dir, &ws);
-                if rec_path.exists() {
-                    let record_matches = match target.genesis_hash.as_deref() {
-                        Some(expected_gh) => {
-                            workspace_records_match_genesis(&rec_path, expected_gh)
-                        }
-                        None => true,
-                    };
-                    if record_matches
-                        && let Err(err) = fs::remove_file(&rec_path)
-                        && err.kind() != std::io::ErrorKind::NotFound
-                    {
-                        return Err(PortError::new(
-                            PortErrorKind::Internal,
-                            format!("remove ledger records failed: {err}"),
-                        ));
-                    }
+            self.desktop_ledger_records.write().remove(&ws);
+            self.desktop_ledger_positions.write().remove(&ws);
+            let rec_path = workspace_records_path(&scoped_dir, &ws);
+            if rec_path.exists() {
+                let record_matches = match target.genesis_hash.as_deref() {
+                    Some(expected_gh) => workspace_records_match_genesis(&rec_path, expected_gh),
+                    None => true,
+                };
+                if record_matches
+                    && let Err(err) = fs::remove_file(&rec_path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        format!("remove ledger records failed: {err}"),
+                    ));
                 }
             }
         }
@@ -2561,8 +2733,16 @@ impl LoroE2eeRuntimeEngine {
             let archived_creations = plan.matching_creations.clone();
             self.mutate_creations_map(|map| {
                 for archived in &archived_creations {
+                    if kept_genesis_hashes.contains(&archived.genesis_hash_hex) {
+                        continue;
+                    }
                     let matches_archived = map.get(&archived.key).is_some_and(|curr| {
-                        curr.account_id == archived.account_id
+                        let bound_kept = curr
+                            .bound_workspace_id
+                            .as_ref()
+                            .is_some_and(|ws_id| kept_workspace_ids.contains(ws_id));
+                        !bound_kept
+                            && curr.account_id == archived.account_id
                             && curr.request_id == archived.request_id
                             && curr.genesis_hash_hex == archived.genesis_hash_hex
                             && curr.device_credential_hash == archived.device_credential_hash
