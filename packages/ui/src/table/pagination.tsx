@@ -3,6 +3,7 @@ import { forwardRef, useState, type ComponentProps } from 'react';
 import { Button } from '../button/button';
 import { Input } from '../field/input';
 import { appendClassName } from '../internal/class-name';
+import { useUiLabels } from '../labels/labels';
 import { ChevronLeftGlyph, ChevronRightGlyph, EllipsisGlyph } from '../internal/glyphs';
 import { tableSurface as surface } from './surface';
 
@@ -18,8 +19,9 @@ export type PaginationSize = 'small' | 'medium';
 
 /**
  * Every word the pager says. They are one prop rather than five, because a
- * surface that translates one of them translates all of them; the defaults are
- * English so a board and a test can render one without a dictionary.
+ * surface that translates one of them translates all of them. The defaults come
+ * from the host's `UiLabelsProvider`, else English, so a board and a test can
+ * render one without a dictionary.
  */
 export interface PaginationLabels {
   /** Names the navigation landmark, so a page with two pagers has two names. */
@@ -57,15 +59,6 @@ export interface PaginationProps extends Omit<
   labels?: Partial<PaginationLabels>;
   className?: string;
 }
-
-const DEFAULT_LABELS: PaginationLabels = {
-  root: 'Pagination',
-  previous: 'Previous page',
-  next: 'Next page',
-  page: (page) => `Page ${page}`,
-  position: (page, pages) => `Page ${page} of ${pages}`,
-  jump: 'Page',
-};
 
 /** Stands for the pages between two listed ones. */
 const GAP = 'gap';
@@ -167,7 +160,7 @@ export const Pagination = forwardRef<HTMLElement, PaginationProps>(function Pagi
   },
   ref
 ) {
-  const words = { ...DEFAULT_LABELS, ...labels };
+  const words = { ...useUiLabels().pagination, ...labels };
   const total = Math.max(1, Math.floor(pages) || 1);
   const current = clampPage(page, total);
   const sx = stylex.props(surface.pager);

@@ -129,7 +129,11 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
   `dropped-local-path.ts` is the ONE path bridge (preload
   `__LODY_WEB_UTILS__.getPathForFile`, absolute, forward-slash); web/mobile have
   no path, so a directory drop inserts nothing. Same-machine sends use that path,
-  not the renderer's `File` snapshot. A drop commits all paths together via
+  not the renderer's `File` snapshot, except compressed photos in
+  `session-attachment-preparation.ts`, which omit `localSourcePath` so Electron
+  prepares compressed bytes instead of disk originals; browser Canvas in
+  `session-image-compression.ts` never supplies `encodeLossless`
+  ([compression notes](../../../../.agents/docs/components-package.md#session-image-upload-compression)). A drop commits all paths together via
   `mentionActionsRef.insertPathMentions`, with one `dir` range per path. Preserve
   POSIX and Windows drive roots (`/`, `C:/`) during normalization and insertion.
 

@@ -1,111 +1,99 @@
 ---
 title: "Tu primera sesión"
-description: "Ejecuta una pequeña sesión de Lody de principio a fin: iníciala, guía al agente, revisa el diff y decide qué hacer con el resultado."
+description: "Empieza preguntando «¿Qué puede hacer Lody?» (con la Lody Skill cargada mediante MCP) y continúa con un pequeño cambio de código, revisión de diffs por ronda y cierre."
 ---
 
 # Tu primera sesión
 
-[Inicio rápido](/es/docs/quickstart) te ayuda a instalar y conectar Lody. Esta página cubre la parte que no abarca:
-una sesión completa, desde un cuadro de redacción vacío hasta un resultado que ya hayas revisado. Todo lo que se muestra
-aquí funciona en un proyecto local, sin GitHub y sin ejecutar varios agentes a la vez.
+[Inicio rápido](/es/docs/quickstart) deja Lody instalado y conectado. Esta guía te lleva por tu primera conversación —empezando sin fricción con **`¿Qué puede hacer Lody?`** y pasando después a un pequeño cambio de código hasta su revisión y cierre.
 
 <Callout type="info" title="Antes de empezar">
-- Lody está instalado y has iniciado sesión. Si no es así, completa primero [Inicio rápido](/es/docs/quickstart).
-- Has añadido un proyecto; un directorio local normal es suficiente. Consulta [Proyectos locales](/es/docs/local-project).
-- Tienes un Agent Config cuya prueba **Test** haya pasado en esa máquina. Consulta [Agent Config](/es/docs/quickstart).
+- Lody está instalado y has iniciado sesión ([Inicio rápido](/es/docs/quickstart)).
+- Tienes al menos un proveedor funcionando en **Configuración → Proveedores de IA** ([Proveedores de IA](/es/docs/ai-providers)).
+- Cuando quieras probar ediciones de código, añade una carpeta local ([Proyectos locales](/es/docs/local-project)).
 </Callout>
 
-## Elige una tarea lo bastante pequeña para una sesión
+## Empieza con «¿Qué puede hacer Lody?»
 
-Una sesión es una conversación con un agente sobre una tarea. Cuando la tarea es pequeña, puedes revisar
-el resultado rápidamente y el agente tiene suficiente contexto para terminarla. Algunos buenos ejemplos para empezar son:
+Para tu primer mensaje no necesitas inventar una tarea compleja: envía directamente **`¿Qué puede hacer Lody?`**.
 
-- "Añade un endpoint `/health` que devuelva la versión de la aplicación."
-- "Corrige la prueba que falla en `src/parser.test.ts` y explica la causa."
-- "Renombra `fetchUser` a `getUser` en todo el paquete y actualiza todas sus llamadas."
+Lody carga automáticamente la **Lody Skill** integrada a través de MCP, de modo que el agente puede resumir todo lo que ofrece tu espacio de trabajo (worktrees en paralelo, vista previa de navegador/simulador, notas Today, tareas programadas, trabajo entre sesiones) y guiarte paso a paso.
 
-Evita pedir toda un área de funcionalidades en la primera sesión. Cuando una sesión se te quede pequeña, el
-[Flujo de trabajo recomendado](/es/docs/workflow) muestra cómo dividir el trabajo.
+Cuando quieras pasar a editar código, elige una tarea pequeña que puedas verificar en un par de minutos:
+
+- «Añade un endpoint `/health` que devuelva la versión de la app leída desde `package.json`.»
+- «Corrige la prueba que falla en `src/parser.test.ts` y explica la causa raíz.»
+- «Renombra `fetchUser` a `getUser` y actualiza todas sus llamadas.»
 
 <Callout title="Una sesión, una tarea" type="idea">
-El resto de esta documentación se apoya en este hábito. Si una sesión empieza a hacer dos cosas no relacionadas, detenla
-e inicia una segunda sesión en lugar de alargar la primera.
+Todo flujo de trabajo en Lody parte de este hábito. Si una conversación deriva hacia una segunda tarea sin relación, abre una sesión nueva en lugar de alargar la primera.
 </Callout>
 
-## Recorre una sesión paso a paso
+## Recorrido por una sesión
 
 <Steps>
 <Step>
 
-### 1. Empieza desde el cuadro de redacción de la página de inicio
+### 1. Lanza tu primera conversación desde el compositor
 
-Abre Lody y usa el cuadro de redacción de la página de inicio. Antes de enviar, elige:
+Abre el compositor de inicio y revisa sus controles (para la pregunta inicial ni siquiera hace falta seleccionar un proyecto; elígelo cuando vayas a editar código):
 
-- el **proyecto** (y la rama, en el caso de un proyecto Git);
-- el **Agent Config** y el **modelo**;
-- el **ámbito de permisos** con el que te sientas cómodo.
-
-Luego escribe la tarea, incluyendo el archivo o el comportamiento que te importa y cómo evaluarás si tuvo éxito.
-
-```text
-Add a /health endpoint that returns { "status": "ok", "version": <package version> }.
-Add one test that asserts the status and version fields. Do not change other routes.
-```
-
-</Step>
-<Step>
-
-### 2. Observa la ronda
-
-Lody crea la sesión y transmite en tiempo real el trabajo del agente. Una **ronda** es un turno del agente más los cambios
-de archivos que produjo. Mientras una ronda está en ejecución, puedes:
-
-- enviar un mensaje de seguimiento para [**guiar (steer)**](/es/docs/claude-codex-capabilities#redirigir-una-tarea-en-ejecución) la tarea
-  activa en lugar de esperar a que termine;
-- hacer una pregunta en un [**Side Chat**](/es/docs/session#barra-lateral-derecha-browser-y-side-chat) sin
-  interrumpir la tarea principal, cuando el agente admita bifurcación nativa;
-- detener el turno si el agente va en la dirección equivocada.
-
-</Step>
-<Step>
-
-### 3. Revisa el diff
-
-Cuando termina la ronda, la respuesta muestra los archivos modificados y su recuento de líneas añadidas y eliminadas.
-Haz clic en cualquier archivo para abrirlo en una [pestaña de diff](/es/docs/diff-viewer), o usa las barras laterales **Files** y **Changes**
-para explorar toda la conversación.
-
-</Step>
-<Step>
-
-### 4. Pide la siguiente ronda
-
-Continúa en la misma sesión. Mantén cada seguimiento acotado a una sola cosa:
+1. **Proyecto** (y **rama** base en repositorios Git; marca **Worktree** si quieres un directorio aislado).
+2. **Proveedor de IA** y **Modelo**.
+3. **Modo de permisos** con el que te sientas cómodo (`Ask`, `Plan` o `Agent (full access)`).
+4. Envía tu primer mensaje:
 
 ```text
-The test passes, but the version is read from package.json at request time.
-Read it once in a module constant instead, and keep the response shape the same.
+¿Qué puede hacer Lody?
 ```
 
-Puedes repetir el ciclo de "observar, revisar, pedir seguimiento" tantas veces como lo necesite la tarea. Si la conversación se vuelve
-larga o el agente pierde el hilo, inicia en su lugar una sesión nueva con un breve resumen.
+<GithubRepoPickerPreview locale="es" initialDraft="¿Qué puede hacer Lody?" />
 
 </Step>
 <Step>
 
-### 5. Decide qué hacer con el resultado
+### 2. Prueba un pequeño cambio de código y redirige si hace falta
 
-Cuando el cambio se vea bien, tienes varias opciones:
+Después de explorar las capacidades de Lody, pide un cambio concreto en tu proyecto (por ejemplo, añadir un endpoint `/health` con su prueba unitaria). Lody transmite en tiempo real el plan del agente, las llamadas a herramientas y las ediciones de archivos. Cada **ronda** corresponde a un turno del asistente junto con los cambios de archivo que produjo. Mientras una ronda está en ejecución, puedes:
 
-- **Conservar la rama.** Copia el nombre de la rama actual desde la sesión y pruébala o haz push desde tu
-  propio editor.
-- **Abrirla en local.** En escritorio, usa **Open in** para abrir el worktree en tu editor.
-- **Crear una pull request.** Para una sesión de GitHub, usa **Create PR** sobre la conversación. Lody
-  vincula la PR de nuevo con la sesión y sincroniza el estado de CI. Este es el punto de partida del
-  [flujo de trabajo recomendado](/es/docs/workflow).
-- **Archivar la sesión.** Una vez terminado el trabajo, archívala desde la barra lateral. Archivar libera
-  el worktree, pero conserva la rama y la conversación para que puedas restaurarla más adelante. Consulta
-  [Archivar sesiones](/es/docs/session#archivar-sesiones).
+- Enviar un mensaje de seguimiento para [**redirigir (steer)**](/es/docs/claude-codex-capabilities#redirigir-una-tarea-en-curso) el turno activo sin cancelarlo.
+- Hacer clic en el botón de detener del compositor si el agente toma la dirección equivocada.
+
+</Step>
+<Step>
+
+### 3. Revisa el diff de la ronda
+
+Cuando termina la ronda, Lody muestra cada archivo editado con el conteo de líneas justo debajo de la respuesta. Haz clic en cualquier archivo para inspeccionar su parche, o abre la barra lateral de **Archivos** / **Cambios** para revisar todos los cambios de la sesión.
+
+<ConversationDiffPreview locale="es" />
+
+Si algo necesita ajustes, pasa el cursor por un número de línea en el diff, haz clic en `+` para dejar un comentario en línea y pulsa **Enviar al chat** — o responde directamente en el compositor.
+
+<DiffViewerPreview locale="es" />
+
+</Step>
+<Step>
+
+### 4. Haz seguimiento con un cambio concreto
+
+```text
+Tests pass, but version is read from package.json on every request.
+Cache it once at module load and keep the response shape unchanged.
+```
+
+Repite el ciclo «revisar diff → seguimiento» las veces que haga falta. Si el hilo se vuelve demasiado largo o el contexto se llena, inicia una sesión nueva con un breve resumen.
+
+</Step>
+<Step>
+
+### 5. Entrega o cierra la tarea
+
+Cuando los cambios estén listos:
+
+- **Abrir en tu editor:** Haz clic en **Abrir en** en el encabezado de la sesión de escritorio para inspeccionar o ejecutar comprobaciones localmente.
+- **Crear un PR / MR:** En sesiones de [GitHub](/es/docs/github) o [GitLab](/es/docs/gitlab), haz clic en **Crear PR** / **Crear MR** en la barra de la sesión para vincular automáticamente comprobaciones de CI e hilos de revisión.
+- **Archivar la sesión:** Al terminar, archívala desde la barra lateral. Archivar recupera el espacio en disco del [worktree](/es/docs/worktrees) gestionado mientras conserva intactos el historial de la conversación y la rama de Git.
 
 </Step>
 </Steps>
@@ -113,65 +101,48 @@ Cuando el cambio se vea bien, tienes varias opciones:
 ## Errores comunes en la primera sesión
 
 <Accordions>
-<Accordion title="Pedir demasiado de una sola vez">
-Los prompts largos y con varias partes dificultan tanto el trabajo del agente como la revisión. Divide el trabajo en sesiones
-en las que cada una produzca un cambio revisable. Consulta [Agentes de programación en paralelo](/es/docs/parallel-agents).
-</Accordion>
-<Accordion title="No elegir el proyecto o el Agent Config">
-Un proyecto vacío o incorrecto hace que el agente trabaje en el directorio equivocado. Comprueba el proyecto, la rama,
-el Agent Config y el modelo en el cuadro de redacción antes de enviar.
-</Accordion>
-<Accordion title="Revisar solo al final">
-Los diffs por ronda son rápidos de leer y fáciles de comentar. Revisar cada ronda evita que una dirección equivocada
-se propague por todo el cambio.
-</Accordion>
-<Accordion title="No archivar nunca">
-Las sesiones terminadas mantienen su worktree ocupado. Archívalas cuando el trabajo se fusione o se descarte para que
-la máquina recupere el espacio.
-</Accordion>
+  <Accordion title="Pedir demasiado de una sola vez">
+    Los prompts con múltiples funcionalidades generan diffs enormes y difíciles de verificar. Divide el trabajo en sesiones paralelas independientes; consulta el [Flujo de trabajo recomendado](/es/docs/workflow).
+  </Accordion>
+  <Accordion title="Olvidar comprobar el proyecto o la rama">
+    Verifica los indicadores de proyecto y rama base encima del compositor antes de enviar, para que el agente trabaje en el directorio correcto.
+  </Accordion>
+  <Accordion title="Esperar hasta el final para leer los diffs">
+    Los diffs por ronda se revisan en segundos y te permiten corregir el rumbo antes de que se acumulen errores.
+  </Accordion>
+  <Accordion title="No archivar nunca las sesiones terminadas">
+    Las sesiones con worktree mantienen sus directorios en disco hasta que las archivas. Archiva las tareas finalizadas o descartadas para mantener limpias la barra lateral y tu máquina.
+  </Accordion>
 </Accordions>
 
 ## Preguntas frecuentes
 
-### ¿Necesito GitHub para una primera sesión?
+### ¿Necesito GitHub o GitLab para mi primera sesión?
 
-No. GitHub añade pull requests, estado de CI y sincronización de comentarios de revisión, pero una sesión de proyecto local puede
-chatear, editar archivos, mostrar diffs y revisarse por sí sola. Consulta
-[Proyectos locales](/es/docs/local-project).
+No. Las sesiones de proyectos locales ofrecen chat completo, edición de archivos, diffs por ronda, comentarios en línea y terminales integradas. Conectar GitHub o GitLab más adelante añade creación de PR/MR, seguimiento de CI y sincronización de revisiones remotas.
 
-### ¿Qué es una "ronda"?
+### ¿Qué es una «ronda»?
 
-Una ronda es un turno del agente más los cambios de archivos producidos durante ese turno. Lody resume cada ronda con
-un diff para que puedas revisar de forma continua en lugar de leer un único diff final enorme. Consulta el
-[Visor de diffs](/es/docs/diff-viewer).
+Una ronda es una respuesta del agente junto con los cambios exactos de archivo realizados durante esa respuesta. Revisar por ronda facilita detectar errores pronto.
 
-### ¿Qué debo hacer si el agente cambia algo que no le pedí?
+### ¿Puedo detener una sesión en ejecución sin perder el progreso?
 
-Abre el diff del archivo, deja un comentario o envía un seguimiento en la misma sesión y deja que el agente
-lo corrija. Si el cambio no tiene relación con la tarea, pídele al agente que lo revierta y mantén la sesión
-enfocada.
+Sí. Haz clic en el botón de detener en el compositor para cancelar el turno activo. La conversación permanece abierta y puedes enviar un mensaje de seguimiento de inmediato.
 
-### ¿Puedo detener una sesión en ejecución?
+### ¿Dónde van las sesiones archivadas?
 
-Sí. Usa el control de detención en el cuadro de redacción para cancelar el turno activo. Una sesión detenida permanece en la
-lista y puedes continuarla con un nuevo mensaje.
+Haz clic en el botón de Archivo en la parte inferior de la barra lateral izquierda. Tu conversación y tu rama de Git se conservan y pueden restaurarse en cualquier momento. Consulta [Sesiones y pestañas](/es/docs/session#archivar-restaurar-y-eliminar).
 
-### ¿Adónde va una sesión archivada?
-
-Pasa a la lista de archivo en la parte inferior derecha de la barra lateral. La conversación y la rama se
-conservan, y el worktree se vuelve a crear cuando restauras la sesión. Consulta
-[Archivar sesiones](/es/docs/session#archivar-sesiones).
-
-## Siguiente
+## Siguiente paso
 
 <Cards>
   <Card href="/es/docs/concepts" title="Conceptos y glosario">
-    Conoce los objetos detrás de las sesiones, los Agent Configs, los roles, los runtimes y los worktrees.
+    Entiende cómo se conectan los espacios de trabajo, máquinas, proyectos, sesiones y worktrees.
   </Card>
   <Card href="/es/docs/workflow" title="Flujo de trabajo recomendado">
-    Convierte una sesión en un flujo repetible desde la idea hasta la PR.
+    Escala de una sola sesión a worktrees en paralelo, ciclos de PR y Auto Delivery.
   </Card>
-  <Card href="/es/docs/diff-viewer" title="Visor de diffs">
-    Revisa en detalle los cambios por ronda y de toda la conversación.
+  <Card href="/es/docs/slash-commands" title="Centro de comandos /">
+    Controla modelos, roles, servidores MCP y acciones de sesión sin soltar el teclado.
   </Card>
 </Cards>

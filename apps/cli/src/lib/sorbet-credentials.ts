@@ -33,17 +33,39 @@ function clearablePatch(
   return translated as never;
 }
 
+export interface HostSettingsReplyOptions {
+  includeHarnessFeedback?: boolean;
+  includeLocale?: boolean;
+  includeTools?: boolean;
+}
+
 // Legacy clients strictly validate settings replies and reject new keys.
 function settingsReply(
-  { harnessFeedback, locale, ...base }: SorbetHostSettings,
-  options: { includeHarnessFeedback: boolean; includeLocale: boolean }
+  {
+    sandboxMode,
+    permissionModeCeiling,
+    network,
+    defaultModel,
+    approvalReviewer,
+    defaultChildModel,
+    harnessFeedback,
+    locale,
+    tools,
+  }: SorbetHostSettings,
+  options: HostSettingsReplyOptions
 ) {
   return {
-    ...base,
+    ...(sandboxMode !== undefined ? { sandboxMode } : {}),
+    ...(permissionModeCeiling !== undefined ? { permissionModeCeiling } : {}),
+    ...(network !== undefined ? { network } : {}),
+    ...(defaultModel !== undefined ? { defaultModel } : {}),
+    ...(approvalReviewer !== undefined ? { approvalReviewer } : {}),
+    ...(defaultChildModel !== undefined ? { defaultChildModel } : {}),
     ...(options.includeHarnessFeedback
       ? { harnessFeedback: harnessFeedback ?? { enabled: false } }
       : {}),
     ...(options.includeLocale && locale !== undefined ? { locale } : {}),
+    ...(options.includeTools && tools !== undefined ? { tools } : {}),
   };
 }
 
@@ -77,8 +99,11 @@ export function createSorbetCredentialsHandler(
   ) {
     const customIds = new Set(customs.map((provider) => provider.id));
     return methods.map((method) => ({
-      ...method,
       id: `sorbet:${method.providerId}:${method.type}`,
+      providerId: method.providerId,
+      providerName: method.providerName,
+      type: method.type,
+      name: method.name,
       isCustom: customIds.has(method.providerId),
     }));
   }
@@ -109,7 +134,10 @@ export function createSorbetCredentialsHandler(
           control.providers.listCustom({ signal }),
         ]);
         return {
-          credentials: [...credentials],
+          credentials: credentials.map((credential) => ({
+            providerId: credential.providerId,
+            type: credential.type,
+          })),
           authenticationMethods: formatAuthenticationMethods(methods, customs),
         };
       } finally {
@@ -120,7 +148,10 @@ export function createSorbetCredentialsHandler(
       await validate(configId);
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        return [...(await control.credentials.list({ signal }))];
+        return (await control.credentials.list({ signal })).map((credential) => ({
+          providerId: credential.providerId,
+          type: credential.type,
+        }));
       } finally {
         await control.close();
       }
@@ -138,9 +169,17 @@ export function createSorbetCredentialsHandler(
       await validate(configId);
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
+        // Sorbet persists extra provider/model metadata (e.g. modelsSource, catalogRefs,
+        // contextWindow) that the strict machine RPC wire contract omits.
         return (await control.providers.listCustom({ signal })).map((provider) => ({
-          ...provider,
-          models: provider.models.map((model) => ({ ...model })),
+          id: provider.id,
+          name: provider.name,
+          protocol: provider.protocol,
+          baseUrl: provider.baseUrl,
+          models: provider.models.map((model) => ({
+            id: model.id,
+            ...(model.name?.trim() ? { name: model.name } : {}),
+          })),
         }));
       } finally {
         await control.close();
@@ -214,7 +253,12 @@ export function createSorbetCredentialsHandler(
       await validate(configId);
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        return [...(await control.providers.availableModels({ providerId, signal }))];
+        return (await control.providers.availableModels({ providerId, signal })).map((model) => ({
+          selector: model.selector,
+          providerId: model.providerId,
+          modelId: model.modelId,
+          displayName: model.displayName,
+        }));
       } finally {
         await control.close();
       }
@@ -224,15 +268,18 @@ export function createSorbetCredentialsHandler(
      * config, so they read and patch without the per-config credential check.
      */
     async getHostSettings(
-      options: boolean | { includeHarnessFeedback: boolean; includeLocale?: boolean },
+      options:
+        | boolean
+        | { includeHarnessFeedback: boolean; includeLocale?: boolean; includeTools?: boolean },
       signal?: AbortSignal
     ) {
       const normalized =
         typeof options === 'boolean'
-          ? { includeHarnessFeedback: options, includeLocale: false }
+          ? { includeHarnessFeedback: options, includeLocale: false, includeTools: false }
           : {
               includeHarnessFeedback: options.includeHarnessFeedback,
               includeLocale: options.includeLocale === true,
+              includeTools: options.includeTools === true,
             };
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
@@ -244,13 +291,19 @@ export function createSorbetCredentialsHandler(
     async updateHostSettings(
       patch: SorbetHostSettingsUpdate,
       signal?: AbortSignal,
-      options?: { includeLocale?: boolean }
+      options?: { includeLocale?: boolean; includeTools?: boolean }
     ) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
         return settingsReply(await control.hostSettings.update(clearablePatch(patch), { signal }), {
-          includeHarnessFeedback: patch.harnessFeedback !== undefined,
+          // v4+ clients already send includeLocale/includeTools and expect harnessFeedback
+          // on the updated snapshot; legacy v1 clients send none of these flags.
+          includeHarnessFeedback:
+            patch.harnessFeedback !== undefined ||
+            options?.includeLocale === true ||
+            options?.includeTools === true,
           includeLocale: options?.includeLocale === true || patch.locale !== undefined,
+          includeTools: options?.includeTools === true || patch.tools !== undefined,
         });
       } finally {
         await control.close();

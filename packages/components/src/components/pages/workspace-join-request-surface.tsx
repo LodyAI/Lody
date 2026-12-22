@@ -14,6 +14,8 @@ export interface WorkspaceJoinRequestSurfaceProps {
   token: string;
   onSignInRequested: () => void;
   onEmailVerificationRequested: () => void;
+  onSendEmailVerification?: () => Promise<void> | void;
+  onSwitchAccountRequested?: () => void;
   onWorkspaceRequested: (workspaceSlug: string | null, workspaceId?: string) => void;
   onHomeRequested: () => void;
 }

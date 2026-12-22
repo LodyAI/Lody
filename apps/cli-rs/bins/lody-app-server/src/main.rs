@@ -222,6 +222,7 @@ async fn main() -> ExitCode {
             listen,
             data_dir,
             host_secret_stdin,
+            defer_agent_subsystem,
             runner_token,
         } => {
             let host_env = match HostEnv::from_process() {
@@ -231,6 +232,10 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            lody_engine::configure_daemon_loro_memory_budget(
+                host_env.loro_max_heap_mb,
+                lody_runtime::machine_monitor::effective_host_memory_bytes(),
+            );
             let app_env = AppServerEnv::from_process();
             let effective_data_dir = data_dir.unwrap_or(host_env.data_dir.clone());
             let locks_dir = host_env.locks_dir(&effective_data_dir);
@@ -311,6 +316,11 @@ async fn main() -> ExitCode {
             assembly_cfg.reverse_rpc_timeout = Duration::from_secs(10);
             assembly_cfg.daemon_config.host_env = Some(host_env.clone());
             assembly_cfg.daemon_config.e2ee_remote_control_enabled = false;
+            if defer_agent_subsystem {
+                assembly_cfg.initial_agent_subsystem_enabled = false;
+                assembly_cfg.desktop_host_managed = true;
+                assembly_cfg.daemon_config.desktop_host_managed = true;
+            }
             let state = match build_assembled_server_state(assembly_cfg).await {
                 Ok(st) => st,
                 Err(err) => {

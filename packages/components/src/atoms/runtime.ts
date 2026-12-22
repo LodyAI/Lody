@@ -57,6 +57,7 @@ import type {
   SessionId,
   SessionMeta,
   SessionHistoryBackendKind,
+  SessionArchiveTargetIndex,
   SessionOperation,
   MachineId,
   AgentConfigId,
@@ -321,6 +322,13 @@ export type WorkspaceRuntime = {
     sessionId: SessionId,
     operation: SessionOperation
   ) => Promise<[SessionMeta, ...SessionMeta[]]>;
+  /**
+   * Opens a live containment-target index over the ready metadata source for
+   * chunked bulk archiving (`O(N)` scan once + `O(B)` fresh reads per chunk).
+   */
+  openSessionArchiveTargetIndex?: (options?: {
+    yieldSlice?: () => Promise<void>;
+  }) => Promise<SessionArchiveTargetIndex>;
   /** Workspace-owned, scoped LRU for owner-session file-index Flock resources. */
   readonly codeCollabFileIndexCache: CodeCollabFileIndexCache;
   /**
@@ -876,10 +884,7 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     request:
       | Pick<
-          Extract<
-            import('@lody/shared').LocalMachineRpcRequest,
-            { method: 'sorbet/plugins-scan' }
-          >,
+          Extract<import('@lody/shared').LocalMachineRpcRequest, { method: 'sorbet/plugins-scan' }>,
           'method' | 'params'
         >
       | Pick<

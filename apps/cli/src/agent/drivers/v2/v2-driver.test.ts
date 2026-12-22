@@ -6,7 +6,7 @@
  */
 
 import http from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as v1 from '@agentclientprotocol/sdk/unstable';
@@ -29,7 +29,8 @@ import {
   rootSessionScope,
   setRootWireSession,
 } from '@lody/shared/agent-domain';
-import { describe, expect, it, vi } from 'vitest';
+import type { LoroRepo } from 'loro-repo';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { Logger } from '../../../utils/logger';
 import {
   MCP_HTTP_MACHINE_ID_HEADER,
@@ -65,7 +66,7 @@ import {
   withStandaloneNegotiatedConnection,
 } from '../negotiate-connection';
 import { connectV1WireDriver } from '../v1/v1-driver';
-import { assembleV2SessionPorts } from './v2-driver';
+import { assembleV2SessionPorts, encodeMcpServersForV2 } from './v2-driver';
 import { mapV2NegotiatedCapabilities, mapV2SessionNotification } from './v2-event-mapper';
 import {
   V2_LEGACY_DIFFS_META_KEY,
@@ -1482,6 +1483,76 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
 
     expect(standaloneLog).toEqual(['v2:archive:native-s-42', 'ext:rate_limits']);
   });
+
+  it('resolves bare stdio MCP commands via PATH before V2 session/new and emits configWarning for unresolvable or relative commands', async () => {
+    const tempBin = await mkdtemp(path.join(os.tmpdir(), 'lody-v2-stdio-mcp-'));
+    const previousPath = process.env.PATH;
+    try {
+      const binName = process.platform === 'win32' ? 'fake-nmem.cmd' : 'fake-nmem';
+      const binPath = path.join(tempBin, binName);
+      await writeFile(binPath, '#!/bin/sh\nexit 0\n', 'utf8');
+      if (process.platform !== 'win32') await chmod(binPath, 0o755);
+      process.env.PATH = `${tempBin}${path.delimiter}${previousPath ?? ''}`;
+
+      let receivedServers: v2.McpServer[] = [];
+      const agent = v2
+        .agent({ name: 'codex-v2', version: '2.0.0' })
+        .onRequest(v2.methods.agent.initialize, async () => ({
+          protocolVersion: 2,
+          info: { name: 'codex-v2', version: '2.0.0' },
+          capabilities: { session: { mcp: { stdio: {}, http: {} } } },
+        }))
+        .onRequest(v2.methods.agent.session.new, async ({ params }) => {
+          receivedServers = params.mcpServers;
+          return { sessionId: 'v2-stdio-sess' };
+        });
+
+      const warnings: Array<{ message: string; source?: string }> = [];
+      await withTestClient(
+        agent,
+        {
+          sessionId: 'sess-v2-stdio-mcp' as SessionId,
+          onAgentWarning: (warning) => warnings.push(warning),
+          loadExternalMcpServers: async () => () => ({
+            servers: [
+              { name: 'nowledge-mem', command: 'fake-nmem', args: ['serve'], env: [] },
+              { name: 'missing-nmem', command: 'definitely-missing-nmem-cmd', args: [], env: [] },
+              { name: 'relative-nmem', command: './bin/nmem', args: [], env: [] },
+            ],
+            problems: [],
+          }),
+        },
+        async ({ client, clientStream }) => {
+          await client.startSession(clientStream, '/workspace');
+        }
+      );
+
+      expect(receivedServers).toEqual([
+        expect.objectContaining({
+          type: 'stdio',
+          name: 'nowledge-mem',
+          command: expect.stringMatching(
+            process.platform === 'win32' ? /fake-nmem\.cmd$/i : /\/fake-nmem$/
+          ),
+          args: ['serve'],
+        }),
+      ]);
+      expect(warnings).toEqual([
+        expect.objectContaining({
+          source: 'configWarning',
+          message: expect.stringContaining('missing-nmem'),
+        }),
+        expect.objectContaining({
+          source: 'configWarning',
+          message: expect.stringContaining('relative-nmem'),
+        }),
+      ]);
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await rm(tempBin, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('V2 event mapper & legacy compat pure unit invariants', () => {
@@ -1680,6 +1751,106 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
           ],
         }),
       }),
+    ]);
+  });
+
+  const createTerminalHistory = async () => {
+    const sessionId = 'v2-commands';
+    const repo: Pick<LoroRepo, 'getDocMeta'> = { getDocMeta: async () => undefined };
+    const doc = new SessionDocument(
+      repo as LoroRepo,
+      sessionId as SessionId,
+      async () => {},
+      createSilentLogger()
+    );
+    composeTestSessionDoc(doc);
+    onTestFinished(() => doc.destroy());
+    const backend = await createSessionBackend(doc, { historyBackend: 'loro' });
+    const store = createAcpEntityStore();
+    setRootWireSession(store, asAgentWireSessionId(sessionId));
+    const send = async (update: v2.UpdateSessionNotification['update']) => {
+      const events = mapV2SessionNotification({ sessionId, update });
+      const transitions = events.map((event) => applyDomainEventToEntityStore(store, event));
+      for (const notification of projectEntityTransitionsToLegacyNotifications(
+        transitions,
+        sessionId
+      )) {
+        await handleACPUpdateMessage(doc, notification, {
+          backend,
+          targetAssistantEntryId: 'turn-1',
+        });
+      }
+    };
+    const items = () => doc.sessionData.history.readAll().flatMap((turn) => turn.items);
+    return { send, items };
+  };
+
+  it('keeps one history row per command when V2 announces terminals before their tools', async () => {
+    const { send, items } = await createTerminalHistory();
+    const command = 'npm test';
+    // Codex sends terminal metadata first. Identical commands can run concurrently.
+    for (const [terminalId, toolCallId] of [
+      ['a', 'a'],
+      ['term-b', 'b'],
+    ] as const) {
+      await send({ sessionUpdate: 'terminal_update', terminalId, command, cwd: '/repo' });
+      await send({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        title: command,
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { command },
+        content: [{ type: 'terminal', terminalId }],
+      });
+    }
+    expect(items()).toMatchObject([
+      { toolCallId: 'a', status: 'in_progress' },
+      { toolCallId: 'b', status: 'in_progress' },
+    ]);
+    await send({
+      sessionUpdate: 'terminal_update',
+      terminalId: 'term-b',
+      exitStatus: { exitCode: 1 },
+    });
+    await send({ sessionUpdate: 'tool_call_update', toolCallId: 'b', status: 'failed' });
+    await send({
+      sessionUpdate: 'terminal_update',
+      terminalId: 'a',
+      output: { data: Buffer.from('ok').toString('base64') },
+      exitStatus: { exitCode: 0 },
+    });
+    await send({ sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'completed' });
+    expect(items()).toMatchObject([
+      {
+        toolCallId: 'a',
+        title: command,
+        status: 'completed',
+        content: expect.arrayContaining([
+          expect.objectContaining({ type: 'terminal_output', output: 'ok' }),
+        ]),
+      },
+      { toolCallId: 'b', title: command, status: 'failed' },
+    ]);
+  });
+
+  it('keeps the command and exit status for V2 terminals without a tool call', async () => {
+    const { send, items } = await createTerminalHistory();
+    const terminalId = 'standalone';
+    await send({ sessionUpdate: 'terminal_update', terminalId, command: 'echo ok' });
+    await send({
+      sessionUpdate: 'terminal_output_chunk',
+      terminalId,
+      data: Buffer.from('ok').toString('base64'),
+    });
+    expect(items()).toMatchObject([{ title: 'echo ok', kind: 'execute', status: 'in_progress' }]);
+    await send({ sessionUpdate: 'terminal_update', terminalId, exitStatus: { exitCode: 0 } });
+    expect(items()).toMatchObject([
+      {
+        title: 'echo ok',
+        status: 'completed',
+        content: [{ type: 'terminal_output', output: 'ok', exitStatus: { exitCode: 0 } }],
+      },
     ]);
   });
 
@@ -2868,5 +3039,30 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
         message: 'Heads up: Plain warning',
       },
     ]);
+  });
+
+  it('filters stdio MCP servers strictly to NUL-free absolute wire paths in encodeMcpServersForV2', () => {
+    const capabilities = mapV2NegotiatedCapabilities({
+      initResponse: {
+        protocolVersion: 2,
+        info: { name: 'codex-v2', version: '2.0.0' },
+        capabilities: { session: { mcp: { stdio: {}, http: {} } } },
+      },
+      lodyCapabilities: {},
+    });
+
+    const encoded = encodeMcpServersForV2(
+      [
+        { type: 'stdio', name: 'posix', command: '/usr/local/bin/nmem', args: [], env: [] },
+        { type: 'stdio', name: 'win', command: 'C:\\Tools\\nmem.exe', args: [], env: [] },
+        { type: 'stdio', name: 'unc', command: '\\\\files\\tools\\nmem.exe', args: [], env: [] },
+        { type: 'stdio', name: 'bare', command: 'nmem', args: [], env: [] },
+        { type: 'stdio', name: 'drive-rel', command: '\\bin\\nmem.exe', args: [], env: [] },
+        { type: 'stdio', name: 'nul', command: '/usr/bin/nmem\0', args: [], env: [] },
+      ],
+      capabilities
+    );
+
+    expect(encoded.map((server) => server.name)).toEqual(['posix', 'win', 'unc']);
   });
 });

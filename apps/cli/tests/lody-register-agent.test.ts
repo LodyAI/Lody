@@ -829,6 +829,64 @@ describe('Lody workspace cloud-port composition', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+  it('starts a local-IPC plugin host for plaintext cloud workspaces when enabled', async () => {
+    const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue({
+      sessions: new Map(),
+      ensureMachineFlockDocJoined: () => {},
+      enableRoostCloudHistory: vi.fn(),
+      attachMachineAgentStore: () => {},
+      getMachineAgentStore: () => undefined,
+      repo: {
+        openFlockDoc: async () => ({ flock: { scan: () => [], subscribe: () => () => {} } }),
+      },
+    } as unknown as LoroDocumentManager);
+    try {
+      const { Lody } = await import('../src/lib/lody');
+      const owner = await Lody.create({
+        logger: createSilentLogger(),
+        workspaceId: 'plaintext-cloud-workspace',
+        contentMode: 'plaintext',
+        enableLocalPlugin: true,
+        userId: 'user-1',
+        machineId: 'local-machine',
+        machineName: 'MyMac',
+        token: 'test',
+        cloudPort: createTestCloudPort({ kind: 'cloud', e2ee: {} as never }),
+        memoryPressure: {} as never,
+        machineLifecycleCapability: {
+          launchMode: 'foreground',
+          canRemoteRestart: false,
+          canRemoteUpgrade: false,
+          reason: 'not_daemon',
+        },
+      });
+      const rpc = (mocks.runtimeOptions.at(-1) as MachineRuntimeOptions).handlerConfig.pluginRpc!;
+      const catalog = () =>
+        rpc(
+          {
+            workspaceId: 'plaintext-cloud-workspace',
+            machineId: 'local-machine',
+            method: 'plugin/catalog',
+            params: {},
+          },
+          { machineOwner: true, userId: 'user-1' }
+        );
+      try {
+        await expect(catalog()).rejects.toThrow('unavailable');
+        await owner.start();
+        const result = (await catalog()) as {
+          installations: { manifest: { id: string } }[];
+        };
+        expect(result.installations.some((entry) => entry.manifest.id === 'instabox')).toBe(true);
+      } finally {
+        await owner.cleanup();
+      }
+      await expect(catalog()).rejects.toThrow('unavailable');
+    } finally {
+      docs.mockRestore();
+    }
+  });
+
   it.each([undefined, 'plaintext', 'e2ee'] as const)(
     'retains account GitHub credentials without hosted PR linkage (mode=%s)',
     async (contentMode) => {

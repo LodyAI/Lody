@@ -1750,6 +1750,7 @@ async fn github_pr_poller_runner_writes_automation_checkpoints_and_backs_off_on_
     let target = PrPollTargetSpec {
         workspace_id: ws.clone(),
         session_id: sid.clone(),
+        checkpoint_session_ids: vec![sid.clone()],
         pr_url: "https://github.com/LodyAI/Lody/pull/3066".to_string(),
         scope_key: "scope_gh".to_string(),
         interval_ms: 10_000,

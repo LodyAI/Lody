@@ -570,10 +570,11 @@ export class MachineRuntime {
     this.gcManager.start();
     const gcManager = this.gcManager;
     this.unregisterLoroMemoryEvictor?.();
-    this.unregisterLoroMemoryEvictor = loroWasmMemoryRecovery.registerEvictor(() =>
-      gcManager.evictIdleForWasmPressure()
+    this.unregisterLoroMemoryEvictor = loroWasmMemoryRecovery.registerEvictor((trigger) =>
+      gcManager.evictIdleForWasmPressure(trigger)
     );
 
+    handler.setReadMemoryPressureReason(async () => gcManager.readMemoryPressureReason());
     handler.setEvictForMemoryPressure(async (excludeSessionId) => {
       if (this.gcManager) {
         return await this.gcManager.evictForMemoryPressure(excludeSessionId);

@@ -1,6 +1,5 @@
 /**
- * GitHub Octocat mark, shared by the landing hero's source-repo button and the
- * docs sidebar footer so both surfaces draw the same path.
+ * GitHub mark shared by the site navigation, footer and docs sidebar.
  *
  * `currentColor` fill and no intrinsic size: callers set both from their own
  * ink/size tokens.

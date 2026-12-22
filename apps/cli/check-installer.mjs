@@ -11,10 +11,16 @@ export const installerPlatforms = [
   'win32-x64',
 ];
 
+/** The Rust daemon is built for the four native platforms and published on nightly only. */
+export const rustInstallerPlatforms = installerPlatforms.filter((platform) =>
+  /^(darwin|linux)-/.test(platform)
+);
+
 /** New connection UI may ship only after its public installation path works. */
 export async function checkSourceDaemonInstaller({
   sourceRoot,
   channel,
+  runtime = 'node',
   expectedVersion,
   baseUrl,
   fetchImpl = fetch,
@@ -24,6 +30,9 @@ export async function checkSourceDaemonInstaller({
 }) {
   if (!['stable', 'next', 'nightly'].includes(channel))
     throw new Error('Invalid installer channel');
+  if (!['node', 'rust'].includes(runtime)) throw new Error('Invalid installer runtime');
+  if (runtime === 'rust' && channel !== 'nightly')
+    throw new Error('The Rust daemon is published on nightly only');
   if (!fs.existsSync(path.join(sourceRoot, 'packages/components/src/lib/daemon-installation.ts')))
     return { status: 'legacy' };
   const origin =
@@ -33,7 +42,13 @@ export async function checkSourceDaemonInstaller({
         pathToFileURL(path.join(sourceRoot, 'packages/platform/src/runtime-artifacts.ts')).href
       )
     ).DEFAULT_RUNTIME_ARTIFACTS_BASE_URL;
-  const distribution = channel === 'next' ? 'lody-cloud-next-daemon' : 'lody-cloud-daemon';
+  const rust = runtime === 'rust';
+  const distribution = rust
+    ? 'lody-rs-daemon'
+    : channel === 'next'
+      ? 'lody-cloud-next-daemon'
+      : 'lody-cloud-daemon';
+  const artifact = rust ? 'lody.gz' : 'daemon.gz';
   const get = async (pathname, method = 'GET') => {
     const attempts = Math.max(1, maxAttempts);
     for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -66,8 +81,10 @@ export async function checkSourceDaemonInstaller({
     })
   );
   await Promise.all(
-    installerPlatforms.map(async (platform) => {
-      const response = await get(`/api/install/daemon/${channel}/${platform}`);
+    (rust ? rustInstallerPlatforms : installerPlatforms).map(async (platform) => {
+      const response = await get(
+        `/api/install/daemon/${channel}/${platform}${rust ? '?runtime=rust' : ''}`
+      );
       const body = await response.text();
       if (body.length > 131072) throw new Error('Oversized installer metadata');
       const fields = body.replace(/\n$/, '').split('\n');
@@ -91,7 +108,7 @@ export async function checkSourceDaemonInstaller({
         selectedDistribution !== distribution ||
         selectedChannel !== channel ||
         selectedPlatform !== platform ||
-        filename !== 'daemon.gz' ||
+        filename !== artifact ||
         !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version) ||
         (expectedVersion && version !== expectedVersion)
       )
@@ -104,16 +121,17 @@ export async function checkSourceDaemonInstaller({
       )
         throw new Error('Invalid installer artifact identity');
       const prefix = `/api/runtimes/${distribution}/${version}/${platform}`;
-      const capsule = await get(`${prefix}/daemon.gz`, 'HEAD');
+      const capsule = await get(`${prefix}/${artifact}`, 'HEAD');
       if (capsule.headers.get('content-length') !== archiveSize)
         throw new Error('Installer capsule size mismatch');
+      if (rust) return;
       const node = await get(`${prefix}/node.gz`, 'HEAD');
       const nodeSize = Number(node.headers.get('content-length'));
       if (!Number.isSafeInteger(nodeSize) || nodeSize <= 0 || nodeSize > 536870912)
         throw new Error('Installer Node is unavailable');
     })
   );
-  return { status: 'ready', channel };
+  return { status: 'ready', channel, ...(rust ? { runtime } : {}) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
@@ -126,6 +144,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     await checkSourceDaemonInstaller({
       sourceRoot,
       channel: process.argv[3],
+      runtime: process.argv[5] || 'node',
       expectedVersion: expected,
     })
   );

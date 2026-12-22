@@ -7,7 +7,7 @@ use lody_mobile_projection::roost_history::{
     RawRoostTurn, RoostProjectionOptions, merge_loro_and_roost_entries,
     reconstruct_roost_entries_with_options,
 };
-use lody_mobile_projection::session::resolve_session_presence_banner;
+use lody_mobile_projection::session::session_presence_with_expiry;
 use lody_mobile_projection::{
     DEFAULT_ROOST_WINDOW, ItemDetailParams, ItemDetailResult, LoadOlderSessionParams,
     MachinePresence, OpenSessionParams, RestoreSessionSubscriptionsParams, RoostHistorySyncState,
@@ -114,6 +114,7 @@ struct TrackedSession {
     status: String,
     reason: Option<String>,
     presence_entries: Vec<(String, Value)>,
+    presence_expiry: tokio::sync::watch::Sender<Option<u64>>,
     last_edge_sig: Option<EmissionEdgeSignature>,
     has_published: bool,
     dirty: bool,
@@ -162,6 +163,7 @@ impl TrackedSession {
             status: "syncing".to_string(),
             reason: None,
             presence_entries: Vec::new(),
+            presence_expiry: tokio::sync::watch::channel(None).0,
             last_edge_sig: None,
             has_published: false,
             dirty: false,
@@ -294,7 +296,7 @@ pub(crate) struct WorkspaceSessionCoordinator {
     store: Mutex<WorkspaceSessionStore>,
     session_refresh_locks: Mutex<HashMap<SessionId, Arc<SessionRefreshGate>>>,
     background_recovery_permits: Arc<Semaphore>,
-    in_flight_roost_uploads: Mutex<HashMap<SessionId, HashSet<String>>>,
+    in_flight_roost_uploads: Mutex<HashMap<SessionId, HashMap<String, usize>>>,
 }
 
 impl WorkspaceSessionCoordinator {
@@ -380,10 +382,8 @@ impl WorkspaceSessionCoordinator {
             return;
         }
         let mut gates = self.session_refresh_locks.lock();
-        let mut in_flight = self.in_flight_roost_uploads.lock();
         for sid in evicted {
             gates.remove(sid);
-            in_flight.remove(sid);
         }
     }
 
@@ -393,11 +393,13 @@ impl WorkspaceSessionCoordinator {
         session_id: &SessionId,
         physical_turn_id: &str,
     ) {
-        self.in_flight_roost_uploads
-            .lock()
+        let mut map = self.in_flight_roost_uploads.lock();
+        let entry = map
             .entry(session_id.clone())
             .or_default()
-            .insert(physical_turn_id.to_ascii_lowercase());
+            .entry(physical_turn_id.to_ascii_lowercase())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
     }
 
     #[allow(dead_code)]
@@ -407,20 +409,31 @@ impl WorkspaceSessionCoordinator {
         physical_turn_id: &str,
     ) {
         let mut map = self.in_flight_roost_uploads.lock();
-        if let Some(set) = map.get_mut(session_id) {
-            set.remove(&physical_turn_id.to_ascii_lowercase());
-            if set.is_empty() {
+        if let Some(counts) = map.get_mut(session_id) {
+            let key = physical_turn_id.to_ascii_lowercase();
+            if let Some(count) = counts.get_mut(&key) {
+                if *count <= 1 {
+                    counts.remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+            if counts.is_empty() {
                 map.remove(session_id);
             }
         }
     }
 
-    fn in_flight_uploads_for(&self, session_id: &SessionId) -> HashSet<String> {
+    pub(crate) fn in_flight_uploads_for(&self, session_id: &SessionId) -> HashSet<String> {
         self.in_flight_roost_uploads
             .lock()
             .get(session_id)
-            .cloned()
+            .map(|counts| counts.keys().cloned().collect())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn is_workspace_receive_halted(&self) -> bool {
+        self.ns.read().is_receive_halted()
     }
 
     pub(crate) fn is_remote_configured(&self) -> bool {
@@ -683,6 +696,9 @@ impl WorkspaceSessionCoordinator {
             .swap(remote_configured, Ordering::AcqRel);
         let old_ns = {
             let mut ns_guard = self.ns.write();
+            if ns_guard.is_receive_halted() && !ns.is_receive_halted() {
+                ns.set_receive_halted(true);
+            }
             std::mem::replace(&mut *ns_guard, ns)
         };
         drop(old_ns);
@@ -788,9 +804,16 @@ impl WorkspaceSessionCoordinator {
             .chain(catalog_presence.iter())
             .map(|(k, v)| (k.as_str(), Some(v)))
             .collect();
-        let presence_live_json =
-            resolve_session_presence_banner(combined_presence, &session_id.0, now_ms)
-                .and_then(|banner| serde_json::to_value(banner).ok());
+        let live = session_presence_with_expiry(combined_presence, &session_id.0, now_ms);
+        let expiry = live.as_ref().map(|(_, expires)| *expires);
+        st.presence_expiry.send_if_modified(|current| {
+            if *current == expiry {
+                return false;
+            }
+            *current = expiry;
+            true
+        });
+        let presence_live_json = live.and_then(|(banner, _)| serde_json::to_value(banner).ok());
 
         let context_window = extract_context_window_usage(
             st.doc_value
@@ -1314,6 +1337,7 @@ impl WorkspaceSessionCoordinator {
         _session_id: &SessionId,
         _immediate: bool,
     ) -> PortError {
+        self.namespace().set_receive_halted(true);
         let (reason, sync, purge) =
             match resolve_e2ee_custody_state(self.e2ee_engine.as_ref(), &self.workspace_id).await {
                 CustodyVerdict::Terminal {
@@ -1407,18 +1431,22 @@ impl WorkspaceSessionCoordinator {
         immediate: bool,
     ) -> PortResult<()> {
         let start_ws_halt_gen = self.workspace_halt_gen.load(Ordering::Acquire);
+        let ns = self.namespace();
         let halt_gate = {
             let store = self.store.lock();
             let st = store.sessions.get(session_id);
+            let ws_halt = store.workspace_e2ee_halt.clone().or_else(|| {
+                ns.is_receive_halted()
+                    .then(WorkspaceE2eeHalt::receive_halted_placeholder)
+            });
             HaltGateSnapshot {
-                ws_halt: store.workspace_e2ee_halt.clone(),
+                ws_halt,
                 session_halt_gen: st.map(|s| s.halt_gen),
                 session_halted: st.is_some_and(|s| s.e2ee_halted),
                 session_halt_source: st.and_then(|s| s.halt_source),
                 session_reason: st.and_then(|s| s.reason.clone()),
             }
         };
-        let ns = self.namespace();
         let remote = self.remote_configured.load(Ordering::Acquire);
         let encrypted = self.is_encrypted_workspace();
         let read_only_role = self.is_read_only_role();
@@ -1578,12 +1606,13 @@ impl WorkspaceSessionCoordinator {
             && remote_sync_err.is_none()
             && next_sync_state.phase == "ready"
         {
-            let in_flight = self.in_flight_uploads_for(session_id);
+            let pre_sync_suppressed = roost_page.suppressed_turn_ids.clone();
             if try_drain_and_clear_unconfirmed_uploads(
                 &ns,
                 &self.workspace_id,
                 session_id,
-                &in_flight,
+                &pre_sync_suppressed,
+                || self.in_flight_uploads_for(session_id),
             )
             .await
                 && let Ok(refreshed) = self
@@ -1749,8 +1778,13 @@ impl WorkspaceSessionCoordinator {
         }
 
         // Final sticky-halt unhalt gate (`REQ-E2EE-27`, `REQ-SYNC-06`): re-verify right before
-        // committing live state so `LocalOnly` fallback errors, `blocked_rooms > 0`, or
-        // `AwaitingKeys` NEVER clear `workspace_e2ee_halt` / sibling `st.e2ee_halted` or respawn observers.
+        // committing live state so `LocalOnly` fallback errors, `blocked_rooms > 0`, active
+        // `ReceiveHalted`, or `AwaitingKeys` NEVER clear `workspace_e2ee_halt` / sibling
+        // `st.e2ee_halted` or respawn observers.
+        if ns.is_receive_halted() {
+            let err = self.handle_receive_halted(session_id, immediate).await;
+            return Err(err);
+        }
         if let Some(reason) = halt_gate.commit_block_reason(
             remote_sync_err.is_some(),
             sync_had_zero_blocked_rooms,
@@ -2155,6 +2189,41 @@ impl WorkspaceSessionCoordinator {
                     };
                     if applied {
                         ephem_coord.schedule_session_emit(&ephem_sid, true);
+                    }
+                }
+            }
+        }));
+
+        // An agent that exits without clearing presence sends no further
+        // events. Wake only at the current heartbeat deadline, then re-read
+        // both rooms so a renewal racing the timer never clears a live turn.
+        let mut expiry = st.presence_expiry.subscribe();
+        let expiry_coord = Arc::clone(self);
+        let expiry_sid = session_id.clone();
+        let expiry_cancel = cancel.clone();
+        spawned.push(tokio::spawn(async move {
+            loop {
+                let deadline = *expiry.borrow_and_update();
+                let wait = async {
+                    let Some(deadline) = deadline else {
+                        return std::future::pending::<()>().await;
+                    };
+                    let now = expiry_coord.clock.now_epoch_ms().as_u64();
+                    tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(now))).await;
+                };
+                tokio::select! {
+                    () = expiry_cancel.cancelled() => break,
+                    res = expiry.changed() => if res.is_err() { break; },
+                    () = wait => {
+                        let active = {
+                            let store = expiry_coord.store.lock();
+                            store.workspace_e2ee_halt.is_none()
+                                && store.sessions.get(&expiry_sid).is_some_and(|s| !s.e2ee_halted)
+                        };
+                        if !active {
+                            break;
+                        }
+                        expiry_coord.schedule_session_emit(&expiry_sid, true);
                     }
                 }
             }

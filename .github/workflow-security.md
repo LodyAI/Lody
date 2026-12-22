@@ -15,6 +15,12 @@ apply; read this file before changing a workflow.
   head, and never use the possibly stale `pull_request.base.sha`.
 - Code CI runs on `pull_request` with read-only repository permissions and
   checks out all public submodules recursively.
+- A fork pull request can restore any Actions cache saved on the default branch,
+  and the Rust workspace in `apps/cli-rs` compiles private `loro-dev` crates. No
+  workflow caches `~/.cargo/git`, a cargo `target` directory, prebuilt Rust binaries
+  or `Swatinem/rust-cache`; the only Rust cache allowed is crates.io's
+  `~/.cargo/registry/index` and `~/.cargo/registry/cache`.
+  `.github/scripts/workflow-cache-safety.test.mjs` enforces this.
 - Desktop journey authoring runs on a maintainer machine. GitHub workflows never
   receive Codex credentials or publish author output; an ordinary PR exposes the
   reviewed patch to the existing read-only code checks.

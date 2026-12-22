@@ -27,11 +27,22 @@ export type RecoveryPort = {
   readonly create:
     | (() => Promise<RecoveryCancelled | { readonly outcome: 'created'; readonly vaultId: string }>)
     | null;
-  /** Create the account's vault directly with a passkey ceremony when supported. */
+  /** Create the account's vault directly with a passkey ceremony when supported. A host
+   * that can also back up `backupWorkspaceId` from the vault it just opened reports that
+   * setup as `backup`, which saves the person a third passkey prompt; a host that cannot
+   * omits `backup`, and the section sets the workspace up afterwards. */
   readonly createWithPasskey?:
     | ((
-        label?: string
-      ) => Promise<RecoveryCancelled | { readonly outcome: 'created'; readonly vaultId: string }>)
+        label?: string,
+        backupWorkspaceId?: string
+      ) => Promise<
+        | RecoveryCancelled
+        | {
+            readonly outcome: 'created';
+            readonly vaultId: string;
+            readonly backup?: RecoverySetupResult;
+          }
+      >)
     | null;
   /** Create the account's vault directly with an Argon2id password wrap when supported. */
   readonly createWithPassword?:

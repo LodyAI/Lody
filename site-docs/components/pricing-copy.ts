@@ -1,4 +1,3 @@
-import { founderCallUrl } from '@site/lib/founder-call';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 
 export type PlanId = 'free' | 'plus' | 'enterprise';
@@ -19,8 +18,6 @@ export type PricingPlan = {
   featured?: boolean;
   cta: string;
   href: string;
-  /** Optional low-key link under the primary CTA (e.g. book a founder call). */
-  secondaryCta?: { label: string; href: string };
   tone: PlanTone;
   features: readonly PlanFeature[];
 };
@@ -36,11 +33,8 @@ export type FeatureSection = {
 };
 
 export type PricingCopy = {
-  kicker: string;
   title: string;
   lead: string;
-  leadEmphasis: string;
-  leadRest: string;
   billing: {
     yearly: string;
     monthly: string;
@@ -73,12 +67,8 @@ const REGULAR_PLUS_MONTHLY = '10';
 
 export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
   en: {
-    kicker: 'Pricing',
-    title: 'Bring every agent run into one team workspace.',
-    lead: 'Start free. Upgrade a workspace when unlimited sessions and shared team operations become how your team ships.',
-    leadEmphasis: 'Start free.',
-    leadRest:
-      'Upgrade a workspace when unlimited sessions and shared team operations become how your team ships.',
+    title: 'Pricing',
+    lead: 'Start free and upgrade when you need unlimited sessions',
     billing: {
       yearly: 'Yearly',
       monthly: 'Monthly',
@@ -109,7 +99,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '',
         yearlyNote: 'Free forever',
         monthlyNote: 'Free forever',
-        description: 'Run real agents in a small workspace footprint. Always free.',
+        description: 'For personal projects and small teams getting started with Lody',
         cta: 'Get started',
         href: localizeSitePath('/download', 'en'),
         tone: 'calm',
@@ -134,8 +124,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '/ seat / month',
         yearlyNote: 'Billed yearly',
         monthlyNote: 'Billed monthly',
-        description:
-          'For teams that keep one Lody workspace open all day and want fewer coordination gaps.',
+        description: 'For teams that work together across projects every day',
         featured: true,
         cta: 'Upgrade in web app',
         href: '/login',
@@ -158,10 +147,9 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '',
         yearlyNote: 'Procurement and security review',
         monthlyNote: 'Procurement and security review',
-        description: 'For organizations with contracts, governance, and deployment requirements.',
+        description: 'For organizations with custom security and deployment needs',
         cta: 'Contact us',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Book a founder call', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Custom contracts and invoicing',
@@ -290,11 +278,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   zh: {
-    kicker: '价格',
-    title: '让你的团队和 Agent 一起协作',
-    lead: '免费开始。当某个 workspace 需要无限 session 和稳定协作流程时，再升级到按席位付费。',
-    leadEmphasis: '免费开始。',
-    leadRest: '当某个 workspace 需要无限 session 和稳定协作流程时，再升级到按席位付费。',
+    title: '价格',
+    lead: '先免费使用，需要更多会话时再升级',
     billing: {
       yearly: '年付',
       monthly: '月付',
@@ -324,17 +309,17 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '',
         yearlyNote: '永久免费',
         monthlyNote: '永久免费',
-        description: '在小型 workspace 中用真实 Agent 试用 Lody，永久免费。',
+        description: '适合个人项目和刚开始使用 Lody 的小团队',
         cta: '开始使用',
         href: localizeSitePath('/download', 'zh'),
         tone: 'calm',
         features: [
-          '2 个 workspace',
-          '每个 workspace 200 条 session',
-          '每个 session 30 轮对话',
+          '2 个工作区',
+          '每个工作区 200 个会话',
+          '每个会话 30 轮对话',
           '最多 3 名团队成员',
           '移动端访问',
-          '40+ Agent 支持，BYOK',
+          '支持 40 多种 Agent，可自带 API 密钥',
           '多设备管理',
           { label: '更多功能', href: '#included-features' },
         ],
@@ -349,17 +334,17 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '/ 席位 / 月',
         yearlyNote: '按年计费',
         monthlyNote: '按月计费',
-        description: '把一个 Lody workspace 作为日常协作入口的团队，减少沟通断层。',
+        description: '适合每天在多个项目里协作的团队',
         featured: true,
-        cta: '在 Web 应用中升级',
+        cta: '在网页版升级',
         href: '/login',
         tone: 'bright',
         features: [
-          '无限对话数量',
-          '无限对话轮次',
+          '会话数量不限',
+          '每个会话的对话轮次不限',
           '团队成员不限',
-          '只按当前 workspace 已接受成员计 seat',
-          '端到端加密（即将到来）',
+          '仅已加入工作区的成员占用席位',
+          '端到端加密（即将推出）',
         ],
       },
       {
@@ -372,10 +357,9 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         unit: '',
         yearlyNote: '采购及安全审查',
         monthlyNote: '采购及安全审查',
-        description: '为有合同、治理、安全审查和部署需求的组织设计。',
+        description: '适合有定制合同、安全审查或部署需求的企业',
         cta: '联系我们',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '和创始人聊聊', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '定制合同与发票',
@@ -390,13 +374,13 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         title: '工作区与团队',
         rows: [
-          { feature: 'workspace 数量', availability: ['2 个', '不限', '不限'] },
+          { feature: '工作区数量', availability: ['2 个', '不限', '不限'] },
           {
-            feature: '每个 workspace 的 session 对话',
+            feature: '每个工作区的会话数',
             availability: ['最多 200 个', '不限', '不限'],
           },
           {
-            feature: '每个 session 的对话轮次',
+            feature: '每个会话的对话轮次',
             availability: ['最多 30 轮', '不限', '不限'],
           },
           { feature: '团队成员', availability: ['最多 3 人', '不限', '不限'] },
@@ -419,7 +403,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         title: 'Agent 运行时',
         rows: [
           {
-            feature: '支持 Claude Code、Codex、OpenCode、Kimi 等 40+ Coding Agents',
+            feature: '支持 Codex、Claude Code、OpenCode、Kimi 等 40 多种 Agent',
             availability: [true, true, true],
           },
           { feature: '自定义 ACP Agent', availability: [true, true, true] },
@@ -441,7 +425,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         question: 'Lody 会对 AI token 收费吗？',
         answer:
-          '不会。Lody 只对协作 workspace 收费。你继续使用自己的 Claude Code、Codex 或模型供应商账号，零加价。',
+          '不会。你可以继续使用自己的 Codex、Claude Code 或其他模型账号，Lody 不对 Token 加价。',
       },
       {
         question: '新增成员怎么收费？',
@@ -469,7 +453,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         question: '可以先免费试用，之后再升级吗？',
         answer:
-          '可以。免费版适合用真实工作流评估。当 workspace 或 session 限制开始成为瓶颈时再升级，数据与 session 不会受影响。',
+          '可以。先用免费版跑一个项目，需要更多工作区或会话时再升级，已有数据和会话都会保留。',
       },
       {
         question: '可以在月付和年付之间切换吗？',
@@ -483,11 +467,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   'zh-hant': {
-    kicker: '定價',
-    title: '將每一次 Agent 執行納入同一個團隊工作區。',
-    lead: '免費開始。當工作區需要無限工作階段與穩定的團隊協作流程時，再依席次升級。',
-    leadEmphasis: '免費開始。',
-    leadRest: '當工作區需要無限工作階段與穩定的團隊協作流程時，再依席次升級。',
+    title: '定價',
+    lead: '先免費使用，需要更多工作階段時再升級',
     billing: {
       yearly: '年繳',
       monthly: '月繳',
@@ -568,7 +549,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: '為需要客製合約、治理規範與部署支援的組織設計。',
         cta: '聯絡我們',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '與創辦人聊聊', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '客製合約與發票開立',
@@ -678,12 +658,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   ja: {
-    kicker: '料金',
-    title: 'すべてのエージェント実行を、ひとつのチームワークスペースへ。',
-    lead: 'まずは無料で。無制限のセッションとチーム全体での運用が必要になったタイミングでアップグレードできます。',
-    leadEmphasis: 'まずは無料で。',
-    leadRest:
-      '無制限のセッションとチーム全体での運用が必要になったタイミングでアップグレードできます。',
+    title: '料金',
+    lead: '無料で始めて、セッション数を無制限にしたいときにアップグレード',
     billing: {
       yearly: '年額',
       monthly: '月額',
@@ -767,7 +743,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: '個別契約、ガバナンス、セキュリティ審査、導入支援が必要な組織向け。',
         cta: 'お問い合わせ',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '創業者と話す', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '個別契約・請求書払い',
@@ -884,12 +859,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   ko: {
-    kicker: '요금',
-    title: '모든 에이전트 실행을 하나의 팀 워크스페이스에서.',
-    lead: '무료로 시작하세요. 무제한 세션과 팀 단위 협업 운영이 필요해질 때 워크스페이스를 업그레이드할 수 있습니다.',
-    leadEmphasis: '무료로 시작하세요.',
-    leadRest:
-      '무제한 세션과 팀 단위 협업 운영이 필요해질 때 워크스페이스를 업그레이드할 수 있습니다.',
+    title: '요금',
+    lead: '무료로 시작하고 무제한 세션이 필요할 때 업그레이드하세요',
     billing: {
       yearly: '연간 결제',
       monthly: '월간 결제',
@@ -973,7 +944,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: '맞춤 계약, 거버넌스, 보안 검토 및 배포 요건이 있는 조직을 위한 요금제.',
         cta: '문의하기',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '창업자와 통화 예약', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '맞춤 계약 및 세금계산서/인보이스',
@@ -1084,12 +1054,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   es: {
-    kicker: 'Precios',
-    title: 'Reúne cada ejecución de agente en un solo espacio de equipo.',
-    lead: 'Empieza gratis. Actualiza tu espacio de trabajo cuando las sesiones ilimitadas y la colaboración compartida sean parte del ritmo de tu equipo.',
-    leadEmphasis: 'Empieza gratis.',
-    leadRest:
-      'Actualiza tu espacio de trabajo cuando las sesiones ilimitadas y la colaboración compartida sean parte del ritmo de tu equipo.',
+    title: 'Precios',
+    lead: 'Empieza gratis y cambia de plan cuando necesites sesiones ilimitadas',
     billing: {
       yearly: 'Anual',
       monthly: 'Mensual',
@@ -1174,7 +1140,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: 'Para organizaciones con requisitos de contratos, gobierno y despliegue.',
         cta: 'Contáctanos',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Hablar con un fundador', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Contratos y facturación a medida',
@@ -1318,12 +1283,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   fr: {
-    kicker: 'Tarifs',
-    title: "Réunissez chaque exécution d'agent dans un seul espace d'équipe.",
-    lead: "Commencez gratuitement. Passez à l'offre supérieure lorsqu'un nombre illimité de sessions et des opérations d'équipe partagées deviennent votre quotidien.",
-    leadEmphasis: 'Commencez gratuitement.',
-    leadRest:
-      "Passez à l'offre supérieure lorsqu'un nombre illimité de sessions et des opérations d'équipe partagées deviennent votre quotidien.",
+    title: 'Tarifs',
+    lead: 'Commencez gratuitement et passez à Plus pour des sessions illimitées',
     billing: {
       yearly: 'Annuel',
       monthly: 'Mensuel',
@@ -1408,7 +1369,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Pour les organisations ayant des exigences de contrat, gouvernance et déploiement.',
         cta: 'Nous contacter',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Échanger avec un fondateur', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Contrats et facturation sur mesure',
@@ -1543,12 +1503,8 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
     ],
   },
   ru: {
-    kicker: 'Тарифы',
-    title: 'Соберите все запуски агентов в одном рабочем пространстве команды.',
-    lead: 'Начните бесплатно. Переходите на платный тариф, когда неограниченные сессии и совместная работа станут основой процессов вашей команды.',
-    leadEmphasis: 'Начните бесплатно.',
-    leadRest:
-      'Переходите на платный тариф, когда неограниченные сессии и совместная работа станут основой процессов вашей команды.',
+    title: 'Тарифы',
+    lead: 'Начните бесплатно и перейдите на Plus, когда понадобится неограниченное число сессий',
     billing: {
       yearly: 'Ежегодно',
       monthly: 'Ежемесячно',
@@ -1634,7 +1590,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Для организаций с требованиями к договорам, управлению доступом и развёртыванию.',
         cta: 'Связаться с нами',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Созвониться с основателем', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Индивидуальные договоры и счета',

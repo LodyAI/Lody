@@ -735,6 +735,7 @@ export const DraftSessionChatInterface = memo(
             onConfigOptionChange={selectConfigOption}
             mcp={mcpSelection.menu}
             mcpSelectionReady={mcpSelection.ready}
+            mcpAttention={mcpSelection.attention}
             mcpDefaultsFailed={mcpSelection.defaultsFailed}
             onRetryMcpDefaults={mcpSelection.retryDefaults}
             onSendMessage={handleSendMessage}

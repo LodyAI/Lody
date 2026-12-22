@@ -1,0 +1,80 @@
+---
+title: Keyboard Shortcuts & Command Palette
+description: Interactive cheat-sheet of Lody keyboard shortcuts for macOS, Windows, and Linux — including Command Palette, sidebar session jumps, tab navigation, composer history, and global desktop hotkeys.
+---
+
+# Keyboard Shortcuts & Command Palette
+
+Navigate sessions, tabs, panels, and settings without lifting your hands from the keyboard. Filter by category or toggle **macOS** vs. **Windows / Linux** in the live reference below.
+
+<KeyboardShortcutsPreview locale="en" />
+
+## Command Palette (`Cmd/Ctrl+K`)
+
+Press `Cmd/Ctrl+K` or `Cmd/Ctrl+Shift+P` — or click **Search** in the left sidebar — to open the Command Palette:
+
+- Searches every command available on the current screen and displays its active keybinding.
+- Jumps straight to sessions by title, project/repository label, or branch name.
+- Supports `↑` / `↓` navigation, `Enter` to run, and `Escape` to close.
+
+To search message text *inside* the currently open conversation rather than switching sessions, press `Cmd/Ctrl+F` on desktop (`Cmd/Ctrl+Alt+F` on web).
+
+## Sessions & tab switching
+
+On desktop, sidebar session jumps and tab stepping are intentionally separate:
+
+- **Jump to visible sidebar sessions 1–9:** `Cmd/Ctrl+1` through `Cmd/Ctrl+9` jump directly to the **first 9 visible sessions in the left sidebar** across expanded sections (`Cmd/Ctrl+9` selects the 9th visible session, not the last tab). Desktop only — web browsers reserve `Cmd/Ctrl+<digit>` for browser tabs.
+- **Step between visible sessions:** `Cmd/Ctrl+Shift+[` (previous) and `Cmd/Ctrl+Shift+]` (next) on desktop.
+- **Switch tabs inside the current session:** `Cmd/Ctrl+Shift+,` (previous tab) and `Cmd/Ctrl+Shift+.` (next tab) on desktop.
+- **Open a new tab:** `Alt+N` (plus `Cmd/Ctrl+T` on desktop). When the embedded terminal is focused, `Alt+N` opens a new terminal tab instead.
+
+## Recall sent messages
+
+With the composer **empty**, press `↑` to recall the last message you sent in that conversation. Keep pressing `↑` to walk further back and `↓` to move forward (pressing `↓` past the newest entry clears the composer again).
+
+- Recalls message text only (not attachments or quoted comments).
+- Typing, pressing `←` / `→`, or clicking inside the draft switches back to normal editing. When the composer already contains text, `↑` and `↓` move the caret as usual.
+
+## Customize shortcuts & unbound cyclers
+
+<SettingsSpotlightPreview locale="en" target="shortcuts" />
+
+Open **Settings → Preferences → Keyboard shortcuts** to inspect and customize bindings:
+
+- Rebind any command, clear a binding, or reset all application shortcuts to defaults.
+- Conflicts are caught and rejected before saving.
+- Customizations are stored **per device** and do not sync across machines. Some browser-reserved combinations (such as `Cmd/Ctrl+N`, `Cmd/Ctrl+T`, and `Cmd/Ctrl+W`) cannot be intercepted in the web app.
+
+### Rebindable unbound cyclers
+
+While **Cycle agent mode** ships bound to `Shift+Tab` inside the composer, four additional cyclers ship **unbound by default** so you can assign your own shortcuts in **Settings → Preferences → Keyboard shortcuts**:
+
+- **Cycle Provider**
+- **Cycle Model**
+- **Cycle Thinking Effort**
+- **Cycle Theme**
+
+## Global desktop shortcuts
+
+The desktop app registers two OS-wide shortcuts that work even when Lody is in the background. Manage them under the **Global shortcuts** section of **Settings → Preferences → Keyboard shortcuts**:
+
+| Global action | macOS | Windows / Linux | What it does |
+| --- | --- | --- | --- |
+| **Bring Lody to Front** | `⌘⇧L` | `Ctrl+Shift+L` | Focuses and raises the main Lody desktop window from anywhere. |
+| **Toggle Today Window** | `⌥⇧N` | `Alt+Shift+N` | Shows or hides the standalone [Today](/docs/today) window. |
+
+Global shortcuts must include `Command`, `Control`, or `Alt`. If your operating system or another app already owns a combination, Lody keeps the previous binding and reports the conflict.
+
+## Next
+
+<Cards>
+  <Card href="/docs/slash-commands" title="Slash Command Hub (/)">
+    Change models, roles, permissions, and run session actions from the composer keyboard menu.
+  </Card>
+  <Card href="/docs/today" title="Today">
+    Capture daily plans in the standalone Today window and turn bullets into sessions.
+  </Card>
+  <Card href="/docs/terminal" title="Embedded Terminal">
+    Toggle desktop terminal tabs with Ctrl+` or Cmd/Ctrl+J.
+  </Card>
+</Cards>

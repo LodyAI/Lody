@@ -23,6 +23,8 @@ import * as stylex from '@stylexjs/stylex';
 import { Collapsible } from '@lody/ui/collapsible';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
+import { Field as UiField } from '@lody/ui/field';
+import { Input } from '@lody/ui/input';
 import { Avatar } from '@lody/ui/avatar';
 import { CachedAvatarImage } from '@/components/cached-avatar-img';
 import { avatar } from '@lody/ui/avatar/avatar.tokens.stylex';
@@ -169,6 +171,11 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
     fontSize: text.captionSize,
     overflowWrap: 'anywhere',
+  },
+  confirmField: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
   },
 });
 
@@ -411,8 +418,9 @@ export function E2eeSecurityPanel({
   );
 }
 
-/** The first card of Settings > Encryption: what is protected, the workspace key, and
- * waiting join requests. The key row always answers whether a replacement is due. */
+/** The first card of Settings > Encryption: what is protected, and what needs a decision
+ * now. The workspace key appears only when a replacement is due; while it is current there
+ * is nothing to do with it, so it is not shown. */
 export function E2eeEncryptionStatus({
   state,
   busy,
@@ -424,7 +432,6 @@ export function E2eeEncryptionStatus({
 }: PanelState & { onUpdate: () => void; onReview: () => void } & ErrorSteps) {
   const { t } = useTranslation();
   const error = effectiveError(state, actionError);
-  const needsUpdate = state?.rotationRequired || state?.updatePending;
   return (
     <CompactSection>
       <CompactRow
@@ -436,17 +443,6 @@ export function E2eeEncryptionStatus({
         label={t('e2ee.security.current')}
         helper={t('e2ee.security.aboutHelp')}
       />
-      {state && !needsUpdate && (
-        <CompactRow
-          leading={
-            <Glyph>
-              <KeyRound size={16} />
-            </Glyph>
-          }
-          label={t('e2ee.security.key')}
-          helper={t('e2ee.security.keyCurrent')}
-        />
-      )}
       <E2eeAttentionRows
         state={state}
         busy={busy}
@@ -495,10 +491,13 @@ export function E2eeDevicesPanel({
   notes,
   localLabel,
   machines,
+  workspaceId,
+  workspaceName,
   busy,
   error,
   onRevoke,
   onRevokeAndRotate,
+  onOpenRecovery,
   onRetry,
   onAuthorize,
 }: Omit<PanelState, 'joinRequests'> & {
@@ -510,19 +509,32 @@ export function E2eeDevicesPanel({
   localLabel?: string;
   /** Workspace machine directory keyed by machine ID, used only for machine rows. */
   machines?: ReadonlyMap<string, E2eeDeviceMachineLabel>;
+  /** Fallback target to confirm irreversible last-device revocation when name is empty. */
+  workspaceId?: string;
+  /** Workspace display name required to confirm irreversible last-device revocation. */
+  workspaceName?: string;
   onRevoke: (key: string, confirmation?: { confirmedRecoveryOnly: true }) => void | Promise<void>;
   /** Revoke a device of this member and publish a new key in one record (tag 12). */
   onRevokeAndRotate?: (key: string) => void | Promise<void>;
+  /** Opens recovery setup when revoking the last personal device without a backup. */
+  onOpenRecovery?: () => void;
   onRetry: () => void;
   onAuthorize?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [confirmingIrreversible, setConfirmingIrreversible] = useState(false);
+  const [typedWorkspaceName, setTypedWorkspaceName] = useState('');
   const [revoking, setRevoking] = useState(false);
   const updating = busy || revoking || !!state?.updateInProgress;
   const confirmDevice = confirmKey
     ? state?.devices.find((device) => device.key === confirmKey)
     : undefined;
+  const lastPersonalWithoutRecovery = Boolean(
+    confirmDevice?.requiresRecoveryConfirmation && confirmDevice.recoveryDeviceAvailable !== true
+  );
+  const confirmTarget = (workspaceName ?? '').trim() || (workspaceId ?? '').trim();
+  const workspaceNameMatches = confirmTarget.length > 0 && typedWorkspaceName === confirmTarget;
   const noteOf = (device: E2eeManagementState['devices'][number]) =>
     device.deviceId ? notes?.get(device.deviceId) : undefined;
   const labelOf = (device: E2eeManagementState['devices'][number]) =>
@@ -533,12 +545,20 @@ export function E2eeDevicesPanel({
       device.machineId ? machines?.get(device.machineId) : undefined
     );
   const mayRevokeAndRotate =
-    !!onRevokeAndRotate && !!confirmDevice?.mayRevokeAndRotate && !confirmDevice.self;
+    !!onRevokeAndRotate &&
+    !!confirmDevice?.mayRevokeAndRotate &&
+    !confirmDevice.self &&
+    !lastPersonalWithoutRecovery;
+  const closeConfirm = () => {
+    setConfirmKey(null);
+    setConfirmingIrreversible(false);
+    setTypedWorkspaceName('');
+  };
   const run = (action: () => void | Promise<void>) => {
     setRevoking(true);
     void Promise.resolve(action()).finally(() => {
       setRevoking(false);
-      setConfirmKey(null);
+      closeConfirm();
     });
   };
   return (
@@ -647,7 +667,11 @@ export function E2eeDevicesPanel({
                       size="small"
                       xstyle={styles.revokeButton}
                       disabled={updating}
-                      onClick={() => setConfirmKey(device.key)}
+                      onClick={() => {
+                        setConfirmingIrreversible(false);
+                        setTypedWorkspaceName('');
+                        setConfirmKey(device.key);
+                      }}
                     >
                       {t('e2ee.security.revoke')}
                     </Button>
@@ -661,7 +685,7 @@ export function E2eeDevicesPanel({
       <Dialog.Root
         open={confirmKey !== null}
         onOpenChange={(open) => {
-          if (!open && !updating) setConfirmKey(null);
+          if (!open && !updating) closeConfirm();
         }}
       >
         <Dialog.Content
@@ -683,7 +707,7 @@ export function E2eeDevicesPanel({
             <Dialog.Description>
               {t(
                 confirmDevice?.requiresRecoveryConfirmation
-                  ? confirmDevice.recoveryDeviceAvailable === false
+                  ? lastPersonalWithoutRecovery
                     ? 'e2ee.security.lastPersonalNoRecovery'
                     : 'e2ee.security.lastPersonalWarning'
                   : 'e2ee.security.revokeConfirmBody'
@@ -703,34 +727,87 @@ export function E2eeDevicesPanel({
               <Alert.Description>{t('e2ee.security.revokeSelfWarning')}</Alert.Description>
             </Alert.Root>
           )}
+          {lastPersonalWithoutRecovery && confirmingIrreversible && (
+            <>
+              <Alert.Root tone="danger" data-testid="e2ee-last-personal-irreversible-warning">
+                <Alert.Description>{t('e2ee.security.lastPersonalIrreversible')}</Alert.Description>
+              </Alert.Root>
+              <div {...stylex.props(styles.confirmField)}>
+                <UiField.Label htmlFor="e2ee-last-personal-workspace-name">
+                  {t('e2ee.security.lastPersonalTypeToConfirm', {
+                    workspace: confirmTarget,
+                  })}
+                </UiField.Label>
+                <Input
+                  id="e2ee-last-personal-workspace-name"
+                  data-testid="e2ee-last-personal-workspace-input"
+                  value={typedWorkspaceName}
+                  disabled={updating}
+                  onChange={(event) => setTypedWorkspaceName(event.target.value)}
+                  placeholder={t('workspace.danger.deleteWorkspace.inputPlaceholder')}
+                />
+              </div>
+            </>
+          )}
           {mayRevokeAndRotate && (
             <Alert.Root tone="neutral" data-testid="e2ee-revoke-rotate-hint">
               <Alert.Description>{t('e2ee.security.revokeAndRotateHint')}</Alert.Description>
             </Alert.Root>
           )}
           <Dialog.Footer>
-            <Button variant="ghost" disabled={updating} onClick={() => setConfirmKey(null)}>
+            <Button variant="ghost" disabled={updating} onClick={closeConfirm}>
               {t('common.cancel')}
             </Button>
-            <Button
-              tone="destructive"
-              disabled={updating}
-              data-testid={
-                confirmDevice?.requiresRecoveryConfirmation
-                  ? 'e2ee-last-personal-revoke'
-                  : 'e2ee-device-revoke-confirm-action'
-              }
-              onClick={() => {
-                if (!confirmKey || updating) return;
-                const keyToRevoke = confirmKey;
-                const confirmation = confirmDevice?.requiresRecoveryConfirmation
-                  ? ({ confirmedRecoveryOnly: true } as const)
-                  : undefined;
-                run(() => onRevoke(keyToRevoke, confirmation));
-              }}
-            >
-              {t('e2ee.security.revoke')}
-            </Button>
+            {lastPersonalWithoutRecovery && !confirmingIrreversible ? (
+              <>
+                <Button
+                  variant="secondary"
+                  tone="destructive"
+                  disabled={updating}
+                  data-testid="e2ee-last-personal-proceed"
+                  onClick={() => {
+                    setTypedWorkspaceName('');
+                    setConfirmingIrreversible(true);
+                  }}
+                >
+                  {t('e2ee.security.revokeAnyway')}
+                </Button>
+                {onOpenRecovery && (
+                  <Button
+                    variant="primary"
+                    disabled={updating}
+                    data-testid="e2ee-last-personal-setup-recovery"
+                    onClick={() => {
+                      closeConfirm();
+                      onOpenRecovery();
+                    }}
+                  >
+                    {t('e2ee.security.setupRecoveryFirst')}
+                  </Button>
+                )}
+              </>
+            ) : (
+              <Button
+                tone="destructive"
+                disabled={updating || (lastPersonalWithoutRecovery && !workspaceNameMatches)}
+                data-testid={
+                  confirmDevice?.requiresRecoveryConfirmation
+                    ? 'e2ee-last-personal-revoke'
+                    : 'e2ee-device-revoke-confirm-action'
+                }
+                onClick={() => {
+                  if (!confirmKey || updating) return;
+                  if (lastPersonalWithoutRecovery && !workspaceNameMatches) return;
+                  const keyToRevoke = confirmKey;
+                  const confirmation = confirmDevice?.requiresRecoveryConfirmation
+                    ? ({ confirmedRecoveryOnly: true } as const)
+                    : undefined;
+                  run(() => onRevoke(keyToRevoke, confirmation));
+                }}
+              >
+                {t('e2ee.security.revoke')}
+              </Button>
+            )}
             {mayRevokeAndRotate && (
               <Button
                 tone="destructive"

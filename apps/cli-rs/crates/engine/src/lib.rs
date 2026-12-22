@@ -4,9 +4,11 @@ mod agent_store;
 pub mod at_rest;
 pub mod data_plane;
 pub mod e2ee_keyring;
+mod flock_sync_cache;
 pub mod history;
 pub mod hub;
 pub mod lody_routes;
+pub mod memory_budget;
 pub mod projects;
 pub mod repo_client;
 pub mod roost_transport;
@@ -20,6 +22,9 @@ pub use at_rest::AtRestKeyRegistry;
 pub use history::RoostHistoryStore;
 pub use hub::{LoroEngineHub, WorkspaceE2eeState};
 pub use loro_repo_engine::RemoteConfig;
+pub use memory_budget::{
+    LoroMemoryBudgetConfig, configure_daemon_loro_memory_budget, resolve_daemon_loro_memory_budget,
+};
 pub use projects::FlockProjectStore;
 pub use repo_client::{ExecutionIntentAuthority, RepoEngineClient};
 pub use schedules::EngineScheduleRepo;

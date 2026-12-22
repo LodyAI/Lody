@@ -170,6 +170,9 @@ it('prefers known vault unlock methods before an unknown passkey', () => {
   expect(preferredRecoveryUnlock({ ...passwordOnly, hasFile: true }, true)).toBe('file');
   expect(preferredRecoveryUnlock({ ...passwordOnly, hasPasskey: true }, true)).toBe('passkey');
   expect(preferredRecoveryUnlock({ ...passwordOnly, hasPasskey: true }, false)).toBe('password');
+  expect(
+    preferredRecoveryUnlock({ hasFile: false, hasPassword: false, hasPasskey: true }, false)
+  ).toBeUndefined();
 });
 
 it('forwards blocking workspace and step from desktop replacement Pending outcomes', async () => {
@@ -197,6 +200,33 @@ it('forwards blocking workspace and step from desktop replacement Pending outcom
     outcome: 'Pending',
     step: 'revoke',
     workspace: 'Ops Vault',
+  });
+});
+
+it('desktop passkey creation hands main This workspace and returns its backup in the same call', async () => {
+  const { desktopRecoveryPort } =
+    await import('../src/components/settings/e2ee/recovery-desktop-port');
+  const requests: unknown[] = [];
+  let results = [{ workspaceId: 'here', outcome: 'Committed', recoverable: true }];
+  const e2ee = {
+    createRecoveryVault: async (input: unknown) => {
+      requests.push(input);
+      return { outcome: 'created', vaultId: 'vault', backup: { outcome: 'settled', results } };
+    },
+  } as unknown as Parameters<typeof desktopRecoveryPort>[0];
+  const port = desktopRecoveryPort(e2ee);
+  expect(await port.createWithPasskey!('Work Mac', 'here')).toEqual({
+    outcome: 'created',
+    vaultId: 'vault',
+    backup: { outcome: 'Committed', recoverable: true },
+  });
+  expect(requests).toEqual([{ method: 'passkey', label: 'Work Mac', backupWorkspaceId: 'here' }]);
+  // Main could not reach This workspace: the vault exists and the backup is still to do.
+  results = [];
+  expect(await port.createWithPasskey!('Work Mac', 'here')).toEqual({
+    outcome: 'created',
+    vaultId: 'vault',
+    backup: { outcome: 'Failed', recoverable: false },
   });
 });
 

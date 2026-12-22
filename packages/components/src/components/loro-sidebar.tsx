@@ -100,6 +100,7 @@ import {
   type SidebarPinnedSection,
 } from './sidebar-pinned-sections';
 import { SidebarFilterMenu, type SidebarFilterLabels } from './sidebar-filter-menu';
+import type { ArchiveSettled, MarkSectionRead } from './sidebar-section-menu';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -686,7 +687,7 @@ export interface LoroSidebarProps {
   /**
    * In-flow content rendered after {@link sessionListProps} inside the scroll
    * viewport (workspace mode only). LoroAppSidebar uses this to place the Chats
-   * section below the GitHub Worktrees list so Chats reads as the last section.
+   * section below the Repositories list so Chats reads as the last section.
    * When present without top or pinned content, that section owns the desktop
    * filter action; the preceding list must not mount a second fallback action.
    */
@@ -699,7 +700,7 @@ export interface LoroSidebarProps {
 
   /**
    * How sidebar contents are grouped. 'workspace' (default) keeps the existing Chats /
-   * Local Projects / GitHub Worktrees layout. 'updated' renders {@link updatedItems} as
+   * Local Projects / Repositories layout. 'updated' renders {@link updatedItems} as
    * a single flat recency-sorted "Chats" list; 'status' renders the same items split
    * into status groups. In either, {@link topContent} and {@link sessionListProps}
    * are not rendered.
@@ -771,6 +772,8 @@ export interface LoroSidebarProps {
   onHideEmptyProjectsChange?: (next: boolean) => void;
   /** Sweep every unread row in the current task scope into a read receipt. */
   onMarkAllRead?: () => void;
+  onMarkSectionRead?: MarkSectionRead;
+  onArchiveSettled?: ArchiveSettled;
   hasUnreadItems?: boolean;
   onOrganizeModeChange?: (mode: LoroSidebarOrganizeMode) => void;
   onChatScopeChange?: (scope: LoroSidebarChatScope) => void;
@@ -1371,6 +1374,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   hideEmptyProjects = true,
   onHideEmptyProjectsChange,
   onMarkAllRead,
+  onMarkSectionRead,
+  onArchiveSettled,
   hasUnreadItems = false,
   onOrganizeModeChange,
   onChatScopeChange,
@@ -1583,11 +1588,14 @@ export const LoroSidebar = memo(function LoroSidebar({
       showProjectContext: organizeMode !== 'workspace' && showUpdatedProjectNames,
       selectedItemId: updatedSelectedItemId ?? null,
       onSelectItem: onSelectUpdatedItem,
+      onMarkSectionRead,
       onArchiveItem: onArchiveUpdatedItem,
       onMarkItemUnread: onMarkUpdatedItemUnread,
       onRenameItem: onRenameUpdatedItem,
       onSetItemParentConversation: onSetUpdatedItemParentConversation,
       onTogglePinItem: onToggleUpdatedItemPinned,
+      onMoveItemToFocus: onMoveUpdatedItemToFocus,
+      onSnoozeItem: onSnoozeUpdatedItem,
       onCopyItemUrl: onCopyUpdatedItemUrl,
       onShareItemWithTeam: onShareUpdatedItemWithTeam,
       onOpenPullRequest: onOpenUpdatedItemPullRequest,
@@ -1600,11 +1608,14 @@ export const LoroSidebar = memo(function LoroSidebar({
       showUpdatedProjectNames,
       updatedSelectedItemId,
       onSelectUpdatedItem,
+      onMarkSectionRead,
       onArchiveUpdatedItem,
       onMarkUpdatedItemUnread,
       onRenameUpdatedItem,
       onSetUpdatedItemParentConversation,
       onToggleUpdatedItemPinned,
+      onMoveUpdatedItemToFocus,
+      onSnoozeUpdatedItem,
       onCopyUpdatedItemUrl,
       onShareUpdatedItemWithTeam,
       onOpenUpdatedItemPullRequest,
@@ -1651,6 +1662,7 @@ export const LoroSidebar = memo(function LoroSidebar({
     !topContent &&
     !hasPinnedItems &&
     !afterSessionListContent &&
+    !statusTiers?.settled.length &&
     !sessionListProps?.isLoading;
   const chatScopeIsFiltered = chatScope === 'my' || chatScopeNarrowed;
   const workspaceEmptyState = isWorkspaceEmpty ? (
@@ -2215,9 +2227,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     headerAction={sectionHeaderFilterAction ?? undefined}
                     actions={pinSectionActions}
                     onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
-                    onSettleSectionItem={
-                      organizeMode === 'status' ? onSettleUpdatedItem : undefined
-                    }
+                    onSettleSectionItem={onSettleUpdatedItem}
                     emptyTitle={mergedLabels.updated.emptyTitle}
                     emptyDescription={mergedLabels.updated.emptyDescription}
                     listProps={pinnedListProps}
@@ -2226,7 +2236,10 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : null}
               {organizeMode !== 'workspace' ? (
                 // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
-                !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
+                statusTiers ||
+                !hasPinnedItems ||
+                updatedIsLoading ||
+                Boolean(updatedItems?.length) ? (
                   <div
                     className={
                       hasPinnedItems ? undefined : stylex.props(shellStyles.pinnedStack).className
@@ -2248,6 +2261,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onToggleBucket={onToggleUpdatedBucket}
                       onShowMore={onShowMoreUpdatedRows}
                       onShowLess={onShowLessUpdatedRows}
+                      onMarkSectionRead={onMarkSectionRead}
+                      onArchiveSettled={onArchiveSettled}
                       onArchiveItem={onArchiveUpdatedItem}
                       onMarkItemUnread={onMarkUpdatedItemUnread}
                       onRenameItem={onRenameUpdatedItem}
@@ -2270,7 +2285,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 ) : null
               ) : (
                 <>
-                  {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
+                  {/* pb-1 (not pb-3): the Repositories section, header and
                   repo list, renders just below as the sibling SessionList. */}
                   {topContent ? (
                     <div
@@ -2286,6 +2301,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                   {sessionListProps ? (
                     <SessionList
                       {...sessionListProps}
+                      onMarkSectionRead={onMarkSectionRead}
                       className={sessionListClassName}
                       emptyState={workspaceEmptyState}
                       headerAction={
@@ -2298,7 +2314,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   ) : null}
                   {afterSessionListContent}
-                  {statusTiers?.settled.length ? (
+                  {statusTiers ? (
                     // Settled conversations leave their groups for one section at the end.
                     <SidebarUpdatedSessionList
                       items={updatedItems ?? []}
@@ -2314,6 +2330,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onToggleBucket={onToggleUpdatedBucket}
                       onShowMore={onShowMoreUpdatedRows}
                       onShowLess={onShowLessUpdatedRows}
+                      onMarkSectionRead={onMarkSectionRead}
+                      onArchiveSettled={onArchiveSettled}
                       onArchiveItem={onArchiveUpdatedItem}
                       onMarkItemUnread={onMarkUpdatedItemUnread}
                       onRenameItem={onRenameUpdatedItem}

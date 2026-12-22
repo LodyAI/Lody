@@ -752,8 +752,13 @@ export interface RecoveryRestoreTarget {
 export type RestoreOutcome =
   | { readonly outcome: 'Committed'; readonly partialEpochKey?: true }
   | {
-      readonly outcome: 'Pending' | 'Conflict' | 'Unconfirmed' | 'Failed' | 'not-backed-up';
+      readonly outcome: 'Pending' | 'Conflict' | 'Unconfirmed' | 'not-backed-up';
       readonly partialEpochKey?: never;
+    }
+  | {
+      readonly outcome: 'Failed';
+      readonly partialEpochKey?: never;
+      readonly code?: string;
     };
 
 /** A workspace's restore result, keyed by ID because names repeat. */

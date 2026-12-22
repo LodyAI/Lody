@@ -1864,16 +1864,42 @@ pub(crate) async fn remove_unconfirmed_upload(
     Ok(())
 }
 
-/// Clears all non-in-flight `UnconfirmedUpload` records for this room after a verified healthy
-/// push/outbox drain, returning how many records were removed.
+/// Clears all non-in-flight `UnconfirmedUpload` records for this room (test helper).
+#[cfg(test)]
 pub(crate) async fn clear_room_unconfirmed_uploads(
     roost: &RoostHandle,
     in_flight_turn_ids: &HashSet<String>,
 ) -> Result<usize, RoostReadError> {
+    let existing: HashSet<String> = load_unconfirmed_uploads(roost)
+        .await?
+        .into_iter()
+        .map(|rec| rec.physical_turn_id.to_ascii_lowercase())
+        .collect();
+    clear_room_unconfirmed_uploads_matching(roost, &existing, || in_flight_turn_ids.clone()).await
+}
+
+/// Clears `UnconfirmedUpload` records after a verified healthy push/outbox drain, strictly
+/// restricted to `allowed_turn_ids` (IDs already suppressed *before* `sync_rooms` started) and
+/// excluding live `in_flight_turn_ids` sampled *after* `load_unconfirmed_uploads().await` settles.
+pub(crate) async fn clear_room_unconfirmed_uploads_matching<F>(
+    roost: &RoostHandle,
+    allowed_turn_ids: &HashSet<String>,
+    sample_in_flight_turn_ids: F,
+) -> Result<usize, RoostReadError>
+where
+    F: FnOnce() -> HashSet<String>,
+{
+    if allowed_turn_ids.is_empty() {
+        return Ok(0);
+    }
     let existing = load_unconfirmed_uploads(roost).await?;
+    let in_flight_turn_ids = sample_in_flight_turn_ids();
     let to_delete: Vec<RoostIndexEntry> = existing
         .into_iter()
-        .filter(|rec| !in_flight_turn_ids.contains(&rec.physical_turn_id.to_ascii_lowercase()))
+        .filter(|rec| {
+            let lower = rec.physical_turn_id.to_ascii_lowercase();
+            allowed_turn_ids.contains(&lower) && !in_flight_turn_ids.contains(&lower)
+        })
         .map(|rec| index_entry(MC_IDX_SUPP_TABLE, &supp_key(&rec.physical_turn_id), None))
         .collect();
     let count = to_delete.len();

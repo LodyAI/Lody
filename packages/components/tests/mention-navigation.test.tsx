@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import * as stylex from '@stylexjs/stylex';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +18,27 @@ import { composerIn, type ComposerTestHandle } from './composer-test-utils';
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
+
+/** Written out so the test asserts the compiled StyleX rules rather than importing mentionSurface. */
+const referenceFade = stylex.keyframes({
+  from: { opacity: 0 },
+  to: { opacity: 1 },
+});
+const referenceRise = stylex.keyframes({
+  from: { opacity: 0, transform: 'translateY(var(--mention-rise, 4px))' },
+  to: { opacity: 1, transform: 'none' },
+});
+const referenceSurfaceMotion = stylex.create({
+  guarded: {
+    animationName: {
+      default: referenceFade,
+      '@media (prefers-reduced-motion: no-preference)': referenceRise,
+    },
+  },
+  unconditionalRise: {
+    animationName: referenceRise,
+  },
+});
 
 type ItemSpec = {
   value: string;
@@ -310,9 +332,13 @@ describe('Mention navigation and insertion', () => {
   });
 });
 
-describe('touch selection of prepared mentions', () => {
-  let root: Root;
-  let container: HTMLDivElement;
+function classesFor(style: stylex.StyleXStyles): string[] {
+  return (stylex.props(style).className ?? '').split(' ').filter(Boolean);
+}
+
+function setupMobileMentionRoot() {
+  let root!: Root;
+  let container!: HTMLDivElement;
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -332,6 +358,15 @@ describe('touch selection of prepared mentions', () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
+
+  return {
+    render: (element: React.ReactNode) => act(async () => root.render(element)),
+    container: () => container,
+  };
+}
+
+describe('touch selection of prepared mentions', () => {
+  const host = setupMobileMentionRoot();
 
   it.each([
     { docked: true, outcome: 'success' },
@@ -375,8 +410,8 @@ describe('touch selection of prepared mentions', () => {
         </Mention>
       );
     }
-    await act(async () => root.render(<Composer />));
-    const composer = composerIn(container);
+    await host.render(<Composer />);
+    const composer = composerIn(host.container());
     const input = composer.element;
     composer.focus();
     composer.setSelectionRange(7, 7);
@@ -416,4 +451,34 @@ describe('touch selection of prepared mentions', () => {
     expect(composer.selectionStart).toBe('Review this change'.length);
     expect(input.getAttribute('aria-expanded')).toBe('false');
   });
+});
+
+describe('Mention surface reduced-motion', () => {
+  const host = setupMobileMentionRoot();
+
+  it.each([{ docked: false }, { docked: true }])(
+    'guards mention surface rise animation under prefers-reduced-motion: no-preference (docked=$docked)',
+    async ({ docked }) => {
+      await host.render(
+        <Mention defaultOpen trigger="/" inputValue="/review" autoCloseOnEmpty={false}>
+          <MentionInput value="/review" onChange={() => {}} />
+          <MentionContent dockedOnMobile={docked}>
+            <MentionItem value="shortcut">Review</MentionItem>
+          </MentionContent>
+        </Mention>
+      );
+      await act(() => vi.advanceTimersByTime(0));
+
+      const surface = document.querySelector('[role="listbox"]');
+      expect(surface).not.toBeNull();
+      expect(surface!.getAttribute('data-slot')).toBe(docked ? null : 'mention-content');
+      const surfaceClasses = [...surface!.classList];
+      expect(surfaceClasses).toEqual(
+        expect.arrayContaining(classesFor(referenceSurfaceMotion.guarded))
+      );
+      for (const className of classesFor(referenceSurfaceMotion.unconditionalRise)) {
+        expect(surfaceClasses).not.toContain(className);
+      }
+    }
+  );
 });

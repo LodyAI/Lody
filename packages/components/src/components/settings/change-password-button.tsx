@@ -7,6 +7,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { toast } from '@/lib/toast';
+import { describeAccountActionError } from '@/lib/account-action-error';
 import { validateNewPassword } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Field as UiField } from '@lody/ui/field';
@@ -90,7 +91,7 @@ export function ChangePasswordButton({
       setOpen(false);
     } catch (err) {
       toast.error(t('settings.profile.password.setupFailed'), {
-        description: err instanceof Error ? err.message : undefined,
+        description: describeAccountActionError(err, t),
       });
     } finally {
       setIsSubmitting(false);

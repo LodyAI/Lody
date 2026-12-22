@@ -1,95 +1,96 @@
 ---
-title: "Lien de partage vs transfert en direct"
-description: "Une capture d'écran, une transcription, un lien de partage ou une archive est un enregistrement. Un transfert en direct invite un coéquipier dans la même session d'agent de code — conversation, diffs et worktree."
+title: Lien de partage vs passage de relais en direct
+description: Une capture d'écran, un export Markdown ou un lien de partage en lecture seule reste une archive statique. Un passage de relais en direct invite un coéquipier dans la même session d'agent de code — conversation en direct, diffs et worktree.
 ---
 
-# Lien de partage vs transfert en direct
+# Lien de partage vs passage de relais en direct
 
-Il est facile de confondre deux sens courants de « partager ma session » :
+« Partager ma session d'agent de code » recouvre deux besoins très différents selon que votre interlocuteur doit simplement **lire** ce qui s'est passé ou **reprendre la main sur la tâche en cours** :
 
-- Un **lien de partage** (ou une capture d'écran, un export Markdown ou une archive) est un **enregistrement**. Quelqu'un peut lire ce qui s'est passé ; certains outils peuvent lancer une *nouvelle* exécution d'agent à partir de ce contexte.
-- Un **transfert en direct** invite un coéquipier dans la **même** session d'agent de code afin qu'il puisse continuer à discuter, passer en revue les diffs et travailler dans le même worktree.
+- **Liens de partage en lecture seule et transcriptions** (captures d'écran, **Copier en Markdown**, instantanés **Lien public…** ou archives de session) créent une **trace statique**. Toute personne disposant de l'export peut lire l'historique, et certains workflows permettent de coller ce texte dans une *toute nouvelle* discussion — mais personne ne rejoint la session active ni son arborescence de travail.
+- **Passage de relais en direct** (**Partager avec l'équipe…** dans un espace de travail d'équipe Lody) fait entrer un coéquipier dans la **même** [session](/fr/docs/session) en direct afin qu'il inspecte les [diffs](/fr/docs/diff-viewer) actuels, envoie le prompt suivant et continue dans exactement le même [worktree](/fr/docs/worktrees).
 
-Un enregistrement n'est pas une invitation à rejoindre la conversation en direct, les diffs en direct ou le répertoire de travail d'origine.
+Configuration pas à pas : [Partager une session d'agent de code](/fr/docs/session-handoff). Configuration d'équipe : [Fonctionnalités d'équipe](/fr/docs/team).
 
-Procédure et règles d'accès : [Partager une session d'agent de code](/fr/docs/session-handoff). Espace de travail d'équipe : [Fonctionnalités d'équipe](/fr/docs/team).
-
-<Callout title="Définition">
-Une capture d'écran, une transcription, un lien de partage ou une archive de session n'est pas un transfert en direct. Les personnes qui le consultent ne rejoignent pas votre session en cours et n'héritent pas du worktree d'origine. Le transfert nécessite d'être membre de l'espace de travail ainsi que le respect des règles de partage de machine et de projet décrites sur la page de transfert de session — ce n'est pas une URL publique que n'importe qui peut ouvrir.
+<Callout title="Différence clé">
+Un lien de partage statique, une capture d'écran ou une transcription Markdown est une archive consultable — pas une invitation dans votre agent en direct ni dans votre répertoire de travail. Un passage de relais en direct nécessite d'appartenir à l'espace de travail et respecte les règles de partage de machine et de projet local de votre équipe.
 </Callout>
 
-## Deux usages distincts
+## Comparaison côte à côte
 
-| Usage | Ce que le destinataire peut faire | Même session en direct ? |
+| Méthode | Ce que reçoit le destinataire | Même session en direct et même worktree ? |
 | --- | --- | --- |
-| Capture d'écran | Voir une image de la discussion | Non |
-| Export Markdown / transcription | Coller du texte statique dans une nouvelle discussion | Non — il repart de zéro |
-| Lien de partage de type ChatGPT | Lire un instantané de la conversation | Non |
-| Outils de lien de partage / d'archivage (par exemple [Lore](https://lore.link/share) ou [SpecStory](https://docs.specstory.com/cloud/session-sharing)) | Consulter un fil mis en forme ou un historique enregistré, ou forker ce contexte dans une **nouvelle** exécution d'agent | Non — les lecteurs ne rejoignent pas la session en cours ni le worktree d'origine |
-| **Transfert en direct** | Ouvrir la [session](/fr/docs/session) existante, continuer à discuter, passer en revue les [diffs](/fr/docs/diff-viewer) en direct et poursuivre le travail dans le même [worktree](/fr/docs/worktrees) | **Oui** |
+| **Capture d'écran** | Une image statique des messages sélectionnés | Non |
+| **Copier en Markdown / export de transcription** | Du texte Markdown brut pour la documentation, un ticket ou un collage dans une nouvelle discussion | Non — toute suite repart de zéro |
+| **Lien de partage en lecture seule (`Lien public…` / instantané)** | Une vue rendue en lecture seule de la conversation au moment du partage | Non — les lecteurs ne peuvent ni orienter l'agent ni inspecter le worktree en direct |
+| **Passage de relais en direct (`Partager avec l'équipe…`)** | Un accès direct à la [session](/fr/docs/session) active, aux [diffs](/fr/docs/diff-viewer) en direct, à la branche et au [worktree](/fr/docs/worktrees) | **Oui** |
 
-Lody vous permet toujours de [copier une conversation en Markdown](/fr/docs/copy-md) lorsque vous avez simplement besoin d'une trace écrite. Copier l'URL d'une session sans la partager n'accorde pas non plus d'accès à l'équipe — le lien continue de fonctionner pour le propriétaire.
+Copier l'URL d'une session sans la partager n'accorde **aucun** accès à l'équipe — l'URL reste privée pour le propriétaire tant que la session n'est pas rendue visible à l'équipe.
 
-Cette page n'évalue aucun produit de lien de partage. Lore et SpecStory sont uniquement cités comme exemples de la catégorie d'enregistrement / d'archivage déjà mentionnée sur la page de transfert.
+## Ce qu'un passage de relais en direct apporte à un coéquipier
 
-## Ce qu'est réellement un transfert en direct
+Lorsqu'un membre de l'espace de travail ouvre une session transmise dans Lody, il reprend immédiatement à partir de l'état en direct :
 
-Dans Lody, un coéquipier autorisé à ouvrir la session la poursuit à partir du même contexte :
+- l'historique actif de la conversation déjà détenu par l'agent
+- les [diffs](/fr/docs/diff-viewer) de fichiers par tour et globaux ainsi que les commentaires de ligne
+- exactement le même [worktree](/fr/docs/worktrees) et la même branche Git
+- le [Fournisseur d'IA](/fr/docs/ai-providers) actif et la configuration d'exécution de la session pour envoyer le prompt suivant immédiatement
 
-- la conversation en direct déjà engagée avec l'agent
-- les diffs de fichiers produits par l'agent
-- le worktree et la branche de la session
-- la même [configuration d'agent](/fr/docs/quickstart), afin qu'il puisse envoyer le prompt suivant
+Il rejoint **cette** session au lieu de reconstruire le contexte à partir d'une transcription collée. Si vous souhaitez plutôt ouvrir une branche distincte de la conversation pour vous-même, utilisez [Forker une session](/fr/docs/session#forker-une-session) (qui crée une nouvelle session au lieu d'ajouter un coéquipier à la session courante).
 
-Il ouvre **cette** session — ni un fork, ni une toute nouvelle discussion. Forker copie l'historique dans une **nouvelle** session ; utilisez cette option lorsque vous souhaitez une branche privée de la conversation. Voir [Forker une session](/fr/docs/session#forker-une-session).
+## Quand utiliser chaque option
 
-Le transfert est une action propre aux espaces de travail d'équipe. L'autre personne doit déjà être membre, et la session n'est visible par l'équipe que lorsque la machine (et le projet local, le cas échéant) est partagée. Étapes et cas particuliers : [Partager une session d'agent de code](/fr/docs/session-handoff).
-
-## Quand utiliser quelle option
-
-| Objectif | Option à privilégier |
+| Objectif | Meilleur choix |
 | --- | --- |
-| Quelqu'un a seulement besoin de *lire* ce qui s'est passé | Capture d'écran, transcription, lien de partage ou archive |
-| Vous souhaitez conserver une trace hors de l'espace de travail | Capture d'écran, transcription, lien de partage ou archive |
-| Vous amorcez une *nouvelle* exécution d'agent à partir d'un contexte exporté | Capture d'écran, transcription, lien de partage ou archive |
-| Un coéquipier doit poursuivre la **même** session d'agent de code | **Transfert en direct** |
-| Il a besoin des diffs actuels et du même worktree (pas d'un prompt reconstruit) | **Transfert en direct** |
-| Il est déjà (ou peut devenir) membre de l'[espace de travail](/fr/docs/team) | **Transfert en direct** |
+| Partager un résumé rapide dans Slack, un ticket ou un post-mortem | **Copier en Markdown** ou **Lien public…** |
+| Donner un instantané en lecture seule à quelqu'un hors de votre espace de travail | **Lien public…** ou export Markdown |
+| Transmettre un correctif ou une fonctionnalité en cours pour qu'un collègue la termine | **Passage de relais en direct** (**Partager avec l'équipe…**) |
+| Relire en binôme des diffs en direct, des commentaires de ligne et des aperçus dans le même worktree | **Passage de relais en direct** |
 
-Pour exécuter plusieurs sessions isolées en équipe — modèles variés, worktrees distincts — consultez [Agents de code en parallèle](/fr/docs/parallel-agents). Cela lance de nouvelles tâches ; cela ne transfère pas une session existante.
+Vous cherchez plutôt à mener plusieurs tâches isolées en parallèle qu'à passer le relais sur une conversation ? Consultez le [Workflow recommandé](/fr/docs/workflow).
 
-## Permissions
+## Permissions et visibilité
 
-Le transfert suit les mêmes règles que le guide produit. Cette page n'ajoute pas de modèle d'autorisations par lien de partage public.
+Le passage de relais en direct suit les règles d'accès existantes de votre espace de travail — il ne transforme jamais une session d'espace de travail en lien public modifiable :
 
-| Contrôle | Effet |
+| Contrôle | Comportement |
 | --- | --- |
-| Appartenance à l'espace de travail | Requise avant que quiconque puisse ouvrir des sessions d'équipe |
-| Rôle de membre | Les propriétaires et administrateurs gèrent qui peut inviter, modifier ou supprimer des personnes — voir [Modifier les permissions des membres](/fr/docs/team#modifier-les-permissions-des-membres) |
-| Partage de machine | Les sessions sur une machine non partagée n'apparaissent pas dans la barre latérale des autres membres. Seul le propriétaire de l'appareil peut partager. |
-| Partage de projet local | Pour un projet local, les coéquipiers ont besoin de l'autorisation sur le projet en plus de celle sur la machine |
-| URL de session | Toujours accessible pour le propriétaire ; pour les coéquipiers uniquement une fois la session visible par l'équipe. Copier l'URL n'équivaut pas à **Partager avec l'équipe…** |
+| **Appartenance à l'espace de travail** | Les destinataires doivent appartenir à l'espace de travail avant de pouvoir ouvrir une session d'équipe. |
+| **Rôles des membres** | Les propriétaires et administrateurs gèrent les invitations et les rôles — consultez [Rôles et permissions](/fr/docs/team#rôles-et-permissions). |
+| **Partage de machine** | Les appareils restent privés tant que leur propriétaire ne les partage pas explicitement. Les machines non partagées n'apparaissent jamais dans la barre latérale des coéquipiers. |
+| **Partage de projet local** | Les sessions liées à un dossier local nécessitent le partage à la fois de la machine et du projet local. |
+| **URL de session** | Fonctionne toujours pour le propriétaire ; ne fonctionne pour les coéquipiers qu'une fois la session partagée avec l'équipe. |
 
-Rejoindre un espace de travail **n'expose pas** votre ordinateur portable. Les machines restent privées tant que vous ne les partagez pas. Le partage d'une session peut partager sa machine et/ou son projet local avec tous les membres de l'espace de travail ; d'autres conversations présentes sur cet appareil peuvent également devenir visibles. Voir [Visibilité des machines en équipe](/fr/docs/team#visibilité-des-machines-déquipe).
+Le partage d'une session peut rendre visibles aux membres de l'espace de travail la machine sous-jacente (et le projet local, le cas échéant). Vérifiez la portée avant de confirmer — consultez [Visibilité des machines d'équipe](/fr/docs/team#visibilité-des-machines-déquipe).
 
 ## Questions fréquentes
 
-### Un lien de partage revient-il à transférer une session d'agent de code ?
+### Un coéquipier peut-il poursuivre ma session d'agent de code à partir d'un lien de partage en lecture seule ou d'un export Markdown ?
 
-Non. Un lien de partage, une capture d'écran, une transcription ou une archive est un **enregistrement consultable**. Quelqu'un peut le lire, et certains flux permettent de lancer une *nouvelle* exécution d'agent à partir de ce contexte. Il ne rejoint pas la session en direct d'origine et n'obtient pas le worktree d'origine. Un transfert en direct ouvre la session existante de l'espace de travail afin qu'un coéquipier la poursuive.
+Non. Un lien de partage en lecture seule (**Lien public…**), une capture d'écran ou un export **Copier en Markdown** ne contient qu'un instantané statique du texte. Pour permettre à un coéquipier de poursuivre la discussion avec l'agent dans le même worktree, invitez-le dans l'espace de travail et utilisez **Partager avec l'équipe…** comme indiqué dans [Partager une session d'agent de code](/fr/docs/session-handoff).
 
-### Un coéquipier peut-il poursuivre ma session Claude Code depuis un lien de partage ?
+### Pourquoi mon coéquipier ne parvient-il pas à ouvrir l'URL de session que je lui ai envoyée ?
 
-Pas depuis une transcription, un instantané de type ChatGPT ou une visionneuse d'archive. Si la session s'exécute dans un espace de travail Lody, invitez-le, partagez la session (ainsi que la machine ou le projet local dont elle dépend), puis demandez-lui d'ouvrir **cette** session. Détails : [Partager une session d'agent de code](/fr/docs/session-handoff).
+Copier l'URL d'une session ne partage pas la session. Vérifiez que le destinataire est membre de l'espace de travail, que la session (ainsi que sa machine et son projet local, le cas échéant) a été partagée via **Partager avec l'équipe…**, et qu'il a basculé le filtre de sa barre latérale sur **Toutes les tâches** au lieu de **Mes tâches**.
 
-### Quelle est la différence entre partager une transcription et collaborer en direct ?
+### Quand dois-je forker une session au lieu de passer le relais ?
 
-Partager une transcription consiste à envoyer un enregistrement. Collaborer en direct signifie qu'un coéquipier se trouve dans la même session : même discussion, mêmes diffs, même worktree. Exporter en Markdown ou copier une URL n'accorde pas cet accès.
+Utilisez [Forker une session](/fr/docs/session#forker-une-session) lorsque vous souhaitez créer une branche distincte d'une conversation dans un *nouveau* fil indépendant (par exemple pour tester une autre approche sans modifier la session d'origine). Utilisez un **passage de relais en direct** lorsqu'un coéquipier doit poursuivre la *même* session, avec les mêmes diffs et le même worktree.
 
-### Et si je veux seulement envoyer une transcription ?
+### Et si je souhaite simplement envoyer une transcription lisible sans accorder d'accès ?
 
-Copiez un message ou choisissez **Copier en Markdown** dans le menu de la session. Cela n'accorde pas d'accès en direct. Voir [Copier les conversations](/fr/docs/copy-md).
+Ouvrez le menu `⋯` de la session (ou recherchez `copy` / `share` dans le [Hub de commandes slash](/fr/docs/slash-commands)) et choisissez **Copier en Markdown** ou **Lien public…**. Aucune de ces options n'accorde d'accès en direct à votre session, votre machine ou votre worktree.
 
-### Pourquoi mon coéquipier ne peut-il pas ouvrir l'URL de session que je lui ai envoyée ?
+## Pour continuer
 
-Copier l'URL d'une session ne partage pas la session. Il doit être membre de l'espace de travail, la machine (et le projet local, le cas échéant) doit être partagée, et il doit consulter **Toutes les tâches** plutôt que **Mes tâches**. Les machines non partagées ne synchronisent jamais leurs conversations dans la barre latérale des autres membres.
+<Cards>
+  <Card href="/fr/docs/session-handoff" title="Partager une session d'agent de code">
+    Suivez le guide étape par étape pour passer le relais sur une session en direct dans un espace d'équipe.
+  </Card>
+  <Card href="/fr/docs/team" title="Fonctionnalités d'équipe">
+    Comprenez l'appartenance à l'espace de travail, les rôles et les contrôles de visibilité des machines.
+  </Card>
+  <Card href="/fr/docs/session" title="Sessions">
+    Découvrez les onglets de session, le fork, les Side Chats et l'archivage.
+  </Card>
+</Cards>

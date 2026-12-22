@@ -218,6 +218,37 @@ export async function activateUserTurn(
   await runtime.writer.upsertDocMeta(roomId, { latestUserMsgId: turnId } as Partial<SessionMeta>);
 }
 
+const E2EE_SEALING_HELD_RE =
+  /^(?:e2ee_)?(?:sealing[-_]held|key[-_]pending|keys?[-_]unavailable|key[-_]update[-_]required)(?::|$)/;
+const E2EE_NOT_READY_RE =
+  /^(?:e2ee_)?(?:identity[-_]pending|waiting[-_]for[-_]key|runtime[-_]unavailable|approval[-_]required|epoch[-_]mismatch|stale[-_]epoch)(?::|$)/;
+const E2EE_REVOKED_RE = /^(?:e2ee_)?(?:revoked|unauthorized|device[-_]revoked|member[-_]removed)$/;
+const E2EE_UPGRADE_REQUIRED_RE = /^(?:e2ee_)?upgrade[-_]required$/;
+
+/** Maps E2EE key/permission/lifecycle send failures to actionable localized message keys. */
+export function e2eeSendErrorKey(error: unknown): string | undefined {
+  if (isKnownMachineWithdrawal(error)) return 'e2ee.machineSharing.issue.notShared';
+  const code =
+    requestFailureCode(error) ??
+    (error instanceof Error
+      ? /(?:^|:\s*)((?:e2ee_)?(?:sealing[-_]held|key[-_]pending|keys?[-_]unavailable|key[-_]update[-_]required)(?::[^\s]*)?)\s*$/i.exec(
+          error.message
+        )?.[1]
+      : typeof error === 'string'
+        ? error.trim()
+        : undefined);
+  if (
+    code === 'e2ee_rpc_prepare_timeout' ||
+    (error instanceof Error && error.name === 'AbortError')
+  )
+    return 'sessions.sendError.e2eeTimeout';
+  if (E2EE_SEALING_HELD_RE.test(code ?? '')) return 'sessions.sendError.e2eeSealingHeld';
+  if (E2EE_NOT_READY_RE.test(code ?? '')) return 'sessions.sendError.e2eeNotReady';
+  if (E2EE_REVOKED_RE.test(code ?? '')) return 'sessions.sendError.e2eeRevoked';
+  if (E2EE_UPGRADE_REQUIRED_RE.test(code ?? '')) return 'sessions.sendError.e2eeUpgradeRequired';
+  return undefined;
+}
+
 /**
  * The local accept boundary: creation metadata, then the turn (or queue row),
  * then activation, as local commits on the live document. Repo persistence and
@@ -230,40 +261,55 @@ export async function writeUserTurn(
 ): Promise<void> {
   // Encrypted machines start only content whose signed intent was written with it in
   // the same commit (owner decision 2026-11-10), so the intent is signed first.
-  const e2eeIntent =
-    runtime.contentMode === 'e2ee'
-      ? await prepareSignedIntent(runtime, send.sessionId, {
-          ...send.entry,
-          machineId: send.creation?.machineId as MachineId | undefined,
-          signal,
-        })
-      : undefined;
-  await prepareUserTurnWrite(runtime, send, signal);
-  await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
-  throwIfSendAborted(signal);
-  if (send.queue && send.queueReplace) {
-    await replaceEditedQueueRow(runtime, send.sessionId, send.queueReplace.cid, {
-      ...send.queue,
-      ...(e2eeIntent ? { e2eeIntent } : {}),
-    });
-  } else if (send.queue) {
-    try {
-      await runtime.writer.enqueueSessionMessage(
+  try {
+    const e2eeIntent =
+      runtime.contentMode === 'e2ee'
+        ? await prepareSignedIntent(runtime, send.sessionId, {
+            ...send.entry,
+            machineId: send.creation?.machineId as MachineId | undefined,
+            signal,
+          })
+        : undefined;
+    await prepareUserTurnWrite(runtime, send, signal);
+    await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
+    throwIfSendAborted(signal);
+    if (send.queue && send.queueReplace) {
+      await replaceEditedQueueRow(runtime, send.sessionId, send.queueReplace.cid, {
+        ...send.queue,
+        ...(e2eeIntent ? { e2eeIntent } : {}),
+      });
+    } else if (send.queue) {
+      try {
+        await runtime.writer.enqueueSessionMessage(
+          send.sessionId,
+          e2eeIntent ? { ...send.queue, e2eeIntent } : send.queue
+        );
+      } catch (error) {
+        // A committed signed row can run, so a failed signal still means the send happened.
+        if (!e2eeIntent || !(error instanceof QueueSignalError)) throw error;
+        log(
+          'queue signal failed after %s/%s was written: %o',
+          send.sessionId,
+          send.entry.id,
+          error
+        );
+      }
+    } else
+      await runtime.writer.appendSessionTurn(
         send.sessionId,
-        e2eeIntent ? { ...send.queue, e2eeIntent } : send.queue
+        e2eeIntent ? { ...send.entry, e2eeIntent } : send.entry
       );
-    } catch (error) {
-      // A committed signed row can run, so a failed signal still means the send happened.
-      if (!e2eeIntent || !(error instanceof QueueSignalError)) throw error;
-      log('queue signal failed after %s/%s was written: %o', send.sessionId, send.entry.id, error);
+    if (send.delivery.kind === 'dispatch')
+      await activateUserTurn(runtime, send.sessionId, send.entry.id);
+  } catch (error) {
+    if (runtime.contentMode === 'e2ee' && !(error instanceof SessionInputNotSentError)) {
+      const key = e2eeSendErrorKey(error);
+      if (key === 'sessions.sendError.e2eeSealingHeld') {
+        throw new SessionInputNotSentError(i18next.t(key));
+      }
     }
-  } else
-    await runtime.writer.appendSessionTurn(
-      send.sessionId,
-      e2eeIntent ? { ...send.entry, e2eeIntent } : send.entry
-    );
-  if (send.delivery.kind === 'dispatch')
-    await activateUserTurn(runtime, send.sessionId, send.entry.id);
+    throw error;
+  }
 }
 
 /** The edited row may have been sent or deleted while its attachments prepared. */
@@ -350,24 +396,7 @@ export async function prepareSignedIntent(
     if (!prepared.original.e2eeIntent) throw new Error('e2ee_intent_missing');
     return prepared.original.e2eeIntent;
   } catch (error) {
-    if (isKnownMachineWithdrawal(error)) throw notSent('e2ee.machineSharing.issue.notShared');
-    const code = requestFailureCode(error);
-    if (
-      code === 'e2ee_rpc_prepare_timeout' ||
-      (error instanceof Error && error.name === 'AbortError')
-    )
-      throw notSent('sessions.sendError.e2eeTimeout');
-    if (
-      /^(?:e2ee_)?(?:identity_pending|key_pending|key_unavailable|key-update-required|waiting_for_key|runtime_unavailable|approval-required|epoch-mismatch|epoch_mismatch|stale-epoch|stale_epoch)$/.test(
-        code ?? ''
-      )
-    )
-      throw notSent('sessions.sendError.e2eeNotReady');
-    if (/^(?:e2ee_)?(?:revoked|unauthorized|device_revoked|member_removed)$/.test(code ?? ''))
-      throw notSent('sessions.sendError.e2eeRevoked');
-    if (/^(?:e2ee_)?upgrade[-_]required$/.test(code ?? ''))
-      throw notSent('sessions.sendError.e2eeUpgradeRequired');
-    throw notSent('sessions.sendError');
+    throw notSent(e2eeSendErrorKey(error) ?? 'sessions.sendError');
   }
 }
 
@@ -781,7 +810,7 @@ export async function cancelSessionTurn(
   runtime: SessionSendRuntime,
   sessionId: SessionId,
   turnId: string,
-  options: { mode: 'stop' | 'interrupt'; machineId?: MachineId | null }
+  options: { mode: 'stop' | 'interrupt'; machineId?: MachineId | null; confirm?: boolean }
 ): Promise<void> {
   const roomId = getSessionRoomId(sessionId);
   const existing = await runtime.repo.getDocMeta(roomId);
@@ -802,12 +831,13 @@ export async function cancelSessionTurn(
     cancelId && (!isInterrupt || machineSupportsSessionCancelPolicy(machine?.meta))
   );
 
+  let acknowledgement: Promise<boolean> | undefined;
   if (resolvedMachineId && runtime.requestSessionCancel) {
-    void runtime
+    acknowledgement = runtime
       .requestSessionCancel(resolvedMachineId, sessionId, turnId, {
         timeoutMs: 2_000,
         ...(cancelId ? { cancelId } : {}),
-        ...(isInterrupt && supportsInbox ? { pauseInbox: false } : {}),
+        ...(isInterrupt && (supportsInbox || options.confirm) ? { pauseInbox: false } : {}),
       })
       .then((response) => {
         if (response && !response.success) {
@@ -819,9 +849,11 @@ export async function cancelSessionTurn(
             response.error
           );
         }
+        return response?.success === true;
       })
       .catch((error) => {
         log('session %s rpc threw for %s/%s: %o', options.mode, sessionId, turnId, error);
+        return false;
       });
   }
 
@@ -845,6 +877,11 @@ export async function cancelSessionTurn(
       lastCanceledTurn:
         persistControlRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
     } as Partial<SessionMeta>);
+  }
+  if (isInterrupt && options.confirm && !(await acknowledgement)) {
+    const fallback =
+      'Interrupt unconfirmed. Check the machine and retry if the message is still queued.';
+    throw new Error(i18next.t('sessions.messageQueue.interruptUnconfirmed', fallback) || fallback);
   }
 }
 

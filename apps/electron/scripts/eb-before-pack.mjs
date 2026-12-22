@@ -11,6 +11,10 @@ import {
   sqlitePrebuildFileName
 } from './cli-native-deps.mjs'
 import { withDesktopResourceProtocols } from './desktop-protocols.mjs'
+import {
+  resolveBuilderReleaseChannel,
+  stageAppServerBinaryForTarget
+} from './app-server-packaging.mjs'
 import { stageRustCliBinaryForTarget } from './rust-cli-packaging.mjs'
 import { validateIcns } from './validate-mac-icon.mjs'
 
@@ -72,5 +76,22 @@ export default async function beforePack(context) {
   const rustStage = stageRustCliBinaryForTarget({ platform, arch: archName })
   if (rustStage.staged) {
     console.log(`[rust-cli] staged ${rustStage.binaryName} (${platform}-${archName})`)
+    if (rustStage.stripError) {
+      console.log(
+        `::warning::strip failed, packaging an unstripped lody for ${platform}-${archName}: ${rustStage.stripError}`
+      )
+    }
+  }
+  const appServerStage = stageAppServerBinaryForTarget({
+    platform,
+    arch: archName,
+    channel: resolveBuilderReleaseChannel(context.packager.config)
+  })
+  if (appServerStage.staged) {
+    console.log(`[app-server] staged ${appServerStage.binaryName} (${platform}-${archName})`)
+  } else if (appServerStage.missing) {
+    console.log(
+      `::warning::lody-app-server was not built for ${platform}-${archName}; packaging without it`
+    )
   }
 }

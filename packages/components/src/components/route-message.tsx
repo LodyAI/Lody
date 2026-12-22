@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
@@ -54,6 +54,10 @@ const styles = stylex.create({
     gap: themeSpace[2],
     paddingTop: themeSpace[2],
   },
+  bodySlot: {
+    marginTop: themeSpace[3],
+    textAlign: 'start',
+  },
 });
 
 /**
@@ -72,6 +76,7 @@ export function RouteMessage({
   actionLabel,
   secondaryAction,
   testId,
+  children,
 }: {
   testId?: string;
   gate: string | null;
@@ -82,6 +87,7 @@ export function RouteMessage({
   actionLabel?: string;
   /** A terminal message's second exit, e.g. signing out of an account at its limit. */
   secondaryAction?: { label: string; onClick: () => void };
+  children?: ReactNode;
 }) {
   const { t } = useTranslation();
   const observationRef = useRef(useWorkspaceDataScopeState());
@@ -100,6 +106,7 @@ export function RouteMessage({
         {description ? (
           <div {...stylex.props(styles.statement, styles.description)}>{description}</div>
         ) : null}
+        {children ? <div {...stylex.props(styles.bodySlot)}>{children}</div> : null}
         {gate === null ? (
           onRetry || secondaryAction ? (
             <div {...stylex.props(styles.actions)}>

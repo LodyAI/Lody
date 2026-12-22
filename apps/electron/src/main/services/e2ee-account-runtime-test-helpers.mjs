@@ -209,12 +209,14 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                 detachNativeAccountsExcept() {},
                 detachNativeWorkspace() {},
                 emitNativeAccessLost() {},
+                emitNativeSealingHeld() {},
                 emitNativeSenderWorkspaceClosed() {},
                 isNativeWorkspaceWiping: () => false,
                 onNativeSenderWorkspaceClosed: () => () => {},
                 refreshNativeWorkspace() {},
                 setNativeWorkspaceHalted() {},
                 setNativeCatchUp() {},
+                setNativeSealingHeldListener() {},
                 ...dependencies[id]
               }
             : id === '@lody/shared/e2ee-ipc-error'
@@ -292,7 +294,9 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                                                     )
                                                   : id === '../../services/e2ee-open-key-round.mjs'
                                                     ? { makeDesktopOpenKeyRound }
-                                                    : requireFromSource(id)
+                                                    : id === '../../app-language'
+                                                      ? { translateAppText: (key) => key }
+                                                      : requireFromSource(id)
   })
   return exports
 }
@@ -342,7 +346,8 @@ async function account(options = {}) {
       },
       '../ipc/ipc-service-deps': {
         getIpcServiceDeps: () => ({
-          authService: auth
+          authService: auth,
+          ...(options.appServerRuntime ? { appServerRuntime: options.appServerRuntime } : {})
         })
       },
       ...(options.nativeWorkspaces
@@ -1601,7 +1606,7 @@ async function twoDeviceMemberJoin(
   const memberCloudFor = (accountId, mailboxPort) => ({
     accountId,
     client: {
-      memberSubmit: ({ token, keyPackageHex }) =>
+      memberSubmit: ({ token, keyPackageHex, requestMac }) =>
         relayed('member', 'memberSubmit', () => {
           const proof = memberJoining.decodeMemberKeyPackage(keyPackageHex)
           const requestId = hexOf(proof.request.requestId.toBytes())
@@ -1615,7 +1620,8 @@ async function twoDeviceMemberJoin(
             source: 'email',
             state: 'pending',
             expiresAt: 9_000_000_000_000,
-            offer: offers.get(token)
+            offer: offers.get(token),
+            ...(requestMac === undefined ? {} : { requestMac })
           }
           requests.set(requestId, request)
           return { ...request }

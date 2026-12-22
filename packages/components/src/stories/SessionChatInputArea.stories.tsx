@@ -519,6 +519,7 @@ function QueueEditShell({ startEditing }: { startEditing: boolean }) {
                 editing
                   ? {
                       position,
+                      cid: editing.cid,
                       keptBlocks: editing.kept,
                       onRemoveKeptBlock: (index) =>
                         setEditing((current) =>
@@ -529,6 +530,14 @@ function QueueEditShell({ startEditing }: { startEditing: boolean }) {
                     }
                   : null
               }
+              onQueueEditDelete={async () => {
+                if (!editing) return;
+                setItems((rows) => rows.filter((row) => row.$cid !== editing.cid));
+                setModelId(editing.restore.modelId);
+                setModeId(editing.restore.modeId);
+                setEditing(null);
+                composerRef.current?.finishQueueEdit('restore');
+              }}
               onQueueEditCancel={() => {
                 if (editing) {
                   setModelId(editing.restore.modelId);

@@ -641,11 +641,10 @@ impl AutomationStorePort for ParityAutomationStore {
         _: &AutomationWorkspaceScope,
         resource: &str,
     ) -> PortResult<HashSet<SessionId>> {
+        // Lock `waits` before `receipts` to match `finish_wait_*` and `cancel_*`.
+        let waits = self.waits.lock().unwrap();
         let receipts = self.receipts.lock().unwrap();
-        Ok(self
-            .waits
-            .lock()
-            .unwrap()
+        Ok(waits
             .values()
             .filter(|w| {
                 let active_wait = matches!(
@@ -2105,6 +2104,7 @@ async fn github_poller_invalidate_reads_wakes_ci_wait_and_verifies_evidence() {
     let target = PrPollTargetSpec {
         workspace_id: ws.clone(),
         session_id: sid.clone(),
+        checkpoint_session_ids: vec![sid.clone()],
         pr_url: pr_url.clone(),
         scope_key: "gh_scope".to_string(),
         interval_ms: 15_000,
@@ -2723,6 +2723,7 @@ async fn github_poller_offline_fixtures_preserve_unchanged_revision_track_rerun_
     let target_up = PrPollTargetSpec {
         workspace_id: ws.clone(),
         session_id: sid_upstream.clone(),
+        checkpoint_session_ids: vec![sid_upstream.clone()],
         pr_url: pr_url_upstream.clone(),
         scope_key: format!("{}:{}", ws.0, uid.0),
         interval_ms: 15_000,
@@ -2870,6 +2871,7 @@ async fn github_poller_offline_fixtures_preserve_unchanged_revision_track_rerun_
     let target_fork = PrPollTargetSpec {
         workspace_id: ws.clone(),
         session_id: sid_fork.clone(),
+        checkpoint_session_ids: vec![sid_fork.clone()],
         pr_url: pr_url_fork.clone(),
         scope_key: format!("{}:{}", ws.0, uid.0),
         interval_ms: 15_000,

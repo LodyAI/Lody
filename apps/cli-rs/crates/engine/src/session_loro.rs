@@ -263,7 +263,7 @@ fn non_empty_trimmed_str(value: Option<&Value>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn parse_meta_session_info(
+pub(crate) fn parse_meta_session_info(
     session_id: &str,
     fields: &serde_json::Map<String, Value>,
 ) -> LoroMetaSessionInfo {
@@ -413,48 +413,7 @@ pub(crate) fn list_session_meta_fields(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
 ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
-    let meta_room = RoomKey::meta();
-    hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
-    let existence_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["e"])?;
-    let mut active_rooms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for (key, val) in existence_rows {
-        if key.len() == 2 && key[1].starts_with("session-") && val.as_bool() == Some(true) {
-            active_rooms.insert(key[1].clone());
-        }
-    }
-    if active_rooms.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let meta_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m"])?;
-    let mut grouped: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
-    for room_id in &active_rooms {
-        grouped.insert(room_id.clone(), serde_json::Map::new());
-    }
-    for (key, val) in meta_rows {
-        if key.len() < 2 || !active_rooms.contains(&key[1]) {
-            continue;
-        }
-        let fields = grouped.entry(key[1].clone()).or_default();
-        if key.len() == 2
-            && let Some(obj) = val.as_object()
-        {
-            for (k, v) in obj {
-                fields.insert(k.clone(), v.clone());
-            }
-        } else if key.len() >= 3 {
-            fields.insert(key[2].clone(), val);
-        }
-    }
-
-    Ok(grouped
-        .into_iter()
-        .filter_map(|(room_id, fields)| {
-            room_id
-                .strip_prefix("session-")
-                .map(|sid| (sid.to_string(), fields))
-        })
-        .collect())
+    meta_scan::list_active_session_meta_fields_paged(hub, workspace_id)
 }
 
 pub(crate) fn write_session_meta_entry(
@@ -485,21 +444,11 @@ pub(crate) fn read_session_meta_entry(
     Ok(Some(parse_meta_session_info(session_id, &fields)))
 }
 
-pub(crate) fn list_machine_sessions_needing_dispatch(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    machine_id: &str,
-) -> PortResult<Vec<LoroMetaSessionInfo>> {
-    let mut out = Vec::new();
-    for (session_id, fields) in list_session_meta_fields(hub, workspace_id)? {
-        let info = parse_meta_session_info(&session_id, &fields);
-        if info.machine_id != machine_id {
-            continue;
-        }
-        out.push(info);
-    }
-    Ok(out)
-}
+pub(crate) use meta_scan::{
+    list_diff_children, list_machine_pr_poll_sessions, list_machine_sessions_needing_dispatch,
+    list_session_meta_snapshots_paged, meta_fields_to_snapshot, resolve_session_pull_request_links,
+    scan_machine_session_lifecycle,
+};
 
 pub(crate) fn read_local_project_root(
     hub: &LoroEngineHub,
@@ -593,6 +542,9 @@ use roost::{
 
 mod admission;
 mod late_repair;
+mod meta_scan;
+pub(crate) use meta_scan::LifecycleScans;
+pub(crate) use meta_scan::visit_active_sessions_once;
 mod prepared_history;
 mod queue;
 mod system_notice;
@@ -605,7 +557,7 @@ use system_notice::{
     build_system_notice_json, loro_system_notice_duplicate_or_insert_pos,
     roost_system_notice_exists, write_loro_system_notice_map,
 };
-pub(crate) use write::{has_ready_mq_entry, read_mq_entries};
+pub(crate) use write::{has_ready_mq_entry, interrupt_queued_turn, read_mq_entries};
 
 enum DrainList {
     History,
@@ -685,18 +637,73 @@ fn needs_full_read(
     }
 }
 
+pub(crate) fn read_session_doc_mq_rows(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Option<Vec<Value>>> {
+    if !hub.has_namespace_loaded_or_on_disk(workspace_id) {
+        return Ok(None);
+    }
+    let room = RoomKey::doc(format!("session-{session_id}"));
+    let mq_path = WirePath(JsonPath::from(vec![PathSeg::Key("mq".to_string())]));
+    match hub.engine().execute(ClientRequest::DocReadListFields {
+        namespace: workspace_id.0.clone(),
+        room: room.clone(),
+        list: mq_path.clone(),
+        start: 0,
+        end: Some(0),
+        fields: Vec::new(),
+        max_bytes: None,
+    }) {
+        Err(RepoError::RoomNotFound(_)) => return Ok(None),
+        Err(RepoError::InvalidQuery(_)) => return Ok(Some(Vec::new())),
+        Err(err) => return Err(map_v2_err(err)),
+        Ok(RpcResult::DocListFields { len: 0, .. }) => return Ok(Some(Vec::new())),
+        Ok(RpcResult::DocListFields { .. }) => {}
+        Ok(_) => return Ok(Some(Vec::new())),
+    }
+    match hub.engine().execute(ClientRequest::DocRead {
+        namespace: workspace_id.0.clone(),
+        room,
+        path: mq_path,
+    }) {
+        Ok(RpcResult::DocSnapshot { value, .. }) => {
+            let val = wire_to_value(&value)?;
+            Ok(Some(match val {
+                Value::Array(rows) => rows,
+                _ => Vec::new(),
+            }))
+        }
+        Ok(_) => Ok(Some(Vec::new())),
+        Err(RepoError::RoomNotFound(_)) => Ok(None),
+        Err(RepoError::InvalidPatch(_)) => Ok(Some(Vec::new())),
+        Err(err) => Err(map_v2_err(err)),
+    }
+}
+
 pub(crate) fn read_loro_session_control(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> PortResult<LoroSessionControlSnapshot> {
-    let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
-    // The permission reader looks up the current assistant turn separately.
-    // Control changes must not collect replies from the entire transcript.
-    let cancel = doc
-        .get_by_str_path("cancelRequest")
-        .map(|value| loro_to_json(&value.get_deep_value()))
-        .unwrap_or_default();
+    let Some(raw_rows) = read_session_doc_mq_rows(hub, workspace_id, session_id)? else {
+        return Ok(LoroSessionControlSnapshot::default());
+    };
+    let room = RoomKey::doc(format!("session-{session_id}"));
+    let cancel = match hub.engine().execute(ClientRequest::DocRead {
+        namespace: workspace_id.0.clone(),
+        room,
+        path: WirePath(JsonPath::from(vec![PathSeg::Key(
+            "cancelRequest".to_string(),
+        )])),
+    }) {
+        Ok(RpcResult::DocSnapshot { value, .. }) => wire_to_value(&value)?,
+        Ok(_) => Value::Null,
+        Err(RepoError::RoomNotFound(_)) => return Ok(LoroSessionControlSnapshot::default()),
+        Err(RepoError::InvalidPatch(_)) => Value::Null,
+        Err(err) => return Err(map_v2_err(err)),
+    };
     let cancel_request_id = cancel
         .get("id")
         .and_then(Value::as_str)
@@ -706,15 +713,7 @@ pub(crate) fn read_loro_session_control(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let cancel_pause_inbox = cancel.get("pauseInbox").and_then(Value::as_bool);
-    let queue = match doc.get_by_str_path("mq") {
-        Some(ValueOrContainer::Container(loro::Container::MovableList(mq))) => {
-            match loro_to_json(&mq.get_deep_value()) {
-                Value::Array(rows) => rows.into_iter().filter(Value::is_object).collect(),
-                _ => Vec::new(),
-            }
-        }
-        _ => Vec::new(),
-    };
+    let queue: Vec<Value> = raw_rows.into_iter().filter(Value::is_object).collect();
     let queued_count = queue
         .iter()
         .filter(|item| {

@@ -10,6 +10,7 @@ import { PluginCatalogSubscriber } from './catalog-subscriber';
 import { setBuiltinClientPluginEnabled } from './builtins/catalog';
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from 'react';
 import { ClientPluginHost, type ClientInstallation } from './client-host';
+import { PluginFileIcons } from './shell-surfaces';
 import { pluginSafeMode } from './safe-mode';
 interface InternalExtensionTarget {
   workspaceId: string;
@@ -64,6 +65,7 @@ export class WorkspaceClientPlugins {
   private revision = 0;
   private listeners = new Set<() => void>();
   private online = new Set<string>();
+  private localOnly = new Set<string>();
   constructor(
     readonly workspaceId: string,
     readonly storageNamespace: string
@@ -111,6 +113,9 @@ export class WorkspaceClientPlugins {
   }
   setOnlineMachines(ids: readonly string[]) {
     this.online = new Set(ids);
+  }
+  setLocalOnlyMachines(ids: readonly string[]) {
+    this.localOnly = new Set(ids);
   }
   machineOnline(id: string) {
     return this.online.has(id);
@@ -161,8 +166,13 @@ export class WorkspaceClientPlugins {
         (allowDisabled || entry.enabled)
     );
     const entry = candidates.find((candidate) => candidate.machinePort) ?? candidates[0];
-    if (!entry)
+    if (!entry) {
+      if (this.localOnly.has(machine))
+        throw Object.assign(Error('Configure this extension on the selected machine'), {
+          code: 'local_only',
+        });
       throw Object.assign(Error('Extension unavailable on machine'), { code: 'not_found' });
+    }
     return entry;
   }
   async update(entries: readonly ClientCatalogInstallation[]) {
@@ -288,7 +298,7 @@ export function ClientPluginHostProvider({
             <PluginCatalogSubscriber />
           </>
         )}
-        {children}
+        <PluginFileIcons workspaceId={owner?.workspaceId}>{children}</PluginFileIcons>
       </PluginSecretEditorProvider>
     </Context.Provider>
   );

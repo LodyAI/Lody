@@ -2,6 +2,9 @@ import { describe, expect, it } from '@effect/vitest';
 import { Cause, Deferred, Effect, Exit, Fiber, Option, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
 
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
@@ -22,7 +25,7 @@ import {
   windowsTree,
   type NodeProcessApi,
 } from '../src/node/process';
-import { resolveWindowsCommand } from '../src/node/process';
+import { resolveCommandFromPath, resolveWindowsCommand } from '../src/node/process';
 import { FakeProcessTable } from '../src/node/process-testing';
 
 const spawnProcess = (spec: SpawnSpec) => acquireProcess(spec, { graceMs: 0, killWaitMs: 0 });
@@ -226,6 +229,47 @@ describe('resolveWindowsCommand', () => {
     expect(resolveWindowsCommand('claude', { cwd: 'C:\\repo', env }, isFile)).toBe(
       'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.CMD'
     );
+  });
+});
+
+describe('resolveCommandFromPath', () => {
+  it('resolves bare commands across absolute PATH entries, skips non-executables, and rejects paths with separators', async () => {
+    expect(
+      resolveCommandFromPath('./bin/nmem', { platform: 'linux', env: { PATH: '/usr/bin' } })
+    ).toBeNull();
+    expect(
+      resolveCommandFromPath('nmem\0', { platform: 'linux', env: { PATH: '/usr/bin' } })
+    ).toBeNull();
+    expect(
+      resolveCommandFromPath('nmem', {
+        platform: 'win32',
+        env: { Path: 'relative;C:\\Tools', PATHEXT: '.EXE;.CMD' },
+        isExecutable: (candidate) => candidate === 'C:\\Tools\\nmem.EXE',
+      })
+    ).toBe('C:\\Tools\\nmem.EXE');
+
+    if (process.platform === 'win32') return;
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lody-resolve-cmd-'));
+    try {
+      const nonExecDir = path.join(root, 'non-exec');
+      const execDir = path.join(root, 'exec');
+      await mkdir(nonExecDir, { recursive: true });
+      await mkdir(execDir, { recursive: true });
+      await writeFile(path.join(nonExecDir, 'nmem'), '#!/bin/sh\n', 'utf8');
+      await chmod(path.join(nonExecDir, 'nmem'), 0o644);
+      const realBin = path.join(execDir, 'nmem');
+      await writeFile(realBin, '#!/bin/sh\n', 'utf8');
+      await chmod(realBin, 0o755);
+
+      expect(
+        resolveCommandFromPath('nmem', {
+          platform: 'linux',
+          env: { PATH: `relative:${nonExecDir}:${execDir}` },
+        })
+      ).toBe(realBin);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 

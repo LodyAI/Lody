@@ -1359,6 +1359,7 @@ pub trait ApplicationService: Send + Sync {
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse>;
     fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse>;
     fn set_mcp_http_endpoint(&self, _endpoint: McpHttpEndpointConfig) {}
+    fn clear_mcp_http_endpoint(&self, _expected_url: &str) {}
     fn register_terminal_sink(&self, _sink_id: u64, _sink: Arc<dyn TerminalEventSink>) {}
     fn unregister_terminal_sink(&self, _sink_id: u64) {}
     fn drain_for_shutdown(&self) {}

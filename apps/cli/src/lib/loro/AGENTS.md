@@ -54,6 +54,9 @@ wrappers. Use it for observation in an isolated command manager, never to change
 a cached execution wrapper's policy. Read-only release must preserve status;
 see [observe scopes](../../commands/session-observe-runtime.ts).
 
+Lease legacy Meta peers through `cliMetaPeers` before transport attachment. Only
+confirmed Repo destruction may return a peer. Never copy the [pool](../../../../../.agents/docs/meta-peer-lease.md) with a workspace.
+
 ## Streams cursors are replica-bound
 
 Each identity shares SQLite. Meta/Flock use `createRepoStreamsPersistence`.
@@ -96,8 +99,8 @@ is retired even at registration. Online checks use `getMachinePresenceView`: a f
 heartbeat is online without a joined room, and absence is offline only when `synced`,
 otherwise unknown.
 
-`session-active-presence.ts` owns Turn leases, native agent activity, bounded late-stream activity, Clock heartbeats and
-latched stall signals. Only lease release retires a Turn; native or bounded late-stream activity can remain after it. Its Legacy entry owns execution/analytics. Intent:
+`session-active-presence.ts` owns Turn leases, scoped out-of-turn permission waits (`holdPermissionWait`, shadowed by leases), native/late-stream activity, Clock heartbeats and
+latched stall signals. Only lease release retires a Turn; out-of-turn activity can remain after it. Its Legacy entry owns execution/analytics. Intent:
 `specs/session-initialization-deadline.md`.
 
 `workspace-presence.ts` owns Scopes; `presence-replica.ts` is synchronous.

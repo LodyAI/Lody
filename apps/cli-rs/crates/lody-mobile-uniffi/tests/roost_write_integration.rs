@@ -271,6 +271,10 @@ impl RemoteMachineRpcPort for RecordingRpcPort {
             params,
         });
         match method {
+            "session/cancel" => Ok(RemoteFeatureRpcReply {
+                result: json!({ "success": *self.dispatch_accepted.lock().expect("lock") }),
+                responder_device_id: "dev-machine".to_string(),
+            }),
             "session/dispatch-turn" => Ok(RemoteFeatureRpcReply {
                 result: json!({ "accepted": *self.dispatch_accepted.lock().expect("lock") }),
                 responder_device_id: "dev-machine".to_string(),
@@ -1450,6 +1454,131 @@ async fn send_turn_roost_direct_queue_and_guide_preserve_invariants() {
         json!("pending")
     );
 
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn interrupt_preserves_the_queue_across_rejection_and_retries_without_steering() {
+    let dir = make_temp_dir("interrupt-queued");
+    let e2ee = Arc::new(ConfigurableE2eeEngine::new());
+    let rpc = Arc::new(RecordingRpcPort::new());
+    let (_engine, client, runtime) =
+        start_real_engine_runtime(&dir, None, Arc::clone(&e2ee), Arc::clone(&rpc)).await;
+    let ws = WorkspaceId("ws-interrupt".to_string());
+    let sid = SessionId("33333333-3333-4333-8333-333333333333".to_string());
+    e2ee.set_encrypted(&ws, unlocked_state(&ws));
+    let ns = client.namespace(&ws.0, encrypted_ns_config(&ws));
+    seed_machine(
+        &ns,
+        &ws,
+        "m-1",
+        json!({"sessionHistory":5,"e2eeRoostStreams":1}),
+        "cfg-1",
+    )
+    .await;
+    seed_roost_session_meta(&ns, &sid, "m-1").await;
+    let doc = session_doc(&ns, &sid);
+    patch_doc(
+        &doc,
+        vec![
+            json!({
+                "op": "set", "path": ["history"],
+                "value": [{"id": "running", "role": "assistant", "finished": false}]
+            }),
+            json!({
+                "op": "set", "path": ["mq"],
+                "value": [
+                    {"userTurnId": "q-head", "userId": "user-1", "acpSessionConfig": {"prompt": "first"}},
+                    {
+                        "userTurnId": "draft", "operationId": "queue:draft",
+                        "userId": "other", "paused": true,
+                        "acpSessionConfig": {
+                            "prompt": "next", "cliType": "builtin",
+                            "agentType": "codex", "_lodySteerMode": "native"
+                        },
+                        "e2eeIntent": "old-signature",
+                        "derivedFrom": {"source": "automation"}
+                    }
+                ]
+            }),
+        ],
+    ).await;
+    let head = read_doc_root(&doc).await["mq"][0].clone();
+    let interrupt = |target: &str, message: &str| {
+        runtime.runtime_call(
+            Some(&ws),
+            "controlTurn",
+            json!({
+                "sessionId":sid.0,"machineId":"m-1","action":"steer","interrupt":true,
+                "turnId":target,"messageId":message
+            }),
+        )
+    };
+    assert_eq!(
+        interrupt("stale", "q-head").await.unwrap()["state"],
+        "not_applied"
+    );
+    assert!(rpc.take_calls().is_empty());
+    *rpc.dispatch_accepted.lock().unwrap() = false;
+    assert_eq!(
+        interrupt("running", "q-head").await.unwrap()["state"],
+        "not_applied"
+    );
+    assert_eq!(read_doc_root(&doc).await["mq"][0], head);
+    *rpc.dispatch_accepted.lock().unwrap() = true;
+    assert_eq!(
+        interrupt("running", "draft").await.unwrap()["state"],
+        "applied"
+    );
+    let root = read_doc_root(&doc).await;
+    let draft = &root["mq"][0];
+    assert_eq!(draft["userTurnId"], "queue-resend:draft");
+    assert_eq!(draft["userId"], "user-1");
+    assert_eq!(draft["paused"], false);
+    assert!(draft.get("derivedFrom").is_none());
+    assert!(draft["acpSessionConfig"].get("_lodySteerMode").is_none());
+    assert_eq!(
+        draft["e2eeIntent"],
+        format!(
+            "sig:ws-interrupt:m-1:{}:queue-resend:draft:builtin:codex:next",
+            sid.0
+        )
+    );
+    assert_eq!(root["mq"][1], head);
+    assert_eq!(
+        root["humanInputReceipts"]["queue-resend:draft"]["userId"],
+        "user-1"
+    );
+    assert_eq!(
+        interrupt("running", "queue-resend:draft").await.unwrap()["state"],
+        "applied"
+    );
+    assert_eq!(read_doc_root(&doc).await["mq"], root["mq"]);
+    // A second Stop retires even a previously reissued ID.
+    patch_doc(
+        &doc,
+        vec![json!({"op": "set", "path": ["mq", 0, "paused"], "value": true})],
+    )
+    .await;
+    assert_eq!(
+        interrupt("running", "queue-resend:draft").await.unwrap()["state"],
+        "applied"
+    );
+    assert_eq!(
+        read_doc_root(&doc).await["mq"][0]["userTurnId"],
+        "queue-resend:queue-resend:draft"
+    );
+    let calls = rpc.take_calls();
+    assert_eq!(calls.len(), 4);
+    for call in calls {
+        assert_eq!(call.method, "session/cancel");
+        assert_eq!(call.machine_id, "m-1");
+        assert_eq!(
+            call.params,
+            json!({"sessionId":sid.0,"turnId":"running","pauseInbox":false})
+        );
+    }
+    assert!(read_all_roost_turns_json(&ns, &ws, &sid).await.is_empty());
     drop(std::fs::remove_dir_all(&dir));
 }
 

@@ -16,28 +16,41 @@ const seenKey = (accountId: string, workspaceId: string) =>
   `${SEEN_PREFIX}${JSON.stringify([accountId, workspaceId])}`;
 const approvedKey = (workspaceId: string) => `${APPROVED_PREFIX}${workspaceId}`;
 
-function readSet(storage: Storage, key: string): Set<string> | null {
+type ReadSetResult =
+  | { readonly status: 'ok'; readonly values: Set<string> }
+  | { readonly status: 'absent' }
+  | { readonly status: 'error' };
+
+function readSet(storage: Storage | null, key: string): ReadSetResult {
+  if (!storage) return { status: 'error' };
   try {
     const raw = storage.getItem(key);
-    if (raw === null) return null;
+    if (raw === null) return { status: 'absent' };
     const parsed: unknown = JSON.parse(raw);
-    return new Set(Array.isArray(parsed) ? parsed.filter((v) => typeof v === 'string') : []);
+    return {
+      status: 'ok',
+      values: new Set(Array.isArray(parsed) ? parsed.filter((v) => typeof v === 'string') : []),
+    };
   } catch {
-    return null;
+    return { status: 'error' };
   }
 }
 
-function addToSet(storage: Storage, key: string, ids: Iterable<string>): void {
+function addToSet(storage: Storage | null, key: string, ids: Iterable<string>): boolean {
+  if (!storage) return false;
   try {
-    storage.setItem(key, JSON.stringify([...new Set([...(readSet(storage, key) ?? []), ...ids])]));
+    const existing = readSet(storage, key);
+    const current = existing.status === 'ok' ? existing.values : [];
+    storage.setItem(key, JSON.stringify([...new Set([...current, ...ids])]));
+    return true;
   } catch {
-    // Display only: a full store re-raises the notice, never hides a device.
+    return false;
   }
 }
 
 /** This device approved `deviceId` itself, so its admission must not raise an alert. */
 export function markE2eeDeviceSelfApproved(
-  storage: Storage,
+  storage: Storage | null,
   workspaceId: string,
   deviceId: string
 ): void {
@@ -47,40 +60,59 @@ export function markE2eeDeviceSelfApproved(
 /**
  * Devices in the verified ledger that this client has not yet seen and did not approve.
  * The first look at a workspace records the current devices as the baseline and alerts for
- * none of them, so history never floods a new client.
+ * none of them, so history never floods a new client. When storage is unavailable or
+ * unwritable, alerts are kept visible instead of being silently suppressed.
  */
 export function newE2eeDeviceAlerts(
-  storage: Storage,
+  storage: Storage | null,
   accountId: string,
   workspaceId: string,
   devices: E2eeManagementState['devices']
 ): NewDeviceAlert[] {
-  const admitted = devices.filter(
+  const selfUser = devices.find((device) => device.self)?.cryptoUserId;
+  const ownDevice = (device: Device) => selfUser !== undefined && device.cryptoUserId === selfUser;
+  const known = devices.filter(
     (device): device is Device & { deviceId: string } =>
       device.deviceId !== undefined && device.kind !== 'recovery'
   );
+  // Another member's device concerns only a viewer who can remove it; anyone else could
+  // neither confirm it nor act on it, so the alert would be noise. Such a device is still
+  // recorded as seen, so a later promotion does not raise alerts for old devices.
+  const admitted = known.filter((device) => ownDevice(device) || device.mayRevoke);
   const key = seenKey(accountId, workspaceId);
-  const seen = readSet(storage, key);
-  if (!seen) {
+  const seenResult = readSet(storage, key);
+  const approvedResult = readSet(storage, approvedKey(workspaceId));
+  const approved = approvedResult.status === 'ok' ? approvedResult.values : new Set<string>();
+  const toAlert = (d: Device & { deviceId: string }): NewDeviceAlert => ({
+    deviceId: d.deviceId,
+    own: ownDevice(d),
+  });
+  if (seenResult.status === 'absent') {
+    const saved = addToSet(
+      storage,
+      key,
+      known.map((device) => device.deviceId)
+    );
+    if (saved) return [];
+    return admitted.filter((d) => !d.self && !approved.has(d.deviceId)).map(toAlert);
+  }
+  if (seenResult.status === 'error') {
+    return admitted.filter((d) => !d.self && !approved.has(d.deviceId)).map(toAlert);
+  }
+  const quiet = known.filter((d) => !admitted.includes(d) && !seenResult.values.has(d.deviceId));
+  if (quiet.length > 0)
     addToSet(
       storage,
       key,
-      admitted.map((device) => device.deviceId)
+      quiet.map((device) => device.deviceId)
     );
-    return [];
-  }
-  const approved = readSet(storage, approvedKey(workspaceId)) ?? new Set<string>();
-  const selfUser = devices.find((device) => device.self)?.cryptoUserId;
   return admitted
-    .filter((d) => !d.self && !seen.has(d.deviceId) && !approved.has(d.deviceId))
-    .map((d) => ({
-      deviceId: d.deviceId,
-      own: selfUser !== undefined && d.cryptoUserId === selfUser,
-    }));
+    .filter((d) => !d.self && !seenResult.values.has(d.deviceId) && !approved.has(d.deviceId))
+    .map(toAlert);
 }
 
 export function dismissE2eeDeviceAlerts(
-  storage: Storage,
+  storage: Storage | null,
   accountId: string,
   workspaceId: string,
   deviceIds: readonly string[]

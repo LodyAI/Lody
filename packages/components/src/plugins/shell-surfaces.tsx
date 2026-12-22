@@ -1,3 +1,4 @@
+import { FileIconContext } from '../components/icons/file-icons/context';
 import { commands } from '../lib/commands/registry';
 import { useVisibleLocalProjects } from '../hooks/use-visible-local-projects';
 import { getLocalProjectVisibilityKey } from '../lib/visible-local-project-index';
@@ -43,6 +44,7 @@ type Slot = {
   kind: string;
   title?: string;
   order?: number;
+  iconUrl?: string;
   machineId?: string;
   pluginId?: string;
   version?: string;
@@ -84,7 +86,8 @@ export function scopedSlots(
     id: string,
     C: ComponentType<P>,
     title?: string,
-    order?: number
+    order?: number,
+    iconUrl?: string
   ) => {
     signal.throwIfAborted();
     const key = JSON.stringify([source, id, kind]);
@@ -100,6 +103,7 @@ export function scopedSlots(
       kind,
       title,
       order,
+      iconUrl,
       render: (props: unknown, onCrash?: (stack: string) => void, fallback?: ReactNode) => (
         <SurfaceErrorBoundary
           key={key}
@@ -214,7 +218,7 @@ export function PluginSidebar({
       {active ? active.render(props, () => select(undefined)) : children}
       {list.filter((s) => s.kind === 'footer').map((s) => s.render(props))}
       {list.some((s) => s.kind === 'statusItem') && (
-        <footer aria-label="Plugin status">
+        <footer aria-label={t('plugins.statusBar', 'Plugin status')}>
           {list
             .filter((s) => s.kind === 'statusItem')
             .map((s) => s.render({ workspace: props.workspace }))}
@@ -484,11 +488,13 @@ export function useHasPluginInstallationSettings(
 
 export function PluginInstallationSettings({
   workspacePages = true,
+  hideSingleTitle = false,
   page,
   entry,
 }: {
   page?: string;
   workspacePages?: boolean;
+  hideSingleTitle?: boolean;
   entry: import('./client-host-provider').ClientCatalogInstallation;
 }) {
   const { t } = useTranslation();
@@ -500,9 +506,12 @@ export function PluginInstallationSettings({
       </Alert.Description>
     </Alert.Root>
   );
-  return installationSettingsSlots(entry, { workspacePages, page }).map((s) => (
+  const slots = installationSettingsSlots(entry, { workspacePages, page });
+  return slots.map((s) => (
     <section key={s.key}>
-      {s.title ? <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3> : null}
+      {s.title && !(hideSingleTitle && slots.length === 1) ? (
+        <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3>
+      ) : null}
       <div {...stylex.props(pluginPageStyles.body)}>
         {s.render(
           {
@@ -519,6 +528,28 @@ export function PluginInstallationSettings({
       </div>
     </section>
   ));
+}
+
+// File rows only carry paths, so only workspace-wide editors can supply their icons.
+export function PluginFileIcons({
+  workspaceId,
+  children,
+}: {
+  workspaceId?: string;
+  children: ReactNode;
+}) {
+  const all = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const resolve = useMemo(() => {
+    const editors = all.filter(
+      (s) => s.kind === 'fileEditor' && s.workspaceId === workspaceId && !s.machineId
+    );
+    if (!editors.some((s) => s.iconUrl)) return undefined;
+    return (path: string) => {
+      const name = path.toLowerCase();
+      return editors.find((s) => name.endsWith(s.id))?.iconUrl;
+    };
+  }, [all, workspaceId]);
+  return <FileIconContext.Provider value={resolve}>{children}</FileIconContext.Provider>;
 }
 
 export function usePluginFileEditor(session: FileEditorProps['session'] | undefined, path: string) {

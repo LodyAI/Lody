@@ -7,6 +7,7 @@ import {
   parseMachineMonitorStates,
   resolveSessionAcpRuntimeConfig,
   SessionStatusFactory,
+  statusViewUnread,
   type MachineId,
   type MachineMonitorObserverState,
   type MachineMonitorSnapshot,
@@ -175,32 +176,31 @@ describe('SessionDocument status metadata', () => {
     return doc;
   };
 
-  it('rolls child lastMessageAt up to the parent session', async () => {
+  it('rolls child activity up to the parent session without marking the parent tab unread', async () => {
     const parentSessionId = 'parent-session-1' as SessionId;
     const childRoomId = getSessionRoomId('session-status-1' as SessionId);
     const parentRoomId = getSessionRoomId(parentSessionId);
-    const upsertDocMeta = vi.fn(async () => {});
+    const metas: Record<string, Record<string, unknown>> = {
+      [childRoomId]: { parentSessionId },
+      [parentRoomId]: { lastMessageAt: 1_000, lastReadAt: 1_000 },
+    };
     const doc = createSessionDocument({
-      getDocMeta: vi.fn(async (roomId: string) => {
-        if (roomId === childRoomId) {
-          return { meta: { parentSessionId } };
-        }
-        if (roomId === parentRoomId) {
-          return { meta: { lastMessageAt: 1_000 } };
-        }
-        return { meta: {} };
+      getDocMeta: vi.fn(async (roomId: string) => ({ meta: metas[roomId] ?? {} })),
+      upsertDocMeta: vi.fn(async (roomId: string, patch: Record<string, unknown>) => {
+        metas[roomId] = { ...metas[roomId], ...patch };
       }),
-      upsertDocMeta,
     });
 
     await doc.setLastMessageAt(2_000);
 
-    expect(upsertDocMeta).toHaveBeenCalledWith(doc.roomId, {
+    // Each tab owns its unread state; surfaces aggregate tabs themselves.
+    expect(metas[childRoomId]).toEqual({ parentSessionId, lastMessageAt: 2_000 });
+    expect(metas[parentRoomId]).toEqual({
       lastMessageAt: 2_000,
+      lastReadAt: 1_000,
+      unreadMessageAt: 1_000,
     });
-    expect(upsertDocMeta).toHaveBeenCalledWith(parentRoomId, {
-      lastMessageAt: 2_000,
-    });
+    expect(statusViewUnread(metas[parentRoomId], 2_000)).toBe(false);
   });
 
   it('does not move parent lastMessageAt backwards', async () => {

@@ -20,6 +20,14 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
 | Codex credentials  | [Profiles](codex-profile-store.ts), [vault](codex-credential-vault.ts), [broker](codex-credential-broker.ts) | Host-bound homes, owner-only private file vault generations, and redirect-denying user-side API requests. |
 | Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases. |
 
+### ACP v2 terminal history
+
+An agent can announce a terminal before the tool call that owns it. The entity
+store retains the command and working directory. The [history projection](drivers/v2/v2-legacy-compat.ts)
+waits for the tool call to create the command row and routes output through its
+explicit terminal reference. A terminal with no owner gets a separate row on
+its first output or exit.
+
 ## Files
 
 - `agent-client.ts` — the ACP connection: initialize/session lifecycle, client
@@ -454,6 +462,15 @@ Failures propagate the original error and attempt credential deletion; inactive
 generation records remain available to the existing cleanup reconciler. The
 [recovery decision and ablations](../../../../.agents/notes/implemented/bug-fix/2026-10-07-codex-credential-failure-recovery.md)
 explain why failure handling does not restore the entire metadata snapshot.
+
+[`codex-credential-broker.ts`](codex-credential-broker.ts) owns the entire host-side
+Codex API-key HTTP boundary (`startCodexCredentialBroker` and `verifyCodexApiKeyEndpoint`).
+Its non-type-enforceable invariants must stay intact:
+
+- **Dual undici dispatchers**: Upstream forwarding uses `fetchWithUndiciDispatcher(..., getGlobalDispatcher())` rather than `globalThis.fetch`, preserving daemon proxy routing without `withCliUserAgent` rewriting Codex's `User-Agent`. Conversely, `verifyCodexApiKeyEndpoint` uses a dedicated direct `undici` `Agent` for its `127.0.0.1` loopback hop so proxy environment variables cannot intercept it.
+- **Credential & redirect containment**: Upstream requests enforce `redirect: 'error'` and timing-safe capability checks (`timingSafeEqual`), and never echo upstream error bodies, `Location`, `Set-Cookie`, API keys, or untrusted `/models` IDs into responses or logs.
+- **Codex Responses wire & retry contract**: Verification runs after the probe's ACP child shuts down (avoiding overlapping brokers) and sends a tools-free synthetic `POST /responses` (`tools: []`, `store: false`, `stream: true`, structured `input` list, `instructions`, Codex headers, no `max_output_tokens`). Optional `GET /models` discovery has an independent 4 s timeout combined with caller `signal`; only model rejections (`400`/`404`/`422`) or semantic failure responses retry subsequent candidates, while auth/redirect/rate-limit/5xx errors fast-fail.
+- **SSE/JSON acceptance & body bounds**: Explicit `failed`/`cancelled` status or non-null `error` rejects (`error: null` is valid); SSE streams closing before `response.completed`/`done`/`incomplete` fail; minimal `response.completed` (only `id`) requires a prior completed output event; `text/plain` SSE fallback is accepted; verification reads cap at 256 KiB and always cancel/release their readers in `finally`.
 
 Grok and Codex authentication requirements come from ACP session creation because
 `codex login status` cannot account for custom model providers with

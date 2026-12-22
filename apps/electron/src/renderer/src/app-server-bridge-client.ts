@@ -184,6 +184,7 @@ export class AppServerBridgeClient {
   private readonly inboundCredit: CreditChannel<never>
   private inboundAckScheduled = false
   private readonly pendingRpcs = new Map<string, PendingClientRpc>()
+  private readonly queuedRpcIds = new Set<string>()
   private readonly binaryAssemblies = new Map<string, PartialBinaryChunkAssembly>()
   private pendingConnectCleanup: (() => void) | null = null
   private stopReissueListener: (() => void) | null = null
@@ -342,6 +343,7 @@ export class AppServerBridgeClient {
         clearTimeout(pending.timer)
         pending.reject(replacedError)
       }
+      this.queuedRpcIds.clear()
       this.binaryAssemblies.clear()
       this.outboundCredit.resetEpoch(0)
       this.inboundCredit.resetEpoch(0)
@@ -423,6 +425,7 @@ export class AppServerBridgeClient {
     return new Promise<TResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(key)
+        this.queuedRpcIds.delete(key)
         this.outboundCredit.removeQueuedById(key)
         reject(new Error(`Bridge RPC '${method}' timed out after ${timeoutMs}ms`))
       }, timeoutMs)
@@ -497,6 +500,59 @@ export class AppServerBridgeClient {
     )
   }
 
+  /**
+   * Sends a binary frame with a unique `correlationId` and awaits the server's
+   * correlated `rpc-response` receipt (rejecting on outbound queue overflow,
+   * disconnect, timeout, or server-side write error).
+   */
+  sendBinaryWithAck<TResult = unknown>(
+    kind: BridgeBinaryOutboundKind,
+    payload: Uint8Array,
+    header?: HybridFrameHeader,
+    options?: { streamId?: number; timeoutMs?: number }
+  ): Promise<TResult> {
+    if (this.closed || !this.port) {
+      return Promise.reject(new BridgePortClosedError())
+    }
+    const correlationId = `bin:${this.nextRpcId++}`
+    const timeoutMs = options?.timeoutMs ?? this.defaultRequestTimeoutMs
+    const view = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength)
+    const byteCost = Math.max(1, view.byteLength)
+
+    return new Promise<TResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(correlationId)
+        this.queuedRpcIds.delete(correlationId)
+        this.outboundCredit.removeQueuedById(correlationId)
+        reject(new Error(`Bridge binary '${kind}' timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+
+      this.pendingRpcs.set(correlationId, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer
+      })
+
+      const sentOrQueued = this.enqueueOrSend(
+        {
+          type: 'binary',
+          kind,
+          header: { ...(header ?? {}), correlationId },
+          payload: view,
+          ...(options?.streamId !== undefined ? { streamId: options.streamId } : {})
+        },
+        byteCost,
+        correlationId
+      )
+      if (!sentOrQueued) {
+        this.pendingRpcs.delete(correlationId)
+        this.queuedRpcIds.delete(correlationId)
+        clearTimeout(timer)
+        reject(new Error(`Bridge outbound queue overflowed while sending binary '${kind}'`))
+      }
+    })
+  }
+
   close(reason = 'Bridge client closed'): void {
     if (this.closed) return
     this.closed = true
@@ -509,6 +565,7 @@ export class AppServerBridgeClient {
       clearTimeout(pending.timer)
       pending.reject(cancelError)
     }
+    this.queuedRpcIds.clear()
     this.outboundCredit.close()
     this.inboundCredit.close()
     this.binaryAssemblies.clear()
@@ -545,7 +602,20 @@ export class AppServerBridgeClient {
       return true
     }
     if (outcome.status === 'queued') {
+      if (queueId) this.queuedRpcIds.add(queueId)
       return true
+    }
+    if (outcome.status === 'overflow' && this.queuedRpcIds.size > 0) {
+      const overflowError = new Error('Bridge outbound queue overflowed')
+      for (const droppedId of [...this.queuedRpcIds]) {
+        this.queuedRpcIds.delete(droppedId)
+        if (droppedId === queueId) continue
+        const pending = this.pendingRpcs.get(droppedId)
+        if (!pending) continue
+        this.pendingRpcs.delete(droppedId)
+        clearTimeout(pending.timer)
+        pending.reject(overflowError)
+      }
     }
     return false
   }
@@ -576,6 +646,11 @@ export class AppServerBridgeClient {
       const drained = this.outboundCredit.applyAck(msg)
       for (const entry of drained) {
         if (!this.port || this.closed) break
+        if (entry.item.type === 'rpc-request') {
+          this.queuedRpcIds.delete(String(entry.item.id))
+        } else if (entry.item.type === 'binary' && entry.item.header?.correlationId) {
+          this.queuedRpcIds.delete(entry.item.header.correlationId)
+        }
         this.port.postMessage({
           ...entry.item,
           creditBytes: entry.chargeBytes,
@@ -601,6 +676,7 @@ export class AppServerBridgeClient {
           const pending = this.pendingRpcs.get(String(msg.id))
           if (!pending) return
           this.pendingRpcs.delete(String(msg.id))
+          this.queuedRpcIds.delete(String(msg.id))
           clearTimeout(pending.timer)
           if (msg.error) {
             pending.reject(new BridgeRpcClientError(msg.error))

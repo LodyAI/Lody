@@ -37,15 +37,26 @@ import {
   stripSlashTriggerSpan,
   type SlashHubScope,
 } from '../src/lib/slash-hub-trigger';
+import {
+  addSlashHubUsage,
+  computeSlashHubUsageScores,
+  SLASH_HUB_USAGE_HALF_LIFE_MS,
+} from '../src/lib/slash-hub-usage';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
-(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
-  true;
+(
+  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
 const machineA = 'machine-a' as MachineId;
 const machineB = 'machine-b' as MachineId;
 
-function makeRole(id: string, name: string, machineId: MachineId, selectable = true): SlashHubRoleItem {
+function makeRole(
+  id: string,
+  name: string,
+  machineId: MachineId,
+  selectable = true
+): SlashHubRoleItem {
   return {
     role: {
       id: id as AgentRoleId,
@@ -69,13 +80,19 @@ function makeRole(id: string, name: string, machineId: MachineId, selectable = t
 function resolveView(
   controller: SlashHubController,
   query: string,
-  opts: { scope?: SlashHubScope | null; hasBodyText?: boolean; availableCommands?: Array<{ name: string; description?: string }> } = {}
+  opts: {
+    scope?: SlashHubScope | null;
+    hasBodyText?: boolean;
+    availableCommands?: Array<{ name: string; description?: string }>;
+    promptShortcutSource?: import('../src/components/mentions/mention-registry').MentionCategorySources['promptShortcut'];
+  } = {}
 ) {
   return resolveSlashHubView({
     scope: opts.scope ?? null,
     query,
     controller,
     availableCommands: opts.availableCommands ?? [],
+    promptShortcutSource: opts.promptShortcutSource,
     hasBodyText: opts.hasBodyText ?? false,
     t: testI18n.t,
   });
@@ -222,6 +239,28 @@ describe('slash-hub-trigger pure rules', () => {
   });
 });
 
+describe('slash-hub usage decay', () => {
+  it('folds repeat picks into one decaying score, so a stale habit yields to a fresh pick and fades out', () => {
+    const week = SLASH_HUB_USAGE_HALF_LIFE_MS;
+    let records = addSlashHubUsage({}, 'val:model:opus', 0);
+    records = addSlashHubUsage(records, 'model:opus', 0);
+    records = addSlashHubUsage(records, 'model:opus', 0);
+    expect(records).toEqual({ 'model:opus': { score: 3, at: 0 } });
+
+    records = addSlashHubUsage(records, 'prompt:release', 2 * week);
+    expect(Object.fromEntries(computeSlashHubUsageScores(records, 2 * week))).toEqual({
+      'model:opus': 0.75,
+      'prompt:release': 1,
+    });
+
+    // 3 × 2^-9 ≈ 0.006 and 1 × 2^-7 ≈ 0.008: both below the ranking floor.
+    expect(computeSlashHubUsageScores(records, 9 * week).size).toBe(0);
+    expect(addSlashHubUsage(records, 'share:team', 9 * week)).toEqual({
+      'share:team': { score: 1, at: 9 * week },
+    });
+  });
+});
+
 describe('slash-hub-items view & gating rules', () => {
   it('enforces surface root ordering, bottom-sorts disabled Roles, and hides ACP commands when body text is present', () => {
     const roleSame = makeRole('role-1', 'Reviewer', machineA, true);
@@ -237,7 +276,12 @@ describe('slash-hub-items view & gating rules', () => {
       surface: 'new-chat',
       currentMachineId: machineA,
       model,
-      roles: { activeRoleId: null, activeRoleName: null, items: [roleCross, roleSame], onSelectRole: vi.fn() },
+      roles: {
+        activeRoleId: null,
+        activeRoleName: null,
+        items: [roleCross, roleSame],
+        onSelectRole: vi.fn(),
+      },
     };
     const newChatIds = resolveView(newChat, '').items.map((i) => i.id);
     expect(newChatIds[0]).toBe('cat:role');
@@ -246,7 +290,12 @@ describe('slash-hub-items view & gating rules', () => {
       surface: 'session',
       currentMachineId: machineA,
       model,
-      roles: { activeRoleId: null, activeRoleName: null, items: [roleCross, roleSame], onSelectRole: vi.fn() },
+      roles: {
+        activeRoleId: null,
+        activeRoleName: null,
+        items: [roleCross, roleSame],
+        onSelectRole: vi.fn(),
+      },
       sessionActions: {
         isArchived: false,
         getStatusGroup: () => 'focus',
@@ -258,7 +307,9 @@ describe('slash-hub-items view & gating rules', () => {
     expect(sessionIds[0]).toBe('cat:model');
     expect(sessionIds).toContain('cat:session-actions');
     expect(sessionIds).not.toContain('action:session-settle');
-    expect(sessionIds.indexOf('cat:role')).toBeGreaterThan(sessionIds.indexOf('cat:session-actions'));
+    expect(sessionIds.indexOf('cat:role')).toBeGreaterThan(
+      sessionIds.indexOf('cat:session-actions')
+    );
 
     const roleScopeItems = resolveView(session, '', { scope: 'role' }).items;
     expect(roleScopeItems.map((i) => ({ id: i.id, disabled: Boolean(i.disabled) }))).toEqual([
@@ -267,9 +318,22 @@ describe('slash-hub-items view & gating rules', () => {
     ]);
 
     const commands = [{ name: 'compact', description: 'Compact' }];
-    expect(resolveView(session, '', { hasBodyText: false, availableCommands: commands }).items.some((i) => i.id === 'cat:commands')).toBe(true);
-    expect(resolveView(session, '', { hasBodyText: true, availableCommands: commands }).items.some((i) => i.id === 'cat:commands')).toBe(false);
-    expect(resolveView(session, 'compact', { hasBodyText: true, availableCommands: commands }).items.some((i) => i.id === 'command:compact')).toBe(false);
+    expect(
+      resolveView(session, '', { hasBodyText: false, availableCommands: commands }).items.some(
+        (i) => i.id === 'cat:commands'
+      )
+    ).toBe(true);
+    expect(
+      resolveView(session, '', { hasBodyText: true, availableCommands: commands }).items.some(
+        (i) => i.id === 'cat:commands'
+      )
+    ).toBe(false);
+    expect(
+      resolveView(session, 'compact', {
+        hasBodyText: true,
+        availableCommands: commands,
+      }).items.some((i) => i.id === 'command:compact')
+    ).toBe(false);
   });
 
   it('gates active vs archived session actions, evaluates live snooze expiry, and supports English/Chinese/Pinyin root search', () => {
@@ -295,24 +359,46 @@ describe('slash-hub-items view & gating rules', () => {
     };
 
     expect(resolveView(session, '', { scope: 'snooze' }).items[0]?.id).toBe('snooze:cancel');
-    expect(resolveView(session, '', { scope: 'session-actions' }).items.some((i) => i.id === 'action:session-focus')).toBe(true);
+    expect(
+      resolveView(session, '', { scope: 'session-actions' }).items.some(
+        (i) => i.id === 'action:session-focus'
+      )
+    ).toBe(true);
 
     liveStatus = 'focus';
-    expect(resolveView(session, '', { scope: 'snooze' }).items.some((i) => i.id === 'snooze:cancel')).toBe(false);
-    expect(resolveView(session, '', { scope: 'session-actions' }).items.some((i) => i.id === 'action:session-focus')).toBe(false);
+    expect(
+      resolveView(session, '', { scope: 'snooze' }).items.some((i) => i.id === 'snooze:cancel')
+    ).toBe(false);
+    expect(
+      resolveView(session, '', { scope: 'session-actions' }).items.some(
+        (i) => i.id === 'action:session-focus'
+      )
+    ).toBe(false);
 
-    expect(resolveView(session, 'detach').items.some((i) => i.id === 'action:session-detach-parent')).toBe(false);
-    expect(resolveView(session, 'ai-rename').items.find((i) => i.id === 'action:session-ai-rename')).toMatchObject({
+    expect(
+      resolveView(session, 'detach').items.some((i) => i.id === 'action:session-detach-parent')
+    ).toBe(false);
+    expect(
+      resolveView(session, 'ai-rename').items.find((i) => i.id === 'action:session-ai-rename')
+    ).toMatchObject({
       disabled: true,
       description: 'Machine is offline.',
     });
-    expect(resolveView(session, 'auto-delivery').items.find((i) => i.id === 'action:session-auto-delivery')).toMatchObject({
+    expect(
+      resolveView(session, 'auto-delivery').items.find(
+        (i) => i.id === 'action:session-auto-delivery'
+      )
+    ).toMatchObject({
       disabled: true,
       description: 'No open PR.',
     });
 
-    expect(resolveView(session, 'settle').items.some((i) => i.id === 'action:session-settle')).toBe(true);
-    expect(resolveView(session, '稍后').items.some((i) => i.id === 'cat:session-snooze')).toBe(true);
+    expect(resolveView(session, 'settle').items.some((i) => i.id === 'action:session-settle')).toBe(
+      true
+    );
+    expect(resolveView(session, '稍后').items.some((i) => i.id === 'cat:session-snooze')).toBe(
+      true
+    );
     expect(resolveView(session, 'fuzhilujing').items.some((i) => i.id === 'copy:path')).toBe(true);
     expect(resolveView(session, 'jietu').items.some((i) => i.id === 'share:image')).toBe(true);
 
@@ -415,6 +501,176 @@ describe('slash-hub-items view & gating rules', () => {
     expect(sleepResults[0]?.id).toBe('command:sleep');
     expect(sleepResults.some((i) => i.id === 'cloud:sleep')).toBe(true);
   });
+
+  it('fuzzy-matches projects, models, branches, agents, machines, roles, keywords, prompts, and commands at root and sub-scopes without matching synthetic scope labels', () => {
+    const roleArchitect: SlashHubRoleItem = {
+      ...makeRole('role-arch', 'System Architect', machineA, true),
+      modelLabel: 'Claude Opus 4.6',
+      machineName: 'MacBook Pro',
+    };
+    const promptShortcutSource = {
+      enabled: true,
+      status: 'ready' as const,
+      getCandidates: (term: string) => {
+        const all = [
+          {
+            value: 'prompt-shortcut:release-notes',
+            label: 'release-notes',
+            insertText: '/release-notes',
+            kind: 'prompt_shortcut' as const,
+            icon: 'prompt_shortcut' as const,
+            title: '/release-notes',
+            hint: 'Draft changelog',
+          },
+        ];
+        if (!term) return all;
+        return term.toLowerCase().includes('rn') ? all : [];
+      },
+    };
+    const controller: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+      roles: {
+        activeRoleId: null,
+        activeRoleName: null,
+        items: [roleArchitect],
+        onSelectRole: vi.fn(),
+      },
+      agent: {
+        currentConfig: null,
+        options: [
+          {
+            config: {
+              id: 'ag-claude' as AgentConfigId,
+              name: 'Claude Code',
+              machineId: machineA,
+              agentType: 'claude',
+              cliType: 'claude-code',
+            },
+            selected: true,
+          },
+          {
+            config: {
+              id: 'ag-codex' as AgentConfigId,
+              name: 'Codex CLI',
+              machineId: machineA,
+              agentType: 'codex',
+              cliType: 'codex-cli',
+            },
+            selected: false,
+          },
+        ],
+        onSelect: vi.fn(),
+      },
+      machines: {
+        options: [
+          { id: machineA, name: 'Studio-Mac-Mini', isLocal: true, online: true, selected: true },
+          { id: machineB, name: 'Linux-Build-Box', isLocal: false, online: true, selected: false },
+        ],
+        onSelect: vi.fn(),
+      },
+      model: {
+        currentId: 'claude-sonnet-4-5',
+        currentLabel: 'Claude Sonnet 4.5',
+        options: [
+          { value: 'claude-opus-4-6', label: 'Claude Opus 4.6', description: 'Deep reasoning' },
+          {
+            value: 'claude-sonnet-4-5',
+            label: 'Claude Sonnet 4.5',
+            description: 'Everyday coding',
+          },
+        ],
+        onSelect: vi.fn(),
+      },
+      project: {
+        currentLabel: null,
+        options: [
+          { id: 'scattered', label: 'alxoxrxoxlxoxrxo', kind: 'github', selected: false },
+          {
+            id: 'loro',
+            label: 'loro-dev/loro',
+            kind: 'github',
+            detail: 'loro-dev/loro',
+            selected: false,
+          },
+          {
+            id: 'local-loro',
+            label: 'local-workspace',
+            kind: 'local',
+            detail: '/Users/dev/loro-dev/loro',
+            selected: false,
+          },
+          {
+            id: 'acme',
+            label: 'acme/web-app',
+            kind: 'github',
+            detail: 'acme/web-app',
+            selected: false,
+          },
+        ],
+        onSelect: vi.fn(),
+      },
+      branch: {
+        currentLabel: 'main',
+        options: [
+          { name: 'main', selected: true },
+          { name: 'feat/slash-fuzzy-search', selected: false },
+        ],
+        onSelect: vi.fn(),
+      },
+    };
+    const commands = [{ name: 'compact', description: 'Compact context' }];
+
+    const rootLoro = resolveView(controller, 'loroloro', { availableCommands: commands });
+    expect(rootLoro.items.map((item) => item.id)).toEqual([
+      'val:project:loro',
+      'val:project:local-loro',
+      'val:project:scattered',
+    ]);
+    expect(rootLoro.topMatchTier).toBe(4);
+
+    const subProjectLoro = resolveView(controller, 'loroloro', { scope: 'project' });
+    expect(subProjectLoro.items.map((item) => item.id)).toEqual([
+      'project:loro',
+      'project:local-loro',
+      'project:scattered',
+    ]);
+
+    expect(resolveView(controller, 'op46').items.map((item) => item.id)).toContain(
+      'val:model:claude-opus-4-6'
+    );
+    expect(resolveView(controller, 'op46').items.map((item) => item.id)).toContain(
+      `role:role-arch:${machineA}`
+    );
+    expect(resolveView(controller, 'fsfs').items.map((item) => item.id)).toContain(
+      'val:branch:feat/slash-fuzzy-search'
+    );
+    expect(resolveView(controller, 'cldc').items.map((item) => item.id)).toContain(
+      `val:agent:ag-claude:${machineA}`
+    );
+    expect(resolveView(controller, 'lbbx').items.map((item) => item.id)).toContain(
+      `val:machine:${machineB}`
+    );
+    expect(resolveView(controller, 'syar').items.map((item) => item.id)).toContain(
+      `role:role-arch:${machineA}`
+    );
+    expect(
+      resolveView(controller, 'cmpt', { availableCommands: commands }).items.map((item) => item.id)
+    ).toContain('command:compact');
+    expect(
+      resolveView(controller, 'rn', { promptShortcutSource }).items.map((item) => item.id)
+    ).toContain('prompt:prompt-shortcut:release-notes');
+
+    const proIds = resolveView(controller, 'pro').items.map((item) => item.id);
+    expect(proIds).toContain('cat:project');
+    expect(proIds).not.toContain('val:project:loro');
+    expect(proIds).not.toContain('val:project:acme');
+
+    const modIds = resolveView(controller, 'mod').items.map((item) => item.id);
+    expect(modIds).toContain('cat:model');
+    expect(modIds).not.toContain('val:model:claude-opus-4-6');
+    expect(modIds).not.toContain('val:model:claude-sonnet-4-5');
+  });
 });
 
 describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
@@ -440,6 +696,8 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     testId = 'hub-input',
     onInputElement,
     onInsertAgentRoleMention,
+    promptShortcutSource,
+    onInsertPreparedPrompt,
   }: {
     initialValue: string;
     controller: SlashHubController;
@@ -448,11 +706,19 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     testId?: string;
     onInputElement?: (el: HTMLTextAreaElement | null) => void;
     onInsertAgentRoleMention?: (item: SlashHubRoleItem, start: number, end: number) => boolean;
+    promptShortcutSource?: import('../src/components/mentions/mention-registry').MentionCategorySources['promptShortcut'];
+    onInsertPreparedPrompt?: (
+      prepared: import('../src/ui/mention/index').PreparedMention,
+      start: number,
+      end: number
+    ) => boolean;
   }) {
     const [value, setValue] = useState(initialValue);
     const [el, setEl] = useState<HTMLTextAreaElement | null>(null);
     const [refObj] = useState(() => ({
-      current: null as null | import('../src/components/mentions/desktop-slash-command-hub').DesktopSlashCommandHubHandle,
+      current: null as
+        | null
+        | import('../src/components/mentions/desktop-slash-command-hub').DesktopSlashCommandHubHandle,
     }));
 
     return (
@@ -478,6 +744,8 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
           availableCommands={availableCommands}
           committedMentionRanges={committedMentionRanges}
           onInsertAgentRoleMention={onInsertAgentRoleMention}
+          promptShortcutSource={promptShortcutSource}
+          onInsertPreparedPrompt={onInsertPreparedPrompt}
         />
       </div>
     );
@@ -497,7 +765,10 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
   };
 
   it('routes global / strictly to the host-selected active composer and never lets a mounted side composer or other document hijack it', async () => {
-    const controller: SlashHubNewChatController = { surface: 'new-chat', currentMachineId: machineA };
+    const controller: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+    };
 
     function Host({ enabled }: { enabled: boolean }) {
       const [primaryEl, setPrimaryEl] = useState<HTMLTextAreaElement | null>(null);
@@ -751,7 +1022,9 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
         onSelectRole,
       },
       mcp: {
-        servers: [{ id: 's1' as McpServerId, name: 'Linear', type: 'http', url: 'https://linear.app' }],
+        servers: [
+          { id: 's1' as McpServerId, name: 'Linear', type: 'http', url: 'https://linear.app' },
+        ],
         selectedIds: [],
         onSelectedIdsChange,
       },
@@ -841,5 +1114,221 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     expect(getInput().value).toBe('/status ');
     await dispatchKey('Backspace');
     expect(getInput().value).toBe('/session-actions ');
+  });
+
+  it('inserts a prepared Prompt with its Agent Role range instead of the bare @token text', async () => {
+    const prepared = {
+      text: 'Ask @Reviewer to check this',
+      mentions: [{ start: 4, end: 13, kind: 'agent_role', value: 'role_reviewer' }],
+    };
+    const inserted: Array<{ prepared: typeof prepared; start: number; end: number }> = [];
+    const promptShortcutSource = {
+      enabled: true,
+      status: 'ready' as const,
+      getCandidates: () => [
+        {
+          value: 'prompt-shortcut:review',
+          label: 'review',
+          insertText: '/review',
+          kind: 'prompt_shortcut' as const,
+          icon: 'prompt_shortcut' as const,
+          title: '/review',
+          onPrepare: async () => prepared,
+        },
+      ],
+    };
+    const controller: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+    };
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            initialValue: '/review',
+            controller,
+            promptShortcutSource,
+            onInsertPreparedPrompt: (next, start, end) => {
+              inserted.push({ prepared: next as typeof prepared, start, end });
+              return true;
+            },
+          }),
+          testI18n
+        )
+      );
+    });
+    const first = getHub()!.querySelector('[data-slash-index="0"]');
+    expect(first?.getAttribute('data-slash-item-id')).toBe('prompt:prompt-shortcut:review');
+    await dispatchKey('Enter');
+    await act(async () => {});
+
+    expect(inserted).toEqual([{ prepared, start: 0, end: '/review'.length }]);
+    // The composer owns the write: the hub must not also paint the plain text.
+    expect(getInput().value).toBe('/review');
+  });
+
+  it('fuzzy-matches, highlights full org/repo labels, selects on Enter, and guards mid-sentence Enter', async () => {
+    const onSelectProject = vi.fn();
+    const controller: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+      project: {
+        currentLabel: null,
+        options: [
+          { id: 'other', label: 'alxoxrxoxlxoxrxo', kind: 'github', selected: false },
+          {
+            id: 'loro',
+            label: 'loro-dev/loro',
+            kind: 'github',
+            detail: 'loro-dev/loro',
+            selected: false,
+          },
+        ],
+        onSelect: onSelectProject,
+      },
+    };
+
+    const readMatchedChars = (itemId: string) =>
+      Array.from(
+        getHub()!.querySelectorAll(`[data-slash-item-id="${itemId}"] [data-slash-match="hit"]`)
+      )
+        .map((node) => node.textContent)
+        .join('');
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, { key: 'root-fuzzy', initialValue: '/loroloro', controller }),
+          testI18n
+        )
+      );
+    });
+    const rootFirst = getHub()!.querySelector('[data-slash-index="0"]');
+    expect(rootFirst?.getAttribute('data-slash-item-id')).toBe('val:project:loro');
+    expect(rootFirst?.hasAttribute('data-highlighted')).toBe(true);
+    expect(readMatchedChars('val:project:loro')).toBe('loroloro');
+
+    await dispatchKey('Enter');
+    expect(onSelectProject).toHaveBeenCalledWith('loro');
+    expect(getInput().value).toBe('');
+
+    onSelectProject.mockClear();
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'subscope-full-path',
+            initialValue: '/project loro-dev/loro',
+            controller,
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(readMatchedChars('project:loro')).toBe('loro-dev/loro');
+
+    await dispatchKey('Enter');
+    expect(onSelectProject).toHaveBeenCalledWith('loro');
+
+    onSelectProject.mockClear();
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'mid-sentence-fuzzy',
+            initialValue: 'check /loroloro',
+            controller,
+          }),
+          testI18n
+        )
+      );
+    });
+    const midFirst = getHub()!.querySelector('[data-slash-index="0"]');
+    expect(midFirst?.getAttribute('data-slash-item-id')).toBe('val:project:loro');
+    expect(midFirst?.hasAttribute('data-highlighted')).toBe(false);
+
+    await dispatchKey('Enter');
+    expect(onSelectProject).not.toHaveBeenCalled();
+    expect(getInput().value).toBe('check /loroloro');
+  });
+
+  it('ranks a picked Prompt above unused built-in share actions on the next search, without passing an exact match or an exact agent command', async () => {
+    const controller: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'focus',
+        share: {
+          onPublicLink: vi.fn(),
+          team: { status: 'available', label: 'Share with team…', onShare: vi.fn() },
+        },
+      },
+    };
+    const sharePrompt = {
+      value: 'prompt-shortcut:share-public',
+      label: 'share-public',
+      insertText: '/share-public',
+      kind: 'prompt_shortcut' as const,
+      icon: 'prompt_shortcut' as const,
+      title: '/share-public',
+      hint: 'Publish and post the link',
+    };
+    const promptShortcutSource = {
+      enabled: true,
+      status: 'ready' as const,
+      getCandidates: () => [sharePrompt],
+    };
+    const promptId = 'prompt:prompt-shortcut:share-public';
+    const renderedIds = () =>
+      Array.from(getHub()!.querySelectorAll('[data-slash-item-id]')).map((node) =>
+        node.getAttribute('data-slash-item-id')
+      );
+    const open = async (key: string, availableCommands?: Array<{ name: string }>) => {
+      await act(async () => {
+        root.render(
+          withTestI18n(
+            createElement(Harness, {
+              key,
+              initialValue: '/share',
+              controller,
+              promptShortcutSource,
+              availableCommands,
+            }),
+            testI18n
+          )
+        );
+      });
+    };
+
+    await open('before-pick');
+    expect(renderedIds()).toEqual([
+      'cat:session-share',
+      'share:team',
+      promptId,
+      'share:public-link',
+      'cat:session-actions',
+    ]);
+    await dispatchKey('ArrowDown');
+    await dispatchKey('ArrowDown');
+    await dispatchKey('Enter');
+    expect(getInput().value).toBe('/share-public ');
+
+    // Exact matches keep leading; among prefix matches the picked Prompt now comes first.
+    await open('after-prompt-pick');
+    expect(renderedIds()).toEqual([
+      'cat:session-share',
+      promptId,
+      'share:team',
+      'share:public-link',
+      'cat:session-actions',
+    ]);
+    await dispatchKey('Enter');
+    expect(getInput().value).toBe('/share ');
+
+    // A heavily picked local exact match still never passes the agent's exact `/share`.
+    await open('exact-command', [{ name: 'share' }]);
+    expect(renderedIds().slice(0, 3)).toEqual(['command:share', 'cat:session-share', promptId]);
   });
 });

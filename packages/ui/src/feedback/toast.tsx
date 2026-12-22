@@ -3,6 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import type { ReactNode } from 'react';
 import { Button } from '../button/button';
 import { appendClassName } from '../internal/class-name';
+import { useUiLabels } from '../labels/labels';
 import { CrossGlyph } from '../internal/glyphs';
 import { useForcedThemeClassNames } from '../theme/theme';
 import { feedbackSurface as surface, isHidden } from './surface';
@@ -45,7 +46,9 @@ function toneOf(type: string | undefined): FeedbackTone {
  * same block an Alert is: the tone's mark, a title, the sentence under it, and
  * whatever answers it.
  */
-function ToastList({ closeLabel = 'Close' }: { closeLabel?: string }) {
+function ToastList({ closeLabel: explicitCloseLabel }: { closeLabel?: string }) {
+  const labels = useUiLabels();
+  const closeLabel = explicitCloseLabel ?? labels.close;
   const { toasts } = BaseToast.useToastManager();
   return (
     <>

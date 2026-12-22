@@ -2,9 +2,13 @@
 //! for [`super::CloudCoordinator`] and [`super::CloudSyncHandle`].
 use super::{CloudCoordinator, DataPlaneRoom, RoomSyncEntry, WorkspaceCloudLink};
 use crate::loro_streams::SseEvent;
-use lody_ports::{PortError, PortErrorKind, PortResult, RemoteMachinePresence, RemoteSyncHandle};
+use lody_ports::{
+    DataPlaneDelta, PortError, PortErrorKind, PortResult, RemoteMachinePresence, RemoteSyncHandle,
+    WorkspaceId,
+};
 use loro::LoroValue;
 use loro::awareness::EphemeralStore;
+use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -441,6 +445,12 @@ impl CloudCoordinator {
     }
 }
 
+impl Drop for super::CloudSyncHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl RemoteSyncHandle for super::CloudSyncHandle {
     fn shutdown(&self) {
         self.root_cancel.cancel();
@@ -630,6 +640,88 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
         let sid = session_id.to_string();
         self.rt
             .block_on(async move { coord.dispatch_remote_session_rooms(&ws, &sid).await })
+    }
+}
+
+fn is_non_dispatch_meta_bundle_key(raw_key: &str) -> bool {
+    if !raw_key.starts_with('[') || !raw_key.contains("lastMessageAt") {
+        return false;
+    }
+    let Ok(segs) = serde_json::from_str::<Vec<Value>>(raw_key) else {
+        return false;
+    };
+    segs.len() == 3
+        && segs[0].as_str() == Some("m")
+        && segs[1]
+            .as_str()
+            .is_some_and(|s| s.strip_prefix("session-").is_some_and(|id| !id.is_empty()))
+        && segs[2].as_str() == Some("lastMessageAt")
+}
+
+/// Positively confirms a Meta delta only updates live `["m", "session-<id>", "lastMessageAt"]`
+/// fields via Flock JSON `version: 0` so binary deltas, missing/unknown versions, and
+/// unknown/control/lifecycle mutations never skip owner sync.
+pub(super) fn meta_delta_skips_owner_sync(delta: &DataPlaneDelta) -> bool {
+    let DataPlaneDelta::FlockJson { bundle } = delta else {
+        return false;
+    };
+    let Some(bundle_obj) = bundle.as_object() else {
+        return false;
+    };
+    if !bundle_obj
+        .keys()
+        .all(|k| matches!(k.as_str(), "version" | "entries"))
+    {
+        return false;
+    }
+    if bundle_obj.get("version").and_then(Value::as_u64) != Some(0) {
+        return false;
+    }
+    let Some(entries) = bundle_obj.get("entries").and_then(Value::as_object) else {
+        return false;
+    };
+    if entries.is_empty() {
+        return false;
+    }
+    entries.iter().all(|(raw_key, record_val)| {
+        is_non_dispatch_meta_bundle_key(raw_key)
+            && record_val.as_object().is_some_and(|rec| {
+                rec.get("c").is_some_and(Value::is_string)
+                    && rec.get("d").is_some_and(|v| !v.is_null())
+            })
+    })
+}
+
+#[cfg(test)]
+pub(super) fn meta_deltas_skip_owner_sync(deltas: &[DataPlaneDelta]) -> bool {
+    !deltas.is_empty() && deltas.iter().all(meta_delta_skips_owner_sync)
+}
+
+impl CloudCoordinator {
+    pub(super) async fn session_belongs_to_local_machine(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> bool {
+        let sync_port = Arc::clone(&self.ctx.sync_port);
+        let ws = WorkspaceId(workspace_id.to_string());
+        let sid = session_id.to_string();
+        let mid = self.ctx.machine_id.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(Some(fields)) = sync_port.read_session_meta_fields_map(&ws, &sid) {
+                return fields
+                    .get("machineId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(mid.as_str());
+            }
+            sync_port
+                .list_machine_sessions_needing_dispatch(&ws, &mid)
+                .map(|list| list.into_iter().any(|info| info.session_id == sid))
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 

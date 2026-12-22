@@ -1,0 +1,201 @@
+---
+title: "CLI：セッション・プロジェクト・Git"
+description: lody session、project、machine（restore-id を含む）、github、git-host、git-identity コマンドの完全リファレンスです。
+---
+
+# CLI：セッション・プロジェクト・Git
+
+このページでは、日常のセッション実行、ローカルプロジェクト登録、マシン確認・ID 復元、および Git / GitHub / GitLab 関連のコマンドを解説します。インストール、デーモンモード、ワークスペースユーティリティについては [CLI リファレンス](/ja/docs/cli)をご覧ください。
+
+## lody session
+
+ローカルでエージェントを動かすコマンド（`create`、`chat`、`cancel`、`inbox deliver`）には、そのマシン上で `lody daemon start` または `lody start` が稼働している必要があります。読み取りおよびライフサイクル管理コマンド（`list`、`observe`、`history`、`show`、`status`、`rename`、`archive`、`restore`、`delete`）はログインとワークスペースアクセス権のみで実行できます。`sessionId` は位置引数または環境変数 `LODY_SESSION_ID` で指定可能です。
+
+| サブコマンド | 用途 | ローカルデーモン要否 |
+| --- | --- | --- |
+| `lody session create` | GitHub リポジトリまたはローカルプロジェクトで新規セッションを開始 | 必要 |
+| `lody session chat` | 追加ターンを送信（`queue` または `--steer`） | 必要 |
+| `lody session cancel` | 現在実行中のターンをキャンセル | 必要 |
+| `lody session list` | ワークスペースのセッションを一覧表示・絞り込み | 不要 |
+| `lody session observe` | スナップショット出力、または JSONL ライフサイクルイベントのライブ配信 | 不要 *（クラウドログイン）* |
+| `lody session history` | ユーザー向け可視トランスクリプト履歴を読み取り | 不要 |
+| `lody session show` | セッションのメタデータ、ワークスペース紐付け、件数情報を表示 | 不要 |
+| `lody session status` | 現在のセッション実行ステータスを表示 | 不要 |
+| `lody session rename` | セッション名を変更（`LODY_SESSION_ID` 利用時は `--title` 推奨） | 不要 |
+| `lody session archive` | セッションをアクティブ一覧からアーカイブへ移動 | 不要 |
+| `lody session restore` | アーカイブ済みセッションを復元 | 不要 |
+| `lody session delete` | アーカイブ済みセッションを完全削除し、Worktree クリーンアップを予約 | 不要 |
+| `lody session inbox deliver` | 外部ホストイベントを Session Inbox へキュー入力として配信 | 必要 |
+
+### 作成・チャット・添付ファイル
+
+```bash
+# 連携済み GitHub リポジトリでセッションを開始
+lody session create --workspace my-team --agent-config codex \
+  --repo owner/repo --branch main "Fix the failing OAuth tests"
+
+# ローカルプロジェクト上で独立 Worktree と Agent Role を使って開始
+lody session create --workspace my-team --agent-role reviewer \
+  --local-project . --worktree --attach ./error.log "Investigate this crash"
+
+# 既存セッションへ続行メッセージやステアを送信
+lody session chat <sessionId> "Add regression tests for the fix"
+lody session chat <sessionId> --steer "Prioritize the token-refresh race first"
+lody session cancel <sessionId>
+```
+
+`create` / `chat` の主なフラグ：
+
+- `--agent-config <idOrName>` または `--agent-role <idOrName>`（Role のマシン・プロバイダー・実行設定は個別の上書き指定より優先されます）。
+- `--repo <owner/repo>` または `--local-project <id|name|path>`（排他指定）。独立したローカル Git Worktree を使うには `--worktree`、開始ブランチ指定には `--branch <name>` を追加。
+- `--mode <id>`、`--model <id>`、`--mcp-server-ids <json>`（`[]` ですべて無効化）、繰り返し指定可能な `--env KEY=VALUE`。
+- プロンプト入力は位置引数、`--prompt`、`--prompt-file <path|->`、または stdin から指定可能。
+- 繰り返し指定可能な `--attach <path>`：送信前にローカルファイルを読み込みます（最大 **8 個の非空ファイル**、各 **100 MiB** まで。上限内の対応画像は視覚入力として維持）。
+- `chat` 専用：`--delivery-mode <queue|steer>`（`--steer` は短縮指定であり、`--wait` とは併用不可）。
+- `--wait` と `--timeout <seconds>` でターン完了まで待機してから終了。
+
+### 確認・監視・ライフサイクル管理
+
+```bash
+# ワークスペースセッションを絞り込み
+lody session list --workspace my-team --query parser --agent-role-id ROLE_ID --json
+lody session list --workspace my-team --archived
+
+# 可視トランスクリプトを読み取り（内部推論やツールノイズを除外）
+lody session history <sessionId> --limit 20 --reverse
+lody session history <sessionId> --all --jsonl
+
+# 入力送信や未読状態の変更なしにライブのターンイベントをストリーム監視
+lody session observe <sessionId> --jsonl --follow
+lody session observe --workspace my-team --all --jsonl --follow
+
+# メタデータ確認、名前変更、アーカイブ、復元、削除
+lody session show <sessionId> --json
+lody session status <sessionId> --json
+lody session rename <sessionId> "Fix OAuth refresh race"
+lody session archive <sessionId>
+lody session restore <sessionId>
+lody session delete <sessionId>
+```
+
+- `session observe --jsonl --follow` はバージョン付きの `snapshot`、`ready`、`session.changed`、`turn.started`、`turn.finished`、`session.removed` イベントを出力します（Ctrl+C でエージェントを止めずに監視のみ終了）。
+
+### 外部イベントの配信（`session inbox deliver`）
+
+Webhook や CI フックなどの外部ホストイベントを、セッションの受信キューへパイプ配信できます。
+
+```bash
+echo '{"text":"CI build #412 failed on linux-x64"}' | \
+  lody session inbox deliver --session <sessionId> --source ci --label "GitHub Actions"
+```
+
+`--source <slug>`、`--label <text>`、`--session <id>`（ペイロードまたは `LODY_SESSION_ID` へフォールバック）、`--socket <path>` をサポートします。
+
+## lody project
+
+ローカルプロジェクトディレクトリを登録・一覧表示したり、ワークスペースのプロジェクトカタログをリモート参照したりします。
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `lody project add [path]` | このマシン上のローカルプロジェクトディレクトリを登録 |
+| `lody project list` | ローカルデーモン経由でローカルプロジェクト一覧を取得、またはクラウドワークスペースカタログを検索 |
+| `lody project delete` | 登録済みローカルプロジェクトを削除 |
+| `lody project worktree` | ワークツリーのスクリプトを表示、設定、削除します |
+
+```bash
+lody project add .
+lody project list
+lody project list --workspace my-team --kind local --machine build-box --json
+lody project list --workspace my-team --kind github --all-pages --json
+```
+
+ワークスペース一覧はデフォルトで 1 ページ 20 件を返します。`--limit`（1〜100）、`--query`、`--cursor`、`--all-pages` で調整できます。
+
+## lody machine
+
+ワークスペースマシンを確認するか、以前のローカルマシン ID をオフラインで復元します。
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `lody machine list` | オンライン状態付きでワークスペースのマシン一覧を表示（`--online-only`、`--online-status online\|offline\|unknown`、`--include-acp-capabilities`、`--include-agents`、`--json`） |
+| `lody machine restore-id <machineId>` | 再インストールやローカル状態消失後に、以前のローカルマシン ID をオフラインで復元 |
+
+```bash
+lody machine list --workspace my-team --online-only
+lody machine restore-id <previous-machine-id>
+# その後、Lody デスクトップを再起動するか `lody daemon start` を実行して復元した ID で再接続
+```
+
+## lody github
+
+**Settings → Git integrations → GitHub** でワークスペースに連携済みの GitHub リポジトリを一覧表示します。
+
+```bash
+lody github list --workspace my-team
+lody github list --workspace my-team --json
+```
+
+## lody git-host
+
+マシン単位の GitLab およびセルフホスト GitLab インスタンスを検出・管理します（ローカルの `~/.lody/git-hosts.json` およびパーミッション `0600` の `~/.lody/git-host-credentials.json` に保存。詳しくは [GitLab 連携](/ja/docs/gitlab)を参照）。
+
+| サブコマンド | 用途 |
+| --- | --- |
+| `lody git-host discover` | ローカルリポジトリ、`glab`、`~/.ssh/config`、`GITLAB_HOST` をスキャン（`--no-probe`、`--json`） |
+| `lody git-host list` | このマシンで設定済み・検出済みの Git ホストを一覧表示（`--probe`） |
+| `lody git-host add --url <url>` | GitLab ホストを追加・更新（サブパス、独自 CA、SSH エイリアス、stdin トークン対応） |
+| `lody git-host test <target>` | 接続性、アカウント名義、GitLab バージョン、API モードを検証 |
+| `lody git-host remove <instanceId>` | 手動設定したホストと保存済みトークンを削除 |
+
+```bash
+lody git-host discover
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --auth-mode auto \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host remove gitlab:git.corp.internal/gitlab
+```
+
+`git-host add` のその他のフラグ：`--auth-mode <auto|pat|env|cli>`、`--env-var <name>`、`--insecure-skip-verify`、`--clear-token`。
+
+## lody git-identity
+
+ワークスペース内で自分が開始するセッションに適用する Git 作成者 / コミッターアイデンティティを設定します（**Settings → Preferences → Advanced → Git commit identity** からも設定可能）。
+
+```bash
+# 保存済み設定とカレントディレクトリで有効なアイデンティティを確認
+lody git-identity show --workspace my-team
+
+# GitHub noreply メールを使用し、自分のマシン上のローカル Git 設定も常に上書き
+lody git-identity set --workspace my-team --mode github-noreply --override
+
+# カスタム名とメールを使用（自分のマシンではフォールバック、共有マシンでは常に適用）
+lody git-identity set --workspace my-team --mode custom \
+  --name "Alice Work" --email "alice@company.com" --no-override
+
+# auto へリセット（マシン / リポジトリ Git 設定 -> GitHub noreply -> Lody アカウント）
+lody git-identity reset --workspace my-team
+```
+
+共有マシンや他メンバーのマシンでは、Lody はそのマシンのローカル Git 設定を引き継がず、常にあなたの設定済みアイデンティティを適用します。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/cli" title="CLI リファレンス">
+    インストール、デーモンモード、アップグレード、ワークスペース、全 28 コマンド一覧へ戻ります。
+  </Card>
+  <Card href="/ja/docs/cli-automation" title="CLI：エージェント・MCP・Today・オートメーション">
+    AI Providers、Agent Roles、MCP サーバー、Today ノート、スケジュール、オートメーションを管理します。
+  </Card>
+  <Card href="/ja/docs/session" title="セッションとタブ">
+    アプリ内での分岐、サイドチャット、タブ、アーカイブの仕組みを確認します。
+  </Card>
+  <Card href="/ja/docs/gitlab" title="GitLab 連携">
+    GitLab.com および企業向けセルフホスト GitLab インスタンスのセットアップガイドです。
+  </Card>
+</Cards>

@@ -14,7 +14,7 @@ once per ready PR or merge group. Empty plans still report `Tests`, and uncertai
 [Merge admission](../workflow-security.md#merge-admission) uses both required
 checks on each queued commit without cancelling in-flight merge groups. See the
 [queue and test planning decision](../../.agents/notes/implemented/testing/2026-12-05-merge-queue-ci.md).
-Every Lody typecheck uses tsgo ([typecheck decision](../../.agents/notes/implemented/testing/2026-11-23-ci-typecheck-tsgo.md)).
+Every Lody typecheck uses tsrs ([typecheck decision](../../.agents/notes/implemented/testing/2026-12-21-typecheck-tsrs.md)).
 `Tests (components 1/2)` and `Tests (components 2/2)` restore `main`'s content-addressed
 Vitest `fsModuleCache` read-only (populated by [`pnpm-store-cache.yml`](pnpm-store-cache.yml)).
 

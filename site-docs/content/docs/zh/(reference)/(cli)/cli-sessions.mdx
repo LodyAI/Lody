@@ -1,0 +1,223 @@
+---
+title: CLI：会话、项目与 Git
+description: 查阅 lody session、project、machine（含 restore-id）、github、git-host 与 git-identity 命令参考。
+---
+
+# CLI：会话、项目与 Git
+
+本页汇总日常会话操作、本地项目注册、机器配对与恢复以及 Git / GitHub / GitLab 相关命令。安装、Daemon 模式与工作区命令请见 [CLI 命令参考](/zh/docs/cli)。
+
+## lody session
+
+需要在本机执行 Agent 的子命令（`create`、`chat`、`cancel`、`inbox deliver`）要求本机已运行 `lody daemon start` 或 `lody start`；查询与生命周期管理命令（`list`、`observe`、`history`、`show`、`status`、`rename`、`archive`、`restore`、`delete`）仅需登录及工作区访问权限。`sessionId` 可通过位置参数或环境变量 `LODY_SESSION_ID` 传入。
+
+| 子命令 | 用途 | 需要本地 Daemon |
+| --- | --- | --- |
+| `lody session create` | 在 GitHub 仓库或本地项目上新建会话 | 是 |
+| `lody session chat` | 向已有会话发送下一轮消息（`queue` 或 `--steer`） | 是 |
+| `lody session cancel` | 取消当前运行中的轮次 | 是 |
+| `lody session list` | 列出并筛选工作区会话 | 否 |
+| `lody session observe` | 打印状态快照或持续流式订阅 JSONL 生命周期事件 | 否*（需云端登录）* |
+| `lody session history` | 读取用户可见对话历史 | 否 |
+| `lody session show` | 查看会话元数据、工作区绑定与轮次计数 | 否 |
+| `lody session status` | 查看会话当前运行状态 | 否 |
+| `lody session rename` | 重命名会话（配合 `LODY_SESSION_ID` 建议用 `--title`） | 否 |
+| `lody session archive` | 归档会话（从活跃列表移出） | 否 |
+| `lody session restore` | 恢复已归档会话 | 否 |
+| `lody session delete` | 彻底删除已归档会话并排队清理 Worktree | 否 |
+| `lody session inbox deliver` | 将外部宿主机事件作为排队输入投递到会话收件箱 | 是 |
+
+### 创建会话、续聊与附件
+
+```bash
+# 在已关联的 GitHub 仓库上新建会话
+lody session create --workspace my-team --agent-config codex \
+  --repo owner/repo --branch main "修复 OAuth 刷新失败测试"
+
+# 使用 Agent 角色在本地项目开启独立 Worktree 并附带日志文件
+lody session create --workspace my-team --agent-role reviewer \
+  --local-project . --worktree --attach ./error.log "排查这份崩溃日志"
+
+# 继续对话、运行中引导或取消当前轮次
+lody session chat <sessionId> "为这个修复补齐回归测试"
+lody session chat <sessionId> --steer "先优先排查 token 刷新竞态问题"
+lody session cancel <sessionId>
+```
+
+`create` / `chat` 常用参数：
+
+- `--agent-config <idOrName>` 或 `--agent-role <idOrName>`（使用 Role 时，Role 绑定的机器、Provider 与运行配置优先生效）。
+- `--repo <owner/repo>` 与 `--local-project <id|name|path>` 互斥；本地 Git 项目可加 `--worktree` 创建隔离工作树，用 `--branch <name>` 指定起始分支。
+- `--mode <id>`、`--model <id>`、`--mcp-server-ids <json>`（传 `[]` 禁用全部）、可重复 `--env KEY=VALUE`。
+- 提示词支持位置参数、`--prompt`、`--prompt-file <path|->` 或标准输入。
+- 可重复 `--attach <path>`：在发送前从本机读取附件（最多 **8 个非空文件**，单个上限 **100 MiB**；未超图片大小限制的支持格式按视觉图片输入）。
+- `chat` 专属：`--delivery-mode <queue|steer>`（`--steer` 为简写，不能与 `--wait` 同时使用）。
+- `--wait` 与 `--timeout <秒>`：阻塞等待本轮回复完成后退出。
+
+### 检索、实时观察与生命周期管理
+
+```bash
+# 筛选工作区会话
+lody session list --workspace my-team --query parser --agent-role-id ROLE_ID --json
+lody session list --workspace my-team --archived
+
+# 读取用户可见对话历史（自动过滤内部思考与工具噪音）
+lody session history <sessionId> --limit 20 --reverse
+lody session history <sessionId> --all --jsonl
+
+# 只读订阅会话或整个工作区的实时生命周期事件（不改变未读态）
+lody session observe <sessionId> --jsonl --follow
+lody session observe --workspace my-team --all --jsonl --follow
+
+# 查看元数据、重命名、归档、恢复与彻底删除
+lody session show <sessionId> --json
+lody session status <sessionId> --json
+lody session rename <sessionId> "修复 OAuth 刷新竞态"
+lody session archive <sessionId>
+lody session restore <sessionId>
+lody session delete <sessionId>
+```
+
+- `session observe --jsonl --follow` 会输出版本化的 `snapshot`、`ready`、`session.changed`、`turn.started`、`turn.finished` 与 `session.removed` 事件；按 Ctrl+C 仅停止观察，不会取消 Agent 运行。
+
+### 外部事件投递（`session inbox deliver`）
+
+将外部宿主机事件（例如 Webhook 或 CI 回调）作为排队消息投递进指定会话的收件箱：
+
+```bash
+echo '{"text":"CI build #412 failed on linux-x64"}' | \
+  lody session inbox deliver --session <sessionId> --source ci --label "GitHub Actions"
+```
+
+支持 `--source <slug>`、`--label <显示名>`、`--session <id>`（默认取负载中的 `session` 或 `LODY_SESSION_ID`）与 `--socket <path>`。
+
+## lody project
+
+管理本地项目目录注册，或在无本地 Daemon 时远程查询工作区项目目录：
+
+| 子命令 | 用途 |
+| --- | --- |
+| `lody project add [path]` | 在本机注册本地项目目录 |
+| `lody project list` | 默认通过本机 Daemon 列出本地项目；传 `--workspace` / `--catalog` 可查云端目录 |
+| `lody project delete` | 删除已注册的本地项目 |
+| `lody project worktree` | 查看、设置或清除 Worktree 脚本 |
+
+```bash
+lody project add .
+lody project list
+lody project list --workspace my-team --kind local --machine build-box --json
+lody project list --workspace my-team --kind github --all-pages --json
+```
+
+工作区列表默认每页返回 20 条，可配合 `--limit`（1–100）、`--query`、`--cursor` 或 `--all-pages` 翻页。
+
+### 本地项目的 Worktree 脚本
+
+启动本机守护进程后，用项目根目录或 `lody project list --json` 返回的 `localProjectId` 指定项目。
+要给多个项目设置同一份清理脚本，可以在每台机器上运行以下循环。
+
+```bash
+for project in ./api ./web; do
+  lody project worktree set "$project" cleanup --file cleanup.sh || break
+done
+lody project worktree get ./api cleanup --json
+lody project worktree set ./api setup --shell powershell --file - < setup.ps1
+lody project worktree clear ./api cleanup --shell bash
+```
+
+选择 `setup` 或 `cleanup`。Windows 默认使用 `powershell`，其他平台默认使用 `bash`。
+`--file -` 从标准输入读取 UTF-8 文本。输入为空时，命令拒绝写入。
+`clear` 只清除所选脚本。三个命令都支持 `--json`。只有 `get` 输出脚本正文。
+未配置脚本时，普通输出为空，JSON 返回 `script: null`。
+
+如果多个工作区注册了同一个项目，用 `--workspace <id>` 指定一条注册记录。
+这些工作区共用本机的项目脚本。命令不会修改 GitHub 共享仓库设置，也不会批准脚本执行。
+
+## lody machine
+
+查询工作区机器，或离线恢复本地机器 ID：
+
+| 子命令 | 用途 |
+| --- | --- |
+| `lody machine list` | 列出工作区机器及在线状态（`--online-only`、`--online-status online\|offline\|unknown`、`--include-acp-capabilities`、`--include-agents`、`--json`） |
+| `lody machine restore-id <machineId>` | 重装系统或本地状态丢失后离线恢复原有本地机器 ID |
+
+```bash
+lody machine list --workspace my-team --online-only
+lody machine restore-id <previous-machine-id>
+# 恢复后请重启 Lody 桌面端或运行 `lody daemon start` 以旧身份重新上线
+```
+
+## lody github
+
+列出已在 **设置 → Git 集成 → GitHub** 中关联到指定工作区的仓库：
+
+```bash
+lody github list --workspace my-team
+lody github list --workspace my-team --json
+```
+
+## lody git-host
+
+发现并管理机器级 GitLab 与自建 GitLab 实例（配置仅保存在本机 `~/.lody/git-hosts.json` 及 `0600` 权限的 `~/.lody/git-host-credentials.json`；详见 [GitLab 与自建 Git](/zh/docs/gitlab)）：
+
+| 子命令 | 用途 |
+| --- | --- |
+| `lody git-host discover` | 扫描本地仓库、`glab`、`~/.ssh/config` 与 `GITLAB_HOST`（`--no-probe`、`--json`） |
+| `lody git-host list` | 列出本机已配置与已发现的 Git 实例（`--probe`） |
+| `lody git-host add --url <url>` | 新增或更新 GitLab 实例（支持子路径、企业 CA、SSH 别名与 stdin Token） |
+| `lody git-host test <target>` | 测试连通性、账号身份、GitLab 版本与 API 模式 |
+| `lody git-host remove <instanceId>` | 移除手动配置的实例并删除本机保存的 Token |
+
+```bash
+lody git-host discover
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --auth-mode auto \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host remove gitlab:git.corp.internal/gitlab
+```
+
+`git-host add` 还支持 `--auth-mode <auto|pat|env|cli>`、`--env-var <变量名>`、`--insecure-skip-verify` 与 `--clear-token`。
+
+## lody git-identity
+
+设置你在指定工作区发起会话时使用的 Git 作者与提交者身份（界面入口为 **设置 → 偏好设置 → 高级 → Git 提交身份**）：
+
+```bash
+# 查看已保存偏好及当前目录生效身份
+lody git-identity show --workspace my-team
+
+# 使用 GitHub 匿名 noreply 邮箱，并在自己的机器上强制覆盖本地 Git 配置
+lody git-identity set --workspace my-team --mode github-noreply --override
+
+# 使用自定义姓名与邮箱（在自己的机器上作为兜底，在共享机器上始终生效）
+lody git-identity set --workspace my-team --mode custom \
+  --name "Alice Work" --email "alice@company.com" --no-override
+
+# 重置为自动模式（本地 Git 配置 -> GitHub noreply -> Lody 账号）
+lody git-identity reset --workspace my-team
+```
+
+在同事或团队共享机器上，Lody 绝不会沿用对方机器的本地 Git 配置，始终应用你自己的身份设置。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/cli" title="CLI 命令参考">
+    返回查看安装、Daemon 模式、升级卸载、工作区与 28 个命令总览。
+  </Card>
+  <Card href="/zh/docs/cli-automation" title="CLI：Agent、MCP、Today 与自动化">
+    查阅 AI Providers、Agent 角色、MCP、Today 笔记、定时任务与自动化命令。
+  </Card>
+  <Card href="/zh/docs/session" title="会话与标签页">
+    了解分叉、侧边对话、标签页与归档机制。
+  </Card>
+  <Card href="/zh/docs/gitlab" title="GitLab 与自建 Git">
+    查阅 GitLab.com 与企业自建实例的完整接入步骤。
+  </Card>
+</Cards>

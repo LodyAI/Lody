@@ -1,5 +1,6 @@
-import { renderBootFailure } from '@lody/components/lib/boot-failure'
+import { renderBootFailure, resolveBootFailureLanguage } from '@lody/components/lib/boot-failure'
 import { getIpcServices } from '@lody/components/lib/electron-ipc-client'
+import { RECOVERY_PAGE_COPY } from './recovery-copy'
 
 // Entry script for `recovery.html`. The main process loads this page after a
 // renderer failure (did-fail-load, render-process-gone, preload-error). Error
@@ -10,8 +11,12 @@ if (!rootElement) {
   throw new Error('Missing #root element on recovery page.')
 }
 
+// Same language rule as the boot-failure page this renders: stored choice, else the OS.
+const copy = RECOVERY_PAGE_COPY[resolveBootFailureLanguage()]
+document.title = copy.documentTitle
+
 const params = new URLSearchParams(window.location.hash.slice(1))
-const message = params.get('message') ?? 'Lody could not load the main window.'
+const message = params.get('message') ?? copy.fallbackMessage
 const details = params.get('details') ?? ''
 const source = params.get('source') ?? 'unknown'
 

@@ -28,8 +28,8 @@ describe('isSafeAuthRedirect', () => {
   });
 
   it('allows lody.ai subdomains over https', () => {
-    expect(isSafeAuthRedirect('https://feedback.lody.ai/post/abc', { appOrigin: APP_ORIGIN })).toBe(
-      'https://feedback.lody.ai/post/abc'
+    expect(isSafeAuthRedirect('https://app.lody.ai/post/abc', { appOrigin: APP_ORIGIN })).toBe(
+      'https://app.lody.ai/post/abc'
     );
     expect(isSafeAuthRedirect('https://lody.ai/landing', { appOrigin: APP_ORIGIN })).toBe(
       'https://lody.ai/landing'
@@ -37,7 +37,7 @@ describe('isSafeAuthRedirect', () => {
   });
 
   it('rejects http lody.ai URLs', () => {
-    expect(isSafeAuthRedirect('http://feedback.lody.ai', { appOrigin: APP_ORIGIN })).toBeNull();
+    expect(isSafeAuthRedirect('http://app.lody.ai', { appOrigin: APP_ORIGIN })).toBeNull();
   });
 
   it('rejects foreign domains', () => {

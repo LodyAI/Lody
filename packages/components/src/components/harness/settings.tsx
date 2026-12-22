@@ -25,6 +25,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Wrench,
   type LucideIcon,
 } from 'lucide-react';
 import type { MachineId, MachineViewMeta } from '@lody/shared';
@@ -35,7 +36,14 @@ import { presumedOnlineMachineIdsAtom } from '@/atoms/presence';
 import { useMachineActions } from '@/hooks/use-machine-actions';
 import { canDeleteOfflineMachine } from '@/lib/machine-deletion';
 
-import { ModelsPanel, PermissionsPanel, PluginsPanel, ProvidersPanel, Section } from './panels';
+import {
+  ModelsPanel,
+  PermissionsPanel,
+  PluginsPanel,
+  ProvidersPanel,
+  Section,
+  ToolsPanel,
+} from './panels';
 import {
   useActiveDevice,
   useDeviceManagement,
@@ -65,6 +73,7 @@ export type HarnessPage =
   | 'devices'
   | 'providers'
   | 'models'
+  | 'tools'
   | 'plugins'
   | 'permissions'
   | 'support';
@@ -103,6 +112,7 @@ export function Settings({
   const navItems: NavItem[] = [
     { id: 'providers', label: t('harness.nav.providers', 'Providers'), icon: KeyRound },
     { id: 'models', label: t('harness.nav.models', 'Models'), icon: Boxes },
+    { id: 'tools', label: t('harness.nav.tools', 'Tools'), icon: Wrench },
     { id: 'plugins', label: t('harness.nav.plugins', 'Plugins'), icon: Blocks },
     { id: 'permissions', label: t('harness.nav.permissions', 'Permissions'), icon: ShieldCheck },
     { id: 'devices', label: t('harness.nav.devices', 'Devices'), icon: MonitorSmartphone },
@@ -177,6 +187,16 @@ export function Settings({
               )}
             >
               <ModelsPanel />
+            </Section>
+          ) : page === 'tools' ? (
+            <Section
+              title={t('harness.nav.tools', 'Tools')}
+              hint={t(
+                'harness.tools.hint',
+                'How the agent reads, searches and edits files on the selected device.'
+              )}
+            >
+              <ToolsPanel />
             </Section>
           ) : page === 'plugins' ? (
             <Section

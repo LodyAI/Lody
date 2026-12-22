@@ -331,6 +331,8 @@ describe('presence helpers', () => {
     expect(findFreshMachinePresenceState(states, machineId, 100, 20)?.instanceId).toBe(
       freshInstance
     );
+    expect(findFreshSessionPresenceState(states, sessionId, 70, 20)).toBeUndefined();
+    expect(findFreshSessionPresenceState(states, sessionId, 110, 20)).toBeUndefined();
     expect(findFreshSessionPresenceState(states, sessionId, 100, 20)?.status).toEqual({
       type: 'running',
       activity: 'image_generation',
@@ -411,7 +413,7 @@ describe('presence helpers', () => {
     expect([...viewed]).toEqual([sessionId]);
   });
 
-  it('suppresses a mobile push only for a fresh focused desktop of the same user, in any hosted workspace', () => {
+  it('suppresses a mobile push only for a fresh open desktop of the same user, in any hosted workspace', () => {
     const userId = 'Abcdef0123456789Abcdef0123456789';
     const nowMs = 1_790_000_000_000;
     const desktop = (forUser: string, updatedAt: number) => ({

@@ -20,7 +20,7 @@ use std::sync::Arc;
 fn local_host_caller(st: &ServerState) -> VerifiedPrincipal {
     VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: Some(UserId(st.local_user_id.clone())),
+        account_id: Some(UserId(st.current_local_user_id())),
     }
 }
 
@@ -472,7 +472,7 @@ pub(crate) async fn handle_workspace_bundle(
                 return control_err(StatusCode::BAD_REQUEST, "out path is required");
             };
             let out_path = PathBuf::from(out_str);
-            let actor_user_id = st.local_user_id.clone();
+            let actor_user_id = st.current_local_user_id();
             let res = tokio::task::spawn_blocking(move || {
                 bundle_port.export_bundle_with_actor(&workspace_id, &out_path, &actor_user_id)
             })
@@ -500,7 +500,7 @@ pub(crate) async fn handle_workspace_bundle(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let file_path = PathBuf::from(file_str);
-            let actor_user_id = st.local_user_id.clone();
+            let actor_user_id = st.current_local_user_id();
             let res = tokio::task::spawn_blocking(move || {
                 bundle_port.import_bundle_with_actor(
                     &workspace_id,

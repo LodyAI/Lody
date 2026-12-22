@@ -432,20 +432,26 @@ pub struct HostPasskeyAssertResult {
 }
 
 /// `host/auth-token` (Server -> DesktopHost) parameters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostAuthTokenParams {
     pub server_id: String,
     #[serde(default)]
     pub force_refresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_kind: Option<String>,
 }
 
 /// `host/auth-token` (DesktopHost -> Server) result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostAuthTokenResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_epoch_ms: Option<u64>,
 }
@@ -496,6 +502,11 @@ pub struct DaemonStartParams {
     pub workspace_id: Option<WorkspaceId>,
     #[serde(default)]
     pub read_only_offline: bool,
+    /// Optional verified account identifier already known by DesktopHost so
+    /// cold `daemon/start` can scope client reuse without waiting on a
+    /// network-bound `host/auth-token` lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 /// `daemon/stop` request parameters.
@@ -1289,6 +1300,17 @@ pub const UI_CLIENT_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "unlock",
     "complete_pending_wipe",
     "security_code",
+    "desktop_prepare_creation",
+    "desktop_record_created",
+    "desktop_open",
+    "desktop_close",
+    "desktop_status",
+    "desktop_refresh",
+    "desktop_read_identity",
+    "desktop_upgrade_halt",
+    "desktop_ingest_ledger_records",
+    "desktop_ledger_view",
+    "desktop_reset_identity",
 ];
 
 /// Explicit allowlist of E2EE actions permitted for `DesktopHost` (including `export_notification_keys`).
@@ -1325,6 +1347,17 @@ pub const DESKTOP_HOST_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "unlock",
     "complete_pending_wipe",
     "security_code",
+    "desktop_prepare_creation",
+    "desktop_record_created",
+    "desktop_open",
+    "desktop_close",
+    "desktop_status",
+    "desktop_refresh",
+    "desktop_read_identity",
+    "desktop_upgrade_halt",
+    "desktop_ingest_ledger_records",
+    "desktop_ledger_view",
+    "desktop_reset_identity",
 ];
 
 /// Explicit allowlist of read/presence `machine` actions permitted for `UiClient`.

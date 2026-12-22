@@ -120,6 +120,9 @@ const getIpcPushSchemas = (): Partial<{ [K in keyof IpcPushMap]: z.ZodType<IpcPu
     'e2ee.accessLost': z
       .object({ workspaceId: z.string().min(1), reason: z.literal('reader-dropped').optional() })
       .passthrough(),
+    'e2ee.sealingHeld': z
+      .object({ workspaceId: z.string().min(1), held: z.boolean() })
+      .passthrough(),
   };
   return ipcPushSchemas;
 };

@@ -243,6 +243,7 @@ async fn start_test_uds_daemon(
                     exit_on_stdin_eof: false,
                     shutdown_budget: None,
                     external_shutdown: Some(ext_shutdown),
+                    ..Default::default()
                 },
             )
             .await,

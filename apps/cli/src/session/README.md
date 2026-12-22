@@ -86,7 +86,7 @@ Execution publishes typed terminal facts using the frozen invocation requester a
 input turn identity. Input author provenance determines result audience; Session
 containment does not. `onTurnOutcome` is attempted once, even on failure; its consumer
 publishes the latest desktop projection and submits mobile independently (skipped while the
-recipient has a focused desktop). Installing
+recipient has a Lody desktop app open). Installing
 this consumer disables the legacy execution completion sender. Older embedders retain
 that callback. No notification journal, retry or replay. See [notification ownership rules](../lib/notifications/AGENTS.md).
 A notification failure cannot replay Agent execution.
@@ -190,6 +190,9 @@ A notification failure cannot replay Agent execution.
   [specs/session-worktree-lifecycle.md](../../../../specs/session-worktree-lifecycle.md).
   It also cleans `<data>/chats/<rootSessionId>`: deleted roots remove recursively,
   archived roots remove only empty directories, with no scripts or Git operations.
+  `worktree-reclaim.ts` decides whether a long-settled worktree may go and removes it;
+  `worktree-local-files.ts` carries the conversation's gitignored files across that, and
+  across every setup rerun. Both state their invariants at the top of the file.
 
 ## Background
 
@@ -366,18 +369,26 @@ Renderer side: [packages/components/src/components/ai-gui/AGENTS.md](../../../..
 
 ### Dead turns
 
-Whether the last assistant entry is finished is what clients use to choose Stop and
-queue-versus-send, so an entry that no execution will ever finish keeps a session busy
-forever. Only the owning daemon executes a session; with no live runtime there
-(`SessionExecutionService.closeDeadAssistantTurn` checks the active, current and runtime
-turn under the rewrite lease), the entry is dead:
+The latest unfinished assistant keeps Stop and queue controls available even after
+live presence expires. The owning daemon checks for an execution under the rewrite
+lease in `SessionExecutionService.closeDeadAssistantTurn` before closing that entry.
 
 - Stop on that turn closes it: it cancels a still-unsettled user input, then force-finishes
   the entry. Stop still does not run the queue.
 - A dispatch that settles its input before the prompt (interrupted Inbox input already ended)
   closes the entry a crashed run left open, at that failure point. A `processing` input is
   never closed this way: it still owes its crash-recovery run on the same entry. Dispatch
-  checks do not sweep for dead turns; that would read history on every trigger.
+  checks skip idle scans. A promoted queue row triggers one bounded tail check for an
+  orphaned assistant whose input has already settled.
+- Interrupt & Send targets the observed assistant with `pauseInbox: false`. An
+  ownerless interrupt rechecks the queue immediately. A live owner rechecks on
+  release even if the queue signal arrived while busy. The ACP cancellation and
+  termination waits each use their own five-second budget. Termination success
+  unwinds the owner even if the original prompt never returns. On failure the
+  [availability rule](../../../../.agents/notes/implemented/bug-fix/2026-10-29-inbox-no-durable-block.md)
+  detaches the failed instance before the next run. Cleanup uses only the old handles.
+  CLI callers can use `lody session chat <id> <prompt> --delivery-mode interrupt`.
+  The `interrupt_requested` receipt acknowledges the request only.
 - A process end (crash, kill, or shutdown during a running prompt) leaves the input's
   `processingUserMsgId` claim in Session metadata; shutdown keeps it only when the prompt
   was still in flight and the user had not stopped it. When restart dispatch finds that
@@ -562,6 +573,23 @@ which a `Data.TaggedError` without a message getter produces. Only Error and str
 are described. Classifiers keep using `formatErrorMessage`, whose output does not change.
 See the
 [decision](../../../../.agents/notes/implemented/bug-fix/2026-10-16-session-start-failure-attribution.md).
+
+A resume never stops on its repositories. When the working directory of an existing
+conversation cannot be prepared (a missing branch, submodule, project folder or failed setup
+script) or no longer exists, `prepareSessionWorkdir` emits a `sessionWorkspaceResumeDegraded`
+agent warning and continues in a directory the conversation verifiably owned: its Project
+group or worktree directory only while it still resolves to exactly its managed path under
+`<data dir>/repos`, and the user's project folder only for a conversation that worked there
+directly, never for a worktree conversation. Otherwise it uses the Session's default
+directory. A local project no longer registered on this machine reaches the same path instead
+of halting the turn. Credential preparation tolerates the same unresolved Project group members
+on a resume and enrolls managed credentials, ACP initialization skips (with the same warning)
+a Project group directory Member that is unavailable, and the optional `worktreeProject`
+identity is omitted when the local project folder is gone, so the native thread keeps the
+identity it recorded. Group observation skips a member directory whose Git
+top level is not that directory, so an unmaterialized member never records its parent's
+branch. Authorization failures, cancellation and temporary OS errors still fail the start,
+and a new Session still fails on any preparation error.
 
 `startWithTransientRetry` in the execution service starts again after a temporary OS
 failure (`EAGAIN`, `EMFILE`, `ENFILE` or `ENOMEM` anywhere in the cause chain), up to three

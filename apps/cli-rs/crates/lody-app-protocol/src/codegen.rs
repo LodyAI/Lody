@@ -689,10 +689,13 @@ export interface HostPasskeyAssertResult {{
 export interface HostAuthTokenParams {{
   serverId: string;
   forceRefresh?: boolean;
+  targetOrigin?: string;
+  credentialKind?: string;
 }}
 
 export interface HostAuthTokenResult {{
   token?: string;
+  userId?: string;
   expiresAtEpochMs?: number;
 }}
 
@@ -719,6 +722,7 @@ export interface ProfileSwitchResult {{
 export interface DaemonStartParams {{
   workspaceId?: string;
   readOnlyOffline?: boolean;
+  accountId?: string;
 }}
 
 export interface DaemonStopParams {{
@@ -1728,6 +1732,7 @@ fn host_defs() -> Map<String, Value> {
             vec![
                 ("workspaceId", str_schema()),
                 ("readOnlyOffline", bool_schema()),
+                ("accountId", str_schema()),
             ],
             vec![],
         ),

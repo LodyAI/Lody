@@ -623,3 +623,23 @@ scopes and background metadata updates. Three leaks caused them:
 hook in Workspace, Updated and Status modes. Focus moves render no row, and renaming one
 session renders only that row. Per-row overlay mounting (`ui/armed-overlays.tsx`) is not
 applied to sidebar rows yet, so a change that does reach every row is still expensive.
+
+## Session image upload compression
+
+`packages/shared/src/session-image.ts` owns the conservative upload-compression policy
+shared across Web/Electron (and mirrored on iOS/Android), while
+`packages/components/src/lib/session-image-compression.ts` executes it at send time
+inside `session-attachment-preparation.ts`:
+
+- **Browser Canvas is never lossless**: `canvas.toBlob('image/webp', 1)` runs lossy VP8
+  and can inflate screenshots. `browserSessionImageCodec` omits `encodeLossless`, so
+  allowlisted PNG/WebP screenshots, transparent assets, long screenshots (`>= 3:1`),
+  and animated GIF/WebP/APNG stay untouched in Web/Electron without decoding.
+- **Draft intake vs send-time fallback**: `getSessionImageDraftMaxBytes` allows
+  compressible photos (`image/jpeg`) up to 50 MiB into image drafts while gating
+  PNG/WebP/GIF at 5 MiB. Any oversized protected or animated image that reaches send
+  time returns `kind: 'fallback-file'` and uploads intact through the file path rather
+  than dropping frames, alpha, or resolution.
+- **Electron local handoff invariant**: `ElectronLocalAttachmentDraft` makes
+  `localSourcePath` mutually exclusive with compressed image bytes, so `prepareDraftAttachments`
+  cannot silently read the uncompressed disk file after compressing a dropped photo.

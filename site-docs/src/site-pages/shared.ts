@@ -107,10 +107,13 @@ export type SerializedTocItem = Omit<TOCItemType, 'title'> & {
 };
 
 export type DocsRouteData = {
+  searchTitle?: string;
+  hasPreviews: boolean;
   title: string;
   description?: string;
   path: string;
   docPath: string;
+  faqJsonLd?: Record<string, unknown>;
   pageTree: SerializedPageTree;
   toc: SerializedTocItem[];
   slug?: string[];
@@ -120,6 +123,7 @@ export type ChangelogPostRouteData = {
   entry: ChangelogEntry;
   newer?: ChangelogEntry;
   older?: ChangelogEntry;
+  localeFallbacks: Partial<Record<SiteLocale, string>>;
 };
 
 export function localeCode(locale: SiteLocale): SiteBcp47Locale {

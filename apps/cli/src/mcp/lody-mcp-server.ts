@@ -126,6 +126,7 @@ import {
   makeLodyError,
   normalizeSessionPullRequestMeta,
   resolveActiveAssistantTurnId,
+  isManagedRemoteProject,
   resolveProjectGitHubRepo,
   resolveProjectRemoteRepo,
   type LodyOperationItemResult,
@@ -453,10 +454,10 @@ const SESSION_CREATE_WORK_CONTEXT_DESCRIPTION =
 
 const SESSION_CREATE_EFFECTS_GUIDANCE = [
   'Prefer your own native subagent for quick, read-only local exploration; use lody_session_create for independent workspaces, remote machines, Roles, or tracked work.',
-  'Inspect lody_session_create_options.current: workContext local worktree:true = project/session marked as worktree; absent = neither marks it. github = repository worktree; chat = no project. local rootPath = original directory, not session worktree; git reports live branchName, headCommit, remoteBranch, aheadCount, dirty and open pullRequests. Discovery is not auto-injected into prompts.',
+  'Inspect lody_session_create_options.current: workContext local worktree:true = project/session marked as worktree; absent = neither marks it. github/gitlab = repository worktree; chat = no project. local rootPath = original directory, not session worktree; git reports live branchName, headCommit, remoteBranch, aheadCount, dirty and open pullRequests. Discovery is not auto-injected into prompts.',
   'useCurrentSessionAsParent: explicitly false for sidebar conversations (recommended); true only for user-requested Tabs sharing actual directory/worktree + uncommitted files. Tabs require same machine, forbid workContext and nesting. Use standalone=true for an independent top-level conversation whose completion receipt you do not need (fire-and-forget; no automatic wake-up back to this conversation). Use parentConversationId to nest a new sub-conversation under a different existing conversation.',
-  'Independent workContext (target machine):\n- chat: separate directory, no project.\n- local + projectId, worktree:false/omitted: original directory, shared files/uncommitted changes if caller already there; does not select caller session worktree. branch omitted keeps checkout; explicit branch can switch it.\n- local + worktree:true: new isolated worktree; base = branch, else original current branch/default fallback.\n- github + repo: separate worktree; branch = base branch (not new branch name), must exist on origin (BRANCH_NOT_FOUND otherwise); omitted uses repo default.\nNew worktrees do not copy uncommitted files. Same-machine/project non-worktree callers need no Tab to share their original directory.',
-  'workContext omitted: non-Role independent = chat. Role + GitHub caller = caller repo/project base. Role + same-machine Local Project = shared Tab only if parent selector, standalone, and parentConversationId are all omitted; false yields chat. Role + remote Local Project = workspace-enabled linked GitHub repo (default base), else chat; no local branch/file transfer.',
+  'Independent workContext (target machine):\n- chat: separate directory, no project.\n- local + projectId, worktree:false/omitted: original directory, shared files/uncommitted changes if caller already there; does not select caller session worktree. branch omitted keeps checkout; explicit branch can switch it.\n- local + worktree:true: new isolated worktree; base = branch, else original current branch/default fallback.\n- github + repo: separate worktree; branch = base branch (not new branch name), must exist on origin (BRANCH_NOT_FOUND otherwise); omitted uses repo default.\n- gitlab + repo (+ optional baseUrl, default https://gitlab.com): separate worktree on a machine with that GitLab host configured; branch = base branch, omitted uses main/default.\nNew worktrees do not copy uncommitted files. Same-machine/project non-worktree callers need no Tab to share their original directory.',
+  'workContext omitted: non-Role independent = chat. Role + GitHub/GitLab caller = caller repo/project base. Role + same-machine Local Project = shared Tab only if parent selector, standalone, and parentConversationId are all omitted; false yields chat. Role + remote Local Project = workspace-enabled linked GitHub repo (default base), else chat; no local branch/file transfer.',
   'Non-Role: default caller machine/config if applicable, else unique matching/sole target config; ambiguity needs agentConfigId. Omitted compatible mode/model/options inherit matching-provider caller history, else provider defaults. Role: overrides manual machineId/agentConfigId/all run selectors with frozen target/prompt/config; call directly without probing lody_catalog—single-machine Roles resolve automatically and multi-machine Roles return candidate machines if agentRoleMachineId is needed. workContext/mcpServerIds still apply. Omitted MCPs = target-project/workspace defaults, not caller selection; [] = none. Permissions grant access, not directory/file transfer; stay within user authorization.',
   'History is never copied, even for Tabs; the target sees only prompt and attachments. Agent-origin input names source Session for authorized lody_session_history reads. Single attachments transfer selected caller-workspace files, not mount/sync.',
 ].join('\n\n');
@@ -478,6 +479,28 @@ const SessionWorkContextInputSchema = z
           .min(1)
           .optional()
           .describe('Preferred GitHub base; fallback rules above.'),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('gitlab'),
+        repo: z
+          .string()
+          .trim()
+          .min(1)
+          .describe('GitLab repo path, such as group/project or group/sub/project.'),
+        baseUrl: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('GitLab host base URL; omitted defaults to https://gitlab.com.'),
+        branch: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe('Preferred GitLab base; fallback rules above.'),
       })
       .strict(),
     z
@@ -504,6 +527,8 @@ const SessionWorkContextInputSchema = z
       .strict(),
   ])
   .meta({ title: 'WorkContext' });
+
+type SessionWorkContextInput = z.infer<typeof SessionWorkContextInputSchema>;
 
 /** Help serves these fields only through `lody_help({command, section: "legacy"})`. */
 const LEGACY_FIELD = { [HELP_SECTION_KEY]: 'legacy' } as const;
@@ -2083,15 +2108,11 @@ const resolveMcpSessionCreate = (
   let useCurrentSessionAsParent = input.useCurrentSessionAsParent;
   let workContext = input.workContext;
   if (
-    project?.kind === 'github' &&
+    isManagedRemoteProject(project) &&
     useCurrentSessionAsParent !== true &&
     workContext === undefined
   ) {
-    workContext = {
-      kind: 'github',
-      repo: project.repoFullName,
-      ...(project.branch ? { branch: project.branch } : {}),
-    };
+    workContext = summarizeProjectRefForMcp(project);
   } else if (
     project?.kind === 'local' &&
     role.machineId === requester.machineId &&
@@ -2238,50 +2259,62 @@ const buildMcpCreateOptions = (
   if (!workContext) {
     return options;
   }
-  if (workContext.kind === 'chat') {
-    return options;
+  switch (workContext.kind) {
+    case 'chat':
+      return options;
+    case 'github':
+      options.repo = workContext.repo;
+      options.branch = workContext.branch;
+      return options;
+    case 'gitlab':
+      options.gitlabRepo = workContext.repo;
+      if (workContext.baseUrl !== undefined) {
+        options.gitlabBaseUrl = workContext.baseUrl;
+      }
+      options.branch = workContext.branch;
+      return options;
+    case 'local':
+      options.localProject = workContext.projectId;
+      options.worktree = workContext.worktree;
+      options.branch = workContext.branch;
+      return options;
+    default: {
+      const _exhaustive: never = workContext;
+      return _exhaustive;
+    }
   }
-  if (workContext.kind === 'github') {
-    options.repo = workContext.repo;
-  } else {
-    options.localProject = workContext.projectId;
-    options.worktree = workContext.worktree;
-  }
-  options.branch = workContext.branch;
-  return options;
 };
 
-type McpExecutionContext =
-  | { kind: 'chat' }
-  | { kind: 'github'; repo: string; branch?: string }
-  | { kind: 'gitlab'; repo: string; baseUrl: string; branch?: string }
-  | { kind: 'local'; projectId: string; branch?: string; worktree?: true };
-
-const summarizeProjectRefForMcp = (project: ProjectRef | undefined): McpExecutionContext => {
+const summarizeProjectRefForMcp = (project: ProjectRef | undefined): SessionWorkContextInput => {
   if (!project) {
     return { kind: 'chat' };
   }
-  if (project.kind === 'github') {
-    return {
-      kind: 'github',
-      repo: project.repoFullName,
-      ...(project.branch ? { branch: project.branch } : {}),
-    };
+  switch (project.kind) {
+    case 'github':
+      return {
+        kind: 'github',
+        repo: project.repoFullName,
+        ...(project.branch ? { branch: project.branch } : {}),
+      };
+    case 'gitlab':
+      return {
+        kind: 'gitlab',
+        repo: project.remoteRepo.repoPath,
+        baseUrl: project.remoteRepo.baseUrl,
+        ...(project.branch ? { branch: project.branch } : {}),
+      };
+    case 'local':
+      return {
+        kind: 'local',
+        projectId: project.localProjectId,
+        ...(project.branch ? { branch: project.branch } : {}),
+        ...(project.useWorktree === true ? { worktree: true } : {}),
+      };
+    default: {
+      const _exhaustive: never = project;
+      return _exhaustive;
+    }
   }
-  if (project.kind === 'gitlab') {
-    return {
-      kind: 'gitlab',
-      repo: project.remoteRepo.repoPath,
-      baseUrl: project.remoteRepo.baseUrl,
-      ...(project.branch ? { branch: project.branch } : {}),
-    };
-  }
-  return {
-    kind: 'local',
-    projectId: project.localProjectId,
-    ...(project.branch ? { branch: project.branch } : {}),
-    ...(project.useWorktree === true ? { worktree: true } : {}),
-  };
 };
 
 const addCompletedTurnToResponse = async (
@@ -6377,7 +6410,7 @@ const SESSION_COLLABORATION_GUIDANCE = [
   'Delegated work returns its result automatically. Finish with your result in your own conversation instead of sending the same result back through a session tool. On receiving a completion, follow up only if substantive work remains; otherwise report to the user and stop.',
   'During a turn started by another Session, do not send a new chat back to that sender. REVERSE_CHAT_FORBIDDEN is not retryable; finish with your result instead.',
   `The causal delegation chain is limited to ${LODY_MAX_CHAIN_DEPTH} hops. If CHAIN_DEPTH_EXCEEDED is returned, stop delegating and report the remaining work to the user; do not retry or create another session to evade the limit.`,
-  'Use standalone=true when spawning an independent conversation whose completion receipt you do not need; after a sub-conversation finishes its delegated work, proactively mark it settled with lody_session_manage(action="settle").',
+  'Use standalone=true when spawning an independent conversation whose completion receipt you do not need.',
 ].join(' ');
 
 const SESSION_CHAT_EFFECTS_GUIDANCE = [
@@ -7036,7 +7069,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         'Discover this Session/worktree mode and available machine, project and agent configuration choices.',
       title: 'List session create options',
       description:
-        'Discover current Session and sparse create candidates: online machines, current/default agent config with accepted runConfig, current local project; repos require repoQuery. current.workContext: local worktree:true marks project/session worktree mode; absent means neither marks it. github uses a worktree; chat has no project. local rootPath is the original directory; current.git reports live branchName, headCommit, remoteBranch, aheadCount, dirty and open pullRequests. Searches cap at 20; use lody_catalog actions machines, projects, agent_configs and agent_roles for paging.',
+        'Discover current Session and sparse create candidates: online machines, current/default agent config with accepted runConfig, current local project; repos require repoQuery. current.workContext: local worktree:true marks project/session worktree mode; absent means neither marks it. github/gitlab uses a worktree; chat has no project. local rootPath is the original directory; current.git reports live branchName, headCommit, remoteBranch, aheadCount, dirty and open pullRequests. Searches cap at 20; use lody_catalog actions machines, projects, agent_configs and agent_roles for paging.',
       inputSchema: SessionCreateOptionsToolInputSchema,
     },
     async (args: SessionCreateOptionsToolInput) => {

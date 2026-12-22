@@ -10,6 +10,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { usePlaintextCopy } from '@/hooks/use-plaintext-copy';
 import { usePromptShortcuts } from '../../providers/prompt-shortcut-provider';
 import type { MachineId } from '@lody/shared';
 import { parseRecipe, recipeZip, type Recipe } from '@/lib/workflow-sharing/portable';
@@ -39,6 +40,7 @@ export function WorkflowSharingSetting() {
   const shortcuts = usePromptShortcuts();
   const configs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas();
+  const plaintextCopy = usePlaintextCopy(runtime, runtime?.workspaceId ?? null);
   const currentScope = useRef({ runtime, userId });
   currentScope.current = { runtime, userId };
   useEffect(
@@ -149,14 +151,22 @@ export function WorkflowSharingSetting() {
     if (!service) return;
     if (!author.trim())
       throw Error(t('workflow.authorRequired', 'Enter a public author name before exporting.'));
-    const resources = await service.export(receipt.id);
-    const bytes = recipeZip(receipt.title, author.trim(), resources);
-    const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }));
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = 'workflow.zip';
-    anchor.click();
-    URL.revokeObjectURL(url);
+    const trimmedAuthor = author.trim();
+    await plaintextCopy.run(async (assertCurrent, admitOutput) => {
+      assertCurrent();
+      const resources = await service.export(receipt.id);
+      assertCurrent();
+      const bytes = recipeZip(receipt.title, trimmedAuthor, resources);
+      await admitOutput();
+      const url = URL.createObjectURL(
+        new Blob([new Uint8Array(bytes)], { type: 'application/zip' })
+      );
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'workflow.zip';
+      anchor.click();
+      URL.revokeObjectURL(url);
+    });
   }
 
   const removingReceipt = removing
@@ -288,6 +298,7 @@ export function WorkflowSharingSetting() {
           {error}
         </p>
       )}
+      {plaintextCopy.confirmation}
       <WorkflowImportDialog
         open={dialogOpen}
         onOpenChange={(open) => {

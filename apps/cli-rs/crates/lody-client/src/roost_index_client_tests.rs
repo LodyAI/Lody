@@ -6,8 +6,8 @@ use crate::rpc::roost_access::{
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
-    ClientEnvelope, ClientRequest, RepoError, RoostQuery, RpcResult, ServerMessage, TxId,
-    decode_json_body, encode_length_prefixed,
+    ClientEnvelope, ClientRequest, RemoteHealthState, RemoteStatus, RepoError, RoostQuery,
+    RpcResult, ServerMessage, TxId, decode_json_body, encode_length_prefixed,
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
 use parking_lot::Mutex;
@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+type OnSyncRoomsHook = Box<dyn Fn(&mut BTreeMap<(String, Vec<u8>), Vec<u8>>) + Send>;
 
 struct MockRoostState {
     /// Ordered turns oldest-first (matching Roost chronological order).
@@ -27,6 +29,10 @@ struct MockRoostState {
     max_events_limit: Option<usize>,
     /// Optional simulated frame-budget cap for `RoostQuery::IndexScan`.
     max_scan_limit: Option<usize>,
+    /// Optional hook executed during `ClientRequest::SyncRooms` to simulate concurrent writes.
+    on_sync_rooms: Option<OnSyncRoomsHook>,
+    /// Namespace name returned in `GetRemoteStatus` when `SyncRooms` is used.
+    remote_status_namespace: Option<String>,
 }
 
 impl MockRoostState {
@@ -37,6 +43,8 @@ impl MockRoostState {
             index_tables: BTreeMap::new(),
             max_events_limit: None,
             max_scan_limit: None,
+            on_sync_rooms: None,
+            remote_status_namespace: None,
         }
     }
 
@@ -311,11 +319,51 @@ fn spawn_mock_roost_server(
                             },
                         },
                     },
+                    ClientRequest::SyncRooms { .. } => {
+                        let cb = st.on_sync_rooms.take();
+                        if let Some(ref f) = cb {
+                            f(&mut st.index_tables);
+                        }
+                        st.on_sync_rooms = cb;
+                        ServerMessage::Ok {
+                            req_id: env.req_id,
+                            data: RpcResult::SyncReport {
+                                tx_id: TxId(1),
+                                pushed_frames: 1,
+                                pulled_frames: 0,
+                                blocked_rooms: 0,
+                                receiving_held: false,
+                            },
+                        }
+                    }
+                    ClientRequest::GetRemoteStatus { .. } => {
+                        let ns_name = st
+                            .remote_status_namespace
+                            .clone()
+                            .unwrap_or_else(|| "ws-mock".to_string());
+                        ServerMessage::Ok {
+                            req_id: env.req_id,
+                            data: RpcResult::RemoteStatusSnapshot {
+                                statuses: vec![RemoteStatus {
+                                    namespace: ns_name,
+                                    remote_id: crate::rooms::DEFAULT_REMOTE_ID.to_string(),
+                                    paused: false,
+                                    pending_outbox: 0,
+                                    unsealed_outbox: 0,
+                                    sealed_outbox: 0,
+                                    health: RemoteHealthState::Current,
+                                    last_error: None,
+                                    blocked_rooms: Vec::new(),
+                                }],
+                            },
+                        }
+                    }
                     _ => ServerMessage::Ok {
                         req_id: env.req_id,
                         data: RpcResult::Ack {
                             tx_id: TxId(1),
                             room_tx_id: TxId(1),
+                            receiving_held: false,
                         },
                     },
                 }
@@ -966,6 +1014,99 @@ async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_i
     assert_eq!(
         count_same_cursor, 3,
         "fresh index generation must prevent stale cache hit at identical event_cursor=3"
+    );
+
+    srv.abort();
+}
+
+/// Regression: `try_drain_and_clear_unconfirmed_uploads` MUST restrict clearing to
+/// `pre_sync_suppressed_turn_ids` AND re-sample `in_flight_turn_ids` AFTER `ns.sync_rooms()`
+/// settles so a concurrent write `T2` sealed during `.await` never loses its `lody_mc_supp_v1`
+/// suppression record.
+#[tokio::test]
+async fn pr3b1_p1_2_drain_clear_unconfirmed_preserves_concurrent_in_flight_turn() {
+    let ws = WorkspaceId("ws-pr3b1-p1-2".to_string());
+    let sid = SessionId("sid-pr3b1-p1-2".to_string());
+    let t1 = "11".repeat(16);
+    let t2 = "22".repeat(16);
+
+    let live_in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let state = Arc::new(Mutex::new(MockRoostState::new()));
+    {
+        let mut st = state.lock();
+        st.remote_status_namespace = Some(ws.0.clone());
+        let rec1 = UnconfirmedUploadRecord {
+            physical_turn_id: t1.clone(),
+            kind: Some("user_turn".to_string()),
+            business_id: Some("u1".to_string()),
+            item_index: None,
+            request_id: None,
+            outcome_hash: None,
+            last_error_403: false,
+            created_at_ms: 1,
+        };
+        st.index_tables.insert(
+            (MC_IDX_SUPP_TABLE.to_string(), supp_key(&t1)),
+            serde_json::to_vec(&rec1).expect("encode t1"),
+        );
+        let in_flight_hook = Arc::clone(&live_in_flight);
+        let t2_hook = t2.clone();
+        st.on_sync_rooms = Some(Box::new(move |tables| {
+            let rec2 = UnconfirmedUploadRecord {
+                physical_turn_id: t2_hook.clone(),
+                kind: Some("user_turn".to_string()),
+                business_id: Some("u2".to_string()),
+                item_index: None,
+                request_id: None,
+                outcome_hash: None,
+                last_error_403: false,
+                created_at_ms: 2,
+            };
+            tables.insert(
+                (MC_IDX_SUPP_TABLE.to_string(), supp_key(&t2_hook)),
+                serde_json::to_vec(&rec2).expect("encode t2"),
+            );
+            in_flight_hook.lock().insert(t2_hook.clone());
+        }));
+    }
+
+    let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+    let ns = client.namespace(&ws.0, NamespaceConfig::default());
+    let pre_sync_suppressed = HashSet::from([t1.clone()]);
+    let in_flight_sampler = Arc::clone(&live_in_flight);
+    let cleared = crate::session_sync_recovery::try_drain_and_clear_unconfirmed_uploads(
+        &ns,
+        &ws,
+        &sid,
+        &pre_sync_suppressed,
+        move || in_flight_sampler.lock().clone(),
+    )
+    .await;
+    assert!(cleared, "pre-sync T1 must be cleared after healthy drain");
+
+    let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+    let remaining = load_unconfirmed_uploads(&roost)
+        .await
+        .expect("load remaining supp");
+    assert_eq!(
+        remaining.len(),
+        1,
+        "concurrent T2 sealed during sync_rooms().await MUST NOT be deleted"
+    );
+    assert_eq!(remaining[0].physical_turn_id, t2);
+
+    let in_flight_only = HashSet::from([t2.clone()]);
+    let cleared_in_flight =
+        clear_room_unconfirmed_uploads_matching(&roost, &in_flight_only, || in_flight_only.clone())
+            .await
+            .expect("in-flight filter");
+    assert_eq!(cleared_in_flight, 0);
+    assert_eq!(
+        load_unconfirmed_uploads(&roost)
+            .await
+            .expect("still present")
+            .len(),
+        1
     );
 
     srv.abort();

@@ -29,6 +29,7 @@ import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
  */
 const MENU_ACTION_TO_COMMAND_ID: Record<string, string> = {
   about: 'workspace.openAboutSettings',
+  feedback: 'workspace.openFeedbackSettings',
   settings: 'workspace.openSettings',
   'check-updates': 'workspace.openAboutSettings',
   'new-session': 'session.new',
@@ -58,6 +59,18 @@ export function ElectronMenuHandler() {
     run: () => {
       if (!workspaceSlug) return;
       openSettings('about');
+    },
+  });
+
+  useCommand({
+    id: 'workspace.openFeedbackSettings',
+    title: t('settings.tabs.feedback', 'Feedback'),
+    category: 'Help',
+    hidden: true,
+    when: () => Boolean(workspaceSlug),
+    run: () => {
+      if (!workspaceSlug) return;
+      openSettings('feedback');
     },
   });
 

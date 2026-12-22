@@ -1,173 +1,110 @@
 ---
 title: 快速开始
-description: 完成 Lody 的基础安装与初始化，包括桌面端启动、CLI 启动方式、GitHub 集成与后续配置。
+description: 3 分钟完成 Lody 安装与初始化：启动桌面端或接入远程服务器，配置 AI Provider、添加项目并开始第一次会话。
 ---
-
-import { MonitorDown, TabletSmartphone, Compass, SquareTerminal } from 'lucide-react';
 
 # 快速开始
 
-Lody 全面支持了所有平台浏览器访问和客户端应用，包括 macOS、Windows、Linux 桌面端，也可以在 iOS 和 Android 手机上使用移动端，或者在远程服务器上使用 CLI。
+按照以下 4 步即可完成安装并开始第一次对话。
 
-<Cards>
-  <Card href="/zh/download" title="下载桌面客户端" icon={<MonitorDown />}>
-    macOS, Windows, Linux
-  </Card>
-  <Card href="/zh/download" title="下载移动客户端" icon={<TabletSmartphone />}>
-    iOS, Android
-  </Card>
-  <Card href="/login" icon={<Compass />} title="登录 Lody">
-    去 Web 端登录
-  </Card>
-  <Card href="#cli-方式启动" icon={<SquareTerminal />} title="启动 CLI">
-    从服务器使用 Lody
-  </Card>
-</Cards>
+<Steps>
+<Step>
 
-在服务器上运行：
+### 1. 安装并登录
 
-```bash tab="macOS / Linux"
-curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
-```
+<QuickstartInstallPreview locale="zh" />
 
-```powershell tab="Windows（PowerShell）"
-& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
-```
+- **桌面端（推荐）：** 下载安装并打开 Lody 完成登录，当前电脑会自动作为一台在线[机器](/zh/docs/machines)出现在工作区，无需单独安装 CLI。
+- **远程服务器：** 在目标服务器上运行上方对应系统的安装命令即可；也可以先在 Lody 里打开 **设置 → 机器 → 添加机器**，复制带配对码的命令免交互接入。
 
-## 桌面端方式启动
-
-- 在[下载页](/zh/download)选择你的电脑平台对应的安装包，进行下载和安装
-- macOS 或 Linux 也可以用 [Homebrew](https://formulae.brew.sh/cask/lody) 安装：
-  ```bash
-  brew install --cask lody
-  ```
-- 启动时会跳转至浏览器进行账号的注册和登录
-- 桌面端启动时将自动启动 Lody 的本机 [CLI daemon](/zh/docs/cli#daemon-%E6%A8%A1%E5%BC%8F) 进程，CLI 是 Agent 真正被创建的进程。
-
-## CLI 方式启动
-
-### 使用官方安装脚本（推荐）
-
-```bash tab="macOS / Linux"
-curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
-```
-
-```powershell tab="Windows（PowerShell）"
-& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
-```
-
-机器上不需要预装 Node.js。安装脚本会：
-
-- 下载适合当前系统和 CPU 的 Lody 运行时（已包含 Node.js），运行前先校验 SHA-256；
-- 把 `lody` 命令装到 `~/.local/bin`，并把这个目录加入 PATH（新开一个终端即可使用）；
-- 登录这台机器，并在后台启动 [daemon](/zh/docs/cli#daemon-%E6%A8%A1%E5%BC%8F)；
-- 把 daemon 注册为登录自启（macOS 用 launchd，Linux 用 systemd 用户服务，Windows 用计划任务）。在
-  headless 的 Linux 服务器上，执行 `loginctl enable-linger` 可以让它在你退出登录后继续运行。
-
-如果这台机器还没登录，安装脚本会走 device code 流程：在浏览器中打开登录页面，headless 环境则打印登录链接，你可以在任意设备上打开。接入远端机器也是这一条命令——通过 SSH 在服务器、云主机或另一台电脑上执行，那台机器就会出现在你的工作区里。
-
-<Callout type="idea" title="不在服务器上登录也能接入">
-在 App 的机器菜单或 **设置** -> **机器** 中选择 **添加机器** -> **命令行**。Lody 会给出带一次性配对令牌（`--auth`）的同一条安装命令，服务器无需交互式登录即可接入你的工作区。令牌在一段时间内未使用会过期。每接入一台机器，再点一次 **添加机器** 拿新的命令。
+<Callout type="info" title="只用桌面端控制远程服务器">
+前往 **设置 → 偏好设置 → 本机**，关闭 **运行本机 Agent** 即可。
 </Callout>
 
-安装脚本选项（PowerShell 中对应 `-Channel`、`-Auth`、`-Replace`、`-NoStart`、`-NoModifyPath`）：
+</Step>
+<Step>
 
-| 选项                                | 作用                                                |
-| ----------------------------------- | --------------------------------------------------- |
-| `--channel <stable\|next\|nightly>` | 要安装的发布渠道，默认 `stable`。                   |
-| `--auth <token>`                    | 用 **添加机器** 给出的配对令牌或 CLI Token 接入。   |
-| `--replace`                         | 不询问，直接停止这台机器上已在运行的 Lody。         |
-| `--no-start`                        | 只安装，不登录、不启动，也不注册自启。              |
-| `--no-modify-path`                  | 安装 `lody` 命令，但不修改 PATH 和 shell 配置文件。 |
+### 2. 配置 AI Provider
 
-在 macOS 和 Linux 上，机器所有者可以在 Lody App 里远程更新已安装的 daemon，也可以在机器上运行
-[`lody upgrade`](/zh/docs/cli#%E5%8D%87%E7%BA%A7-cli)。Windows 上请重新运行安装脚本来更新。
+打开 **设置 → AI Providers**，在你的机器上添加至少一个 Provider，按提示登录账号或填入 API Key，点击 **测试** 确认连通。
 
-### 其他方式：npm 或 npx
+<SettingsSpotlightPreview locale="zh" target="ai-providers" />
 
-CLI 也发布在 npm 上。这种方式需要 Node.js 22.23.4+（22.x）、24.22.1+（24.x）或 26.12.1+（26.x），且支持 Node-API 10+。
+- **Lody 托管内置：** **Codex**、**Claude Code**、**Antigravity**、**Grok**、**Kimi Code**、**Pi**、**Devin** 均由 Lody 自动安装与更新。
+- **一键预设：** 内置 **GLM**、**MiMo**、**MiniMax over Claude Code**，无需手动填写环境变量。
+- **本机 CLI 与 ACP Registry：** 支持 **DeepSeek Harness**、**MiniMax Code**、**Dimcode**、**Bub**、全部 **39** 个 [ACP Registry](https://agentclientprotocol.com/get-started/registry) Agent 及自定义 ACP。多账号配置见 [AI Providers](/zh/docs/ai-providers)。
 
-```bash tab="守护进程"
-npm install -g lody
-lody daemon start
-```
+<CliRuntimePreview locale="zh" />
 
-```bash tab="前台运行"
-npx lody login
-npx lody start
-```
+</Step>
+<Step>
 
-npm 全局安装只有在你于那台机器上运行 `lody upgrade` 时才会更新，用 `npx` 启动的 CLI 则完全无法由 Lody 更新。`npx` 适合临时运行一次；需要长期在线的机器请使用安装脚本。
+### 3. 添加项目或接入 Git
 
-守护进程会在 CLI 异常退出后自动恢复。如果你完全不方便访问浏览器，可以使用 `lody daemon start --auth <cli_token>` 直接启动，`cli_token` 可以在桌面端的 **设置** -> **账户** -> **CLI Token** 中查看和生成。如果你更习惯把登录作为单独一步，`lody login` 依然可用。
+无需 GitHub 或 GitLab，直接添加一个本地目录就能立即开始。
 
-<Callout title="将桌面端作为纯远程控制端">
-桌面端默认会启动内置的本地 CLI，以便在当前电脑运行 Agent。如果你只想控制其他机器上的 Agent，可以
-进入 **设置** -> **偏好设置** -> **本机**，关闭 **运行本地 Agent**。
+<Tabs items={['本地项目', 'GitHub', 'GitLab']}>
+<Tab value="本地项目">
 
-关闭后，桌面端会停止自动管理的 CLI，并在下次启动时继续保持关闭；其他机器上运行的 Agent 不受影响。
+<SettingsSpotlightPreview locale="zh" target="projects" />
 
-</Callout>
+- **桌面端 / 移动端：** 打开 **设置 → 项目**，点击 **添加项目**，选择机器与目录即可。
+- **终端快捷方式：** 在任意目录运行 `lody app .` 直接唤起桌面端（远程服务器用 `lody project add <路径>`）。详见[本地项目](/zh/docs/local-project)。
 
-## 添加项目
-
-### 添加本地项目
-
-<Tabs items={['桌面端', '移动端', 'CLI']}>
-<Tab value="桌面端">
-你可以在桌面端的 **设置** -> **项目** 中右上角的按钮添加本地项目，选择对应的机器后，Lody 将展示所有的目录，你可以选择一个目录作为项目的根目录。
 </Tab>
-<Tab value="移动端">
-你可以在移动端的 **项目** 中右上角的按钮添加本地项目，选择对应的机器后，Lody 将展示所有的目录，你可以选择一个目录作为项目的根目录。
+<Tab value="GitHub">
+
+<SettingsSpotlightPreview locale="zh" target="git-github" />
+
+打开 **设置 → Git 集成 → GitHub → 管理**，授权 Lody GitHub App 并勾选仓库。GitHub 会话自动使用隔离[工作树](/zh/docs/worktrees)并同步 PR 与 CI。详见 [GitHub 集成](/zh/docs/github)。
+
 </Tab>
-<Tab value="CLI">
-你可以在 CLI 中使用 `lody project add <path>` 命令添加本地项目，`<path>` 是项目的根目录。
+<Tab value="GitLab">
+
+<SettingsSpotlightPreview locale="zh" target="git-gitlab" />
+
+打开 **设置 → Git 集成 → GitLab**（支持 `gitlab.com` 与自部署实例）点击 **添加实例**，或在机器上运行 `lody git-host discover`。详见 [GitLab 集成](/zh/docs/gitlab)。
+
 </Tab>
 </Tabs>
 
-### 关联你的 GitHub 仓库
+</Step>
+<Step>
 
-在 web 端的左下角点击 **设置** → **项目** → **GitHub 连接** → **管理** 按钮进行 GitHub 仓库的集成授权。完成后你将重定向回 Lody 将需要的仓库添加到 workspace 中来选择。[更多说明](/zh/docs/github)
+### 4. 开始第一次会话
 
-## 配置 Agent
+回到主页输入框，直接发送 **`Lody 可以做什么`** 即可开始第一次对话——Lody 会在内置 MCP 中自动加载 Lody Skill，为你介绍当前可用能力并引导上手。准备好改动代码时，选好项目、模型与权限范围即可开始。继续阅读[第一次会话](/zh/docs/first-session)了解完整对话与 Diff 审阅流程。
 
-Lody 内置的 ACP Provider 包括 Claude Code、Codex、Grok、Kimi Code、Devin、Pi、DeepSeek Harness、Bub 和 Dimcode；你也可以使用自定义 ACP Agent，以及所有支持 [ACP Registry](https://agentclientprotocol.com/get-started/registry) 的 CLI。你可以在桌面端或移动端的 **设置** -> **Agent** 中添加和配置 Agent。
+</Step>
+</Steps>
 
-其中 [Claude Code 和 Codex](/zh/docs/claude-codex-capabilities) 由 Lody 直接维护，具备超出 ACP 协议范围之外的完整能力。
-
-内置 Dimcode 需要先在目标机器安装支持 ACP 的 CLI，并确保 PATH 中可运行 `dimcode acp`。版本由你自行管理，Lody 不会下载或升级它。升级后请在设置中刷新 Provider。参见 [Dimcode 安装指南](https://www.dimcode.dev/docs/getting-started/)。
-
-### 常见问题
+## 常见排查
 
 <Accordions>
-  <Accordion title="没有我想要的 Agent">
-     我们支持自定义的 ACP Agent 的启动方式，如果你想要的 Agent 不在列表中，你可以在桌面端或移动端的 **设置** -> **AI Providers** 中选择 **自定义 Agent**，填写启动命令和参数即可。
+  <Accordion title="列表中没有我想用的 Agent">
+    前往 **设置 → AI Providers**，选择 **ACP Registry**（39 个运行时）或 **自定义 ACP**，填写启动命令与参数即可。详见 [AI Providers](/zh/docs/ai-providers)。
   </Accordion>
-  <Accordion title="选择 Agent 后没有看到最新的模型">
-      Lody 会在应用启动时和对话开始时自动刷新一次 Agent 的配置列表，如果当前模型列表中没有你期待的模型，可以先尝试点击 Agent 配置中的刷新按钮。如果是最新刚刚发布的模型，可能需要等待 Lody 进行更新支持。
+  <Accordion title="刚发布的新模型没有出现在模型列表里">
+    前往 **设置 → AI Providers**，点击对应 Provider 行的刷新按钮，即可更新托管运行时并重新拉取最新模型列表。
+  </Accordion>
+  <Accordion title="升级后出现连接异常或数据陈旧">
+    在桌面端或 Web 端前往 **设置 → 偏好设置 → 高级**，点击 **清空本地缓存**（在 iOS 与 Android 上前往 **设置** 点击 **重新同步（Resync）**）。你的账号与已同步数据不会丢失，清理后会自动重新拉取。
   </Accordion>
 </Accordions>
 
-## 文件位置
-
-| 内容     | 路径            |
-| -------- | --------------- |
-| 仓库目录 | `~/.lody/repos` |
-| 日志文件 | `~/.lody/logs`  |
-
-## 一直连接失败时，考虑重置本地缓存
-
-如果版本更新后出现数据陈旧或加载失败，可以打开 **设置** -> **偏好设置** -> **高级**，使用 **清理本地缓存**。
-它会删除 Lody 在所有工作区的本地缓存（离线副本、同步数据缓存和图片缓存）并重新加载应用。你的账号和
-已同步的数据是安全的，会自动重新下载，登录状态也会保留。移动端在 **偏好设置** 中也有同样的入口。
-
 ## 下一步
 
-🎉 你已经完成了所有的基础配置，接下来可以了解更多 Lody 的功能
-
-- [跑通第一次会话](/zh/docs/first-session) - 用一个小任务走完从提问到审阅结果
-- [阅读概念与术语表](/zh/docs/concepts) - 理解每个界面背后的对象
-- [CLI 命令](/zh/docs/cli) - 查看 `lody` 的全部命令和参数
-- [了解工作树](/zh/docs/worktrees) - 理解 Lody 如何隔离任务
-- [CLI 运行时类型](/zh/docs/cli-runtimes) - 添加 ACP Registry 运行时或自定义 ACP Agent
-- [移动端访问](/zh/docs/mobile) - 在手机上审查和批准更改
+<Cards>
+  <Card href="/zh/docs/first-session" title="跑通第一次会话">
+    用一个具体小任务体验提问、审 Diff、追问与归档。
+  </Card>
+  <Card href="/zh/docs/from-codex-claude-code" title="从 Codex 或 Claude Code 过来">
+    对照原有 CLI 习惯，一键同步历史记录并上手并行开发。
+  </Card>
+  <Card href="/zh/docs/ai-providers" title="AI Providers 配置">
+    查看全部 11 个内置 Provider、预设、多账号隔离与自定义 ACP。
+  </Card>
+  <Card href="/zh/docs/machines" title="机器与连接">
+    接入更多电脑、远程服务器与团队共享机器。
+  </Card>
+</Cards>

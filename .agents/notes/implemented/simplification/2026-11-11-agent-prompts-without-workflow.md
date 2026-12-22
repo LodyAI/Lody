@@ -58,8 +58,7 @@ finalization does not commit and the user asked for a PR that tracks the work
 
 Later owner-approved exceptions — one sentence recommending Lody-managed runs for long
 commands in [managed long runs](../feature/2026-11-16-managed-long-runs.md), and one-sentence
-MCP help guidance on preferring native subagents for quick read-only research and settling
-finished sub-conversations in
+MCP help guidance on preferring native subagents for quick read-only research in
 [orchestration hierarchy and unread](../feature/2026-12-06-orchestration-hierarchy-and-unread.md), and one
 sentence on fetching Today images in task prompts in
 [Today images by link](../feature/2026-12-18-today-convert-images-by-link.md) —

@@ -15,7 +15,11 @@ Index and rationale: [README.md](README.md).
   machine → project → worktree/branch. Direct local sessions neither render nor
   pass a branch; local worktrees and GitHub/GitLab sessions keep theirs. GitHub projects
   are machine-independent. Machine changes filter local projects/configs and GitLab projects and clear
-  incompatible local projects without replacement. Keep mobile pickers independent.
+  incompatible local or GitLab selections without replacement. Keep mobile pickers independent.
+- Selected GitLab projects pin machine and agent resolution (including startup
+  fallback) and mirror `context=gitlab` with `baseUrl` and `machine` when the URL
+  names a selection. Settings removal clears a selected GitLab repo only after it
+  was observed in that device cache scope, never wiping a URL/sidebar-selected repo.
 - Single-member workspaces pass no project-sharing state. Otherwise local project
   options and the selected desktop trigger show only effective `Private`; hide Team
   and unresolved states. Effective access is `machine.sharedWithTeam &&

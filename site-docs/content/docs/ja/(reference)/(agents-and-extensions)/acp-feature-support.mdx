@@ -1,0 +1,83 @@
+---
+title: ACP 機能サポート
+description: 組み込みプロバイダーごとの標準 ACP 機能と Lody 拡張機能をインタラクティブに比較します。アダプター開発者向けのプロトコル詳細も掲載しています。
+---
+
+# ACP 機能サポート
+
+Lody は [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) クライアントです。セッション開始時にプロバイダーの ACP アダプターを起動し、`initialize` 中にサポート機能をネゴシエーションして、そのランタイムが対応する機能に合わせて会話 UI を最適化します。
+
+すべての組み込みプロバイダーは共通の **ACP ベースライン**（テキストプロンプト、ストリーミング更新、ツール呼び出し、対話的な権限確認、キャンセル、Lody のファイルシステムおよびターミナルコールバック）を備えています。オプションの ACP 機能と Lody 拡張はプロバイダーによって異なります。
+
+## インタラクティブ機能比較
+
+下から任意のプロバイダーの組み合わせを選び、**ACP** 標準機能と **Lody Extensions**（`_meta.lody`）で絞り込んで比較できます。
+
+<AcpSupportMatrixPreview locale="ja" />
+
+### 全 11 組み込みプロバイダーとアダプターリポジトリ
+
+- **上のマトリクスに含まれる 10 プロバイダー：**
+  - Lody 管理のアダプターと互換プロキシ：[Claude Code](https://github.com/LodyAI/acp-extension-claude)、[Codex](https://github.com/LodyAI/acp-extension-codex)、[Grok](https://github.com/LodyAI/acp-extension-grok)、[Kimi Code](https://github.com/LodyAI/acp-extension-kimi)、[Devin](https://github.com/LodyAI/acp-extension-devin)、[Pi](https://github.com/LodyAI/acp-extension-pi)、[DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh)、[MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code)（ローカルの `mcode` CLI をラップ）。
+  - Lody が起動する外部 ACP サーバー：[Bub](https://github.com/bubbuild/bub) および [Dimcode](https://github.com/arcships/dimcode)。
+- **その他の組み込みプロバイダー（1 種類）：**
+  - **Antigravity：** Lody 管理ランタイム。画像入力、コンテキスト、サブスクリプションクォータなどの機能は `initialize` 時に動的にネゴシエーションされます。
+
+エコシステム全体の標準 ACP 実装をバージョン別に比較する独立リストについては、[ACP Wall](https://github.com/wibus-wee/acp-wall) をご覧ください。
+
+## 機能ごとの補足
+
+- **バックグラウンドタスク vs スケジュールタスク：** **Claude Code、Codex、Kimi Code、DeepSeek Harness** は**バックグラウンドタスク**を宣言し、**Grok** は**スケジュールタスク**を宣言します。両方を宣言する組み込みプロバイダーはありません。詳しくは[高度なセッション機能](/ja/docs/claude-codex-capabilities#バックグラウンドタスクとフォローアップ提案)をご覧ください。
+- **サブエージェント制御（`◐`）：** **Claude Code** と **Codex** はサブエージェントのライフサイクルイベントのみを報告し、一覧取得・キャンセル・出力照会には対応していません。**Kimi Code**、**Pi**、**DeepSeek Harness**、**Dimcode**、**MiniMax Code** は完全なサブエージェント制御を公開しています。
+- **Kimi Code のセッションタイトル：** インストールされている Kimi エンジンがネイティブのタイトル生成に対応している場合にのみ広告されます。非対応の場合は Lody 側でタイトルを生成します。
+- **DeepSeek Harness の画像入力（`◐`）：** モデル依存です。選択したモデルが画像入力対応を宣言している場合にのみ自動で有効になります。
+- **MCP トランスポート：** `stdio` MCP は、Streamable HTTP と SSE を広告しつつ `stdio` MCP を非対応と報告する **Dimcode** を除くすべてのプロバイダーで標準 ACP ベースラインに含まれます。Lody 側で構成するカスタムサーバーについては [MCP サーバー](/ja/docs/mcp)をご覧ください。
+- **プロキシと外部サーバー：** **Devin**、**Grok**、**MiniMax Code** では、標準 ACP 機能がアップストリームランタイムを反映し、Lody 拡張行が Lody 互換プロキシによる追加機能を反映します。**Bub** と **Dimcode** は宣言している Lody 拡張を直接実装しています。
+
+Lody はセッション開始のたびにネゴシエーション応答を読み取るため、プロバイダーランタイムをアップグレードするとドキュメントの更新を待たずに新しい UI 機能が即座に有効になることがあります。
+
+## アダプター開発者向けのワイヤープロトコル詳細
+
+<Accordions>
+  <Accordion title="_meta.lody ネゴシエーションの仕組み (acp-extension-core)">
+
+Lody のプロバイダー非依存な拡張コントラクトは、ACP v1 上の [`acp-extension-core`](https://github.com/LodyAI/acp-extension-core) として公開されています。各機能は `_meta.lody` 配下で個別にバージョン管理・広告されます。
+
+- **エージェント**は `InitializeResponse.agentCapabilities._meta.lody` で対応機能を宣言します。
+- **クライアント**は `InitializeRequest.clientCapabilities._meta.lody` で対応機能を宣言します。
+- キーが存在しない場合は非対応とみなされます。1 つの拡張を広告しても別の拡張が暗黙に有効になることはありません。
+
+任意の Custom ACP や Registry エージェントが同じキーを実装すれば、同じネイティブ Lody UI コントロールを利用できます。厳密な JSON-RPC スキーマは [`acp-extension-core` capability catalog](https://github.com/LodyAI/acp-extension-core#capability-catalog) を参照してください。
+
+  </Accordion>
+  <Accordion title="Lody 拡張メソッドと通知キー">
+
+| 拡張機能 | ワイヤーメソッド / メタデータキー |
+| --- | --- |
+| **Subagent events** | `_lody/subagents/event` で子エージェントのスナップショット・進捗・出力をストリーミング |
+| **Session title** | `_meta.lody.titleSource` タグ付きの標準 `session_info_update` |
+| **Usage** | 標準 `usage_update` でのコンテキストおよびモデル別トークン合計 |
+| **Rate limits** | `_lody/rate_limits/update` によるクォータスナップショットと任意の `_lody/rate_limits/get` 照会 |
+| **Fork at turn** | 分岐元となる過去の完了ターンを指定する `session/fork` |
+| **Steering** | `_lody/session/steer` または `_meta.lody.steer` 経由のターン途中ガイダンス注入 |
+| **Tasks** | `_meta.lody.task` でツール呼び出しライフサイクルに乗せるバックグラウンド / スケジュールタスク情報 |
+| **Subagents** | サブエージェントのライフサイクルと、任意の一覧・キャンセル・出力 RPC |
+| **Goal** | set・pause・resume・clear アクションを備えた永続的なターン横断ゴール状態 |
+| **Compaction** | `_meta.lody.activity` 経由でツールライフサイクル上に報告されるコンテキスト圧縮・リトライ進捗 |
+
+  </Accordion>
+</Accordions>
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/ai-providers" title="AI Providers">
+    組み込みプロバイダー、管理ランタイム、プリセット、Custom ACP コマンドを構成します。
+  </Card>
+  <Card href="/ja/docs/claude-codex-capabilities" title="高度なセッション機能">
+    ステア、AskUserQuestion、Fast / Ultrafast モード、Goals、タスクパネルの実践的な使い方を学びます。
+  </Card>
+  <Card href="/ja/docs/from-codex-claude-code" title="Codex・Claude Code からの移行">
+    既存の Claude Code / Codex サブスクリプションと履歴を Lody に引き継ぎます。
+  </Card>
+</Cards>

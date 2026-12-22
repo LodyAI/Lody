@@ -72,7 +72,13 @@ owner access. Session read access covers retained turn diffs and current diffs o
 session-exclusive roots. Shared roots also require machine read access for
 current diffs. Each request and reply fits one frame, including the hex-encoded
 JSON envelope within 256 KiB. A continuation rechecks the caller, root and
-underlying comparison before returning blocks. E2EE v3 Save remains disabled. See the [protocol proposal](../../specs/code-collab-v3.md) for rollout requirements.
+underlying comparison before returning blocks.
+
+The worker advertises Save when the execution journal and receipt ledger are ready. Each
+owner-only save operation uses a signed, encrypted Feature RPC with its own
+execution claim. Upload blocks stay in memory until commit or expiry. The
+daemon rechecks access and the target under the replacement lock. If a reply
+is lost, query the original save ID. See the [protocol](../../specs/code-collab-v3.md).
 
 ### Native mobile reads
 
@@ -134,6 +140,24 @@ The worker uses the CLI PreviewService for loopback probes, the authenticated
 local proxy and Quick Tunnels. Remote process termination and encrypted workspace
 preview control are outside this integration. Without the worker bundle, the
 standalone binary retains the legacy local candidate interface.
+
+## Pairing and starting an encrypted-workspace machine
+
+`lody pair --offer <token> --start` pairs this machine to an encrypted workspace and then
+starts the daemon detached for the paired workspace, the same as
+`lody daemon start --paired-workspace <reference>`. The daemon starts even when the receipt
+reports that the workspace key is not installed yet: the daemon's periodic sync is what
+receives the key once a desktop delivers it. If pairing succeeds but the daemon does not
+start, the receipt is still printed (`daemonStarted: false` with `--json`), the error goes to
+stderr, and the exit code is non-zero. Only the `lody` binary honors `--start`. After a reboot
+run `lody daemon start`; nothing starts the daemon at boot.
+
+Internal testers install the nightly single-file binary on macOS or Linux with
+`curl -fsSL <installer url> | sh -s -- --channel nightly --runtime rust [--e2ee-offer <token>]`
+(see [SEA.md](../cli/SEA.md#experimental-rust-daemon)). A standalone install has no deployment
+environment, so release builds set `LODY_BUILD_PLATFORM`, `LODY_BUILD_AUTH_URL`,
+`LODY_BUILD_AUTH_SITE_URL` and `LODY_BUILD_SERVER_URL` at compile time. `lody-env` applies them
+only to variables the environment leaves unset; an ordinary build sets none of them.
 
 ## GitHub session worktrees
 
@@ -220,6 +244,59 @@ cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody --features connected
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server --features connected
 ```
+
+### Connected daemon memory benchmark (Linux and macOS)
+
+Run the ignored test explicitly. It starts a real Rust daemon with isolated
+credentials and a loopback fake cloud. No provider account or remote service is
+needed. The default workload seeds 4,000 sessions (15 keys each), then sends
+12 one-session Meta changes from another Flock replica. The first 12 sessions
+and any additional updated sessions belong to the daemon. The harness waits for
+the stream to resume at the final offset, then reopens the store after shutdown
+to verify every change. A separate replica imports the uploaded Meta log and
+checks session IDs at the start, middle and end.
+
+```text
+seed catalog → start daemon → receive updates → resume stream → sample idle RSS
+               └─────────── measure CPU and peak RSS ────────────────┘
+verify saved updates and uploaded records in separate stores
+```
+
+```sh
+BENCH_SESSIONS=4000 BENCH_UPDATES=12 cargo test --manifest-path apps/cli-rs/Cargo.toml \
+  --locked --release -j2 -p lody --features connected --test cloud_session_cli_e2e \
+  -- meta_sync_pressure --ignored --nocapture
+```
+
+Use `mixed_meta_pressure` in place of `meta_sync_pressure` to update both status
+and timestamp on every event. Both fields are verified after reopening the store.
+
+Compare the `META_PRESSURE` JSON for identical workloads, build flags, and host
+limits. `BENCH_DAEMON_BIN` selects an existing connected binary. Set
+`BENCH_ENFORCE=1` to fail at **100,000,000 bytes** or more. This gate requires Linux.
+Set `BENCH_MAX_CPU_MS` for a host-specific total CPU time budget.
+Linux reads the daemon PID's `VmHWM` (kernel RSS high-water mark, including startup).
+macOS samples RSS with `ps` and can miss short peaks. CPU milliseconds are user plus
+system time for that PID. Fixture generation and fake-cloud memory are excluded.
+The first stream request separates startup from replay. Settled RSS is a snapshot
+after the acknowledgement and 500 ms without a CPU counter increase. This
+benchmark isolates metadata synchronization by default.
+
+To follow sync with 24 sequential chat turns, build the scripted ACP adapter and
+set its absolute path before running the command above:
+
+```sh
+cargo build --manifest-path apps/cli-rs/Cargo.toml --locked --release -p lody-scripted-acp
+export BENCH_SCRIPTED_ACP_BIN="$PWD/apps/cli-rs/target/release/lody-scripted-acp"
+```
+
+The test uses one session through daemon IPC, checking each handled user turn
+and its unique assistant reply in history before sending the next prompt.
+`CHAT_POINT` samples the daemon after each reply. `CHAT_RESULT` compares the
+pre-chat and post-chat samples. The total CPU and peak RSS limits include
+chat and history reads, while `sync_cpu_ms` stops before chat. The adapter is
+a separate process. Real providers, streaming output and long-running leaks
+require separate measurements.
 
 ## Running conformance checks
 

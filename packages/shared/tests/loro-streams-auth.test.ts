@@ -18,6 +18,7 @@ import {
   type LoroStreamsTokenProviderEvent,
 } from '../src/loro-streams-auth';
 import { createLoroStreamsWebSocketAuth } from '../src/loro-streams-websocket';
+import { resetTimeSync, syncTime } from '../src/time-sync';
 
 type LocalStorageMock = {
   getItem(key: string): string | null;
@@ -83,6 +84,200 @@ describe('loro streams auth helpers', () => {
     expect(await provider.getToken()).toBe('jwt');
     available = false;
     await expect(provider.getToken()).rejects.toThrow('session unavailable');
+  });
+
+  it('routes Streams I/O through tokyo only while the latest grant lists it', async () => {
+    // The SDK patch keeps one selector per process; the provider configures it per grant.
+    const pilot = (await import(
+      /* @vite-ignore */ new URL(
+        '../node_modules/@loro-dev/streams-client/dist/lody-pilot.js',
+        import.meta.url
+      ).href
+    )) as {
+      streamsRoutes: { measure: (base: string) => Promise<number>; reset(): void };
+      managedGatewayFor: (origin: string) => string;
+    };
+    const { StreamsClient } = await import('@loro-dev/streams-client');
+    const gateway = pilot.managedGatewayFor('https://write-a.streams-api-x.loro.dev');
+    const tokyo = 'https://tokyo-streams.lody.ai';
+    pilot.streamsRoutes.measure = async (base) => (base === tokyo ? 40 : 400);
+    // Every grant other tests left registered in this process has expired by then.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2030, 0, 1));
+    let routeCandidates: string[] | undefined = ['tokyo'];
+    const provider = createLoroStreamsTokenProviderLegacy({
+      endpoint: 'https://convex.example.com/api/loro-streams/token',
+      workspaceId: 'workspace-1',
+      authToken: 'auth',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ token: 'jwt', expiresIn: 900, gatewayBaseUrl: gateway, routeCandidates })
+        ),
+    });
+    const sent: string[] = [];
+    const client = new StreamsClient({
+      url: gateway + '/ds/lody/workspace-1:meta',
+      fetch: async (target) => {
+        sent.push(String(target));
+        return new Response('ok');
+      },
+    });
+    try {
+      await provider.getToken();
+      await vi.waitFor(async () => {
+        await client.rawFetch(gateway + '/ds/lody/workspace-1:meta', { method: 'GET' });
+        expect(sent.at(-1)).toBe(tokyo + '/ds/lody/workspace-1:meta');
+      });
+      routeCandidates = undefined;
+      provider.invalidate();
+      await provider.getToken();
+      await client.rawFetch(gateway + '/ds/lody/workspace-1:meta', { method: 'GET' });
+      expect(sent.at(-1)).toBe(gateway + '/ds/lody/workspace-1:meta');
+    } finally {
+      pilot.streamsRoutes.reset();
+      provider.close?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it('a grant stays live for routing on the local clock when the server clock differs', async () => {
+    const pilot = (await import(
+      /* @vite-ignore */ new URL(
+        '../node_modules/@loro-dev/streams-client/dist/lody-pilot.js',
+        import.meta.url
+      ).href
+    )) as {
+      streamsRoutes: {
+        measure: (base: string) => Promise<number>;
+        refresh(): Promise<void> | undefined;
+        reset(): void;
+      };
+      managedGatewayFor: (origin: string) => string;
+    };
+    const { StreamsClient } = await import('@loro-dev/streams-client');
+    const gateway = pilot.managedGatewayFor('https://write-a.streams-api-x.loro.dev');
+    const tokyo = 'https://tokyo-streams.lody.ai';
+    pilot.streamsRoutes.measure = async (base) => (base === tokyo ? 40 : 400);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2027, 0, 5));
+    // This machine's clock runs a minute ahead of the server.
+    await syncTime(async () => Date.now() - 60_000);
+    const provider = (workspaceId: string, routeCandidates?: string[]) =>
+      createLoroStreamsTokenProviderLegacy({
+        endpoint: 'https://convex.example.com/api/loro-streams/token',
+        workspaceId,
+        authToken: 'auth',
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              token: workspaceId,
+              expiresIn: 480,
+              gatewayBaseUrl: gateway,
+              routeCandidates,
+            })
+          ),
+      });
+    const sent: string[] = [];
+    const client = new StreamsClient({
+      url: gateway + '/ds/lody/workspace-a:meta',
+      fetch: async (target) => {
+        sent.push(String(target));
+        return new Response('ok');
+      },
+    });
+    const a = provider('workspace-a');
+    const b = provider('workspace-b', ['tokyo']);
+    try {
+      await a.getToken();
+      // 425 s later A's grant is still valid for 55 s, though the local clock reads past its server-time expiry.
+      vi.setSystemTime(Date.UTC(2027, 0, 5) + 425_000);
+      await b.getToken();
+      await pilot.streamsRoutes.refresh();
+      await client.rawFetch(gateway + '/ds/lody/workspace-a:meta', { method: 'GET' });
+      expect(sent).toEqual([gateway + '/ds/lody/workspace-a:meta']);
+    } finally {
+      a.close?.();
+      b.close?.();
+      resetTimeSync();
+      vi.useRealTimers();
+      pilot.streamsRoutes.reset();
+    }
+  });
+
+  it('a live grant without a route keeps every workspace in the process on the gateway until its provider closes', async () => {
+    const pilot = (await import(
+      /* @vite-ignore */ new URL(
+        '../node_modules/@loro-dev/streams-client/dist/lody-pilot.js',
+        import.meta.url
+      ).href
+    )) as {
+      streamsRoutes: {
+        measure: (base: string) => Promise<number>;
+        refresh(): Promise<void> | undefined;
+        reset(): void;
+      };
+      managedGatewayFor: (origin: string) => string;
+    };
+    const { StreamsClient } = await import('@loro-dev/streams-client');
+    const gateway = pilot.managedGatewayFor('https://write-a.streams-api-x.loro.dev');
+    const tokyo = 'https://tokyo-streams.lody.ai';
+    pilot.streamsRoutes.measure = async (base) => (base === tokyo ? 40 : 400);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2027, 0, 1));
+    let routeCandidates: string[] | undefined = ['tokyo'];
+    const fetched: string[] = [];
+    const provider = (workspaceId: string) =>
+      createLoroStreamsTokenProviderLegacy({
+        endpoint: 'https://convex.example.com/api/loro-streams/token',
+        workspaceId,
+        authToken: 'auth',
+        fetchImpl: async () => {
+          fetched.push(workspaceId);
+          return new Response(
+            JSON.stringify({
+              token: workspaceId,
+              expiresIn: 900,
+              gatewayBaseUrl: gateway,
+              routeCandidates,
+            })
+          );
+        },
+      });
+    const sent: string[] = [];
+    const client = new StreamsClient({
+      url: gateway + '/ds/lody/workspace-a:meta',
+      fetch: async (target) => {
+        sent.push(String(target));
+        return new Response('ok');
+      },
+    });
+    const b = provider('workspace-b');
+    try {
+      // B caches a grant while the switch is on; then the switch goes off and A fetches.
+      await b.getToken();
+      b.close?.();
+      vi.setSystemTime(Date.UTC(2027, 0, 1, 0, 1));
+      routeCandidates = undefined;
+      const a = provider('workspace-a');
+      await a.getToken();
+      // A later B process restores its unexpired cached grant (still listing tokyo).
+      const restored = provider('workspace-b');
+      await restored.getToken();
+      expect(fetched).toEqual(['workspace-b', 'workspace-a']);
+      // Let any race the restored grant started finish before sending.
+      await pilot.streamsRoutes.refresh();
+      await client.rawFetch(gateway + '/ds/lody/workspace-a:meta', { method: 'GET' });
+      expect(sent).toEqual([gateway + '/ds/lody/workspace-a:meta']);
+      // Once A's provider closes, B's grant alone decides.
+      a.close?.();
+      await pilot.streamsRoutes.refresh();
+      await client.rawFetch(gateway + '/ds/lody/workspace-a:meta', { method: 'GET' });
+      expect(sent.at(-1)).toBe(tokyo + '/ds/lody/workspace-a:meta');
+      restored.close?.();
+    } finally {
+      vi.useRealTimers();
+      pilot.streamsRoutes.reset();
+    }
   });
 
   it('manual invalidate clears a permanent auth rejection so callers can retry', async () => {

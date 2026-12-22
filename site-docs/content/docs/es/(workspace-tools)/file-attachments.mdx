@@ -1,0 +1,62 @@
+---
+title: "Archivos e imágenes adjuntas"
+description: "Adjunta archivos e imágenes arbitrarios a conversaciones de Lody con el selector unificado Añadir adjunto, arrastrar y soltar, portapapeles o Centro de comandos /, y recibe imágenes y archivos generados por el agente directamente en el chat."
+---
+
+# Archivos e imágenes adjuntas
+
+Envía capturas de pantalla, maquetas de interfaz, registros, especificaciones, hojas de cálculo o cualquier otro archivo junto con tu prompt, y permite que los agentes suban capturas renderizadas, gráficos o archivos generados directamente de vuelta a la conversación.
+
+## Adjuntar archivos o imágenes
+
+Lody utiliza un único flujo unificado de adjuntos, sin menús de carga separados para imágenes frente a documentos:
+
+- **Menú `+` del compositor:** Haz clic en `+` en el compositor y elige **Añadir adjunto** para seleccionar uno o varios archivos o imágenes.
+- **Arrastrar y soltar:** Arrastra archivos o imágenes desde tu ordenador directamente sobre la ventana de la sesión.
+- **Pegar desde el portapapeles:** Pulsa `Cmd/Ctrl+V` en el compositor para pegar capturas de pantalla o archivos copiados.
+- **Centro de comandos `/`:** Escribe `/` y activa **Adjuntar (Attach)** sin apartar las manos del teclado (consulta [Centro de comandos `/`](/es/docs/slash-commands)).
+- **Menciones en línea de borradores:** Una vez adjuntados archivos o imágenes a tu borrador, referéncialos en línea con [menciones `@`](/es/docs/mention) para que el agente sepa exactamente qué nota se refiere a qué adjunto.
+
+<ImageInputPreview locale="es" />
+
+## Archivos vs. Imágenes vs. Archivos del repositorio con `@`
+
+| Tipo | Límites | Cómo lo recibe el agente | Ideal para |
+| --- | --- | --- | --- |
+| **Archivos adjuntos** | Hasta **8 archivos** por mensaje, **100 MiB** cada uno; cualquier tipo de archivo | Se materializan en `.lody/attachments/` dentro del espacio de trabajo de la sesión antes de empezar el turno; los archivos alojados en el relay se conservan **90 días** | Logs, PDFs, CSVs, archivos comprimidos, especificaciones de diseño o imágenes mayores de 5 MiB |
+| **Imágenes adjuntas** | Hasta **8 imágenes** por mensaje, **5 MiB** por imagen (las imágenes más grandes pasan automáticamente a archivo adjunto normal) | Se entregan directamente como contexto visual del prompt a modelos con capacidad de visión | Capturas de pantalla, capturas de errores de UI, diagramas y maquetas de diseño |
+| **Archivos del repo con `@`** | Sin necesidad de subir nada | Se referencian por su ruta activa en el espacio de trabajo mediante [Menciones `@`](/es/docs/mention) | Archivos fuente que ya existen dentro de tu proyecto local o repositorio |
+
+<Callout type="warn" title="El soporte visual depende del modelo activo">
+La entrada directa de imágenes requiere un modelo con capacidad de visión. Si una imagen supera los 5 MiB, Lody la adjunta automáticamente como un archivo normal en `.lody/attachments/` para que el agente pueda inspeccionarla igualmente con herramientas.
+</Callout>
+
+### Previsualizar y descargar adjuntos
+
+- **Archivos de texto y Markdown** se abren en un diálogo de vista previa en línea donde puedes alternar entre Markdown renderizado y fuente sin formato, copiar texto o descargar el archivo original.
+- **Otros tipos de archivo** se descargan directamente en escritorio y web, o abren la hoja de compartir nativa en iOS y Android.
+- **Disponibilidad:** La máquina propietaria debe poder descargar los archivos adjuntos antes de que el agente los lea. Si falla una subida, reinténtala o elimínala; los demás adjuntos completados pueden enviarse igualmente.
+
+## Imágenes y archivos devueltos por el agente
+
+Los agentes también pueden devolver salidas visuales y artefactos directamente en la conversación, ya sea mediante la herramienta MCP integrada `lody_upload` de Lody o bloques nativos ACP de salida de imagen/archivo (como capturas de un navegador sin cabeza o generación de imágenes de Codex).
+
+<ImageOutputPreview locale="es" />
+
+- Se pueden devolver hasta **8 imágenes** en línea por mensaje.
+- Haz clic en cualquier imagen devuelta para hacer **zoom** a pantalla completa o **descargarla**.
+- Las salidas que no son imágenes aparecen como tarjetas descargables de adjuntos dentro de la respuesta del asistente, facilitando revisar resultados desde escritorio, web o [móvil](/es/docs/mobile).
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/file-list" title="Archivos y editor en vivo">
+    Explora el worktree, previsualiza archivos PDF/Office/CSV/SVG y envía selecciones de documentos al chat.
+  </Card>
+  <Card href="/es/docs/preview" title="Vista previa de navegador y simulador">
+    Previsualiza apps web y simuladores móviles en vivo y adjunta capturas directamente al chat.
+  </Card>
+  <Card href="/es/docs/genui" title="GenUI y salidas visuales">
+    Pide a los agentes gráficos interactivos, líneas temporales, wireframes y diagramas Mermaid en línea.
+  </Card>
+</Cards>

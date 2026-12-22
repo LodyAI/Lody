@@ -863,19 +863,9 @@ pub fn project_session_snapshot(
                 .and_then(Value::as_i64)
         });
 
-    let live_status = parse_live_session_status(input.presence_live_status)
-        .or_else(|| {
-            parse_live_session_status(
-                session_map.and_then(|s| s.get("status").or_else(|| s.get("liveStatus"))),
-            )
-        })
-        .or_else(|| {
-            parse_live_session_status(
-                input
-                    .session_meta
-                    .and_then(|r| r.get("status").or_else(|| r.get("liveStatus"))),
-            )
-        });
+    // Durable status can outlive both the execution and its machine. It
+    // must not bring the banner back after the last heartbeat expires.
+    let live_status = parse_live_session_status(input.presence_live_status);
 
     let working = session_is_working(&merged_raw, &raw_mq);
     let background_work = compute_background_work(&merged_raw, input.status, input.synced, working);
@@ -1485,6 +1475,15 @@ pub fn resolve_session_presence_banner<'a>(
     session_id: &str,
     now_ms: u64,
 ) -> Option<SessionLiveStatusBanner> {
+    session_presence_with_expiry(entries, session_id, now_ms).map(|(status, _)| status)
+}
+
+/// Returns the banner and the epoch millisecond at which its heartbeat expires.
+pub fn session_presence_with_expiry<'a>(
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a Value>)>,
+    session_id: &str,
+    now_ms: u64,
+) -> Option<(SessionLiveStatusBanner, u64)> {
     let mut best: Option<(i64, SessionLiveStatusBanner)> = None;
     for (_key, raw_value) in entries {
         let Some(entry) = raw_value.and_then(Value::as_object) else {
@@ -1503,7 +1502,7 @@ pub fn resolve_session_presence_banner<'a>(
             continue;
         }
         let updated_i64 = updated_at as i64;
-        if (now_ms as i64) - updated_i64 > SESSION_PRESENCE_TTL_MS {
+        if (now_ms as i64).abs_diff(updated_i64) >= SESSION_PRESENCE_TTL_MS as u64 {
             continue;
         }
         let Some(banner) = parse_live_session_status(entry.get("status")) else {
@@ -1522,7 +1521,7 @@ pub fn resolve_session_presence_banner<'a>(
             best = Some((updated_i64, banner));
         }
     }
-    best.map(|(_, banner)| banner)
+    best.map(|(ts, banner)| (banner, ts.saturating_add(SESSION_PRESENCE_TTL_MS) as u64))
 }
 
 /// Parses fresh `session` presence status (`running` / `initializing` / `waiting`) from raw

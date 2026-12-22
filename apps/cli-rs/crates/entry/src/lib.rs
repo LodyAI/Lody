@@ -50,10 +50,11 @@ pub use host::{
     dispatch_machine_rpc_value, prepare_daemon_host_context,
 };
 pub use ipc::{
-    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, LocalDaemonOptions, format_history_json,
-    probe_live_daemon, query_live_daemon_machine_id, resolve_local_machine_name, send_unix_http,
-    send_unix_http_with_headers, serve_local_daemon, serve_local_daemon_with_data_plane,
-    serve_local_daemon_with_options, serve_local_daemon_with_remote_sync,
+    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncResolver,
+    LocalDaemonOptions, format_history_json, probe_live_daemon, query_live_daemon_machine_id,
+    resolve_local_machine_name, send_unix_http, send_unix_http_with_headers, serve_local_daemon,
+    serve_local_daemon_with_data_plane, serve_local_daemon_with_options,
+    serve_local_daemon_with_remote_sync,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, ErrorCode,
@@ -67,7 +68,11 @@ pub use mcp_http::{
     ip_to_proc_net_hexes, parse_mcp_context_headers, start_mcp_http_server,
     start_mcp_http_server_with_registry, timing_safe_token_equal,
 };
-pub use pair_cli::{PairArgs, PairedWorkspace, list_paired_workspaces, resolve_paired_workspace};
+pub use pair_cli::{
+    DaemonStart, PairArgs, PairConfirmationView, PairOutcome, PairTerminalPrinter, PairedWorkspace,
+    PairingLocationView, list_paired_workspaces, resolve_paired_workspace,
+    should_use_pairing_color,
+};
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
     UpgradeOutcomeKind, UpgradeOutcomeRecord, compute_file_sha256_hex,
@@ -729,6 +734,8 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
     Err("timed out waiting for background lody daemon readiness".to_string())
 }
 
+/// Stops the daemon `data_dir` records. A record whose process is gone is what a crash leaves
+/// behind: it counts as stopped and is removed. A live daemon that does not stop is an error.
 pub fn stop_running_daemon(data_dir: &Path, clock: &dyn ClockPort) -> Result<(), String> {
     let Some(meta) = DaemonRunMetadata::read(data_dir) else {
         return Ok(());
@@ -747,6 +754,9 @@ pub fn stop_running_daemon(data_dir: &Path, clock: &dyn ClockPort) -> Result<(),
     while clock.now_monotonic_ms().elapsed_since(started) < 10_000 {
         if !DaemonRunMetadata::file_path(data_dir).exists() && probe_live_daemon(data_dir).is_none()
         {
+            return Ok(());
+        }
+        if daemon_lifecycle::clear_record_of_dead_daemon(&meta, data_dir)? {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(25));

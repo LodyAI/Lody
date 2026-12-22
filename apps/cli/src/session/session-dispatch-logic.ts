@@ -42,6 +42,8 @@ export type SessionDispatchSnapshot = {
   hasReusableSession: boolean;
   /** True while edit-and-resend is replacing the durable history tail. */
   hasRewriteBarrier: boolean;
+  /** True while this daemon owns an in-flight permission/question prompt for the session (including out-of-turn background continuations). */
+  hasPendingPermissionRequest?: boolean;
   /** Present while the previous turn's release is unconfirmed; it still blocks successors. */
   releaseBlocked?: { reason: string };
 };
@@ -220,7 +222,7 @@ export function resolveSessionDispatchAction(
   const statusType = meta.status?.type;
   if (
     statusType === 'running' ||
-    statusType === 'requestPermission' ||
+    (statusType === 'requestPermission' && !snapshot.hasPendingPermissionRequest) ||
     statusType === 'initializing'
   ) {
     return { type: 'reset-stale-status', statusType };

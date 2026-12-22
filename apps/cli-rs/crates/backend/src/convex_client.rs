@@ -162,7 +162,12 @@ fn classify_e2ee_structured_code(
             Some(PortError::with_code(ErrorCode::Conflict, msg))
         }
         "e2ee_pairing_expired_create_new_command" => {
-            Some(PortError::with_code(ErrorCode::Timeout, msg))
+            let message = if msg.contains(code) { msg } else { code };
+            Some(PortError::from_source(
+                PortErrorKind::InvalidInput,
+                message,
+                RemotePairingExpired,
+            ))
         }
         "e2ee_pairing_cancelled_create_new_command"
         | "e2ee_pairing_superseded_create_new_command"
@@ -180,6 +185,27 @@ fn classify_e2ee_structured_code(
         }
         _ if code.ends_with("_conflict") => Some(PortError::with_code(ErrorCode::Conflict, msg)),
         _ => None,
+    }
+}
+
+/// Typed marker distinguishing explicit server pairing expiry from transport
+/// timeouts or generic `InvalidInput` errors without matching error prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RemotePairingExpired;
+
+impl std::fmt::Display for RemotePairingExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("e2ee_pairing_expired_create_new_command")
+    }
+}
+
+impl std::error::Error for RemotePairingExpired {}
+
+impl RemotePairingExpired {
+    pub(crate) fn is_error(err: &PortError) -> bool {
+        err.source
+            .as_deref()
+            .is_some_and(|source| source.is::<Self>())
     }
 }
 
@@ -1704,5 +1730,19 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
 
         target_task.abort();
         proxy_task.abort();
+    }
+
+    #[test]
+    fn pairing_expiry_is_classified_as_non_retryable_invalid_input_with_code() {
+        let err = classify_e2ee_structured_code(
+            "e2ee_pairing_expired_create_new_command",
+            "offer expired",
+            None,
+        )
+        .expect("expiry code should classify");
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert_eq!(err.disposition(), ErrorDisposition::ClientInvalid);
+        assert_eq!(err.message(), "e2ee_pairing_expired_create_new_command");
+        assert!(RemotePairingExpired::is_error(&err));
     }
 }

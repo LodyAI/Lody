@@ -1,11 +1,10 @@
 import { SiteAnchor } from '@site/components/site-anchor';
-import { getMDXComponents } from '@site/components/mdx';
-import { SiteFooter } from '@site/components/site-footer';
-import { SiteNav } from '@site/components/site-nav';
-import browserCollections from '@site/.source/browser';
+import { ArticleContent, preloadArticle } from '@site/components/article-content';
+import { SiteHeading, SitePage } from './site-page';
 import { formatBlogDate, type BlogEntry, type BlogLocale } from '@site/lib/blog';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import type { ReactNode } from 'react';
+import blogCovers from '../scripts/blog-covers.json';
 
 type BlogCopy = {
   title: string;
@@ -24,7 +23,7 @@ type BlogCopy = {
 const copy: Record<SiteLocale, BlogCopy> = {
   en: {
     title: 'Blog',
-    dek: 'Product announcements, engineering notes, and stories from the Lody team.',
+    dek: 'Product announcements, engineering notes, and stories from the Lody team',
     more: 'More posts',
     readTime: (minutes: number) => `${minutes} min read`,
     emptyTitle: 'No posts yet',
@@ -37,7 +36,7 @@ const copy: Record<SiteLocale, BlogCopy> = {
   },
   zh: {
     title: '博客',
-    dek: '来自 Lody 团队的产品发布、工程实践与故事。',
+    dek: '来自 Lody 团队的产品发布、工程实践与故事',
     more: '更多文章',
     readTime: (minutes: number) => `${minutes} 分钟阅读`,
     emptyTitle: '暂无文章',
@@ -50,7 +49,7 @@ const copy: Record<SiteLocale, BlogCopy> = {
   },
   'zh-hant': {
     title: '部落格',
-    dek: '來自 Lody 團隊的產品公告、工程筆記與故事。',
+    dek: '來自 Lody 團隊的產品公告、工程筆記與故事',
     more: '更多文章',
     readTime: (minutes: number) => `閱讀約 ${minutes} 分鐘`,
     emptyTitle: '尚無文章',
@@ -63,7 +62,7 @@ const copy: Record<SiteLocale, BlogCopy> = {
   },
   ja: {
     title: 'ブログ',
-    dek: 'Lody チームからの製品アップデート、エンジニアリングノート、ストーリー。',
+    dek: 'Lody チームからの製品アップデート、エンジニアリングノート、ストーリー',
     more: 'その他の記事',
     readTime: (minutes: number) => `読了目安 ${minutes} 分`,
     emptyTitle: '記事はまだありません',
@@ -76,7 +75,7 @@ const copy: Record<SiteLocale, BlogCopy> = {
   },
   ko: {
     title: '블로그',
-    dek: 'Lody 팀의 제품 소식, 엔지니어링 노트, 그리고 이야기.',
+    dek: 'Lody 팀의 제품 소식, 엔지니어링 노트, 그리고 이야기',
     more: '더 많은 글',
     readTime: (minutes: number) => `${minutes}분 소요`,
     emptyTitle: '아직 게시물이 없습니다',
@@ -89,7 +88,7 @@ const copy: Record<SiteLocale, BlogCopy> = {
   },
   es: {
     title: 'Blog',
-    dek: 'Anuncios de producto, notas de ingeniería e historias del equipo de Lody.',
+    dek: 'Anuncios de producto, notas de ingeniería e historias del equipo de Lody',
     more: 'Más artículos',
     readTime: (minutes: number) => `${minutes} min de lectura`,
     emptyTitle: 'Aún no hay publicaciones',
@@ -115,7 +114,7 @@ const copy: Record<SiteLocale, BlogCopy> = {
   },
   ru: {
     title: 'Блог',
-    dek: 'Анонсы продуктов, инженерные заметки и истории команды Lody.',
+    dek: 'Анонсы продуктов, инженерные заметки и истории команды Lody',
     more: 'Другие публикации',
     readTime: (minutes: number) => `${minutes} мин чтения`,
     emptyTitle: 'Публикаций пока нет',
@@ -136,62 +135,8 @@ function hasText(value: string | undefined): value is string {
   return value !== undefined && value.length > 0;
 }
 
-const blogContentLoaders: Record<
-  SiteLocale,
-  ReturnType<typeof browserCollections.blogEn.createClientLoader>
-> = {
-  en: browserCollections.blogEn.createClientLoader({
-    id: 'blogEn',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  zh: browserCollections.blogZh.createClientLoader({
-    id: 'blogZh',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  'zh-hant': browserCollections.blogZhHant.createClientLoader({
-    id: 'blogZhHant',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  ja: browserCollections.blogJa.createClientLoader({
-    id: 'blogJa',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  ko: browserCollections.blogKo.createClientLoader({
-    id: 'blogKo',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  es: browserCollections.blogEs.createClientLoader({
-    id: 'blogEs',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  fr: browserCollections.blogFr.createClientLoader({
-    id: 'blogFr',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  ru: browserCollections.blogRu.createClientLoader({
-    id: 'blogRu',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-};
-
 export async function preloadBlogContent(locale: BlogLocale, docPath: string) {
-  await blogContentLoaders[locale].preload(docPath);
+  await preloadArticle('blog', locale, docPath);
 }
 
 function ArrowRightIcon() {
@@ -276,7 +221,11 @@ function authorItem(entry: BlogEntry, linked = true): ReactNode {
 }
 
 function tagItem(entry: BlogEntry): ReactNode {
-  return hasText(entry.tag) ? <span key="tag">{entry.tag}</span> : null;
+  return hasText(entry.tag) ? (
+    <span key="tag" className="blog-tag">
+      {entry.tag}
+    </span>
+  ) : null;
 }
 
 function readTimeItem(entry: BlogEntry, locale: BlogLocale): ReactNode {
@@ -284,6 +233,10 @@ function readTimeItem(entry: BlogEntry, locale: BlogLocale): ReactNode {
   if (minutes === undefined || minutes <= 0) return null;
   return <span key="read">{copy[locale].readTime(minutes)}</span>;
 }
+
+// Local derivatives keep the original URLs available for social previews.
+// Storing the aspect ratio also reserves space before a cover is decoded.
+const responsiveCovers: Record<string, number[]> = blogCovers;
 
 /**
  * Cover art is always redundant with the adjacent headline, so it carries an
@@ -298,10 +251,16 @@ function BlogCover({
   className: string;
   eager?: boolean;
 }) {
+  const size = responsiveCovers[src];
+  const base = src.slice(0, -4);
   return (
     <img
       alt=""
       className={className}
+      width={size?.[0]}
+      height={size?.[1]}
+      srcSet={size ? `${base}-720.webp 720w, ${base}-1280.webp 1280w` : undefined}
+      sizes={size ? '(max-width: 800px) 90vw, 736px' : undefined}
       decoding="async"
       loading={eager ? 'eager' : 'lazy'}
       src={src}
@@ -339,38 +298,32 @@ export function BlogIndexPage({ entries, locale }: { entries: BlogEntry[]; local
   const [featured, ...rest] = entries;
 
   return (
-    <main className="lody-blog-shell blog-shell">
-      <SiteNav locale={locale} />
-      <div className="blog-container">
-        <header className="blog-masthead">
-          <h1 className="blog-masthead__title">{text.title}</h1>
-          <p className="blog-masthead__dek">{text.dek}</p>
-        </header>
-
+    <SitePage locale={locale} water="none">
+      <main className="blog-container">
+        <SiteHeading title={text.title} lead={text.dek} />
         {featured ? (
           <SiteAnchor className="blog-lead" href={featured.url}>
-            <MetaLine className="blog-lead__date" items={[dateItem(featured, locale)]} />
             <div className="blog-lead__body">
+              <MetaLine
+                className="blog-lead__date"
+                items={[tagItem(featured), dateItem(featured, locale)]}
+              />
               <h2 className="blog-lead__title">{featured.title}</h2>
               {hasText(featured.description) ? (
                 <p className="blog-lead__dek">{featured.description}</p>
               ) : null}
               <MetaLine
                 className="blog-lead__byline"
-                items={[
-                  tagItem(featured),
-                  authorItem(featured, false),
-                  readTimeItem(featured, locale),
-                ]}
+                items={[authorItem(featured, false), readTimeItem(featured, locale)]}
               />
               <span className="blog-lead__read">
                 {text.read}
                 <ArrowRightIcon />
               </span>
-              {hasText(featured.image) ? (
-                <BlogCover className="blog-lead__cover" eager src={featured.image} />
-              ) : null}
             </div>
+            {hasText(featured.image) ? (
+              <BlogCover className="blog-lead__cover" eager src={featured.image} />
+            ) : null}
           </SiteAnchor>
         ) : (
           <section className="blog-empty">
@@ -403,9 +356,8 @@ export function BlogIndexPage({ entries, locale }: { entries: BlogEntry[]; local
             </ol>
           </section>
         ) : null}
-      </div>
-      <SiteFooter locale={locale} />
-    </main>
+      </main>
+    </SitePage>
   );
 }
 
@@ -424,46 +376,48 @@ export function BlogPostPage({
   const indexHref = localizeSitePath('/blog', locale);
 
   return (
-    <main className="lody-blog-shell blog-shell">
-      <SiteNav locale={locale} />
-      <article className="blog-article">
-        <SiteAnchor className="blog-back" href={indexHref}>
-          <ArrowLeftIcon />
-          {text.back}
-        </SiteAnchor>
+    <SitePage locale={locale} water="none">
+      <main>
+        <article className="blog-article">
+          <SiteAnchor className="blog-back" href={indexHref}>
+            <ArrowLeftIcon />
+            {text.back}
+          </SiteAnchor>
 
-        <header className="blog-article-header">
-          <MetaLine
-            className="blog-article-meta"
-            items={[
-              dateItem(entry, locale),
-              authorItem(entry),
-              tagItem(entry),
-              readTimeItem(entry, locale),
-            ]}
-          />
-          <h1 className="blog-article-title">{entry.title}</h1>
-          {hasText(entry.description) ? (
-            <p className="blog-article-dek">{entry.description}</p>
-          ) : null}
-        </header>
-
-        {hasText(entry.image) ? (
-          <BlogCover className="blog-article-cover" eager src={entry.image} />
-        ) : null}
-
-        <div className="blog-prose">{blogContentLoaders[locale].useContent(entry.docPath)}</div>
-
-        {previous || next ? (
-          <nav aria-label={text.adjacent} className="blog-adjacent">
-            {previous ? (
-              <AdjacentLink direction="previous" entry={previous} label={text.older} />
+          <header className="blog-article-header">
+            <MetaLine
+              className="blog-article-meta"
+              items={[
+                dateItem(entry, locale),
+                authorItem(entry),
+                tagItem(entry),
+                readTimeItem(entry, locale),
+              ]}
+            />
+            <h1 className="blog-article-title">{entry.title}</h1>
+            {hasText(entry.description) ? (
+              <p className="blog-article-dek">{entry.description}</p>
             ) : null}
-            {next ? <AdjacentLink direction="next" entry={next} label={text.newer} /> : null}
-          </nav>
-        ) : null}
-      </article>
-      <SiteFooter locale={locale} />
-    </main>
+          </header>
+
+          {hasText(entry.image) ? (
+            <BlogCover className="blog-article-cover" eager src={entry.image} />
+          ) : null}
+
+          <div className="blog-prose">
+            <ArticleContent collection="blog" locale={locale} docPath={entry.docPath} />
+          </div>
+
+          {previous || next ? (
+            <nav aria-label={text.adjacent} className="blog-adjacent">
+              {previous ? (
+                <AdjacentLink direction="previous" entry={previous} label={text.older} />
+              ) : null}
+              {next ? <AdjacentLink direction="next" entry={next} label={text.newer} /> : null}
+            </nav>
+          ) : null}
+        </article>
+      </main>
+    </SitePage>
   );
 }

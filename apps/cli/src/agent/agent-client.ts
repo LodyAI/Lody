@@ -41,6 +41,7 @@ import {
   parseAskUserQuestionElicitationRequest,
   buildAskUserQuestionElicitationResponse,
   formatMcpResolutionProblem,
+  isAbsoluteMcpCommandPath,
   getServerNow,
   ACP_INIT_TIMEOUT_MS as DEFAULT_ACP_INIT_TIMEOUT_MS,
   ACP_NEW_SESSION_TIMEOUT_MS as DEFAULT_ACP_NEW_SESSION_TIMEOUT_MS,
@@ -92,6 +93,9 @@ import {
   parseSteerAppliedParams,
   type AcknowledgedSteerCapability,
 } from './acknowledged-steer';
+import { resolveCommandFromPath } from '@lody/shared/node/process';
+import { getCachedLoginShellEnvSyncLegacy } from './login-shell-env';
+import { mergeLoginShellEnv, withDefaultAcpPathEntries } from './setting';
 import type { SessionMcpCatalogSelector, SessionMcpMount } from './session-mcp-resolver';
 import { WorkspaceSyncUnavailableError } from '@/lib/command-runtime';
 import { isAntigravityServer } from './antigravity-background';
@@ -553,7 +557,7 @@ function extractImageGenerationContentFields(content: unknown): {
  */
 export interface AgentClientOptions {
   /** Resolve logical project identity only after worktreeProject capability negotiation. */
-  resolveWorktreeProject?: () => Promise<LodyWorktreeProject>;
+  resolveWorktreeProject?: () => Promise<LodyWorktreeProject | undefined>;
   resolveAdditionalDirectories?: (supported: boolean) => Promise<string[]>;
   sessionId: SessionId;
   workspaceId?: WorkspaceId;
@@ -584,7 +588,8 @@ export interface AgentClientOptions {
   onUpdateMessage(message: AcpSessionNotification): void;
   onRequestPermission(
     requestId: string,
-    request: acp.RequestPermissionRequest
+    request: acp.RequestPermissionRequest,
+    signal?: AbortSignal
   ): Promise<acp.RequestPermissionResponse>;
   onUsageUpdate?(usage: SessionUsageUpdate, accountingId?: string): void;
   onContextWindowUsageUpdate?(usage: SessionContextWindowUsage): void;
@@ -1022,7 +1027,7 @@ export class AgentClient {
       `[${this.options.sessionId}] Bridging AskUserQuestion elicitation (toolCallId=${toolCallId ?? '<none>'}, questions=${elicitation.meta.questions.length})`
     );
     const answerPromise = this.options
-      .onRequestPermission(requestId, syntheticRequest)
+      .onRequestPermission(requestId, syntheticRequest, args.signal)
       .then((res) => buildAskUserQuestionElicitationResponse(elicitation, res));
 
     return await raceWithAbortSignal(answerPromise, args.signal, () => ({ action: 'cancel' }));
@@ -1316,10 +1321,26 @@ export class AgentClient {
     return this.sessionRuntime.isKnownSessionSync(asAgentWireSessionId(wireSessionId));
   }
 
+  private resolveStdioMcpEnv(): NodeJS.ProcessEnv {
+    let shellEnv: NodeJS.ProcessEnv | undefined;
+    try {
+      shellEnv = getCachedLoginShellEnvSyncLegacy();
+    } catch {
+      shellEnv = undefined;
+    }
+    return withDefaultAcpPathEntries(
+      mergeLoginShellEnv(process.env, shellEnv),
+      this.options.agentConfig?.agentType
+    );
+  }
+
   private convertAcpMcpServersToDomain(
     servers: readonly acp.McpServer[]
   ): readonly DomainMcpServerConfig[] {
     const out: DomainMcpServerConfig[] = [];
+    const needsV2StdioPath =
+      this.transport.kind === 'v2' && this.transport.capabilities.mcpTransports.stdio;
+    let stdioEnv: NodeJS.ProcessEnv | undefined;
     for (const s of servers) {
       if ('type' in s && s.type === 'http') {
         out.push({
@@ -1349,10 +1370,36 @@ export class AgentClient {
           });
           continue;
         }
+        let command = s.command;
+        if (needsV2StdioPath) {
+          const trimmed = command.trim();
+          if (isAbsoluteMcpCommandPath(trimmed)) {
+            command = trimmed;
+          } else {
+            const isBare = trimmed.length > 0 && !trimmed.includes('\0') && !/[\\/]/u.test(trimmed);
+            const resolved = isBare
+              ? resolveCommandFromPath(trimmed, {
+                  env: (stdioEnv ??= this.resolveStdioMcpEnv()),
+                })
+              : null;
+            if (!resolved) {
+              const message = formatMcpResolutionProblem({
+                kind: 'unresolvable_stdio_command',
+                name: s.name,
+                command: s.command,
+                reason: isBare ? 'not_found_in_path' : 'not_absolute_path',
+              });
+              this.logger.warn(`[${this.options.sessionId}] ${message}`);
+              this.options.onAgentWarning?.({ message, source: 'configWarning' });
+              continue;
+            }
+            command = resolved;
+          }
+        }
         out.push({
           type: 'stdio',
           name: s.name,
-          command: s.command,
+          command,
           args: s.args ?? [],
           env: (s.env ?? []).map((e) => ({ name: e.name, value: e.value })),
         });
@@ -1534,7 +1581,7 @@ export class AgentClient {
     } as acp.RequestPermissionRequest;
 
     const response = await raceWithAbortSignal(
-      this.options.onRequestPermission(requestId, legacyRequest),
+      this.options.onRequestPermission(requestId, legacyRequest, signal),
       signal,
       () => ({ outcome: { outcome: 'cancelled' } })
     );

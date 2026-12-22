@@ -30,8 +30,10 @@ import { MobileSettingsFoldContext } from '../src/components/mobile/mobile-setti
 import { MobileStatsSettings } from '../src/components/mobile/mobile-stats-settings';
 
 import { MobileSettingsLayout } from '../src/components/mobile/mobile-settings-layout';
+import { PlatformContext } from '@lody/platform/react';
+import type { PlatformProvider } from '@lody/platform';
 import { initI18n } from '../src/i18n';
-import { TestCloudPlatformProvider } from './test-platform';
+import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 
 const usageCache = vi.hoisted(() => ({
   value: null as null | {
@@ -209,13 +211,17 @@ describe('SettingsCategoryList', () => {
     store?.set(e2eeWorkspaceCreationEnabledAtom, false);
     container = document.createElement('div');
     root = createRoot(container);
+    const cloudWithE2ee: PlatformProvider = {
+      ...TEST_CLOUD_PLATFORM,
+      e2eeWorkspaces: {} as PlatformProvider['e2eeWorkspaces'],
+    };
     await act(async () =>
       root?.render(
-        <TestCloudPlatformProvider>
+        <PlatformContext.Provider value={cloudWithE2ee}>
           <Provider store={store}>
             <BetaFeaturesSection />
           </Provider>
-        </TestCloudPlatformProvider>
+        </PlatformContext.Provider>
       )
     );
     const control = container.querySelector<HTMLElement>(
@@ -390,7 +396,7 @@ describe('SettingsCategoryList', () => {
       { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects', 'github'] },
       { heading: 'Agent', items: ['agents', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'] },
       { heading: 'Usage & billing', items: ['ai-usage', 'billing'] },
-      { heading: null, items: ['about'] },
+      { heading: null, items: ['feedback', 'about'] },
     ]);
   });
 

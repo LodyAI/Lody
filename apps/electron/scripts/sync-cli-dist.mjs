@@ -84,7 +84,9 @@ export async function syncCliDist({
     env,
     repoRoot,
     required: false,
-    allowDebugFallback: false
+    allowDebugFallback: false,
+    // Development copy; eb-before-pack re-stages (and strips) it for every package.
+    stripDebug: false
   })
 
   if (!skipNativeDeps) {

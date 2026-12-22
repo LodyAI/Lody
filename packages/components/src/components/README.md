@@ -47,7 +47,7 @@ navigation, in 16px boxes. Every page header that offers to show a hidden sideba
 Cuida's source and Apache-2.0 license are retained beside the icon component.
 
 The Add folder and view controls use Lucide `FolderPlus` and `SlidersHorizontal`
-with 16px boxes and a 1.5 stroke width. Section-header actions both use the `mini`
+with 16px boxes and a 1.5 stroke width. Section-header actions use the `mini`
 ghost Button: 24px square, 6px corner radius, and shared colors and hover treatment.
 The filter accepts `triggerSize` so callers use the Button size contract rather than
 overriding its dimensions with CSS.
@@ -71,7 +71,7 @@ navigation must still return to the precise creating Tab.
 Updated organize mode is a flat mixed-recency list; Status uses the same rows
 split into status groups. Unlike Workspace mode, neither includes per-repository
 collapse/reorder groups, project headers with rename/remove, per-group new-session
-buttons, or GitHub Worktrees / Local Projects section headers. Users who need
+buttons, or Repositories / Local Projects section headers. Users who need
 that structure select Workspace through the sidebar filter popover;
 `sidebar-state.sidebarOrganizeModeAtom` persists the choice. Individual session
 actions remain available in every mode: rename, pin, archive, copy URL, copy
@@ -92,16 +92,34 @@ carry it, and the Workspace branch/time line collapses entirely when the
 branch switch is off. In the Project (Workspace) view a third switch, `Hide
 Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default), renders only
 while that view is active: on, a project is listed only while it has Session
-rows after pinned-tree separation and opener placement, and an emptied machine
+rows after per-conversation section placement and opener placement, and an emptied machine
 section is hidden unless it still holds a multi-repository project with
 conversations; off, every registered project under each machine stays listed.
 The selection lives in `selectVisibleLocalProjectSections`
 (`lib/project-group-placement.ts`); multi-repository projects that run anywhere
 sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says. Under `Actions`, `Mark all as read`
+conversations, whatever the switch says. A machine with no registered folder still
+gets a section when repository conversations run on it (a Cloud Machine usually
+does), listing those repositories under its name; `partitionRepoSessionsByMachine`
+files each opener tree by the machine its top row runs on. A machine that has
+registered folders keeps its repository conversations in the shared repository
+section, so the switch never moves a conversation between sections. Under
+`Actions`, `Mark all as read`
 closes the menu, writes a read receipt for every unread row in the current task
 scope across all organize modes (including local projects, woken snoozes, open
 child Tabs, and collapsed groups), and stays disabled while nothing is unread.
+
+On desktop, hovering a section header or focusing its **…** button reveals the
+section menu (`sidebar-section-menu.tsx`). Its **Mark all as read** uses the same
+receipts, restricted to the section after filtering and before collapse or preview
+limits. Project, repository and pin section menus keep their existing actions.
+Each organize mode ends with Settled even at zero. The hover shortcut is Settle on active rows and Archive in Settled. Partition conversations before building each section’s tree.
+
+In every organize mode, **Settled → Archive** targets manageable conversations in
+that section, either all or those settled strictly more than 30 or 7 days ago.
+The archive path checks each conversation's current settlement and Tab activity
+again before writing. Independently opened conversations qualify separately.
+
 A new or unset branch preference
 starts off; a previously saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
 GitHub owner marks keep their original colors at a fixed
@@ -122,7 +140,7 @@ state and keyboard handling.
 
 In the Project (Workspace) view the Details group adds a third switch, `Hide
 Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default). On, a project
-is listed only while it has Session rows after pinned-tree separation and opener
+is listed only while it has Session rows after per-conversation section placement and opener
 placement, and an emptied machine section is hidden unless it still holds a
 multi-repository project with conversations; off, every registered project under
 each machine stays listed. The

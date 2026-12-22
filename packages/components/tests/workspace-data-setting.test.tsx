@@ -68,7 +68,7 @@ afterEach(() => {
   host = null;
 });
 
-function render(api: WorkspaceBundleApi, canManage = true) {
+function render(api: WorkspaceBundleApi, canManage = true, encrypted = false) {
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -82,6 +82,7 @@ function render(api: WorkspaceBundleApi, canManage = true) {
           workspaceId: 'ws_b',
           workspaceName: 'Team',
           canManage,
+          encrypted,
           api,
         })
       )
@@ -154,5 +155,14 @@ describe('workspace data settings', () => {
     expect(byTestId('workspace-bundle-export')).toBeNull();
     expect(byTestId('workspace-bundle-choose')).toBeNull();
     expect(byTestId('workspace-bundle-members-note')).not.toBeNull();
+  });
+
+  it('explains unavailability and offers no actions in encrypted workspaces', () => {
+    render(fakeApi(), true, true);
+    expect(byTestId('workspace-bundle-export')).toBeNull();
+    expect(byTestId('workspace-bundle-choose')).toBeNull();
+    expect(byTestId('workspace-bundle-e2ee-note')?.textContent).toContain(
+      'settings.workspaceData.e2eeUnavailable'
+    );
   });
 });

@@ -1,10 +1,12 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { atom, useAtomValue, useStore } from 'jotai';
+import { useTranslation } from 'react-i18next';
 import type { AcpConfigOptionValue } from '@lody/shared';
 import {
   applyAcpSessionUserConfigEdit,
   areAcpSessionConfigPreferencesEqual,
   buildAcpSessionConfigCandidates,
+  EMPTY_ACP_SESSION_CONFIG_PREFERENCES,
   EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
   fenceAcpSessionUserEdits,
   findGenericModelSelector,
@@ -22,6 +24,7 @@ import {
   type ResolvedAcpSessionConfigSelection,
 } from '@/lib/acp-session-config-selection';
 import type { AcpSelectorTarget } from '@/components/shared/acp-selector-options';
+import { localizeAcpConfigOptionSelectors } from '@/lib/acp-selector-i18n';
 import {
   chatLandingRunConfigDraftsAtom,
   readChatLandingRunConfigEdits,
@@ -71,7 +74,6 @@ type ResolvedSelectorHint = {
 };
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
-const EMPTY_PREFERENCES: AcpSessionConfigPreferences = {};
 const EMPTY_ATOM = atom<undefined>(undefined);
 
 const resolvedHintBySelection = new WeakMap<
@@ -237,7 +239,9 @@ export function useAcpSessionConfigSelectionState({
     stableRuntimePreferencesRef.current = runtimePreferences ?? null;
   }
 
-  const effectivePreferences = enabled ? stablePreferencesRef.current : EMPTY_PREFERENCES;
+  const effectivePreferences = enabled
+    ? stablePreferencesRef.current
+    : EMPTY_ACP_SESSION_CONFIG_PREFERENCES;
   const effectiveRuntimePreferences = enabled ? stableRuntimePreferencesRef.current : null;
 
   const resolvedHintRef = useRef<ResolvedSelectorHint>({
@@ -407,10 +411,21 @@ export function useResolvedAcpSessionConfigSelection(
 ): ResolvedAcpSessionConfigSelection {
   const cliType = target?.cliType ?? null;
   const agentType = target?.agentType ?? null;
-  const resolved = useMemo(
-    () => resolveAcpSessionConfigSelection(selection, selectorOptions, { cliType, agentType }),
-    [agentType, cliType, selection, selectorOptions]
-  );
+  const { t } = useTranslation();
+  const resolved = useMemo(() => {
+    const target = { cliType, agentType };
+    const selected = resolveAcpSessionConfigSelection(selection, selectorOptions, target);
+    // Per-model normalization rebuilds effort and speed controls with Lody's
+    // English defaults; localize after it, by id.
+    return {
+      ...selected,
+      configOptionSelectors: localizeAcpConfigOptionSelectors(
+        selected.configOptionSelectors,
+        t,
+        target
+      ),
+    };
+  }, [agentType, cliType, selection, selectorOptions, t]);
   const hintSlot = resolvedHintBySelection.get(selection);
   if (hintSlot) {
     const genericModel = findGenericModelSelector(

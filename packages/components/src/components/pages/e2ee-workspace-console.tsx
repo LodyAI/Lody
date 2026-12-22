@@ -1177,6 +1177,9 @@ export function E2eeWorkspaceConsole({
               ...(port.runtime.updateKeys
                 ? { rotate: () => manageMember(() => port.runtime!.updateKeys!(workspaceId)) }
                 : {}),
+              ...(port.runtime.ownerRemovalRotatesKey && current.nativeStatus.memberRole === 'owner'
+                ? { removalRotatesKey: true }
+                : {}),
             }
           : undefined
       }
@@ -1240,12 +1243,14 @@ export function E2eeWorkspaceConsole({
           />
         </E2eeConsoleSection>
       )}
+      {sections}
+      {/* After the device list: the list is what the section is for, and a new device
+          usually asks for approval on its own. */}
       {port?.runtime && accountId && current?.history?.locallyPinned && (
         <E2eeConsoleSection tab="devices">
           <E2eeAddDeviceCard key={identity + ':account-pairing'} runtime={port.runtime} />
         </E2eeConsoleSection>
       )}
-      {sections}
       {DefaultRecoverySection && (
         <E2eeConsoleSection tab="recovery">
           {/* Remount per account: no plan, failure, retry or dialog state crosses accounts. */}
@@ -1266,20 +1271,25 @@ export function E2eeWorkspaceConsole({
           </RecoverySectionPlacementContext>
         </E2eeConsoleSection>
       )}
-      {machineRuntime?.beginRemoteMachinePairing && current?.history?.locallyPinned && (
-        <E2eeConsoleSection tab="devices">
-          <E2eeRemoteMachineDisclosure key={identity + ':remote-machine-disclosure'}>
-            {(open) => (
-              <E2eeRemoteMachinePairing
-                key={identity + ':remote-machine'}
-                workspaceId={workspaceId}
-                runtime={machineRuntime}
-                visible={open}
-              />
-            )}
-          </E2eeRemoteMachineDisclosure>
-        </E2eeConsoleSection>
-      )}
+      {machineRuntime?.beginRemoteMachinePairing &&
+        current?.history?.locallyPinned &&
+        current.scope === scope &&
+        !current.failure &&
+        current.nativeStatus?.deviceKind === 'personal' &&
+        current.nativeStatus.memberRole !== 'guest' && (
+          <E2eeConsoleSection tab="devices">
+            <E2eeRemoteMachineDisclosure key={identity + ':remote-machine-disclosure'}>
+              {(open) => (
+                <E2eeRemoteMachinePairing
+                  key={identity + ':remote-machine'}
+                  workspaceId={workspaceId}
+                  runtime={machineRuntime}
+                  visible={open}
+                />
+              )}
+            </E2eeRemoteMachineDisclosure>
+          </E2eeConsoleSection>
+        )}
       {port && current?.history?.locallyPinned && (
         <E2eeConsoleSection tab="security">
           <E2eeLedgerAudit

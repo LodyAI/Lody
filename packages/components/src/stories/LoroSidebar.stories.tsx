@@ -45,10 +45,13 @@ import type {
   SessionListRepoState,
   SessionListRow,
 } from '@/components/session-list';
-import type {
-  SidebarUpdatedBucketKey,
-  SidebarUpdatedItem,
+import {
+  toStatusViewSession,
+  type SidebarUpdatedBucketKey,
+  type SidebarUpdatedItem,
 } from '@/components/sidebar-updated-session-list';
+import { buildStatusViewTiers } from '@lody/shared';
+import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { SessionConversationStoryHarness } from './SessionConversationPage.stories';
 import type {
@@ -441,12 +444,19 @@ type Story = StoryObj<typeof meta>;
 
 type StoryLayoutProps = Parameters<typeof LoroSidebar>[0] & {
   storyContent?: ReactNode;
+  storyStatus?: Record<string, Pick<SidebarUpdatedItem, 'settledAt' | 'snoozedUntil'>>;
   /** Between the sidebar and the page card, as the shell places pinned Today. */
   besideSidebar?: ReactNode;
   fullApp?: boolean;
 };
 
-function StoryLayout({ storyContent, besideSidebar, fullApp = false, ...args }: StoryLayoutProps) {
+function StoryLayout({
+  storyContent,
+  storyStatus,
+  besideSidebar,
+  fullApp = false,
+  ...args
+}: StoryLayoutProps) {
   const [activeNav, setActiveNav] = useState<LoroSidebarNavKey>(args.activeNav ?? 'home');
   const [workspaceId, setWorkspaceId] = useState(args.currentWorkspaceId);
   const baseSessionListProps = args.sessionListProps ?? demoTaskListProps;
@@ -467,7 +477,10 @@ function StoryLayout({ storyContent, besideSidebar, fullApp = false, ...args }: 
     Partial<Record<SidebarUpdatedBucketKey, boolean>>
   >({});
   const handleToggleUpdatedBucket = (key: SidebarUpdatedBucketKey) => {
-    setUpdatedBucketsCollapsed((prev) => ({ ...prev, [key]: !(prev[key] ?? false) }));
+    setUpdatedBucketsCollapsed((prev) => ({
+      ...prev,
+      [key]: !isSidebarBucketCollapsed(key, prev),
+    }));
   };
   const nextSessionIdRef = useRef(1);
 
@@ -535,8 +548,12 @@ function StoryLayout({ storyContent, besideSidebar, fullApp = false, ...args }: 
   };
 
   const allSidebarItems = useMemo<SidebarUpdatedItem[]>(
-    () => buildDemoUpdatedItems(sessions, chatScope),
-    [sessions, chatScope]
+    () =>
+      buildDemoUpdatedItems(sessions, chatScope).map((item) => ({
+        ...item,
+        ...storyStatus?.[item.id],
+      })),
+    [sessions, chatScope, storyStatus]
   );
   const pinnedItems = useMemo(
     () => allSidebarItems.filter((item) => item.isPinned),
@@ -546,7 +563,14 @@ function StoryLayout({ storyContent, besideSidebar, fullApp = false, ...args }: 
     () => allSidebarItems.filter((item) => !item.isPinned),
     [allSidebarItems]
   );
-  const workspaceTasks = useMemo(() => sessions.filter((task) => !task.isPinned), [sessions]);
+  const tiers = useMemo(
+    () => buildStatusViewTiers(updatedItems.map(toStatusViewSession), NOW),
+    [updatedItems]
+  );
+  const workspaceTasks = useMemo(
+    () => sessions.filter((task) => !task.isPinned && !storyStatus?.[task.sessionId]?.settledAt),
+    [sessions, storyStatus]
+  );
   const isMobile = useIsMobile();
 
   const sidebar = (
@@ -559,6 +583,17 @@ function StoryLayout({ storyContent, besideSidebar, fullApp = false, ...args }: 
       pinnedItems={pinnedItems}
       pinnedSectionCollapsed={pinnedSectionCollapsed}
       updatedItems={updatedItems}
+      statusTiers={tiers}
+      onMarkSectionRead={(ids) =>
+        setTasks((rows) =>
+          rows.map((row) =>
+            ids.includes(row.sessionId) ? { ...row, hasUnreadMessages: false } : row
+          )
+        )
+      }
+      onArchiveSettled={(targets) =>
+        setTasks((rows) => rows.filter((row) => !targets.some(({ id }) => id === row.sessionId)))
+      }
       updatedSelectedItemId={selectedSessionId}
       updatedBucketsCollapsed={updatedBucketsCollapsed}
       onOrganizeModeChange={setOrganizeMode}
@@ -1149,16 +1184,54 @@ export const UpdatedMode: Story = {
   },
 };
 
-/**
- * The "Status" organize mode: the Updated rows split into Needs you, Just
- * finished, Open pull requests, Running and Idle, as on mobile Home. Empty
- * groups are skipped; only Idle folds behind "Show more".
- */
+/** Status groups conversations into Focus, Later and Settled. */
 export const StatusMode: Story = {
   render: (args) => <StoryLayout {...args} />,
   args: {
     ...UpdatedMode.args!,
     organizeMode: 'status',
+  },
+};
+
+/** Hover a header to clear its unread dots. Settled has one conversation in each age range. */
+export const SectionActions: Story = {
+  render: (args) => (
+    <StoryLayout
+      {...args}
+      storyStatus={{
+        later: { snoozedUntil: NOW + 86_400_000 },
+        recent: { settledAt: NOW - 2 * 86_400_000 },
+        week: { settledAt: NOW - 10 * 86_400_000 },
+        month: { settledAt: NOW - 31 * 86_400_000 },
+      }}
+    />
+  ),
+  args: {
+    ...StatusMode.args!,
+    sessionListProps: {
+      repos: [{ repoFullName: 'loro-dev/loro', collapsed: false }],
+      sessions: [
+        buildOpenedDemoRow('pinned', 'Release plan', undefined, 3, {
+          isPinned: true,
+          hasUnreadMessages: true,
+        }),
+        buildOpenedDemoRow('focus', 'Review pull request', undefined, 15, {
+          hasUnreadMessages: true,
+        }),
+        buildOpenedDemoRow('chat', 'Design notes', undefined, 25, {
+          repoFullName: null,
+          hasUnreadMessages: true,
+        }),
+        buildOpenedDemoRow('later', 'Update onboarding', undefined, 60, {
+          hasUnreadMessages: true,
+        }),
+        buildOpenedDemoRow('recent', 'Write release notes', undefined, 3 * 1440, {
+          hasUnreadMessages: true,
+        }),
+        buildOpenedDemoRow('week', 'Refresh screenshots', undefined, 11 * 1440),
+        buildOpenedDemoRow('month', 'Fix project search', undefined, 32 * 1440),
+      ],
+    },
   },
 };
 
@@ -1806,7 +1879,7 @@ export function WorkspaceSidebarHarness({
         sectionHeader:
           repos.length > 0 ? (
             <SidebarSectionHeader
-              label="GitHub Worktrees"
+              label="Repositories"
               collapsed={githubCollapsed}
               isMobile={isMobile}
               toggleLabel="Toggle"
@@ -2050,7 +2123,7 @@ const stickyStoryProjectSessions: MachineProjectSessions = Object.fromEntries(
 
 /**
  * Scroll the sidebar: the header of the section owning the topmost visible row
- * stays pinned at the top (machines, Chats, GitHub Worktrees) with its current
+ * stays pinned at the top (machines, Chats, Repositories) with its current
  * project folder or repository pinned below it, and the next section's header
  * pushes it out when that section reaches the top.
  */

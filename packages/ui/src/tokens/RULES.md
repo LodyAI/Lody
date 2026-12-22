@@ -174,9 +174,10 @@ from it too. A derivation keeps working whatever the rung's value is. Mixing `ra
 from the surface in both directions at once, which is the derivation `Button`
 already uses for a secondary button's hover.
 
-A popup opens anchored 4px under its control and rises into place, rather than
-overlapping it to line the current row up with the value. That is the motion
-rule applied: a popup rises from 4px below at `duration.regular`.
+A popup opens anchored 4px off its control and emerges outward from its trigger
+(`--transform-origin`) at `scale(0.97)` over `duration.fast` (120ms), closing
+back toward the trigger in 60ms, rather than overlapping the trigger to line
+the current row up with the value.
 
 A row has no edge of its own, and says so. A popup moves keyboard focus onto the
 highlighted row, and a host that rings any focused element would draw a border
@@ -233,11 +234,11 @@ about the row is what every other command takes. The fill is mixed toward
 `destructive` for the reason `highlight` is mixed toward `label` — on this rung
 the named fills collapse into the surface.
 
-The rise applies to a menu too, but a menu flips to stay on screen and a submenu
-opens beside its row, so the 4px is measured against the anchor rather than the
-page: the popup starts one step further from what opened it, on whichever side
-it landed, and closes that step as it arrives. A context menu is anchored to the
-pointer instead of to a control, so it takes no gap at all.
+The same emergence applies to a menu too: a menu flips to stay on screen and a
+submenu opens beside its row, so the 4px travel and `scale(0.97)` pivot around
+the anchor (`--transform-origin`), emerging outward from what opened it on
+whichever side it landed and retreating back on close. A context menu is
+anchored to the pointer instead of to a control, so it takes no gap at all.
 
 ### Popovers
 
@@ -874,8 +875,13 @@ under the finger.
 ## Motion
 
 - Press: `translateY(1px)`, drop the lift and the sheen, `duration.fast`. Ink
-  and tone fills drop `shadow.inkEdge`; a secondary keeps its hairline.
-- Rise: popups from 4px below at opacity 0, `duration.regular`.
+  and tone fills drop `shadow.inkEdge`; a secondary keeps its hairline. Buttons
+  anchoring a floating popup (`data-popup-trigger`) skip press shift, sheen drop
+  and shadow collapse so the anchor does not jitter or flash while the popup
+  opens and closes.
+- Popups: emerge 4px outward from `--transform-origin` at `scale(0.97)` and
+  opacity 0 over `duration.fast` (120ms), closing back in 60ms; opacity-only
+  under reduced motion and in-place Select overlap (`side="none"`).
 - Colors and fills cross-fade at `duration.fast`. One easing: `ease.standard`.
 - Except a popup row's highlight: it is instant. It follows the pointer and the
   arrow keys, and a fade leaves it behind the row they are already on.

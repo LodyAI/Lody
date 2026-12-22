@@ -1281,6 +1281,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           (cause: unknown) => report('e2ee-rotation-key-delivery', cause)
         );
       }),
+    ownerRemovalRotatesKey: true,
     removeMember: (id, membership) =>
       run(
         withSession(id, (session) =>

@@ -1478,6 +1478,13 @@ impl AutomationSandboxPort for UnavailableAutomationSandbox {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GithubMergeQueueFailure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GithubPullRequestSnapshot {
     pub url: String,
     pub repository: String,
@@ -1492,6 +1499,14 @@ pub struct GithubPullRequestSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_repository: Option<String>,
     pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_state: Option<String>,
+    #[serde(default)]
+    pub queued_for_merge: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue_failure: Option<GithubMergeQueueFailure>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

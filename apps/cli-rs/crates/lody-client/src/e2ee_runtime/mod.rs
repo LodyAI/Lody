@@ -16,8 +16,11 @@
 
 mod at_rest;
 mod custody;
+mod desktop_lifecycle;
+mod desktop_reset;
 mod intent;
 mod lifecycle;
+mod member_admission;
 mod ops;
 mod pairing;
 mod pins;
@@ -195,6 +198,14 @@ pub struct LoroE2eeRuntimeEngine {
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
+    pub(super) desktop_readers: RwLock<BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>>>,
+    pub(super) desktop_creation_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pub(super) desktop_workspace_locks: RwLock<BTreeMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
+    pub(super) desktop_reset_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pending_desktop_creations:
+        AsyncMutex<BTreeMap<String, desktop_lifecycle::PendingDesktopCreation>>,
+    pub(super) desktop_ledger_records: RwLock<BTreeMap<WorkspaceId, BTreeMap<u64, String>>>,
+    pub(super) desktop_ledger_positions: RwLock<BTreeMap<WorkspaceId, String>>,
 }
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
@@ -257,6 +268,13 @@ impl LoroE2eeRuntimeEngine {
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
+            desktop_readers: RwLock::new(desktop_lifecycle::desktop_readers_map()),
+            desktop_creation_locks: RwLock::new(BTreeMap::new()),
+            desktop_workspace_locks: RwLock::new(BTreeMap::new()),
+            desktop_reset_locks: RwLock::new(BTreeMap::new()),
+            pending_desktop_creations: AsyncMutex::new(BTreeMap::new()),
+            desktop_ledger_records: RwLock::new(BTreeMap::new()),
+            desktop_ledger_positions: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -413,6 +431,72 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
 
     fn clear_content_remotes(&self) {
         self.clear_slot_content_remotes();
+    }
+
+    async fn clear_runtime_secrets(&self) {
+        // 1. Perform all synchronous, non-blocking secret erasure up front so a stalled cloud HTTP
+        //    request or a `Reconnecting` `RepoClient` can never delay key scrubbing or teardown.
+        let vault_cleared_sync = if let Ok(mut guard) = self.cached_recovery_vault.try_lock() {
+            *guard = None;
+            true
+        } else {
+            false
+        };
+        let mounted: Vec<(WorkspaceId, Arc<loro_e2ee::E2eeRuntime>)> = self
+            .workspaces
+            .read()
+            .iter()
+            .filter_map(|(ws, slot)| match slot {
+                WorkspaceE2eeSlot::Encrypted(s) => Some((ws.clone(), Arc::clone(&s.runtime))),
+                WorkspaceE2eeSlot::Isolated | WorkspaceE2eeSlot::Plaintext { .. } => None,
+            })
+            .collect();
+        for (ws, _) in &mounted {
+            self.mark_workspace_unlocked(ws, false);
+        }
+        self.desktop_readers.write().clear();
+        *self.last_bound_account_id.write() = None;
+        self.clear_slot_content_remotes();
+        if let Some(ring) = self.at_rest_keys.as_ref() {
+            ring.forget_all();
+        }
+
+        // 2. Run async `E2eeRuntime::lock()` (and any contended recovery vault clear) concurrently
+        //    under a tight teardown budget; dropping `JoinSet` on timeout aborts any wedged tasks
+        //    so `stop()` / `shutdown_storage()` can proceed to `RepoClient::close()` and suspend.
+        const SECRET_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+        let async_scrub = async {
+            let vault_fut = async {
+                if !vault_cleared_sync {
+                    *self.cached_recovery_vault.lock().await = None;
+                }
+            };
+            let lock_all_fut = async {
+                let mut join_set = tokio::task::JoinSet::new();
+                for (ws, rt) in mounted {
+                    join_set.spawn(async move { (ws, rt.lock().await) });
+                }
+                while let Some(res) = join_set.join_next().await {
+                    if let Ok((ws, Err(err))) = res {
+                        lody_telemetry::tracing::debug!(
+                            workspace_id = %ws.0,
+                            error = %err,
+                            "best-effort E2EE runtime lock during runtime stop failed"
+                        );
+                    }
+                }
+            };
+            tokio::join!(vault_fut, lock_all_fut);
+        };
+        if tokio::time::timeout(SECRET_LOCK_BUDGET, async_scrub)
+            .await
+            .is_err()
+        {
+            lody_telemetry::tracing::debug!(
+                budget_ms = SECRET_LOCK_BUDGET.as_millis(),
+                "timed out waiting for async E2EE runtime lock during stop; continuing teardown"
+            );
+        }
     }
 
     async fn content_grant(
@@ -693,6 +777,29 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             "unlock" => self.handle_unlock(workspace_id, &payload).await?,
             "complete_pending_wipe" => self.handle_complete_pending_wipe(workspace_id).await?,
             "security_code" => self.handle_security_code(workspace_id, &payload).await?,
+            "desktop_prepare_creation" => self.handle_desktop_prepare_creation(&payload).await?,
+            "desktop_record_created" => {
+                self.handle_desktop_record_created(workspace_id, &payload)
+                    .await?
+            }
+            "desktop_open" => self.handle_desktop_open(workspace_id, &payload).await?,
+            "desktop_close" => self.handle_desktop_close(workspace_id, &payload).await?,
+            "desktop_status" => self.handle_desktop_status(workspace_id, &payload).await?,
+            "desktop_refresh" => self.handle_desktop_refresh(workspace_id, &payload).await?,
+            "desktop_read_identity" => {
+                self.handle_desktop_read_identity(workspace_id, &payload)
+                    .await?
+            }
+            "desktop_upgrade_halt" => self.handle_desktop_upgrade_halt(workspace_id).await?,
+            "desktop_ingest_ledger_records" => {
+                self.handle_desktop_ingest_ledger_records(workspace_id, &payload)
+                    .await?
+            }
+            "desktop_ledger_view" => self.handle_desktop_ledger_view(workspace_id).await?,
+            "desktop_reset_identity" => {
+                self.handle_desktop_reset_identity(workspace_id, &payload)
+                    .await?
+            }
             other => {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
@@ -815,6 +922,7 @@ mod tests {
                             data: RpcResult::Ack {
                                 tx_id: TxId(0),
                                 room_tx_id: TxId(0),
+                                receiving_held: false,
                             },
                         };
                         if let Ok(frame) = encode_length_prefixed(&reply)
@@ -845,6 +953,7 @@ mod tests {
                         data: RpcResult::Ack {
                             tx_id: TxId(0),
                             room_tx_id: TxId(0),
+                            receiving_held: false,
                         },
                     },
                 };
@@ -2726,5 +2835,140 @@ mod tests {
         );
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn clear_runtime_secrets_scrubs_sync_state_and_bounds_contended_async_locks() {
+        use lody_core::{
+            AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ServerId, ServerProfile,
+            StreamsTokenPort, WellKnownDiscoveryDoc,
+        };
+        use lody_ports::{
+            MachineAccessCheck, MachineAccessDecision, MachineId, StreamsSyncToken, UserId,
+            VirtualClock,
+        };
+
+        struct StubBackend(ServerProfile);
+        #[async_trait]
+        impl AuthAndAccessPort for StubBackend {
+            async fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            async fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(None)
+            }
+        }
+        #[async_trait]
+        impl StreamsTokenPort for StubBackend {
+            async fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<StreamsSyncToken> {
+                Err(PortError::capability_unavailable("offline"))
+            }
+        }
+        impl LodyControlBackend for StubBackend {
+            fn profile(&self) -> &ServerProfile {
+                &self.0
+            }
+            fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+                self
+            }
+            fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+                self
+            }
+        }
+        struct StubBridge;
+        #[async_trait]
+        impl ClientHostBridge for StubBridge {
+            async fn current_auth_token(&self, _: &ServerId) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-clear".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let ws = WorkspaceId("ws-clear-bounded".to_string());
+        let genesis_hex = "ab".repeat(32);
+
+        // Mount onto an engine whose RepoClient transport never replies (simulating a
+        // `Reconnecting` or wedged RepoClient where `KeyringClear` would block forever).
+        let (client_io, _silent_server_io) = tokio::io::duplex(16 * 1024);
+        let wedged_repo = RepoClient::new(
+            Box::new(loro_repo_client::FramedStreamTransport::new(client_io)),
+            loro_repo_client::ClientOptions::default(),
+        );
+        let at_rest = AtRestKeyRing::new();
+        at_rest.install(&ws.0, zeroize::Zeroizing::new([0x5Au8; 32]));
+        let engine = LoroE2eeRuntimeEngine::new(
+            wedged_repo,
+            Arc::new(StubBackend(profile)) as Arc<dyn LodyControlBackend>,
+            Arc::new(StubBridge),
+            Arc::new(loro_e2ee::MemE2eeStore::default()) as Arc<dyn loro_e2ee::E2eeStore>,
+            Arc::new(VirtualClock::new(2_000)),
+        )
+        .with_at_rest_key_ring(Arc::clone(&at_rest));
+        engine
+            .verify_and_pin_mode(
+                &ws,
+                &WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: genesis_hex,
+                },
+            )
+            .expect("pin encrypted ws");
+        let _ = lifecycle::resolve_runtime_for_command(&engine, &ws, None)
+            .await
+            .expect("mount encrypted workspace slot");
+        engine.mark_workspace_unlocked(&ws, true);
+        engine.set_slot_content_remote_ready(&ws, true);
+
+        // Hold `cached_recovery_vault` across `clear_runtime_secrets()` too so BOTH async tasks
+        // (vault clear + wedged `rt.lock()`) block past the 500ms teardown budget.
+        let _vault_hold = engine.cached_recovery_vault.lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            engine.clear_runtime_secrets(),
+        )
+        .await
+        .expect("clear_runtime_secrets must respect bounded teardown budget");
+
+        assert!(
+            at_rest.key_for(&ws.0).is_none(),
+            "at_rest_keys must be scrubbed synchronously even when async locks time out"
+        );
+        assert!(
+            !engine.is_workspace_unlocked(&ws),
+            "mounted workspace must be marked locked synchronously up front"
+        );
+        drop(_vault_hold);
     }
 }

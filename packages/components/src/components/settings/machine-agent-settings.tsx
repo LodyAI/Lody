@@ -1084,7 +1084,12 @@ function MachineAgentSettingsView({
         })
       );
     } catch (error) {
-      toast.error(getConvexErrorMessage(error, 'Failed to revoke machine credentials.'));
+      toast.error(
+        getConvexErrorMessage(
+          error,
+          t('settings.devices.credentials.revokeFailed', 'Failed to revoke access')
+        )
+      );
       // Rethrow so callers (e.g. the revoke confirm dialog) can tell failure from
       // success — the error toast is surfaced here, exactly once.
       throw error;

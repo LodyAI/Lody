@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CodeCollabAllChangesScope, SessionId } from '@lody/shared';
+import type { SessionFileMessageCode } from '@/lib/session-file-messages';
 import { sessionFileProviderDiffResultToFileDiffData } from '@/lib/session-file-provider-diff';
 import type { SessionFileProvider } from '@/lib/session-file-provider';
 import type { FileDiffData } from './session-conversation-diff-types';
@@ -69,6 +70,7 @@ export function useSessionAllChangesDiffData({
   base: string | null;
   unavailableScopeReason: 'not_a_git_worktree' | 'no_commits' | null;
   unavailableMessage: string | null;
+  unavailableMessageCode: SessionFileMessageCode | null;
   viewport: ReturnType<typeof useDiffViewport>;
   reload: () => void;
   refreshing: boolean;
@@ -132,6 +134,7 @@ export function useSessionAllChangesDiffData({
     base: string | null;
     unavailableScopeReason: 'not_a_git_worktree' | 'no_commits' | null;
     unavailableMessage: string | null;
+    unavailableMessageCode: SessionFileMessageCode | null;
   } | null>(null);
   const currentBatch =
     batch !== null && batch.provider === fileProvider && batch.scope === scope ? batch : null;
@@ -205,6 +208,7 @@ export function useSessionAllChangesDiffData({
         base?: string | null;
         unavailableScopeReason?: 'not_a_git_worktree' | 'no_commits' | null;
         unavailableMessage?: string | null;
+        unavailableMessageCode?: SessionFileMessageCode | null;
       } = {}
     ): void => {
       if (!cancelled)
@@ -221,6 +225,7 @@ export function useSessionAllChangesDiffData({
           base: extra.base ?? null,
           unavailableScopeReason: extra.unavailableScopeReason ?? null,
           unavailableMessage: extra.unavailableMessage ?? null,
+          unavailableMessageCode: extra.unavailableMessageCode ?? null,
         });
     };
 
@@ -254,6 +259,7 @@ export function useSessionAllChangesDiffData({
           publish({}, [], {
             unavailableScopeReason: result.scopeReason ?? null,
             unavailableMessage: result.message ?? null,
+            unavailableMessageCode: result.messageCode ?? null,
           });
           return;
         }
@@ -264,10 +270,14 @@ export function useSessionAllChangesDiffData({
             status: 'unavailable',
             path,
             reason: result.reason,
+            ...(result.messageCode === undefined ? {} : { messageCode: result.messageCode }),
             ...(result.message === undefined ? {} : { message: result.message }),
           });
         }
-        publish(next, [], { unavailableMessage: result.message ?? null });
+        publish(next, [], {
+          unavailableMessage: result.message ?? null,
+          unavailableMessageCode: result.messageCode ?? null,
+        });
         return;
       }
 
@@ -383,6 +393,7 @@ export function useSessionAllChangesDiffData({
                   deferred: [],
                   entryPaths: [],
                   unavailableMessage: result.message ?? result.reason,
+                  unavailableMessageCode: result.messageCode ?? null,
                 }
               : previous
           );
@@ -425,6 +436,7 @@ export function useSessionAllChangesDiffData({
         base: result.base ?? null,
         unavailableScopeReason: null,
         unavailableMessage: null,
+        unavailableMessageCode: null,
       });
     })().catch(() => {
       if (!controller.signal.aborted) {
@@ -454,6 +466,7 @@ export function useSessionAllChangesDiffData({
     base: currentBatch?.base ?? null,
     unavailableScopeReason: currentBatch?.unavailableScopeReason ?? null,
     unavailableMessage,
+    unavailableMessageCode: currentBatch?.unavailableMessageCode ?? null,
     viewport: batchViewport,
     reload,
     refreshing:

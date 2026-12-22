@@ -2,8 +2,9 @@ import { toIntlLocaleOrEn } from '../lib/intl-locale';
 import { notificationMessages } from '@lody/shared/notifications';
 import i18next from 'i18next';
 import { SpinnerLabelContext } from '@lody/ui/spinner';
+import { UiLabelsProvider, type UiLabelsOverrides } from '@lody/ui/labels';
 import { initReactI18next, useTranslation } from 'react-i18next';
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { Select } from '@lody/ui/select';
 import { useAtom } from 'jotai';
 import { languageAtom } from '../atoms/settings';
@@ -12,7 +13,7 @@ import {
   normalizeSupportedLanguage,
   toPushLanguage,
   type SupportedLanguage,
-} from '@lody/shared';
+} from '@lody/shared/language';
 import { withPush } from '@/lib/push-notifications';
 
 import en from '../../../../locales/en.json';
@@ -326,7 +327,26 @@ export const LanguageSelector = ({ triggerClassName }: { triggerClassName?: stri
 
 // sub window language change
 export const LanguageProvider = ({ children }: { children: React.ReactNode }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  // `@lody/ui` primitives never import i18n; their built-in words come from here.
+  const uiLabels = useMemo<UiLabelsOverrides>(
+    () => ({
+      close: t('common.close'),
+      passwordInput: { show: t('ui.passwordInput.show'), hide: t('ui.passwordInput.hide') },
+      table: { selectAll: t('ui.table.selectAll'), select: t('ui.table.selectRow') },
+      pagination: {
+        root: t('ui.pagination.root'),
+        previous: t('ui.pagination.previous'),
+        next: t('ui.pagination.next'),
+        page: (page) => t('ui.pagination.page', { page }),
+        position: (page, pages) => t('ui.pagination.position', { page, pages }),
+        jump: t('ui.pagination.jump'),
+      },
+    }),
+    // `t` is stable across language changes; the resolved language is what changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [t, i18n.language]
+  );
   useEffect(() => {
     const handler = (e: StorageEvent) => {
       if (e.key === LANGUAGE_STORAGE_KEY) {
@@ -342,7 +362,11 @@ export const LanguageProvider = ({ children }: { children: React.ReactNode }) =>
       window.removeEventListener('storage', handler);
     };
   }, []);
-  return <SpinnerLabelContext value={t('common.loading')}>{children}</SpinnerLabelContext>;
+  return (
+    <SpinnerLabelContext value={t('common.loading')}>
+      <UiLabelsProvider labels={uiLabels}>{children}</UiLabelsProvider>
+    </SpinnerLabelContext>
+  );
 };
 
 // @ts-ignore

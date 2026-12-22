@@ -71,7 +71,7 @@ export type MessageQueueDisplayProps = {
   ) => void | Promise<void>;
   /** Return a failed queue-bound pending send back to the composer. */
   onEditPendingSend?: (record: PendingSessionSend) => void | Promise<boolean | void>;
-  onSteer: (item: MessageQueueItem) => void | Promise<void>;
+  onSteer: (item: MessageQueueItem, forceInterrupt?: boolean) => void | Promise<void>;
   showSteerAction?: boolean;
   /** Native acknowledged steer: lets every queued row steer, not just the first. */
   nativeSteerAvailable?: boolean;

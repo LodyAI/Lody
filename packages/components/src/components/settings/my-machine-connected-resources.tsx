@@ -8,7 +8,7 @@ import { E2eeMachineSharingSettings } from './e2ee/machine-sharing-settings';
 import { useTranslation } from 'react-i18next';
 import { Bot, ChevronRight, Folder, Plus, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import type { AgentConfigMeta, MachineId } from '@lody/shared';
+import type { AgentConfigMeta, LocalProjectId, MachineId } from '@lody/shared';
 import { useLocalProjectsAdmin } from '@/hooks/use-local-projects-admin';
 import { useRemoveLocalProject } from '@/hooks/use-remove-local-project';
 import { useOpenSettings } from '@/hooks/use-open-settings';
@@ -61,33 +61,36 @@ export function MachineConnectedResources(props: MachineConnectedResourcesProps)
     'contentMode' in mode.descriptor &&
     mode.descriptor.contentMode === 'e2ee'
   ) {
-    return (
-      <>
-        {section !== 'agents' ? (
-          <E2eeMachineSharingSettings
-            machineId={props.machineId}
-            projects={props.preloadedProjects.flatMap((project) =>
-              project.localProjectId
-                ? [{ id: project.localProjectId, name: project.name, rootPath: project.rootPath }]
-                : []
-            )}
-          />
-        ) : null}
-        {section !== 'folders' ? (
-          <MachineConnectedResourcesContent
-            machineId={props.machineId}
-            configs={props.configs}
-            projects={[]}
-            projectsLoading={props.projectsLoading}
-            readOnly={!!props.readOnly}
-            hideFolders
-            hideAgents={false}
-            flush={props.flush}
-            onManageAgents={props.onManageAgents}
-          />
-        ) : null}
-      </>
-    );
+    if (props.readOnly) {
+      return (
+        <>
+          {section !== 'agents' ? (
+            <E2eeMachineSharingSettings
+              machineId={props.machineId}
+              projects={props.preloadedProjects.flatMap((project) =>
+                project.localProjectId
+                  ? [{ id: project.localProjectId, name: project.name, rootPath: project.rootPath }]
+                  : []
+              )}
+            />
+          ) : null}
+          {section !== 'folders' ? (
+            <MachineConnectedResourcesContent
+              machineId={props.machineId}
+              configs={props.configs}
+              projects={[]}
+              projectsLoading={props.projectsLoading}
+              readOnly
+              hideFolders
+              hideAgents={false}
+              flush={props.flush}
+              onManageAgents={props.onManageAgents}
+            />
+          ) : null}
+        </>
+      );
+    }
+    return <E2eeManageableMachineConnectedResources {...props} />;
   }
   if (props.readOnly) {
     return (
@@ -106,6 +109,68 @@ export function MachineConnectedResources(props: MachineConnectedResourcesProps)
   }
 
   return <ManageableMachineConnectedResources {...props} />;
+}
+
+function E2eeManageableMachineConnectedResources({
+  machineId,
+  configs,
+  preloadedProjects,
+  projectsLoading,
+  section = 'all',
+  flush = false,
+  onManageAgents,
+}: MachineConnectedResourcesProps) {
+  const { removeLocalProject } = useRemoveLocalProject();
+  const [addFolderOpen, setAddFolderOpen] = useState(false);
+  const sharingProjects = useMemo(
+    () =>
+      preloadedProjects.flatMap((project) =>
+        project.localProjectId
+          ? [{ id: project.localProjectId, name: project.name, rootPath: project.rootPath }]
+          : []
+      ),
+    [preloadedProjects]
+  );
+
+  return (
+    <>
+      {section !== 'agents' ? (
+        <>
+          <E2eeMachineSharingSettings
+            machineId={machineId}
+            projects={sharingProjects}
+            onAddFolder={() => setAddFolderOpen(true)}
+            onRemoveProject={(project) => {
+              void removeLocalProject({
+                machineId,
+                localProjectId: project.id as LocalProjectId,
+                projectName: project.name,
+                originalRootPath: project.rootPath,
+              });
+            }}
+          />
+          <AddLocalProjectDialogContainer
+            open={addFolderOpen}
+            onOpenChange={setAddFolderOpen}
+            initialMachineId={machineId}
+          />
+        </>
+      ) : null}
+      {section !== 'folders' ? (
+        <MachineConnectedResourcesContent
+          machineId={machineId}
+          configs={configs}
+          projects={[]}
+          projectsLoading={projectsLoading}
+          readOnly={false}
+          hideFolders
+          hideAgents={false}
+          flush={flush}
+          onManageAgents={onManageAgents}
+        />
+      ) : null}
+    </>
+  );
 }
 
 function ManageableMachineConnectedResources({

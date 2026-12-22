@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 350">
+  <defs><pattern id="dots" width="13" height="13" patternUnits="userSpaceOnUse" patternTransform="rotate(32)"><circle cx="6.5" cy="6.5" r="2.4" fill="#181723"/></pattern></defs>
+  <circle cx="209" cy="175" r="99" fill="url(#dots)"/>
+  <g stroke="#181723" stroke-width="5">
+    <path d="M119 79 279 145 96 246Z" fill="#ff99bd" transform="rotate(-8 160 160)"/>
+    <path d="M61 177a78 78 0 0 1 156 0h-38a40 40 0 0 0-80 0Z" fill="#ffe666" transform="rotate(-28 139 177)"/>
+    <path d="m116 289 24-27 25 21 24-27 25 21 24-27" fill="none" stroke-width="9"/>
+    <circle cx="217" cy="51" r="15" fill="#8dcafa"/>
+    <path d="m29 71 11-1 1-19 4 19 12 1-12 4-4 18-2-18z" fill="#181723"/>
+  </g>
+</svg>

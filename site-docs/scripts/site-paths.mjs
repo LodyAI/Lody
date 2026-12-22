@@ -51,9 +51,8 @@ const STATIC_ROUTE_SOURCES = {
     'lib/landing-seo.ts',
     'components/landing-copy.ts',
     'components/landing.tsx',
-    'components/landing-feature-tabs.tsx',
-    'components/landing-power-i18n.ts',
-    'components/landing-preview-data.ts',
+    'components/landing-hero-download.tsx',
+    'components/landing-platform-download.ts',
     'src/site-pages/landing.tsx',
   ],
   '/price': [

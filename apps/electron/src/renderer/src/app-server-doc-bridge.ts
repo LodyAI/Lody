@@ -2,7 +2,6 @@ import {
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
   METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-  METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE,
   METHOD_DOC_BRIDGE_CLOSE,
   METHOD_DOC_BRIDGE_OPEN,
   METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES
@@ -33,12 +32,70 @@ export interface RendererExternalDocBridgePort {
   commit(docId: string, updates: readonly Uint8Array[]): Promise<void>
 }
 
-export interface AppServerClientCommand {
-  readonly domain: string
-  readonly action: string
-  readonly workspaceId?: string
-  readonly [key: string]: unknown
-}
+export type AppServerClientCommand =
+  | { readonly domain: 'auth'; readonly action: string; readonly payload?: unknown }
+  | {
+      readonly domain: 'workspace'
+      readonly action: string
+      readonly workspace_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'session'
+      readonly action: string
+      readonly workspace_id: string
+      readonly session_id?: string
+      readonly turn_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'history'
+      readonly action: string
+      readonly workspace_id: string
+      readonly session_id: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'project'
+      readonly action: string
+      readonly workspace_id: string
+      readonly local_project_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'schedule'
+      readonly action: string
+      readonly workspace_id: string
+      readonly schedule_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'automation'
+      readonly action: string
+      readonly workspace_id: string
+      readonly automation_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'machine'
+      readonly action: string
+      readonly workspace_id?: string
+      readonly machine_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'e2ee'
+      readonly action: string
+      readonly workspace_id: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'extended'
+      readonly namespace: string
+      readonly action: string
+      readonly schema_version: number
+      readonly payload: unknown
+    }
 
 export interface AppServerCutoverRoutingState {
   readonly enabled: boolean
@@ -65,7 +122,7 @@ export interface AppServerDocBridgeAdapterOptions {
       onUpdate: (update: Uint8Array) => void
     ) => Promise<RendererDocOpenResult>
     applyLocalUpdate?: (
-      params: { workspaceId?: string; docId: string },
+      params: { workspaceId: string; docId: string },
       updates: readonly Uint8Array[]
     ) => Promise<void>
     requestRpc?: <TResult = unknown>(method: string, params?: unknown) => Promise<TResult>
@@ -165,35 +222,35 @@ export class AppServerDocBridgeAdapter {
   }
 
   async applyLocalUpdate(
-    params: { workspaceId?: string; docId: string },
+    params: { workspaceId: string; docId: string },
     updates: Uint8Array | readonly Uint8Array[]
   ): Promise<void> {
+    const workspaceId = typeof params?.workspaceId === 'string' ? params.workspaceId.trim() : ''
+    if (workspaceId.length === 0) {
+      throw new Error('doc_bridge_missing_workspace_id')
+    }
+    const docId = typeof params?.docId === 'string' ? params.docId.trim() : ''
+    if (docId.length === 0) {
+      throw new Error('doc_bridge_missing_doc_id')
+    }
     const list = updates instanceof Uint8Array ? [updates] : updates
     if (!this.isBridgeActive) {
       if (this.fallback?.applyLocalUpdate) {
-        await this.fallback.applyLocalUpdate(params, list)
+        await this.fallback.applyLocalUpdate({ workspaceId, docId }, list)
         return
       }
       throw new Error('app_server_doc_bridge_inactive')
     }
 
-    let totalBytes = 0
     for (const update of list) {
       const view = toUint8ArrayView(update)
-      totalBytes += view.byteLength
-      this.client.sendBinary('doc_local_update', view, {
-        streamKey: params.docId,
-        ...(params.workspaceId ? { workspaceId: params.workspaceId } : {})
+      const receipt = await this.client.sendBinaryWithAck<unknown>('doc_local_update', view, {
+        streamKey: docId,
+        workspaceId
       })
-    }
-
-    const receipt = await this.client.request<unknown>(METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, {
-      docId: params.docId,
-      ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
-      updateCount: list.length,
-      byteLength: totalBytes
-    })
-    if (receipt && typeof receipt === 'object' && !Array.isArray(receipt)) {
+      if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+        throw new Error('doc_bridge_missing_receipt')
+      }
       const record = receipt as Record<string, unknown>
       if (record.ok === false || record.committed === false) {
         const reason =
@@ -204,14 +261,12 @@ export class AppServerDocBridgeAdapter {
               : 'doc_bridge_commit_rejected'
         throw new Error(reason)
       }
-      if (typeof record.updateCount === 'number' && record.updateCount !== list.length) {
-        throw new Error(
-          `doc_bridge_commit_count_mismatch: expected ${list.length}, got ${record.updateCount}`
-        )
+      if (typeof record.appliedBytes !== 'number') {
+        throw new Error('doc_bridge_missing_receipt')
       }
-      if (typeof record.byteLength === 'number' && record.byteLength !== totalBytes) {
+      if (record.appliedBytes !== view.byteLength) {
         throw new Error(
-          `doc_bridge_commit_bytes_mismatch: expected ${totalBytes}, got ${record.byteLength}`
+          `doc_bridge_commit_bytes_mismatch: expected ${view.byteLength}, got ${record.appliedBytes}`
         )
       }
     }
@@ -308,12 +363,74 @@ const TODAY_BRIDGE_METHODS = new Set([
 ])
 
 const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
+  'prepareCreation',
+  'recordCreated',
+  'open',
+  'close',
   'status',
   'refresh',
+  'readIdentity',
+  'upgradeHalt',
+  'ingestLedgerRecords',
   'ledgerView',
+  'resetIdentity',
+  'irohReady',
+  'irohPath',
+  'irohCall',
   'managementState',
   'recentAccountSecurityEvents'
 ])
+
+const E2EE_ACCESS_LOST_CHANNEL = 'e2ee.accessLost'
+const E2EE_SEALING_HELD_CHANNEL = 'e2ee.sealingHeld'
+const E2EE_ACCOUNT_WORKSPACE_SENTINEL = '__account__'
+
+function normalizeAppServerE2eeError(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  const matched = /\b(e2ee_[a-zA-Z0-9_-]+)\b/.exec(message)
+  if (matched) {
+    const code = matched[1]!
+    return Object.assign(new Error(code), {
+      code: code.slice('e2ee_'.length),
+      cause: error
+    })
+  }
+  return error instanceof Error ? error : new Error(message || 'e2ee_host_operation_failed')
+}
+
+function translateE2eePushNotification(event: BridgeNotificationEvent): {
+  channel: typeof E2EE_ACCESS_LOST_CHANNEL | typeof E2EE_SEALING_HELD_CHANNEL
+  payload: Record<string, unknown>
+} | null {
+  if (event.method !== 'client/event') return null
+  const params = event.params as Record<string, unknown> | null | undefined
+  const kind = params?.kind as Record<string, unknown> | null | undefined
+  if (!kind || typeof kind !== 'object') return null
+  if (kind.category !== 'e2ee' && kind.type !== 'e2ee') return null
+  const state =
+    typeof kind.kind === 'string' ? kind.kind : typeof kind.state === 'string' ? kind.state : ''
+  const workspaceId =
+    typeof kind.workspace_id === 'string'
+      ? kind.workspace_id
+      : typeof kind.workspaceId === 'string'
+        ? kind.workspaceId
+        : ''
+  if (!workspaceId) return null
+  if (state === 'pin_rejected') {
+    const reason = typeof kind.reason === 'string' ? kind.reason : ''
+    if (reason.startsWith('revoked:') || reason.startsWith('pending_wipe:')) {
+      return { channel: E2EE_ACCESS_LOST_CHANNEL, payload: { workspaceId } }
+    }
+    if (reason.startsWith('sealing_held:') || reason.startsWith('awaiting_keys:')) {
+      return { channel: E2EE_SEALING_HELD_CHANNEL, payload: { workspaceId, held: true } }
+    }
+    return null
+  }
+  if (state === 'unlocked') {
+    return { channel: E2EE_SEALING_HELD_CHANNEL, payload: { workspaceId, held: false } }
+  }
+  return null
+}
 
 /**
  * Maps an Electron IPC invoke channel to its D4-A cutover module (`Step 1`
@@ -334,19 +451,80 @@ export function resolveCutoverModuleForIpcChannel(channel: string): AppServerCut
   return null
 }
 
+function extractWorkspaceIdArg(arg: unknown): string | undefined {
+  if (typeof arg === 'string') {
+    const trimmed = arg.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  if (arg && typeof arg === 'object' && !Array.isArray(arg)) {
+    const record = arg as Record<string, unknown>
+    const raw = record.workspaceId ?? record.workspace_id
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim()
+      return trimmed.length > 0 ? trimmed : undefined
+    }
+  }
+  return undefined
+}
+
 /**
- * Module-gated Renderer router: sends enabled Step 1–3 channels over the
- * Mojo `MessagePort` (`AppServerBridgeClient`) when `app-server` mode is active,
- * and falls back transparently to existing Main IPC otherwise.
+ * Module-gated Renderer router: sends enabled Step 1–3 channels that have a
+ * compatible `lody-app-server` wire handler over the Mojo `MessagePort`
+ * (`AppServerBridgeClient`), and keeps channels lacking a Rust handler on
+ * Electron Main IPC fallback so unknown `ClientCommandDto` domains or missing
+ * required fields are never emitted.
  */
 export function createAppServerIpcRouter(options: {
   readonly docBridge: AppServerDocBridgeAdapter
   readonly fallbackIpc: RendererIpcFallback
   readonly getCutoverState: () => AppServerCutoverRoutingState
 }): RendererIpcFallback {
-  const mainWorkspaces = new Set<string>()
+  const activeAppServerWorkspaces = new Set<string>()
   const activeDocSessions = new Map<string, () => Promise<void>>()
   const docChannelListeners = new Set<(payload: unknown) => void>()
+  const e2eeAccessLostListeners = new Set<(payload: unknown) => void>()
+  const e2eeSealingHeldListeners = new Set<(payload: unknown) => void>()
+  let stopE2eeEventSubscription: (() => void) | null = null
+
+  const ensureE2eeEventBridge = (): void => {
+    if (stopE2eeEventSubscription) return
+    stopE2eeEventSubscription = options.docBridge.subscribeEvents((event) => {
+      const translated = translateE2eePushNotification(event)
+      if (!translated) return
+      const listeners =
+        translated.channel === E2EE_ACCESS_LOST_CHANNEL
+          ? e2eeAccessLostListeners
+          : e2eeSealingHeldListeners
+      for (const listener of [...listeners]) {
+        listener(translated.payload)
+      }
+    })
+  }
+
+  const releaseE2eeEventBridgeIfUnused = (): void => {
+    if (e2eeAccessLostListeners.size === 0 && e2eeSealingHeldListeners.size === 0) {
+      stopE2eeEventSubscription?.()
+      stopE2eeEventSubscription = null
+    }
+  }
+
+  const executeE2ee = async <TResult = unknown>(
+    action: string,
+    workspaceId: string,
+    payload: unknown
+  ): Promise<TResult> => {
+    try {
+      const res = await options.docBridge.executeCommand<{ reply?: { data?: TResult } }>({
+        domain: 'e2ee',
+        action,
+        workspace_id: workspaceId,
+        payload
+      })
+      return res?.reply?.data as TResult
+    } catch (error) {
+      throw normalizeAppServerE2eeError(error)
+    }
+  }
 
   const emitDocChannelEvent = (payload: unknown): void => {
     for (const listener of [...docChannelListeners]) {
@@ -356,12 +534,9 @@ export function createAppServerIpcRouter(options: {
 
   return {
     get nativeWorkspaceMeta(): boolean {
-      const cutover = options.getCutoverState()
-      const bridgeHandlesMetaOrToday =
-        cutover.enabled &&
-        options.docBridge.isBridgeActive &&
-        (cutover.modules.workspaceMeta || cutover.modules.todayBridge)
-      return Boolean(bridgeHandlesMetaOrToday || options.fallbackIpc.nativeWorkspaceMeta)
+      // Metadata, Flock, Roost, and Today helpers still rely on Electron Main's
+      // native IPC. Report unavailable unless Main exposes native workspace meta.
+      return Boolean(options.fallbackIpc.nativeWorkspaceMeta)
     },
     async invoke(channel: string, ...args: unknown[]): Promise<unknown> {
       const cutover = options.getCutoverState()
@@ -370,49 +545,47 @@ export function createAppServerIpcRouter(options: {
         return await options.fallbackIpc.invoke(channel, ...args)
       }
 
-      // A UI-only attachment can coexist with Main's native reader. The Rust
-      // client has no document lease for an inactive workspace. Choose the owner
-      // at admission and keep its Flock, Roost and Today operations together.
-      if (channel.startsWith('nativeWorkspaceMeta.') && options.fallbackIpc.nativeWorkspaceMeta) {
-        const input = args[0] as { workspaceId?: string } | undefined
-        const workspaceId = input?.workspaceId
-        if (workspaceId && channel === 'nativeWorkspaceMeta.available') {
-          const status = (await options.fallbackIpc.invoke('app.getAppServerBridgeStatus')) as {
-            ownership: string
-            hostControlActive: boolean
-          }
-          mainWorkspaces.delete(workspaceId)
-          if (status.ownership === 'attached' && !status.hostControlActive) {
-            const { reply } = await options.docBridge.executeCommand<{
-              reply: { data: { workspaceId: string; activeWorkspace: string | null } }
-            }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
-            if (reply.data.workspaceId !== workspaceId)
-              throw new Error('app_server_workspace_mismatch')
-            if (reply.data.activeWorkspace !== workspaceId) {
-              const available = await options.fallbackIpc.invoke(channel, ...args)
-              if (available === true) mainWorkspaces.add(workspaceId)
-              return available
-            }
-          }
+      if (channel === 'nativeWorkspaceMeta.available') {
+        if (!options.fallbackIpc.nativeWorkspaceMeta) {
+          return false
         }
-        if (workspaceId && mainWorkspaces.has(workspaceId)) {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
+        const { reply } = await options.docBridge.executeCommand<{
+          reply: { data: { workspaceId: string; activeWorkspace: string | null } }
+        }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
+        if (reply.data.workspaceId !== workspaceId) {
+          throw new Error('app_server_workspace_mismatch')
+        }
+        const available = await options.fallbackIpc.invoke(channel, ...args)
+        if (available === true && reply.data.activeWorkspace === workspaceId) {
+          activeAppServerWorkspaces.add(workspaceId)
+        } else {
+          activeAppServerWorkspaces.delete(workspaceId)
+        }
+        return available
       }
 
       if (channel === 'nativeWorkspaceMeta.openDoc') {
         const input = (args[0] ?? {}) as {
           workspaceId?: string
-          docId: string
+          docId?: string
           observationId?: string
           since?: Record<string, number>
+        }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        if (!workspaceId || !docId || !activeAppServerWorkspaces.has(workspaceId)) {
+          return await options.fallbackIpc.invoke(channel, ...args)
         }
         const queuedUpdates: Uint8Array[] = []
         let snapshotEmitted = false
         const handle = await options.docBridge.openDoc(
           {
-            workspaceId: input.workspaceId,
-            docId: input.docId,
+            workspaceId,
+            docId,
             since: input.since
           },
           (update) => {
@@ -427,8 +600,14 @@ export function createAppServerIpcRouter(options: {
             })
           }
         )
+        let closed = false
+        const close = async (): Promise<void> => {
+          if (closed) return
+          closed = true
+          await handle.close()
+        }
         if (input.observationId) {
-          activeDocSessions.set(input.observationId, handle.close)
+          activeDocSessions.set(input.observationId, close)
           const initialFile = handle.snapshot ?? handle.update ?? new Uint8Array(0)
           emitDocChannelEvent({
             observationId: input.observationId,
@@ -442,19 +621,26 @@ export function createAppServerIpcRouter(options: {
             })
           }
         }
-        return handle
+        return { ...handle, close }
       }
 
       if (channel === 'nativeWorkspaceMeta.commitDoc') {
         const input = (args[0] ?? {}) as {
           workspaceId?: string
-          docId: string
-          updates: readonly Uint8Array[]
+          docId?: string
+          updates?: readonly Uint8Array[]
         }
-        await options.docBridge.applyLocalUpdate(
-          { workspaceId: input.workspaceId, docId: input.docId },
-          input.updates
-        )
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        if (
+          !workspaceId ||
+          !docId ||
+          !input.updates ||
+          !activeAppServerWorkspaces.has(workspaceId)
+        ) {
+          return await options.fallbackIpc.invoke(channel, ...args)
+        }
+        await options.docBridge.applyLocalUpdate({ workspaceId, docId }, input.updates)
         return { ok: true }
       }
 
@@ -469,17 +655,120 @@ export function createAppServerIpcRouter(options: {
         return await options.fallbackIpc.invoke(channel, ...args)
       }
 
-      const [domainRaw, action] = channel.split('.')
-      const payload =
-        args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])
-          ? (args[0] as Record<string, unknown>)
-          : { args }
-      const domain = domainRaw === 'nativeWorkspaceMeta' ? mod : domainRaw!
-      return await options.docBridge.executeCommand({
-        domain,
-        action: action ?? '',
-        ...payload
-      })
+      // Desktop E2EE custody & lifecycle channels routed to `lody-app-server`
+      // when `e2eeRuntime` cutover is active (`E2EE-PR 1`).
+      if (channel === 'e2ee.prepareCreation') {
+        const input = (args[0] ?? {}) as Record<string, unknown>
+        return await executeE2ee('desktop_prepare_creation', E2EE_ACCOUNT_WORKSPACE_SENTINEL, input)
+      }
+
+      if (channel === 'e2ee.recordCreated') {
+        const input = (args[0] ?? {}) as Record<string, unknown>
+        const workspaceId = extractWorkspaceIdArg(input)
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        await executeE2ee('desktop_record_created', workspaceId, input)
+        return undefined
+      }
+
+      if (channel === 'e2ee.open') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_open', workspaceId, {
+          ...(args[1] !== undefined ? { observed: args[1] } : {}),
+          ...(typeof args[2] === 'string' ? { expectedAccountId: args[2] } : {}),
+          ...(typeof args[3] === 'string' ? { readerOwner: args[3] } : {})
+        })
+      }
+
+      if (channel === 'e2ee.close') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        await executeE2ee('desktop_close', workspaceId, {
+          ...(typeof args[1] === 'string' ? { expectedAccountId: args[1] } : {}),
+          ...(typeof args[2] === 'string' ? { readerOwner: args[2] } : {})
+        })
+        return undefined
+      }
+
+      if (channel === 'e2ee.status') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_status', workspaceId, {})
+      }
+
+      if (channel === 'e2ee.refresh') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        const refreshOptions =
+          args[1] && typeof args[1] === 'object' && !Array.isArray(args[1]) ? args[1] : {}
+        return await executeE2ee('desktop_refresh', workspaceId, refreshOptions)
+      }
+
+      if (channel === 'e2ee.readIdentity') {
+        const input = (args[0] ?? {}) as Record<string, unknown>
+        const workspaceId = extractWorkspaceIdArg(input)
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_read_identity', workspaceId, input)
+      }
+
+      if (channel === 'e2ee.upgradeHalt') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        const res = await executeE2ee<{ upgradeRequiredAt?: number | null }>(
+          'desktop_upgrade_halt',
+          workspaceId,
+          {}
+        )
+        return typeof res?.upgradeRequiredAt === 'number' ? res.upgradeRequiredAt : null
+      }
+
+      if (channel === 'e2ee.ingestLedgerRecords') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_ingest_ledger_records', workspaceId, { page: args[1] })
+      }
+
+      if (channel === 'e2ee.ledgerView') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_ledger_view', workspaceId, {})
+      }
+
+      if (channel === 'e2ee.resetIdentity') {
+        const input = { ...((args[0] ?? {}) as Record<string, unknown>) }
+        const workspaceId = extractWorkspaceIdArg(input) ?? E2EE_ACCOUNT_WORKSPACE_SENTINEL
+        if (typeof input.expectedAccountId !== 'string' && typeof input.accountId !== 'string') {
+          const loginState = (await options.fallbackIpc
+            .invoke('auth.getLoginState')
+            .catch(() => null)) as {
+            phase?: string
+            session?: { user?: { id?: string } } | null
+          } | null
+          const userId =
+            loginState?.phase === 'authenticated' ? loginState.session?.user?.id : undefined
+          if (typeof userId === 'string' && userId.trim().length > 0) {
+            input.expectedAccountId = userId.trim()
+          }
+        }
+        return await executeE2ee('desktop_reset_identity', workspaceId, input)
+      }
+
+      if (channel === 'e2ee.irohReady') {
+        return false
+      }
+
+      if (channel === 'e2ee.irohPath') {
+        return 'none'
+      }
+
+      if (channel === 'e2ee.irohCall') {
+        throw new Error('e2ee_iroh_unavailable')
+      }
+
+      // All remaining `nativeWorkspaceMeta.*` observation/Flock/Roost/Today helper
+      // channels and not-yet-migrated `e2ee.*` channels (`managementState`,
+      // `recentAccountSecurityEvents`) stay on Electron Main IPC fallback.
+      return await options.fallbackIpc.invoke(channel, ...args)
     },
     on: (channel, listener) => {
       if (channel === NATIVE_DOC_IPC_CHANNEL) {
@@ -488,6 +777,21 @@ export function createAppServerIpcRouter(options: {
         return () => {
           docChannelListeners.delete(listener)
           stopFallback()
+        }
+      }
+      if (channel === E2EE_ACCESS_LOST_CHANNEL || channel === E2EE_SEALING_HELD_CHANNEL) {
+        const cutover = options.getCutoverState()
+        if (cutover.enabled && cutover.modules.e2eeRuntime && options.docBridge.isBridgeActive) {
+          const targetSet =
+            channel === E2EE_ACCESS_LOST_CHANNEL
+              ? e2eeAccessLostListeners
+              : e2eeSealingHeldListeners
+          targetSet.add(listener)
+          ensureE2eeEventBridge()
+          return () => {
+            targetSet.delete(listener)
+            releaseE2eeEventBridgeIfUnused()
+          }
         }
       }
       return options.fallbackIpc.on(channel, listener)

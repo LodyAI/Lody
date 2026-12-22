@@ -113,7 +113,7 @@ function SpotlightOnboardingPreview({ defaultOpen = true }: { defaultOpen?: bool
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
         sorbetProviders: 3,
-        sorbetHostSettings: 2,
+        sorbetHostSettings: 5,
       },
       acpCapabilities: {
         [agentConfigId]: {
@@ -158,6 +158,11 @@ function SpotlightOnboardingPreview({ defaultOpen = true }: { defaultOpen?: bool
           sandboxMode: 'workspace-write',
           network: { mode: 'allowlist', allowLocalBinding: true },
           harnessFeedback: { enabled: false },
+          tools: {
+            read: { summarize: { enabled: true } },
+            search: { backend: 'auto' },
+            edit: { mode: 'exact' },
+          },
         },
       }),
       getMachineAcpBinaryProgress: () => null,

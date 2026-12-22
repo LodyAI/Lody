@@ -1,6 +1,8 @@
 //! Built-in provider management for ordinary workspace RPC.
 use super::*;
-use lody_ports::{AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress};
+use lody_ports::{
+    AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, DataPlaneRoom,
+};
 
 // Remote configuration cannot supply a binary, loader, shell, home or plugin path.
 fn provider_variable(agent: &str, key: &str) -> bool {
@@ -69,7 +71,7 @@ impl DaemonRuntime {
         cfg: AgentConfigRecord,
         saved: Option<AgentConfigRecord>,
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
-        let outcome = self.deps.artifacts.probe_acp_capabilities(
+        let mut outcome = self.deps.artifacts.probe_acp_capabilities(
             &cfg,
             request.read_model_options,
             on_progress,
@@ -106,6 +108,30 @@ impl DaemonRuntime {
                     &entry,
                 )
                 .log_warn_if_err("runtime.write_acp_capabilities");
+                if lody_ports::is_empty_acp_capability_catalog(&entry)
+                    && dp
+                        .flock_get_value(
+                            &request.workspace_id,
+                            &DataPlaneRoom::FlockDoc {
+                                flock_doc_id: format!(
+                                    "{}:mf:{}",
+                                    request.workspace_id.0, self.deps.machine_id.0
+                                ),
+                            },
+                            &["acpCapability", &request.config_id],
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some_and(|kept| !lody_ports::is_empty_acp_capability_catalog(&kept))
+                {
+                    // The write kept the earlier usable row; report this probe as failed.
+                    outcome.success = false;
+                    outcome.error = Some(
+                        "The agent reported no models, modes or options; kept the last known ones."
+                            .to_owned(),
+                    );
+                    return Ok(outcome);
+                }
                 if !outcome.observed_model_config_options.is_empty() {
                     let per_model: BTreeMap<String, Value> = outcome
                         .observed_model_config_options

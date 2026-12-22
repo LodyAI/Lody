@@ -3,8 +3,7 @@
 
 use super::custody::UnsealedWorkspaceCustody;
 use super::lifecycle::{
-    PendingPairingEntry, WorkspaceE2eeSlot, map_runtime_err, parse_key_bundle,
-    parse_optional_membership_id, parse_user_id_or_default,
+    PendingPairingEntry, WorkspaceE2eeSlot, map_runtime_err, parse_user_id_or_default,
 };
 use super::ops::{decode_s5, encode_s5};
 use super::pins::VerifiedPinProof;
@@ -43,13 +42,11 @@ use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
     EpochEnvelopeContext, seal_epoch_envelope_with_rng,
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
-    DeviceEvidenceFields, MemberEvidenceFields, decode_device_evidence_key_bundle,
-    sign_device_evidence_with_rnd, verify_member_evidence,
+    DeviceEvidenceFields, decode_device_evidence_key_bundle, sign_device_evidence_with_rnd,
 };
-use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{MembershipId, RequestId, UserId};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{MembershipId, UserId};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    DeviceKind, KeyBundle, LedgerStateSnapshot, MemberAdmission, Operation, Role,
-    possession_digest, sign_ordinary_record_with_rng,
+    DeviceKind, KeyBundle, LedgerStateSnapshot, Operation, sign_ordinary_record_with_rng,
 };
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     AdmissionDeviceKind, MemberOfferMode, PairingDirection, PairingKeys, PairingRequestRowV2,
@@ -580,188 +577,6 @@ impl LoroE2eeRuntimeEngine {
             "checkpointHash": hex::encode(body.checkpoint_hash),
             "offerCborB64": BASE64_STANDARD.encode(body_bytes),
             "signatureB64": BASE64_STANDARD.encode(sig),
-            "state": state,
-        }))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn admit_member_typed(
-        &self,
-        workspace_id: &WorkspaceId,
-        membership_id: MembershipId,
-        user_id: UserId,
-        request_id: RequestId,
-        key_bundle: KeyBundle,
-        evidence_cbor: &[u8],
-        expires_at: Option<u64>,
-        role: Role,
-        credential_hash_hex: Option<String>,
-    ) -> PortResult<[u8; 32]> {
-        let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        let mut rec_hash = if let (Some(cred_hash), Some(cloud)) =
-            (credential_hash_hex, self.cloud_rpc.as_ref())
-        {
-            drop(
-                rt.sync_ledger()
-                    .await
-                    .map_err(|e| self.handle_runtime_err(workspace_id, e))?,
-            );
-            let custody = self.unseal_workspace_custody(workspace_id).await?;
-            let (head_hash, _) = custody.checkpoint.ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Conflict,
-                    "missing ledger checkpoint head for member admission",
-                )
-            })?;
-            let profile = ProtocolProfile::LODY_V1;
-            let fields = MemberEvidenceFields {
-                genesis: custody.scope.group_id,
-                request_id,
-                user_id,
-                key_bundle: key_bundle.clone(),
-                expires_at,
-            };
-            let digest = possession_digest(evidence_cbor, &profile);
-            verify_member_evidence(evidence_cbor, &fields, &digest, &profile).map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!("verify member evidence: {e}"),
-                )
-            })?;
-            let op = Operation::AdmitMember {
-                membership_id,
-                request: MemberAdmission {
-                    request_id,
-                    user_id,
-                    key_bundle,
-                    expires_at,
-                    possession_digest: digest,
-                },
-            };
-            let signature_seed = custody.signature_seed();
-            let (record_cbor, hash) = sign_ordinary_record_with_rng(
-                &signature_seed,
-                &custody.device_id,
-                &head_hash,
-                &op,
-                &mut OsCryptoRng,
-                &profile,
-            )
-            .map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Internal,
-                    format!("sign AdmitMember record: {e}"),
-                )
-            })?;
-            let reply = cloud
-                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
-                    workspace_id: workspace_id.0.clone(),
-                    request_id: hex::encode(hash),
-                    record_hex: hex::encode(record_cbor),
-                    credential_hash: Some(cred_hash),
-                    machine_pairing_session_id: None,
-                    evidence_hex: Some(hex::encode(evidence_cbor)),
-                })
-                .await?;
-            if reply["status"] != "committed" || reply["recordHash"] != hex::encode(hash) {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "member admission unconfirmed",
-                ));
-            }
-            drop(
-                rt.sync_ledger()
-                    .await
-                    .map_err(|e| self.handle_runtime_err(workspace_id, e))?,
-            );
-            hash
-        } else {
-            rt.admit_member(
-                membership_id,
-                user_id,
-                request_id,
-                key_bundle,
-                evidence_cbor,
-                expires_at,
-            )
-            .await
-            .map_err(|e| self.handle_runtime_err(workspace_id, e))?
-        };
-
-        if role != Role::Member {
-            let custody = self.unseal_workspace_custody(workspace_id).await?;
-            let (head_hash, expected_head_seq) = custody.checkpoint.unwrap_or((rec_hash, 1));
-            let signature_seed = custody.signature_seed();
-            let profile = ProtocolProfile::LODY_V1;
-            let op = Operation::SetRole {
-                membership_id,
-                role,
-            };
-            let (set_role_cbor, set_role_hash) = sign_ordinary_record_with_rng(
-                &signature_seed,
-                &custody.device_id,
-                &head_hash,
-                &op,
-                &mut OsCryptoRng,
-                &profile,
-            )
-            .map_err(|e| {
-                PortError::new(PortErrorKind::Internal, format!("sign SetRole record: {e}"))
-            })?;
-            let _receipt = self
-                .control_adapter(workspace_id)
-                .append_ledger_event(&custody.scope.group_id, expected_head_seq, set_role_cbor)
-                .await
-                .map_err(|e| map_runtime_err(&RuntimeError::Backend(e)))?;
-            drop(
-                rt.sync_ledger()
-                    .await
-                    .map_err(|e| self.handle_runtime_err(workspace_id, e))?,
-            );
-            rec_hash = set_role_hash;
-        }
-        Ok(rec_hash)
-    }
-
-    pub(super) async fn handle_admit_member(
-        &self,
-        workspace_id: &WorkspaceId,
-        payload: &Value,
-    ) -> PortResult<Value> {
-        let membership_id = parse_optional_membership_id(payload, "membershipId")?;
-        let user_id = parse_user_id_or_default(payload)?;
-        let request_id: RequestId = parse_optional_membership_id(payload, "requestId")?;
-        let key_bundle = parse_key_bundle(payload)?;
-        let evidence_b64 = require_str(payload, "evidenceCborB64")?;
-        let evidence_cbor = BASE64_STANDARD.decode(evidence_b64).map_err(|e| {
-            PortError::new(PortErrorKind::InvalidInput, format!("evidenceCborB64: {e}"))
-        })?;
-        let expires_at = payload.get("expiresAt").and_then(Value::as_u64);
-        let role = match optional_str(payload, "role") {
-            Some("admin") => Role::Admin,
-            Some("guest") => Role::Guest,
-            _ => Role::Member,
-        };
-        let cred_hash = optional_str(payload, "credentialHash").map(ToOwned::to_owned);
-
-        let rec_hash = Box::pin(self.admit_member_typed(
-            workspace_id,
-            membership_id,
-            user_id,
-            request_id,
-            key_bundle,
-            &evidence_cbor,
-            expires_at,
-            role,
-            cred_hash,
-        ))
-        .await?;
-        let state = self.refresh_and_emit_status(workspace_id).await?;
-        Ok(json!({
-            "workspaceId": workspace_id.0,
-            "membershipId": hex::encode(membership_id),
-            "userId": hex::encode(user_id),
-            "recordHash": hex::encode(rec_hash),
             "state": state,
         }))
     }

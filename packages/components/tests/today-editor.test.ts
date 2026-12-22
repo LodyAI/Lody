@@ -1971,6 +1971,45 @@ describe('Today block selection on the surface', () => {
     ctx.surface.remove();
   });
 
+  it('a read-only page keeps block selection and copy but Delete, Cut, Paste and moves write nothing', async () => {
+    const ctx = await setup();
+    ctx.controller.readOnly = true;
+    ctx.controller.selectBlocks(ctx.store, ctx.ids);
+    expect(ctx.controller.getBlockSelection()?.ids).toEqual(ctx.ids);
+    const before = JSON.stringify(ctx.store.outline.getAllNodes());
+
+    ctx.press('Backspace');
+    ctx.press('Delete');
+    ctx.press('Tab');
+    ctx.press('Tab', { shiftKey: true });
+    ctx.press('ArrowUp', { altKey: true, shiftKey: true });
+
+    const written: Record<string, string> = {};
+    const clipboard = (type: 'cut' | 'paste') => {
+      const event = new Event(type, { cancelable: true }) as ClipboardEvent;
+      Object.defineProperty(event, 'clipboardData', {
+        value: {
+          getData: (t: string) => (t === 'text/plain' ? 'pasted line' : ''),
+          setData: (t: string, value: string) => void (written[t] = value),
+          types: ['text/plain'],
+          files: [],
+          items: [],
+        },
+      });
+      return event;
+    };
+    expect(ctx.controller.onBlockClipboard(clipboard('cut'), true)).toBe(true);
+    expect(written['text/plain']).toContain('a');
+    ctx.controller.onBlockPaste(clipboard('paste'));
+    ctx.controller.deleteSelection();
+
+    expect(JSON.stringify(ctx.store.outline.getAllNodes())).toBe(before);
+    expect(ctx.texts()).toEqual(['a', 'b']);
+    expect(ctx.controller.getBlockSelection()?.ids).toEqual(ctx.ids);
+    ctx.controller.dispose();
+    ctx.surface.remove();
+  });
+
   it('clears the selection in the window that owns the outline', async () => {
     const ctx = await setup();
     const frame = document.createElement('iframe');
@@ -2256,6 +2295,40 @@ describe('Today moves between days', () => {
     };
     return { cache, controller, yesterday, today, id, render, mod, press, pointer, drag, done };
   }
+
+  it('a read-only page moves nothing: selection moves, Move to Today, drags and menu to-dos are no-ops', async () => {
+    const ctx = await setup();
+    const before = { yesterday: ctx.render(ctx.yesterday), today: ctx.render(ctx.today) };
+    const todos = () => ctx.yesterday.outline.getAllNodes().map((node) => node.todo ?? null);
+    const todosBefore = todos();
+    ctx.controller.readOnly = true;
+    const wish = ctx.id(ctx.yesterday, 'wish');
+    ctx.controller.selectBlocks(ctx.yesterday, [wish]);
+
+    for (const type of ['indent', 'outdent', 'move-up', 'move-down'] as const) {
+      ctx.controller.runSelectionMove(type);
+    }
+    expect(ctx.controller.canMoveToToday(ctx.yesterday)).toBe(false);
+    expect(await ctx.controller.moveToToday(ctx.yesterday, [wish])).toEqual([]);
+    expect(await ctx.controller.moveSelectionToToday()).toEqual([]);
+    ctx.drag('wish', [
+      [450, 150],
+      [450, 10],
+    ]);
+    ctx.pointer('pointerup', 450, 10);
+    ctx.controller.cycleNodeTodo(ctx.yesterday, wish);
+    ctx.controller.cycleSelectionTodo();
+
+    expect(ctx.render(ctx.yesterday)).toBe(before.yesterday);
+    expect(ctx.render(ctx.today)).toBe(before.today);
+    expect(todos()).toEqual(todosBefore);
+
+    // Writable again, the same menu toggle writes the to-do.
+    ctx.controller.readOnly = false;
+    ctx.controller.cycleNodeTodo(ctx.yesterday, wish);
+    expect(ctx.yesterday.outline.getNode(wish)?.todo).toBe('todo');
+    ctx.done();
+  });
 
   it('drags a node with its children into another day, and one undo puts both days back', async () => {
     const ctx = await setup();
@@ -2676,6 +2749,19 @@ describe('Today mobile surface', () => {
     };
     return { store, controller, host, events, done };
   }
+
+  it('a read-only page has no empty-area tap that appends a node', async () => {
+    const ctx = await renderMobile('first');
+    const zone = () => ctx.host.querySelector<HTMLElement>('[data-today-mobile-append]');
+    expect(zone()).not.toBeNull();
+    await act(async () => {
+      ctx.controller.readOnly = true;
+    });
+    const before = ctx.store.outline.getAllNodes().length;
+    zone()?.click();
+    expect(ctx.store.outline.getAllNodes()).toHaveLength(before);
+    ctx.done();
+  });
 
   it('a node selected for its menu leaves the page as it is; only multi-select puts every row in select mode', async () => {
     const ctx = await renderMobile('first\nsecond\nthird');
@@ -3566,6 +3652,47 @@ describe('Today code blocks and node links in the editor', () => {
     ctx.done();
   });
 
+  it('a read-only controller writes no table, code language, block kind or image change', async () => {
+    const { parseTodayPaste } = await import('@lody/shared');
+    const ctx = await mount('x');
+    ctx.store.outline.paste(
+      { kind: 'page-end' },
+      parseTodayPaste('| a | b |\n| --- | --- |\n| 1 | 2 |')
+    );
+    const tableId = ctx.rows().find((row) => row.block?.kind === 'table')!.id;
+    const textId = ctx.rows()[0]!.id;
+    const imageRef = {
+      assetId: 'ta_01JRDVNYTESTAAAAAAAAAAAAAA',
+      transport: 'cloud' as const,
+      mime: 'image/jpeg' as const,
+      bytes: 1000,
+      width: 800,
+      height: 600,
+    };
+    ctx.store.outline.setImage(textId, imageRef as never);
+    const before = JSON.stringify(ctx.store.outline.getAllNodes());
+
+    ctx.controller.readOnly = true;
+    expect(ctx.controller.editTable(ctx.store, tableId, { type: 'insertColumn', index: 1 })).toBe(
+      false
+    );
+    expect(
+      ctx.controller.commitTableCell(ctx.store, tableId, { row: 1, col: 1 }, 'changed', 'next')
+    ).toBeNull();
+    ctx.controller.setCodeLang(ctx.store, tableId, 'ts');
+    ctx.controller.setNodeBlockKind(ctx.store, textId, 'code');
+    ctx.controller.setNodeImageWidth(ctx.store, textId, 320);
+    ctx.controller.setNodeImageAlt(ctx.store, textId, 'renamed');
+    ctx.controller.removeNodeImage(ctx.store, textId);
+    expect(JSON.stringify(ctx.store.outline.getAllNodes())).toBe(before);
+
+    // Writable again, the same calls change the page.
+    ctx.controller.readOnly = false;
+    ctx.controller.removeNodeImage(ctx.store, textId);
+    expect(ctx.store.outline.getNode(textId)?.image).toBeUndefined();
+    ctx.done();
+  });
+
   it('row and column actions each write one table edit and one undo step', async () => {
     const { parseTodayPaste } = await import('@lody/shared');
     const ctx = await mount('x');
@@ -3726,10 +3853,15 @@ describe('Today images in the editor', () => {
     await until(() => calls.length === 2);
     expect(list().map((upload) => upload.phase)).toEqual(['uploading', 'uploading']);
     expect(ctx.controller.uploads.count).toBe(2);
+    // Each image's digest runs on the thread pool, so the stores can start in either
+    // order; find the upload this call drives instead of assuming it is the first.
     calls[0]!.progress(0.426);
-    expect(list()[0]!.progress).toBe(0.42);
+    const driven = list().findIndex((upload) => upload.progress === 0.42);
+    expect(driven).not.toBe(-1);
+    expect(list()[1 - driven]!.progress).toBe(0);
+    const inPageOrder = driven === 0 ? [calls[0]!, calls[1]!] : [calls[1]!, calls[0]!];
     calls[0]!.succeed();
-    await until(() => list()[0]!.phase === 'stored');
+    await until(() => list()[driven]!.phase === 'stored');
     // The batch waits for its other image: still nothing in the page.
     expect(ctx.rows()).toHaveLength(1);
     expect(ctx.store.outline.getAllNodes().some((node) => node.image)).toBe(false);
@@ -3737,8 +3869,8 @@ describe('Today images in the editor', () => {
     await pending;
     expect(ctx.rows().map((row) => row.image?.assetId)).toEqual([
       undefined,
-      calls[0]!.assetId,
-      calls[1]!.assetId,
+      inPageOrder[0]!.assetId,
+      inPageOrder[1]!.assetId,
     ]);
     expect(list()).toEqual([]);
     expect(ctx.controller.uploads.count).toBe(0);

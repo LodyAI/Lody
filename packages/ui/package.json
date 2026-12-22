@@ -33,6 +33,7 @@
     "./gallery": "./src/gallery/gallery.tsx",
     "./input": "./src/field/input.tsx",
     "./kbd": "./src/kbd/kbd.tsx",
+    "./labels": "./src/labels/labels.tsx",
     "./menu": "./src/menu/menu.tsx",
     "./menubar": "./src/menu/menubar.tsx",
     "./number-field": "./src/field/number-field.tsx",
@@ -66,7 +67,7 @@
     "./tooltip/tooltip.tokens.stylex": "./src/tooltip/tooltip.tokens.stylex.ts"
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit -p tsconfig.json",
+    "typecheck": "tsrs --noEmit --fast -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest"
   },

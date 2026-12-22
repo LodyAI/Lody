@@ -1,5 +1,9 @@
 import type { ChangelogEntry, ChangelogLocale } from '@site/lib/changelog';
-import type { ChangelogPostRouteData } from '@site/src/site-pages/shared';
+import {
+  localizeSitePath,
+  SITE_LOCALES,
+  type ChangelogPostRouteData,
+} from '@site/src/site-pages/shared';
 import { createServerFn } from '@tanstack/react-start';
 import { notFound } from '@tanstack/react-router';
 import { staticFunctionMiddleware } from '@tanstack/start-static-server-functions';
@@ -32,5 +36,13 @@ export const loadChangelogPostRoute = createServerFn({ method: 'GET' })
 
     const { newer, older } = getAdjacentChangelogEntries(data.locale, data.slug);
 
-    return { entry, newer, older };
+    // Release translations can ship later. Keep the selected language usable
+    // without linking to a detail page that hasn't been published.
+    const localeFallbacks: Partial<Record<ChangelogLocale, string>> = {};
+    for (const locale of SITE_LOCALES) {
+      if (!getChangelogEntry(locale, data.slug)) {
+        localeFallbacks[locale] = localizeSitePath('/changelog', locale);
+      }
+    }
+    return { entry, newer, older, localeFallbacks };
   });

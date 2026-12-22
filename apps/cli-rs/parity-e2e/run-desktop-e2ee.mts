@@ -18,6 +18,7 @@ const manifest = [
   { name: 'security', file: 'e2ee-desktop-security.spec.ts' },
   { name: 'multiuser-vault', file: 'e2ee-desktop-multiuser-vault.spec.ts' },
   { name: 'ios-interop', file: 'e2ee-desktop-ios-interop.spec.ts' },
+  { name: 'app-server-cutover', file: 'e2ee-app-server-cutover.spec.ts' },
 ];
 
 const { values } = parseArgs({
@@ -57,6 +58,11 @@ const acp = resolve(
     process.env.LODY_SCRIPTED_ACP_BIN ||
     binary('lody-scripted-acp')
 );
+const appServer = resolve(
+  process.env.LODY_E2E_APP_SERVER_BIN ||
+    process.env.LODY_APP_SERVER_BIN ||
+    binary('lody-app-server')
+);
 const shutdown = new AbortController();
 const interrupt = () => shutdown.abort();
 const elapsed = (start: number) => Math.round(performance.now() - start);
@@ -75,11 +81,14 @@ async function run(command: string, args: string[], cwd: string, env: NodeJS.Pro
   }
 }
 
-async function prepare(env: NodeJS.ProcessEnv, interop: boolean) {
+async function prepare(env: NodeJS.ProcessEnv, interop: boolean, cutover: boolean) {
   if (!values['skip-build']) {
     const packages = [
       ...(rust === binary('lody') ? ['-p', 'lody', '--features', 'connected,dev-custody'] : []),
       ...(acp === binary('lody-scripted-acp') ? ['-p', 'lody-scripted-acp'] : []),
+      ...(cutover && appServer === binary('lody-app-server')
+        ? ['-p', 'lody-app-server', '--features', 'connected,dev-custody']
+        : []),
     ];
     if (packages.length) {
       const result = await run(
@@ -105,6 +114,7 @@ async function prepare(env: NodeJS.ProcessEnv, interop: boolean) {
   }
   await access(rust, constants.X_OK);
   await access(acp, constants.X_OK);
+  if (cutover) await access(appServer, constants.X_OK);
   if (interop) await access(binary('lody-interop-driver'), constants.X_OK);
   const stamp = JSON.parse(await readFile(join(electron, '.cache/e2e-build-stamp.json'), 'utf8'));
   assert.equal(stamp.platform, 'cloud', 'Run without --skip-build to prepare cloud Electron');
@@ -228,6 +238,7 @@ async function main() {
     LODY_E2E_RENDERER_URL: '',
     LODY_RUST_CLI_BIN: rust,
     LODY_SCRIPTED_ACP_BIN: acp,
+    LODY_APP_SERVER_BIN: appServer,
   };
   const specs = [];
   let buildMs = 0;
@@ -238,7 +249,8 @@ async function main() {
     try {
       await prepare(
         env,
-        selected.some(({ name }) => name === 'ios-interop')
+        selected.some(({ name }) => name === 'ios-interop'),
+        selected.some(({ name }) => name === 'app-server-cutover')
       );
     } finally {
       buildMs = values['skip-build'] ? 0 : elapsed(start);

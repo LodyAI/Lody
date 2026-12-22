@@ -4,6 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import type { LocalCliHostRecord } from '@lody/shared/node/local-cli-host-lease';
 import type { SpawnDaemonRunnerResult } from './daemon-shared';
+import {
+  formatPairingCard,
+  formatVerificationCodeBox,
+  sanitizeTerminalText,
+} from './machine-pair-format';
 
 const state = vi.hoisted(() => ({
   runnerArgs: [] as string[][],
@@ -12,7 +17,16 @@ const state = vi.hoisted(() => ({
   ownDaemon: null as { pid: number; instanceId: string } | null,
   publishedService: null as string | null,
   autostart: [] as string[],
-  progress: [] as { status: string; location?: { country: string | null; city: string | null } }[],
+  progress: [] as {
+    status: string;
+    workspaceName?: string | null;
+    accountEmail?: string | null;
+    expiresAt?: number;
+    location?: { country: string | null; region?: string | null; city: string | null } | null;
+  }[],
+  workspaceName: null as string | null,
+  accountEmail: null as string | null,
+  summary: '3f8a1c92 d40b7e11 9a2c4f80 1b6e3d55 7c0a9f24 6e8b1d43 2f5c8a71 e90d4b62',
   keyInstalled: true,
   retryingAfterError: false,
 }));
@@ -25,6 +39,7 @@ vi.mock('@/utils/logger', () => ({
 vi.mock('@/lib/cloud-cli-port', () => ({
   createCloudE2eePort: () => ({}),
   createCloudRemoteMachinePairingClaim: () => async () => ({}),
+  createCloudRemoteMachinePairingDescribe: () => async () => null,
 }));
 vi.mock('@/lib/e2ee/remote-pairing', () => ({
   decodeRemoteMachineOffer: () => ({
@@ -34,12 +49,20 @@ vi.mock('@/lib/e2ee/remote-pairing', () => ({
   }),
   pairRemoteMachineLegacy: async (options: { show: (value: object) => void }) => {
     for (const value of state.progress)
-      options.show({ summary: 'ABCD-1234', protection: 'file', ...value });
+      options.show({
+        summary: state.summary,
+        protection: 'file',
+        workspaceName: state.workspaceName,
+        accountEmail: state.accountEmail,
+        ...value,
+      });
     return {
       reference: 'acct-1/ws-1',
       workspaceId: 'ws-1',
+      workspaceName: state.workspaceName,
+      accountEmail: state.accountEmail,
       machineId: 'synthetic-machine',
-      summary: 'ABCD-1234',
+      summary: state.summary,
       keyInstalled: state.keyInstalled,
       retryingAfterError: state.retryingAfterError,
     };
@@ -94,6 +117,9 @@ describe('machine pair command', () => {
     state.publishedService = null;
     state.autostart = [];
     state.progress = [];
+    state.workspaceName = null;
+    state.accountEmail = null;
+    state.summary = '3f8a1c92 d40b7e11 9a2c4f80 1b6e3d55 7c0a9f24 6e8b1d43 2f5c8a71 e90d4b62';
     state.keyInstalled = true;
     state.retryingAfterError = false;
     process.exitCode = undefined;
@@ -111,6 +137,7 @@ describe('machine pair command', () => {
 
   it('runs the paired workspace as the background service and keeps it for login/boot starts', async () => {
     state.publishedService = '/managed/service';
+    state.workspaceName = 'Acme Engineering';
     const { machinePairCommand } = await import('./machine-pair');
 
     await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
@@ -118,7 +145,10 @@ describe('machine pair command', () => {
     expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
     expect(state.autostart).toEqual([`/managed/service ${dataDir}`]);
     expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
-    expect(output()).toMatch(/Running in the background \(PID 4242\)/);
+    expect(output()).toContain('Connected');
+    expect(output()).toContain('PID 4242');
+    expect(output()).toContain('Acme Engineering');
+    expect(output()).not.toContain('/managed/service');
     expect(process.exitCode).toBe(0);
   });
 
@@ -132,10 +162,9 @@ describe('machine pair command', () => {
     expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
     expect(state.autostart).toEqual([`/managed/service ${dataDir}`]);
     expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
-    expect(output()).not.toContain('Current workspace key installed');
-    expect(output()).toMatch(
-      /Running in the background, waiting for the workspace key \(PID 4242\)/
-    );
+    expect(output()).toContain('Approved');
+    expect(output()).toContain('waiting for workspace key');
+    expect(output()).toContain('PID 4242');
     expect(process.exitCode).toBe(0);
   });
 
@@ -148,7 +177,7 @@ describe('machine pair command', () => {
 
     expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
     expect(state.runnerArgs).toEqual([['--paired-workspace', 'acct-1/ws-1']]);
-    expect(output()).toContain('Lody is continuing in the background');
+    expect(output()).toContain('keeps retrying in the background');
     expect(process.exitCode).toBe(0);
   });
 
@@ -185,36 +214,69 @@ describe('machine pair command', () => {
 
     await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
 
-    expect(output()).toMatch(/did not start: the service exited before it became ready/);
+    expect(output()).toMatch(/the background service did not start/);
+    expect(output()).toMatch(/the service exited before it became ready/);
     expect(output()).toContain("Check 'lody daemon logs', then run: lody daemon start");
     expect(recordedMode()).toEqual({ version: 1, pairedWorkspaces: ['acct-1/ws-1'] });
     expect(process.exitCode).toBe(1);
   });
 
-  it('tells the terminal user which step each wait needs, once per change', async () => {
-    const helsinki = { country: 'FI', city: 'Helsinki' };
+  it('renders one highlighted verification card with workspace, location, and NOT CONNECTED status without duplicate spam', async () => {
+    const frankfurt = { country: 'DE', region: 'Hesse', city: 'Frankfurt' };
+    state.workspaceName = 'Acme Engineering';
+    state.accountEmail = 'alice@acme.com';
     state.progress = [
       { status: 'connecting' },
       { status: 'retrying' },
       { status: 'retrying' },
-      { status: 'claimed', location: helsinki },
-      { status: 'claimed', location: helsinki },
+      { status: 'claimed', location: frankfurt },
+      { status: 'claimed', location: frankfurt },
+      { status: 'admitting' },
       { status: 'admitted' },
       { status: 'waiting-for-key' },
     ];
     const { machinePairCommand } = await import('./machine-pair');
     await machinePairCommand.parseAsync(['--offer', 'synthetic-offer'], { from: 'user' });
 
-    const output = logSpy.mock.calls.map(([line]: unknown[]) => String(line)).join('\n');
-    const step = (status: string) => {
-      const [, ...after] = output.split(`Pairing: ${status}\n`);
-      expect(after).toHaveLength(1);
-      return after[0]!.split('\n')[0]!;
-    };
-    expect(step('retrying')).toMatch(/retrying automatically/i);
-    expect(step('claimed')).toMatch(/Lody app.*compare.*summary.*authorize/i);
-    expect(step('waiting-for-key')).toMatch(/keep .*open/i);
-    expect(output.split('ABCD-1234')).toHaveLength(2);
-    expect(output).toContain('Helsinki, FI');
+    const printed = logSpy.mock.calls.map(([line]: unknown[]) => String(line)).join('\n');
+    expect(printed).toContain('Acme Engineering');
+    expect(printed).toContain('(alice@acme.com)');
+    expect(printed).toContain('Frankfurt, Hesse, DE');
+    expect(printed).toContain('Verification Code');
+    expect(printed).toContain('3f8a1c92   d40b7e11   9a2c4f80   1b6e3d55');
+    expect(printed).toContain('7c0a9f24   6e8b1d43   2f5c8a71   e90d4b62');
+    expect(printed).toContain('[ NOT CONNECTED ]  Waiting for approval in Lody');
+    expect(printed).toContain('Local file (0600)');
+    expect(printed.split('3f8a1c92   d40b7e11')).toHaveLength(2);
+    expect(printed.split('Connection interrupted — retrying...')).toHaveLength(2);
+    expect(printed.split('Match this code in Lody to approve')).toHaveLength(2);
+    expect(printed).toContain('Recording approval in Lody...');
+    expect(printed).toContain('Approved — installing workspace key...');
+    expect(printed).toContain('Approved — waiting for workspace key (keep Lody open)...');
+    expect(printed).not.toContain('Pairing: connecting');
+    expect(printed).not.toContain('Pairing: claimed');
+  });
+
+  it('escapes untrusted control characters in server-reported metadata so terminal escapes cannot be injected', () => {
+    const card = formatPairingCard({
+      workspaceId: 'ws-1',
+      workspaceName: 'Evil\x1b[31mName\nFake',
+      accountEmail: 'a@b.com\r\x1b[2J',
+      location: { city: 'Berlin\x1b[0m', region: 'Berlin', country: 'DE' },
+      summary: '3f8a1c92 d40b7e11 9a2c4f80 1b6e3d55 7c0a9f24 6e8b1d43 2f5c8a71 e90d4b62',
+      protection: 'file',
+      color: false,
+    });
+    expect(card).not.toContain('\x1b');
+    expect(card).toContain('Evil\\x1b[31mName\\nFake');
+    expect(card).toContain('a@b.com\\r\\x1b[2J');
+    expect(card).toContain('Berlin\\x1b[0m, Berlin, DE  (estimated)');
+    expect(sanitizeTerminalText('a\tb\nc')).toBe('a\\tb\\nc');
+    expect(
+      formatVerificationCodeBox(
+        '3f8a1c92 d40b7e11 9a2c4f80 1b6e3d55 7c0a9f24 6e8b1d43 2f5c8a71 e90d4b62',
+        { color: true }
+      )
+    ).toContain('\x1b[');
   });
 });

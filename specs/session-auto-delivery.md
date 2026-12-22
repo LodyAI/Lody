@@ -55,9 +55,8 @@ It is dropped if the pull request has moved on. The agent performs every provide
 change, including the merge, with its own CLI/auth access; the daemon only observes.
 The setting binds the Session it is turned on in, including a child Tab: its
 requests return to that Session and wait only on its own contained Tabs. Because
-pull requests describe the group's shared checkout, a Tab reads linkage and
-workspace publication through its owner Session while the enablement, progress
-and delivery target stay its own.
+pull requests describe the group's shared checkout, a Tab reads linkage through its
+owner Session while the enablement, progress, and delivery target stay its own.
 
 ## Guarantees
 
@@ -76,8 +75,10 @@ and delivery target stay its own.
 - A head that reports no check has not passed CI. Lody treats the repository as having
   no CI only when a poll at least five minutes after that head was first seen still
   reports no check.
-- Lody never pushes local work. Uncommitted or unpushed changes in the Session's
-  workspace stop delivery with a visible reason until they reach the pull request.
+- Lody never pushes local work. Local uncommitted or unpushed changes in the
+  Session's workspace do not stop delivery, because they may come from submodule
+  updates or belong to a different checkout than the linked pull request. Legacy
+  workspace-blocked merge requests still wait for a PR observation after the block.
 - Turning delivery off takes effect after any delivery pass already running, so the
   status line it cleared does not reappear, and withdraws a request not yet sent.
 - Session Stop blocks pending requests under the existing rule; only the user

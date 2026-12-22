@@ -561,6 +561,7 @@ async fn desktop_host_single_master_epoch_preemption_and_reverse_kek_passkey_aut
             .auth_token(HostAuthTokenParams {
                 server_id: "lody-cloud".to_string(),
                 force_refresh: false,
+                ..Default::default()
             })
             .await
             .expect("auth_token");
@@ -678,6 +679,7 @@ async fn desktop_host_single_master_epoch_preemption_and_reverse_kek_passkey_aut
                 serde_json::to_value(DaemonStartParams {
                     workspace_id: Some(WorkspaceId("ws-corp".to_string())),
                     read_only_offline: false,
+                    ..Default::default()
                 })
                 .expect("serialize"),
             ),
@@ -1534,6 +1536,7 @@ async fn reverse_rpc_timeout_and_host_secret_stdin_uds_subprocess() {
         .auth_token(HostAuthTokenParams {
             server_id: "lody-cloud".to_string(),
             force_refresh: true,
+            ..Default::default()
         })
         .await
         .expect_err("expected reverse RPC timeout");
@@ -1615,7 +1618,10 @@ async fn reverse_rpc_timeout_and_host_secret_stdin_uds_subprocess() {
     }
     let meta_json = fs::read_to_string(&meta_path).expect("read app-server.json");
     assert!(!meta_json.contains("stdin-secret-42"));
-    assert!(!dir.path().join("run").join("daemon.json").exists());
+    let daemon_meta_path = dir.path().join("run").join("daemon.json");
+    assert!(daemon_meta_path.exists());
+    let daemon_meta_json = fs::read_to_string(&daemon_meta_path).expect("read daemon.json");
+    assert!(!daemon_meta_json.contains("stdin-secret-42"));
 
     child.kill().expect("kill child");
     child.wait().expect("wait child");
@@ -2557,11 +2563,13 @@ async fn lody_client_runtime_integrates_into_app_server_ports_smoke() {
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     }
                 }
                 _ => RpcResult::Ack {
                     tx_id: TxId(tx),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -2653,6 +2661,7 @@ async fn lody_client_runtime_integrates_into_app_server_ports_smoke() {
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: true,
+                ..Default::default()
             })
             .expect("serialize"),
         ),
@@ -2935,11 +2944,13 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     }
                 }
                 _ => RpcResult::Ack {
                     tx_id: TxId(tx),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -3077,6 +3088,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: true,
+                ..Default::default()
             })
             .expect("ser"),
         ),
@@ -3719,6 +3731,7 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
                     data: RpcResult::Ack {
                         tx_id: TxId(tx),
                         room_tx_id: TxId(tx),
+                        receiving_held: false,
                     },
                 };
                 if let Ok(frame) = encode_length_prefixed(&reply)
@@ -3767,11 +3780,13 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     }
                 }
                 _ => RpcResult::Ack {
                     tx_id: TxId(tx),
                     room_tx_id: TxId(tx),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -3870,6 +3885,7 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: false,
+                ..Default::default()
             })
             .expect("ser"),
         ),
@@ -4705,6 +4721,7 @@ async fn wave_h2a_production_connect_in_process_e2e_and_fail_fast() {
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: true,
+                ..Default::default()
             })
             .expect("ser"),
         ),
@@ -7019,6 +7036,190 @@ async fn a2_2_stdio_ndjson_reassembles_over_64kib_and_150kib_rpc_json_responses(
         "unexpected error: {:?}",
         sub_reply.error
     );
+
+    cli_write.shutdown().await.expect("shutdown write");
+    drop(cli_write);
+    drop(lines);
+    srv_task.await.expect("srv join").expect("srv ok");
+}
+
+#[tokio::test]
+async fn ui_client_authorizes_desktop_e2ee_lifecycle_actions_and_blocks_key_export() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let ids = Arc::new(SequentialIdGenerator::new(1));
+    let client_port: Arc<dyn LodyClientPort> = Arc::new(StubLodyClientPort::new(
+        Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
+    ));
+    let ports = Arc::new(AppServerPorts {
+        client_port: Arc::clone(&client_port),
+        host_control: Arc::new(DefaultHostControlPort::new(
+            dir.path().to_path_buf(),
+            client_port,
+        )),
+        agent_port: Arc::new(StubAgentRunnerPort::new(dir.path().to_path_buf())),
+        clock,
+        ids,
+    });
+    let state = lody_app_server::build_server_state_with_data_dir_and_ports(
+        dir.path().to_path_buf(),
+        "host-desktop-e2ee-ui".to_string(),
+        None,
+        ports,
+        Duration::from_millis(200),
+    )
+    .expect("build state");
+    let (ui_token, _) = state.tokens.mint_ui_token(
+        state.ports.ids.as_ref(),
+        state.ports.clock.as_ref(),
+        Some("main".to_string()),
+        Some(60_000),
+    );
+
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (srv_read, srv_write) = tokio::io::split(server_io);
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        serve_ndjson_stream(
+            srv_read,
+            srv_write,
+            srv_state,
+            "stdio-desktop-e2ee-ui".to_string(),
+        )
+        .await
+    });
+
+    let (cli_read, mut cli_write) = tokio::io::split(client_io);
+    let mut lines = TokioBufReader::new(cli_read).lines();
+
+    // Handshake as UiClient (same role Electron renderer uses over Mojo bridge)
+    let init_line = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(1),
+        METHOD_INITIALIZE,
+        Some(
+            serde_json::to_value(InitializeParams {
+                protocol_version: APP_PROTOCOL_VERSION,
+                role: ClientRole::UiClient,
+                token: ui_token,
+                client_instance_id: "ui-desktop-e2ee".to_string(),
+                invocation_token: None,
+                capabilities: Vec::new(),
+                client_name: Some("electron-renderer".to_string()),
+                client_version: None,
+                resume_connection_id: None,
+                last_ack_id: None,
+            })
+            .expect("ser init"),
+        ),
+    ))
+    .expect("json");
+    cli_write
+        .write_all(format!("{init_line}\n").as_bytes())
+        .await
+        .expect("write init");
+    cli_write.flush().await.expect("flush init");
+    let _ = lines.next_line().await.expect("init reply").expect("line");
+
+    let initialized_line = serde_json::to_string(&JsonRpcNotification::new(
+        METHOD_INITIALIZED,
+        Some(
+            serde_json::to_value(InitializedNotification::new(
+                APP_PROTOCOL_VERSION,
+                ClientRole::UiClient,
+            ))
+            .expect("ser note"),
+        ),
+    ))
+    .expect("json");
+    cli_write
+        .write_all(format!("{initialized_line}\n").as_bytes())
+        .await
+        .expect("write initialized");
+    cli_write.flush().await.expect("flush initialized");
+
+    let desktop_actions = [
+        "desktop_prepare_creation",
+        "desktop_record_created",
+        "desktop_open",
+        "desktop_close",
+        "desktop_status",
+        "desktop_refresh",
+        "desktop_read_identity",
+        "desktop_upgrade_halt",
+        "desktop_ingest_ledger_records",
+        "desktop_ledger_view",
+        "desktop_reset_identity",
+    ];
+    for (idx, action) in desktop_actions.iter().enumerate() {
+        let req_id = (idx as i64) + 10;
+        let exec_line = serde_json::to_string(&JsonRpcRequest::new(
+            RequestId::Number(req_id),
+            METHOD_CLIENT_EXECUTE,
+            Some(
+                serde_json::to_value(ClientExecuteParams {
+                    command: ClientCommandDto::E2ee {
+                        action: (*action).to_string(),
+                        workspace_id: WorkspaceId("ws-desktop-e2ee".to_string()),
+                        payload: json!({}),
+                    },
+                })
+                .expect("ser exec"),
+            ),
+        ))
+        .expect("json");
+        cli_write
+            .write_all(format!("{exec_line}\n").as_bytes())
+            .await
+            .expect("write exec");
+        cli_write.flush().await.expect("flush exec");
+
+        let reply_line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("timeout waiting for desktop e2ee reply")
+            .expect("read reply")
+            .expect("some reply");
+        let reply: JsonRpcResponse = serde_json::from_str(&reply_line).expect("parse reply");
+        assert_eq!(reply.id, RequestId::Number(req_id));
+        assert!(
+            reply.error.is_none(),
+            "UiClient must be authorized for E2EE action '{action}', got error: {:?}",
+            reply.error
+        );
+    }
+
+    // Forbidden key-export action must still fail closed with -32002 (Forbidden) on UiClient.
+    let forbidden_line = serde_json::to_string(&JsonRpcRequest::new(
+        RequestId::Number(99),
+        METHOD_CLIENT_EXECUTE,
+        Some(
+            serde_json::to_value(ClientExecuteParams {
+                command: ClientCommandDto::E2ee {
+                    action: "export_notification_keys".to_string(),
+                    workspace_id: WorkspaceId("ws-desktop-e2ee".to_string()),
+                    payload: json!({}),
+                },
+            })
+            .expect("ser forbidden"),
+        ),
+    ))
+    .expect("json");
+    cli_write
+        .write_all(format!("{forbidden_line}\n").as_bytes())
+        .await
+        .expect("write forbidden");
+    cli_write.flush().await.expect("flush forbidden");
+    let forbidden_reply_line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("timeout waiting for forbidden reply")
+        .expect("read forbidden reply")
+        .expect("some forbidden reply");
+    let forbidden_reply: JsonRpcResponse =
+        serde_json::from_str(&forbidden_reply_line).expect("parse forbidden reply");
+    assert_eq!(forbidden_reply.id, RequestId::Number(99));
+    let err = forbidden_reply
+        .error
+        .expect("export_notification_keys must be rejected for UiClient");
+    assert_eq!(err.code, error_codes::FORBIDDEN);
 
     cli_write.shutdown().await.expect("shutdown write");
     drop(cli_write);

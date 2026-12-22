@@ -111,8 +111,8 @@ describe('queued message editing commits', () => {
       items: [makeItem(), second],
       nativeSteerAvailable: true,
       sendWhileIdle: false,
-      onSteer: (item) => {
-        steered.push(item.$cid);
+      onSteer: (item, force) => {
+        steered.push(force ? 'interrupt:' + item.$cid : item.$cid);
       },
     });
     const actions = [
@@ -123,6 +123,12 @@ describe('queued message editing commits', () => {
     expect(actions.map((button) => button.textContent)).toEqual(['Steer', 'Steer']);
     await act(async () => actions[1]!.click());
     expect(steered).toEqual(['cid-1']);
+    const interrupts = view.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Interrupt the active response and send this message"]'
+    );
+    expect(interrupts).toHaveLength(1);
+    await act(async () => interrupts[0]!.click());
+    expect(steered).toEqual(['cid-1', 'interrupt:cid-0']);
   });
 
   it('labels the interrupt-and-send fallback when native steering is unavailable', async () => {
@@ -1035,6 +1041,50 @@ describe('composer edit of a queued message', () => {
       userId: 'editor',
       acpSessionConfig: { modelId: 'opus' },
     });
+  });
+
+  it('deletes by identity after reorder and restores the draft even if the snapshot arrives first', async () => {
+    const item = makeItem();
+    const other = { ...item, $cid: 'cid-1', task: 'Keep this' };
+    await render([item, other]);
+    await act(async () => current!.start(item));
+    let rows = [other, locked(item)];
+    await render(rows);
+    writes = [];
+    let resolve!: (success: boolean) => void;
+    const result = new Promise<boolean>((done) => {
+      resolve = done;
+    });
+    let pending!: Promise<void>;
+    await act(async () => {
+      pending = current!.remove((cid) => {
+        rows = rows.filter((row) => row.$cid !== cid);
+        return result;
+      });
+    });
+    await render(rows);
+    expect(rows).toEqual([other]);
+    expect(finished).toEqual([]);
+    await act(async () => {
+      resolve(true);
+      await pending;
+    });
+    expect(finished).toEqual(['restore']);
+    expect(current!.edit).toBeUndefined();
+    expect(writes).toEqual([]);
+    expect(saves).toEqual([]);
+  });
+
+  it('keeps the locked edit on deletion failure', async () => {
+    const item = makeItem();
+    await render([item]);
+    await act(async () => current!.start(item));
+    await render([locked(item)]);
+    writes = [];
+    await act(async () => current!.remove(async () => false));
+    expect(current!.edit?.cid).toBe(item.$cid);
+    expect(finished).toEqual([]);
+    expect(writes).toEqual([]);
   });
 
   it('keeps the edit as a draft when its row ran or was removed meanwhile', async () => {

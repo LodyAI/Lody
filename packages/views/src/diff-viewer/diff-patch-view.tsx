@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, Columns2, FileCode2, Rows3 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -126,6 +127,21 @@ const styles = stylex.create({
     whiteSpace: 'pre',
     color: colors.label,
   },
+  splitCell: {
+    width: '50%',
+    paddingInlineEnd: space[2],
+    whiteSpace: 'pre',
+    color: colors.label,
+    verticalAlign: 'top',
+  },
+  splitDivider: {
+    borderInlineEndWidth: '1px',
+    borderInlineEndStyle: 'solid',
+    borderInlineEndColor: colors.separator,
+  },
+  emptyCell: {
+    backgroundColor: colors.secondaryBackground,
+  },
   commentRow: {
     backgroundColor: colors.secondaryBackground,
     borderTopWidth: '1px',
@@ -238,6 +254,43 @@ export function parseUnifiedPatchLines(patch: string): DiffLineEntry[] {
   return rows;
 }
 
+type SplitDiffRow =
+  | { kind: 'hunk'; content: string }
+  | { kind: 'pair'; left?: DiffLineEntry; right?: DiffLineEntry };
+
+function buildSplitDiffRows(lines: readonly DiffLineEntry[]): SplitDiffRow[] {
+  const rows: SplitDiffRow[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (line.type === 'hunk') {
+      rows.push({ kind: 'hunk', content: line.content });
+      i += 1;
+      continue;
+    }
+    if (line.type === 'context') {
+      rows.push({ kind: 'pair', left: line, right: line });
+      i += 1;
+      continue;
+    }
+    const deletions: DiffLineEntry[] = [];
+    const additions: DiffLineEntry[] = [];
+    while (i < lines.length && lines[i]!.type === 'deletion') {
+      deletions.push(lines[i]!);
+      i += 1;
+    }
+    while (i < lines.length && lines[i]!.type === 'addition') {
+      additions.push(lines[i]!);
+      i += 1;
+    }
+    const count = Math.max(deletions.length, additions.length);
+    for (let k = 0; k < count; k += 1) {
+      rows.push({ kind: 'pair', left: deletions[k], right: additions[k] });
+    }
+  }
+  return rows;
+}
+
 export interface DiffPatchViewProps {
   filePath: string;
   patch: string;
@@ -263,6 +316,7 @@ export function DiffPatchView({
 }: DiffPatchViewProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [splitMode, setSplitMode] = useState(false);
+  const { t } = useTranslation();
 
   const lines = parseUnifiedPatchLines(patch);
   const computedAdditions = additions ?? lines.filter((line) => line.type === 'addition').length;
@@ -284,7 +338,11 @@ export function DiffPatchView({
             size="mini"
             icon
             onClick={() => setCollapsed((prev) => !prev)}
-            aria-label={collapsed ? 'Expand diff' : 'Collapse diff'}
+            aria-label={
+              collapsed
+                ? t('sessions.fileDiff.expandDiff', 'Expand diff')
+                : t('sessions.fileDiff.collapseDiff', 'Collapse diff')
+            }
           >
             {collapsed ? (
               <ChevronRight {...stylex.props(styles.glyph14)} />
@@ -312,8 +370,16 @@ export function DiffPatchView({
               size="mini"
               icon
               onClick={() => setSplitMode((prev) => !prev)}
-              aria-label={splitMode ? 'Switch to unified diff' : 'Switch to split diff'}
-              title={splitMode ? 'Unified' : 'Split'}
+              aria-label={
+                splitMode
+                  ? t('sessions.fileDiff.switchToUnified', 'Switch to unified diff')
+                  : t('sessions.fileDiff.switchToSplit', 'Switch to split diff')
+              }
+              title={
+                splitMode
+                  ? t('sessions.fileDiff.unifiedMode', 'Unified')
+                  : t('sessions.fileDiff.splitMode', 'Split')
+              }
             >
               {splitMode ? (
                 <Rows3 {...stylex.props(styles.glyph14)} />
@@ -328,54 +394,148 @@ export function DiffPatchView({
 
       {!collapsed ? (
         <div {...stylex.props(styles.codeScroll)}>
-          <table {...stylex.props(styles.codeTable)}>
-            <tbody>
-              {lines.map((line, index) => {
-                const lineComments =
-                  line.newLine !== undefined ? commentsByLine.get(line.newLine) : undefined;
-                return (
-                  <tr
-                    key={`${index}-${line.oldLine ?? ''}-${line.newLine ?? ''}`}
-                    {...stylex.props(
-                      line.type === 'hunk' && styles.hunkRow,
-                      line.type === 'addition' && styles.additionRow,
-                      line.type === 'deletion' && styles.deletionRow
-                    )}
-                  >
-                    <td {...stylex.props(styles.lineNum)}>{line.oldLine ?? ''}</td>
-                    <td {...stylex.props(styles.lineNum)}>{line.newLine ?? ''}</td>
-                    <td
+          {splitMode ? (
+            <table {...stylex.props(styles.codeTable)}>
+              <tbody>
+                {buildSplitDiffRows(lines).map((row, index) => {
+                  if (row.kind === 'hunk') {
+                    return (
+                      <tr key={`hunk-${index}`} {...stylex.props(styles.hunkRow)}>
+                        <td colSpan={6} {...stylex.props(styles.codeCell)}>
+                          {row.content}
+                        </td>
+                      </tr>
+                    );
+                  }
+                  const rightComments =
+                    row.right?.newLine !== undefined
+                      ? commentsByLine.get(row.right.newLine)
+                      : undefined;
+                  const leftDel = row.left?.type === 'deletion';
+                  const rightAdd = row.right?.type === 'addition';
+                  return (
+                    <tr key={`split-${index}`}>
+                      <td
+                        {...stylex.props(
+                          styles.lineNum,
+                          leftDel && styles.deletionRow,
+                          !row.left && styles.emptyCell
+                        )}
+                      >
+                        {row.left?.oldLine ?? ''}
+                      </td>
+                      <td
+                        {...stylex.props(
+                          styles.signCell,
+                          leftDel && styles.deletionRow,
+                          leftDel && styles.removedText,
+                          !row.left && styles.emptyCell
+                        )}
+                      >
+                        {leftDel ? '-' : ' '}
+                      </td>
+                      <td
+                        {...stylex.props(
+                          styles.splitCell,
+                          styles.splitDivider,
+                          leftDel && styles.deletionRow,
+                          !row.left && styles.emptyCell
+                        )}
+                      >
+                        {row.left?.content ?? ''}
+                      </td>
+                      <td
+                        {...stylex.props(
+                          styles.lineNum,
+                          rightAdd && styles.additionRow,
+                          !row.right && styles.emptyCell
+                        )}
+                      >
+                        {row.right?.newLine ?? ''}
+                      </td>
+                      <td
+                        {...stylex.props(
+                          styles.signCell,
+                          rightAdd && styles.additionRow,
+                          rightAdd && styles.addedText,
+                          !row.right && styles.emptyCell
+                        )}
+                      >
+                        {rightAdd ? '+' : ' '}
+                      </td>
+                      <td
+                        {...stylex.props(
+                          styles.splitCell,
+                          rightAdd && styles.additionRow,
+                          !row.right && styles.emptyCell
+                        )}
+                      >
+                        <div>{row.right?.content ?? ''}</div>
+                        {rightComments?.map((comment) => (
+                          <div key={comment.id} {...stylex.props(styles.commentCard)}>
+                            <div {...stylex.props(styles.commentMeta)}>
+                              <span {...stylex.props(styles.commentAuthor)}>{comment.author}</span>
+                              {comment.timestamp ? <span>{comment.timestamp}</span> : null}
+                            </div>
+                            <MarkdownView text={comment.body} size="sm" />
+                          </div>
+                        ))}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          ) : (
+            <table {...stylex.props(styles.codeTable)}>
+              <tbody>
+                {lines.map((line, index) => {
+                  const lineComments =
+                    line.newLine !== undefined ? commentsByLine.get(line.newLine) : undefined;
+                  return (
+                    <tr
+                      key={`${index}-${line.oldLine ?? ''}-${line.newLine ?? ''}`}
                       {...stylex.props(
-                        styles.signCell,
-                        line.type === 'addition' && styles.addedText,
-                        line.type === 'deletion' && styles.removedText
+                        line.type === 'hunk' && styles.hunkRow,
+                        line.type === 'addition' && styles.additionRow,
+                        line.type === 'deletion' && styles.deletionRow
                       )}
                     >
-                      {line.type === 'addition'
-                        ? '+'
-                        : line.type === 'deletion'
-                          ? '-'
-                          : line.type === 'hunk'
-                            ? '⋯'
-                            : ' '}
-                    </td>
-                    <td {...stylex.props(styles.codeCell)}>
-                      <div>{line.content}</div>
-                      {lineComments?.map((comment) => (
-                        <div key={comment.id} {...stylex.props(styles.commentCard)}>
-                          <div {...stylex.props(styles.commentMeta)}>
-                            <span {...stylex.props(styles.commentAuthor)}>{comment.author}</span>
-                            {comment.timestamp ? <span>{comment.timestamp}</span> : null}
+                      <td {...stylex.props(styles.lineNum)}>{line.oldLine ?? ''}</td>
+                      <td {...stylex.props(styles.lineNum)}>{line.newLine ?? ''}</td>
+                      <td
+                        {...stylex.props(
+                          styles.signCell,
+                          line.type === 'addition' && styles.addedText,
+                          line.type === 'deletion' && styles.removedText
+                        )}
+                      >
+                        {line.type === 'addition'
+                          ? '+'
+                          : line.type === 'deletion'
+                            ? '-'
+                            : line.type === 'hunk'
+                              ? '⋯'
+                              : ' '}
+                      </td>
+                      <td {...stylex.props(styles.codeCell)}>
+                        <div>{line.content}</div>
+                        {lineComments?.map((comment) => (
+                          <div key={comment.id} {...stylex.props(styles.commentCard)}>
+                            <div {...stylex.props(styles.commentMeta)}>
+                              <span {...stylex.props(styles.commentAuthor)}>{comment.author}</span>
+                              {comment.timestamp ? <span>{comment.timestamp}</span> : null}
+                            </div>
+                            <MarkdownView text={comment.body} size="sm" />
                           </div>
-                          <MarkdownView text={comment.body} size="sm" />
-                        </div>
-                      ))}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                        ))}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
         </div>
       ) : null}
     </div>

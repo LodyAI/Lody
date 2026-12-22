@@ -156,6 +156,9 @@ export function useOpenSettings() {
         case 'plugins':
           void router.navigate({ to: '/$workspaceName/settings/plugins', params });
           return;
+        case 'feedback':
+          void router.navigate({ to: '/$workspaceName/settings/feedback', params });
+          return;
         case 'about':
           void router.navigate({ to: '/$workspaceName/settings/about', params });
           return;
