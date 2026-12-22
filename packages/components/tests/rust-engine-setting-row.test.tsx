@@ -149,15 +149,13 @@ describe('the Lody Rust Engine setting in Beta features', () => {
     expect(toggle()).toBeNull();
   });
 
-  it('warns that encrypted workspaces are unsupported on the Rust engine and nothing carries over', async () => {
+  it('says which encrypted workspaces open on the Rust engine and what is not available yet', async () => {
     ipc.view = nightlyOff;
     await mount();
     const text = container.textContent ?? '';
+    expect(text).toContain('local-only workspaces do not.');
     expect(text).toContain(
-      'Encrypted (E2EE) workspaces are not supported yet and cannot be opened while it is on.'
-    );
-    expect(text).toContain(
-      'Workspaces and keys from the other mode do not carry over in either direction.'
+      'Only encrypted workspaces created in this mode open; adding devices, recovery, and member management are not available in it yet.'
     );
     expect(text).toContain('Changes apply after Lody restarts.');
   });
