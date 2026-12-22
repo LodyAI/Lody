@@ -697,6 +697,37 @@ async fn desktop_member_key_delivery_survives_a_dropped_network_and_a_restart() 
 }
 
 #[tokio::test]
+async fn desktop_member_key_delivery_survives_a_lost_reply() {
+    let team = Team::new().await;
+    let bob = team.person(BOB);
+    let id = team.request_join(&bob).await;
+
+    // The relay stores the envelope, but the owner never gets its answer.
+    team.cloud.members.lock().machines.lose_next_mailbox_reply = true;
+    assert_eq!(team.approve(&id).await["keyDelivery"], "failed");
+    let retried = team
+        .ok(
+            &team.owner,
+            "desktop_retry_member_key_delivery",
+            json!({ "requestId": id }),
+        )
+        .await;
+    assert_eq!(retried, json!({ "requestId": id, "state": "delivered" }));
+
+    let claim = team
+        .ok(
+            &bob,
+            "desktop_claim_member_join",
+            json!({ "requestId": id }),
+        )
+        .await;
+    assert_eq!(claim["ready"], true);
+    team.open(&bob).await;
+    let sealed = team.seal(&team.owner, "after the retry").await;
+    assert_eq!(team.read(&bob, &sealed).await.unwrap(), "after the retry");
+}
+
+#[tokio::test]
 async fn desktop_member_key_delivery_survives_a_list_poll_during_approval() {
     let team = Team::new().await;
     let bob = team.person(BOB);
