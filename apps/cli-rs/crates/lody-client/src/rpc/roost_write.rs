@@ -136,6 +136,25 @@ pub(crate) fn normalize_roost_input_config(
     Value::Object(normalized)
 }
 
+/// Returns `true` when an existing `e2eeIntent` can be safely reused because the canonical
+/// signed digest (`turn_execution_content`) of `raw_input_config` equals `normalized_input_config`.
+pub(crate) fn can_reuse_roost_e2ee_intent(
+    raw_input_config: &Value,
+    normalized_input_config: &Value,
+    existing_intent: Option<&str>,
+) -> bool {
+    let Some(_) = existing_intent.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        (
+            turn_execution_content(raw_input_config),
+            turn_execution_content(normalized_input_config),
+        ),
+        (Ok(raw_canon), Ok(norm_canon)) if raw_canon == norm_canon
+    )
+}
+
 /// Resolves an `e2eeIntent` bound to `normalized_input_config` on encrypted workspaces.
 ///
 /// Reuses `existing_intent` ONLY when the canonical signed digest (`turn_execution_content`)
@@ -152,18 +171,21 @@ pub(crate) async fn resolve_roost_e2ee_intent(
     normalized_input_config: &Value,
     existing_intent: Option<String>,
 ) -> PortResult<Option<String>> {
-    if !matches!(
-        runtime.e2ee_engine().workspace_security_mode(ws),
-        WorkspaceSecurityMode::Encrypted { .. }
-    ) {
-        return Ok(None);
+    match runtime.e2ee_engine().workspace_security_mode(ws) {
+        WorkspaceSecurityMode::Plaintext => return Ok(None),
+        WorkspaceSecurityMode::Unknown => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_workspace_locked",
+            ));
+        }
+        WorkspaceSecurityMode::Encrypted { .. } => {}
     }
-    if let Some(existing) = existing_intent
-        && let (Ok(raw_canon), Ok(norm_canon)) = (
-            turn_execution_content(raw_input_config),
-            turn_execution_content(normalized_input_config),
-        )
-        && raw_canon == norm_canon
+    if can_reuse_roost_e2ee_intent(
+        raw_input_config,
+        normalized_input_config,
+        existing_intent.as_deref(),
+    ) && let Some(existing) = existing_intent
     {
         return Ok(Some(existing));
     }
@@ -376,6 +398,10 @@ pub(crate) fn build_roost_user_entry(input: RoostUserEntryInput<'_>) -> Value {
 
 /// CAS-persists `humanInputReceipts[turn_id]` (and `lodySteerLinks[turn_id]` when steering)
 /// in the `:s:<sid>` Loro session control document WITHOUT touching Loro `history` or `mq`.
+///
+/// Compares exact values (`userId.trim()` and `targetId` + `mode == "native"`, matching TS
+/// `session.ts:787-792`) so cross-member takeover or retargeted steers never skip overwriting
+/// stale entries.
 pub(crate) async fn persist_roost_control_receipt(
     doc: &DocHandle,
     mode: ReadMode,
@@ -383,18 +409,27 @@ pub(crate) async fn persist_roost_control_receipt(
     user_id: &str,
     steer_target_id: Option<&str>,
 ) -> PortResult<Value> {
+    let trimmed_uid = user_id.trim();
     let steer_target = steer_target_id.map(str::trim).filter(|s| !s.is_empty());
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
         let has_receipt = root_val
             .get("humanInputReceipts")
             .and_then(|m| m.get(turn_id))
-            .is_some();
-        let has_link = steer_target.is_none()
-            || root_val
+            .and_then(|r| r.get("userId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(trimmed_uid);
+        let has_link = match steer_target {
+            None => true,
+            Some(target_id) => root_val
                 .get("lodySteerLinks")
                 .and_then(|m| m.get(turn_id))
-                .is_some();
+                .is_some_and(|link| {
+                    link.get("targetId").and_then(Value::as_str).map(str::trim) == Some(target_id)
+                        && link.get("mode").and_then(Value::as_str) == Some("native")
+                }),
+        };
 
         let mut ops = Vec::new();
         if !has_receipt {
@@ -403,7 +438,7 @@ pub(crate) async fn persist_roost_control_receipt(
                 &root_val,
                 "humanInputReceipts",
                 turn_id,
-                json!({ "userId": user_id }),
+                json!({ "userId": trimmed_uid }),
             );
         }
         if let Some(target_id) = steer_target
@@ -431,8 +466,8 @@ pub(crate) async fn persist_roost_control_receipt(
     ))
 }
 
-/// CAS-removes a queued item matching `item_id` from `:s:<sid>` `mq`, optionally clearing
-/// `meta.queuePaused` when promoting a queued item for immediate Roost execution.
+/// CAS-removes a queued item matching `item_id` from `:s:<sid>` `mq`, clearing
+/// `meta.queuePaused` when `unpause_queue` is set OR when removing the last paused item.
 pub(crate) async fn remove_mq_item_doc_cas(
     doc: &DocHandle,
     mode: ReadMode,
@@ -442,6 +477,7 @@ pub(crate) async fn remove_mq_item_doc_cas(
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
         let mut ops = Vec::new();
+        let mut removed_last_paused = false;
         if let Some(mq) = root_val.get("mq").and_then(Value::as_array)
             && let Some(idx) = mq
                 .iter()
@@ -455,8 +491,11 @@ pub(crate) async fn remove_mq_item_doc_cas(
                 "del": 1,
                 "items": [],
             }));
+            removed_last_paused = !mq.iter().enumerate().any(|(i, item)| {
+                i != idx && item.get("paused").and_then(Value::as_bool) == Some(true)
+            });
         }
-        if unpause_queue
+        if (unpause_queue || removed_last_paused)
             && root_val
                 .get("meta")
                 .and_then(|m| m.get("queuePaused"))
@@ -628,15 +667,17 @@ async fn read_roost_turn_sealed_hash(
 }
 
 /// Atomically creates and seals one Roost turn in a single `write_batch` transaction
-/// (`CreateOnce` + `SealOnce { expected_next_seq: 1 }`) with an idempotency receipt so
-/// crashes can never leave an unsealed orphan turn and duplicate retries are idempotent no-ops.
-pub(crate) async fn atomic_write_and_seal_roost_turn(
+/// (`CreateOnce` + `SealOnce { expected_next_seq: 1 }`) with explicit causal `parents` and an
+/// idempotency receipt so crashes never leave orphan turns and duplicate retries are idempotent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
     writer_seed_b64: &str,
     key_b64: &str,
     envelope: &Value,
+    parents: Vec<RoostParentRef>,
 ) -> PortResult<AtomicRoostWriteResult> {
     let content_json = serde_json::to_string(envelope).map_err(|err| {
         PortError::new(
@@ -645,7 +686,6 @@ pub(crate) async fn atomic_write_and_seal_roost_turn(
         )
     })?;
     let roost = ns.roost(session_roost_id(ws, sid));
-    let parents = latest_sealed_parent(&roost).await;
     let marker_b64 = STANDARD.encode(SEALED_RECEIPT_MARKER);
 
     let writes = vec![
@@ -724,6 +764,31 @@ pub(crate) async fn atomic_write_and_seal_roost_turn(
     }
 }
 
+/// Atomically creates and seals one Roost turn in a single `write_batch` transaction
+/// (`CreateOnce` + `SealOnce { expected_next_seq: 1 }`) chaining causal `parents` from the newest
+/// locally sealed turn when present.
+pub(crate) async fn atomic_write_and_seal_roost_turn(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    writer_seed_b64: &str,
+    key_b64: &str,
+    envelope: &Value,
+) -> PortResult<AtomicRoostWriteResult> {
+    let roost = ns.roost(session_roost_id(ws, sid));
+    let parents = latest_sealed_parent(&roost).await;
+    atomic_write_and_seal_roost_turn_with_parents(
+        ns,
+        ws,
+        sid,
+        writer_seed_b64,
+        key_b64,
+        envelope,
+        parents,
+    )
+    .await
+}
+
 /// Returns the pair of session rooms `[roost_room, doc_room]` for a Roost-backed session.
 pub(crate) fn session_roost_and_doc_rooms(ws: &WorkspaceId, sid: &SessionId) -> [RoomKey; 2] {
     [
@@ -733,6 +798,124 @@ pub(crate) fn session_roost_and_doc_rooms(ws: &WorkspaceId, sid: &SessionId) -> 
 }
 
 pub(crate) use super::roost_upload_confirm::{RoostUploadOutcome, confirm_room_upload_bounded};
+
+/// Shared bounded 1-shot pull state across CAS retries for monotonic `:meta.latestUserMsgId`.
+#[derive(Default)]
+pub(crate) struct MonotonicLatestPullState {
+    pub pulled_once: bool,
+    pub pulled_for_biz: Option<String>,
+    pub pull_failed: bool,
+}
+
+/// Outcome of comparing `target_primary_lower` against an existing `:meta.latestUserMsgId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MonotonicLatestDecision {
+    /// Safe to advance `:meta.latestUserMsgId` to the target turn.
+    SetLatest,
+    /// A strictly newer active turn already won `:meta.latestUserMsgId`; never regress it.
+    KeepNewer,
+    /// `other_biz` is absent locally and could not be verified online; fail closed without regressing.
+    UnverifiedMissing,
+}
+
+/// Shared monotonic `:meta.latestUserMsgId` comparison (`REQ-WRITE-20`, `P1-2`) used by BOTH
+/// `publish_roost_latest_user_msg_cas` and `session_sync_recovery::publish_pending_dispatch_meta_cas`
+/// so recovery drains can never diverge or regress a peer's newer turn `u2` back to older `u1`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn evaluate_monotonic_latest_user_msg_for_other_biz<F, Fut>(
+    roost: &RoostHandle,
+    other_biz: &str,
+    target_primary_lower: Option<&str>,
+    cur_activity: u64,
+    now_ms: u64,
+    remote_configured: bool,
+    read_only_offline: bool,
+    encrypted: bool,
+    owner_lower: Option<&str>,
+    pull_state: &mut MonotonicLatestPullState,
+    pull_roost_once: F,
+) -> Result<MonotonicLatestDecision, crate::session_sync_roost::RoostReadError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = PortResult<()>>,
+{
+    let empty_loaded = HashMap::new();
+    ensure_client_roost_index_caught_up(roost, encrypted).await?;
+    let suppressed = load_suppressed_turn_ids(roost).await?;
+    let mut roost_opts = RoostProjectionOptions {
+        encrypted,
+        local_owner_hex: owner_lower.map(ToOwned::to_owned),
+        suppressed_turn_ids: suppressed,
+        authoritative_primary_by_business_id: None,
+    };
+    let other_set = HashSet::from([other_biz.to_string()]);
+    let mut resolved =
+        resolve_authoritative_primary_turn_ids(roost, &other_set, &empty_loaded, &roost_opts)
+            .await?;
+
+    let missing_locally = !resolved.authoritative.contains_key(other_biz)
+        && !resolved.eliminated_business_ids.contains(other_biz);
+    let mut unverified_missing = false;
+    if missing_locally && remote_configured {
+        if read_only_offline {
+            unverified_missing = true;
+        } else if !pull_state.pulled_once {
+            pull_state.pulled_once = true;
+            pull_state.pulled_for_biz = Some(other_biz.to_string());
+            match pull_roost_once().await {
+                Ok(()) => {
+                    ensure_client_roost_index_caught_up(roost, encrypted).await?;
+                    roost_opts.suppressed_turn_ids = load_suppressed_turn_ids(roost).await?;
+                    resolved = resolve_authoritative_primary_turn_ids(
+                        roost,
+                        &other_set,
+                        &empty_loaded,
+                        &roost_opts,
+                    )
+                    .await?;
+                }
+                Err(err) if err.kind == PortErrorKind::Forbidden => {
+                    return Err(crate::session_sync_roost::RoostReadError::Port(err));
+                }
+                Err(_) => {
+                    pull_state.pull_failed = true;
+                    unverified_missing = true;
+                }
+            }
+        } else if pull_state.pull_failed || pull_state.pulled_for_biz.as_deref() != Some(other_biz)
+        {
+            unverified_missing = true;
+        }
+    }
+
+    if let Some(cur_tid) = resolved.authoritative.get(other_biz) {
+        let is_active_user = roost_turn_is_active_user_turn_raw(
+            roost,
+            cur_tid,
+            other_biz,
+            &roost_opts,
+            &resolved.authoritative,
+        )
+        .await?;
+        let allow = match target_primary_lower {
+            Some(target_lower) => !(is_active_user && cur_tid.as_str() > target_lower),
+            None => !is_active_user && cur_activity <= now_ms,
+        };
+        Ok(if allow {
+            MonotonicLatestDecision::SetLatest
+        } else {
+            MonotonicLatestDecision::KeepNewer
+        })
+    } else if resolved.eliminated_business_ids.contains(other_biz) {
+        Ok(MonotonicLatestDecision::SetLatest)
+    } else if unverified_missing {
+        Ok(MonotonicLatestDecision::UnverifiedMissing)
+    } else if cur_activity <= now_ms {
+        Ok(MonotonicLatestDecision::SetLatest)
+    } else {
+        Ok(MonotonicLatestDecision::KeepNewer)
+    }
+}
 
 /// Monotonically publishes `:meta.latestUserMsgId` (and monotonic `messageQueueUpdatedAt` /
 /// `lastUserActivityAt`) inside a CAS retry loop (`REQ-WRITE-20`).
@@ -794,9 +977,7 @@ pub(crate) async fn publish_roost_latest_user_msg_cas(
         }
     };
 
-    let mut pulled_roost_once = false;
-    let mut pulled_for_biz: Option<String> = None;
-    let mut pull_failed = false;
+    let mut pull_state = MonotonicLatestPullState::default();
 
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
@@ -821,44 +1002,20 @@ pub(crate) async fn publish_roost_latest_user_msg_cas(
             Some(ref id) if id == turn_id => false,
             Some(other_biz) if meta_fields_mark_turn_retired(&fields, &other_biz) => true,
             Some(other_biz) => {
-                if let Err(err) = ensure_client_roost_index_caught_up(&roost, encrypted).await {
-                    return Err(map_roost_read_error(runtime, ws, err).await);
-                }
-                let suppressed = match load_suppressed_turn_ids(&roost).await {
-                    Ok(set) => set,
-                    Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-                };
-                let mut roost_opts = RoostProjectionOptions {
-                    encrypted,
-                    local_owner_hex: owner_lower.clone(),
-                    suppressed_turn_ids: suppressed,
-                    authoritative_primary_by_business_id: None,
-                };
-                let other_set = HashSet::from([other_biz.clone()]);
-                let mut resolved = match resolve_authoritative_primary_turn_ids(
+                let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
+                let decision = match evaluate_monotonic_latest_user_msg_for_other_biz(
                     &roost,
-                    &other_set,
-                    &empty_loaded,
-                    &roost_opts,
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-                };
-
-                let missing_locally = !resolved.authoritative.contains_key(&other_biz)
-                    && !resolved.eliminated_business_ids.contains(&other_biz);
-                let mut unverified_missing = false;
-                if missing_locally && remote_configured {
-                    if runtime.read_only_offline() {
-                        unverified_missing = true;
-                    } else if !pulled_roost_once {
-                        pulled_roost_once = true;
-                        pulled_for_biz = Some(other_biz.clone());
-                        let roost_room =
-                            RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
-                        match pull_room_strict_bounded(
+                    &other_biz,
+                    target_primary_lower.as_deref(),
+                    cur_activity,
+                    now_ms,
+                    remote_configured,
+                    runtime.read_only_offline(),
+                    encrypted,
+                    owner_lower.as_deref(),
+                    &mut pull_state,
+                    || {
+                        pull_room_strict_bounded(
                             runtime,
                             ns,
                             ws,
@@ -868,68 +1025,14 @@ pub(crate) async fn publish_roost_latest_user_msg_cas(
                             ROOST_RECOVERY_PULL_TIMEOUT_MS,
                             "roost_meta_cas_pull_timeout",
                         )
-                        .await
-                        {
-                            Ok(()) => {
-                                if let Err(err) =
-                                    ensure_client_roost_index_caught_up(&roost, encrypted).await
-                                {
-                                    return Err(map_roost_read_error(runtime, ws, err).await);
-                                }
-                                roost_opts.suppressed_turn_ids =
-                                    match load_suppressed_turn_ids(&roost).await {
-                                        Ok(set) => set,
-                                        Err(err) => {
-                                            return Err(
-                                                map_roost_read_error(runtime, ws, err).await
-                                            );
-                                        }
-                                    };
-                                resolved = match resolve_authoritative_primary_turn_ids(
-                                    &roost,
-                                    &other_set,
-                                    &empty_loaded,
-                                    &roost_opts,
-                                )
-                                .await
-                                {
-                                    Ok(r) => r,
-                                    Err(err) => {
-                                        return Err(map_roost_read_error(runtime, ws, err).await);
-                                    }
-                                };
-                            }
-                            Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
-                            Err(_) => {
-                                pull_failed = true;
-                                unverified_missing = true;
-                            }
-                        }
-                    } else if pull_failed || pulled_for_biz.as_deref() != Some(other_biz.as_str()) {
-                        unverified_missing = true;
-                    }
-                }
-
-                if let Some(cur_tid) = resolved.authoritative.get(&other_biz) {
-                    let is_active_user = roost_turn_is_active_user_turn(
-                        runtime,
-                        ws,
-                        &roost,
-                        cur_tid,
-                        &other_biz,
-                        &roost_opts,
-                        &resolved.authoritative,
-                    )
-                    .await?;
-                    match target_primary_lower.as_deref() {
-                        Some(target_lower) => !(is_active_user && cur_tid.as_str() > target_lower),
-                        None => !is_active_user && cur_activity <= now_ms,
-                    }
-                } else if resolved.eliminated_business_ids.contains(&other_biz) {
-                    true
-                } else {
-                    !unverified_missing && cur_activity <= now_ms
-                }
+                    },
+                )
+                .await
+                {
+                    Ok(decision) => decision,
+                    Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+                };
+                decision == MonotonicLatestDecision::SetLatest
             }
         };
 
@@ -987,22 +1090,17 @@ pub(crate) struct RoostSendTurnContext<'a> {
 /// Returns `true` only when `cur_tid` projects as an active, non-terminal user turn in Roost
 /// (not `handled`/`canceled`/`cancelled`/`failed`/`delivery_unknown`, not an applied steer, and
 /// without an authoritative completed assistant reply).
-async fn roost_turn_is_active_user_turn(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
+pub(crate) async fn roost_turn_is_active_user_turn_raw(
     roost: &RoostHandle,
     cur_tid: &str,
     business_id: &str,
     roost_opts: &RoostProjectionOptions,
     authoritative_base: &HashMap<String, String>,
-) -> PortResult<bool> {
+) -> Result<bool, crate::session_sync_roost::RoostReadError> {
     let mut primary_tids = vec![cur_tid.to_string()];
     let mut authoritative = authoritative_base.clone();
 
-    let reply_map = match read_reply_turn_ids_for_users(roost, &[business_id.to_string()]).await {
-        Ok(m) => m,
-        Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-    };
+    let reply_map = read_reply_turn_ids_for_users(roost, &[business_id.to_string()]).await?;
     let reply_candidates: Vec<String> = reply_map
         .get(business_id)
         .into_iter()
@@ -1011,10 +1109,7 @@ async fn roost_turn_is_active_user_turn(
         .filter(|tid| !roost_opts.suppressed_turn_ids.contains(tid))
         .collect();
     if !reply_candidates.is_empty() {
-        let reply_entries = match read_turn_entries_batch(roost, &reply_candidates).await {
-            Ok(m) => m,
-            Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-        };
+        let reply_entries = read_turn_entries_batch(roost, &reply_candidates).await?;
         let mut assistant_candidates: Vec<(String, Option<String>)> = Vec::new();
         let mut reply_biz_set: HashSet<String> = HashSet::new();
         for tid in reply_candidates {
@@ -1032,17 +1127,13 @@ async fn roost_turn_is_active_user_turn(
         }
         if !assistant_candidates.is_empty() {
             let empty_loaded = HashMap::new();
-            let resolved_replies = match resolve_authoritative_primary_turn_ids(
+            let resolved_replies = resolve_authoritative_primary_turn_ids(
                 roost,
                 &reply_biz_set,
                 &empty_loaded,
                 roost_opts,
             )
-            .await
-            {
-                Ok(r) => r,
-                Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-            };
+            .await?;
             for (tid, biz_opt) in assistant_candidates {
                 if resolved_replies.superseded_turn_ids.contains(&tid) {
                     continue;
@@ -1067,10 +1158,7 @@ async fn roost_turn_is_active_user_turn(
         }
     }
 
-    let state_map = match read_state_turn_ids_for_primaries(roost, &primary_tids).await {
-        Ok(m) => m,
-        Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-    };
+    let state_map = read_state_turn_ids_for_primaries(roost, &primary_tids).await?;
     let mut fetch_ids: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for tid in &primary_tids {
@@ -1090,10 +1178,7 @@ async fn roost_turn_is_active_user_turn(
         }
     }
 
-    let fetched = match fetch_roost_turns_batch(roost, fetch_ids, ReadMode::LocalOnly).await {
-        Ok(m) => m,
-        Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-    };
+    let fetched = fetch_roost_turns_batch(roost, fetch_ids, ReadMode::LocalOnly).await?;
     let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
     ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     let recon_opts = RoostProjectionOptions {
@@ -1110,7 +1195,10 @@ async fn roost_turn_is_active_user_turn(
     Ok(has_user_row && !turn_is_terminal_in_history(&[&entries], business_id))
 }
 
-fn meta_fields_mark_turn_retired(meta_fields: &BTreeMap<String, Value>, id: &str) -> bool {
+pub(crate) fn meta_fields_mark_turn_retired(
+    meta_fields: &BTreeMap<String, Value>,
+    id: &str,
+) -> bool {
     trimmed_str(meta_fields.get("lastHandledUserMsgId")).as_deref() == Some(id)
         || trimmed_str(meta_fields.get("settledActivationUserMsgId")).as_deref() == Some(id)
         || trimmed_str(meta_fields.get("lastCanceledTurn")).as_deref() == Some(id)
