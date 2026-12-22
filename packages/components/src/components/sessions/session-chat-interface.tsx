@@ -53,6 +53,14 @@ import { saveScheduledMessage } from '../schedules/scheduled-message-write';
 import { windowPreparationAtom } from '@/lib/window-preparation';
 import { conversationCopyRange } from '@/lib/conversation-copy-range';
 import { readConversationCopySource } from '@/lib/conversation-copy-source';
+import {
+  buildForkedConversationDraft,
+  findForkedConversationBlock,
+  getForkedConversationSelection,
+  readForkedConversationText,
+} from '@/lib/forked-conversation';
+import { attachForkedConversationAtom, buildChatLandingDraftKey } from '@/atoms/chat-landing-draft';
+import { getChatLandingSelectionSearch } from '@/components/chat/chat-landing-derived';
 import { describeCopiedConversation } from '@/lib/describe-copied-conversation';
 import { SessionShareRequestCards } from '../sharing/session-share-request-cards';
 import {
@@ -95,6 +103,7 @@ import {
   GitBranch,
   GitBranchPlus,
   GitFork,
+  MessageSquareShare,
   Github,
   History,
   Image,
@@ -278,7 +287,7 @@ import {
   steerForceInterruptAtom,
   userAtom,
 } from '@/atoms';
-import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { activeWorkspaceRuntimeAtom, authTokenAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { browserOnlineAtom } from '@/atoms/control-connection';
 import {
   docMetaCacheReadyAtom,
@@ -1699,6 +1708,7 @@ export function SessionHeaderMenu({
   localProjectMeta,
   workspacePath,
   machineName,
+  onForkAsText,
   onCopyConversationHistory,
   onCopyUrl,
   onCopyDeepLink,
@@ -1742,6 +1752,7 @@ export function SessionHeaderMenu({
   /** Session machine display name — shown as an info row (moved here from the
    * old composer bottom bar so the composer stays a single footer row). */
   machineName?: string | null;
+  onForkAsText?: () => void | Promise<void>;
   onCopyConversationHistory?: () => void | Promise<void>;
   onCopyUrl?: () => void | Promise<void>;
   onCopyDeepLink?: () => void | Promise<void>;
@@ -2086,7 +2097,7 @@ export function SessionHeaderMenu({
             </Menu.Item>
           )}
 
-          {!readOnly && (onFork || (onCopyConversationHistory && !exportReason)) ? (
+          {!readOnly && (onFork || onForkAsText || (onCopyConversationHistory && !exportReason)) ? (
             <Menu.Submenu>
               <Menu.SubmenuTrigger
                 xstyle={styles.headerMenuItem}
@@ -2136,6 +2147,16 @@ export function SessionHeaderMenu({
                       </SessionForkOptionTooltip>
                     );
                   })}
+                {onForkAsText && (
+                  <Menu.Item
+                    icon={MessageSquareShare}
+                    onClick={() => {
+                      void onForkAsText();
+                    }}
+                  >
+                    {t('sessions.forkAsText.action', 'Fork conversation as text')}
+                  </Menu.Item>
+                )}
                 {onCopyConversationHistory && !exportReason && (
                   <Menu.Item
                     icon={Copy}
@@ -2745,6 +2766,8 @@ export interface SessionChatInterfaceProps {
   onOpenSearch?: () => void | Promise<void>;
   /** External callback for copying conversation history (used when header and message area are split) */
   onCopyConversationHistory?: () => void | Promise<void>;
+  /** External fork-as-text callback (used when header and message area are split) */
+  onForkAsText?: () => void | Promise<void>;
   /** External rename request for split header/message layouts. */
   onRequestRename?: () => void | Promise<void>;
   /** External latest-assistant fork callback for split header/message layouts. */
@@ -2817,6 +2840,7 @@ export type SessionChatToolbar = {
     | 'onDeleteSession'
     | 'onOpenSearch'
     | 'onCopyConversationHistory'
+    | 'onForkAsText'
     | 'onRequestRename'
     | 'onForkSession'
     | 'forkWorktreeAvailability'
@@ -2846,6 +2870,8 @@ export type SessionChatInterfaceHandle = {
    */
   addAttachmentFiles: (files: File[]) => boolean;
   copyConversationHistory: () => Promise<void>;
+  /** Attach the whole conversation to a new-chat draft and open it. */
+  forkConversationAsText: () => Promise<void>;
   /** Plain-text conversation snapshot for the share-as-image card; null while
    * durable history has not loaded. */
   getShareImageData: () => Promise<{
@@ -2927,6 +2953,7 @@ export const SessionChatInterface = memo(
       onDeleteSession,
       onOpenSearch: onOpenSearchExternal,
       onCopyConversationHistory: onCopyConversationHistoryExternal,
+      onForkAsText: onForkAsTextExternal,
       onRequestRename,
       onForkSession: onForkSessionExternal,
       sharing,
@@ -7069,6 +7096,113 @@ export const SessionChatInterface = memo(
       },
       [router, workspaceSlug]
     );
+    const forkingAsTextRef = useRef(false);
+    const handleForkAsText = useCallback(
+      async (throughMessageId?: string) => {
+        if (forkingAsTextRef.current || !runtime || !workspaceSlug) return;
+        if (!conversationView?.turnCount) {
+          toast.error(t('sessions.forkAsText.empty', 'No conversation history to fork'));
+          return;
+        }
+        forkingAsTextRef.current = true;
+        try {
+          const history = conversationCopyRange(
+            await readConversationCopySource(runtime, session.id, conversationView),
+            throughMessageId
+          );
+          const forkedBlock = findForkedConversationBlock(history);
+          let forkedHistory: string | undefined;
+          if (forkedBlock) {
+            try {
+              forkedHistory = await readForkedConversationText(runtime, {
+                block: forkedBlock,
+                sessionId: session.id,
+                ownerSessionId: (session.parentSessionId as SessionId | undefined) ?? session.id,
+                localMachineId,
+                token: jotaiStore.get(authTokenAtom),
+              });
+            } catch (error) {
+              console.warn('Forked conversation history unavailable', error);
+              toast.warning(
+                t(
+                  'sessions.forkAsText.earlierUnavailable',
+                  'The history this conversation was forked from could not be read, so it isn’t included.'
+                )
+              );
+            }
+          }
+          // The read can outlive a workspace switch; the draft belongs to this one.
+          if (jotaiStore.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+          const last = history.at(-1);
+          const { file, context } = buildForkedConversationDraft(
+            {
+              workspaceId: workspaceId ?? undefined,
+              history: history as Parameters<typeof buildConversationMarkdown>[0]['history'],
+              title: session.title?.trim() || t('sessions.untitled', 'Untitled session'),
+              source: conversationCopySource,
+              participants: conversationCopyParticipants,
+              incompleteFinalResponse:
+                last?.role === 'assistant' && !last.finished
+                  ? t(
+                      'sessions.copyContextIncomplete',
+                      'The last response was still generating when copied.'
+                    )
+                  : undefined,
+              forkedHistory,
+            },
+            { sessionId: session.id, throughTurnId: throughMessageId }
+          );
+          // Same owner as `chatLandingStateOwnerKey` on the landing.
+          const ownerKey =
+            currentUser?.id ?? (runtime.contentMode === 'e2ee' ? runtime.accountId : null);
+          const attached = jotaiStore.set(attachForkedConversationAtom, {
+            draftKey: buildChatLandingDraftKey(ownerKey, workspaceSlug),
+            localId: uuidv4(),
+            file,
+            context,
+          });
+          if (!attached) {
+            toast.error(
+              t('sessions.fileCountLimit', 'At most {{count}} files are allowed', {
+                count: SESSION_FILE_MAX_COUNT,
+              })
+            );
+            return;
+          }
+          capturePostHogEvent(postHog, 'session/fork_as_text_prepared', {
+            scope: throughMessageId ? 'through_message' : 'full',
+            estimated_tokens: context.estimatedTokens,
+            over_budget: context.overBudget === true,
+            nested: forkedBlock !== undefined,
+          });
+          await router.navigate({
+            to: '/$workspaceName/chat',
+            params: { workspaceName: workspaceSlug },
+            search: getChatLandingSelectionSearch(getForkedConversationSelection(session)),
+          });
+        } catch (error) {
+          console.error('Failed to fork conversation as text', error);
+          toast.error(t('sessions.forkAsText.failed', 'Failed to fork the conversation'));
+        } finally {
+          forkingAsTextRef.current = false;
+        }
+      },
+      [
+        conversationCopyParticipants,
+        conversationCopySource,
+        conversationView,
+        currentUser?.id,
+        jotaiStore,
+        localMachineId,
+        postHog,
+        router,
+        runtime,
+        session,
+        t,
+        workspaceId,
+        workspaceSlug,
+      ]
+    );
     const associatedSchedules = useMemo(
       () =>
         selectSessionAssociatedSchedules({
@@ -7843,6 +7977,7 @@ export const SessionChatInterface = memo(
           return true;
         },
         copyConversationHistory: handleCopyConversationHistory,
+        forkConversationAsText: handleForkAsText,
         getShareImageData: async () => {
           if (!conversationView?.turnCount) return null;
           if (!runtime) throw new Error('Workspace runtime unavailable');
@@ -7865,6 +8000,7 @@ export const SessionChatInterface = memo(
       }),
       [
         handleCopyConversationHistory,
+        handleForkAsText,
         shareSelection.start,
         shareSelection.cancel,
         forkableLastAssistantMessageId,
@@ -8730,6 +8866,11 @@ export const SessionChatInterface = memo(
       : hideMessageArea && onCopyConversationHistoryExternal
         ? onCopyConversationHistoryExternal
         : handleCopyConversationHistory;
+    const headerForkAsText = toolbarActions
+      ? toolbarActions.onForkAsText
+      : hideMessageArea
+        ? onForkAsTextExternal
+        : handleForkAsText;
     const headerRenameAction = toolbarActions
       ? toolbarActions.onRequestRename
       : headerVariant === 'toolbar'
@@ -9242,6 +9383,7 @@ export const SessionChatInterface = memo(
         localProjectMeta={resolvedLocalProjectMeta}
         workspacePath={sessionWorkspacePath}
         machineName={sessionMachine?.name}
+        onForkAsText={headerForkAsText}
         onCopyConversationHistory={headerCopyConversation}
         onCopyUrl={headerCopyUrlAction}
         onCopyDeepLink={headerCopyDeepLinkAction}
@@ -9671,6 +9813,9 @@ export const SessionChatInterface = memo(
                                       }
                                       onCopyContext={(messageId) => {
                                         void handleCopyConversationHistory(messageId);
+                                      }}
+                                      onForkAsText={(messageId) => {
+                                        void handleForkAsText(messageId);
                                       }}
                                       onForkLastAssistant={onForkLastAssistant}
                                       forkDraftUserId={currentUser?.id}

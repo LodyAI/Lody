@@ -254,6 +254,8 @@ export type * from './prompt-suggestions';
 
 export * from './encrypted-attachment';
 
+export * from './forked-conversation';
+
 export * from './device-preview';
 
 export * from './android-emulator';

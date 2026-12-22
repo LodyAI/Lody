@@ -145,7 +145,11 @@ import { currentWorkspaceIdAtom } from '@/atoms';
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { authTokenAtom, runtimeAtom } from '@/atoms/runtime';
-import { machineSupportsSubagentCancellation, machineSupportsSubagentEvents } from '@lody/shared';
+import {
+  isForkedConversationBlock,
+  machineSupportsSubagentCancellation,
+  machineSupportsSubagentEvents,
+} from '@lody/shared';
 import { scrollDebug } from '@/hooks/scroll-debug-log';
 import { readSessionTurnTokenUsage, type SessionTurnTokenUsage } from '@lody/shared/session-data';
 import { formatCompactNumber, formatUsdAmount } from '@/lib/format-compact-number';
@@ -2041,6 +2045,8 @@ export interface SessionChatStreamViewProps {
   assistantActions?: AssistantMessageAction[];
   assistantActionsMessageId?: string | null;
   onCopyContext?: (messageId: string) => void;
+  /** Starts a new Session from the history through this message, carried as text. */
+  onForkAsText?: (messageId: string) => void;
   forkDraftUserId?: string;
   onForkLastAssistant?: (
     turnId: string,
@@ -2084,6 +2090,7 @@ export const SessionChatActionContext = createContext<{
   openFileAttachment?: (file: SessionFilePayload, sessionId: SessionId) => boolean;
   openLocalFile?: (path: string, options?: { pathKind: 'canonical' }) => void;
   copyContext?: (messageId: string) => void;
+  forkAsText?: (messageId: string) => void;
   forkForEdit?: SessionChatStreamViewProps['onForkLastAssistant'];
 }>({});
 const ForkDraftSourceContext = createContext<string | undefined>(undefined);
@@ -3442,6 +3449,7 @@ export const SessionChatStreamView = forwardRef<
       onForkLastAssistant,
       forkDraftUserId,
       onCopyContext,
+      onForkAsText,
       forkWorktreeAvailability = 'hidden',
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
@@ -4694,6 +4702,7 @@ export const SessionChatStreamView = forwardRef<
     const chatActionContextValue = useMemo(
       () => ({
         copyContext: onCopyContext,
+        forkAsText: onForkAsText,
         forkForEdit: onForkLastAssistant,
         openLocalFile: onFilePathClick,
         ...(sendMessage ? { sendMessage } : {}),
@@ -4702,6 +4711,7 @@ export const SessionChatStreamView = forwardRef<
       }),
       [
         onCopyContext,
+        onForkAsText,
         onForkLastAssistant,
         onOpenFileAttachment,
         onOpenHtmlFile,
@@ -5179,6 +5189,49 @@ export const MessageRowView = memo(function MessageRowView({
   // is only ever a system or user message.
   return null;
 });
+
+/** Names the conversation this one continues from, natively or as text. */
+const ForkOriginNotice = ({
+  sourceSessionId,
+  sourceTitle,
+  onNavigateSession,
+}: {
+  sourceSessionId: SessionId;
+  sourceTitle: string;
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
+}) => {
+  const { t } = useTranslation();
+  return (
+    <div
+      {...stylex.props(
+        activityTypography.footnote,
+        viewStyles.noticeRow,
+        viewStyles.mutedForeground75
+      )}
+    >
+      <DashedNoticeRule />
+      {/* min-w-0 on the wrapper + truncate on the button: a long source
+          title ellipsizes inside the column instead of pushing past it and
+          clipping at the pane edge. Truncation must live on the button —
+          on the wrapper the whole button is one atomic inline box, so the
+          ellipsis would replace the entire title. */}
+      <span {...stylex.props(viewStyles.noticeSourceRow)}>
+        <span {...stylex.props(viewStyles.noticeSourcePrefix)}>
+          {t('sessions.systemNotices.forkOrigin.prefix', 'This conversation was forked from')}
+        </span>
+        <button
+          type="button"
+          title={sourceTitle}
+          {...stylex.props(viewStyles.noticeSourceButton)}
+          onClick={() => onNavigateSession?.({ sessionId: sourceSessionId })}
+        >
+          {sourceTitle}
+        </button>
+      </span>
+      <DashedNoticeRule />
+    </div>
+  );
+};
 
 /**
  * Renders system messages (e.g., system notices like resume_from_external_chat_history)
@@ -5727,34 +5780,11 @@ const SystemNoticeView = ({
         | undefined;
       if (!meta) return null;
       return (
-        <div
-          {...stylex.props(
-            activityTypography.footnote,
-            viewStyles.noticeRow,
-            viewStyles.mutedForeground75
-          )}
-        >
-          <DashedNoticeRule />
-          {/* min-w-0 on the wrapper + truncate on the button: a long source
-              title ellipsizes inside the column instead of pushing past it and
-              clipping at the pane edge. Truncation must live on the button —
-              on the wrapper the whole button is one atomic inline box, so the
-              ellipsis would replace the entire title. */}
-          <span {...stylex.props(viewStyles.noticeSourceRow)}>
-            <span {...stylex.props(viewStyles.noticeSourcePrefix)}>
-              {t('sessions.systemNotices.forkOrigin.prefix', 'This conversation was forked from')}
-            </span>
-            <button
-              type="button"
-              title={meta.sourceTitle}
-              {...stylex.props(viewStyles.noticeSourceButton)}
-              onClick={() => onNavigateSession?.({ sessionId: meta.sourceSessionId })}
-            >
-              {meta.sourceTitle}
-            </button>
-          </span>
-          <DashedNoticeRule />
-        </div>
+        <ForkOriginNotice
+          sourceSessionId={meta.sourceSessionId}
+          sourceTitle={meta.sourceTitle}
+          onNavigateSession={onNavigateSession}
+        />
       );
     }
     case 'session_settled': {
@@ -6908,7 +6938,11 @@ const UserMessageRowView = ({
     [isSavingEdit, message, onEdit]
   );
 
-  return (
+  const forkContext = message.items.some(isForkedConversationBlock)
+    ? message.inputConfig?.forkContext
+    : undefined;
+
+  const row = (
     <div
       {...stylex.props(conversationSurface.userRow, isMobile && conversationSurface.mobileUserRow)}
     >
@@ -7244,6 +7278,20 @@ const UserMessageRowView = ({
         />
       ) : null}
     </div>
+  );
+
+  // The first message carries the forked history, so the origin reads above it.
+  return forkContext ? (
+    <>
+      <ForkOriginNotice
+        sourceSessionId={forkContext.sourceSessionId as SessionId}
+        sourceTitle={forkContext.sourceTitle}
+        onNavigateSession={onNavigateSession}
+      />
+      {row}
+    </>
+  ) : (
+    row
   );
 };
 
@@ -8554,7 +8602,7 @@ const AssistantForkButton = ({
 }) => {
   const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
-  const { copyContext } = useContext(SessionChatActionContext);
+  const { copyContext, forkAsText } = useContext(SessionChatActionContext);
   const button = (
     <Button
       type="button"
@@ -8584,6 +8632,7 @@ const AssistantForkButton = ({
       worktreeAvailability={worktreeAvailability}
       nativeForkAvailable={!!onFork && !isForking}
       onEditInFork={onEditInFork}
+      onForkAsText={forkAsText ? () => forkAsText(turnId) : undefined}
       onCopyContext={copyContext ? () => copyContext(turnId) : undefined}
       onSelect={(destination) => onFork?.(turnId, destination)}
     >
@@ -10592,7 +10641,9 @@ export const LocalAttachmentCard = ({
             ? available
               ? t('sessions.localAttachmentDownload', 'Download from original computer')
               : t('sessions.localAttachmentOnly', 'Available only on the original computer')
-            : undefined)
+            : isForkedConversationBlock(attachment)
+              ? t('sessions.forkAsText.historyFile', 'Forked conversation history')
+              : undefined)
       }
       actionIcon={
         remote && (available || opening) ? (

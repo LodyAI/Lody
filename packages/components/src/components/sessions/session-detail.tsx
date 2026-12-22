@@ -3837,6 +3837,20 @@ const SessionDetail = ({
     void activeChatRef.copyConversationHistory();
   }, [runtime?.contentMode, activeDraftTab, activeTabSessionId, captureSessionDetailEvent, t]);
 
+  const handleForkActiveTabAsText = useCallback(() => {
+    const activeChatRef = chatRefsMap.current.get(activeTabSessionId);
+    if (!activeChatRef || !('forkConversationAsText' in activeChatRef)) {
+      toast.error(
+        t(
+          'sessions.copyConversationHistoryUnavailable',
+          'Conversation history is unavailable for this tab'
+        )
+      );
+      return;
+    }
+    void activeChatRef.forkConversationAsText();
+  }, [activeTabSessionId, t]);
+
   const handleShareAsImage = useCallback(async () => {
     requireWorkspaceFeature(
       { mode: runtime?.contentMode === 'e2ee' ? 'protected' : 'plaintext' },
@@ -7131,6 +7145,7 @@ const SessionDetail = ({
         onDeleteSession: handleRequestDeleteCurrentSession,
         onOpenSearch: handleOpenSearch,
         onCopyConversationHistory: exportAllowed ? handleCopyConversationHistory : undefined,
+        onForkAsText: activeDraftTab ? undefined : handleForkActiveTabAsText,
         onCopyUrl: (linkFormat) => handleCopyUrl(undefined, undefined, linkFormat),
         onRequestRename: canRenameCurrentSession ? handleRenameCurrentSession : undefined,
         onForkSession: canForkActiveTab ? handleForkCurrentSession : undefined,
@@ -7170,6 +7185,7 @@ const SessionDetail = ({
     handleOpenSearch,
     exportAllowed,
     handleCopyConversationHistory,
+    handleForkActiveTabAsText,
     handleCopyUrl,
     activeDraftTab,
     canRenameCurrentSession,
