@@ -11,6 +11,11 @@ import {
   sqlitePrebuildFileName
 } from './cli-native-deps.mjs'
 import { withDesktopResourceProtocols } from './desktop-protocols.mjs'
+import {
+  appServerMissingNotice,
+  resolveBuilderReleaseChannel,
+  stageAppServerBinaryForTarget
+} from './app-server-packaging.mjs'
 import { stageRustCliBinaryForTarget } from './rust-cli-packaging.mjs'
 import { validateIcns } from './validate-mac-icon.mjs'
 
@@ -79,5 +84,15 @@ export default async function beforePack(context) {
           `${mib(rustStage.strip.bytesBefore)} MiB -> ${mib(rustStage.strip.bytesAfter)} MiB`
       )
     }
+  }
+  const appServerStage = stageAppServerBinaryForTarget({
+    platform,
+    arch: archName,
+    channel: resolveBuilderReleaseChannel(context.packager.config)
+  })
+  if (appServerStage.staged) {
+    console.log(`[app-server] staged ${appServerStage.binaryName} (${platform}-${archName})`)
+  } else if (appServerStage.missing) {
+    console.warn(appServerMissingNotice({ platform, arch: archName }))
   }
 }

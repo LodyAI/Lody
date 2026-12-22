@@ -32,6 +32,12 @@ pub mod keys {
     pub const LODY_ELECTRON_SESSION_TOKEN: &str = "LODY_ELECTRON_SESSION_TOKEN";
     pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
     pub const LODY_SERVER_URL: &str = "LODY_SERVER_URL";
+    pub const LODY_LORO_STREAMS_BASE_URL: &str = "LODY_LORO_STREAMS_BASE_URL";
+    pub const LODY_DESKTOP_SELFHOST_ORIGIN: &str = "LODY_DESKTOP_SELFHOST_ORIGIN";
+    pub const LODY_CA_BUNDLE: &str = "LODY_CA_BUNDLE";
+    pub const NODE_EXTRA_CA_CERTS: &str = "NODE_EXTRA_CA_CERTS";
+    pub const SSL_CERT_FILE: &str = "SSL_CERT_FILE";
+    pub const LODY_E2E_CA_CERT: &str = "LODY_E2E_CA_CERT";
     pub const LODY_CODE_COLLAB_V3_STREAMS_SAVE: &str = "LODY_CODE_COLLAB_V3_STREAMS_SAVE";
     pub const LODY_CODE_COLLAB_V3_STREAMS_READ: &str = "LODY_CODE_COLLAB_V3_STREAMS_READ";
     pub const LODY_LORO_STREAMS_WS_ENABLED: &str = "LODY_LORO_STREAMS_WS_ENABLED";
@@ -292,6 +298,9 @@ pub struct HostEnv {
     pub auth_url: Option<String>,
     pub auth_site_url: Option<String>,
     pub server_url: Option<String>,
+    pub loro_streams_base_url: Option<String>,
+    pub desktop_selfhost_origin: Option<String>,
+    pub custom_ca_bundle_path: Option<PathBuf>,
     pub loro_streams_ws_enabled: bool,
     pub loro_max_heap_mb: Option<u64>,
     pub https_proxy: Option<String>,
@@ -335,6 +344,9 @@ impl std::fmt::Debug for HostEnv {
             .field("auth_url", &self.auth_url)
             .field("auth_site_url", &self.auth_site_url)
             .field("server_url", &self.server_url)
+            .field("loro_streams_base_url", &self.loro_streams_base_url)
+            .field("desktop_selfhost_origin", &self.desktop_selfhost_origin)
+            .field("custom_ca_bundle_path", &self.custom_ca_bundle_path)
             .field("loro_streams_ws_enabled", &self.loro_streams_ws_enabled)
             .field("loro_max_heap_mb", &self.loro_max_heap_mb)
             .field("https_proxy", &self.https_proxy)
@@ -453,14 +465,22 @@ impl HostEnv {
             .filter(|&n| n >= 1)
             .unwrap_or(DEFAULT_MAX_CONCURRENT_ACP_SESSION_STARTS);
         let electron_run_as_node = trimmed(keys::ELECTRON_RUN_AS_NODE);
-        let (auth_url, auth_site_url, server_url) = match platform {
-            InstallationPlatform::Local => (None, None, None),
-            InstallationPlatform::Cloud => (
-                trimmed(keys::LODY_AUTH_URL),
-                trimmed(keys::LODY_AUTH_SITE_URL),
-                trimmed(keys::LODY_SERVER_URL),
-            ),
-        };
+        let (auth_url, auth_site_url, server_url, loro_streams_base_url, desktop_selfhost_origin) =
+            match platform {
+                InstallationPlatform::Local => (None, None, None, None, None),
+                InstallationPlatform::Cloud => (
+                    trimmed(keys::LODY_AUTH_URL),
+                    trimmed(keys::LODY_AUTH_SITE_URL),
+                    trimmed(keys::LODY_SERVER_URL),
+                    trimmed(keys::LODY_LORO_STREAMS_BASE_URL),
+                    trimmed(keys::LODY_DESKTOP_SELFHOST_ORIGIN),
+                ),
+            };
+        let custom_ca_bundle_path = trimmed(keys::LODY_CA_BUNDLE)
+            .or_else(|| trimmed(keys::NODE_EXTRA_CA_CERTS))
+            .or_else(|| trimmed(keys::SSL_CERT_FILE))
+            .or_else(|| trimmed(keys::LODY_E2E_CA_CERT))
+            .map(PathBuf::from);
         let loro_streams_ws_enabled = trimmed(keys::LODY_LORO_STREAMS_WS_ENABLED)
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
             .unwrap_or(true);
@@ -534,6 +554,9 @@ impl HostEnv {
             auth_url,
             auth_site_url,
             server_url,
+            loro_streams_base_url,
+            desktop_selfhost_origin,
+            custom_ca_bundle_path,
             loro_streams_ws_enabled,
             loro_max_heap_mb,
             https_proxy,

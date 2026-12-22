@@ -93,6 +93,7 @@ import {
 import type { BootstrapSession } from './auth-service'
 import { desktopInstallationProfile, isLocalPlatform, mainPlatformKind } from '../platform'
 import { getDesktopLog } from '../desktop-log'
+import { appServerCutoverChildEnv } from '../app-server-cutover-switch'
 import { nativeEngineDaemonEnv } from '../native-engine-switch'
 import { desktopIrohConfig } from './e2ee-iroh-config'
 import { createCliProbeTrace } from '../desktop-log-core'
@@ -1228,7 +1229,6 @@ function buildCliRuntimeEnvOverrides(dataDir: string = LODY_DATA_DIR): NodeJS.Pr
   assignEnvIfPresent(env, 'LODY_LORO_STREAMS_BASE_URL', import.meta.env.VITE_LORO_STREAMS_BASE_URL)
   assignEnvIfPresent(env, 'LODY_POSTHOG_KEY', import.meta.env.VITE_PUBLIC_POSTHOG_KEY)
   assignEnvIfPresent(env, 'POSTHOG_HOST', import.meta.env.VITE_PUBLIC_POSTHOG_HOST)
-  env.LODY_STREAMS_PILOT = import.meta.env.VITE_LODY_STREAMS_PILOT === '1' ? '1' : '0'
   env.LODY_LORO_STREAMS_WS_ENABLED = import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
   // The embedded CLI serves encrypted RPC over iroh only with the same relays and
   // a native module that exists on this host; otherwise it keeps Streams RPC.
@@ -1365,6 +1365,12 @@ export class CliService {
   private lastLoggedGuardFallbackReason: string | null = null
   private latestProbedRuntime: CliRuntimeState | null = null
   private bindingConflictWorkspaces?: Map<string, IncompatibleE2eeWorkspace>
+  private externalCliStateProvider:
+    | ((options: {
+        readonly localAgentEnabled: boolean
+        readonly preventSleepEnabled: boolean
+      }) => ElectronCliState | null)
+    | null = null
   private readonly cliProbeTrace = createCliProbeTrace({
     getLog: getDesktopLog,
     getChildPid: () => this.supervisor?.getActiveChild()?.pid
@@ -1623,8 +1629,29 @@ export class CliService {
     }
   }
 
+  setExternalCliStateProvider(
+    provider:
+      | ((options: {
+          readonly localAgentEnabled: boolean
+          readonly preventSleepEnabled: boolean
+        }) => ElectronCliState | null)
+      | null
+  ): void {
+    this.externalCliStateProvider = provider
+    this.publishCliState()
+  }
+
+  syncExternalCliState(): void {
+    this.publishCliState()
+  }
+
   getCliState(): ElectronCliState {
-    return this.cliState
+    return (
+      this.externalCliStateProvider?.({
+        localAgentEnabled: this.cliAutoStartEnabled,
+        preventSleepEnabled: this.preventSleepEnabled
+      }) ?? this.cliState
+    )
   }
 
   getActiveLaunchTarget(): BundledCliLaunchTarget | null {
@@ -1655,7 +1682,7 @@ export class CliService {
       }
     }
 
-    this.deliverCliState(sender, this.cliState)
+    this.deliverCliState(sender, this.getCliState())
   }
 
   private detachCliStateSender(sender: WebContents): void {
@@ -2454,6 +2481,7 @@ export class CliService {
       ...process.env,
       ...(shellEnv ?? {}),
       ...nativeEngineDaemonEnv(),
+      ...appServerCutoverChildEnv(),
       ...(options?.envOverrides ?? {}),
       ...(target.kind === 'node' ? { ELECTRON_RUN_AS_NODE: '1' } : {})
     }
@@ -2657,6 +2685,13 @@ export class CliService {
   }
 
   private buildCliState(): ElectronCliState {
+    const external = this.externalCliStateProvider?.({
+      localAgentEnabled: this.cliAutoStartEnabled,
+      preventSleepEnabled: this.preventSleepEnabled
+    })
+    if (external) {
+      return external
+    }
     if (!this.supervisor) {
       const runtime = this.attachBindingConflicts(this.latestProbedRuntime ?? undefined)
       return {

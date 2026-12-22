@@ -91,6 +91,14 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   Stripping is best-effort: a missing or failing `strip`, or a `.debug_*` section found in
   afterPack, warns (`::warning::` in CI) and never blocks a release; the `--version` smoke
   test stays fatal.
+- Nightly and Canary macOS and Linux packages carry the Rust `lody-app-server` for the
+  Lody Rust Engine switch. `scripts/app-server-packaging.mjs` builds it with
+  `--features connected`, strips and stages it beside `lody`; macOS signs it like `lody`.
+  Every other package, including Windows, must contain none, and afterPack fails when one
+  does. A Nightly whose build failed ships without it (CI warning, switch hidden) unless
+  `LODY_REQUIRE_APP_SERVER` is set. Main never writes resolved cutover flags into its own
+  `process.env`, which `app.relaunch()` inherits; only the embedded CLI's launch env
+  carries them. The hidden "native engine" row is a different, TypeScript-side switch.
 - `@lydell/node-pty` and `better-sqlite3 >= 13.0.2` use N-API prebuilds. Stage the
   target platform/arch; never run `install-app-deps` or rebuild these by Electron ABI.
 - Every embedded-CLI descendant launched through `process.execPath` must inherit

@@ -343,9 +343,10 @@ fn resolve_live_workspace(meta: &DaemonRunMetadata, requested: Option<&str>) -> 
 }
 
 fn local_host_caller(st: &ServerState) -> VerifiedPrincipal {
+    let local_uid = st.current_local_user_id();
     VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: (!st.local_user_id.trim().is_empty()).then(|| UserId(st.local_user_id.clone())),
+        account_id: (!local_uid.trim().is_empty()).then_some(UserId(local_uid)),
     }
 }
 

@@ -561,6 +561,7 @@ async fn desktop_host_single_master_epoch_preemption_and_reverse_kek_passkey_aut
             .auth_token(HostAuthTokenParams {
                 server_id: "lody-cloud".to_string(),
                 force_refresh: false,
+                ..Default::default()
             })
             .await
             .expect("auth_token");
@@ -678,6 +679,7 @@ async fn desktop_host_single_master_epoch_preemption_and_reverse_kek_passkey_aut
                 serde_json::to_value(DaemonStartParams {
                     workspace_id: Some(WorkspaceId("ws-corp".to_string())),
                     read_only_offline: false,
+                    ..Default::default()
                 })
                 .expect("serialize"),
             ),
@@ -1534,6 +1536,7 @@ async fn reverse_rpc_timeout_and_host_secret_stdin_uds_subprocess() {
         .auth_token(HostAuthTokenParams {
             server_id: "lody-cloud".to_string(),
             force_refresh: true,
+            ..Default::default()
         })
         .await
         .expect_err("expected reverse RPC timeout");
@@ -1615,7 +1618,10 @@ async fn reverse_rpc_timeout_and_host_secret_stdin_uds_subprocess() {
     }
     let meta_json = fs::read_to_string(&meta_path).expect("read app-server.json");
     assert!(!meta_json.contains("stdin-secret-42"));
-    assert!(!dir.path().join("run").join("daemon.json").exists());
+    let daemon_meta_path = dir.path().join("run").join("daemon.json");
+    assert!(daemon_meta_path.exists());
+    let daemon_meta_json = fs::read_to_string(&daemon_meta_path).expect("read daemon.json");
+    assert!(!daemon_meta_json.contains("stdin-secret-42"));
 
     child.kill().expect("kill child");
     child.wait().expect("wait child");
@@ -2655,6 +2661,7 @@ async fn lody_client_runtime_integrates_into_app_server_ports_smoke() {
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: true,
+                ..Default::default()
             })
             .expect("serialize"),
         ),
@@ -3081,6 +3088,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: true,
+                ..Default::default()
             })
             .expect("ser"),
         ),
@@ -3877,6 +3885,7 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: false,
+                ..Default::default()
             })
             .expect("ser"),
         ),
@@ -4712,6 +4721,7 @@ async fn wave_h2a_production_connect_in_process_e2e_and_fail_fast() {
             serde_json::to_value(DaemonStartParams {
                 workspace_id: None,
                 read_only_offline: true,
+                ..Default::default()
             })
             .expect("ser"),
         ),
