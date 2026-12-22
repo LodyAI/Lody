@@ -1,9 +1,5 @@
 import net from 'node:net'
 import { randomUUID } from 'node:crypto'
-import {
-  isNativePreviewCommentDocId,
-  isNativeSessionDocId
-} from '@lody/shared/native-workspace-meta-ipc'
 import { nodeProcessLive } from '@lody/shared/node/process'
 import {
   APP_PROTOCOL_VERSION,
@@ -254,8 +250,20 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const SESSION_DOC_PREFIX = 'session-'
+const LEGACY_SESSION_COMMENT_PREFIX = 'session-comment-'
+const PREVIEW_COMMENT_DOC_PREFIX = 'preview-comment-'
+
+// Keep this UtilityProcess entry free of `@lody/shared/native-workspace-meta-ipc`
+// so Rollup does not split shared chunks into Main's pre-ownership entry bundle.
 function isSessionScopedDocId(docId: string): boolean {
-  return isNativeSessionDocId(docId) || isNativePreviewCommentDocId(docId)
+  return (
+    (docId.startsWith(SESSION_DOC_PREFIX) &&
+      docId.length > SESSION_DOC_PREFIX.length &&
+      !docId.startsWith(LEGACY_SESSION_COMMENT_PREFIX)) ||
+    (docId.startsWith(PREVIEW_COMMENT_DOC_PREFIX) &&
+      docId.length > PREVIEW_COMMENT_DOC_PREFIX.length)
+  )
 }
 
 export function isWorkspaceAuthorizedForScope(
