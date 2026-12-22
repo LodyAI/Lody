@@ -61,7 +61,7 @@ use crate::session_sync_roost::fetch_roost_turns_batch;
 pub(crate) const ROOST_UPLOAD_ACK_TIMEOUT_MS: u64 = 15_000;
 
 const CLIENT_ONCE_RECEIPTS_TABLE: &str = "lody_client_once_receipts";
-const CLIENT_ONCE_TURNS_TABLE: &str = "lody_client_once_turns";
+pub(crate) const CLIENT_ONCE_TURNS_TABLE: &str = "lody_client_once_turns";
 const SEALED_RECEIPT_MARKER: &[u8] = b"sealed:v1";
 
 /// Canonical deterministic Roost `CreateOnce` / `SealOnce` idempotency key matching
@@ -989,7 +989,6 @@ pub(crate) struct RoostSendTurnContext<'a> {
     pub ns: &'a Namespace,
     pub sid: &'a SessionId,
     pub doc: &'a DocHandle,
-    pub mode: ReadMode,
     pub catalog_coord: &'a Arc<WorkspaceCatalogCoordinator>,
     pub session_coord: &'a Arc<WorkspaceSessionCoordinator>,
     pub meta_fields: &'a BTreeMap<String, Value>,
@@ -1210,6 +1209,10 @@ pub(crate) async fn send_roost_direct_turn(
     )
     .await?;
 
+    // Immediately fence the sealed turn as uncertain before any secondary write so a post-seal
+    // failure can never leak `NotSent` on retry (`INV-4`, `REQ-WRITE-08`).
+    ctx.session_coord
+        .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
     let remote_configured = ctx.session_coord.is_remote_configured();
     let encrypted = matches!(
         ctx.runtime.e2ee_engine().workspace_security_mode(ctx.ws),
@@ -1228,12 +1231,34 @@ pub(crate) async fn send_roost_direct_turn(
         remote_configured,
     )
     .await?;
-    // Persist `humanInputReceipts` ONLY after the Roost primary is atomically sealed so an
-    // interrupted pre-seal write can never leave an orphan receipt that blocks retry (`P1-1`).
-    let receipt_doc =
-        persist_roost_control_receipt(ctx.doc, ctx.mode, &ctx.turn_id, ctx.user_id, None).await?;
-    ctx.session_coord
-        .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
+    // Persist `humanInputReceipts` strictly against local SQLite after seal (zero extra post-seal
+    // network pull); finalize tracker and return `Unknown` cleanly on CAS error.
+    let receipt_doc = match persist_roost_control_receipt(
+        ctx.doc,
+        ReadMode::LocalOnly,
+        &ctx.turn_id,
+        ctx.user_id,
+        None,
+    )
+    .await
+    {
+        Ok(doc_val) => doc_val,
+        Err(err) => {
+            let outcome = RoostUploadOutcome::OfflineOrTimeout {
+                reason: Some(err.message.clone()),
+            };
+            drop(upload_tracker.finish(ctx.runtime, ctx.ws, &outcome).await);
+            drop(
+                ctx.session_coord
+                    .refresh_session(ctx.sid, false, true)
+                    .await,
+            );
+            return Ok(SendTurnResult::Unknown {
+                id: ctx.turn_id,
+                reason: Some(err.message),
+            });
+        }
+    };
     ctx.session_coord
         .set_doc_value_and_flush(ctx.sid, receipt_doc);
 
@@ -1250,144 +1275,113 @@ pub(crate) async fn send_roost_direct_turn(
     .await;
     upload_tracker.finish(ctx.runtime, ctx.ws, &upload).await?;
 
-    match upload {
-        RoostUploadOutcome::Terminal { reason }
-        | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
-            Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id,
-                reason: Some(reason),
-            })
-        }
-        RoostUploadOutcome::OfflineOrTimeout { reason } => {
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
-            Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id,
-                reason,
-            })
-        }
-        RoostUploadOutcome::Confirmed => {
-            // Defense-in-depth TOCTOU replay guard: if `CreateOnce` replayed an existing primary,
-            // pull `:meta`, re-inspect `{ws}:sh:{sid}`, check terminal/settled/assistant-reply,
-            // and use the post-sync authoritative `fresh_primary_id` for monotonic `:meta` CAS.
-            let target_primary_turn_id = if write_res.replayed {
-                match Box::pin(super::send_replay::evaluate_post_sync_roost_direct_replay(
-                    ctx.runtime,
-                    ctx.ns,
-                    ctx.ws,
-                    ctx.sid,
-                    ctx.session_coord,
-                    &ctx.turn_id,
-                    encrypted,
-                    remote_configured,
-                    Some(owner_hex.as_str()),
-                ))
-                .await?
-                {
-                    Ok(fresh_primary_id) => Some(fresh_primary_id),
-                    Err(early) => return Ok(early),
-                }
-            } else {
-                write_res.turn_id_hex.clone()
-            };
-
-            Box::pin(publish_roost_latest_user_msg_cas(
-                ctx.runtime,
-                ctx.ws,
-                ctx.ns,
-                ctx.sid,
-                &ctx.turn_id,
-                target_primary_turn_id.as_deref(),
-                ctx.now_ms,
-                remote_configured,
-                encrypted,
-                Some(owner_hex.as_str()),
-            ))
-            .await?;
-            let meta_upload = confirm_room_upload_bounded(
-                ctx.runtime,
-                ctx.ns,
-                ctx.ws,
-                ctx.sid,
-                &[RoomKey::meta()],
-                remote_configured,
-                ROOST_UPLOAD_ACK_TIMEOUT_MS,
-            )
-            .await;
-            match meta_upload {
-                RoostUploadOutcome::Confirmed => {}
-                RoostUploadOutcome::Terminal { reason }
-                | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-                    drop(ctx.catalog_coord.flush_after_mutation().await);
-                    drop(
-                        ctx.session_coord
-                            .refresh_session(ctx.sid, false, true)
-                            .await,
-                    );
-                    return Ok(SendTurnResult::Unknown {
-                        id: ctx.turn_id,
-                        reason: Some(reason),
-                    });
-                }
-                RoostUploadOutcome::OfflineOrTimeout { reason } => {
-                    drop(ctx.catalog_coord.flush_after_mutation().await);
-                    drop(
-                        ctx.session_coord
-                            .refresh_session(ctx.sid, false, true)
-                            .await,
-                    );
-                    return Ok(SendTurnResult::Unknown {
-                        id: ctx.turn_id,
-                        reason,
-                    });
-                }
-            }
+    if let Some(reason) = upload.failure_reason(None) {
+        drop(
             ctx.session_coord
-                .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-            let mut rpc_accepted = None;
-            if !ctx.target_machine_id.is_empty()
-                && let Ok(reply) = best_effort_feature_rpc(
-                    ctx.runtime,
-                    ctx.ws,
-                    ctx.target_machine_id,
-                    "session/dispatch-turn",
-                    json!({
-                        "sessionId": ctx.sid.0,
-                        "userTurnId": ctx.turn_id,
-                        "userId": ctx.user_id,
-                        "timestamp": ctx.iso,
-                        "inputConfig": normalized_cfg,
-                    }),
-                )
-                .await
-            {
-                let accepted = reply.get("accepted").and_then(Value::as_bool) == Some(true);
-                if accepted {
-                    ctx.session_coord
-                        .mark_rpc_delivered(ctx.sid, ctx.turn_id.clone());
-                }
-                rpc_accepted = Some(accepted);
-            }
-            ctx.catalog_coord.flush_after_mutation().await?;
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
-            Ok(SendTurnResult::Accepted {
-                id: ctx.turn_id,
-                rpc_accepted,
-            })
-        }
+                .refresh_session(ctx.sid, false, true)
+                .await,
+        );
+        return Ok(SendTurnResult::Unknown {
+            id: ctx.turn_id,
+            reason,
+        });
     }
+
+    // Defense-in-depth TOCTOU replay guard: if `CreateOnce` replayed an existing primary, pull
+    // `:meta`, re-inspect `{ws}:sh:{sid}`, check terminal/settled/assistant-reply, and use the
+    // post-sync authoritative `fresh_primary_id` for monotonic `:meta` CAS.
+    let target_primary_turn_id = if write_res.replayed {
+        match Box::pin(super::send_replay::evaluate_post_sync_roost_direct_replay(
+            ctx.runtime,
+            ctx.ns,
+            ctx.ws,
+            ctx.sid,
+            ctx.session_coord,
+            &ctx.turn_id,
+            encrypted,
+            remote_configured,
+            Some(owner_hex.as_str()),
+        ))
+        .await?
+        {
+            Ok(fresh_primary_id) => Some(fresh_primary_id),
+            Err(early) => return Ok(early),
+        }
+    } else {
+        write_res.turn_id_hex.clone()
+    };
+
+    Box::pin(publish_roost_latest_user_msg_cas(
+        ctx.runtime,
+        ctx.ws,
+        ctx.ns,
+        ctx.sid,
+        &ctx.turn_id,
+        target_primary_turn_id.as_deref(),
+        ctx.now_ms,
+        remote_configured,
+        encrypted,
+        Some(owner_hex.as_str()),
+    ))
+    .await?;
+    let meta_upload = confirm_room_upload_bounded(
+        ctx.runtime,
+        ctx.ns,
+        ctx.ws,
+        ctx.sid,
+        &[RoomKey::meta()],
+        remote_configured,
+        ROOST_UPLOAD_ACK_TIMEOUT_MS,
+    )
+    .await;
+    if let Some(reason) = meta_upload.failure_reason(None) {
+        drop(ctx.catalog_coord.flush_after_mutation().await);
+        drop(
+            ctx.session_coord
+                .refresh_session(ctx.sid, false, true)
+                .await,
+        );
+        return Ok(SendTurnResult::Unknown {
+            id: ctx.turn_id,
+            reason,
+        });
+    }
+    ctx.session_coord
+        .clear_uncertain_input(ctx.sid, &ctx.turn_id);
+    let mut rpc_accepted = None;
+    if !ctx.target_machine_id.is_empty()
+        && let Ok(reply) = best_effort_feature_rpc(
+            ctx.runtime,
+            ctx.ws,
+            ctx.target_machine_id,
+            "session/dispatch-turn",
+            json!({
+                "sessionId": ctx.sid.0,
+                "userTurnId": ctx.turn_id,
+                "userId": ctx.user_id,
+                "timestamp": ctx.iso,
+                "inputConfig": normalized_cfg,
+            }),
+        )
+        .await
+    {
+        let accepted = reply.get("accepted").and_then(Value::as_bool) == Some(true);
+        if accepted {
+            ctx.session_coord
+                .mark_rpc_delivered(ctx.sid, ctx.turn_id.clone());
+        }
+        rpc_accepted = Some(accepted);
+    }
+    ctx.catalog_coord.flush_after_mutation().await?;
+    drop(
+        ctx.session_coord
+            .refresh_session(ctx.sid, false, true)
+            .await,
+    );
+    Ok(SendTurnResult::Accepted {
+        id: ctx.turn_id,
+        rpc_accepted,
+    })
 }
 
 /// Replays an existing pending/seen Roost primary user turn WITHOUT re-sealing via owner-scoped
@@ -1440,31 +1434,16 @@ pub(crate) async fn replay_existing_roost_direct_turn(
     )
     .await;
     upload_tracker.finish(ctx.runtime, ctx.ws, &upload).await?;
-    match upload {
-        RoostUploadOutcome::Confirmed => {}
-        RoostUploadOutcome::Terminal { reason }
-        | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
-            return Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id,
-                reason: Some(reason),
-            });
-        }
-        RoostUploadOutcome::OfflineOrTimeout { reason } => {
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
-            return Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id,
-                reason,
-            });
-        }
+    if let Some(reason) = upload.failure_reason(None) {
+        drop(
+            ctx.session_coord
+                .refresh_session(ctx.sid, false, true)
+                .await,
+        );
+        return Ok(SendTurnResult::Unknown {
+            id: ctx.turn_id,
+            reason,
+        });
     }
 
     let local_owner_hex = ctx
@@ -1527,33 +1506,17 @@ pub(crate) async fn replay_existing_roost_direct_turn(
         ROOST_UPLOAD_ACK_TIMEOUT_MS,
     )
     .await;
-    match meta_upload {
-        RoostUploadOutcome::Confirmed => {}
-        RoostUploadOutcome::Terminal { reason }
-        | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-            drop(ctx.catalog_coord.flush_after_mutation().await);
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
-            return Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id,
-                reason: Some(reason),
-            });
-        }
-        RoostUploadOutcome::OfflineOrTimeout { reason } => {
-            drop(ctx.catalog_coord.flush_after_mutation().await);
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
-            return Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id,
-                reason,
-            });
-        }
+    if let Some(reason) = meta_upload.failure_reason(None) {
+        drop(ctx.catalog_coord.flush_after_mutation().await);
+        drop(
+            ctx.session_coord
+                .refresh_session(ctx.sid, false, true)
+                .await,
+        );
+        return Ok(SendTurnResult::Unknown {
+            id: ctx.turn_id,
+            reason,
+        });
     }
     ctx.session_coord.clear_steer_receipt(ctx.sid, &ctx.turn_id);
     ctx.session_coord
@@ -1824,7 +1787,6 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
     sid: &SessionId,
     doc: &DocHandle,
     session_coord: &WorkspaceSessionCoordinator,
-    mode: ReadMode,
     remote_configured: bool,
     machine_id: &str,
     turn_id: &str,
@@ -1869,6 +1831,7 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
         atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope)
             .await?;
 
+    session_coord.mark_uncertain_input(sid, turn_id.to_string());
     let upload_tracker = RoostPendingUploadTracker::begin(
         runtime,
         ns,
@@ -1882,7 +1845,15 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
         remote_configured,
     )
     .await?;
-    drop(persist_roost_control_receipt(doc, mode, turn_id, user_id, None).await?);
+    if let Err(err) =
+        persist_roost_control_receipt(doc, ReadMode::LocalOnly, turn_id, user_id, None).await
+    {
+        let outcome = RoostUploadOutcome::OfflineOrTimeout {
+            reason: Some(err.message),
+        };
+        drop(upload_tracker.finish(runtime, ws, &outcome).await);
+        return Ok(RoostInitialTurnWriteOutcome::Unconfirmed);
+    }
 
     let target_rooms = session_roost_and_doc_rooms(ws, sid);
     let upload = confirm_room_upload_bounded(

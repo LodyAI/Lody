@@ -302,17 +302,7 @@ async fn preflight_send_turn(
         use_minted_id: false,
     })?;
     if let Some(reason) = quota_reason
-        && !Box::pin(is_turn_already_sealed_locally(
-            runtime,
-            ns,
-            ws,
-            sid,
-            Some(session_coord),
-            is_roost,
-            encrypted,
-            caller_id,
-        ))
-        .await
+        && !is_turn_already_sealed_locally(runtime, ws, sid, Some(session_coord), caller_id).await
     {
         let reason_str = serde_json::to_value(reason)
             .ok()
@@ -558,7 +548,6 @@ pub(super) async fn handle_send_turn(
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
     let doc = session_doc(&ns, &sid);
-    let mode = read_mode(runtime);
     let encrypted = is_encrypted_workspace(runtime, &ws);
     let caller_id = parsed.id.clone();
     let (_meta_tx, meta_fields) = match load_session_meta_for_write(runtime, &ws, &sid).await {
@@ -570,18 +559,15 @@ pub(super) async fn handle_send_turn(
             ) =>
         {
             let reason = guide_readiness_reason(parsed.guide, err);
-            let res = Box::pin(send_turn_preflight_failure_result(
+            let res = send_turn_preflight_failure_result(
                 runtime,
-                &ns,
                 &ws,
                 &sid,
                 &session_coord,
-                false,
-                encrypted,
                 caller_id.as_deref(),
                 caller_id.clone(),
                 reason,
-            ))
+            )
             .await;
             return encode_result("sendTurn", res);
         }
@@ -636,18 +622,15 @@ pub(super) async fn handle_send_turn(
             } else {
                 caller_id.clone()
             };
-            let res = Box::pin(send_turn_preflight_failure_result(
+            let res = send_turn_preflight_failure_result(
                 runtime,
-                &ns,
                 &ws,
                 &sid,
                 &session_coord,
-                is_roost,
-                encrypted,
                 caller_id.as_deref(),
                 not_sent_id,
                 reason,
-            ))
+            )
             .await;
             return encode_result("sendTurn", res);
         }
@@ -684,7 +667,6 @@ pub(super) async fn handle_send_turn(
                 ns: &ns,
                 sid: &sid,
                 doc: &doc,
-                mode,
                 catalog_coord: &catalog_coord,
                 session_coord: &session_coord,
                 meta_fields: &meta_fields,
@@ -714,7 +696,6 @@ pub(super) async fn handle_send_turn(
                     ns: &ns,
                     sid: &sid,
                     doc: &doc,
-                    mode,
                     catalog_coord: &catalog_coord,
                     session_coord: &session_coord,
                     meta_fields: &meta_fields,
@@ -741,7 +722,6 @@ pub(super) async fn handle_send_turn(
                 ns: &ns,
                 sid: &sid,
                 doc: &doc,
-                mode,
                 catalog_coord: &catalog_coord,
                 session_coord: &session_coord,
                 meta_fields: &meta_fields,
@@ -780,7 +760,6 @@ pub(super) async fn handle_send_turn(
             ns: &ns,
             sid: &sid,
             doc: &doc,
-            mode,
             catalog_coord: &catalog_coord,
             session_coord: &session_coord,
             meta_fields: &meta_fields,
@@ -861,29 +840,15 @@ pub(super) async fn handle_send_turn(
         ROOST_UPLOAD_ACK_TIMEOUT_MS,
     )
     .await;
-    match doc_upload {
-        RoostUploadOutcome::Confirmed => {}
-        RoostUploadOutcome::Terminal { reason }
-        | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-            drop(session_coord.refresh_session(&sid, false, true).await);
-            return encode_result(
-                "sendTurn",
-                SendTurnResult::Unknown {
-                    id: turn_id,
-                    reason: Some(reason),
-                },
-            );
-        }
-        RoostUploadOutcome::OfflineOrTimeout { reason } => {
-            drop(session_coord.refresh_session(&sid, false, true).await);
-            return encode_result(
-                "sendTurn",
-                SendTurnResult::Unknown {
-                    id: turn_id,
-                    reason,
-                },
-            );
-        }
+    if let Some(reason) = doc_upload.failure_reason(None) {
+        drop(session_coord.refresh_session(&sid, false, true).await);
+        return encode_result(
+            "sendTurn",
+            SendTurnResult::Unknown {
+                id: turn_id,
+                reason,
+            },
+        );
     }
 
     if is_roost {
@@ -898,31 +863,16 @@ pub(super) async fn handle_send_turn(
             ROOST_UPLOAD_ACK_TIMEOUT_MS,
         )
         .await;
-        match meta_upload {
-            RoostUploadOutcome::Confirmed => {}
-            RoostUploadOutcome::Terminal { reason }
-            | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-                drop(catalog_coord.flush_after_mutation().await);
-                drop(session_coord.refresh_session(&sid, false, true).await);
-                return encode_result(
-                    "sendTurn",
-                    SendTurnResult::Unknown {
-                        id: turn_id,
-                        reason: Some(reason),
-                    },
-                );
-            }
-            RoostUploadOutcome::OfflineOrTimeout { reason } => {
-                drop(catalog_coord.flush_after_mutation().await);
-                drop(session_coord.refresh_session(&sid, false, true).await);
-                return encode_result(
-                    "sendTurn",
-                    SendTurnResult::Unknown {
-                        id: turn_id,
-                        reason,
-                    },
-                );
-            }
+        if let Some(reason) = meta_upload.failure_reason(None) {
+            drop(catalog_coord.flush_after_mutation().await);
+            drop(session_coord.refresh_session(&sid, false, true).await);
+            return encode_result(
+                "sendTurn",
+                SendTurnResult::Unknown {
+                    id: turn_id,
+                    reason,
+                },
+            );
         }
         session_coord.clear_uncertain_input(&sid, &turn_id);
         catalog_coord.flush_after_mutation().await?;
@@ -1103,31 +1053,16 @@ pub(super) async fn handle_send_turn(
         ROOST_UPLOAD_ACK_TIMEOUT_MS,
     )
     .await;
-    match meta_upload {
-        RoostUploadOutcome::Confirmed => {}
-        RoostUploadOutcome::Terminal { reason }
-        | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-            drop(catalog_coord.flush_after_mutation().await);
-            drop(session_coord.refresh_session(&sid, false, true).await);
-            return encode_result(
-                "sendTurn",
-                SendTurnResult::Unknown {
-                    id: turn_id,
-                    reason: Some(reason),
-                },
-            );
-        }
-        RoostUploadOutcome::OfflineOrTimeout { reason } => {
-            drop(catalog_coord.flush_after_mutation().await);
-            drop(session_coord.refresh_session(&sid, false, true).await);
-            return encode_result(
-                "sendTurn",
-                SendTurnResult::Unknown {
-                    id: turn_id,
-                    reason,
-                },
-            );
-        }
+    if let Some(reason) = meta_upload.failure_reason(None) {
+        drop(catalog_coord.flush_after_mutation().await);
+        drop(session_coord.refresh_session(&sid, false, true).await);
+        return encode_result(
+            "sendTurn",
+            SendTurnResult::Unknown {
+                id: turn_id,
+                reason,
+            },
+        );
     }
     session_coord.clear_uncertain_input(&sid, &turn_id);
 
@@ -2095,7 +2030,7 @@ async fn handle_create_session_inner(
 
     init_new_session_doc_cas(
         &doc,
-        read_mode(runtime),
+        ReadMode::LocalOnly,
         &sid,
         tab_owner
             .as_ref()
@@ -2133,7 +2068,6 @@ async fn handle_create_session_inner(
             &sid,
             &doc,
             &session_coord,
-            read_mode(runtime),
             remote_configured,
             &machine_id,
             tid,
@@ -2268,6 +2202,13 @@ async fn handle_create_session_inner(
     );
     if let Some(tid) = initial_rpc_delivered_tid {
         session_coord.mark_rpc_delivered(&sid, tid);
+    }
+    if let Some(ref tid) = initial_turn_id {
+        if meta_upload == RoostUploadOutcome::Confirmed {
+            session_coord.clear_uncertain_input(&sid, tid);
+        } else {
+            session_coord.mark_uncertain_input(&sid, tid.clone());
+        }
     }
 
     let result = if meta_upload == RoostUploadOutcome::Confirmed {

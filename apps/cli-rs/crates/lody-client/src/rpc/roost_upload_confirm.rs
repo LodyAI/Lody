@@ -208,6 +208,23 @@ pub(crate) enum RoostUploadOutcome {
     Terminal { reason: String },
 }
 
+impl RoostUploadOutcome {
+    /// Returns `None` when upload is `Confirmed`, or `Some(reason)` for any unconfirmed outcome.
+    pub(crate) fn failure_reason(&self, offline_fallback: Option<&str>) -> Option<Option<String>> {
+        match self {
+            Self::Confirmed => None,
+            Self::Terminal { reason } | Self::WriteBlocked { reason, .. } => {
+                Some(Some(reason.clone()))
+            }
+            Self::OfflineOrTimeout { reason } => Some(
+                reason
+                    .clone()
+                    .or_else(|| offline_fallback.map(ToOwned::to_owned)),
+            ),
+        }
+    }
+}
+
 enum VerifyUploadStep {
     Done(RoostUploadOutcome),
     RetryAfterE2eeRefresh,

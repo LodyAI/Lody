@@ -834,10 +834,11 @@ async fn client_guide_steer_c2_fallback_state_patch_admitted_by_real_rust_daemon
         admitted_b[0].status
     );
 
-    // --- Case 2b: Provably pre-send `machine_unavailable` (Branch c2) on a fresh session ->
-    // client writes same-owner `lody-message-state` v1 `state:` patch (`pending_apply -> pending`,
-    // `read: false`) + `:meta.latestUserMsgId` (ZERO client `steerTurnStatuses` write), and real
-    // `LoroEngineHub` (`admission.rs:130`) IMMEDIATELY admits it! ---
+    // --- Case 2b: Roost `guide=true` with offline/unreachable `session/steer` (aligned 1:1 with
+    // TS `session-send-delivery.ts:737-742` and iOS JS `lody-ios/session.ts:4839-4863`): client
+    // MUST NOT auto-promote Roost `pending_apply` via client `state:` patches or mutate
+    // `:meta.latestUserMsgId` / `:meta.steerTurnStatuses`; it returns `Unknown` and real
+    // `admission.rs` leaves `pending_apply` unexecuted until daemon/reconcile handles it. ---
     let sid_c2 = SessionId("55555555-5555-4555-8555-555555555503".to_string());
     let created_c2 = client_rt
         .runtime_call(
@@ -908,46 +909,38 @@ async fn client_guide_steer_c2_fallback_state_patch_admitted_by_real_rust_daemon
                 "sessionId": sid_c2.0,
                 "id": "t-guide-c2-real",
                 "machineId": mid.0,
-                "text": "follow up via c2 promotion",
+                "text": "offline roost guide stays pending_apply",
                 "guide": true,
             }),
         )
         .await
         .expect("sendTurn guide c2");
-    assert_eq!(guide_c2["state"], json!("accepted"));
+    assert_eq!(guide_c2["state"], json!("unknown"));
     assert_eq!(guide_c2["id"], json!("t-guide-c2-real"));
+    assert_eq!(guide_c2["reason"], json!("steer_outcome_unknown"));
 
     let methods = rpc.recorded_methods.lock().expect("lock").clone();
     assert_eq!(
         methods,
-        vec![
-            "session/steer".to_string(),
-            "session/dispatch-turn".to_string()
-        ],
-        "Branch c2 must attempt session/steer then promote and call dispatch-turn"
+        vec!["session/steer".to_string()],
+        "Roost offline guide must NOT auto-promote or call client dispatch-turn"
     );
 
-    // Proof that our client's `lody-message-state` v1 same-owner `state:` patch and clean
-    // `inputConfig` (no `_lodyDeliveryKind: "steer"`) are 100% accepted by real `admission.rs:130`!
     let admitted = hub
         .read_pending_loro_session_turns(&ws, &sid_c2.0)
-        .expect("real daemon admission after c2 promote");
-    assert_eq!(admitted.len(), 1);
-    assert_eq!(admitted[0].turn_id, "t-guide-c2-real");
-    assert_eq!(admitted[0].prompt, "follow up via c2 promotion");
-    assert_eq!(admitted[0].status, "pending");
-    assert_eq!(
-        hub.rpc_turn_state(&ws, &sid_c2.0, "t-guide-c2-real")
-            .expect("rpc turn state"),
-        RpcTurnState::InHistory
+        .expect("real daemon admission after offline roost guide");
+    assert!(
+        admitted.is_empty(),
+        "real daemon admission must leave unpromoted Roost pending_apply unexecuted"
     );
     let meta_fields = hub
         .read_session_meta_fields_map(&ws, &sid_c2.0)
         .expect("read meta")
         .expect("meta exists");
-    assert_eq!(
+    assert_ne!(
         meta_fields.get("latestUserMsgId"),
-        Some(&json!("t-guide-c2-real"))
+        Some(&json!("t-guide-c2-real")),
+        "client must never advance latestUserMsgId for unpromoted Roost guide"
     );
     assert!(
         !meta_fields.contains_key("steerTurnStatuses"),
