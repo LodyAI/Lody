@@ -500,9 +500,9 @@ jobs:
     defaults:
       run:
         shell: bash
-  # macOS desktop builds wait for publish-daemon-rs (which waits for publish-daemon) so at most
-  # two macOS runners are requested at a time across the workflow, and so they can reuse the
-  # prebuilt lody-app-server binaries instead of recompiling apps/cli-rs from scratch.
+  # macOS desktop builds wait for publish-daemon-rs (which waits for publish-daemon) and serialize
+  # with max-parallel: 1 so at most one macos-15 runner is requested at a time across the workflow,
+  # avoiding 15-minute runner queue cancellations while reusing the prebuilt lody-app-server binaries.
   build-macos:
     needs:
       - candidate
@@ -518,6 +518,7 @@ jobs:
       needs.publish-daemon-rs.result != 'cancelled'
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - os: macos-15
