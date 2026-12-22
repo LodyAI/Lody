@@ -20,6 +20,14 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
 | Codex credentials  | [Profiles](codex-profile-store.ts), [vault](codex-credential-vault.ts), [broker](codex-credential-broker.ts) | Host-bound homes, owner-only private file vault generations, and redirect-denying user-side API requests. |
 | Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases. |
 
+### ACP v2 terminal history
+
+An agent can announce a terminal before the tool call that owns it. The entity
+store retains the command and working directory. The [history projection](drivers/v2/v2-legacy-compat.ts)
+waits for the tool call to create the command row and routes output through its
+explicit terminal reference. A terminal with no owner gets a separate row on
+its first output or exit.
+
 ## Files
 
 - `agent-client.ts` — the ACP connection: initialize/session lifecycle, client
