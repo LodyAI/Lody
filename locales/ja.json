@@ -8315,7 +8315,7 @@
   "settings.beta.rustDaemon": "新しいマシンに Rust 版 Lody をインストール（実験的）",
   "settings.beta.rustDaemonHelper": "今後コピーする macOS／Linux 用インストールコマンドは、nightly チャンネルの実験的な Rust 版 Lody をインストールします。このコンピューターには影響せず、Windows のコマンドも変わりません。",
   "settings.rustEngine.label": "Rust エンジンを使用（実験的）",
-  "settings.rustEngine.helper": "ローカルエージェントと暗号化（E2EE）ワークスペースの鍵を実験的な Rust エンジンで動作させます。セッション一覧、チャット内容、Today は引き続き現在の実装を使用します。平文のクラウドワークスペースは自動的に引き継がれますが、ローカル専用ワークスペースは引き継がれません。既存の暗号化ワークスペースはこのコンピューターを再度ペアリングすると開けます。復旧とメンバー管理はこのモードではまだ利用できません。",
+  "settings.rustEngine.helper": "ローカルエージェントと暗号化（E2EE）ワークスペースの鍵を実験的な Rust エンジンで動作させます。セッション一覧、チャット内容、Today は引き続き現在の実装を使用します。平文のクラウドワークスペースは自動的に引き継がれますが、ローカル専用ワークスペースは引き継がれません。既存の暗号化ワークスペースはこのコンピューターを再度ペアリングするか、復旧から復元すると開けます。メンバー管理はこのモードではまだ利用できません。",
   "settings.rustEngine.environment": "環境変数 LODY_DESKTOP_APP_SERVER で設定されています。",
   "settings.rustEngine.restartPending": "変更を適用するには Lody を再起動してください。",
   "settings.rustEngine.restartNote": "変更は Lody の再起動後に適用されます。",

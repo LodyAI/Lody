@@ -4,7 +4,10 @@ use super::*;
 use crate::ClientReply;
 use crate::e2ee::E2eeCloudRpcPort;
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
-use crate::host_bridge::{ClientHostBridge, KekCustodyPort, RecoveryFileDialogPort};
+use crate::host_bridge::{
+    ClientHostBridge, KekCustodyPort, PasskeyAssertionOutcome, PasskeyAssertionPort,
+    PasskeyRegistrationOutcome, RecoveryFileDialogPort,
+};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -28,6 +31,7 @@ use loro_repo_client::loro_repo_types::{
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex as SyncMutex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -180,9 +184,138 @@ impl RecoveryFileDialogPort for StubFileDialog {
     }
 }
 
+#[derive(Clone)]
+struct StubPasskeyCredential {
+    cred_id: Vec<u8>,
+    user_handle: Vec<u8>,
+    prf_output: [u8; 32],
+}
+
+struct StubPasskeyPort {
+    available: SyncMutex<bool>,
+    default_label: SyncMutex<String>,
+    cancel_next: SyncMutex<bool>,
+    credentials: SyncMutex<Vec<StubPasskeyCredential>>,
+    next_id: SyncMutex<u8>,
+}
+
+impl Default for StubPasskeyPort {
+    fn default() -> Self {
+        Self {
+            available: SyncMutex::new(true),
+            default_label: SyncMutex::new("Mac · macOS 15.0".to_string()),
+            cancel_next: SyncMutex::new(false),
+            credentials: SyncMutex::new(Vec::new()),
+            next_id: SyncMutex::new(1),
+        }
+    }
+}
+
+#[async_trait]
+impl PasskeyAssertionPort for StubPasskeyPort {
+    async fn create_credential(
+        &self,
+        _challenge: &[u8],
+        _rp_id: &str,
+        _user_id: &str,
+    ) -> PortResult<Vec<u8>> {
+        Err(PortError::capability_unavailable(
+            "use register_vault_passkey",
+        ))
+    }
+    async fn get_assertion(
+        &self,
+        _challenge: &[u8],
+        _rp_id: &str,
+        _allow_credential_ids: &[Vec<u8>],
+    ) -> PortResult<Vec<u8>> {
+        Err(PortError::capability_unavailable(
+            "use authenticate_vault_passkey",
+        ))
+    }
+    async fn is_available(&self) -> PortResult<bool> {
+        Ok(*self.available.lock())
+    }
+    async fn default_label(&self) -> PortResult<String> {
+        Ok(self.default_label.lock().clone())
+    }
+    async fn register_vault_passkey(
+        &self,
+        _rp_id: &str,
+        user_handle: &[u8],
+        _user_name: &str,
+        _prf_input: &[u8],
+        exclude_credential_ids: &[Vec<u8>],
+    ) -> PortResult<Option<PasskeyRegistrationOutcome>> {
+        if std::mem::take(&mut *self.cancel_next.lock()) {
+            return Ok(None);
+        }
+        let mut n = self.next_id.lock();
+        let id_byte = *n;
+        *n = n.wrapping_add(1);
+        drop(n);
+        let cred_id = vec![0xCA, 0xFE, 0x00, id_byte, id_byte ^ 0x55, 0x11, 0x22, 0x33];
+        assert!(
+            !exclude_credential_ids.contains(&cred_id),
+            "test stub generated excluded credential id"
+        );
+        let prf_output: [u8; 32] =
+            Sha256::digest([b"stub-prf-".as_slice(), &cred_id].concat()).into();
+        self.credentials.lock().push(StubPasskeyCredential {
+            cred_id: cred_id.clone(),
+            user_handle: user_handle.to_vec(),
+            prf_output,
+        });
+        Ok(Some(PasskeyRegistrationOutcome {
+            credential_id: cred_id,
+            user_verified: true,
+            prf_enabled: true,
+            prf_output: None,
+            attestation_object: None,
+            client_data_json: None,
+        }))
+    }
+    async fn authenticate_vault_passkey(
+        &self,
+        _rp_id: &str,
+        _prf_input: &[u8],
+        allow_credential_ids: &[Vec<u8>],
+    ) -> PortResult<Option<PasskeyAssertionOutcome>> {
+        if std::mem::take(&mut *self.cancel_next.lock()) {
+            return Ok(None);
+        }
+        let creds = self.credentials.lock();
+        let chosen = if allow_credential_ids.is_empty() {
+            creds.last().cloned()
+        } else {
+            creds
+                .iter()
+                .find(|c| allow_credential_ids.contains(&c.cred_id))
+                .cloned()
+        };
+        let Some(c) = chosen else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "no matching stub passkey credential",
+            ));
+        };
+        Ok(Some(PasskeyAssertionOutcome {
+            credential_id: c.cred_id,
+            user_handle: Some(c.user_handle),
+            user_verified: true,
+            prf_enabled: true,
+            prf_output: Some(c.prf_output),
+            authenticator_data: None,
+            client_data_json: None,
+            signature: None,
+        }))
+    }
+}
+
 struct TestHostBridge {
     kek: Arc<TestKekPort>,
     dialog: Arc<StubFileDialog>,
+    passkey: Arc<StubPasskeyPort>,
 }
 
 #[async_trait]
@@ -192,6 +325,9 @@ impl ClientHostBridge for TestHostBridge {
     }
     fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
         Some(self.kek.as_ref())
+    }
+    fn passkey(&self) -> Option<&dyn PasskeyAssertionPort> {
+        Some(self.passkey.as_ref())
     }
     fn recovery_file_dialog(&self) -> Option<&dyn RecoveryFileDialogPort> {
         Some(self.dialog.as_ref())
@@ -769,14 +905,21 @@ async fn make_device(
     label: &str,
     account_id: &str,
     cloud: Arc<SharedRecoveryCloud>,
-) -> (PathBuf, Arc<LoroE2eeRuntimeEngine>, Arc<StubFileDialog>) {
+) -> (
+    PathBuf,
+    Arc<LoroE2eeRuntimeEngine>,
+    Arc<StubFileDialog>,
+    Arc<StubPasskeyPort>,
+) {
     let dir = make_temp_dir(label);
     let store: Arc<dyn E2eeStore> =
         Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite")).expect("open sqlite"));
     let dialog = Arc::new(StubFileDialog::default());
+    let passkey = Arc::new(StubPasskeyPort::default());
     let host = Arc::new(TestHostBridge {
         kek: Arc::new(TestKekPort::default()),
         dialog: Arc::clone(&dialog),
+        passkey: Arc::clone(&passkey),
     });
     let control: Arc<dyn LodyControlBackend> = Arc::new(TestControlBackend {
         profile: test_profile(),
@@ -799,7 +942,7 @@ async fn make_device(
         .load_and_bind(&dir, "selfhost-recovery-test")
         .expect("bind pins");
     engine.set_detached_keyring(true);
-    (dir, engine, dialog)
+    (dir, engine, dialog, passkey)
 }
 
 async fn create_workspace_on(
@@ -852,8 +995,8 @@ async fn create_workspace_on(
 async fn recovery_file_vault_setup_inspect_and_restore_on_fresh_device() {
     let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
     let cloud = Arc::new(SharedRecoveryCloud::default());
-    let (dir_a, dev_a, dialog_a) = make_device("file-a", account, Arc::clone(&cloud)).await;
-    let (dir_b, dev_b, dialog_b) = make_device("file-b", account, Arc::clone(&cloud)).await;
+    let (dir_a, dev_a, dialog_a, _pk_a) = make_device("file-a", account, Arc::clone(&cloud)).await;
+    let (dir_b, dev_b, dialog_b, _pk_b) = make_device("file-b", account, Arc::clone(&cloud)).await;
     let acct_ws = WorkspaceId("__account__".to_string());
     let ws_id = "ws-rec-file-1";
     let ws = WorkspaceId(ws_id.to_string());
@@ -998,8 +1141,8 @@ async fn recovery_file_vault_setup_inspect_and_restore_on_fresh_device() {
 async fn recovery_password_set_unlock_and_remove_with_last_method_guard() {
     let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
     let cloud = Arc::new(SharedRecoveryCloud::default());
-    let (dir_a, dev_a, dialog_a) = make_device("pw-a", account, Arc::clone(&cloud)).await;
-    let (dir_b, dev_b, _dialog_b) = make_device("pw-b", account, Arc::clone(&cloud)).await;
+    let (dir_a, dev_a, dialog_a, _pk_a) = make_device("pw-a", account, Arc::clone(&cloud)).await;
+    let (dir_b, dev_b, _dialog_b, _pk_b) = make_device("pw-b", account, Arc::clone(&cloud)).await;
     let acct_ws = WorkspaceId("__account__".to_string());
     let ws_id = "ws-rec-pw-1";
     let ws = WorkspaceId(ws_id.to_string());
@@ -1113,6 +1256,124 @@ async fn recovery_password_set_unlock_and_remove_with_last_method_guard() {
         fail_pw.message
     );
 
+    drop(std::fs::remove_dir_all(&dir_a));
+    drop(std::fs::remove_dir_all(&dir_b));
+}
+
+#[tokio::test]
+async fn recovery_vault_replacement_begin_continue_after_interruption_and_abandon() {
+    let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let cloud = Arc::new(SharedRecoveryCloud::default());
+    let (dir_a, dev_a, dialog_a, _pk_a) = make_device("rep-a", account, Arc::clone(&cloud)).await;
+    let (dir_b, dev_b, dialog_b, _pk_b) = make_device("rep-b", account, Arc::clone(&cloud)).await;
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let ws_id = "ws-rec-rep-1";
+    let ws = WorkspaceId(ws_id.to_string());
+
+    create_workspace_on(
+        &dev_a,
+        &cloud,
+        account,
+        ws_id,
+        "Replace WS",
+        "req_rec_rep_0000001",
+    )
+    .await;
+
+    let file1 = dir_a.join("vault-1.lodyrecovery");
+    dialog_a.push_save(Some(file1.to_string_lossy().to_string()));
+    exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_create_recovery_vault",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("create vault 1");
+    dialog_a.push_open(Some(file1.to_string_lossy().to_string()));
+    exec_json(
+        &dev_a,
+        &ws,
+        "desktop_setup_workspace_recovery",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("setup ws in vault 1");
+
+    // Begin replacement -> interrupted (clear cached vault) -> continue replacement
+    let file2 = dir_a.join("vault-2.lodyrecovery");
+    dialog_a.push_save(Some(file2.to_string_lossy().to_string()));
+    let begun = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_begin_recovery_replacement",
+        json!({}),
+    )
+    .await
+    .expect("begin replacement");
+    assert_eq!(begun["outcome"], "begun");
+
+    let plan_mid = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_recovery_replacement_plan",
+        json!({}),
+    )
+    .await
+    .expect("plan during replacement");
+    assert_eq!(plan_mid["replacing"], true);
+
+    // Simulate interruption: clear in-memory cached vault
+    *dev_a.cached_recovery_vault.lock().await = None;
+
+    dialog_a.push_open(Some(file2.to_string_lossy().to_string()));
+    let continued = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_continue_recovery_replacement",
+        json!({ "compromised": true, "method": "file" }),
+    )
+    .await
+    .expect("continue replacement");
+    assert_eq!(continued["outcome"], "Committed");
+
+    // Begin another replacement and abandon it
+    let file3 = dir_a.join("vault-3.lodyrecovery");
+    dialog_a.push_save(Some(file3.to_string_lossy().to_string()));
+    let begun2 = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_begin_recovery_replacement",
+        json!({}),
+    )
+    .await
+    .expect("begin second replacement");
+    assert_eq!(begun2["outcome"], "begun");
+
+    let abandoned = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_abandon_recovery_replacement",
+        json!({}),
+    )
+    .await
+    .expect("abandon replacement");
+    assert_eq!(abandoned["outcome"], "Committed");
+
+    // Device B restores cleanly from vault-2 file
+    dialog_b.push_open(Some(file2.to_string_lossy().to_string()));
+    let restored = exec_json(
+        &dev_b,
+        &acct_ws,
+        "desktop_restore_from_recovery_file",
+        json!({ "method": "file" }),
+    )
+    .await
+    .expect("restore from vault-2");
+    assert_eq!(restored["outcome"], "restored");
+    assert_eq!(restored["results"][0]["outcome"], "Committed");
+
+    // Security events recorded both reserve and finish
     let events = exec_json(
         &dev_a,
         &acct_ws,
@@ -1121,17 +1382,153 @@ async fn recovery_password_set_unlock_and_remove_with_last_method_guard() {
     )
     .await
     .expect("security events");
-    assert!(events.is_array());
+    let kinds: Vec<&str> = events
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"vault_replacement_reserved"));
+    assert!(kinds.contains(&"vault_replacement_finished"));
 
     drop(std::fs::remove_dir_all(&dir_a));
     drop(std::fs::remove_dir_all(&dir_b));
 }
 
 #[tokio::test]
+async fn recovery_passkey_add_list_remove_and_availability_at_host_boundary() {
+    let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let cloud = Arc::new(SharedRecoveryCloud::default());
+    let (dir_a, dev_a, _dialog_a, pk_a) = make_device("pk-a", account, Arc::clone(&cloud)).await;
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let ws_id = "ws-rec-pk-1";
+
+    create_workspace_on(
+        &dev_a,
+        &cloud,
+        account,
+        ws_id,
+        "Passkey WS",
+        "req_rec_pk_00000001",
+    )
+    .await;
+
+    let avail = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_recovery_passkey_available",
+        json!({}),
+    )
+    .await
+    .expect("passkey available");
+    assert_eq!(avail["available"], true);
+
+    let label = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_recovery_passkey_default_label",
+        json!({}),
+    )
+    .await
+    .expect("passkey default label");
+    assert_eq!(label["label"], "Mac · macOS 15.0");
+
+    // Cancel during create returns { outcome: "cancelled" } with no vault created
+    *pk_a.cancel_next.lock() = true;
+    let cancelled = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_create_recovery_vault",
+        json!({ "method": "passkey", "label": "Mac Primary" }),
+    )
+    .await
+    .expect("cancelled passkey create");
+    assert_eq!(cancelled["outcome"], "cancelled");
+
+    // Create vault with passkey + inline backupWorkspaceId
+    let created = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_create_recovery_vault",
+        json!({
+            "method": "passkey",
+            "label": "Mac Primary",
+            "backupWorkspaceId": ws_id,
+        }),
+    )
+    .await
+    .expect("create passkey vault with backup");
+    assert_eq!(created["outcome"], "created");
+    assert_eq!(created["backup"]["outcome"], "settled");
+    assert_eq!(created["backup"]["results"][0]["workspaceId"], ws_id);
+    assert_eq!(created["backup"]["results"][0]["outcome"], "Committed");
+    assert_eq!(created["backup"]["results"][0]["recoverable"], true);
+
+    // Add second passkey, list both, remove first, verify last-method guard on second
+    let added = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_add_recovery_passkey",
+        json!({ "label": "Mac Spare", "method": "passkey" }),
+    )
+    .await
+    .expect("add second passkey");
+    assert_eq!(added["outcome"], "added");
+    assert_eq!(added["passkeys"], 2);
+
+    let listed = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_list_recovery_passkeys",
+        json!({ "method": "passkey" }),
+    )
+    .await
+    .expect("list passkeys");
+    assert_eq!(listed["outcome"], "listed");
+    let rows = listed["passkeys"].as_array().expect("passkeys array");
+    assert_eq!(rows.len(), 2);
+    let first_id = rows[0]["entryId"]
+        .as_str()
+        .expect("first entryId")
+        .to_string();
+    let second_id = rows[1]["entryId"]
+        .as_str()
+        .expect("second entryId")
+        .to_string();
+
+    let removed = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_remove_recovery_passkey",
+        json!({ "entryId": first_id, "method": "passkey" }),
+    )
+    .await
+    .expect("remove first passkey");
+    assert_eq!(removed["outcome"], "removed");
+    assert_eq!(removed["passkeys"].as_array().unwrap().len(), 1);
+
+    let last_err = exec_json(
+        &dev_a,
+        &acct_ws,
+        "desktop_remove_recovery_passkey",
+        json!({ "entryId": second_id, "method": "passkey" }),
+    )
+    .await
+    .expect_err("cannot remove last passkey");
+    assert!(
+        last_err.message.contains("e2ee_recovery_last-method"),
+        "expected e2ee_recovery_last-method, got: {}",
+        last_err.message
+    );
+
+    drop(std::fs::remove_dir_all(&dir_a));
+}
+
+#[tokio::test]
 async fn recovery_network_failure_after_vault_open_reports_unavailable_not_authentication() {
     let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
     let cloud = Arc::new(SharedRecoveryCloud::default());
-    let (dir_a, dev_a, dialog_a) = make_device("net-a", account, Arc::clone(&cloud)).await;
+    let (dir_a, dev_a, dialog_a, _pk_a) = make_device("net-a", account, Arc::clone(&cloud)).await;
     let acct_ws = WorkspaceId("__account__".to_string());
     let ws_id = "ws-rec-net-1";
     let ws = WorkspaceId(ws_id.to_string());
@@ -1167,8 +1564,6 @@ async fn recovery_network_failure_after_vault_open_reports_unavailable_not_authe
     .await
     .expect("set password");
 
-    // 1. Vault opens cleanly with file, then backend drops during `unlock_desktop_runtime_vault`.
-    //    Must report `e2ee_recovery_unavailable`, never `e2ee_recovery_authentication`.
     cloud
         .fail_next_runtime_vault_read
         .store(true, Ordering::SeqCst);
@@ -1187,7 +1582,6 @@ async fn recovery_network_failure_after_vault_open_reports_unavailable_not_authe
         runtime_net_err.message
     );
 
-    // 2. Direct `cloud_*` failure must also report `e2ee_recovery_unavailable`.
     cloud.fail_next_cloud_rpc.store(true, Ordering::SeqCst);
     let cloud_err = exec_json(
         &dev_a,
@@ -1203,7 +1597,6 @@ async fn recovery_network_failure_after_vault_open_reports_unavailable_not_authe
         cloud_err.message
     );
 
-    // 3. A genuinely wrong password must still report `e2ee_recovery_authentication`.
     let wrong_pw_err = exec_json(
         &dev_a,
         &ws,
