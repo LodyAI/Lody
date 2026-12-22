@@ -2008,14 +2008,29 @@ pub(crate) async fn mark_burned_primary(
     normalized.sealed_hash = normalized.sealed_hash.to_ascii_lowercase();
     let key = burn_key(&normalized.logical_turn_id);
     let bytes = encode_json_bytes(&normalized)?;
-    // A delayed seal must never mark a newer rejection of the same queue item as retired.
+    // Compare the decoded rejection, but CAS against its actual bytes. Older records
+    // can omit default fields or use a different JSON key order.
+    let conflict = || {
+        RoostReadError::Port(PortError::new(
+            PortErrorKind::Conflict,
+            "burned_primary changed during write",
+        ))
+    };
     let expected = if normalized.supersession_sealed {
-        normalized.supersession_sealed = false;
-        vec![index_entry(
-            MC_IDX_SUPP_TABLE,
-            &key,
-            Some(&encode_json_bytes(&normalized)?),
-        )]
+        let raw = index_read_batch(roost, &[index_key(MC_IDX_SUPP_TABLE, &key)])
+            .await?
+            .into_iter()
+            .next()
+            .flatten()
+            .ok_or_else(conflict)?;
+        let mut current = decode_index_json::<BurnedPrimaryRecord>(&raw, MC_IDX_SUPP_TABLE)?;
+        current.physical_turn_id.make_ascii_lowercase();
+        current.sealed_hash.make_ascii_lowercase();
+        current.supersession_sealed = true;
+        if current != normalized {
+            return Err(conflict());
+        }
+        vec![index_entry(MC_IDX_SUPP_TABLE, &key, Some(&raw))]
     } else {
         Vec::new()
     };
@@ -2026,10 +2041,7 @@ pub(crate) async fn mark_burned_primary(
     )
     .await?;
     if !committed {
-        return Err(RoostReadError::Port(PortError::new(
-            PortErrorKind::Conflict,
-            "burned_primary changed during write",
-        )));
+        return Err(conflict());
     }
     Ok(())
 }
