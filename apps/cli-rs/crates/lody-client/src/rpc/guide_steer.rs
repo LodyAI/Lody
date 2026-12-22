@@ -86,11 +86,13 @@ pub(crate) fn is_provably_pre_send_steer_rpc_error(err: &PortError) -> bool {
 }
 
 /// Returns `true` for non-`recoveryOwned` Loro steer dispositions that provably did NOT execute.
-/// Explicitly excludes `busy`, `delivery-unknown`, and terminal refusals.
+/// Matches shipped TS `session-send-delivery.ts:531-533` and iOS JS `session.ts:4847-4855`:
+/// explicitly excludes `stale-turn` (ambiguous after late provider acceptance or Stop `preserve`),
+/// `busy`, `delivery-unknown`, and terminal refusals.
 pub(crate) fn is_promotable_steer_disposition(disposition: Option<&str>) -> bool {
     matches!(
         disposition,
-        Some("no-active-turn" | "stale-turn" | "unsupported" | "promotion-failed")
+        Some("no-active-turn" | "unsupported" | "promotion-failed")
     )
 }
 

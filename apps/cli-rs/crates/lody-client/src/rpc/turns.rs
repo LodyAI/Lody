@@ -182,30 +182,30 @@ struct SendTurnPreflight {
     active_target: Option<String>,
 }
 
-fn guide_readiness_reason(parsed_guide: Option<bool>, err: PortError) -> String {
-    if parsed_guide == Some(true)
-        && matches!(
-            err.kind,
-            PortErrorKind::Unavailable | PortErrorKind::Timeout
-        )
-    {
+/// Maps pre-write session/metadata sync `Unavailable | Timeout` errors to the canonical
+/// `"session_not_ready"` reason recognized by `OutboxDispatcher.swift:237-240` for both
+/// `guide=false` and `guide=true`, while preserving `Forbidden` / `CapabilityUnavailable` codes.
+fn sync_readiness_reason(err: PortError) -> String {
+    if matches!(
+        err.kind,
+        PortErrorKind::Unavailable | PortErrorKind::Timeout
+    ) {
         "session_not_ready".to_string()
     } else {
         err.message
     }
 }
 
-fn map_catalog_preflight_err(
-    parsed_guide: Option<bool>,
-    err: PortError,
-    use_minted_id: bool,
-) -> SendTurnPreflightAbort {
+/// Maps catalog preflight errors (`expand_prompt_shortcuts`, `resolve_mcp_selection`) while
+/// preserving explicit domain reasons (`shortcut_unavailable`, `mcp_catalog_unavailable`,
+/// `mcp_connection_missing`, or E2EE/role `Forbidden` codes).
+fn map_catalog_preflight_err(err: PortError, use_minted_id: bool) -> SendTurnPreflightAbort {
     if matches!(
         err.kind,
         PortErrorKind::Unavailable | PortErrorKind::Timeout | PortErrorKind::Forbidden
     ) {
         SendTurnPreflightAbort::NotSentOrUnknown {
-            reason: guide_readiness_reason(parsed_guide, err),
+            reason: err.message,
             use_minted_id,
         }
     } else {
@@ -237,7 +237,7 @@ async fn preflight_send_turn(
         assert_roost_write_allowed(runtime, ws, &meta_fields, None)
             .await
             .map_err(|err| SendTurnPreflightAbort::NotSentOrUnknown {
-                reason: guide_readiness_reason(parsed.guide, err),
+                reason: sync_readiness_reason(err),
                 use_minted_id: false,
             })?;
     } else {
@@ -266,7 +266,7 @@ async fn preflight_send_turn(
             ))
             .await
             .map_err(|err| SendTurnPreflightAbort::NotSentOrUnknown {
-                reason: guide_readiness_reason(parsed.guide, err),
+                reason: sync_readiness_reason(err),
                 use_minted_id: false,
             })?;
         }
@@ -298,7 +298,7 @@ async fn preflight_send_turn(
     )
     .await
     .map_err(|err| SendTurnPreflightAbort::NotSentOrUnknown {
-        reason: guide_readiness_reason(parsed.guide, err),
+        reason: sync_readiness_reason(err),
         use_minted_id: false,
     })?;
     if let Some(reason) = quota_reason
@@ -348,7 +348,7 @@ async fn preflight_send_turn(
         session_project.as_deref(),
     )
     .await
-    .map_err(|err| map_catalog_preflight_err(parsed.guide, err, false))?;
+    .map_err(|err| map_catalog_preflight_err(err, false))?;
     let (composed_text, spans) = append_message_quotes(expanded.trim(), Vec::new(), quotes);
     if composed_text.is_empty() && attachments.is_empty() {
         return Err(SendTurnPreflightAbort::HardErr(PortError::new(
@@ -387,7 +387,7 @@ async fn preflight_send_turn(
             Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
             Err(err) => {
                 return Err(SendTurnPreflightAbort::NotSentOrUnknown {
-                    reason: guide_readiness_reason(parsed.guide, err),
+                    reason: sync_readiness_reason(err),
                     use_minted_id: true,
                 });
             }
@@ -419,7 +419,7 @@ async fn preflight_send_turn(
             Err(err) => {
                 let mapped = map_roost_read_error(runtime, ws, err).await;
                 return Err(SendTurnPreflightAbort::NotSentOrUnknown {
-                    reason: guide_readiness_reason(parsed.guide, mapped),
+                    reason: sync_readiness_reason(mapped),
                     use_minted_id: true,
                 });
             }
@@ -443,7 +443,7 @@ async fn preflight_send_turn(
         parsed.mcp_server_ids.take(),
     )
     .await
-    .map_err(|err| map_catalog_preflight_err(parsed.guide, err, true))?;
+    .map_err(|err| map_catalog_preflight_err(err, true))?;
     let raw_input_config =
         build_turn_input_config(&meta_fields, parsed, &composed_text, &spans, &attachments);
     let input_config =
@@ -480,7 +480,7 @@ async fn preflight_send_turn(
         Err(err) => {
             let mapped = map_roost_read_error(runtime, ws, err).await;
             return Err(SendTurnPreflightAbort::NotSentOrUnknown {
-                reason: guide_readiness_reason(parsed.guide, mapped),
+                reason: sync_readiness_reason(mapped),
                 use_minted_id: true,
             });
         }
@@ -558,7 +558,7 @@ pub(super) async fn handle_send_turn(
                 PortErrorKind::Unavailable | PortErrorKind::Timeout | PortErrorKind::Forbidden
             ) =>
         {
-            let reason = guide_readiness_reason(parsed.guide, err);
+            let reason = sync_readiness_reason(err);
             let res = send_turn_preflight_failure_result(
                 runtime,
                 &ws,

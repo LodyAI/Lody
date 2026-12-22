@@ -1246,9 +1246,9 @@ fn confirm_room_upload_and_all_six_sites_surface_upload_failures() {
             matches!(
                 &paused_send,
                 SendTurnResult::NotSent { reason, id }
-                    if reason == "sync_paused" && id.as_deref() == Some("u-paused-1")
+                    if reason == "session_not_ready" && id.as_deref() == Some("u-paused-1")
             ),
-            "Paused remote MUST fail closed on sendTurn (never Accepted): {paused_send:?}"
+            "Paused remote MUST fail closed on sendTurn with retryable session_not_ready (never Accepted): {paused_send:?}"
         );
         // Also exercise `confirm_room_upload_bounded` directly on a fresh `createSession` while
         // the remote is paused (no pre-write strict pull): `status.paused == true` MUST fail closed!

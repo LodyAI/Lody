@@ -1473,30 +1473,71 @@ async fn guide_steer_contract_aligned_with_ts_and_daemon_roost_and_loro() {
         Some(&json!("g-loro-promote"))
     );
 
-    // Loro non-`recoveryOwned` `busy` MUST NOT promote.
-    rpc.set_steer_reply(Ok(json!({
-        "applied": false,
-        "recoveryOwned": false,
-        "disposition": "busy",
-    })));
-    let l_busy = send_turn_res(
+    // Loro non-`recoveryOwned` `busy` and `stale-turn` MUST NOT promote (TS
+    // `session-send-delivery.ts:531-533` & `use-session-actions-management.test.ts:1087`).
+    for (tid, disp) in [("g-loro-busy", "busy"), ("g-loro-stale", "stale-turn")] {
+        rpc.set_steer_reply(Ok(json!({
+            "applied": false,
+            "recoveryOwned": false,
+            "disposition": disp,
+        })));
+        let _ = rpc.take_calls();
+        let res = send_turn_res(
+            &rt,
+            &ws,
+            json!({
+                "sessionId": sid_l.0,
+                "id": tid,
+                "machineId": "m-1",
+                "text": format!("{disp} must not promote"),
+                "guide": true,
+            }),
+        )
+        .await;
+        assert_eq!(
+            res,
+            SendTurnResult::Unknown {
+                id: tid.to_string(),
+                reason: Some("steer_outcome_unknown".to_string()),
+            }
+        );
+        let methods: Vec<_> = rpc.take_calls().into_iter().map(|c| c.method).collect();
+        assert_eq!(methods, vec!["session/steer".to_string()]);
+        let doc_after = read_doc_root(&doc_l).await;
+        let row = doc_after["history"]
+            .as_array()
+            .expect("history")
+            .iter()
+            .find(|r| r["id"] == tid)
+            .expect("row present");
+        assert_eq!(row["status"], json!("pending_apply"));
+    }
+
+    // Non-guide `sendTurn` (`guide=false`) encountering transient pre-write `:meta` 503 MUST
+    // return `"session_not_ready"` so iOS `OutboxDispatcher.retryableSendReasons` retries cleanly.
+    cloud
+        .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    let non_guide_503 = send_turn_res(
         &rt,
         &ws,
         json!({
             "sessionId": sid_l.0,
-            "id": "g-loro-busy",
+            "id": "u-non-guide-meta-503",
             "machineId": "m-1",
-            "text": "busy must not promote",
-            "guide": true,
+            "text": "transient meta 503 on normal send",
+            "guide": false,
         }),
     )
     .await;
+    cloud.set_sticky_fault(SimOp::Any, "%3Ameta", None).await;
     assert_eq!(
-        l_busy,
-        SendTurnResult::Unknown {
-            id: "g-loro-busy".to_string(),
-            reason: Some("steer_outcome_unknown".to_string()),
-        }
+        non_guide_503,
+        SendTurnResult::NotSent {
+            reason: "session_not_ready".to_string(),
+            id: Some("u-non-guide-meta-503".to_string()),
+        },
+        "non-guide transient pre-write :meta 503 must map to retryable session_not_ready"
     );
 
     // Loro promotion obeys remote daemon `canceled` written during steer RPC.
