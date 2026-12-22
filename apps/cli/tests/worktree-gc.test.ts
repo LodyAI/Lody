@@ -1448,6 +1448,44 @@ describe('WorktreeGarbageCollector', () => {
       }
     });
 
+    it('puts the worktree back when a file was saved after the inspection', async () => {
+      const editedId = 'gc-reclaim-saved-late' as SessionId;
+      const edited = await createSettledGitHubWorktree(editedId);
+      fs.mkdirSync(path.join(edited.root, 'src', 'build'), { recursive: true });
+      fs.writeFileSync(path.join(edited.root, 'src', 'build', 'main.ts'), 'before');
+      gitCommit(edited.root, 'add source');
+      const removedId = 'gc-reclaim-removed-late' as SessionId;
+      const removed = await createSettledGitHubWorktree(removedId);
+      fs.writeFileSync(path.join(removed.root, 'top.txt'), 'x');
+      gitCommit(removed.root, 'add file');
+      const { gc } = createGc(
+        { [editedId]: settled(editedId), [removedId]: settled(removedId) },
+        {
+          now: () => settledAt + SETTLED_WORKTREE_RECLAIM_GRACE_MS,
+          // Runs after the clean-state inspection; neither write registers as a user.
+          recordWorktreeBranch: async (sessionId) => {
+            if (sessionId === editedId) {
+              fs.writeFileSync(path.join(edited.root, 'src', 'build', 'main.ts'), 'after');
+            } else {
+              fs.rmSync(path.join(removed.root, 'top.txt'));
+            }
+          },
+        }
+      );
+
+      const result = await gc.sweep();
+
+      expect(result.removed).toEqual([]);
+      expect(result.failed).toEqual([]);
+      expect(fs.readFileSync(path.join(edited.root, 'src', 'build', 'main.ts'), 'utf8')).toBe(
+        'after'
+      );
+      expect(runGit(removed.root, ['status', '--porcelain'])).toContain('top.txt');
+      for (const { root } of [edited, removed]) {
+        expect(fs.readdirSync(path.dirname(getReclaimedFilesDir(root)))).toEqual([]);
+      }
+    });
+
     it('recreates a complete worktree when deleting the reclaimed directory fails', async () => {
       const sessionId = 'gc-reclaim-partial' as SessionId;
       const { manager, root, worktree, head } = await createSettledGitHubWorktree(sessionId);
@@ -1495,15 +1533,24 @@ describe('WorktreeGarbageCollector', () => {
       );
       expect((await gc.sweep()).removed).toEqual([sessionId]);
       await manager.createWorktree(sessionId, undefined, worktree.branch);
-      // Setup wrote its template, then the daemon died.
-      fs.writeFileSync(path.join(root, '.env'), 'TOKEN=example\n');
+      // Setup wrote its template, the daemon died, and the user then corrected the file.
+      fs.writeFileSync(path.join(root, '.env'), 'TOKEN=corrected\n');
 
       nowMs += 7 * 60 * 60 * 1000;
       expect((await gc.sweep()).removed).toEqual([]);
       expect(cleanupRan).toEqual([root]);
 
-      await runSetupKeepingLocalFiles(root, nowMs, async () => {});
+      await runSetupKeepingLocalFiles(root, nowMs, async () => {
+        fs.writeFileSync(path.join(root, '.env'), 'TOKEN=example\n');
+      });
       expect(fs.readFileSync(path.join(root, '.env'), 'utf8')).toBe('TOKEN=local\n');
+      const reclaimedDir = path.dirname(getReclaimedFilesDir(root));
+      expect(
+        fs
+          .readdirSync(reclaimedDir)
+          .map((name) => fs.readFileSync(path.join(reclaimedDir, name, 'files', '.env'), 'utf8'))
+          .sort()
+      ).toEqual(['TOKEN=corrected\n', 'TOKEN=example\n']);
       expect(manager.hasPendingReclaim(sessionId)).toBe(false);
     });
 

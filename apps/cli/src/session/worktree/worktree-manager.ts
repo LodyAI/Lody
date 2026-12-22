@@ -47,10 +47,13 @@ import {
 } from './branch-name-allocation';
 import {
   discardReclaimedFiles,
+  getReclaimMovedDir,
   getReclaimTrashDir,
+  hasChangedSince,
   hasReclaimedFiles,
   hasUnfinishedRestore,
   inspectDormantWorktree,
+  readFilesystemClock,
   restoreReclaimedFiles,
   saveReclaimedFiles,
   type DormantWorktreeInspection,
@@ -1840,6 +1843,7 @@ export class WorktreeManager {
         return { kind: 'retained', reason: 'kept-files-pending' };
       }
       if (await options.shouldAbort()) return { kind: 'retained', reason: 'aborted' };
+      const inspectedSinceMs = await readFilesystemClock(worktreePath);
       const inspection = await inspectDormantWorktree(
         worktreePath,
         (args, cwd) => this.runGit(args, cwd),
@@ -1848,6 +1852,7 @@ export class WorktreeManager {
       if (!inspection.eligible) return { kind: 'retained', reason: inspection.reason };
       await options.recordBranch(inspection.branchName);
       await saveReclaimedFiles(worktreePath, inspection, options.nowMs);
+      const moved = getReclaimMovedDir(worktreePath, options.nowMs);
       const trash = getReclaimTrashDir(worktreePath, options.nowMs);
       try {
         const aborted = await options.shouldAbort();
@@ -1858,8 +1863,23 @@ export class WorktreeManager {
           await discardReclaimedFiles(worktreePath);
           return { kind: 'retained', reason: 'aborted' };
         }
-        fs.renameSync(worktreePath, trash);
+        const topLevelChanged = fs.statSync(worktreePath).mtimeMs >= inspectedSinceMs;
+        if (!topLevelChanged) fs.renameSync(worktreePath, moved);
+        // File saves and external editors register nowhere. Now that the path is gone no
+        // new write can reach it, so anything written since the inspection shows up here.
+        if (
+          topLevelChanged ||
+          (await hasChangedSince(moved, inspectedSinceMs, inspection.discardedDirs))
+        ) {
+          if (!topLevelChanged) fs.renameSync(moved, worktreePath);
+          await discardReclaimedFiles(worktreePath);
+          return { kind: 'retained', reason: 'changed-meanwhile' };
+        }
+        fs.renameSync(moved, trash);
       } catch (error) {
+        if (!fs.existsSync(worktreePath) && fs.existsSync(moved)) {
+          fs.renameSync(moved, worktreePath);
+        }
         await discardReclaimedFiles(worktreePath);
         throw error;
       }

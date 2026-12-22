@@ -163,6 +163,8 @@ the conversation changes, and there is no backup commit because only clean workt
 - The directory is moved away whole, immediately after a final check, and deleted afterwards. A
   turn, child Tab or terminal therefore either keeps the worktree or finds it gone and
   recreates it, and a failed deletion leaves disk to reclaim later, never a partial checkout.
+  Before deletion, any file change since the clean check, such as a save from the file viewer
+  or an external editor, moves the directory back and keeps the worktree.
 - When recreation fails, including restoring the kept files into a recreated checkout, the
   turn fails instead of running the agent in another directory; the next turn retries.
   Reading files or opening a terminal before the next turn reports that the workspace was

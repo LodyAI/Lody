@@ -36,7 +36,8 @@ export type ReclaimRetainReason =
   | 'hidden-local-changes'
   | 'nested-repository'
   | 'kept-files-over-limit'
-  | 'kept-files-pending';
+  | 'kept-files-pending'
+  | 'changed-meanwhile';
 
 type KeptEntry =
   | { path: string; type: 'file'; mode: number; size: number }
@@ -50,7 +51,14 @@ type ReclaimManifest = {
 };
 
 export type DormantWorktreeInspection =
-  | { eligible: true; branchName: string; entries: KeptEntry[]; keptBytes: number }
+  | {
+      eligible: true;
+      branchName: string;
+      entries: KeptEntry[];
+      keptBytes: number;
+      /** Build-artifact directories, relative to the worktree, that are not kept. */
+      discardedDirs: string[];
+    }
   | { eligible: false; reason: ReclaimRetainReason };
 
 /** Runs git in `cwd`; resolves trimmed stdout, rejects on a non-zero exit. */
@@ -72,11 +80,53 @@ export function hasUnfinishedRestore(worktreePath: string): boolean {
 }
 
 /**
- * Where a reclaimed directory is moved before deletion. The staging name lets the sweep
- * finish a deletion that failed or was interrupted.
+ * Where a reclaimed directory is moved while it is checked for late writes. Unlike trash,
+ * the sweep leaves this name alone until the owner is archived: it may hold such a write.
  */
+export function getReclaimMovedDir(worktreePath: string, nowMs: number): string {
+  return `${getReclaimedFilesDir(worktreePath)}.moved-${nowMs}`;
+}
+
+/** A checked directory awaiting deletion; the staging name lets the sweep finish it. */
 export function getReclaimTrashDir(worktreePath: string, nowMs: number): string {
   return `${getReclaimedFilesDir(worktreePath)}.staging-trash-${nowMs}`;
+}
+
+/** The current change time as this filesystem's own clock records it. */
+export async function readFilesystemClock(worktreePath: string): Promise<number> {
+  const target = getReclaimedFilesDir(worktreePath);
+  await fs.promises.mkdir(path.dirname(target), { recursive: true });
+  const probe = await fs.promises.mkdtemp(`${target}.staging-clock-`);
+  try {
+    return (await fs.promises.lstat(probe)).ctimeMs;
+  } finally {
+    await fs.promises.rm(probe, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Whether anything under `dir` changed at or after `sinceMs`. Change times catch every
+ * writer, including editors Lody does not know about. The root itself is not compared,
+ * because moving it updates its own change time.
+ */
+export async function hasChangedSince(
+  dir: string,
+  sinceMs: number,
+  discardedDirs: readonly string[]
+): Promise<boolean> {
+  const ignored = new Set(discardedDirs.map((relative) => path.join(dir, relative)));
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined) continue;
+    for (const child of await fs.promises.readdir(current, { withFileTypes: true })) {
+      const absolute = path.join(current, child.name);
+      if (ignored.has(absolute)) continue;
+      if ((await fs.promises.lstat(absolute)).ctimeMs >= sinceMs) return true;
+      if (child.isDirectory()) stack.push(absolute);
+    }
+  }
+  return false;
 }
 
 /** The worktree was reclaimed and its kept files have not all been put back yet. */
@@ -221,7 +271,13 @@ export async function inspectDormantWorktree(
       // Files inside a submodule would be restored before the submodule is initialized
       // again and then block its checkout, so such worktrees are kept instead.
       if (repoRoot !== worktreePath) return { eligible: false, reason: 'submodule-kept-files' };
-      const verdict = await collectKept(worktreePath, relative, entries, limit - keptBytes);
+      const verdict = await collectKept(
+        worktreePath,
+        relative,
+        entries,
+        limit - keptBytes,
+        checkedArtifactDirs
+      );
       if (verdict === 'nested-repository' || verdict === 'over-limit') {
         return {
           eligible: false,
@@ -231,7 +287,8 @@ export async function inspectDormantWorktree(
       keptBytes += verdict;
     }
   }
-  return { eligible: true, branchName, entries, keptBytes };
+  const discardedDirs = [...checkedArtifactDirs].map((dir) => path.relative(worktreePath, dir));
+  return { eligible: true, branchName, entries, keptBytes, discardedDirs };
 }
 
 /**
@@ -309,7 +366,8 @@ async function collectKept(
   worktreePath: string,
   relative: string,
   entries: KeptEntry[],
-  budget: number
+  budget: number,
+  artifactDirs: Set<string>
 ): Promise<number | 'nested-repository' | 'over-limit'> {
   const absolute = path.join(worktreePath, relative);
   const stat = await fs.promises.lstat(absolute);
@@ -332,13 +390,15 @@ async function collectKept(
       if ((await containsNestedGitRepo(path.join(absolute, child.name))).hasGit) {
         return 'nested-repository';
       }
+      artifactDirs.add(path.join(absolute, child.name));
       continue;
     }
     const verdict = await collectKept(
       worktreePath,
       path.posix.join(relative, child.name),
       entries,
-      budget - used
+      budget - used,
+      artifactDirs
     );
     if (typeof verdict !== 'number') return verdict;
     used += verdict;
@@ -529,10 +589,13 @@ export async function runSetupKeepingLocalFiles(
   worktreePath: string,
   nowMs: number,
   runSetup: () => Promise<void>
-): Promise<{ replaced: string[]; setAsideDir: string }> {
+): Promise<{ replaced: string[] }> {
   const held = getRestoredFilesDir(worktreePath);
-  // A copy already there comes from the restore, or from a run that never finished.
-  if (!fs.existsSync(held)) {
+  if (fs.existsSync(held)) {
+    // The copy comes from a restore, or from a run that never finished. In the latter case
+    // the current files may be the script's or a later edit: set them aside before it runs.
+    await reapplyHeldFiles(worktreePath, held, nowMs);
+  } else {
     await writeBundle(worktreePath, held, {
       version: MANIFEST_VERSION,
       branchName: '',
@@ -540,14 +603,14 @@ export async function runSetupKeepingLocalFiles(
       entries: await listLocalFiles(worktreePath),
     });
   }
-  const setAsideDir = `${getReclaimedFilesDir(worktreePath)}.conflicts-${nowMs}`;
   let replaced: string[] = [];
   try {
     await runSetup();
   } finally {
-    replaced = await reapplyHeldFiles(worktreePath, held, setAsideDir);
+    replaced = await reapplyHeldFiles(worktreePath, held, nowMs);
+    await fs.promises.rm(held, { recursive: true, force: true });
   }
-  return { replaced, setAsideDir };
+  return { replaced };
 }
 
 async function listLocalFiles(worktreePath: string): Promise<KeptEntry[]> {
@@ -588,7 +651,7 @@ async function collectCopyable(
   const absolute = path.join(worktreePath, relative);
   const stat = await fs.promises.lstat(absolute);
   if (!stat.isDirectory()) {
-    const used = await collectKept(worktreePath, relative, entries, budget);
+    const used = await collectKept(worktreePath, relative, entries, budget, new Set());
     return typeof used === 'number' ? used : 0;
   }
   const children = await fs.promises.readdir(absolute, { withFileTypes: true });
@@ -602,13 +665,18 @@ async function collectCopyable(
   return used;
 }
 
+/** Puts held files in place; differing versions move to a new `.conflicts-*` directory. */
 async function reapplyHeldFiles(
   worktreePath: string,
   held: string,
-  setAsideDir: string
+  nowMs: number
 ): Promise<string[]> {
   const manifest = await readManifest(held);
   if (!manifest) return [];
+  const conflicts = `${getReclaimedFilesDir(worktreePath)}.conflicts-`;
+  let stamp = nowMs;
+  while (fs.existsSync(`${conflicts}${stamp}`)) stamp += 1;
+  const setAsideDir = `${conflicts}${stamp}`;
   const worktreeRoot = await fs.promises.realpath(worktreePath);
   const replaced: string[] = [];
   for (const entry of manifest.entries) {
@@ -625,7 +693,6 @@ async function reapplyHeldFiles(
     }
     await writeEntry(source, destination, entry);
   }
-  await fs.promises.rm(held, { recursive: true, force: true });
   return replaced;
 }
 
@@ -656,7 +723,7 @@ const isDanglingSymlink = (target: string): boolean => {
 /** Session id owning an entry of `<repoDir>/reclaimed`, or null for staging leftovers. */
 export function reclaimedEntryOwner(entryName: string): string | null {
   const match =
-    /^([A-Za-z0-9][A-Za-z0-9_-]{0,127})(?:\.conflicts-\d+|\.restored|\.staging-.+)?$/.exec(
+    /^([A-Za-z0-9][A-Za-z0-9_-]{0,127})(?:\.conflicts-\d+|\.moved-\d+|\.restored|\.staging-.+)?$/.exec(
       entryName
     );
   return match?.[1] ?? null;

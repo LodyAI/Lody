@@ -2328,14 +2328,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     const run = (async () => {
       await previous?.catch(() => undefined);
       if (!hasWorktreeArtifactsCleaned(workdir)) return;
-      const { replaced, setAsideDir } = await runSetupKeepingLocalFiles(
-        workdir,
-        Date.now(),
-        runSetup
-      );
+      const { replaced } = await runSetupKeepingLocalFiles(workdir, Date.now(), runSetup);
       if (replaced.length > 0) {
         this.logger.info(
-          `[${sessionId}] Kept ${replaced.length} local file(s) over versions written while worktree setup ran; those are in ${setAsideDir}`
+          `[${sessionId}] Kept ${replaced.length} local file(s) over versions written while worktree setup ran; those were set aside in its reclaimed directory`
         );
       }
       await clearWorktreeArtifactsCleaned(workdir);
