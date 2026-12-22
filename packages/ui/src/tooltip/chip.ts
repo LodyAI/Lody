@@ -47,7 +47,7 @@ export const chip = stylex.create({
     // a person has no way to open: a tooltip is already the expansion.
     overflowWrap: 'break-word',
     opacity: 1,
-    transform: 'translateY(0)',
+    transform: 'none',
     transitionProperty: 'opacity, transform',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
@@ -55,12 +55,37 @@ export const chip = stylex.create({
   /**
    * Both ends of the rise, measured against the anchor rather than the page,
    * for the reason a menu's are: a tooltip flips to stay on screen, so it
-   * starts one step further from what it names on whichever side it landed.
+   * starts one step further from what it names on whichever side it landed
+   * (opacity-only under reduced motion).
    */
-  hiddenBelow: { opacity: 0, transform: `translateY(${tooltip.rise})` },
-  hiddenAbove: { opacity: 0, transform: `translateY(calc(-1 * ${tooltip.rise}))` },
-  hiddenAfter: { opacity: 0, transform: `translateX(${tooltip.rise})` },
-  hiddenBefore: { opacity: 0, transform: `translateX(calc(-1 * ${tooltip.rise}))` },
+  hiddenBelow: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateY(${tooltip.rise})`,
+    },
+  },
+  hiddenAbove: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateY(calc(-1 * ${tooltip.rise}))`,
+    },
+  },
+  hiddenAfter: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateX(${tooltip.rise})`,
+    },
+  },
+  hiddenBefore: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateX(calc(-1 * ${tooltip.rise}))`,
+    },
+  },
 });
 
 /** The hidden end of the rise for the side a tooltip actually landed on. */
