@@ -155,7 +155,7 @@ describe('the Lody Rust Engine setting in Beta features', () => {
     const text = container.textContent ?? '';
     expect(text).toContain('local-only workspaces do not.');
     expect(text).toContain(
-      'Existing encrypted workspaces open after pairing this computer again; recovery and member management are not available in this mode yet.'
+      'Existing encrypted workspaces open after pairing this computer again or restoring from recovery; member management is not available in this mode yet.'
     );
     expect(text).toContain('Changes apply after Lody restarts.');
   });

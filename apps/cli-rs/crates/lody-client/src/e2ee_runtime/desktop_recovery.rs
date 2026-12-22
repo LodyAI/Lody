@@ -1,8 +1,8 @@
 //! Desktop E2EE recovery adapters over `loro_e2ee` / `recovery.rs`.
 //!
-//! File dialogs stay in Electron Main as thin reverse-RPC host calls; `.lodyrecovery`
-//! files are read/written directly here at 0600 so file secrets never cross Main or
-//! renderer IPC.
+//! File dialogs and native passkey prompts stay in Electron Main as thin reverse-RPC
+//! host calls; `.lodyrecovery` files are read/written directly here at 0600 so file
+//! secrets never cross Main or renderer IPC.
 
 use super::LoroE2eeRuntimeEngine;
 use super::custody::write_atomic_0600;
@@ -11,11 +11,14 @@ use super::recovery::{
     cloud_cas_index, cloud_has_account_vault, cloud_put_and_optional_cas, cloud_put_entry,
     cloud_read_entry, cloud_read_index, cloud_replacement_state,
     fetch_and_verify_ledger_from_cloud, has_installed_custody, load_password_slots,
-    resolve_genesis_record_bytes, resolve_locator,
+    resolve_genesis_record_bytes, resolve_locator, revoke_prior_recovery_devices,
+    revoke_specific_recovery_device,
 };
 use crate::e2ee::E2eeCloudRpcPort;
 use crate::e2ee_endpoints::E2eeConvexEndpoint as Ep;
 use crate::util::random_bytes;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_core::GenesisHash;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_e2ee::clock::OsCryptoRng;
@@ -24,7 +27,9 @@ use loro_e2ee::loro_e2ee_core::kdf::Argon2idParams;
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{DeviceKind, LedgerView, MembershipId};
 use loro_e2ee::loro_e2ee_core::protocol::vault::{
     IndexUpdate, MAX_VAULT_PASSWORD_GENERATIONS, RecoveryVault, VaultCiphertext, VaultError,
-    normalize_recovery_password, open_recovery_file, password_wrap_entry_id,
+    VerifiedPasskeyPrf, VerifiedPasskeyRegistration, normalize_recovery_password,
+    open_recovery_file, passkey_entry_id, password_wrap_entry_id, verify_passkey_prf,
+    verify_passkey_registration,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,6 +41,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+const DESKTOP_PASSKEY_RP_ID: &str = "lody.ai";
+const VAULT_PRF_INPUT: &[u8] = b"lody-e2ee/vault-v1/prf-input\0";
 const DEFAULT_RECOVERY_FILENAME: &str = "lody-recovery.lodyrecovery";
 const MAX_RECOVERY_FILE_BYTES: usize = 4096;
 const MAX_RECOVERY_BUNDLE_INSPECT_BYTES: usize = 256 * 1024;
@@ -82,6 +89,7 @@ struct UnlockedDesktopVault {
     vault: RecoveryVault,
     file: Option<Zeroizing<Vec<u8>>>,
     password: Option<Zeroizing<String>>,
+    prf: Option<VerifiedPasskeyPrf>,
 }
 
 struct AccountWorkspaceRow {
@@ -128,10 +136,27 @@ fn payload_option_password(payload: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+fn validate_passkey_label(raw: Option<&str>, fallback: &str) -> PortResult<String> {
+    let collapsed: String = raw
+        .unwrap_or(fallback)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Match the 64-character desktop limit while respecting core's 128-byte UTF-8 ceiling.
+    if collapsed.is_empty() || collapsed.chars().count() > 64 || collapsed.len() > 128 {
+        return Err(rec_err(PortErrorKind::InvalidInput, "invalid-input"));
+    }
+    Ok(collapsed)
+}
+
 fn validate_password(raw: Option<&str>) -> PortResult<Zeroizing<String>> {
     let pw = raw.ok_or_else(|| rec_err(PortErrorKind::InvalidInput, "invalid-input"))?;
     drop(normalize_recovery_password(pw).map_err(map_vault_code)?);
     Ok(Zeroizing::new(pw.to_string()))
+}
+
+fn is_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn account_meta_path(engine: &LoroE2eeRuntimeEngine, account_id: &str) -> Option<PathBuf> {
@@ -335,6 +360,58 @@ async fn list_account_e2ee_workspaces(
     Ok(rows)
 }
 
+async fn desktop_enroll_passkey(
+    engine: &LoroE2eeRuntimeEngine,
+    vault_id: &str,
+    exclude_ids: &[Vec<u8>],
+) -> PortResult<Option<(VerifiedPasskeyRegistration, VerifiedPasskeyPrf)>> {
+    let pk = engine
+        .host_bridge
+        .passkey()
+        .ok_or_else(|| rec_err(PortErrorKind::Unavailable, "prf-unavailable"))?;
+    let user_handle =
+        hex::decode(vault_id).map_err(|_| rec_err(PortErrorKind::InvalidInput, "invalid-input"))?;
+    let Some(reg_out) = pk
+        .register_vault_passkey(
+            DESKTOP_PASSKEY_RP_ID,
+            &user_handle,
+            "Lody recovery vault",
+            VAULT_PRF_INPUT,
+            exclude_ids,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let cred_b64 = URL_SAFE_NO_PAD.encode(&reg_out.credential_id);
+    let reg =
+        verify_passkey_registration(&cred_b64, reg_out.prf_enabled).map_err(map_vault_code)?;
+    let prf = if let Some(raw_prf) = reg_out.prf_output {
+        let z = Zeroizing::new(raw_prf);
+        verify_passkey_prf(&cred_b64, reg_out.user_verified, Some(z.as_slice()))
+            .map_err(map_vault_code)?
+    } else {
+        let Some(assert_out) = pk
+            .authenticate_vault_passkey(
+                DESKTOP_PASSKEY_RP_ID,
+                VAULT_PRF_INPUT,
+                &[reg_out.credential_id],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let a_cred = URL_SAFE_NO_PAD.encode(&assert_out.credential_id);
+        let z = assert_out
+            .prf_output
+            .map(Zeroizing::new)
+            .ok_or_else(|| rec_err(PortErrorKind::Unavailable, "prf-unavailable"))?;
+        verify_passkey_prf(&a_cred, assert_out.user_verified, Some(z.as_slice()))
+            .map_err(map_vault_code)?
+    };
+    Ok(Some((reg, prf)))
+}
+
 async fn desktop_unlock_vault(
     engine: &LoroE2eeRuntimeEngine,
     cloud: &Arc<dyn E2eeCloudRpcPort>,
@@ -375,6 +452,7 @@ async fn desktop_unlock_vault(
                 vault,
                 file: Some(file_bytes),
                 password: None,
+                prf: None,
             })))
         }
         DesktopUnlockMethod::Password => {
@@ -409,9 +487,72 @@ async fn desktop_unlock_vault(
                 vault,
                 file: None,
                 password: Some(Zeroizing::new(pw.to_string())),
+                prf: None,
             })))
         }
-        DesktopUnlockMethod::Passkey => Err(rec_err(PortErrorKind::Unavailable, "prf-unavailable")),
+        DesktopUnlockMethod::Passkey => {
+            let pk = engine
+                .host_bridge
+                .passkey()
+                .ok_or_else(|| rec_err(PortErrorKind::Unavailable, "prf-unavailable"))?;
+            let Some(assert_out) = pk
+                .authenticate_vault_passkey(DESKTOP_PASSKEY_RP_ID, VAULT_PRF_INPUT, &[])
+                .await?
+            else {
+                return Ok(None);
+            };
+            let cred_id = URL_SAFE_NO_PAD.encode(&assert_out.credential_id);
+            let prf_bytes = assert_out
+                .prf_output
+                .map(Zeroizing::new)
+                .ok_or_else(|| rec_err(PortErrorKind::Unavailable, "prf-unavailable"))?;
+            let verified = verify_passkey_prf(
+                &cred_id,
+                assert_out.user_verified,
+                Some(prf_bytes.as_slice()),
+            )
+            .map_err(map_vault_code)?;
+            let hint_vid = assert_out
+                .user_handle
+                .as_deref()
+                .filter(|h| h.len() == 32)
+                .map(hex::encode);
+            let vault_id = match expected_vault_id {
+                Some(exp) => exp.to_string(),
+                None => match hint_vid {
+                    Some(v) => v,
+                    None => cloud_replacement_state(cloud)
+                        .await?
+                        .0
+                        .ok_or_else(|| rec_err(PortErrorKind::NotFound, "missing"))?,
+                },
+            };
+            let eid = passkey_entry_id(&vault_id, &cred_id).map_err(map_vault_code)?;
+            let wrap = cloud_read_entry(cloud, &vault_id, &eid)
+                .await?
+                .ok_or_else(|| rec_err(PortErrorKind::Forbidden, "authentication"))?;
+            let idx = cloud_read_index(cloud, &vault_id).await?;
+            let has_file = cloud_read_entry(cloud, &vault_id, &vault_id)
+                .await?
+                .is_some();
+            let vault = RecoveryVault::open_with_passkey(
+                &vault_id,
+                locator,
+                &verified,
+                &wrap,
+                idx.as_ref(),
+                None,
+                has_file,
+            )
+            .map_err(map_vault_code)?;
+            Ok(Some(Box::new(UnlockedDesktopVault {
+                vault_id,
+                vault,
+                file: None,
+                password: None,
+                prf: Some(verified),
+            })))
+        }
     }
 }
 
@@ -469,6 +610,9 @@ async fn unlock_desktop_runtime_vault(
             .await
     } else if let Some(ref pw) = unlocked.password {
         rt.unlock_recovery_vault_with_password(vault_id, locator, pw)
+            .await
+    } else if let Some(ref p) = unlocked.prf {
+        rt.unlock_recovery_vault_with_passkey(vault_id, locator, p)
             .await
     } else {
         return Err(rec_err(PortErrorKind::InvalidInput, "invalid-input"));
@@ -544,12 +688,23 @@ impl LoroE2eeRuntimeEngine {
         Ok(())
     }
 
+    async fn default_passkey_label_str(&self) -> String {
+        match self.host_bridge.passkey() {
+            Some(pk) => pk
+                .default_label()
+                .await
+                .unwrap_or_else(|_| "This device".to_string()),
+            None => "This device".to_string(),
+        }
+    }
+
     async fn provision_desktop_vault(
         &self,
         cloud: &Arc<dyn E2eeCloudRpcPort>,
         locator: &str,
         method: DesktopUnlockMethod,
         payload: &Value,
+        reserve_replacement: bool,
     ) -> PortResult<Option<Box<UnlockedDesktopVault>>> {
         let kdf = Argon2idParams::recovery_vault_v1();
         match method {
@@ -570,6 +725,16 @@ impl LoroE2eeRuntimeEngine {
                         .map_err(map_vault_code)?;
                 let vault_id = vault.vault_id().to_string();
                 save_recovery_file_atomic(Path::new(&path_str), &file_bytes, locator)?;
+                if reserve_replacement {
+                    drop(
+                        cloud
+                            .call_e2ee_endpoint(Ep::E2eeRecoveryVaultReserveReplacementVault {
+                                vault_id: vault_id.clone(),
+                            })
+                            .await
+                            .map_err(map_cloud_err)?,
+                    );
+                }
                 cloud_put_entry(cloud, &vault_id, &ct)
                     .await
                     .map_err(map_cloud_err)?;
@@ -578,6 +743,7 @@ impl LoroE2eeRuntimeEngine {
                     vault,
                     file: Some(file_bytes),
                     password: None,
+                    prf: None,
                 })))
             }
             DesktopUnlockMethod::Password => {
@@ -586,6 +752,16 @@ impl LoroE2eeRuntimeEngine {
                     RecoveryVault::create_with_password(locator, &pw, &kdf, &mut OsCryptoRng)
                         .map_err(map_vault_code)?;
                 let vault_id = vault.vault_id().to_string();
+                if reserve_replacement {
+                    drop(
+                        cloud
+                            .call_e2ee_endpoint(Ep::E2eeRecoveryVaultReserveReplacementVault {
+                                vault_id: vault_id.clone(),
+                            })
+                            .await
+                            .map_err(map_cloud_err)?,
+                    );
+                }
                 cloud_put_and_optional_cas(cloud, &vault_id, &ct, Some(&idx))
                     .await
                     .map_err(map_cloud_err)?;
@@ -594,10 +770,51 @@ impl LoroE2eeRuntimeEngine {
                     vault,
                     file: None,
                     password: Some(pw),
+                    prf: None,
                 })))
             }
             DesktopUnlockMethod::Passkey => {
-                Err(rec_err(PortErrorKind::Unavailable, "prf-unavailable"))
+                let fallback = self.default_passkey_label_str().await;
+                let label = validate_passkey_label(
+                    payload.get("label").and_then(Value::as_str),
+                    &fallback,
+                )?;
+                let vault_id = hex::encode(
+                    random_bytes::<32>()
+                        .map_err(|_| rec_err(PortErrorKind::Unavailable, "random-unavailable"))?,
+                );
+                let Some((reg, prf)) = desktop_enroll_passkey(self, &vault_id, &[]).await? else {
+                    return Ok(None);
+                };
+                let (vault, ct, idx) = RecoveryVault::create_with_passkey(
+                    &vault_id,
+                    locator,
+                    &reg,
+                    &prf,
+                    &label,
+                    &mut OsCryptoRng,
+                )
+                .map_err(map_vault_code)?;
+                if reserve_replacement {
+                    drop(
+                        cloud
+                            .call_e2ee_endpoint(Ep::E2eeRecoveryVaultReserveReplacementVault {
+                                vault_id: vault_id.clone(),
+                            })
+                            .await
+                            .map_err(map_cloud_err)?,
+                    );
+                }
+                cloud_put_and_optional_cas(cloud, &vault_id, &ct, Some(&idx))
+                    .await
+                    .map_err(map_cloud_err)?;
+                Ok(Some(Box::new(UnlockedDesktopVault {
+                    vault_id,
+                    vault,
+                    file: None,
+                    password: None,
+                    prf: Some(prf),
+                })))
             }
         }
     }
@@ -648,6 +865,18 @@ impl LoroE2eeRuntimeEngine {
             .insert(ws_id.to_string(), rec_meta.clone());
         save_account_meta(self, account_id, &acct_meta)?;
         Ok(rec_meta)
+    }
+
+    pub(super) async fn handle_desktop_recovery_passkey_available(&self) -> PortResult<Value> {
+        let available = match self.host_bridge.passkey() {
+            Some(pk) => pk.is_available().await.unwrap_or(false),
+            None => false,
+        };
+        Ok(json!({ "available": available }))
+    }
+
+    pub(super) async fn handle_desktop_recovery_passkey_default_label(&self) -> PortResult<Value> {
+        Ok(json!({ "label": self.default_passkey_label_str().await }))
     }
 
     pub(super) async fn handle_desktop_recent_account_security_events(&self) -> PortResult<Value> {
@@ -781,16 +1010,54 @@ impl LoroE2eeRuntimeEngine {
             payload.get("method").and_then(Value::as_str),
             DesktopUnlockMethod::File,
         )?;
+        let backup_ws_id = match payload.get("backupWorkspaceId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() && s.len() <= 128 => Some(s.clone()),
+            _ => return Err(rec_err(PortErrorKind::InvalidInput, "invalid-input")),
+        };
         let locator = resolve_locator(self, None, None)?;
         let Some(unlocked) = self
-            .provision_desktop_vault(&cloud, &locator, method, payload)
+            .provision_desktop_vault(&cloud, &locator, method, payload, false)
             .await?
         else {
             return Ok(json!({ "outcome": "cancelled" }));
         };
         let vault_id = unlocked.vault_id.clone();
-        self.save_vault_meta_and_cache(&account_id, unlocked.vault, false)
+        self.save_vault_meta_and_cache(&account_id, unlocked.vault.clone(), false)
             .await?;
+
+        if matches!(method, DesktopUnlockMethod::Passkey)
+            && let Some(ws_id) = backup_ws_id
+        {
+            let row = list_account_e2ee_workspaces(&cloud)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .find(|r| r.id == ws_id);
+            let result = if let Some(r) = row
+                && let Some(gh) = r.genesis_hash
+                && self
+                    .desktop_seal_one_workspace(
+                        &cloud,
+                        &account_id,
+                        &ws_id,
+                        &gh,
+                        &locator,
+                        &unlocked,
+                    )
+                    .await
+                    .is_ok()
+            {
+                json!({ "workspaceId": ws_id, "outcome": "Committed", "recoverable": true })
+            } else {
+                json!({ "workspaceId": ws_id, "outcome": "Failed", "recoverable": false })
+            };
+            return Ok(json!({
+                "outcome": "created",
+                "vaultId": vault_id,
+                "backup": { "outcome": "settled", "results": [result] },
+            }));
+        }
         Ok(json!({ "outcome": "created", "vaultId": vault_id }))
     }
 
@@ -1025,6 +1292,442 @@ impl LoroE2eeRuntimeEngine {
         self.save_vault_meta_and_cache(&account_id, unlocked.vault, false)
             .await?;
         Ok(json!({ "outcome": "settled", "results": results }))
+    }
+
+    pub(super) async fn handle_desktop_list_recovery_passkeys(
+        &self,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
+        let method = parse_method(
+            payload.get("method").and_then(Value::as_str),
+            DesktopUnlockMethod::File,
+        )?;
+        let locator = resolve_locator(self, None, None)?;
+        let Some(unlocked) = desktop_unlock_vault(
+            self,
+            &cloud,
+            &locator,
+            method,
+            payload_option_password(payload),
+            None,
+        )
+        .await?
+        else {
+            return Ok(json!({ "outcome": "cancelled" }));
+        };
+        let passkeys: Vec<Value> = unlocked
+            .vault
+            .index()
+            .passkeys
+            .iter()
+            .map(|p| json!({ "entryId": p.entry_id, "label": p.label }))
+            .collect();
+        self.save_vault_meta_and_cache(&account_id, unlocked.vault, false)
+            .await?;
+        Ok(json!({ "outcome": "listed", "passkeys": passkeys, "pending": [] }))
+    }
+
+    pub(super) async fn handle_desktop_add_recovery_passkey(
+        &self,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
+        let label = validate_passkey_label(payload.get("label").and_then(Value::as_str), "")?;
+        let method = parse_method(
+            payload.get("method").and_then(Value::as_str),
+            DesktopUnlockMethod::File,
+        )?;
+        let locator = resolve_locator(self, None, None)?;
+        let Some(mut unlocked) = desktop_unlock_vault(
+            self,
+            &cloud,
+            &locator,
+            method,
+            payload_option_password(payload),
+            None,
+        )
+        .await?
+        else {
+            return Ok(json!({ "outcome": "cancelled" }));
+        };
+        let exclude: Vec<Vec<u8>> = unlocked
+            .vault
+            .index()
+            .passkeys
+            .iter()
+            .filter_map(|p| URL_SAFE_NO_PAD.decode(&p.credential_id).ok())
+            .collect();
+        let Some((reg, prf)) = desktop_enroll_passkey(self, &unlocked.vault_id, &exclude).await?
+        else {
+            return Ok(json!({ "outcome": "cancelled" }));
+        };
+        let (prf_ct, idx_opt) = unlocked
+            .vault
+            .add_passkey(&reg, &prf, &label, &mut OsCryptoRng)
+            .map_err(map_vault_code)?;
+        cloud_put_and_optional_cas(&cloud, &unlocked.vault_id, &prf_ct, idx_opt.as_ref())
+            .await
+            .map_err(map_cloud_err)?;
+        let count = unlocked.vault.index().passkeys.len();
+        self.save_vault_meta_and_cache(&account_id, unlocked.vault, false)
+            .await?;
+        Ok(json!({ "outcome": "added", "passkeys": count }))
+    }
+
+    pub(super) async fn handle_desktop_remove_recovery_passkey(
+        &self,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
+        let entry_id = payload
+            .get("entryId")
+            .and_then(Value::as_str)
+            .filter(|s| is_hex_64(s))
+            .ok_or_else(|| rec_err(PortErrorKind::InvalidInput, "invalid-input"))?;
+        let method = parse_method(
+            payload.get("method").and_then(Value::as_str),
+            DesktopUnlockMethod::File,
+        )?;
+        let locator = resolve_locator(self, None, None)?;
+        let Some(mut unlocked) = desktop_unlock_vault(
+            self,
+            &cloud,
+            &locator,
+            method,
+            payload_option_password(payload),
+            None,
+        )
+        .await?
+        else {
+            return Ok(json!({ "outcome": "cancelled" }));
+        };
+        let idx = unlocked
+            .vault
+            .remove_passkey(entry_id, &mut OsCryptoRng)
+            .map_err(map_vault_code)?;
+        cloud_cas_index(&cloud, &unlocked.vault_id, &idx)
+            .await
+            .map_err(map_cloud_err)?;
+        let removed_ok = cloud_delete_unreferenced(&cloud, &unlocked.vault_id, entry_id, &idx)
+            .await
+            .is_ok();
+        let passkeys: Vec<Value> = unlocked
+            .vault
+            .index()
+            .passkeys
+            .iter()
+            .map(|p| json!({ "entryId": p.entry_id, "label": p.label }))
+            .collect();
+        self.save_vault_meta_and_cache(&account_id, unlocked.vault, false)
+            .await?;
+        Ok(json!({
+            "outcome": if removed_ok { "removed" } else { "incomplete" },
+            "passkeys": passkeys,
+            "pending": [],
+        }))
+    }
+
+    pub(super) async fn handle_desktop_begin_recovery_replacement(&self) -> PortResult<Value> {
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
+        let (current_opt, replacing_opt) = cloud_replacement_state(&cloud)
+            .await
+            .map_err(map_cloud_err)?;
+        if replacing_opt.is_some() {
+            return Err(rec_err(PortErrorKind::Conflict, "replacing"));
+        }
+        if current_opt.is_none() {
+            return Err(rec_err(PortErrorKind::NotFound, "missing"));
+        }
+        let locator = resolve_locator(self, None, None)?;
+        let Some(unlocked) = self
+            .provision_desktop_vault(
+                &cloud,
+                &locator,
+                DesktopUnlockMethod::File,
+                &json!({}),
+                true,
+            )
+            .await?
+        else {
+            return Ok(json!({ "outcome": "cancelled" }));
+        };
+        let mut meta = load_account_meta(self, &account_id);
+        sync_meta_from_vault(&mut meta, &unlocked.vault, true);
+        meta.replacing_admitted_r.clear();
+        save_account_meta(self, &account_id, &meta)?;
+        Ok(json!({ "outcome": "begun", "vaultId": unlocked.vault_id }))
+    }
+
+    async fn desktop_finish_replacement(
+        &self,
+        cloud: &Arc<dyn E2eeCloudRpcPort>,
+        account_id: &str,
+        old_vid: &str,
+        locator: &str,
+        unlocked: UnlockedDesktopVault,
+        compromised: bool,
+    ) -> PortResult<Value> {
+        let mut meta = load_account_meta(self, account_id);
+        let mut covered = Vec::new();
+        for row in list_account_e2ee_workspaces(cloud).await? {
+            let Some(ref gh) = row.genesis_hash else {
+                continue;
+            };
+            let Ok(genesis) = GenesisHash::parse_lowercase_hex(gh) else {
+                continue;
+            };
+            let gid = genesis.into_bytes();
+            let held = has_installed_custody(self, gid)
+                .await
+                .map_err(|_| rec_err(PortErrorKind::Internal, "storage"))?;
+            if !held {
+                continue;
+            }
+            let ws = WorkspaceId(row.id.clone());
+            let rt = self
+                .resolve_desktop_runtime_for_command(&ws, Some(gid))
+                .await?;
+            if rt.is_locked().await || !self.is_workspace_unlocked(&ws) {
+                Box::pin(rt.unlock())
+                    .await
+                    .map_err(|e| self.handle_runtime_err(&ws, e))?;
+                self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
+                    ws.clone(),
+                    genesis,
+                ))?;
+                self.finish_workspace_unlock(&ws).await?;
+            }
+            let member = rt
+                .member_id()
+                .await
+                .ok_or_else(|| rec_err(PortErrorKind::Forbidden, "authentication"))?;
+            covered.push((row.id, gh.clone(), ws, gid, rt, member));
+        }
+
+        // Phase 1 (compromised only): revoke old recovery devices everywhere first.
+        if compromised {
+            for (_, _, ws, gid, rt, member) in &covered {
+                Box::pin(revoke_prior_recovery_devices(
+                    self, cloud, ws, rt, *gid, *member, [0u8; 32],
+                ))
+                .await
+                .map_err(map_cloud_err)?;
+            }
+        }
+
+        // Phase 2: seal every covered workspace into the new vault before revoking any old R.
+        let mut admitted_keep: Vec<([u8; 32], usize)> = Vec::with_capacity(covered.len());
+        for (idx, (ws_id, gh, _, _, _, _)) in covered.iter().enumerate() {
+            let rec_meta = self
+                .desktop_seal_one_workspace(cloud, account_id, ws_id, gh, locator, &unlocked)
+                .await?;
+            let keep_r: [u8; 32] = hex::decode(&rec_meta.recovery_device_id)
+                .ok()
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or([0u8; 32]);
+            meta.workspaces.insert(ws_id.clone(), rec_meta.clone());
+            meta.replacing_admitted_r
+                .insert(ws_id.clone(), rec_meta.recovery_device_id);
+            save_account_meta(self, account_id, &meta)?;
+            admitted_keep.push((keep_r, idx));
+        }
+
+        // Phase 3 (non-compromised): only once every workspace is backed up in the new vault,
+        // revoke the superseded old recovery devices.
+        if !compromised {
+            for (keep_r, idx) in admitted_keep {
+                let (_, _, ws, gid, rt, member) = &covered[idx];
+                Box::pin(revoke_prior_recovery_devices(
+                    self, cloud, ws, rt, *gid, *member, keep_r,
+                ))
+                .await
+                .map_err(map_cloud_err)?;
+            }
+        }
+
+        // Phase 4: promote the new vault and retire the old one last.
+        drop(
+            cloud
+                .call_e2ee_endpoint(Ep::E2eeRecoveryVaultFinishReplacement {
+                    old_vault_id: old_vid.to_string(),
+                    new_vault_id: unlocked.vault_id,
+                })
+                .await
+                .map_err(map_cloud_err)?,
+        );
+        sync_meta_from_vault(&mut meta, &unlocked.vault, false);
+        meta.replacing_vault_id = None;
+        meta.replacing_methods = None;
+        meta.replacing_admitted_r.clear();
+        save_account_meta(self, account_id, &meta)?;
+        *self.cached_recovery_vault.lock().await = Some(unlocked.vault);
+        Ok(json!({ "outcome": "Committed" }))
+    }
+
+    pub(super) async fn handle_desktop_continue_recovery_replacement(
+        &self,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
+        let (old_vid_opt, new_vid_opt) = cloud_replacement_state(&cloud)
+            .await
+            .map_err(map_cloud_err)?;
+        let old_vid = old_vid_opt.ok_or_else(|| rec_err(PortErrorKind::NotFound, "missing"))?;
+        let new_vid = new_vid_opt.ok_or_else(|| rec_err(PortErrorKind::NotFound, "missing"))?;
+        let compromised = payload
+            .get("compromised")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let method = parse_method(
+            payload.get("method").and_then(Value::as_str),
+            DesktopUnlockMethod::File,
+        )?;
+        let locator = resolve_locator(self, None, None)?;
+        let Some(unlocked) = desktop_unlock_vault(
+            self,
+            &cloud,
+            &locator,
+            method,
+            payload_option_password(payload),
+            Some(&new_vid),
+        )
+        .await?
+        else {
+            return Ok(json!({ "outcome": "cancelled" }));
+        };
+        self.desktop_finish_replacement(
+            &cloud,
+            &account_id,
+            &old_vid,
+            &locator,
+            *unlocked,
+            compromised,
+        )
+        .await
+    }
+
+    pub(super) async fn handle_desktop_replace_recovery_vault(
+        &self,
+        payload: &Value,
+    ) -> PortResult<Value> {
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
+        let (old_vid_opt, rep_opt) = cloud_replacement_state(&cloud)
+            .await
+            .map_err(map_cloud_err)?;
+        if rep_opt.is_some() {
+            return Err(rec_err(PortErrorKind::Conflict, "replacing"));
+        }
+        let old_vid = old_vid_opt.ok_or_else(|| rec_err(PortErrorKind::NotFound, "missing"))?;
+        let compromised = payload
+            .get("compromised")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let method = parse_method(
+            payload.get("method").and_then(Value::as_str),
+            DesktopUnlockMethod::File,
+        )?;
+        let locator = resolve_locator(self, None, None)?;
+        let Some(unlocked) = self
+            .provision_desktop_vault(&cloud, &locator, method, payload, true)
+            .await?
+        else {
+            return Ok(json!({ "outcome": "cancelled" }));
+        };
+        self.save_vault_meta_and_cache(&account_id, unlocked.vault.clone(), true)
+            .await?;
+        self.desktop_finish_replacement(
+            &cloud,
+            &account_id,
+            &old_vid,
+            &locator,
+            *unlocked,
+            compromised,
+        )
+        .await
+    }
+
+    pub(super) async fn handle_desktop_abandon_recovery_replacement(&self) -> PortResult<Value> {
+        let cloud = self.require_cloud_rpc().map_err(map_cloud_err)?;
+        let account_id = self.current_account_id().await.map_err(map_cloud_err)?;
+        let Some(rep_vid) = cloud_replacement_state(&cloud)
+            .await
+            .map_err(map_cloud_err)?
+            .1
+        else {
+            return Ok(json!({ "outcome": "Committed" }));
+        };
+        let mut meta = load_account_meta(self, &account_id);
+        if !meta.replacing_admitted_r.is_empty() {
+            let rows = list_account_e2ee_workspaces(&cloud).await?;
+            for (ws_id, new_r_hex) in meta.replacing_admitted_r.clone() {
+                let target_r: Option<[u8; 32]> =
+                    hex::decode(&new_r_hex).ok().and_then(|v| v.try_into().ok());
+                if let Some(target_r) = target_r
+                    && let Some(row) = rows.iter().find(|r| r.id == ws_id)
+                    && let Some(ref gh) = row.genesis_hash
+                    && let Ok(genesis) = GenesisHash::parse_lowercase_hex(gh)
+                {
+                    let gid = genesis.into_bytes();
+                    if has_installed_custody(self, gid).await.unwrap_or(false) {
+                        let ws = WorkspaceId(ws_id.clone());
+                        let rt = self
+                            .resolve_desktop_runtime_for_command(&ws, Some(gid))
+                            .await?;
+                        if rt.is_locked().await || !self.is_workspace_unlocked(&ws) {
+                            Box::pin(rt.unlock())
+                                .await
+                                .map_err(|e| self.handle_runtime_err(&ws, e))?;
+                            self.commit_verified_pin(VerifiedPinProof::from_verified_ledger(
+                                ws.clone(),
+                                genesis,
+                            ))?;
+                            self.finish_workspace_unlock(&ws).await?;
+                        }
+                        if let Some(member) = rt.member_id().await {
+                            Box::pin(revoke_specific_recovery_device(
+                                self, &cloud, &ws, &rt, gid, member, target_r,
+                            ))
+                            .await
+                            .map_err(map_cloud_err)?;
+                        }
+                    }
+                }
+                meta.replacing_admitted_r.remove(&ws_id);
+                if meta
+                    .workspaces
+                    .get(&ws_id)
+                    .is_some_and(|w| w.recovery_device_id == new_r_hex)
+                {
+                    meta.workspaces.remove(&ws_id);
+                }
+                save_account_meta(self, &account_id, &meta)?;
+            }
+        }
+        drop(
+            cloud
+                .call_e2ee_endpoint(Ep::E2eeRecoveryVaultAbandonReplacement {
+                    vault_id: rep_vid.clone(),
+                })
+                .await
+                .map_err(map_cloud_err)?,
+        );
+        meta.replacing_vault_id = None;
+        meta.replacing_methods = None;
+        meta.replacing_admitted_r.clear();
+        save_account_meta(self, &account_id, &meta)?;
+        let mut guard = self.cached_recovery_vault.lock().await;
+        if guard.as_ref().is_some_and(|v| v.vault_id() == rep_vid) {
+            *guard = None;
+        }
+        drop(guard);
+        Ok(json!({ "outcome": "Committed" }))
     }
 
     pub(super) async fn handle_desktop_inspect_recovery_file(&self) -> PortResult<Value> {
