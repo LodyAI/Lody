@@ -140,6 +140,18 @@ pub trait PasskeyAssertionPort: Send + Sync {
     }
 }
 
+/// Native save/open file dialog bridge for `.lodyrecovery` files.
+///
+/// The host only selects a file path; `lody-app-server` reads and writes the secret file directly.
+#[async_trait]
+pub trait RecoveryFileDialogPort: Send + Sync {
+    /// Opens a native save dialog and returns the selected path, or `None` when cancelled.
+    async fn choose_save_path(&self, default_path: &str) -> PortResult<Option<String>>;
+
+    /// Opens a native open dialog and returns the selected path, or `None` when cancelled.
+    async fn choose_open_path(&self) -> PortResult<Option<String>>;
+}
+
 /// Host capability bridge supplied by the embedding shell (Desktop Electron, iOS, or Android).
 #[async_trait]
 pub trait ClientHostBridge: Send + Sync {
@@ -219,6 +231,11 @@ pub trait ClientHostBridge: Send + Sync {
 
     /// Optional native passkey assertion bridge.
     fn passkey(&self) -> Option<&dyn PasskeyAssertionPort> {
+        None
+    }
+
+    /// Optional native file dialog bridge for `.lodyrecovery` save/open paths.
+    fn recovery_file_dialog(&self) -> Option<&dyn RecoveryFileDialogPort> {
         None
     }
 

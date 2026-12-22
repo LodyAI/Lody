@@ -7,8 +7,9 @@ use lody_app_protocol::{
     ClientStatusDto, DaemonStartParams, DaemonStatusResult, DaemonStopParams, DaemonStopResult,
     E2eeStateDto, FileResolveLocalParams, FileResolveLocalResult, HostAuthTokenParams,
     HostAuthTokenResult, HostKekUnwrapParams, HostKekUnwrapResult, HostKekWrapParams,
-    HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult, MachineRpcParams,
-    MachineRpcResult, McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
+    HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult,
+    HostRecoveryFileDialogParams, HostRecoveryFileDialogResult, MachineRpcParams, MachineRpcResult,
+    McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
     McpToolDescriptor, PreviewEndpointInfo, PreviewEndpointReportParams,
     PreviewEndpointReportResult, PreviewEndpointRevokeParams, PreviewEndpointRevokeResult,
     PreviewEndpointStatusParams, PreviewEndpointStatusResult, ProfileSwitchParams,
@@ -18,7 +19,7 @@ use lody_app_protocol::{
 use lody_client::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply,
     ClientStartConfig, ClientStatus, E2eeState, ExternalDocBridgePort, KekCustodyPort,
-    LodyClientPort, PasskeyAssertionPort, SessionEvent,
+    LodyClientPort, PasskeyAssertionPort, RecoveryFileDialogPort, SessionEvent,
 };
 use lody_core::{
     BackendCapabilities, BackendNetworkPolicy, OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile,
@@ -110,6 +111,29 @@ impl RemoteDesktopHostBridge {
             PortError::new(
                 PortErrorKind::Internal,
                 format!("invalid host/passkey-assert response: {e}"),
+            )
+        })
+    }
+
+    /// Sends a direct `host/recovery-file-dialog` reverse request to `DesktopHost`.
+    pub async fn recovery_file_dialog(
+        &self,
+        params: HostRecoveryFileDialogParams,
+    ) -> PortResult<HostRecoveryFileDialogResult> {
+        let value = serde_json::to_value(params)
+            .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
+        let res = self
+            .coordinator
+            .send_reverse_request_with_timeout(
+                lody_app_protocol::METHOD_HOST_RECOVERY_FILE_DIALOG,
+                value,
+                None,
+            )
+            .await?;
+        serde_json::from_value(res).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("invalid host/recovery-file-dialog response: {e}"),
             )
         })
     }
@@ -263,6 +287,35 @@ impl PasskeyAssertionPort for RemoteDesktopHostBridge {
 }
 
 #[async_trait]
+impl RecoveryFileDialogPort for RemoteDesktopHostBridge {
+    async fn choose_save_path(&self, default_path: &str) -> PortResult<Option<String>> {
+        let res = self
+            .recovery_file_dialog(HostRecoveryFileDialogParams {
+                mode: "save".to_string(),
+                default_path: Some(default_path.to_string()),
+            })
+            .await?;
+        if res.canceled {
+            return Ok(None);
+        }
+        Ok(res.file_path.filter(|p| !p.trim().is_empty()))
+    }
+
+    async fn choose_open_path(&self) -> PortResult<Option<String>> {
+        let res = self
+            .recovery_file_dialog(HostRecoveryFileDialogParams {
+                mode: "open".to_string(),
+                default_path: None,
+            })
+            .await?;
+        if res.canceled {
+            return Ok(None);
+        }
+        Ok(res.file_path.filter(|p| !p.trim().is_empty()))
+    }
+}
+
+#[async_trait]
 impl ClientHostBridge for RemoteDesktopHostBridge {
     async fn current_auth_token(&self, server_id: &ServerId) -> PortResult<Option<String>> {
         let fallback_origin = self.default_target_origin.read().clone();
@@ -343,6 +396,10 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
     }
 
     fn passkey(&self) -> Option<&dyn PasskeyAssertionPort> {
+        Some(self)
+    }
+
+    fn recovery_file_dialog(&self) -> Option<&dyn RecoveryFileDialogPort> {
         Some(self)
     }
 }

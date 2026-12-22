@@ -51,7 +51,8 @@ pub use e2ee_runtime::{
 };
 pub use host_bridge::{
     ClientHostBridge, KekCustodyPort, PasskeyAssertionOutcome, PasskeyAssertionPort,
-    PasskeyRegistrationOutcome, RemoteFeatureRpcReply, RemoteMachineRpcPort,
+    PasskeyRegistrationOutcome, RecoveryFileDialogPort, RemoteFeatureRpcReply,
+    RemoteMachineRpcPort,
 };
 pub use lody_mobile_projection::{
     RUNTIME_ENGINE_NAME, RUNTIME_ERROR_CODE_INVALID_PARAMS, RUNTIME_ERROR_CODE_NOT_READY,

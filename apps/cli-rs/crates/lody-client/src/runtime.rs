@@ -2101,6 +2101,16 @@ fn is_e2ee_control_or_read_action(action: &str) -> bool {
             | "desktop_remove_member"
             | "desktop_set_member_role"
             | "desktop_transfer_ownership"
+            | "desktop_recovery_replacement_plan"
+            | "desktop_recent_account_security_events"
+            | "desktop_create_recovery_vault"
+            | "desktop_save_recovery_vault_file"
+            | "desktop_set_recovery_password"
+            | "desktop_remove_recovery_password"
+            | "desktop_setup_workspace_recovery"
+            | "desktop_setup_recovery_for_workspaces"
+            | "desktop_inspect_recovery_file"
+            | "desktop_restore_from_recovery_file"
     )
 }
 
