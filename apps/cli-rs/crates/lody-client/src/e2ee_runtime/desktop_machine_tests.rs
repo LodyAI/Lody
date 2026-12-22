@@ -19,6 +19,7 @@ pub(crate) struct MachineRelay {
     sharing: BTreeMap<[String; 4], Vec<Value>>,
     lose_next_commit_reply: bool,
     lose_next_admission_reply: bool,
+    pub(crate) lose_next_mailbox_reply: bool,
 }
 
 /// The contract's `E2eeMachineSharingScope`: the backend finds a policy by all of it.
@@ -374,6 +375,23 @@ async fn desktop_remote_machine_pairing_resumes_when_the_key_send_fails() {
     assert_eq!(approved, json!({ "admitted": true, "ready": true }));
     assert!(team.holds_current_key(&machine).await);
     assert_eq!(team.inspect_pairing(&begun).await["status"], "ready");
+}
+
+#[tokio::test]
+async fn desktop_remote_machine_pairing_resumes_when_the_key_send_reply_is_lost() {
+    let team = Team::new().await;
+    let begun = team.begin_pairing().await;
+    let machine = team.claim(&begun, "m-unsure");
+    let seen = team.inspect_pairing(&begun).await;
+
+    team.cloud.members.lock().machines.lose_next_mailbox_reply = true;
+    team.approve_pairing(&begun, &seen)
+        .await
+        .expect_err("the key send was not confirmed");
+    let admitted = team.inspect_pairing(&begun).await;
+    let approved = team.approve_pairing(&begun, &admitted).await.unwrap();
+    assert_eq!(approved, json!({ "admitted": true, "ready": true }));
+    assert!(team.holds_current_key(&machine).await);
 }
 
 #[test]

@@ -2424,6 +2424,9 @@ impl LoroE2eeRuntimeEngine {
         id_hasher.update(b"\0");
         id_hasher.update(target.device_id);
         id_hasher.update(view.epoch.to_be_bytes());
+        // Each sealing differs, and the mailbox refuses a different one under a used id,
+        // so approving again after a lost reply needs an id of its own.
+        id_hasher.update(frame_hex.as_bytes());
         let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
         let receipt = cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {

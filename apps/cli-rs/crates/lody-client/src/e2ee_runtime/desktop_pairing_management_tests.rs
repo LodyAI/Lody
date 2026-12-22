@@ -536,11 +536,18 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                 ..
             } => {
                 self.members.lock().take_mailbox_fault()?;
-                self.mailbox
-                    .lock()
-                    .entry(workspace_id)
-                    .or_default()
-                    .push((id, frame_hex.clone()));
+                {
+                    let mut mailbox = self.mailbox.lock();
+                    let stored = mailbox.entry(workspace_id).or_default();
+                    // The reference mailbox refuses a different envelope under a used id.
+                    if stored.iter().any(|(i, f)| *i == id && *f != frame_hex) {
+                        return Err(PortError::new(PortErrorKind::Conflict, "replay"));
+                    }
+                    stored.push((id, frame_hex.clone()));
+                }
+                if std::mem::take(&mut self.members.lock().machines.lose_next_mailbox_reply) {
+                    return Err(PortError::new(PortErrorKind::Unavailable, "network down"));
+                }
                 Ok(json!({ "ok": true, "frameHex": frame_hex }))
             }
             E2eeConvexEndpoint::E2eeMailboxFetch { workspace_id, .. } => {
