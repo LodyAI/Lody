@@ -32,6 +32,7 @@ import {
   Files,
   GitPullRequest,
   MessageSquare,
+  MessagesSquare,
   MonitorPlay,
   Plus,
   Smartphone,
@@ -569,6 +570,8 @@ export function SidePanelTabIcon({
     return <Spinner className={stylex.props(styles.busySpinner).className} />;
   }
   switch (tab.kind) {
+    case 'sub-conversations':
+      return <MessagesSquare {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'files':
       return <Files {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'changes':

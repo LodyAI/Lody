@@ -214,6 +214,7 @@ import {
   getSidePanelTabSelection,
   getSidePanelTabStateAfterClose,
   getSideSessionPanelTabId,
+  isDetachableSidePanelKind,
   isMultiInstanceSidePanelKind,
   isPersistablePanelInstanceKind,
   isPersistableSidePanelSelection,
@@ -469,6 +470,7 @@ import {
   buildSessionCreateAcpAnalyticsProperties,
 } from '@/lib/session-create-analytics';
 import { persistAgentSessionDefaults } from '@/lib/local-storage-cache';
+import { SubConversationsPanel, useHasSubConversations } from './sub-conversations-panel';
 import { SessionChangesSidebar } from './session-changes-sidebar';
 
 type ViewerOpenDestination =
@@ -1461,9 +1463,9 @@ const SessionDetail = ({
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const detachedWorkspaceId = currentWorkspaceId ?? runtime?.workspaceId ?? null;
   const activeSidebarTabKind = activeSidebarTab ? parseSidePanelKindFromId(activeSidebarTab) : null;
-  const detachedCloseHandlerRef = useRef<
-    (tabId: string, kind: SessionScopedDetachedKind) => void
-  >(() => {});
+  const detachedCloseHandlerRef = useRef<(tabId: string, kind: SessionScopedDetachedKind) => void>(
+    () => {}
+  );
   const activeSessionDetachedBridgeRef = useRef<ActiveSessionDetachedBridge | null>(null);
   const consumePendingRedockRef = useRef<(request: PendingSessionRedockRequest) => void>(() => {});
   const detachedPanels = useSessionDetachedPanels({
@@ -5272,6 +5274,12 @@ const SessionDetail = ({
     ]
   );
 
+  const hasSubConversations = useHasSubConversations(isMobile ? null : sessionId);
+  // Keep an open panel closeable when its last conversation is archived.
+  const showSubConversations =
+    hasSubConversations ||
+    openedPanelInstances.some((instance) => instance.kind === 'sub-conversations');
+
   // Fixed panels are persistable side-panel tabs; Side Chat is an action that
   // creates a new durable session instead, so the two lists stay separate and
   // only merge for display.
@@ -5290,6 +5298,13 @@ const SessionDetail = ({
         kind: 'changes',
       },
     ];
+    if (showSubConversations) {
+      options.unshift({
+        id: 'sub-conversations',
+        label: t('sessions.detailTabs.subConversations', 'Sub-conversations'),
+        kind: 'sub-conversations',
+      });
+    }
     if (activeBrowserSession) {
       options.push({
         id: 'browser',
@@ -5327,6 +5342,7 @@ const SessionDetail = ({
     activeIosSimulatorSession,
     activeAndroidEmulatorSession,
     activePrTab,
+    showSubConversations,
     t,
   ]);
   const sideChatOption = useMemo<SessionSidePanelOption | null>(() => {
@@ -6101,7 +6117,7 @@ const SessionDetail = ({
 
   // Multi-instance panels (Browser, iOS Simulator, Android Emulator) and Side Chat
   // always remain in the `+` menu so users can open as many instances as needed.
-  // Singleton panels (Files, All Changes, PR) hide while already open.
+  // Singleton panels hide while already open.
   const availableSidePanelOptions = useMemo(() => {
     const openedSingletons = new Set<string>(
       openedPanelInstances
@@ -6298,7 +6314,7 @@ const SessionDetail = ({
     (tabId: string, coords?: { screenX?: number; screenY?: number }) => {
       const tab = allSidePanelTabById.get(tabId);
       const kind = tab?.kind ?? parseSidePanelKindFromId(tabId);
-      if (!kind) return;
+      if (!kind || !isDetachableSidePanelKind(kind)) return;
       const title = resolveDetachedWindowTitle(kind, tab?.label ?? tabId);
       const afterDetachOpened = (opened: boolean) => {
         if (!opened) return;
@@ -6385,7 +6401,9 @@ const SessionDetail = ({
         return;
       }
 
-      void detachedPanels.detachSessionScopedTab(tabId, kind, title, coords).then(afterDetachOpened);
+      void detachedPanels
+        .detachSessionScopedTab(tabId, kind, title, coords)
+        .then(afterDetachOpened);
     },
     [
       activeAndroidEmulatorSession,
@@ -8405,6 +8423,11 @@ const SessionDetail = ({
       onOpenChangesDiff?: (filePath: string, filePaths: string[]) => void;
     }
   ): ReactNode => {
+    if (kind === 'sub-conversations') {
+      return visible ? (
+        <SubConversationsPanel sessionId={sessionId} onOpenSession={handleNavigateSession} />
+      ) : null;
+    }
     if (kind === 'files') {
       return (
         <FileTreeView
