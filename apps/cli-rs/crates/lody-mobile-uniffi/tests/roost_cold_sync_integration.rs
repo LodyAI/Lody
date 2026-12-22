@@ -2018,6 +2018,8 @@ fn warm_session_retry_pending_input_pulls_fresh_meta_for_roost_retirement_and_ar
         let sid_retire = SessionId("33333333-3333-4333-8333-333333333301".to_string());
         let sid_roost = SessionId("33333333-3333-4333-8333-333333333302".to_string());
 
+        let sid_deleted = SessionId("33333333-3333-4333-8333-333333333303".to_string());
+        let sid_loro = SessionId("33333333-3333-4333-8333-333333333304".to_string());
         let e2ee_a = Arc::new(PlaintextE2eeEngine::new([0x93u8; 32]));
         let e2ee_b = Arc::new(PlaintextE2eeEngine::new([0x94u8; 32]));
         e2ee_a.set_plaintext(&ws);
@@ -2046,6 +2048,8 @@ fn warm_session_retry_pending_input_pulls_fresh_meta_for_roost_retirement_and_ar
         seed_machine(&ns_a, &ws, "m-warm", v5_caps, None).await;
         seed_session_meta(&ns_a, &sid_retire, "m-warm", true).await;
         seed_session_meta(&ns_a, &sid_roost, "m-warm", true).await;
+        seed_session_meta(&ns_a, &sid_deleted, "m-warm", true).await;
+        seed_session_meta(&ns_a, &sid_loro, "m-warm", false).await;
         let _ = ns_a.sync_all(None).await.expect("a push initial");
 
         // Warm Engine B with local `:meta` before Engine A applies remote transitions.
@@ -2058,6 +2062,8 @@ fn warm_session_retry_pending_input_pulls_fresh_meta_for_roost_retirement_and_ar
         ns_a.meta()
             .batch(
                 vec![
+                    mark_doc_deleted(session_doc_id(&sid_deleted)),
+                    mark_doc_deleted(session_doc_id(&sid_loro)),
                     set_doc_meta_field(
                         format!("session-{}", sid_retire.0),
                         "lastHandledUserMsgId",
@@ -2123,19 +2129,30 @@ fn warm_session_retry_pending_input_pulls_fresh_meta_for_roost_retirement_and_ar
             .expect_err("cannot steer a session deleted by the peer");
         assert_eq!(deleted.kind, PortErrorKind::NotFound);
 
-        // 2. Warm Roost session on Engine B MUST reload `:meta` after pull and reject archived session.
-        let arch_err = rt_b
-            .runtime_call(
-                Some(&ws),
-                "retryPendingInput",
-                json!({ "sessionId": sid_roost.0, "inputId": "u-roost-arch" }),
-            )
-            .await
-            .expect_err(
-                "warm Roost retryPendingInput must fail closed on remotely archived session",
-            );
-        assert_eq!(arch_err.kind, PortErrorKind::Conflict);
-        assert_eq!(arch_err.message, "session_not_ready");
+        // A terminal result clears the pending input without dispatching it.
+        for sid in [&sid_roost, &sid_deleted] {
+            let result = rt_b
+                .runtime_call(
+                    Some(&ws),
+                    "retryPendingInput",
+                    json!({ "sessionId": sid.0, "inputId": "u-roost-arch" }),
+                )
+                .await
+                .expect("retired Roost session");
+            assert_eq!(result, json!({"state": "terminal"}));
+        }
+        // Neither a Loro tombstone nor a cache miss proves a deleted Roost session.
+        for id in [sid_loro.0.as_str(), "33333333-3333-4333-8333-333333333305"] {
+            let err = rt_b
+                .runtime_call(
+                    Some(&ws),
+                    "retryPendingInput",
+                    json!({ "sessionId": id, "inputId": "u-missing" }),
+                )
+                .await
+                .expect_err("unknown session");
+            assert_eq!(err.kind, PortErrorKind::NotFound);
+        }
 
         drop(rt_b.stop().await);
         drop(rt_a.stop().await);

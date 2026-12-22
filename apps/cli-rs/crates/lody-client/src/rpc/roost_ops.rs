@@ -112,6 +112,8 @@ pub(crate) enum RoostUserTurnLookup {
         entry: Value,
         primary_turn_id: String,
     },
+    /// A local nonterminal row cannot establish delivery while the remote pull failed.
+    UnverifiedPullFailed,
     /// Primary Roost turn exists but was superseded by a sealed `supersession` turn.
     Superseded,
     /// Absent from the session's Roost stream.
@@ -2588,6 +2590,12 @@ pub(crate) async fn lookup_roost_user_turn(
         });
     }
 
+    if pull_err.is_some()
+        && !has_assistant_reply
+        && !matches!(status, "handled" | "failed" | "canceled" | "cancelled")
+    {
+        return Ok(RoostUserTurnLookup::UnverifiedPullFailed);
+    }
     Ok(RoostUserTurnLookup::Confirmed {
         entry,
         primary_turn_id,
@@ -2627,7 +2635,6 @@ pub(crate) async fn retry_roost_pending_input(
     ns: &Namespace,
     sid: &SessionId,
     session_coord: &Arc<WorkspaceSessionCoordinator>,
-    meta_fields: &BTreeMap<String, Value>,
     input_id: &str,
     encrypted: bool,
 ) -> PortResult<RetryPendingInputState> {
@@ -2644,10 +2651,7 @@ pub(crate) async fn retry_roost_pending_input(
     )
     .await?;
 
-    let fresh_meta = load_session_meta_fields_cas(runtime, ws, sid)
-        .await
-        .map(|(_, m)| m)
-        .unwrap_or_else(|_| meta_fields.clone());
+    let (_, fresh_meta) = load_session_meta_fields_cas(runtime, ws, sid).await?;
     if fresh_meta.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
     }
@@ -2736,10 +2740,7 @@ pub(crate) async fn retry_roost_pending_input(
     if remote_configured {
         let second =
             lookup_roost_user_turn(runtime, ns, ws, sid, input_id, true, true, encrypted).await?;
-        final_meta = load_session_meta_fields_cas(runtime, ws, sid)
-            .await
-            .map(|(_, m)| m)
-            .unwrap_or(final_meta);
+        (_, final_meta) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         if meta_marks_missing_history(&final_meta, input_id) {
             session_coord.clear_uncertain_input(sid, input_id);
             session_coord.flush_session_now(sid);
@@ -2790,6 +2791,9 @@ async fn classify_roost_recovery_lookup(
 ) -> PortResult<Option<RetryPendingInputState>> {
     let (entry, primary_turn_id, has_assistant_reply) = match lookup {
         RoostUserTurnLookup::NotFound => return Ok(None),
+        RoostUserTurnLookup::UnverifiedPullFailed => {
+            return Ok(Some(RetryPendingInputState::Pending));
+        }
         RoostUserTurnLookup::Superseded => {
             session_coord.clear_uncertain_input(sid, input_id);
             session_coord.flush_session_now(sid);

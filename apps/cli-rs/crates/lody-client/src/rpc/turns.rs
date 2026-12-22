@@ -1150,6 +1150,39 @@ pub(super) async fn handle_manage_message_queue(
     )
 }
 
+/// A missing row can mean the local catalog is cold. Only an explicit Roost
+/// tombstone proves deletion and lets the host retire its pending input.
+async fn retry_session_meta(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    already_pulled: bool,
+) -> PortResult<Option<BTreeMap<String, Value>>> {
+    let loaded = if already_pulled {
+        load_session_meta_fields_cas(runtime, ws, sid).await
+    } else {
+        load_session_meta_for_write(runtime, ws, sid).await
+    };
+    let err = match loaded {
+        Ok((_, fields)) => return Ok(Some(fields)),
+        Err(err) if err.kind == PortErrorKind::NotFound => err,
+        Err(err) => return Err(err),
+    };
+    let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
+    let rows = map_to_flock_rows(&scan.rows);
+    let doc = session_doc_id(sid);
+    if is_doc_soft_deleted(&rows, &doc) {
+        let fields = lody_mobile_projection::doc_fields_from_meta(&rows, &doc)
+            .into_iter()
+            .collect();
+        if is_roost_session(&fields) {
+            pregate_workspace_write(runtime, ws).await?;
+            return Ok(None);
+        }
+    }
+    Err(err)
+}
+
 pub(super) async fn handle_retry_pending_input(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
@@ -1174,7 +1207,19 @@ pub(super) async fn handle_retry_pending_input(
     let (ws, ns, _catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
-    let (_meta_tx, mut meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
+    let terminal = || {
+        session_coord.clear_uncertain_input(&sid, &input_id);
+        session_coord.flush_session_now(&sid);
+        encode_result(
+            "retryPendingInput",
+            RetryPendingInputResult {
+                state: RetryPendingInputState::Terminal,
+            },
+        )
+    };
+    let Some(mut meta_fields) = retry_session_meta(runtime, &ws, &sid, false).await? else {
+        return terminal();
+    };
     let is_roost = is_roost_session(&meta_fields);
     let encrypted = is_encrypted_workspace(runtime, &ws);
     if is_roost {
@@ -1198,26 +1243,22 @@ pub(super) async fn handle_retry_pending_input(
         }
         // Reload `:meta` after `assert_roost_write_allowed`'s live pull so warm Roost sessions
         // never evaluate `isArchived` / `missingHistory` / `steerTurnStatuses` on stale local state.
-        let (_, fresh_meta) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+        let Some(fresh_meta) = retry_session_meta(runtime, &ws, &sid, true).await? else {
+            return terminal();
+        };
         meta_fields = fresh_meta;
     } else if encrypted {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
     require_writable(runtime, &ws)?;
 
-    if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
+    let archived = meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true);
+    if archived && !is_roost {
         return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
     }
 
-    if meta_marks_missing_history(&meta_fields, &input_id) {
-        session_coord.clear_uncertain_input(&sid, &input_id);
-        session_coord.flush_session_now(&sid);
-        return encode_result(
-            "retryPendingInput",
-            RetryPendingInputResult {
-                state: RetryPendingInputState::Terminal,
-            },
-        );
+    if archived || meta_marks_missing_history(&meta_fields, &input_id) {
+        return terminal();
     }
 
     if is_roost {
@@ -1227,7 +1268,6 @@ pub(super) async fn handle_retry_pending_input(
             &ns,
             &sid,
             &session_coord,
-            &meta_fields,
             &input_id,
             encrypted,
         )
