@@ -603,6 +603,7 @@ fn build_device_engine(
             store,
             clock,
         )
+        .with_at_rest_key_ring(crate::AtRestKeyRing::new())
         .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
         .with_cloud_rpc(cloud),
     );

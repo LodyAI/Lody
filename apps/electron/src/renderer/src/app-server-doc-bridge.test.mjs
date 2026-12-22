@@ -2236,7 +2236,10 @@ void test('e2eeRuntime routes account pairing and device management channels to 
 
     await assert.rejects(
       () => router.invoke('e2ee.inspectAccountPairing', 'EXPIRED-CODE', [sampleHint]),
-      (err) => err instanceof Error && err.message === 'e2ee_pairing-expired' && err.code === 'pairing-expired'
+      (err) =>
+        err instanceof Error &&
+        err.message === 'e2ee_pairing-expired' &&
+        err.code === 'pairing-expired'
     )
 
     const approval = await router.invoke(

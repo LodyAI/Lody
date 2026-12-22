@@ -976,39 +976,60 @@ export function createAppServerIpcRouter(options: {
       if (channel === 'e2ee.requestAccountPairing') {
         const input = (args[0] ?? {}) as Record<string, unknown>
         const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
-        return await executeE2ee('desktop_request_account_pairing', E2EE_ACCOUNT_WORKSPACE_SENTINEL, {
-          ...input,
-          ...hints
-        })
+        return await executeE2ee(
+          'desktop_request_account_pairing',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            ...input,
+            ...hints
+          }
+        )
       }
       if (channel === 'e2ee.accountPairingRequest') {
         const hints = Array.isArray(args[0]) ? { hints: args[0] } : {}
-        return await executeE2ee('desktop_account_pairing_request', E2EE_ACCOUNT_WORKSPACE_SENTINEL, hints)
+        return await executeE2ee(
+          'desktop_account_pairing_request',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          hints
+        )
       }
       if (channel === 'e2ee.cancelAccountPairing') {
-        const input = args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
+        const input =
+          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
         await executeE2ee('desktop_cancel_account_pairing', E2EE_ACCOUNT_WORKSPACE_SENTINEL, input)
         return undefined
       }
       if (channel === 'e2ee.accountPairingCode') {
-        return await executeE2ee('desktop_account_pairing_code', E2EE_ACCOUNT_WORKSPACE_SENTINEL, {})
+        return await executeE2ee(
+          'desktop_account_pairing_code',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {}
+        )
       }
       if (channel === 'e2ee.inspectAccountPairing') {
         const pairingString = typeof args[0] === 'string' ? args[0] : ''
         if (!pairingString) throw new Error('e2ee_invalid-input')
         const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
-        return await executeE2ee('desktop_inspect_account_pairing', E2EE_ACCOUNT_WORKSPACE_SENTINEL, {
-          pairingString,
-          ...hints
-        })
+        return await executeE2ee(
+          'desktop_inspect_account_pairing',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            pairingString,
+            ...hints
+          }
+        )
       }
       if (channel === 'e2ee.approveAccountPairing') {
         const input = (args[0] ?? {}) as Record<string, unknown>
         const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
-        return await executeE2ee('desktop_approve_account_pairing', E2EE_ACCOUNT_WORKSPACE_SENTINEL, {
-          ...input,
-          ...hints
-        })
+        return await executeE2ee(
+          'desktop_approve_account_pairing',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            ...input,
+            ...hints
+          }
+        )
       }
       if (channel === 'e2ee.declineAccountPairing') {
         const input = (args[0] ?? {}) as Record<string, unknown>
@@ -1033,7 +1054,10 @@ export function createAppServerIpcRouter(options: {
       if (channel === 'e2ee.revokeDevice') {
         const workspaceId = extractWorkspaceIdArg(args[0])
         const signingPublicKey = typeof args[1] === 'string' ? args[1] : ''
-        const conf = args[2] && typeof args[2] === 'object' ? (args[2] as { confirmedRecoveryOnly?: unknown }) : null
+        const conf =
+          args[2] && typeof args[2] === 'object'
+            ? (args[2] as { confirmedRecoveryOnly?: unknown })
+            : null
         if (!workspaceId || !signingPublicKey) throw new Error('e2ee_invalid-input')
         await executeE2ee('desktop_revoke_device', workspaceId, {
           signingPublicKey,

@@ -36,7 +36,6 @@ use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     encode_pairing_approval, encode_pairing_request, encode_pairing_secret, format_pairing_string,
     pairing_approval_tag, pairing_request_digest, pairing_request_tag, parse_pairing_string,
     verify_pairing_approval_bytes_and_tag, verify_pairing_request_bytes_and_tag,
-    verify_pairing_request_tag,
 };
 use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
 use loro_e2ee::{BackendError, CustodyContainer, E2eeBackend, RotationKind};
@@ -158,11 +157,16 @@ fn err_settled(term: &str) -> PortError {
     err(PortErrorKind::Conflict, code)
 }
 
-fn map_backend_err(e: BackendError) -> PortError {
+fn is_pairing_used_err(e: &BackendError) -> bool {
     let msg = e.to_string();
-    if msg.contains("pairing_used") || msg.contains("pairing-used") {
+    msg.contains("pairing_used") || msg.contains("pairing-used")
+}
+
+fn map_backend_err(e: BackendError) -> PortError {
+    if is_pairing_used_err(&e) {
         return err(PortErrorKind::Conflict, "pairing-used");
     }
+    let msg = e.to_string();
     if msg.contains("pairing_expired") || msg.contains("pairing-expired") {
         return err(PortErrorKind::Conflict, "pairing-expired");
     }
@@ -216,15 +220,7 @@ fn device_name(payload: &Value) -> String {
     let raw = optional_str(payload, "deviceName")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            std::env::var("HOSTNAME")
-                .or_else(|_| std::env::var("COMPUTERNAME"))
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "Lody Desktop".into());
+        .unwrap_or("Lody Desktop");
     raw.chars().take(128).collect()
 }
 
@@ -336,7 +332,7 @@ fn build_requester_row(
     )
     .map_err(|_| crypto_err())?;
     let cred = Zeroizing::new(random_bytes::<32>()?);
-    let credential_hash: [u8; 32] = Sha256::digest(&*cred).into();
+    let credential_hash: [u8; 32] = Sha256::digest(*cred).into();
     let fields = DeviceEvidenceFields {
         genesis: gid,
         target_membership_id: member_id,
@@ -418,8 +414,7 @@ impl LoroE2eeRuntimeEngine {
         };
         let ws = WorkspaceId(first.hint.id.clone());
         if let Err(e) = self.control_adapter(&ws).pairing_submit(req).await {
-            let mapped = map_backend_err(e);
-            if mapped.message.contains("pairing-used") {
+            if is_pairing_used_err(&e) {
                 let mut st = self.desktop_account_pairing.write();
                 st.settled.insert(a.lookup_id.clone(), "cancelled");
                 if let Some(ref mut cur) = st.active
@@ -429,7 +424,7 @@ impl LoroE2eeRuntimeEngine {
                     cur.secret = None;
                 }
             }
-            return Err(mapped);
+            return Err(map_backend_err(e));
         }
         Ok(())
     }
@@ -570,9 +565,6 @@ impl LoroE2eeRuntimeEngine {
         }
 
         let expires_at = exp_opt.unwrap_or(now + PAIRING_REQUEST_MAX_LIFETIME_MS);
-        if expires_at <= now {
-            return Err(err(PortErrorKind::Conflict, "pairing-expired"));
-        }
         let dname = device_name(payload);
         let req_v2 = PairingRequestV2 {
             account: acct.clone(),
@@ -625,6 +617,18 @@ impl LoroE2eeRuntimeEngine {
             return false;
         }
         let ws = WorkspaceId(target.hint.id.clone());
+        let proof =
+            VerifiedPinProof::from_verified_ledger(ws.clone(), GenesisHash::from_bytes(target.gid));
+        if self.commit_verified_pin(proof).is_err() {
+            return false;
+        }
+        if self
+            .resolve_desktop_runtime_for_command(&ws, Some(target.gid))
+            .await
+            .is_err()
+        {
+            return false;
+        }
         let scope = self.custody_scope(target.gid);
         if !try_install_custody_from_mailbox(
             self,
@@ -638,11 +642,6 @@ impl LoroE2eeRuntimeEngine {
         .await
         .unwrap_or(false)
         {
-            return false;
-        }
-        let proof =
-            VerifiedPinProof::from_verified_ledger(ws.clone(), GenesisHash::from_bytes(target.gid));
-        if self.commit_verified_pin(proof).is_err() {
             return false;
         }
         let map = recs
@@ -1037,6 +1036,9 @@ impl LoroE2eeRuntimeEngine {
             .resolve_desktop_runtime_for_command(ws, Some(gid))
             .await
             .ok()?;
+        if rt.is_locked().await {
+            Box::pin(rt.unlock()).await.ok()?;
+        }
         let mut snap = self
             .ensure_desktop_ledger_writer_prefix(ws, cloud.as_ref(), &rt, &mut custody)
             .await
@@ -1194,8 +1196,6 @@ impl LoroE2eeRuntimeEngine {
         if rel.summary.request_id != req_id {
             return Err(err_inv());
         }
-        let req_tag = hex::decode(&rel.request_tag_hex)
-            .map_err(|_| err(PortErrorKind::Forbidden, "pairing-tampered"))?;
         let mut selected = Vec::new();
         for id in &ws_ids {
             let ws = WorkspaceId(id.clone());
@@ -1222,8 +1222,6 @@ impl LoroE2eeRuntimeEngine {
         let cloud = self.require_cloud_rpc()?;
         let (mut committed, mut outcomes) = (Vec::new(), BTreeMap::<String, &'static str>::new());
         for (ws, row) in &selected {
-            verify_pairing_request_tag(&keys, &req, &req_tag)
-                .map_err(|_| err(PortErrorKind::Forbidden, "pairing-tampered"))?;
             match check_pairing_request_lifetime(req.expires_at, self.clock.now_epoch_ms().as_u64())
             {
                 Ok(()) => {}
@@ -1338,12 +1336,11 @@ impl LoroE2eeRuntimeEngine {
         let req_id = require_str(payload, "requestId").map_err(|_| err_inv())?;
         let ws = WorkspaceId("__account__".into());
         if self.desktop_account_pairing.read().settled.get(&lid) == Some(&"declined") {
-            drop(
-                self.control_adapter(&ws)
-                    .pairing_decline(req_id)
-                    .await
-                    .map_err(map_backend_err)?,
-            );
+            let _reply = self
+                .control_adapter(&ws)
+                .pairing_decline(req_id)
+                .await
+                .map_err(map_backend_err)?;
             return Ok(json!({ "ok": true }));
         }
         let Some((lid, _, _)) = self.authenticate_relayed(&acct, &keys, true).await? else {
@@ -1353,12 +1350,11 @@ impl LoroE2eeRuntimeEngine {
             .write()
             .settled
             .insert(lid, "declined");
-        drop(
-            self.control_adapter(&ws)
-                .pairing_decline(req_id)
-                .await
-                .map_err(map_backend_err)?,
-        );
+        let _reply = self
+            .control_adapter(&ws)
+            .pairing_decline(req_id)
+            .await
+            .map_err(map_backend_err)?;
         Ok(json!({ "ok": true }))
     }
 }

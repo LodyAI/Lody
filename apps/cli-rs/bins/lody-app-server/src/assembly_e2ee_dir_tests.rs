@@ -1,6 +1,9 @@
+#[cfg(feature = "connected")]
 use super::*;
+#[cfg(feature = "connected")]
 use lody_ports::SequentialIdGenerator;
 
+#[cfg(feature = "connected")]
 #[tokio::test]
 async fn desktop_host_embedded_daemon_isolates_machine_e2ee_dir_from_legacy_ts_daemon_dir() {
     let dir = tempfile::tempdir().expect("tempdir");

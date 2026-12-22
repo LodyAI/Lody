@@ -78,6 +78,11 @@ impl LoroE2eeRuntimeEngine {
         let rt = self
             .resolve_desktop_runtime_for_command(workspace_id, Some(custody.scope.group_id))
             .await?;
+        if rt.is_locked().await {
+            Box::pin(rt.unlock())
+                .await
+                .map_err(|e| map_runtime_err(&e))?;
+        }
         let snap = self
             .ensure_desktop_ledger_writer_prefix(workspace_id, cloud.as_ref(), &rt, &mut custody)
             .await?;

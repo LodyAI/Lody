@@ -2876,6 +2876,6 @@ pub async fn build_assembled_server_state(
 #[path = "assembly_tests.rs"]
 mod tests;
 
-#[cfg(all(test, feature = "connected"))]
+#[cfg(test)]
 #[path = "assembly_e2ee_dir_tests.rs"]
 mod e2ee_dir_tests;

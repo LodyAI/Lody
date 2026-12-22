@@ -157,10 +157,7 @@ pub(super) async fn resolve_runtime_for_command(
     workspace_id: &WorkspaceId,
     group_id: Option<GroupId>,
 ) -> PortResult<Arc<E2eeRuntime>> {
-    let detached = engine
-        .detached_keyring
-        .load(std::sync::atomic::Ordering::SeqCst);
-    resolve_runtime_for_command_with_keyring(engine, workspace_id, group_id, detached).await
+    resolve_runtime_for_command_with_keyring(engine, workspace_id, group_id, false).await
 }
 
 pub(super) async fn resolve_runtime_for_command_with_keyring(
