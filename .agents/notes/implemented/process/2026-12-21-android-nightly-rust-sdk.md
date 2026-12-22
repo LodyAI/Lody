@@ -19,7 +19,7 @@ The Nightly Android APK was built with a plain `:app:assembleRelease`, so it nev
 
 - Devices and emulators whose primary ABI is not `arm64-v8a` (x86_64, armeabi-v7a) still install the APK because third-party libraries ship for them, but the Rust library cannot load there.
 - Stable/Next (`release-clients.yml`) and manual recovery (`publish-android.yml`) still build without the SDK. Moving them is a separate decision.
-- The download uses the public release asset URL without credentials. It makes up to three attempts with a short backoff for network errors, timeouts, broken bodies and HTTP 429/5xx only; other HTTP errors, an oversized body and any size or SHA-256 mismatch fail at once, because a retry must never loosen the pin.
+- The download uses the public release asset URL without credentials and is retried once. The pinned size and SHA-256 are checked on what arrives.
 
 ## Verification
 

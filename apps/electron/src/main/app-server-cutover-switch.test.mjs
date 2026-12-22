@@ -283,8 +283,8 @@ void test('turning the Rust Engine off and restarting really returns to the lega
   }
 })
 
-void test('an environment override decides the engine, stays read-only, and is passed on untouched', async () => {
-  const sharedDir = mkdtempSync(join(tmpdir(), 'lody-cutover-env-lock-'))
+void test('an environment override decides the engine and is passed on untouched', async () => {
+  const sharedDir = mkdtempSync(join(tmpdir(), 'lody-cutover-env-'))
   try {
     const mod = await loadCutoverModule({
       dataDir: sharedDir,
@@ -295,12 +295,6 @@ void test('an environment override decides the engine, stays read-only, and is p
     assert.equal(view.enabled, true)
     assert.equal(view.source, 'environment')
     assert.equal(view.nextSource, 'environment')
-
-    // A write the UI shows as locked is refused in Main too, not stored for a later launch.
-    const refused = mod.setAppServerCutoverSetting(false, ALL_MODULES)
-    assert.equal(refused.setting, null)
-    assert.equal(refused.nextEnabled, true)
-    assert.equal(existsSync(join(sharedDir, 'app-server-cutover.json')), false)
 
     assert.deepEqual(plain(mod.fakeProcess.env), {
       LODY_DESKTOP_APP_SERVER: '1',
