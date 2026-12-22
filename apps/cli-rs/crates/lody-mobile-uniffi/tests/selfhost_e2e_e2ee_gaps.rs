@@ -1127,6 +1127,9 @@ fn selfhost_gaps_journey() {
         let o1_cmd =
             RemoteMachineCommandV2::decode_payload(o1["offer"].as_str().ok_or("o1 offer")?)
                 .map_err(|e| format!("decode o1: {e:?}"))?;
+        if o1_cmd.offer.deployment_url != convex || o1_cmd.offer.ingress_url != env.url("siteUrl") {
+            return Err("machine offer must use separate Convex and site origins".into());
+        }
         let o1_psid: [u8; 16] = hex_decode(&o1_id).try_into().expect("16B psid");
         let o1_mat = LocalE2eePrepareResponseV2::build_signed(
             machine_id.to_string(),
