@@ -348,7 +348,7 @@ const CATEGORIES: MentionCategory[] = [
 /* The real menu surface, laid out where floating-ui would put it. */
 const harness = stylex.create({
   menu: { width: 'max-content', maxWidth: '100%', marginTop: '8px' },
-  menuWithDetail: { width: 'min(408px, 100%)' },
+  menuWithDetail: { width: 'min(536px, 100%)' },
   /* A window-sized page with the composer at its foot, as on the home screen. */
   floatingPage: {
     display: 'flex',

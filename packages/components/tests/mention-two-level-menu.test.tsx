@@ -1021,18 +1021,20 @@ describe('MentionTwoLevelMenu navigation highlight and motion', () => {
     const bodyNode = () =>
       document.querySelector<HTMLElement>('[data-slot="mention-surface"] > div');
     // Root list itself stays unconstrained so it measures naturally.
+    expect(bodyNode()?.style.minHeight).toBe('');
     expect(bodyNode()?.style.height).toBe('');
 
-    // Entering Issues locks to the root list's 196px baseline height.
+    // Entering Issues sets a 196px minimum baseline height without capping taller lists.
     pressKey(input, 'ArrowDown');
     pressKey(input, 'Enter');
     expect(latest.inputValue).toBe('@issue:');
-    expect(bodyNode()?.style.height).toBe('196px');
+    expect(bodyNode()?.style.minHeight).toBe('196px');
+    expect(bodyNode()?.style.height).toBe('');
 
-    // Returning to root drops the inline height while retaining the measurement.
+    // Returning to root drops the inline minHeight while retaining the measurement.
     pressKey(input, 'Backspace');
     expect(latest.inputValue).toBe('@');
-    expect(bodyNode()?.style.height).toBe('');
+    expect(bodyNode()?.style.minHeight).toBe('');
   });
 
   it('keeps file folder drill-downs inside Files with symmetric ArrowLeft/ArrowRight navigation', () => {
@@ -1227,6 +1229,7 @@ describe('MentionTwoLevelMenu navigation highlight and motion', () => {
     pressKey(input, 'ArrowDown');
     pressKey(input, 'Enter');
     expect(latest.inputValue).toBe('@issue:');
-    expect(bodyNode()?.style.height).toBe('168px');
+    expect(bodyNode()?.style.minHeight).toBe('168px');
+    expect(bodyNode()?.style.height).toBe('');
   });
 });

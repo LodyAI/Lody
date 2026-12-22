@@ -55,8 +55,8 @@ import {
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
-/** Too narrow for the rows and the 204px detail side by side. */
-const NARROW_MENU = '@container mention-menu (max-width: 340px)';
+/** Too narrow for the rows and the 300px detail side by side. */
+const NARROW_MENU = '@container mention-menu (max-width: 480px)';
 
 /** The list's cap; the detail pane beside it follows the list's height. */
 const LIST_CAP = 'min(320px, 60vh)';
@@ -164,10 +164,6 @@ const styles = stylex.create({
     minWidth: 0,
     minHeight: 0,
     flexShrink: 1,
-  },
-  bodyFixedHeight: {
-    maxHeight: '100%',
-    overflow: 'hidden',
   },
   level: {
     display: 'flex',
@@ -372,7 +368,8 @@ const styles = stylex.create({
     display: { default: 'block', [NARROW_MENU]: 'none' },
     position: 'relative',
     flexShrink: 0,
-    width: '204px',
+    width: '300px',
+    minHeight: '168px',
     marginInlineStart: space[1],
     borderInlineStartWidth: '1px',
     borderInlineStartStyle: 'solid',
@@ -381,17 +378,13 @@ const styles = stylex.create({
   },
   /**
    * The Role pane draws its own box and edge; the slot gives it the detail
-   * column's exact width, inset, and height, and steps it aside when narrow.
+   * column's width and the list's height, and steps it aside when narrow.
    */
   detailSlot: {
     display: { default: 'block', [NARROW_MENU]: 'none' },
     position: 'relative',
     flexShrink: 0,
-    width: '204px',
-    marginInlineStart: space[1],
-  },
-  /** Applied only when no fixed root height governs the menu (direct `/` / `$` triggers). */
-  detailUnconstrained: {
+    width: '300px',
     minHeight: '168px',
   },
   /** Fixed heading and facts surround the description's share of the pane. */
@@ -796,18 +789,12 @@ function CandidateDescription({ children }: { children: string }) {
   );
 }
 
-function CandidateDetailPane({
-  detail,
-  fixedHeight = false,
-}: {
-  detail: MentionCandidateDetail;
-  fixedHeight?: boolean;
-}) {
+function CandidateDetailPane({ detail }: { detail: MentionCandidateDetail }) {
   // A Role is the composer's object, read with the composer's pane: same rows,
   // same wording for the ids, same instruction block — sized to this menu.
   if (detail.agentRole) {
     return (
-      <div {...stylex.props(styles.detailSlot, !fixedHeight && styles.detailUnconstrained)}>
+      <div {...stylex.props(styles.detailSlot)}>
         <AgentRoleDetailPane
           role={detail.agentRole.role}
           agentConfig={detail.agentRole.agentConfig}
@@ -820,10 +807,7 @@ function CandidateDetailPane({
     );
   }
   return (
-    <div
-      data-mention-detail=""
-      {...stylex.props(styles.detail, !fixedHeight && styles.detailUnconstrained)}
-    >
+    <div data-mention-detail="" {...stylex.props(styles.detail)}>
       <div {...stylex.props(styles.detailContent)}>
         {detail.title ? (
           <p {...stylex.props(styles.detailPart, styles.detailTitle)}>{detail.title}</p>
@@ -992,7 +976,7 @@ export function MentionTwoLevelMenuBody({
   onViewCommitted?: () => void;
   /** Reports the root category list's natural height so deeper views match it without vertical shift. */
   onRootHeightMeasure?: (height: number) => void;
-  /** Fixed height (in px) inherited from the root category list on desktop `@` navigation. */
+  /** Minimum height (in px) inherited from the root category list on desktop `@` navigation. */
   baselineHeight?: number | null;
   /** Side panel for the highlighted candidate; omitted on mobile. */
   detail?: MentionCandidateDetail | null;
@@ -1064,8 +1048,8 @@ export function MentionTwoLevelMenuBody({
     !docked && !isRootLevel && baselineHeight != null && baselineHeight > 0
       ? Math.max(baselineHeight, MIN_BASELINE_HEIGHT_PX)
       : null;
-  const hasFixedHeight = resolvedBaselineHeight !== null;
-  const bodyHeightStyle = hasFixedHeight ? { height: `${resolvedBaselineHeight}px` } : undefined;
+  const bodyHeightStyle =
+    resolvedBaselineHeight !== null ? { minHeight: `${resolvedBaselineHeight}px` } : undefined;
 
   // Keep the scroller mounted when hover adds or removes a detail pane;
   // replacing its ancestors resets scroll and moves the row under the pointer.
@@ -1074,15 +1058,11 @@ export function MentionTwoLevelMenuBody({
       ref={bodyRef}
       onPointerDownCapture={handlePointerDownCapture}
       onPointerMoveCapture={handlePointerMoveCapture}
-      {...stylex.props(
-        styles.body,
-        hasFixedHeight && styles.bodyFixedHeight,
-        detail && styles.withDetail
-      )}
+      {...stylex.props(styles.body, detail && styles.withDetail)}
       style={bodyHeightStyle}
     >
       <div {...stylex.props(styles.withDetailList)}>{list}</div>
-      {detail ? <CandidateDetailPane detail={detail} fixedHeight={hasFixedHeight} /> : null}
+      {detail ? <CandidateDetailPane detail={detail} /> : null}
     </div>
   );
 
@@ -1277,9 +1257,14 @@ const width = stylex.create({
     width: 'min(220px, var(--mention-input-width), calc(100vw - 2rem))',
     maxWidth: 'min(var(--mention-input-width), calc(100vw - 2rem)) !important',
   },
-  /** Second-level categories and aggregate search share one fixed 408px width. */
+  /** Single-column second-level categories and aggregate search share one fixed 408px width. */
   menuExpanded: {
     width: 'min(408px, var(--mention-input-width), calc(100vw - 2rem))',
+    maxWidth: 'min(var(--mention-input-width), calc(100vw - 2rem)) !important',
+  },
+  /** Detail views (Skills, Agent Roles): ~224px list beside the 300px detail pane. */
+  menuWithDetail: {
+    width: 'min(536px, var(--mention-input-width), calc(100vw - 2rem))',
     maxWidth: 'min(var(--mention-input-width), calc(100vw - 2rem)) !important',
   },
 });
@@ -1565,9 +1550,11 @@ export function MentionTwoLevelMenu({
       mobilePanelPlacement={mobilePanelPlacement}
       className={
         stylex.props(
-          displayContent.view.level === 'categories' && !displayContent.detail
-            ? width.menuRoot
-            : width.menuExpanded
+          displayContent.detail
+            ? width.menuWithDetail
+            : displayContent.view.level === 'categories'
+              ? width.menuRoot
+              : width.menuExpanded
         ).className
       }
     >
