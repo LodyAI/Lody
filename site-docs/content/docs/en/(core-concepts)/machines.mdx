@@ -1,0 +1,147 @@
+---
+title: Machines & Connections
+description: Connect local desktops, remote Linux/macOS/Windows servers, and teammate-shared computers to Lody, and manage your fleet from Settings → Machines.
+---
+
+# Machines & Connections
+
+A **Machine** is where your coding agents actually execute — reading files, running builds and tests, managing [worktrees](/docs/worktrees), and opening [previews](/docs/preview). Lody separates the control surface (desktop, web, mobile) from the execution machine, so you can drive tasks on any connected computer from anywhere.
+
+## The three machine types
+
+| Type | Where it runs | Best for | Setup |
+| --- | --- | --- | --- |
+| **Desktop bundled daemon** | Your own laptop or workstation | Everyday local development | Automatic when you launch Lody Desktop |
+| **Standalone remote server CLI** | Linux, macOS, or Windows server / VM | Heavy builds, persistent dev boxes, SSH-only servers | One-line installer with a 30-minute `--auth` pairing token |
+| **Team-shared machine** | A teammate's connected computer or server | Shared build boxes or non-GitHub team projects | Owner enables **Share machine** |
+
+## Pick your install command
+
+<QuickstartInstallPreview locale="en" />
+
+## 1. Desktop bundled daemon
+
+<SettingsSpotlightPreview locale="en" target="this-computer" />
+
+When you sign in to Lody Desktop, it automatically starts its bundled local daemon in the background. Your computer appears online under **Settings → Machines** immediately — no separate CLI install is required.
+
+<Callout type="info" title="Use Desktop as a remote-only controller">
+  If you prefer to run agents exclusively on remote servers or team-shared machines, open **Settings → Preferences → This computer** and turn off **Run local agent**. Your laptop will stop running local agents while remaining a full client for other machines in the workspace.
+</Callout>
+
+## 2. Standalone remote server CLI
+
+Connect headless Linux servers, remote macOS build boxes, or Windows workstations without installing the desktop app.
+
+<Steps>
+<Step>
+
+### Generate a pairing command
+
+<SettingsSpotlightPreview locale="en" target="machines" />
+
+In Lody, open **Settings → Machines → Add machine → Command line**. Lody generates a one-line install command containing a one-time `--auth` pairing token.
+
+<Callout type="warn" title="30-minute token expiry">
+  The generated `--auth` token expires after **30 minutes**. Never share it with an untrusted machine; if it expires before you finish, generate a fresh command from the same dialog.
+</Callout>
+
+</Step>
+<Step>
+
+### Run the installer on the target machine
+
+<Tabs items={['macOS / Linux', 'Windows (PowerShell)']}>
+<Tab value="macOS / Linux">
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable' --auth '<pairing-token>'
+```
+
+On headless Linux servers using `systemd`, enable user lingering so the daemon keeps running after you close SSH:
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+</Tab>
+<Tab value="Windows (PowerShell)">
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable' -Auth '<pairing-token>'
+```
+
+</Tab>
+</Tabs>
+
+The installer verifies checksums, installs `lody` into `~/.local/bin`, pairs the machine, starts the daemon (`lody daemon start`), and registers auto-start on login. See [CLI Reference](/docs/cli) for `npm`/`npx` installs and daemon flags.
+
+</Step>
+</Steps>
+
+## 3. Team-shared machines
+
+<SettingsSpotlightPreview locale="en" target="machines-share" />
+
+Every personal computer and remote server you connect is **private by default** — teammates cannot see it or run sessions on it, even inside a shared workspace.
+
+- **Sharing a machine:** The machine owner can open **Settings → Machines**, select the machine, and toggle **Share machine** on (or use **Share device with team…** from the session sharing menu). Teammates can then select the machine for authorized Git repos and shared folders.
+- **Private folders stay private:** Sharing a machine never exposes your personal local directories. Each local folder remains private until you also enable **Share project with team…** in [Local Projects](/docs/local-project).
+
+See [Team & Permissions](/docs/team) for workspace roles and visibility rules.
+
+## Manage your fleet in Settings → Machines
+
+Open **Settings → Machines** to inspect and operate every machine connected to the workspace:
+
+- **Search and filter:** Filter the fleet by machine name, owner, or operating system (`Search name, owner, or OS…`) to quickly find a server in larger teams.
+- **Batch updates:** Click **Update all my machines** to roll out the latest release for each machine's configured channel in one step. Every managed daemon verifies startup and rolls back automatically if the new version fails to come up.
+- **Live resource usage:** Inspect CPU, memory, and resident agent sessions from the machine view — see [Device Resource Monitoring](/docs/device-resource-monitoring).
+
+### Per-machine controls
+
+| Action | What it does |
+| --- | --- |
+| **Ping** | Measures round-trip connectivity and latency between Lody and the machine daemon. |
+| **Restart daemon** | Remotely restarts the `lody` background daemon without requiring SSH access. |
+| **Update when idle** | Queues a daemon update that waits until all running conversations finish, then restarts cleanly. |
+| **Update now** | Updates immediately (interrupts active turns; you can resume each conversation afterward). |
+| **Inline rename** | Click the machine's name in the detail header to give it a clear label such as `mac-studio` or `eu-build-01`. |
+| **Restore ID** | Reconnects a reinstalled daemon to an earlier offline machine identity so previous sessions remain linked. Also available offline via `lody machine restore-id <machineId>`. |
+| **Revoke machine access** | Immediately signs the machine out of **every** workspace. Reconnecting requires a fresh pairing. |
+| **Remove from workspace** | Removes an offline machine entry from the current workspace list without wiping files on that machine. |
+
+<Callout type="info" title="When to use Restore ID">
+  Use **Restore old machine identity** (or `lody machine restore-id <machineId>`) only after reinstalling or losing local `~/.lody` state when no machine is still running under the old ID. It reconnects conversation history; deleted local files and provider configs are not restored.
+</Callout>
+
+## FAQ
+
+### Do I need to install the CLI separately on my Mac or PC?
+
+No. Lody Desktop bundles and manages the local daemon automatically. You only need the standalone installer on headless servers or machines where you do not run the desktop app.
+
+### Can a teammate browse my local files if I share my machine?
+
+No. Enabling **Share machine** lets teammates run sessions on workspace Git repositories and local projects you explicitly mark as shared. Your other local folders remain private to you.
+
+### What happens if a remote daemon update fails?
+
+Managed daemon updates verify that the new version starts cleanly before completing the switch. If startup fails, Lody automatically rolls back to the previous daemon version.
+
+## Next
+
+<Cards>
+  <Card href="/docs/device-resource-monitoring" title="Device Resource Monitoring">
+    Monitor CPU, memory, and resident sessions across your machines.
+  </Card>
+  <Card href="/docs/ai-providers" title="AI Providers">
+    Configure Claude Code, Codex, and ACP runtimes on each connected machine.
+  </Card>
+  <Card href="/docs/team" title="Team & Permissions">
+    Learn how machine sharing, project visibility, and workspace roles work together.
+  </Card>
+  <Card href="/docs/cli" title="CLI Reference">
+    Full installer flags, daemon management, and headless server commands.
+  </Card>
+</Cards>

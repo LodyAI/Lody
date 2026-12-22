@@ -1,0 +1,98 @@
+---
+title: "Vista previa de navegador y simulador"
+description: "Previsualiza servidores web locales, anota elementos de interfaz directamente hacia el chat, importa cookies del navegador y transmite sesiones interactivas del Simulador de iOS y el Emulador de Android dentro de Lody."
+---
+
+# Vista previa de navegador y simulador
+
+Inspecciona aplicaciones web y compilaciones móviles nativas justo al lado de tu conversación y tus diffs. Lody ofrece una **Vista previa de navegador (Browser Preview)** integrada para servidores web de desarrollo y vistas previas interactivas en vivo para **Simulador de iOS** y **Emulador de Android**, incluidas vistas divididas lado a lado y ventanas flotantes.
+
+## Vista previa de navegador
+
+<SessionActionSpotlightPreview locale="es" target="browser" />
+
+Abre el panel de vista previa haciendo clic en el botón **Navegador (Browser)** justo encima del compositor, o pide a un agente que inicie tu servidor de desarrollo y lo informe mediante `lody_report_preview_candidate`:
+
+```text
+Start the Vite dev server and report it for Browser Preview.
+```
+
+En la misma máquina de escritorio, Lody se conecta directamente a tu servidor de desarrollo local: informar una dirección candidata **no** crea un enlace público.
+
+<BrowserPreview locale="es" />
+
+### Controles de la barra de herramientas
+
+La barra de herramientas de la Vista previa de navegador te da control directo sobre navegación, autenticación, anotaciones, compartición y ciclo de vida del servidor:
+
+| Control | Qué hace |
+| --- | --- |
+| **Atrás / Adelante / Recargar** | Navegación estándar de páginas dentro de la vista previa integrada. |
+| **Barra de URL editable e insignia de estado** | Escribe o edita rutas directamente y consulta el estado de conexión en vivo (local, por túnel o desconectado). |
+| **Indicador `Preview active / Esc`** | Muestra cuándo el foco del teclado está capturado dentro de la vista previa; pulsa `Esc` para devolver el foco a los atajos de Lody. |
+| **Abrir en navegador predeterminado** | Abre la URL actual en el navegador del sistema cuando necesites DevTools completas o extensiones del navegador. |
+| **Inicio de sesión y cookies del navegador** | Abre **Inicio de sesión y cookies del navegador → Reutilizar inicio de sesión del navegador** para importar cookies existentes de tu navegador local en apps autenticadas. Las sesiones persisten entre recargas; en escritorio, usa **Borrar cookies y datos** para restablecer el almacenamiento de la vista previa. |
+| **Anotar página** | Disponible en páginas locales y privadas: haz clic en cualquier elemento de la interfaz, escribe un comentario y envía la referencia anclada del elemento directamente al compositor del chat. |
+| **Compartir vista previa** | Abre una vista previa remota mediante Quick Tunnel para que tus compañeros o tu dispositivo móvil vean la app en ejecución (se cierra automáticamente tras **1 hora de inactividad**). |
+| **Cerrar solo la vista previa** / **Cerrar vista previa y detener servidor** | Desacopla el panel de vista previa manteniendo vivo el servidor de desarrollo, o cierra la vista previa y detiene juntos el proceso del servidor subyacente. |
+
+<Callout type="warn" title="Las vistas previas remotas y compartidas van en texto plano">
+Cuando abres una vista previa de forma remota o haces clic en **Compartir vista previa**, el tráfico atraviesa Quick Tunnel en texto plano. Mantén las páginas locales sensibles en vistas previas locales en la misma máquina.
+</Callout>
+
+## Vista previa de Simulador de iOS y Emulador de Android
+
+Transmite e interactúa con aplicaciones móviles nativas ejecutándose en tu máquina directamente dentro de Lody, sin alternar ventanas entre chat, diffs y simuladores de dispositivos.
+
+<Tabs items={['Simulador de iOS', 'Emulador de Android']}>
+<Tab value="Simulador de iOS">
+
+### Requisitos
+
+- Mac con Apple Silicon ejecutando **macOS 15 o superior**
+- **Xcode** con un entorno de ejecución de **iOS Simulator** instalado
+
+### Controles interactivos
+
+- **Gestos directos:** Toca, arrastra y pellizca dentro de la transmisión en vivo.
+- **Botones de hardware y navegación:** Inicio, Selector de apps, Bloquear, Rotar, Volumen, Botón de acción y Agitar.
+- **Texto y enlaces profundos:** Entrada de teclado, **Escribir texto** y **Abrir URL** directamente dentro del simulador.
+- **Apariencia y marco:** Alterna entre modo **Claro / Oscuro** y muestra u oculta el **Marco del dispositivo**.
+- **Capturas de pantalla:** **Adjunta** una captura del simulador directamente a tu borrador del chat o **Guárdala** en disco.
+- **Opciones de cierre:** Elige **Detener solo la vista previa** para mantener el simulador iniciado, o apaga el simulador al cerrar la vista previa.
+
+</Tab>
+<Tab value="Emulador de Android">
+
+### Requisitos
+
+- **Android SDK** con un **AVD** configurado
+- **ADB** en loopback local ejecutándose en el puerto `5037`
+
+### Transmisión y controles interactivos
+
+- **Transmisión WebCodecs H.264** con tres niveles de calidad seleccionables: **Ahorro de datos**, **Equilibrado** y **Nítido**.
+- **Navegación y entrada:** Atrás, Inicio, Selector de apps, Rotar, entrada de **texto Unicode**, cambio de apariencia **Claro / Oscuro** y **Captura de pantalla** en un clic.
+- **Gestión de energía en inactividad:** Detiene automáticamente la captura activa de pantalla tras **30 segundos** de inactividad para ahorrar CPU y ancho de banda.
+
+</Tab>
+</Tabs>
+
+### Vistas divididas lado a lado, ventanas flotantes y control MCP
+
+- **Diseños multidispositivo:** Abre varias instancias de vista previa lado a lado (por ejemplo, un Simulador de iOS junto a un Emulador de Android o una Vista previa de navegador) o desacopla cualquier vista previa en su propia ventana flotante.
+- **Control MCP para agentes:** Los agentes pueden listar simuladores disponibles, iniciar o inspeccionar una vista previa y detenerla mediante la herramienta MCP integrada `lody_simulator_preview`. Compilar e instalar el binario de la app sigue siendo un paso habitual de compilación/shell, y `platform: "ios"` se ofrece en hosts macOS.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/diff-viewer" title="Visor de diffs y comentarios en línea">
+    Revisa cambios de código junto a tu vista previa en vivo y envía comentarios de línea al agente.
+  </Card>
+  <Card href="/es/docs/file-attachments" title="Archivos e imágenes adjuntas">
+    Adjunta capturas o pide al agente que devuelva capturas renderizadas directamente en el chat.
+  </Card>
+  <Card href="/es/docs/genui" title="GenUI y salidas visuales">
+    Renderiza gráficos interactivos, líneas temporales, wireframes y diagramas Mermaid directamente en las respuestas.
+  </Card>
+</Cards>

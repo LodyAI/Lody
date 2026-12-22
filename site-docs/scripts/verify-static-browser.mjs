@@ -988,7 +988,7 @@ async function anchors() {
         }
         for (const [source, label, destination, id] of [
           ['/docs/', 'Daemon Mode', '/docs/cli', 'daemon-mode'],
-          ['/zh/docs/local-project/', 'CLI 命令', '/zh/docs/cli', 'project-命令'],
+          ['/zh/docs/', 'Daemon 模式', '/zh/docs/cli', 'daemon-模式'],
           [
             '/es/docs/compare/share-link-vs-live-handoff/',
             'Bifurcar una sesión',
@@ -1025,7 +1025,7 @@ async function anchors() {
                 await page
                   .locator('#nd-page table')
                   .getByRole('link', {
-                    name: source === '/docs/' ? 'Daemon mode' : 'Project 命令',
+                    name: source === '/docs/' ? 'Daemon Mode' : 'Daemon 模式',
                     exact: true,
                   })
                   .click();
@@ -1047,9 +1047,9 @@ async function anchors() {
       const context = await newContext({ mobile });
       const query = '?from=docs&next=a%2Fb&label=%E4%B8%AD%E6%96%87';
       const href = `${prefix}/docs/cli${query}#${id}`;
-      const source = prefix ? '/zh/docs/local-project/' : '/docs/';
+      const source = prefix ? '/zh/docs/' : '/docs/';
       const originalHref = prefix
-        ? '/zh/docs/cli/#project-%E5%91%BD%E4%BB%A4'
+        ? '/zh/docs/cli#daemon-%E6%A8%A1%E5%BC%8F'
         : '/docs/cli#daemon-mode';
       // Vary only the MDX link input; production MDX, adapter and router still render it.
       await context.route('**/assets/*.js', async (route) => {
@@ -1073,7 +1073,7 @@ async function anchors() {
           await clickTo(page, sidebarLink, normalize(source));
           const expectedHref = `${prefix}/docs/cli/${query}#${encodeURI(id)}`;
           const link = page.locator('#nd-page').getByRole('link', {
-            name: prefix ? 'CLI 命令' : 'Daemon Mode',
+            name: prefix ? 'Daemon 模式' : 'Daemon Mode',
             exact: true,
           });
           await link.waitFor();

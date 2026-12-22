@@ -653,7 +653,7 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
                 </li>
               ))}
               <li>
-                <SiteAnchor href={localizeSitePath('/docs/cli-runtimes', locale)}>
+                <SiteAnchor href={localizeSitePath('/docs/ai-providers', locale)}>
                   <Plus aria-hidden="true" className="landing-agent-mark" />
                   {t.acp}
                 </SiteAnchor>

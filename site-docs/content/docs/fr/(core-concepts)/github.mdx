@@ -1,72 +1,125 @@
 ---
-title: "Intégration GitHub"
-description: "Connectez vos dépôts GitHub à Lody pour cloner vos projets, disposer du contexte des issues et des PR, utiliser des sessions en worktree, suivre les statuts CI et synchroniser les commentaires de revue."
+title: Intégration GitHub
+description: Connectez vos dépôts GitHub à Lody pour bénéficier de sessions en worktrees isolés, des mentions @Issue et @PR, d'identités GitHub et Git personnelles, de la revue de PR intégrée, de Merge Queue, d'Auto Delivery et de la synchronisation bidirectionnelle des commentaires.
 ---
 
 # Intégration GitHub
 
-Pour offrir des flux de travail fluides sur ordinateur comme sur mobile, Lody fait de l'intégration GitHub un élément central du produit. Une fois l'application GitHub Lody installée sur vos dépôts, Lody peut cloner vos projets depuis n'importe quel appareil, récupérer le contexte des issues et des PR et vous offrir un flux de travail plus fluide.
+Connecter GitHub permet à Lody de cloner les dépôts autorisés sur n'importe quelle machine connectée (bureau, serveur distant ou machine partagée en équipe), de créer des [worktrees](/fr/docs/worktrees) isolés, d'injecter le contexte d'Issues et de PR directement dans vos prompts et de garder le statut des PR, les vérifications CI et les fils de revue synchronisés au même endroit.
+
+<Callout type="info" title="Vous utilisez GitLab ou une instance GitLab auto-hébergée ?">
+  Consultez [Intégration GitLab](/fr/docs/gitlab) pour la configuration par machine, la découverte automatique des hôtes, la revue des Merge Requests et les identifiants strictement locaux sous **Paramètres → Intégrations Git → GitLab**.
+</Callout>
 
 ## Configuration
 
-Ouvrez **Settings** -> **Projects** -> **GitHub connection** -> **Manage** pour accéder à la page d'installation de l'application GitHub. Sélectionnez les dépôts auxquels vous souhaitez donner accès à Lody, puis revenez dans Lody. Les dépôts sélectionnés apparaissent sous **Repositories available to add to workspace**. Ajoutez ceux dont vous avez besoin à l'espace de travail actuel.
+<SettingsSpotlightPreview locale="fr" target="git-github" />
 
-Lody permet de partager un même dépôt entre plusieurs espaces de travail. Dans vos autres espaces de travail, les dépôts disposant déjà d'une installation de l'application GitHub peuvent être sélectionnés et ajoutés directement.
+<Steps>
+<Step>
 
-### Vous ne trouvez pas un dépôt dans la liste des dépôts autorisés ?
+### 1. Autoriser des dépôts via l'application GitHub Lody
 
-Si un dépôt que vous avez autorisé n'apparaît pas sous **Authorized Repositories**, il a probablement été omis lors de l'installation de l'application GitHub (par exemple si vous avez cliqué sur **Install** avant de le sélectionner, ou si le dépôt appartient à une organisation nécessitant l'approbation d'un administrateur).
+Ouvrez **Paramètres → Intégrations Git → GitHub → Gérer** pour accéder à la page d'installation de l'application GitHub Lody, sélectionnez les dépôts auxquels Lody doit accéder et enregistrez.
 
-La solution la plus simple consiste à recommencer l'autorisation depuis le début :
+</Step>
+<Step>
 
-1. Ouvrez [github.com/settings/installations](https://github.com/settings/installations) (pour les dépôts personnels) ou la page **Settings → GitHub Apps → Lody → Configure** de votre organisation.
-2. Désinstallez l'application GitHub **Lody**.
-3. De retour dans Lody, ouvrez **Settings → Projects → GitHub connection → Manage** et réinstallez l'application, en sélectionnant cette fois tous les dépôts auxquels vous souhaitez que Lody accède.
+### 2. Ajouter les dépôts à votre espace de travail
 
-Une fois la réinstallation terminée, revenez sur la page GitHub connection : les dépôts apparaissent dans la liste et peuvent être ajoutés à l'espace de travail.
+Revenez dans Lody. Les dépôts autorisés apparaissent sous **Dépôts disponibles à ajouter à l'espace de travail** — ajoutez ceux dont cet espace de travail a besoin.
 
-## Identité GitHub personnelle
+Un même dépôt peut être partagé entre plusieurs espaces de travail Lody ; une fois autorisé par l'application GitHub, les autres espaces de travail peuvent l'ajouter directement sans réinstallation.
 
-L'installation de l'application GitHub donne à Lody l'accès aux dépôts. L'identité personnelle est distincte et facultative : activez-la uniquement si vous souhaitez que les commentaires de PR, les actions de revue et les fusions soient effectués sous votre propre compte GitHub. Pour l'utiliser, activez **Act as you for PRs, comments, and merges** dans **Settings** -> **Projects** -> **GitHub connection**, puis autorisez votre compte GitHub.
+</Step>
+</Steps>
 
-Après l'autorisation, la page GitHub connection affiche le compte GitHub connecté. Cela ne modifie pas les dépôts auxquels Lody a accès ; cet accès provient toujours de l'installation de l'application GitHub. Vous pouvez désactiver cette option ultérieurement si vous souhaitez que Lody utilise de nouveau uniquement l'identité de l'application GitHub de l'espace de travail.
+### Dépannage d'un dépôt manquant
 
-## Sélectionner un dépôt pour une conversation
+Si un dépôt attendu n'apparaît pas dans Lody (par exemple s'il a été omis lors de la configuration ou appartient à une organisation exigeant l'approbation d'un administrateur) :
 
-Sur la page d'accueil, utilisez le sélecteur de dépôt en haut à gauche de la zone de saisie pour choisir un dépôt ajouté à l'espace de travail. Lody liste alors les branches de ce dépôt afin que vous puissiez choisir votre point de départ.
+1. Ouvrez [github.com/settings/installations](https://github.com/settings/installations) (compte personnel) ou la page **Settings → GitHub Apps → Lody → Configure** de votre organisation.
+2. Sous **Repository access**, ajoutez le dépôt manquant et cliquez sur **Save** (ou attendez qu'un administrateur d'organisation approuve la demande en attente).
+3. Revenez dans **Paramètres → Intégrations Git → GitHub** dans Lody et actualisez la liste.
+
+<Callout type="warn" title="Ne désinstallez pas l'application GitHub sauf nécessité absolue">
+  Ne désinstallez et réinstallez l'application GitHub Lody qu'en dernier recours. La désinstallation révoque l'autorisation des dépôts pour **tous** les espaces de travail Lody qui partagent cette installation tant que vous ne les réautorisez pas.
+</Callout>
+
+## Identité GitHub personnelle et identité de commit Git
+
+Lody sépare l'accès aux dépôts, les actions GitHub et l'auteur des commits Git afin que les équipes collaborent en toute sécurité sans exposer d'identifiants :
+
+- **Identité GitHub personnelle (`Agir en votre nom`) :** L'installation de l'application GitHub détermine quels dépôts Lody peut atteindre. Activez **Agir en votre nom** dans **Paramètres → Intégrations Git → GitHub** et autorisez votre compte GitHub si vous souhaitez que **Créer une PR**, les commentaires de revue, les approbations et les fusions apparaissent sous votre propre utilisateur GitHub plutôt que sous l'identité de l'application. Les autres membres de l'espace de travail n'héritent jamais de votre jeton personnel.
+- **Identité de commit Git par membre (`lody git-identity`) :** Contrôlez le nom et l'e-mail d'auteur/committer utilisés par Git dans vos sessions — en particulier sur les machines partagées en équipe. Exécutez `lody git-identity` en CLI pour consulter ou définir votre préférence d'espace de travail :
+
+```bash
+# Inspecter votre identité Git effective sur machine personnelle vs partagée
+lody git-identity show
+
+# Choisir auto (par défaut), account, github-noreply ou custom
+lody git-identity set --mode github-noreply
+lody git-identity set --mode custom --name "Jane Doe" --email "jane@example.com"
+
+# Réinitialiser sur la valeur par défaut de l'espace de travail
+lody git-identity reset
+```
+
+## Démarrer depuis un dépôt, une Issue ou une PR
+
+Choisissez n'importe quel dépôt de l'espace de travail et sa branche de base depuis le compositeur d'accueil. Démarrer une session clone ou met à jour le dépôt partagé sur la machine choisie et crée un [worktree](/fr/docs/worktrees) isolé sur sa propre branche.
 
 <GithubRepoPickerPreview locale="fr" />
 
-Une fois la conversation créée, Lody clone et initialise le dépôt sur la machine CLI, puis crée un nouveau [Worktree](/fr/docs/worktrees) à partir de la branche que vous avez sélectionnée. Chaque conversation s'exécute sur sa propre branche et n'affecte pas les autres conversations.
-
-## Démarrer à partir d'une issue ou d'une pull request
-
-Après avoir sélectionné un dépôt sur la page d'accueil, tapez `@` pour ouvrir le menu de mention, puis choisissez **Issues** ou **Pull Requests** pour mentionner un élément du dépôt actuel.
+Une fois le dépôt sélectionné, tapez `@` dans le compositeur et choisissez **Issues** ou **Pull Requests** pour injecter son contexte directement dans le prompt sous la forme `#<numéro>` — par exemple `Fix #12` ou `Review the implementation in #56`.
 
 <MentionPreview locale="fr" kind="issue" />
 
-Utilisez les flèches haut et bas pour sélectionner un élément, puis appuyez sur Entrée pour confirmer. Lody insère l'élément sélectionné dans la zone de saisie sous la forme `#<number>` et injecte son contexte dans le prompt, ce qui permet à l'agent de traiter des tâches comme `Fix #12` ou `Review the implementation in #56`.
+## Création de PR, revue intégrée, synchro CI et Commit & Push
 
-## Statut des PR et synchronisation CI
+<SessionActionSpotlightPreview locale="fr" target="create-pr" />
 
-Lorsqu'une session est liée à une PR GitHub, Lody affiche le numéro de la PR, son état (ouverte, fermée ou fusionnée) et le statut CI dans l'interface de la session. Les vérifications en cours, réussies ou en échec se mettent à jour dans Lody : vous n'avez donc pas besoin de revenir sans cesse sur GitHub pour vérifier si la branche est prête.
+- **Créer une PR :** Utilisez **Créer une PR** depuis la barre d'actions de la session dès que votre branche comporte des commits. Si vous travaillez sur une branche disposant déjà d'une PR GitHub, Lody la détecte et la lie automatiquement.
+- **Panneau de revue de PR intégré :** Cliquez sur le badge PR en haut d'une session liée — ou sur n'importe quel lien de PR GitHub dans un message de chat, une description de PR, un commentaire ou un aperçu Markdown — pour consulter le titre, la description, les commits, le diff, les vérifications CI en direct et les revues directement dans Lody. Ouvrir un lien de PR issu d'un autre dépôt permet de le consulter sans le lier à la session courante.
+- **Actions du cycle de vie des PR :** Marquez les brouillons **Prêt pour revue**, fusionnez les PR éligibles directement depuis Lody et supprimez éventuellement la branche distante après fusion.
+- **Commit & Push et Corriger les commentaires de PR :** Après un tour d'agent sur une session liée à une PR, Lody détecte les modifications non commitées ou les commits non poussés pour vous proposer **Commit & Push** en un clic, ou **Corriger les commentaires de PR** afin de renvoyer les retours de revue non résolus à l'agent.
 
-Si vous continuez à travailler sur une branche qui possède déjà une PR, Lody tente également de détecter cette PR et de l'associer automatiquement à la session.
+## GitHub Merge Queue et Auto Delivery
 
-## Actions sur les PR dans Lody
-
-Cliquez sur le badge de PR en haut d'une session liée pour ouvrir le panneau de PR. Depuis ce panneau, vous pouvez consulter le titre, la description, la branche, la CI, les commentaires et les revues de la PR sans quitter Lody.
-
-Les PR brouillons affichent une action **Ready for review** dans le panneau de PR. Une fois la PR prête et fusionnable, vous pouvez également la fusionner depuis Lody et supprimer la branche après la fusion si elle existe encore sur GitHub.
-
-## Commit et push pour les sessions liées à une PR
-
-Pour les sessions adossées à GitHub et liées à une PR, Lody vérifie l'espace de travail après chaque tour de l'agent. S'il reste des modifications non commitées ou des commits locaux qui n'ont pas encore été poussés, Lody peut demander à l'agent de les commiter et de les pousser sur la branche de la PR.
-
-Vous pouvez toujours déclencher **Commit & Push** manuellement depuis l'interface de la session, ou utiliser **Fix PR Comments** lorsque des commentaires de revue nécessitent une nouvelle passe.
+- **GitHub Merge Queue :** Pour les dépôts ayant activé Merge Queue, Lody affiche le statut en file d'attente de la PR directement dans la session et la barre latérale, et ajoute les PR prêtes à la file en respectant la méthode configurée sur le dépôt plutôt que de contourner les protections de branche.
+- **Auto Delivery :** Activez **Auto Delivery** sur une session pour laisser Lody passer automatiquement les brouillons en prêts pour revue, diagnostiquer et réparer les échecs CI ou Merge Queue, résoudre les conflits de fusion et mener la PR jusqu'à la fusion. Consultez [Automatisations](/fr/docs/automations) pour tous les déclencheurs et garde-fous.
 
 ## Synchronisation des commentaires de revue
 
-Dans [Commentaires sur le diff](/fr/docs/diff-comments), les sessions liées à une PR peuvent publier les nouveaux commentaires sur les lignes directement sur GitHub en activant **Sync to GitHub**.
+Dans la [Visionneuse de diffs et commentaires de ligne](/fr/docs/diff-viewer), les sessions liées à une PR peuvent publier les commentaires de ligne directement sur GitHub en activant **Synchroniser avec GitHub**. Les fils de revue GitHub existants s'affichent également directement sur le diff pour lire les retours, répondre vers GitHub et demander à l'agent d'appliquer les correctifs au même endroit.
 
-Les commentaires de revue de PR GitHub existants sur les lignes s'affichent également dans les diffs de Lody, et les réponses envoyées depuis Lody sont publiées sur GitHub. La revue, l'inspection du code et le travail de suivi de l'agent restent ainsi centralisés au même endroit.
+## Questions fréquentes
+
+### Activer « Agir en votre nom » donne-t-il accès à davantage de dépôts à Lody ?
+
+Non. L'accès aux dépôts dépend strictement de l'installation de l'application GitHub Lody. **Agir en votre nom** définit uniquement l'identité utilisateur GitHub employée pour vos propres PR, commentaires, revues et fusions.
+
+### Mes coéquipiers peuvent-ils utiliser mon autorisation GitHub personnelle sur une machine partagée ?
+
+Non. Les jetons GitHub personnels sont strictement limités à vos propres actions ; les autres membres de l'espace de travail n'héritent jamais de vos identifiants personnels.
+
+### Pourquoi un dépôt n'est-il pas apparu après avoir cliqué sur Gérer ?
+
+Vérifiez d'abord **Repository access** sur la page de configuration de l'application GitHub Lody sur GitHub. Si le dépôt appartient à une organisation GitHub, un propriétaire de l'organisation doit peut-être approuver la demande d'installation avant qu'il n'apparaisse dans Lody.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/automations" title="Automatisations et Auto Delivery">
+    Automatisez la réparation des échecs CI, les vérifications Merge Queue et la livraison de PR du brouillon jusqu'à la fusion.
+  </Card>
+  <Card href="/fr/docs/diff-viewer" title="Visionneuse de diffs et commentaires de ligne">
+    Relisez les diffs par tour et synchronisez vos commentaires de ligne directement avec les PR GitHub.
+  </Card>
+  <Card href="/fr/docs/worktrees" title="Worktrees">
+    Configurez des scripts de préparation et de nettoyage par dépôt pour chaque session GitHub.
+  </Card>
+  <Card href="/fr/docs/gitlab" title="Intégration GitLab">
+    Connectez gitlab.com ou des instances GitLab auto-hébergées machine par machine.
+  </Card>
+</Cards>

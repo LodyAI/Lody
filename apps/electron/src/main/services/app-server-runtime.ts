@@ -95,6 +95,7 @@ export interface HostControlLike {
     status(): Promise<DaemonStatusResult>
   }
   connect?(): Promise<InitializeResult>
+  startDaemon?(params?: DaemonStartParams): Promise<DaemonStatusResult>
   stopDaemon?(params?: DaemonStopParams): Promise<DaemonStopResult>
   shutdownServer?(params: ServerShutdownParams): Promise<ServerShutdownResult>
   mintUiToken(params?: { windowLabel?: string; ttlMs?: number }): Promise<{ uiToken: string }>
@@ -292,6 +293,7 @@ export class AppServerRuntime {
   private agentSubsystemMessage: string | undefined = undefined
   private agentSubsystemUpdatedAtMs = Date.now()
   private agentControlGeneration = 0
+  private workspaceClientGeneration = 0
   private agentControlQueue: Promise<void> = Promise.resolve()
   private agentSubsystemPollTimer: ReturnType<typeof setTimeout> | null = null
   private agentSubsystemPollGen = 0
@@ -423,6 +425,15 @@ export class AppServerRuntime {
     )
   }
 
+  /**
+   * True when `lody-app-server` owns desktop E2EE custody (`e2eeRuntime` cutover
+   * enabled and HostControl is active), fencing legacy Main `e2ee-account-runtime`.
+   */
+  isE2eeCutoverActive(): boolean {
+    const cutover = this.getCutoverSwitch()
+    return cutover.enabled && cutover.modules.e2eeRuntime && this.isHostControlActive
+  }
+
   getStatus(): AppServerBridgeStatus {
     const cutover = this.getCutoverSwitch()
     return {
@@ -485,18 +496,44 @@ export class AppServerRuntime {
           cli.getCliAutoStartEnabled
             ? cli.getCliAutoStartEnabled()
             : this.getLocalAgentAutoStartEnabled()
-        // Never preempt a queued user disable when auto-start is already off.
-        if (!readAutoStart()) return
+        const wsGen = this.workspaceClientGeneration
+        // Never preempt a queued user disable when auto-start is already off,
+        // but still start the workspace client (`daemon/start`) so E2EE and
+        // plaintext workspaces stay accessible with the local agent off.
+        if (!readAutoStart()) {
+          await this.enqueueAgentControl(async () => {
+            if (
+              wsGen !== this.workspaceClientGeneration ||
+              generation !== this.startGeneration ||
+              !this.isHostControlActive
+            ) {
+              return
+            }
+            const owner = this.hostControl
+            if (!owner) return
+            await this.startWorkspaceClientLocked(owner)
+          })
+          return
+        }
         const opGen = ++this.agentControlGeneration
         await this.enqueueAgentControl(async () => {
           if (
-            opGen !== this.agentControlGeneration ||
+            wsGen !== this.workspaceClientGeneration ||
             generation !== this.startGeneration ||
             !this.isHostControlActive
           ) {
             return
           }
+          const owner = this.hostControl
+          if (!owner) return
+          if (opGen !== this.agentControlGeneration) {
+            // A newer user agent toggle superseded the agent portion, but the
+            // workspace client still needs to be running for the authenticated account.
+            await this.startWorkspaceClientLocked(owner)
+            return
+          }
           if (!readAutoStart()) {
+            await this.startWorkspaceClientLocked(owner)
             await this.runAgentSubsystemToggle(false, undefined, opGen).catch((error) => {
               this.logWarn('[app-server-runtime] failed to stop embedded agent on auth', error)
             })
@@ -508,13 +545,18 @@ export class AppServerRuntime {
             })
           }
           if (
-            opGen !== this.agentControlGeneration ||
+            wsGen !== this.workspaceClientGeneration ||
             generation !== this.startGeneration ||
             !this.isHostControlActive
           ) {
             return
           }
+          if (opGen !== this.agentControlGeneration) {
+            await this.startWorkspaceClientLocked(owner)
+            return
+          }
           if (!readAutoStart()) {
+            await this.startWorkspaceClientLocked(owner)
             await this.runAgentSubsystemToggle(false, undefined, opGen).catch((error) => {
               this.logWarn('[app-server-runtime] failed to stop embedded agent on auth', error)
             })
@@ -554,18 +596,28 @@ export class AppServerRuntime {
       })
     }
     if (this.isHostControlActive) {
+      const wsGen = ++this.workspaceClientGeneration
       const opGen = ++this.agentControlGeneration
       await this.enqueueAgentControl(async () => {
-        if (opGen !== this.agentControlGeneration || !this.isHostControlActive) {
+        if (wsGen !== this.workspaceClientGeneration || !this.isHostControlActive) {
           return
         }
         const owner = this.hostControl
         try {
-          await this.runAgentSubsystemToggle(false, undefined, opGen)
+          if (opGen === this.agentControlGeneration) {
+            await this.runAgentSubsystemToggle(false, undefined, opGen)
+          } else if (owner) {
+            await owner.agentSubsystem.setEnabled(false)
+          }
         } catch (error) {
           this.logWarn('[app-server-runtime] failed to stop embedded agent on sign-out', error)
         }
-        if (owner && owner === this.hostControl && owner.stopDaemon) {
+        if (
+          owner &&
+          owner === this.hostControl &&
+          wsGen === this.workspaceClientGeneration &&
+          owner.stopDaemon
+        ) {
           await owner.stopDaemon({}).catch((error) => {
             this.logWarn(
               '[app-server-runtime] failed to stop lody-client daemon on sign-out',
@@ -579,8 +631,10 @@ export class AppServerRuntime {
 
   private async handleAccountIdentityChange(nextUserId: string | null): Promise<void> {
     if (!this.isHostControlActive) return
-    // Claim the next control generation immediately so any in-flight enable for the
-    // previous account cannot publish `running` or schedule stale polls once it settles.
+    // Separate workspace-client lifecycle generation from user agent-toggle generation:
+    // a user toggling the local agent while `daemon/stop` is pending must never cancel
+    // restarting the workspace client (`daemon/start`) for the newly signed-in account.
+    const wsGen = ++this.workspaceClientGeneration
     const opGen = ++this.agentControlGeneration
     await this.enqueueAgentControl(async () => {
       const owner = this.hostControl
@@ -597,29 +651,31 @@ export class AppServerRuntime {
           )
         })
       }
-      if (owner !== this.hostControl || opGen !== this.agentControlGeneration) {
+      if (owner !== this.hostControl || wsGen !== this.workspaceClientGeneration) {
         return
       }
-      this.daemonPid = null
-      this.agentSubsystemMachineId = null
-      this.agentSubsystemCloudSyncActive = false
-      this.agentSubsystemPhase = 'stopped'
-      this.agentSubsystemMessage = undefined
-      this.agentSubsystemUpdatedAtMs = Date.now()
-      this.onAgentSubsystemStateChanged?.()
+      if (opGen === this.agentControlGeneration) {
+        this.daemonPid = null
+        this.agentSubsystemMachineId = null
+        this.agentSubsystemCloudSyncActive = false
+        this.agentSubsystemPhase = 'stopped'
+        this.agentSubsystemMessage = undefined
+        this.agentSubsystemUpdatedAtMs = Date.now()
+        this.onAgentSubsystemStateChanged?.()
+      }
 
       const confirmedUserId = this.authService?.getCachedSessionIdentity().userId ?? null
-      if (
-        nextUserId !== null &&
-        confirmedUserId === nextUserId &&
-        this.getLocalAgentAutoStartEnabled()
-      ) {
-        await this.runAgentSubsystemToggle(true, undefined, opGen).catch((error) => {
-          this.logWarn(
-            '[app-server-runtime] failed to resume embedded agent for new account',
-            error
-          )
-        })
+      if (nextUserId !== null && confirmedUserId === nextUserId) {
+        if (opGen === this.agentControlGeneration && this.getLocalAgentAutoStartEnabled()) {
+          await this.runAgentSubsystemToggle(true, undefined, opGen).catch((error) => {
+            this.logWarn(
+              '[app-server-runtime] failed to resume embedded agent for new account',
+              error
+            )
+          })
+        } else {
+          await this.startWorkspaceClientLocked(owner, nextUserId)
+        }
       }
     })
   }
@@ -1165,6 +1221,60 @@ export class AppServerRuntime {
     this.agentSubsystemPollTimer = timer
   }
 
+  private resolveVerifiedAccountId(): string | undefined {
+    if (this.checkLocalPlatform() || !this.authService) return undefined
+    const accountId = this.authService.getVerifiedSessionAccountId
+      ? this.authService.getVerifiedSessionAccountId()
+      : this.authService.getCachedSessionIdentity().userId
+    return typeof accountId === 'string' && accountId.trim().length > 0 ? accountId : undefined
+  }
+
+  private async startWorkspaceClientLocked(
+    owner: HostControlLike,
+    explicitAccountId?: string
+  ): Promise<void> {
+    if (!owner.startDaemon || owner !== this.hostControl || owner.isPreempted) return
+    const accountId = explicitAccountId ?? this.resolveVerifiedAccountId()
+    const params: DaemonStartParams = accountId ? { accountId } : {}
+    await owner.startDaemon(params).catch((error) => {
+      this.logWarn('[app-server-runtime] failed to start workspace client runtime', error)
+    })
+  }
+
+  /**
+   * Ensures `lody-client` inside `lody-app-server` is started so plaintext and
+   * E2EE workspace routes work even when the local-agent subsystem is disabled.
+   */
+  async ensureWorkspaceClientStarted(explicitAccountId?: string): Promise<void> {
+    if (!this.isHostControlActive || !this.hostControl) return
+    const wsGen = this.workspaceClientGeneration
+    await this.enqueueAgentControl(async () => {
+      const owner = this.hostControl
+      if (wsGen !== this.workspaceClientGeneration || !this.isHostControlActive || !owner) return
+      await this.startWorkspaceClientLocked(owner, explicitAccountId)
+    })
+  }
+
+  /**
+   * Cold-start entry point for Electron Main: starts the workspace client first
+   * so plaintext and E2EE workspaces are accessible regardless of the local-agent
+   * setting, then reconciles the local agent against the latest auto-start toggle
+   * without overwriting any user toggle that arrived while startup was waiting.
+   */
+  async initializeWorkspaceAndAgent(readAutoStart: () => boolean): Promise<void> {
+    if (!this.isHostControlActive || !this.hostControl) return
+    const initialAgentGen = this.agentControlGeneration
+    if (readAutoStart()) {
+      await this.setAgentSubsystemEnabled(true)
+      return
+    }
+    await this.ensureWorkspaceClientStarted()
+    if (!this.isHostControlActive || !this.hostControl) return
+    if (this.agentControlGeneration !== initialAgentGen) return
+    const latestAutoStart = readAutoStart()
+    await this.setAgentSubsystemEnabled(latestAutoStart)
+  }
+
   private async runAgentSubsystemToggle(
     enabled: boolean,
     options?: DaemonStartParams & DaemonStopParams,
@@ -1278,6 +1388,7 @@ export class AppServerRuntime {
 
   async shutdown(reason = 'runtime_shutdown'): Promise<void> {
     this.startGeneration += 1
+    this.workspaceClientGeneration += 1
     this.agentControlGeneration += 1
     this.clearAgentSubsystemStatusPoll()
     this.startPromise = null

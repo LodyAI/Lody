@@ -13770,6 +13770,11 @@ export class MessageHandler {
       // Ordinary push owns the alert. Live Activity remains a silent projection;
       // provider acceptance is not proof that the user saw a permission request.
       void this.runTurnCloudSideEffect(sessionId, 'permission notification', async () => {
+        if (this.isRecipientDesktopOpen(permissionUserId)) {
+          // The open Lody desktop shows the request; only the mobile push is skipped.
+          this.logger.debug(`[${sessionId}] Permission push skipped: recipient desktop is open`);
+          return;
+        }
         const invocation = this.executionService.getActiveInvocationContext(sessionId);
         const presentation =
           invocation && invocation.requesterUserId === permissionUserId
@@ -15302,10 +15307,10 @@ export class MessageHandler {
     }
     const notificationService = this.notificationService;
     await this.runTurnCloudSideEffect(sessionId, 'turn outcome notification', async () => {
-      if (this.isRecipientAtFocusedDesktop(userId)) {
-        // The user is at a Lody desktop: the desktop channel is enough. Only the
+      if (this.isRecipientDesktopOpen(userId)) {
+        // The user has a Lody desktop open: the desktop channel is enough. Only the
         // mobile push is skipped; the silent Live Activity summary stays current.
-        this.logger.debug(`[${sessionId}] Mobile push skipped: recipient desktop is focused`);
+        this.logger.debug(`[${sessionId}] Mobile push skipped: recipient desktop is open`);
         await this.syncLiveActivitySummary(userId);
         return;
       }
@@ -15328,11 +15333,12 @@ export class MessageHandler {
   }
 
   /**
-   * True only on positive evidence: a fresh `desktop-foreground` presence entry for
-   * the recipient in a hosted workspace. Unjoined rooms, read failures and stale
-   * entries answer false, so the mobile push is sent as before.
+   * True only on positive evidence: a fresh `desktop-foreground` presence entry
+   * (published while a Lody desktop app is open and awake) for the recipient in a
+   * hosted workspace. Unjoined rooms, read failures and stale entries answer
+   * false, so the mobile push is sent as before.
    */
-  private isRecipientAtFocusedDesktop(userId: string): boolean {
+  private isRecipientDesktopOpen(userId: string): boolean {
     try {
       const snapshots = this.readHostedPresenceStates?.() ?? [
         this.workspaceDocument.getPresenceStates() ?? {},

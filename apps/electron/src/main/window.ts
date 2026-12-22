@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   consumePendingDeepLink,
-  getMainWindow,
+  getPreferredConversationWindow,
   isAppQuitting,
   isWindowsTrayAvailable,
   setMainWindow,
@@ -658,10 +658,10 @@ export function openLinkInMainWindow(url: string): void {
 }
 
 export function openOrFocusMainWindow(options: OpenMainWindowOptions): BrowserWindow {
-  const mainWindow = getMainWindow()
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    focusMainWindow(mainWindow)
-    return mainWindow
+  const targetWindow = getPreferredConversationWindow()
+  if (targetWindow && !targetWindow.isDestroyed()) {
+    focusMainWindow(targetWindow)
+    return targetWindow
   }
 
   return openMainWindow(options)

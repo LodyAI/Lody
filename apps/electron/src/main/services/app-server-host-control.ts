@@ -369,6 +369,10 @@ export class AppServerHostControl {
     return this.request<ProfileSwitchResult>(METHOD_PROFILE_SWITCH, params)
   }
 
+  async startDaemon(params: DaemonStartParams = {}): Promise<DaemonStatusResult> {
+    return this.request<DaemonStatusResult>(METHOD_DAEMON_START, params)
+  }
+
   async stopDaemon(params: DaemonStopParams = {}): Promise<DaemonStopResult> {
     return this.request<DaemonStopResult>(METHOD_DAEMON_STOP, params)
   }

@@ -1983,6 +1983,17 @@ fn is_e2ee_control_or_read_action(action: &str) -> bool {
             | "unlock"
             | "complete_pending_wipe"
             | "security_code"
+            | "desktop_prepare_creation"
+            | "desktop_record_created"
+            | "desktop_open"
+            | "desktop_close"
+            | "desktop_status"
+            | "desktop_refresh"
+            | "desktop_read_identity"
+            | "desktop_upgrade_halt"
+            | "desktop_ingest_ledger_records"
+            | "desktop_ledger_view"
+            | "desktop_reset_identity"
     )
 }
 

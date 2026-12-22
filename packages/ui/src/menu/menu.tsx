@@ -13,7 +13,7 @@ import { appendClassName } from '../internal/class-name';
 import { ChevronRightGlyph, DotGlyph, TickGlyph } from '../internal/glyphs';
 import { portalClassName, usePopupContainer, type PopupContainer } from '../popup/portal-container';
 import { rowLabel } from '../popup/row-label';
-import { hiddenSurfaceForSide, surface } from '../popup/surface';
+import { popupTransition, surface } from '../popup/surface';
 import { useForcedThemeClassNames } from '../theme/theme';
 import { colors, shadow } from '../tokens/colors.stylex';
 import { corner, radius } from '../tokens/scales.stylex';
@@ -306,11 +306,7 @@ export const MenuContent = forwardRef<HTMLDivElement, MenuContentProps>(function
           finalFocus={finalFocus}
           style={stylex.props(...bounds, xstyle).style}
           className={(state) => {
-            // StyleX cannot express `[data-starting-style]`, so the two ends of
-            // the rise are read off Base UI's transition status here, and the
-            // direction from the side the menu actually landed on.
-            const hidden =
-              state.transitionStatus === 'starting' || state.transitionStatus === 'ending';
+            const { ending, hidden } = popupTransition(state);
             return appendClassName(
               stylex.props(
                 surface.popup,
@@ -318,8 +314,9 @@ export const MenuContent = forwardRef<HTMLDivElement, MenuContentProps>(function
                 surface.popupMenu,
                 width === 'compact' && surface.popupMenuCompact,
                 ...bounds,
+                ending,
                 xstyle,
-                hidden && hiddenSurfaceForSide(state.side)
+                hidden
               ).className,
               className
             );
@@ -413,7 +410,17 @@ export const MenuLinkItem = forwardRef<HTMLAnchorElement, MenuLinkItemProps>(fun
  */
 export const MenuCheckboxItem = forwardRef<HTMLDivElement, MenuCheckboxItemProps>(
   function MenuCheckboxItem(
-    { className, xstyle, style, children, shortcut, endContent, indicator = 'check', indicatorSide = 'start', ...rest },
+    {
+      className,
+      xstyle,
+      style,
+      children,
+      shortcut,
+      endContent,
+      indicator = 'check',
+      indicatorSide = 'start',
+      ...rest
+    },
 
     ref
   ) {
@@ -609,6 +616,13 @@ export const MenuSeparator = forwardRef<HTMLDivElement, MenuSeparatorProps>(func
   );
 });
 
+const MenuTrigger = forwardRef<HTMLButtonElement, Omit<MenuTriggerProps, 'ref'>>(
+  function MenuTrigger(props, ref) {
+    return <BaseMenu.Trigger ref={ref} data-popup-trigger="" {...props} />;
+  }
+  // Base UI's trigger is generic over `Payload`; preserve its call signature.
+) as typeof BaseMenu.Trigger;
+
 /**
  * A menu: a trigger and the floating surface it opens.
  *
@@ -624,7 +638,7 @@ export const MenuSeparator = forwardRef<HTMLDivElement, MenuSeparatorProps>(func
  */
 export const Menu = {
   Root: BaseMenu.Root,
-  Trigger: BaseMenu.Trigger,
+  Trigger: MenuTrigger,
   Content: MenuContent,
   Item: MenuItem,
   LinkItem: MenuLinkItem,

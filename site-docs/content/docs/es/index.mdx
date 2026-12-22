@@ -1,43 +1,39 @@
 ---
 title: "Introducción"
-description: "Un mapa de la documentación de Lody: dónde instalar Lody, ejecutar tu primera sesión, migrar desde Codex o Claude Code y encontrar guías y páginas de funcionalidades."
+description: "Empieza con Lody en tres minutos: instala, ejecuta tu primera sesión, migra desde Codex o Claude Code o explora guías de flujo de trabajo y referencia."
 ---
 
 # Lody
 
-Lody.ai te permite ejecutar agentes de programación en paralelo en escritorio, móvil y cualquier navegador, y compartir contexto con tu equipo. Puedes usar todos los proveedores integrados en Lody: Claude Code, Codex, Grok, Kimi Code, Devin, Pi, DeepSeek Harness, Bub y Dimcode; también puedes ejecutar agentes ACP personalizados y cualquier CLI del [ACP Registry](https://agentclientprotocol.com/get-started/registry).
+Lody es un espacio de trabajo local-first para ejecutar agentes de programación en paralelo en tu portátil, servidores remotos, navegador y móvil, con diffs en vivo, vistas previas visuales y traspaso en tiempo real con tu equipo.
 
-## Empieza aquí
+## Elige tu punto de partida
 
 <Cards>
-  <Card href="/es/docs/quickstart" title="Instala e inicia sesión">
-    Configura la aplicación de escritorio, la aplicación móvil, el navegador o una CLI en una máquina remota.
+  <Card href="/es/docs/quickstart" title="Instalación e inicio rápido">
+    Empieza en 3 minutos en macOS, Windows, Linux o un servidor remoto sin entorno gráfico.
   </Card>
   <Card href="/es/docs/first-session" title="Ejecuta tu primera sesión">
-    Una tarea pequeña, desde el prompt hasta el resultado revisado — sin GitHub, sin agentes en paralelo.
-  </Card>
-  <Card href="/es/docs/concepts" title="Aprende el modelo mental">
-    Los pocos objetos detrás de cada pantalla de Lody, además de un glosario en lenguaje sencillo.
+    Recorre paso a paso una tarea local completa, desde el prompt hasta la revisión del diff y el PR.
   </Card>
   <Card href="/es/docs/from-codex-claude-code" title="Si vienes de Codex o Claude Code">
-    Qué se mantiene, qué añade Lody y una lista de verificación para la migración.
+    Conserva tus suscripciones y hábitos de CLI, importa tu historial y añade worktrees en paralelo.
+  </Card>
+  <Card href="/es/docs/team" title="Configura un espacio de trabajo en equipo">
+    Invita a tus compañeros, comparte máquinas de forma selectiva y traspasa sesiones de agente en vivo.
   </Card>
 </Cards>
 
-## En qué destaca Lody
+## Cómo encaja todo en Lody
 
-- **Ejecuta trabajo en paralelo.** Cada sesión obtiene su propio Git worktree, por lo que los agentes no se sobrescriben entre sí. Consulta [Agentes de programación en paralelo](/es/docs/parallel-agents).
-- **Usa los agentes en los que ya confías.** Lody incluye muchos proveedores integrados, no solo Claude Code y Codex; todos los entornos de ejecución del ACP Registry y comandos ACP personalizados también funcionan. Consulta [Configuración de agentes](/es/docs/quickstart) y [Tipos de entornos de ejecución CLI](/es/docs/cli-runtimes).
-- **Revisa mientras el agente trabaja.** Diffs por ronda, comentarios por línea y sincronización de revisiones de PR de GitHub. Consulta [Visor de diffs](/es/docs/diff-viewer) y [Comentarios en diffs](/es/docs/diff-comments).
-- **Deja que un agente coordine a los demás.** Divide una tarea, delega y recopila resultados mediante [Control de sesiones de agentes](/es/docs/session-orchestration) y [Colaboración multiagente](/es/docs/agent-collaboration).
-- **Mantén al equipo al tanto.** Comparte una sesión en vivo en lugar de una transcripción con el [traspaso de sesión](/es/docs/session-handoff), y mantén el trabajo visible en [Funcionalidades de equipo](/es/docs/team).
-- **Trabaja lejos del escritorio.** Revisa y dirige desde iOS, Android o cualquier navegador con [Acceso móvil](/es/docs/mobile).
-- **Mantén la CLI en ejecución.** Ejecuta tareas de larga duración en segundo plano y recupéralas con el [Modo daemon](/es/docs/cli#modo-daemon).
+Haz clic en cualquier bloque para ver cómo se relacionan los objetos principales e ir directamente a su guía.
 
-## Siguientes pasos
+<ConceptMapPreview locale="es" />
 
-<Cards>
-  <Card href="/es/docs/quickstart" title="Instala Lody" />
-  <Card href="/es/docs/first-session" title="Ejecuta tu primera sesión" />
-  <Card href="/es/docs/concepts" title="Lee los conceptos y el glosario" />
-</Cards>
+## Qué ofrece Lody desde el primer momento
+
+- **Trabajo en paralelo aislado.** Cada sesión de Git se ejecuta en su propio [worktree](/es/docs/worktrees), por lo que varios agentes nunca sobrescriben los archivos de otros.
+- **Cualquier agente de programación en el que confíes.** Conecta 11 [proveedores de IA](/es/docs/ai-providers) integrados (Claude Code, Codex, Antigravity, Kimi Code, Pi, DeepSeek Harness, Grok, Devin, MiniMax Code y más), más de 38 entornos de ejecución del ACP Registry o cualquier comando ACP personalizado.
+- **Revisión integrada y vista previa en vivo.** Inspecciona [diffs por ronda y comentarios en línea](/es/docs/diff-viewer), anota aplicaciones web y simuladores móviles en [Lody Preview](/es/docs/preview), y sincroniza revisiones con [GitHub](/es/docs/github) o [GitLab](/es/docs/gitlab).
+- **Velocidad y automatización.** Controla ajustes desde el [Centro de comandos `/`](/es/docs/slash-commands), captura ideas en [Today](/es/docs/today), delega tareas con [Roles de agente](/es/docs/agent-roles) y automatiza CI o comprobaciones largas con [Automatizaciones](/es/docs/automations) y [Tareas programadas](/es/docs/scheduled-tasks).
+- **Máquinas siempre activas.** Mantén agentes ejecutándose en segundo plano con el [Modo daemon](/es/docs/cli#modo-daemon) en tu ordenador o servidores remotos, y continúa desde [iOS o Android](/es/docs/mobile).

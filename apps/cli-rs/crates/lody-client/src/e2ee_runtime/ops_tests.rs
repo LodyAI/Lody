@@ -1105,3 +1105,1843 @@ async fn invite_list_pending_preserves_seat_preview_and_handles_absence() {
 
     wire_srv.abort();
 }
+
+#[tokio::test]
+async fn desktop_e2ee_lifecycle_prepare_record_open_status_ledger_view_read_identity_and_reset() {
+    use crate::ClientReply;
+    let dir = std::env::temp_dir().join(format!(
+        "lody-desktop-e2ee-lifecycle-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (wire, wire_srv) = spawn_dummy_wire();
+    let backend = Arc::new(OfferTestBackend(test_profile()));
+    let kek = Arc::new(TestKekPort::default());
+    let bridge = Arc::new(OfferTestBridge {
+        kek: Arc::clone(&kek),
+    });
+    let store = Arc::new(MemE2eeStore::new());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let engine = LoroE2eeRuntimeEngine::new(wire, backend, bridge, store, clock)
+        .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>);
+    engine
+        .pins
+        .load_and_bind(&dir, "official-cloud")
+        .expect("bind pins");
+    engine.set_legacy_ts_data_dir(&dir);
+
+    let account_id = "user-race-owner";
+    let request_id = "req_desktop_e2ee_000001";
+    let ws_id = WorkspaceId("ws-desktop-e2ee-1".to_string());
+
+    // Even if a legacy TS `<dataDir>/e2ee/<account-hash>/<ws>/binding.json` exists,
+    // full-mode desktop lifecycle must treat missing SQLite custody as `e2ee_missing-binding`
+    // (fresh device offering pairing/recovery), never `local_data_incompatible`.
+    let legacy_dir = dir
+        .join("e2ee")
+        .join("a".repeat(64))
+        .join("ws-legacy-existing");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("binding.json"), b"{}").unwrap();
+
+    let legacy_open_err = engine
+        .execute_e2ee_command(
+            &WorkspaceId("ws-legacy-existing".to_string()),
+            "desktop_open",
+            json!({ "expectedAccountId": account_id }),
+        )
+        .await
+        .expect_err("legacy-only workspace without app-server custody must return missing-binding");
+    assert!(
+        legacy_open_err.message.contains("e2ee_missing-binding"),
+        "expected e2ee_missing-binding, got: {}",
+        legacy_open_err.message
+    );
+
+    let legacy_read_err = engine
+        .execute_e2ee_command(
+            &WorkspaceId("ws-legacy-existing".to_string()),
+            "desktop_read_identity",
+            json!({ "accountId": account_id, "workspaceId": "ws-legacy-existing" }),
+        )
+        .await
+        .expect_err("readIdentity without app-server custody must return missing-binding");
+    assert!(
+        legacy_read_err.message.contains("e2ee_missing-binding"),
+        "expected e2ee_missing-binding, got: {}",
+        legacy_read_err.message
+    );
+
+    // 1. desktop_prepare_creation produces public signed genesis + credential hash and is idempotent.
+    let prepared_reply = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": request_id,
+                "name": "Vault Alpha",
+                "slug": "vault-alpha",
+            }),
+        )
+        .await
+        .expect("prepare creation");
+    let ClientReply::Json { data: prepared, .. } = prepared_reply else {
+        panic!("expected json reply");
+    };
+    assert_eq!(prepared["accountId"], account_id);
+    assert_eq!(prepared["requestId"], request_id);
+    assert_eq!(prepared["name"], "Vault Alpha");
+    assert_eq!(prepared["slug"], "vault-alpha");
+    let genesis_hash = prepared["genesisHashHex"]
+        .as_str()
+        .expect("genesisHashHex")
+        .to_string();
+    let genesis_record_hex = prepared["genesisRecordHex"]
+        .as_str()
+        .expect("genesisRecordHex")
+        .to_string();
+    let cred_hash = prepared["deviceCredentialHash"]
+        .as_str()
+        .expect("deviceCredentialHash")
+        .to_string();
+    assert_eq!(genesis_hash.len(), 64);
+    assert!(!genesis_record_hex.is_empty());
+    assert_eq!(cred_hash.len(), 64);
+
+    // Exact retry returns the exact same genesis & credential hash.
+    let prepared_retry = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": request_id,
+                "name": "Vault Alpha",
+                "slug": "vault-alpha",
+            }),
+        )
+        .await
+        .expect("idempotent prepare creation");
+    let ClientReply::Json {
+        data: prepared_again,
+        ..
+    } = prepared_retry
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(prepared_again, prepared);
+
+    // Mutating name/slug under the same requestId fails with e2ee_conflict.
+    let conflict_err = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": request_id,
+                "name": "Mutated Name",
+                "slug": "vault-alpha",
+            }),
+        )
+        .await
+        .expect_err("changed intent for same requestId must fail");
+    assert!(
+        conflict_err.message.contains("e2ee_conflict"),
+        "expected e2ee_conflict, got: {}",
+        conflict_err.message
+    );
+
+    // 2. desktop_record_created binds real workspaceId, rewraps KEK, commits pin, and is idempotent.
+    engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_id.0,
+                "genesisHash": genesis_hash,
+                "requestId": request_id,
+            }),
+        )
+        .await
+        .expect("record created");
+    engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_id.0,
+                "genesisHash": genesis_hash,
+                "requestId": request_id,
+            }),
+        )
+        .await
+        .expect("idempotent record created");
+
+    // 3. desktop_read_identity returns { workspaceId, genesisHash } without opening a reader lease.
+    let read_id_reply = engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_read_identity",
+            json!({ "accountId": account_id, "workspaceId": ws_id.0 }),
+        )
+        .await
+        .expect("readIdentity for recorded workspace");
+    let ClientReply::Json { data: read_id, .. } = read_id_reply else {
+        panic!("expected json reply");
+    };
+    assert_eq!(read_id["workspaceId"], ws_id.0);
+    assert_eq!(read_id["genesisHash"], genesis_hash);
+
+    // Account mismatch is rejected.
+    let mismatch_err = engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_read_identity",
+            json!({ "accountId": "other-account", "workspaceId": ws_id.0 }),
+        )
+        .await
+        .expect_err("mismatched accountId must fail");
+    assert!(mismatch_err.message.contains("e2ee_account_mismatch"));
+
+    // 4. desktop_open returns full Desktop E2eeRuntimeStatus with readerOwner.
+    let open_reply = engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_open",
+            json!({ "expectedAccountId": account_id }),
+        )
+        .await
+        .expect("desktop_open");
+    let ClientReply::Json { data: status, .. } = open_reply else {
+        panic!("expected json reply");
+    };
+    assert_eq!(status["workspaceId"], ws_id.0);
+    assert_eq!(status["genesisHash"], genesis_hash);
+    assert_eq!(status["length"], 1);
+    assert_eq!(status["headHash"], genesis_hash);
+    assert_eq!(status["stateDigest"].as_str().map(str::len), Some(64));
+    assert_eq!(status["epoch"], 0);
+    assert_eq!(status["rotationRequired"], false);
+    assert_eq!(status["signingPublicKey"].as_str().map(str::len), Some(64));
+    assert_eq!(status["deviceId"].as_str().map(str::len), Some(64));
+    assert_eq!(status["membershipId"].as_str().map(str::len), Some(32));
+    assert_eq!(status["memberRole"], "owner");
+    assert_eq!(status["deviceKind"], "personal");
+    assert_eq!(status["hasCurrentKey"], true);
+    assert_eq!(status["writeEpoch"], 0);
+    assert_eq!(status["hasDeviceCredential"], true);
+    assert_eq!(status["continuityPending"], false);
+    let reader_owner = status["readerOwner"]
+        .as_str()
+        .expect("readerOwner")
+        .to_string();
+    assert!(!reader_owner.is_empty());
+
+    // 5. desktop_status, desktop_upgrade_halt, desktop_ledger_view, and desktop_ingest_ledger_records.
+    let status_reply = engine
+        .execute_e2ee_command(&ws_id, "desktop_status", json!({}))
+        .await
+        .expect("desktop_status");
+    let ClientReply::Json {
+        data: status_again, ..
+    } = status_reply
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(status_again["genesisHash"], genesis_hash);
+    assert_eq!(status_again["hasCurrentKey"], true);
+
+    // Regular `status` also remains a backward-compatible superset.
+    let legacy_status_reply = engine
+        .execute_e2ee_command(&ws_id, "status", json!({}))
+        .await
+        .expect("e2ee status");
+    let ClientReply::Json {
+        data: legacy_status,
+        ..
+    } = legacy_status_reply
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(legacy_status["phase"], "unlocked");
+    assert_eq!(legacy_status["canSealWrites"], true);
+    assert_eq!(legacy_status["hasCurrentKey"], true);
+    assert_eq!(legacy_status["length"], 1);
+    assert_eq!(legacy_status["memberRole"], "owner");
+
+    let halt_reply = engine
+        .execute_e2ee_command(&ws_id, "desktop_upgrade_halt", json!({}))
+        .await
+        .expect("desktop_upgrade_halt");
+    let ClientReply::Json {
+        data: halt_data, ..
+    } = halt_reply
+    else {
+        panic!("expected json reply");
+    };
+    assert!(halt_data["upgradeRequiredAt"].is_null());
+
+    let view_reply = engine
+        .execute_e2ee_command(&ws_id, "desktop_ledger_view", json!({}))
+        .await
+        .expect("desktop_ledger_view");
+    let ClientReply::Json { data: view, .. } = view_reply else {
+        panic!("expected json reply");
+    };
+    assert_eq!(view["status"]["genesisHash"], genesis_hash);
+    assert!(!view["stateHex"].as_str().unwrap_or_default().is_empty());
+    assert_eq!(view["recordsHex"], json!([genesis_record_hex]));
+    assert_eq!(view["recordPositions"], json!([0]));
+
+    // Re-ingesting the same genesis page succeeds idempotently.
+    let ingested = engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_ingest_ledger_records",
+            json!({
+                "page": {
+                    "workspaceId": ws_id.0,
+                    "genesisHash": genesis_hash,
+                    "startIndex": 0,
+                    "recordsHex": [genesis_record_hex],
+                    "checkpoint": { "headHash": genesis_hash, "length": 1 },
+                    "nextCursor": null,
+                    "position": format!("p1:{}:1:genesis", ws_id.0),
+                }
+            }),
+        )
+        .await
+        .expect("idempotent ingest genesis page");
+    let ClientReply::Json {
+        data: ingested_status,
+        ..
+    } = ingested
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(ingested_status["length"], 1);
+
+    // 6. desktop_close releases the reader lease, and desktop_reset_identity wipes custody + pin.
+    engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_close",
+            json!({ "expectedAccountId": account_id, "readerOwner": reader_owner }),
+        )
+        .await
+        .expect("desktop_close");
+
+    engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws_id.0,
+                "resetId": "11111111-2222-4333-8444-555555555555",
+                "confirm": true,
+            }),
+        )
+        .await
+        .expect("desktop_reset_identity");
+
+    let post_reset_err = engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_read_identity",
+            json!({ "accountId": account_id, "workspaceId": ws_id.0 }),
+        )
+        .await
+        .expect_err("readIdentity after reset must return missing-binding");
+    assert!(post_reset_err.message.contains("e2ee_missing-binding"));
+
+    wire_srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Switchable-account control backend for multi-account desktop E2EE regression tests.
+struct SwitchableAccountBackend {
+    profile: ServerProfile,
+    current_user: Arc<parking_lot::RwLock<Option<String>>>,
+}
+
+#[async_trait]
+impl AuthAndAccessPort for SwitchableAccountBackend {
+    async fn verify_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+    async fn verify_delegated_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+    async fn register_machine(&self, _w: &WorkspaceId, _m: &MachineId) -> PortResult<()> {
+        Ok(())
+    }
+    async fn current_user_id(&self) -> PortResult<Option<PortUserId>> {
+        Ok(self.current_user.read().clone().map(PortUserId))
+    }
+    fn cached_user_id(&self) -> Option<PortUserId> {
+        self.current_user.read().clone().map(PortUserId)
+    }
+}
+
+#[async_trait]
+impl StreamsTokenPort for SwitchableAccountBackend {
+    async fn mint_streams_sync_token(&self, _w: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        Err(PortError::capability_unavailable("offline"))
+    }
+    async fn mint_streams_sync_token_with_host_auth(
+        &self,
+        _w: &WorkspaceId,
+        _host_token: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        Err(PortError::capability_unavailable("offline"))
+    }
+}
+
+impl LodyControlBackend for SwitchableAccountBackend {
+    fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+        self
+    }
+    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        self
+    }
+}
+
+/// Host KEK port whose unwrap can transiently fail to test P2 retryable errors.
+struct FlakyKekPort {
+    inner: Arc<TestKekPort>,
+    fail_unwrap_transient: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl KekCustodyPort for FlakyKekPort {
+    async fn load_kek(&self, namespace: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
+        self.inner.load_kek(namespace, key_id).await
+    }
+    async fn store_kek(&self, namespace: &str, key_id: &str, wrapped_kek: &[u8]) -> PortResult<()> {
+        self.inner.store_kek(namespace, key_id, wrapped_kek).await
+    }
+    async fn delete_kek(&self, namespace: &str, key_id: &str) -> PortResult<()> {
+        self.inner.delete_kek(namespace, key_id).await
+    }
+    async fn wrap_kek(
+        &self,
+        namespace: &str,
+        key_id: &str,
+        plaintext_kek: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        self.inner.wrap_kek(namespace, key_id, plaintext_kek).await
+    }
+    async fn unwrap_kek(
+        &self,
+        namespace: &str,
+        key_id: &str,
+        wrapped_kek: &[u8],
+    ) -> PortResult<Option<Vec<u8>>> {
+        if self.fail_unwrap_transient.load(Ordering::SeqCst) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "keychain temporarily locked",
+            ));
+        }
+        self.inner.unwrap_kek(namespace, key_id, wrapped_kek).await
+    }
+}
+
+struct FlakyKekBridge {
+    kek: Arc<FlakyKekPort>,
+}
+
+#[async_trait]
+impl ClientHostBridge for FlakyKekBridge {
+    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+        Ok(Some("host-tok".to_string()))
+    }
+    fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+        Some(self.kek.as_ref())
+    }
+}
+
+#[tokio::test]
+async fn p0_1_desktop_reset_scopes_to_current_account_archives_full_keys_and_retries_idempotently()
+{
+    use crate::ClientReply;
+    use loro_e2ee::E2eeStore;
+    let dir = std::env::temp_dir().join(format!(
+        "lody-desktop-e2ee-p0-1-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (wire, wire_srv) = spawn_dummy_wire();
+    let active_user = Arc::new(parking_lot::RwLock::new(Some("acct-alpha".to_string())));
+    let backend = Arc::new(SwitchableAccountBackend {
+        profile: test_profile(),
+        current_user: Arc::clone(&active_user),
+    });
+    let kek = Arc::new(TestKekPort::default());
+    let bridge = Arc::new(OfferTestBridge {
+        kek: Arc::clone(&kek),
+    });
+    let store = Arc::new(MemE2eeStore::new());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let engine = LoroE2eeRuntimeEngine::new(
+        wire,
+        backend,
+        bridge,
+        Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
+        clock,
+    )
+    .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>);
+    let server_id = test_profile().server_id.as_str().to_string();
+    engine
+        .pins
+        .load_and_bind(&dir, &server_id)
+        .expect("bind pins");
+
+    // Account A creates ws-a
+    let ws_a = WorkspaceId("ws-alpha-1".to_string());
+    let ClientReply::Json { data: prep_a, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-alpha",
+                "requestId": "req_p0_1_alpha_00001",
+                "name": "Alpha Vault",
+                "slug": "alpha-vault",
+            }),
+        )
+        .await
+        .expect("prepare A")
+    else {
+        panic!("json");
+    };
+    let gh_a = prep_a["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .execute_e2ee_command(
+            &ws_a,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_a.0,
+                "genesisHash": gh_a,
+                "requestId": "req_p0_1_alpha_00001",
+            }),
+        )
+        .await
+        .expect("record A");
+    let gid_a = crate::util::decode_hex_32(&gh_a, "gh_a").unwrap();
+    let orig_stored_a = store
+        .load(&loro_e2ee::CustodyScope {
+            server_id: server_id.clone(),
+            group_id: gid_a,
+        })
+        .await
+        .unwrap()
+        .expect("stored A exists");
+
+    // Switch to Account B and create ws-b on the same device
+    *active_user.write() = Some("acct-beta".to_string());
+    let ws_b = WorkspaceId("ws-beta-1".to_string());
+    let ClientReply::Json { data: prep_b, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-beta",
+                "requestId": "req_p0_1_beta_000001",
+                "name": "Beta Vault",
+                "slug": "beta-vault",
+            }),
+        )
+        .await
+        .expect("prepare B")
+    else {
+        panic!("json");
+    };
+    let gh_b = prep_b["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .execute_e2ee_command(
+            &ws_b,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_b.0,
+                "genesisHash": gh_b,
+                "requestId": "req_p0_1_beta_000001",
+            }),
+        )
+        .await
+        .expect("record B");
+    let gid_b = crate::util::decode_hex_32(&gh_b, "gh_b").unwrap();
+
+    // Switch back to Account A and run account-level resetIdentity
+    *active_user.write() = Some("acct-alpha".to_string());
+    let reset_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let ClientReply::Json { data: reset_1, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_reset_identity",
+            json!({ "resetId": reset_id, "confirm": true }),
+        )
+        .await
+        .expect("account reset A")
+    else {
+        panic!("json");
+    };
+    let archive_path = std::path::PathBuf::from(
+        reset_1["archive"]
+            .as_str()
+            .expect("archive path must be returned"),
+    );
+    assert!(archive_path.exists(), "archive directory must exist");
+
+    // Archive MUST contain A's complete key material (`custodyBlob` matching original bytes)
+    let ws_a_prefix = format!("workspace-{}-", hex::encode(ws_a.0.as_bytes()));
+    let ws_a_archive = std::fs::read_dir(&archive_path)
+        .expect("read archive dir")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&ws_a_prefix) && n.ends_with(".json"))
+        })
+        .expect("archived A file must exist");
+    let archived_json: Value =
+        serde_json::from_slice(&std::fs::read(&ws_a_archive).expect("read archived A")).unwrap();
+    assert_eq!(
+        archived_json["custodyBlobHex"].as_str(),
+        Some(hex::encode(&orig_stored_a.custody_blob).as_str()),
+        "archive must preserve complete wrapped key material before deleting active custody"
+    );
+    assert_eq!(
+        archived_json["ledgerCheckpointCborHex"].as_str(),
+        Some(hex::encode(&orig_stored_a.ledger_checkpoint_cbor).as_str()),
+        "archive must preserve ledger checkpoint"
+    );
+
+    // A's active binding must be removed
+    assert!(
+        store
+            .load(&loro_e2ee::CustodyScope {
+                server_id: server_id.clone(),
+                group_id: gid_a,
+            })
+            .await
+            .unwrap()
+            .is_none(),
+        "A's active store record should be removed after archiving"
+    );
+
+    // Account B's key record, pin, and open MUST remain completely intact!
+    assert!(
+        store
+            .load(&loro_e2ee::CustodyScope {
+                server_id: server_id.clone(),
+                group_id: gid_b,
+            })
+            .await
+            .unwrap()
+            .is_some(),
+        "B's custody record must NOT be deleted by A's account reset"
+    );
+    *active_user.write() = Some("acct-beta".to_string());
+    let ClientReply::Json { data: open_b, .. } = engine
+        .execute_e2ee_command(
+            &ws_b,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-beta" }),
+        )
+        .await
+        .expect("B must still open ws-b cleanly after A's account reset")
+    else {
+        panic!("json");
+    };
+    assert_eq!(open_b["hasCurrentKey"], true);
+    assert_eq!(open_b["memberRole"], "owner");
+
+    // Account A creates a brand-new workspace ws-a2, then retries the SAME resetId:
+    // MUST return the original archive path and MUST NOT delete ws-a2!
+    *active_user.write() = Some("acct-alpha".to_string());
+    let ws_a2 = WorkspaceId("ws-alpha-2".to_string());
+    let ClientReply::Json { data: prep_a2, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-alpha",
+                "requestId": "req_p0_1_alpha_00002",
+                "name": "Alpha Vault 2",
+                "slug": "alpha-vault-2",
+            }),
+        )
+        .await
+        .expect("prepare A2")
+    else {
+        panic!("json");
+    };
+    let gh_a2 = prep_a2["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .execute_e2ee_command(
+            &ws_a2,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_a2.0,
+                "genesisHash": gh_a2,
+                "requestId": "req_p0_1_alpha_00002",
+            }),
+        )
+        .await
+        .expect("record A2");
+
+    let ClientReply::Json {
+        data: reset_retry, ..
+    } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_reset_identity",
+            json!({ "resetId": reset_id, "confirm": true }),
+        )
+        .await
+        .expect("idempotent retry with same resetId")
+    else {
+        panic!("json");
+    };
+    assert_eq!(
+        reset_retry["archive"], reset_1["archive"],
+        "retry with same resetId must return original archive result"
+    );
+    // ws-a2 must STILL be openable!
+    engine
+        .execute_e2ee_command(
+            &ws_a2,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-alpha" }),
+        )
+        .await
+        .expect("idempotent resetId retry must not delete newly created ws-a2");
+
+    // Single-workspace reset for ws-a2 must ALSO archive key material before removing active binding
+    let single_reset_id = "11111111-2222-4333-8444-555555555556";
+    let gid_a2 = crate::util::decode_hex_32(&gh_a2, "gh_a2").unwrap();
+    let orig_stored_a2 = store
+        .load(&loro_e2ee::CustodyScope {
+            server_id: server_id.clone(),
+            group_id: gid_a2,
+        })
+        .await
+        .unwrap()
+        .expect("stored A2");
+    let ClientReply::Json {
+        data: single_res, ..
+    } = engine
+        .execute_e2ee_command(
+            &ws_a2,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws_a2.0,
+                "resetId": single_reset_id,
+                "confirm": true,
+            }),
+        )
+        .await
+        .expect("single-workspace reset")
+    else {
+        panic!("json");
+    };
+    let single_arch = std::path::PathBuf::from(single_res["archive"].as_str().unwrap());
+    let ws_a2_prefix = format!("workspace-{}-", hex::encode(ws_a2.0.as_bytes()));
+    let ws_a2_file = std::fs::read_dir(&single_arch)
+        .expect("read single archive dir")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&ws_a2_prefix) && n.ends_with(".json"))
+        })
+        .expect("archived A2 file must exist");
+    let ws_a2_archive: Value =
+        serde_json::from_slice(&std::fs::read(&ws_a2_file).expect("read archived A2")).unwrap();
+    assert_eq!(
+        ws_a2_archive["custodyBlobHex"].as_str(),
+        Some(hex::encode(&orig_stored_a2.custody_blob).as_str()),
+        "single-workspace reset must preserve complete wrapped key material"
+    );
+
+    wire_srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn p0_2_and_p2_mid_creation_crash_recovery_corrupt_creations_preservation_and_transient_unwrap()
+ {
+    use crate::ClientReply;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "lody-desktop-e2ee-p0-2-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = Arc::new(MemE2eeStore::new());
+    let kek = Arc::new(TestKekPort::default());
+    let fail_unwrap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let make_engine = || {
+        let (wire, wire_srv) = spawn_dummy_wire();
+        let backend = Arc::new(OfferTestBackend(test_profile()));
+        let bridge = Arc::new(FlakyKekBridge {
+            kek: Arc::new(FlakyKekPort {
+                inner: Arc::clone(&kek),
+                fail_unwrap_transient: Arc::clone(&fail_unwrap),
+            }),
+        });
+        let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+        let engine = LoroE2eeRuntimeEngine::new(
+            wire,
+            backend,
+            bridge,
+            Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
+            clock,
+        )
+        .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>);
+        engine
+            .pins
+            .load_and_bind(&dir, test_profile().server_id.as_str())
+            .expect("bind pins");
+        (engine, wire_srv)
+    };
+
+    let account_id = "user-race-owner";
+
+    // --- Failure point 1: pin write fails AFTER KEK rebind ---
+    let (engine1, srv1) = make_engine();
+    let req1 = "req_p0_2_pin_fail_001";
+    let ws1 = WorkspaceId("ws-p0-2-pin-fail".to_string());
+    let ClientReply::Json { data: prep1, .. } = engine1
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": req1,
+                "name": "Pin Fail Vault",
+                "slug": "pin-fail-vault",
+            }),
+        )
+        .await
+        .expect("prepare1")
+    else {
+        panic!("json");
+    };
+    let gh1 = prep1["genesisHashHex"].as_str().unwrap().to_string();
+
+    // P2 optional: transient unwrap error on prepareCreation retry must be retryable (not incomplete-local)
+    fail_unwrap.store(true, std::sync::atomic::Ordering::SeqCst);
+    let transient_err = engine1
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": req1,
+                "name": "Pin Fail Vault",
+                "slug": "pin-fail-vault",
+            }),
+        )
+        .await
+        .expect_err("transient unwrap failure should surface");
+    assert_eq!(
+        transient_err.kind,
+        PortErrorKind::Unavailable,
+        "transient unwrap failure must map to retryable Unavailable, not incomplete-local: {transient_err}"
+    );
+    assert!(
+        !transient_err.message.contains("e2ee_incomplete-local"),
+        "transient unwrap failure must not report e2ee_incomplete-local: {transient_err}"
+    );
+    fail_unwrap.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // Block pin file write by placing a directory at `workspace_mode_pins.json`
+    // so `recordCreated` persists pre-rebind target, rebinds KEK, then fails writing pin!
+    let pin_path = dir.join("workspace_mode_pins.json");
+    std::fs::create_dir_all(&pin_path).unwrap();
+    let pin_fail = engine1
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_record_created",
+            json!({ "workspaceId": ws1.0, "genesisHash": gh1, "requestId": req1 }),
+        )
+        .await;
+    assert!(
+        pin_fail.is_err(),
+        "pin write must fail while pin path is blocked"
+    );
+
+    // Restore filesystem & simulate restart with a fresh engine
+    std::fs::remove_dir_all(&pin_path).unwrap();
+    srv1.abort();
+    let (engine2, srv2) = make_engine();
+
+    // Retrying prepareCreation after mid-creation crash MUST NOT fail with e2ee_incomplete-local!
+    let ClientReply::Json {
+        data: prep1_retry, ..
+    } = engine2
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": req1,
+                "name": "Pin Fail Vault",
+                "slug": "pin-fail-vault",
+            }),
+        )
+        .await
+        .expect("prepareCreation retry after rebind must succeed")
+    else {
+        panic!("json");
+    };
+    assert_eq!(prep1_retry["genesisHashHex"], gh1);
+
+    // Retrying recordCreated must detect already-rebound KEK and finish remaining steps!
+    engine2
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_record_created",
+            json!({ "workspaceId": ws1.0, "genesisHash": gh1, "requestId": req1 }),
+        )
+        .await
+        .expect("recordCreated retry after pin failure must succeed");
+
+    let ClientReply::Json { data: open1, .. } = engine2
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_open",
+            json!({ "expectedAccountId": account_id }),
+        )
+        .await
+        .expect("open1 must succeed after crash recovery")
+    else {
+        panic!("json");
+    };
+    assert_eq!(open1["hasCurrentKey"], true);
+
+    // --- Failure point 2: ledger records write fails AFTER pin write ---
+    let req2 = "req_p0_2_rec_fail_002";
+    let ws2 = WorkspaceId("ws-p0-2-rec-fail".to_string());
+    let ClientReply::Json { data: prep2, .. } = engine2
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": req2,
+                "name": "Records Fail Vault",
+                "slug": "records-fail-vault",
+            }),
+        )
+        .await
+        .expect("prepare2")
+    else {
+        panic!("json");
+    };
+    let gh2 = prep2["genesisHashHex"].as_str().unwrap().to_string();
+    let rec_dir = dir.join("e2ee_ledger_records");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    let ws2_rec_path = rec_dir.join(format!("{}.json", hex::encode(ws2.0.as_bytes())));
+    std::fs::create_dir_all(&ws2_rec_path).unwrap();
+    let rec_fail = engine2
+        .execute_e2ee_command(
+            &ws2,
+            "desktop_record_created",
+            json!({ "workspaceId": ws2.0, "genesisHash": gh2, "requestId": req2 }),
+        )
+        .await;
+    assert!(
+        rec_fail.is_err(),
+        "recordCreated must fail when ledger records path is blocked"
+    );
+    std::fs::remove_dir_all(&ws2_rec_path).unwrap();
+    srv2.abort();
+
+    // Restart and retry recordCreated -> must finish persisting records + open cleanly!
+    let (engine3, srv3) = make_engine();
+    engine3
+        .execute_e2ee_command(
+            &ws2,
+            "desktop_record_created",
+            json!({ "workspaceId": ws2.0, "genesisHash": gh2, "requestId": req2 }),
+        )
+        .await
+        .expect("recordCreated retry after ledger records failure must succeed");
+    let ClientReply::Json { data: lv2, .. } = engine3
+        .execute_e2ee_command(&ws2, "desktop_ledger_view", json!({}))
+        .await
+        .expect("ledgerView must have persisted genesis record after retry")
+    else {
+        panic!("json");
+    };
+    assert_eq!(lv2["recordsHex"].as_array().unwrap().len(), 1);
+    engine3
+        .execute_e2ee_command(
+            &ws2,
+            "desktop_open",
+            json!({ "expectedAccountId": account_id }),
+        )
+        .await
+        .expect("open2 must succeed");
+    srv3.abort();
+
+    // --- P2: corrupt e2ee_desktop_creations.json must be moved aside, never overwritten ---
+    let creations_path = dir.join("e2ee_desktop_creations.json");
+    let corrupt_bytes = b"{definitely-not-valid-json-preserve-me";
+    std::fs::write(&creations_path, corrupt_bytes).unwrap();
+    let (engine4, srv4) = make_engine();
+    engine4
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": "req_p2_after_corrupt1",
+                "name": "After Corrupt",
+                "slug": "after-corrupt",
+            }),
+        )
+        .await
+        .expect("prepare after moving corrupt creations aside");
+    let preserved: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("e2ee_desktop_creations.corrupt-")
+        })
+        .collect();
+    assert_eq!(
+        preserved.len(),
+        1,
+        "corrupt e2ee_desktop_creations.json must be moved aside instead of overwritten"
+    );
+    assert_eq!(
+        std::fs::read(preserved[0].path()).unwrap(),
+        corrupt_bytes,
+        "moved-aside corrupt file must retain exact original bytes"
+    );
+    srv4.abort();
+
+    // Unreadable e2ee_desktop_creations.json (mode 0000) must fail without overwriting!
+    #[cfg(unix)]
+    {
+        let valid_bytes = std::fs::read(&creations_path).unwrap();
+        std::fs::set_permissions(&creations_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (engine5, srv5) = make_engine();
+        let unread_res = engine5
+            .execute_e2ee_command(
+                &WorkspaceId("__account__".to_string()),
+                "desktop_prepare_creation",
+                json!({
+                    "accountId": account_id,
+                    "requestId": "req_p2_unreadable_001",
+                    "name": "Unreadable Check",
+                    "slug": "unreadable-check",
+                }),
+            )
+            .await;
+        std::fs::set_permissions(&creations_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            unread_res.is_err(),
+            "unreadable creations file must fail instead of silently treating as empty"
+        );
+        assert_eq!(
+            std::fs::read(&creations_path).unwrap(),
+            valid_bytes,
+            "unreadable creations file must never be overwritten"
+        );
+        srv5.abort();
+    }
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn p1_1_clear_runtime_secrets_clears_desktop_readers_and_status_verifies_current_account() {
+    use crate::ClientReply;
+    let dir = std::env::temp_dir().join(format!(
+        "lody-desktop-e2ee-p1-1-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (wire, wire_srv) = spawn_dummy_wire();
+    let active_user = Arc::new(parking_lot::RwLock::new(Some("acct-a".to_string())));
+    let backend = Arc::new(SwitchableAccountBackend {
+        profile: test_profile(),
+        current_user: Arc::clone(&active_user),
+    });
+    let kek = Arc::new(TestKekPort::default());
+    let bridge = Arc::new(OfferTestBridge {
+        kek: Arc::clone(&kek),
+    });
+    let store = Arc::new(MemE2eeStore::new());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let engine = LoroE2eeRuntimeEngine::new(wire, backend, bridge, store, clock)
+        .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>);
+    engine
+        .pins
+        .load_and_bind(&dir, test_profile().server_id.as_str())
+        .expect("bind pins");
+
+    // Account A creates & opens ws-a
+    let ws_a = WorkspaceId("ws-p1-1-alpha".to_string());
+    let ClientReply::Json { data: prep_a, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_p1_1_alpha_00001",
+                "name": "P1-1 Vault",
+                "slug": "p1-1-vault",
+            }),
+        )
+        .await
+        .expect("prepare A")
+    else {
+        panic!("json");
+    };
+    engine
+        .execute_e2ee_command(
+            &ws_a,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_a.0,
+                "genesisHash": prep_a["genesisHashHex"],
+                "requestId": "req_p1_1_alpha_00001",
+            }),
+        )
+        .await
+        .expect("record A");
+    let ClientReply::Json { data: open_a, .. } = engine
+        .execute_e2ee_command(
+            &ws_a,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("open A")
+    else {
+        panic!("json");
+    };
+    assert_eq!(open_a["hasCurrentKey"], true);
+    assert_eq!(open_a["memberRole"], "owner");
+
+    // 1. Direct account switch A -> B (even before stop) must NOT leak A's status to B!
+    *active_user.write() = Some("acct-b".to_string());
+    let b_status_before_stop = engine
+        .execute_e2ee_command(&ws_a, "desktop_status", json!({}))
+        .await;
+    assert!(
+        b_status_before_stop.is_err(),
+        "Account B must never observe Account A's desktop_status: {b_status_before_stop:?}"
+    );
+
+    // 2. Re-open as A, then run real desktop stop path (`clear_runtime_secrets()`), switch to B:
+    *active_user.write() = Some("acct-a".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws_a,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("reopen A");
+    engine.clear_runtime_secrets().await;
+    assert!(
+        engine.desktop_readers.read().is_empty(),
+        "clear_runtime_secrets() (daemon/stop) must clear desktop_readers"
+    );
+
+    *active_user.write() = Some("acct-b".to_string());
+    let b_status_after_stop = engine
+        .execute_e2ee_command(&ws_a, "desktop_status", json!({}))
+        .await;
+    assert!(
+        b_status_after_stop.is_err(),
+        "Account B must not observe Account A's desktop_status after stop(): {b_status_after_stop:?}"
+    );
+
+    wire_srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// E2eeStore wrapper with an after-delete hook for testing interrupted reset recovery (P0-1).
+struct HookedE2eeStore {
+    inner: Arc<MemE2eeStore>,
+    on_after_delete: SyncMutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+#[async_trait]
+impl loro_e2ee::E2eeStore for HookedE2eeStore {
+    async fn load(
+        &self,
+        scope: &loro_e2ee::CustodyScope,
+    ) -> Result<Option<loro_e2ee::GroupLocalState>, loro_e2ee::StoreError> {
+        self.inner.load(scope).await
+    }
+    async fn save_atomic(
+        &self,
+        scope: &loro_e2ee::CustodyScope,
+        expected_rev: Option<u64>,
+        state: &loro_e2ee::GroupLocalState,
+    ) -> Result<u64, loro_e2ee::StoreError> {
+        self.inner.save_atomic(scope, expected_rev, state).await
+    }
+    async fn delete(&self, scope: &loro_e2ee::CustodyScope) -> Result<(), loro_e2ee::StoreError> {
+        self.inner.delete(scope).await?;
+        if let Some(hook) = self.on_after_delete.lock().take() {
+            hook();
+        }
+        Ok(())
+    }
+}
+
+/// Control backend whose `current_user_id()` can inject transient network errors (P0-2).
+struct FlakyAccountBackend {
+    profile: ServerProfile,
+    current_user: Arc<parking_lot::RwLock<Option<String>>>,
+    cached_user: Arc<parking_lot::RwLock<Option<String>>>,
+    fail_transient: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl AuthAndAccessPort for FlakyAccountBackend {
+    async fn verify_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+    async fn verify_delegated_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+    async fn register_machine(&self, _w: &WorkspaceId, _m: &MachineId) -> PortResult<()> {
+        Ok(())
+    }
+    async fn current_user_id(&self) -> PortResult<Option<PortUserId>> {
+        if self.fail_transient.load(Ordering::SeqCst) {
+            return Err(PortError::retryable("transient auth network error", None));
+        }
+        Ok(self.current_user.read().clone().map(PortUserId))
+    }
+    fn cached_user_id(&self) -> Option<PortUserId> {
+        self.cached_user.read().clone().map(PortUserId)
+    }
+}
+
+#[async_trait]
+impl StreamsTokenPort for FlakyAccountBackend {
+    async fn mint_streams_sync_token(&self, _w: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        Err(PortError::capability_unavailable("offline"))
+    }
+    async fn mint_streams_sync_token_with_host_auth(
+        &self,
+        _w: &WorkspaceId,
+        _host_token: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        Err(PortError::capability_unavailable("offline"))
+    }
+}
+
+impl LodyControlBackend for FlakyAccountBackend {
+    fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+        self
+    }
+    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        self
+    }
+}
+
+#[tokio::test]
+async fn p0_1_r2_interrupted_reset_retry_preserves_original_archive_and_resumes_deletes() {
+    use crate::ClientReply;
+    use loro_e2ee::E2eeStore;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "lody-desktop-e2ee-p0-1-r2-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (wire, wire_srv) = spawn_dummy_wire();
+    let active_user = Arc::new(parking_lot::RwLock::new(Some("acct-a".to_string())));
+    let backend = Arc::new(SwitchableAccountBackend {
+        profile: test_profile(),
+        current_user: Arc::clone(&active_user),
+    });
+    let kek = Arc::new(TestKekPort::default());
+    let bridge = Arc::new(OfferTestBridge {
+        kek: Arc::clone(&kek),
+    });
+    let inner_store = Arc::new(MemE2eeStore::new());
+    let store = Arc::new(HookedE2eeStore {
+        inner: Arc::clone(&inner_store),
+        on_after_delete: SyncMutex::new(None),
+    });
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let server_id = test_profile().server_id.as_str().to_string();
+    let engine = LoroE2eeRuntimeEngine::new(
+        wire,
+        backend,
+        bridge,
+        Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
+        clock,
+    )
+    .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>);
+    engine
+        .pins
+        .load_and_bind(&dir, &server_id)
+        .expect("bind pins");
+
+    // 1. Failure after store.delete(), before pin removal
+    let ws1 = WorkspaceId("ws-reset-int-1".to_string());
+    let ClientReply::Json { data: prep1, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r2_p0_1_int_0001",
+                "name": "Reset Int 1",
+                "slug": "reset-int-1",
+            }),
+        )
+        .await
+        .expect("prepare1")
+    else {
+        panic!("json");
+    };
+    let gh1 = prep1["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .execute_e2ee_command(
+            &ws1,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws1.0,
+                "genesisHash": gh1,
+                "requestId": "req_r2_p0_1_int_0001",
+            }),
+        )
+        .await
+        .expect("record1");
+    let gid1 = crate::util::decode_hex_32(&gh1, "gh1").unwrap();
+    let orig1 = inner_store
+        .load(&loro_e2ee::CustodyScope {
+            server_id: server_id.clone(),
+            group_id: gid1,
+        })
+        .await
+        .unwrap()
+        .expect("orig1");
+    let orig1_custody_hex = hex::encode(&orig1.custody_blob);
+    let orig1_ckpt_hex = hex::encode(&orig1.ledger_checkpoint_cbor);
+
+    #[cfg(unix)]
+    {
+        let dir_for_hook = dir.clone();
+        *store.on_after_delete.lock() = Some(Box::new(move || {
+            std::fs::set_permissions(&dir_for_hook, std::fs::Permissions::from_mode(0o500))
+                .expect("chmod dir read-only");
+        }));
+        let reset_id_1 = "aaaa1111-2222-4333-8444-555555555551";
+        let first_attempt = engine
+            .execute_e2ee_command(
+                &ws1,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws1.0,
+                    "resetId": reset_id_1,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            first_attempt.is_err(),
+            "first reset attempt must fail at pin removal"
+        );
+        assert!(
+            inner_store
+                .load(&loro_e2ee::CustodyScope {
+                    server_id: server_id.clone(),
+                    group_id: gid1,
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.pinned_mode(&ws1).is_some());
+
+        let ClientReply::Json { data: retry1, .. } = engine
+            .execute_e2ee_command(
+                &ws1,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws1.0,
+                    "resetId": reset_id_1,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("retry after pin failure must succeed")
+        else {
+            panic!("json");
+        };
+        assert!(
+            engine.pinned_mode(&ws1).is_none(),
+            "pin must now be removed"
+        );
+        let arch1 = std::path::PathBuf::from(retry1["archive"].as_str().expect("archive path"));
+        let ws1_prefix = format!("workspace-{}-", hex::encode(ws1.0.as_bytes()));
+        let ws1_file = std::fs::read_dir(&arch1)
+            .expect("read arch1 dir")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&ws1_prefix) && n.ends_with(".json"))
+            })
+            .expect("archived ws1 file must exist");
+        let ws1_arch: Value =
+            serde_json::from_slice(&std::fs::read(&ws1_file).expect("read ws1 archive")).unwrap();
+        assert_eq!(
+            ws1_arch["custodyBlobHex"].as_str(),
+            Some(orig1_custody_hex.as_str()),
+            "retried reset must NEVER overwrite archived custodyBlobHex with null"
+        );
+        assert_eq!(
+            ws1_arch["ledgerCheckpointCborHex"].as_str(),
+            Some(orig1_ckpt_hex.as_str()),
+            "retried reset must NEVER overwrite archived ledgerCheckpointCborHex with null"
+        );
+    }
+
+    // 2. Failure after pin removal, at ledger-record file deletion
+    let ws2 = WorkspaceId("ws-reset-int-2".to_string());
+    let ClientReply::Json { data: prep2, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r2_p0_1_int_0002",
+                "name": "Reset Int 2",
+                "slug": "reset-int-2",
+            }),
+        )
+        .await
+        .expect("prepare2")
+    else {
+        panic!("json");
+    };
+    let gh2 = prep2["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .execute_e2ee_command(
+            &ws2,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws2.0,
+                "genesisHash": gh2,
+                "requestId": "req_r2_p0_1_int_0002",
+            }),
+        )
+        .await
+        .expect("record2");
+    let gid2 = crate::util::decode_hex_32(&gh2, "gh2").unwrap();
+    let orig2 = inner_store
+        .load(&loro_e2ee::CustodyScope {
+            server_id: server_id.clone(),
+            group_id: gid2,
+        })
+        .await
+        .unwrap()
+        .expect("orig2");
+    let orig2_custody_hex = hex::encode(&orig2.custody_blob);
+    let orig2_ckpt_hex = hex::encode(&orig2.ledger_checkpoint_cbor);
+
+    #[cfg(unix)]
+    {
+        let rec_dir = dir.join("e2ee_ledger_records");
+        let rec_file = rec_dir.join(format!("{}.json", hex::encode(ws2.0.as_bytes())));
+        assert!(rec_file.exists());
+        std::fs::set_permissions(&rec_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let reset_id_2 = "aaaa1111-2222-4333-8444-555555555552";
+        let attempt2 = engine
+            .execute_e2ee_command(
+                &ws2,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws2.0,
+                    "resetId": reset_id_2,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await;
+        std::fs::set_permissions(&rec_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            attempt2.is_err(),
+            "reset must report error when deleting active ledger record fails"
+        );
+        assert!(
+            rec_file.exists(),
+            "ledger record still on disk before retry"
+        );
+
+        let ClientReply::Json { data: retry2, .. } = engine
+            .execute_e2ee_command(
+                &ws2,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws2.0,
+                    "resetId": reset_id_2,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("retry after ledger record delete failure must succeed")
+        else {
+            panic!("json");
+        };
+        assert!(!rec_file.exists(), "ledger record must be deleted on retry");
+        let arch2 = std::path::PathBuf::from(retry2["archive"].as_str().expect("archive2"));
+        let ws2_prefix = format!("workspace-{}-", hex::encode(ws2.0.as_bytes()));
+        let ws2_file = std::fs::read_dir(&arch2)
+            .expect("read arch2 dir")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&ws2_prefix) && n.ends_with(".json"))
+            })
+            .expect("archived ws2 file must exist");
+        let ws2_arch: Value =
+            serde_json::from_slice(&std::fs::read(&ws2_file).expect("read ws2 archive")).unwrap();
+        assert_eq!(
+            ws2_arch["custodyBlobHex"].as_str(),
+            Some(orig2_custody_hex.as_str())
+        );
+        assert_eq!(
+            ws2_arch["ledgerCheckpointCborHex"].as_str(),
+            Some(orig2_ckpt_hex.as_str())
+        );
+    }
+
+    wire_srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn p0_2_r2_transient_identity_error_after_switch_blocks_reset_and_allows_offline_open_recovery()
+ {
+    use crate::ClientReply;
+    use loro_e2ee::E2eeStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "lody-desktop-e2ee-p0-2-r2-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (wire, wire_srv) = spawn_dummy_wire();
+    let current_user = Arc::new(parking_lot::RwLock::new(Some("acct-a".to_string())));
+    let cached_user = Arc::new(parking_lot::RwLock::new(Some("acct-a".to_string())));
+    let fail_transient = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(FlakyAccountBackend {
+        profile: test_profile(),
+        current_user: Arc::clone(&current_user),
+        cached_user: Arc::clone(&cached_user),
+        fail_transient: Arc::clone(&fail_transient),
+    });
+    let kek = Arc::new(TestKekPort::default());
+    let bridge = Arc::new(OfferTestBridge {
+        kek: Arc::clone(&kek),
+    });
+    let store = Arc::new(MemE2eeStore::new());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let server_id = test_profile().server_id.as_str().to_string();
+    let engine = LoroE2eeRuntimeEngine::new(
+        wire,
+        backend,
+        bridge,
+        Arc::clone(&store) as Arc<dyn loro_e2ee::E2eeStore>,
+        clock,
+    )
+    .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>);
+    engine
+        .pins
+        .load_and_bind(&dir, &server_id)
+        .expect("bind pins");
+
+    // 1. Account A creates & opens ws-a
+    let ws_a = WorkspaceId("ws-r2-a".to_string());
+    let ClientReply::Json { data: prep_a, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-a",
+                "requestId": "req_r2_p0_2_a_000001",
+                "name": "Vault A",
+                "slug": "vault-a",
+            }),
+        )
+        .await
+        .expect("prepare A")
+    else {
+        panic!("json");
+    };
+    let gh_a = prep_a["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .execute_e2ee_command(
+            &ws_a,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_a.0,
+                "genesisHash": gh_a,
+                "requestId": "req_r2_p0_2_a_000001",
+            }),
+        )
+        .await
+        .expect("record A");
+    engine
+        .execute_e2ee_command(
+            &ws_a,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("open A");
+    let gid_a = crate::util::decode_hex_32(&gh_a, "gh_a").unwrap();
+
+    // 2. Account B creates ws-b while online
+    *current_user.write() = Some("acct-b".to_string());
+    *cached_user.write() = Some("acct-b".to_string());
+    let ws_b = WorkspaceId("ws-r2-b".to_string());
+    let ClientReply::Json { data: prep_b, .. } = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": "acct-b",
+                "requestId": "req_r2_p0_2_b_000001",
+                "name": "Vault B",
+                "slug": "vault-b",
+            }),
+        )
+        .await
+        .expect("prepare B")
+    else {
+        panic!("json");
+    };
+    let gh_b = prep_b["genesisHashHex"].as_str().unwrap().to_string();
+    engine
+        .execute_e2ee_command(
+            &ws_b,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_b.0,
+                "genesisHash": gh_b,
+                "requestId": "req_r2_p0_2_b_000001",
+            }),
+        )
+        .await
+        .expect("record B");
+
+    // Re-open as A so `last_bound_account_id` is A, then run stop (`clear_runtime_secrets`) -> switch to B
+    *current_user.write() = Some("acct-a".to_string());
+    *cached_user.write() = Some("acct-a".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws_a,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-a" }),
+        )
+        .await
+        .expect("reopen A");
+    engine.clear_runtime_secrets().await;
+
+    // Now B starts, but B's `current_user_id()` fails with a transient network error and cached_user is None!
+    *current_user.write() = Some("acct-b".to_string());
+    *cached_user.write() = None;
+    fail_transient.store(true, Ordering::SeqCst);
+
+    // 3. B triggers account-level reset -> MUST fail retryably, NEVER resetting A's keys!
+    let reset_err = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_reset_identity",
+            json!({
+                "resetId": "bbbb1111-2222-4333-8444-555555555551",
+                "confirm": true,
+            }),
+        )
+        .await
+        .expect_err("unconfirmed account must fail reset retryably");
+    assert_eq!(
+        reset_err.kind,
+        PortErrorKind::Unavailable,
+        "unconfirmed reset must return retryable Unavailable, got {reset_err}"
+    );
+    assert!(
+        store
+            .load(&loro_e2ee::CustodyScope {
+                server_id: server_id.clone(),
+                group_id: gid_a,
+            })
+            .await
+            .unwrap()
+            .is_some(),
+        "A's custody must NOT be deleted when B's identity lookup fails"
+    );
+    assert!(
+        engine.pinned_mode(&ws_a).is_some(),
+        "A's pin must stay intact"
+    );
+
+    // 4. B's non-destructive open(ws_b, expectedAccountId: "acct-b") MUST succeed offline
+    //    without a spurious `e2ee_account_mismatch`, and continue working once identity resolves!
+    let ClientReply::Json {
+        data: open_b_offline,
+        ..
+    } = engine
+        .execute_e2ee_command(
+            &ws_b,
+            "desktop_open",
+            json!({ "expectedAccountId": "acct-b" }),
+        )
+        .await
+        .expect("B's offline open must succeed when custody matches expectedAccountId")
+    else {
+        panic!("json");
+    };
+    assert_eq!(open_b_offline["hasCurrentKey"], true);
+    assert_eq!(open_b_offline["memberRole"], "owner");
+
+    fail_transient.store(false, Ordering::SeqCst);
+    *cached_user.write() = Some("acct-b".to_string());
+    let ClientReply::Json {
+        data: status_b_online,
+        ..
+    } = engine
+        .execute_e2ee_command(&ws_b, "desktop_status", json!({}))
+        .await
+        .expect("status after identity recovery")
+    else {
+        panic!("json");
+    };
+    assert_eq!(status_b_online["hasCurrentKey"], true);
+
+    wire_srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn p1_1_r2_concurrent_prepare_same_request_returns_identical_genesis() {
+    use crate::ClientReply;
+
+    let dir = std::env::temp_dir().join(format!(
+        "lody-desktop-e2ee-p1-1-r2-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (wire, wire_srv) = spawn_dummy_wire();
+    let backend = Arc::new(OfferTestBackend(test_profile()));
+    let kek = Arc::new(TestKekPort::default());
+    let bridge = Arc::new(OfferTestBridge {
+        kek: Arc::clone(&kek),
+    });
+    let store = Arc::new(MemE2eeStore::new());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let server_id = test_profile().server_id.as_str().to_string();
+    let engine = Arc::new(
+        LoroE2eeRuntimeEngine::new(wire, backend, bridge, store, clock)
+            .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>),
+    );
+    engine
+        .pins
+        .load_and_bind(&dir, &server_id)
+        .expect("bind pins");
+
+    let payload = json!({
+        "accountId": "user-race-owner",
+        "requestId": "req_r2_p1_1_race_001",
+        "name": "Concurrent Vault",
+        "slug": "concurrent-vault",
+    });
+    let account_ws = WorkspaceId("__account__".to_string());
+    let (r1, r2) = tokio::join!(
+        engine.execute_e2ee_command(&account_ws, "desktop_prepare_creation", payload.clone()),
+        engine.execute_e2ee_command(&account_ws, "desktop_prepare_creation", payload),
+    );
+    let ClientReply::Json { data: d1, .. } = r1.expect("prepare 1") else {
+        panic!("json");
+    };
+    let ClientReply::Json { data: d2, .. } = r2.expect("prepare 2") else {
+        panic!("json");
+    };
+    assert_eq!(
+        d1["genesisHashHex"], d2["genesisHashHex"],
+        "concurrent prepares for the same (accountId, requestId) must return the exact same genesis"
+    );
+    assert_eq!(d1["genesisRecordHex"], d2["genesisRecordHex"]);
+    assert_eq!(d1["deviceCredentialHash"], d2["deviceCredentialHash"]);
+
+    let ws = WorkspaceId("ws-r2-concurrent".to_string());
+    engine
+        .execute_e2ee_command(
+            &ws,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws.0,
+                "genesisHash": d1["genesisHashHex"],
+                "requestId": "req_r2_p1_1_race_001",
+            }),
+        )
+        .await
+        .expect("recordCreated after concurrent prepares must succeed");
+
+    wire_srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

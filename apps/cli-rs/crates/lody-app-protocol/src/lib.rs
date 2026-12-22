@@ -713,6 +713,48 @@ mod tests {
         };
         assert!(authorize_ui_client_command(&ui_safe_e2ee).is_ok());
 
+        // Desktop E2EE zero-key lifecycle actions must be permitted on UiClient & DesktopHost
+        // (and remain forbidden on AgentRunner).
+        let desktop_lifecycle_actions = [
+            "desktop_prepare_creation",
+            "desktop_record_created",
+            "desktop_open",
+            "desktop_close",
+            "desktop_status",
+            "desktop_refresh",
+            "desktop_read_identity",
+            "desktop_upgrade_halt",
+            "desktop_ingest_ledger_records",
+            "desktop_ledger_view",
+            "desktop_reset_identity",
+        ];
+        for action in desktop_lifecycle_actions {
+            assert!(
+                authorize_e2ee_action(ClientRole::UiClient, action).is_ok(),
+                "UiClient must be authorized for zero-key desktop E2EE lifecycle action '{action}'"
+            );
+            assert!(
+                authorize_e2ee_action(ClientRole::DesktopHost, action).is_ok(),
+                "DesktopHost must be authorized for desktop E2EE lifecycle action '{action}'"
+            );
+            assert_eq!(
+                authorize_e2ee_action(ClientRole::AgentRunner, action)
+                    .unwrap_err()
+                    .kind,
+                PortErrorKind::Forbidden,
+                "AgentRunner must stay forbidden from desktop E2EE action '{action}'"
+            );
+            let cmd = ClientCommandDto::E2ee {
+                action: action.to_string(),
+                workspace_id: WorkspaceId("ws-1".to_string()),
+                payload: serde_json::json!({}),
+            };
+            assert!(
+                authorize_ui_client_command(&cmd).is_ok(),
+                "UiClient client/execute must authorize '{action}'"
+            );
+        }
+
         // X-01: authorize_agent_runner_machine_rpc is a strict allowlist (unknown sub-methods fail closed).
         for allowed in AGENT_RUNNER_ALLOWED_MACHINE_RPC_METHODS {
             assert!(authorize_agent_runner_machine_rpc(allowed).is_ok());

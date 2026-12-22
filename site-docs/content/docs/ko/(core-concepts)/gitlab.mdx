@@ -1,81 +1,160 @@
 ---
-title: GitLab 및 자체 호스팅 Git 연동
-description: 머신별로 gitlab.com과 자체 호스팅 GitLab을 연결해 Merge Request 추적, 파이프라인 상태 동기화, 로컬 전용 자격 증명 보안을 사용하세요.
+title: GitLab 연동
+description: 머신별로 gitlab.com 및 자체 호스팅 GitLab 인스턴스를 연결해 자동 Merge Request 추적, 인앱 MR 리뷰, 관리형 워크트리, GitLab 자동 전달(Auto Delivery), 로컬 전용 자격 증명을 사용하세요.
 ---
 
-# GitLab 및 자체 호스팅 Git 연동
+# GitLab 연동
 
-Lody는 **gitlab.com**과 **자체 호스팅 GitLab** 인스턴스를 머신 단위로 기본 지원합니다. 사내 도메인, 사용자 지정 포트, 하위 경로(`/gitlab`), 중첩 하위 그룹, SSH 호스트 별칭, 기업 사설 CA 인증서를 모두 지원합니다.
+Lody는 **`gitlab.com`**과 **자체 호스팅 GitLab** 인스턴스를 머신 단위로 기본 지원합니다. 사내 도메인, 사용자 지정 포트, `/gitlab` 같은 하위 경로, 중첩 서브그룹, SSH 호스트 별칭, 사내 개인 CA 인증서도 모두 지원됩니다.
 
-클라우드 기반 [GitHub App 연동](/ko/docs/github)과 달리 GitLab 호스트는 머신별로 설정되며 해당 머신의 Lody CLI 데몬이 GitLab 서버와 직접 통신합니다. VPN이나 사내망 내부의 GitLab도 외부 노출 없이 바로 사용할 수 있으며, 오픈소스 로컬 전용 빌드에서도 동일하게 동작합니다.
+워크스페이스 단위로 동작하는 [GitHub 연동](/ko/docs/github)과 달리 GitLab 연결은 머신별로 설정되며 해당 머신의 Lody 데몬이 GitLab 서버와 직접 통신합니다. 사내 VPN이나 방화벽 뒤의 비공개 인스턴스도 바로 작동하며, 클라우드 백엔드 없는 오픈소스 로컬 전용 빌드에서도 동일하게 사용할 수 있습니다.
 
-<Callout type="info" title="자격 증명은 해당 머신에만 저장됩니다">
-  Personal Access Token은 `~/.lody/git-host-credentials.json`(`0600` 권한)에만 저장됩니다. 토큰은 Loro 워크스페이스 문서나 클라우드로 동기화되지 않으며 파일 미리보기에서도 차단됩니다.
+<Callout type="info" title="자격 증명은 머신 밖으로 나가지 않습니다">
+  Personal Access Token은 해당 머신의 `~/.lody/git-host-credentials.json`에 `0600` 권한으로 로컬 저장됩니다. 토큰은 워크스페이스 동기화 데이터에 포함되지 않고 Lody Cloud에 업로드되지 않으며 파일 미리보기에서도 차단됩니다.
 </Callout>
 
-## 설정에서 구성하기
+## 설정 방법
+
+<SettingsSpotlightPreview locale="ko" target="git-gitlab" />
+
+설정 화면(데스크톱, 웹, 모바일)이나 헤드리스 서버의 CLI에서 직접 GitLab을 구성할 수 있습니다.
+
+<Tabs items={['설정 UI', 'CLI']}>
+<Tab value="설정 UI">
 
 <Steps>
-  <Step>
-    ### Git 연동 열기
+<Step>
 
-    **설정 → Git 연동**으로 이동해 **GitLab** 탭을 선택합니다. 워크스페이스에 여러 머신이 있다면 상단에서 대상 머신을 선택하세요.
-  </Step>
-  <Step>
-    ### 자체 호스팅 호스트 자동 감지
+### 1. GitLab 설정을 열고 머신 선택
 
-    Lody는 다음 네 가지 로컬 소스에서 GitLab 후보를 자동 감지합니다.
+**Settings → Git integrations → GitLab**(데스크톱, 웹, iOS, Android 지원)을 열고 패널 상단에서 설정할 머신을 선택합니다.
 
-    - 등록된 [로컬 프로젝트](/ko/docs/local-project)의 Git 리모트
-    - `glab` CLI 설정(`glab-cli/config.yml`)
-    - `~/.ssh/config`의 `Host` / `HostName` 별칭
-    - `GITLAB_HOST` 환경 변수
+</Step>
+<Step>
 
-    감지된 호스트는 실시간 연결 확인 결과와 함께 **이 머신에서 감지됨**에 표시되며 **추가** 버튼으로 한 번에 등록할 수 있습니다.
-  </Step>
-  <Step>
-    ### 수동 추가 및 세부 설정
+### 2. 자동 감지된 호스트 확인
 
-    **호스트 추가**에서 기본 URL, SSH 호스트 별칭, 인증 모드(`auto` / `pat` / `env` / `cli`), 사용자 지정 환경 변수, 기업 CA PEM 경로 또는 인스턴스별 TLS 검증 건너뛰기를 설정할 수 있습니다. **테스트**로 연결, 계정, API 모드를 즉시 검증하세요.
-  </Step>
+Lody는 선택한 머신에서 네 가지 로컬 소스를 스캔해 GitLab 호스트를 찾습니다.
+
+- 등록된 [로컬 프로젝트](/ko/docs/local-project)의 Git 리모트
+- 기존 `glab` CLI 설정(`glab-cli/config.yml`)
+- `~/.ssh/config`의 SSH 호스트 별칭
+- `GITLAB_HOST` 환경 변수
+
+연결된 인스턴스가 **GitLab instances** 상단에 먼저 표시됩니다. 연결되지 않은 호스트를 클릭해 기존 자격 증명을 재사용하거나 Personal Access Token을 입력할 수 있으며, 인스턴스 옆의 **…** 메뉴로 연결을 테스트하거나 설정을 수정할 수 있습니다.
+
+</Step>
+<Step>
+
+### 3. 수동으로 호스트 추가 또는 사용자 지정
+
+**Add instance**(또는 기존 행의 **Configure**)를 클릭해 다음 항목을 설정합니다.
+
+- **Base URL:** 예: `https://gitlab.com`, `https://git.corp.internal:8443`, `https://corp.example.com/gitlab`
+- **SSH hosts / aliases:** 같은 서버에 매핑되는 추가 SSH 호스트 이름 또는 `~/.ssh/config`의 `Host` 별칭
+- **Authentication mode:** `auto`(기본값), `pat`, `env` 또는 `cli`
+- **Custom environment variable:** `env` 또는 `auto` 사용 시 참조할 사용자 지정 환경 변수 이름
+- **TLS options:** 사내 CA PEM 번들 경로 또는 내부 개발 서버용 인스턴스별 TLS 검증 건너뛰기
+
+언제든 **Test connection**을 클릭해 연결 가능 여부, 계정 신원, GitLab 버전을 검증할 수 있습니다.
+
+</Step>
+<Step>
+
+### 4. New Chat에서 사용할 프로젝트 활성화
+
+**GitLab projects**에서 선택한 인스턴스의 저장소를 검색하거나 페이지를 넘겨 보며 New Chat 선택기에 표시할 프로젝트를 켭니다. 선택 내역은 워크스페이스별·머신별로 저장되며, 프로젝트를 꺼도 GitLab 저장소에는 영향이 없고 선택기에서만 숨겨집니다.
+
+</Step>
 </Steps>
 
-## CLI에서 구성하기
+</Tab>
+<Tab value="CLI">
+
+터미널이나 SSH 세션에서 GitLab 호스트를 직접 관리할 수 있습니다.
 
 ```bash
+# 이 머신에서 자체 호스팅 GitLab 후보 스캔
 lody git-host discover
+
+# 인스턴스 추가 (셸 히스토리에 남지 않도록 stdin으로 토큰 안전하게 전달)
 printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
   --url https://git.corp.internal/gitlab \
   --name "Corp GitLab" \
   --ssh-host corp-gitlab \
   --ca-file /etc/ssl/certs/corp-root-ca.pem \
   --token-stdin
+
+# 연결 및 계정 신원 테스트
 lody git-host test https://git.corp.internal/gitlab
+
+# 설정된 호스트 및 실시간 연결 상태 목록 확인
 lody git-host list --probe
 ```
 
-전체 옵션은 [CLI 명령어](/ko/docs/cli)를 참고하세요.
+모든 `lody git-host` 플래그와 하위 명령어는 [CLI 레퍼런스](/ko/docs/cli)를 참고하세요.
 
-## 세션에서 Merge Request 추적
+</Tab>
+</Tabs>
 
-GitLab 호스트와 일치하는 [로컬 프로젝트](/ko/docs/local-project)에서는 다음 기능이 자동으로 활성화됩니다.
+## PAT 스코프 및 자격 증명 확인 순서
 
-- **MR 상태 배지(`!iid`)**: Open / Draft / Merged / Closed 상태별 GitLab 전용 아이콘 표시
-- **브랜치 MR 자동 연결**: 푸시된 브랜치의 MR을 감지해 세션에 자동 연결
-- **파이프라인 / CI 상태 동기화**: GitLab 파이프라인 진행/성공/실패 상태를 실시간 반영
-- **빠른 작업**: **MR 생성** / **드래프트 MR 생성** 및 GitLab MR 페이지 바로 열기
-- **GraphQL 및 REST v4 폴백**: 구버전 자체 호스팅 GitLab 서버에도 자동 호환
+### 필요한 Personal Access Token 스코프
+
+| 스코프 | 지원 기능 |
+| --- | --- |
+| `read_api` | 자동 Merge Request 추적, CI 파이프라인 상태, 읽기 전용 인앱 MR 리뷰 |
+| `api` + `write_repository` | 인앱 MR 코멘트, 답글, 토론 해결, Approve/Unapprove, Ready for review, Merge/Squash/Rebase, Close/Reopen, 푸시를 포함한 관리형 GitLab 워크트리 |
+
+### 자격 증명 확인 순서 (`auto` 모드)
+
+**Authentication mode**가 `auto`로 설정되어 있으면 머신은 다음 순서로 자격 증명을 확인합니다.
+
+1. `~/.lody/git-host-credentials.json`에 저장된 호스트별 Personal Access Token
+2. 지정한 사용자 지정 환경 변수 또는 `GITLAB_TOKEN` / `GL_TOKEN`(`GITLAB_HOST`가 일치할 때)
+3. `glab` CLI가 해당 호스트용으로 저장해 둔 기존 자격 증명
+
+## 인앱 MR 리뷰, 관리형 워크트리 및 자동 전달
+
+머신에 GitLab 호스트를 구성하면 해당 호스트와 일치하는 Git 리모트를 가진 [로컬 프로젝트](/ko/docs/local-project)와 **New Chat**에서 선택한 GitLab 프로젝트 모두에서 전체 GitLab 기능을 사용할 수 있습니다.
+
+- **인앱 MR 리뷰 탭:** MR 배지(`!iid`), 연결된 MR 또는 채팅의 GitLab MR URL을 클릭하면 Lody 안에서 **Summary**, **Commits**, **Changes / Diff**, 실시간 **CI pipeline jobs**, 스레드형 **Discussions**를 바로 검토할 수 있습니다(머신이 오프라인이면 브라우저로 폴백).
+- **리뷰 및 병합 작업:** MR 탭이나 세션 바에서 코멘트 작성, 답글, 스레드 해결/해제, **Approve / Unapprove**, **Ready for review** 전환, **Merge / Squash / Rebase**, **Close / Reopen**, 소스 브랜치 삭제를 바로 실행합니다.
+- **수동 클론 없는 관리형 워크트리:** New Chat에서 활성화된 GitLab 저장소와 기준 브랜치를 선택하기만 하면 Lody가 공유 bare 저장소와 세션별 격리 [워크트리](/ko/docs/worktrees)를 관리하며, `.git/config`에 토큰을 쓰지 않고 각 Git 작업마다 호스트별 자격 증명과 개인 CA 인증서를 공급합니다.
+- **자동 MR 배지 및 서버 호환성:** Open, Draft, Merged, Closed MR 배지가 사이드바와 세션 헤더에 동기화되며, 구버전 또는 제한된 자체 호스팅 GitLab 서버와의 호환성도 자동으로 처리됩니다.
+- **GitLab 자동 전달(Auto Delivery):** GitLab MR 세션에서 세션별 [자동 전달](/ko/docs/automations)을 켜면 Lody가 초안 MR을 생성하거나 리뷰 준비 상태로 전환하고, 실패한 CI 파이프라인을 복구하며, 충돌을 해결해 자동으로 병합까지 진행합니다.
 
 ## 자주 묻는 질문
 
-### Lody 클라우드 서버가 사내 GitLab에 접속할 수 있어야 하나요?
+### Lody Cloud가 사내 자체 호스팅 GitLab 서버에 네트워크로 접근할 수 있어야 하나요?
 
-아니요. 모든 GitLab API 요청은 사용자 머신의 Lody CLI 데몬에서 직접 수행되므로 VPN이나 사내망의 GitLab을 외부에 공개할 필요가 없습니다.
+아니요. 모든 GitLab 요청은 내 머신의 Lody 데몬에서 직접 실행됩니다. VPN이나 사내 네트워크 뒤에 있는 비공개 GitLab 인스턴스를 외부 인터넷에 노출하지 않고 그대로 사용할 수 있습니다.
 
-### 토큰은 어디에 저장되나요?
+### 내 GitLab 토큰은 어디에 저장되나요?
 
-호스트를 설정한 머신의 `~/.lody/git-host-credentials.json`(`0600`)에만 저장되며 Loro 문서나 클라우드로 업로드되지 않습니다.
+토큰은 호스트가 설정된 머신의 `~/.lody/git-host-credentials.json`(`0600` 권한)에만 저장됩니다. 워크스페이스 동기화 데이터에 포함되지 않으며 Lody Cloud에도 업로드되지 않습니다. 데스크톱이나 모바일에서 원격 머신을 설정할 때는 봉인된 머신 RPC 채널로 전송되며 로그에서 가려집니다.
 
-### 사설 기업 CA 인증서를 사용하는 GitLab은 어떻게 설정하나요?
+### Git 리모트가 `~/.ssh/config`의 SSH 별칭을 사용하는데 Lody가 인식하나요?
 
-호스트 설정의 CA 인증서 파일(또는 `lody git-host add --ca-file`)에 PEM 번들 경로를 지정하면 해당 인스턴스 요청에만 적용됩니다.
+네. 자동 감지가 `~/.ssh/config`의 `Host`와 `HostName` 매핑을 자동으로 읽어 오며, **SSH hosts**(또는 CLI의 `--ssh-host`)에 추가 별칭을 등록해 `git@corp-gitlab:platform/team/app.git` 같은 리모트도 GitLab Base URL에 정확히 매핑할 수 있습니다.
+
+### 사내 GitLab이 비공개 기업 CA 인증서를 사용하면 어떻게 하나요?
+
+**CA certificate file**(또는 `lody git-host add`의 `--ca-file /path/to/ca.pem`)에 PEM 인증서 번들 경로를 지정하세요. 전역 TLS 검증을 끄지 않고 해당 GitLab 인스턴스에만 그 CA 번들을 신뢰하도록 적용합니다.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/automations" title="자동화 및 자동 전달">
+    Lody가 실패한 GitLab CI 파이프라인을 복구하고 MR을 자동으로 병합하도록 설정합니다.
+  </Card>
+  <Card href="/ko/docs/worktrees" title="워크트리">
+    격리된 GitLab 세션 체크아웃과 자동 정리 규칙을 이해합니다.
+  </Card>
+  <Card href="/ko/docs/cli" title="CLI 레퍼런스">
+    스크립팅과 헤드리스 서버 설정을 위한 `lody git-host` 전체 플래그를 살펴봅니다.
+  </Card>
+  <Card href="/ko/docs/github" title="GitHub 연동">
+    워크스페이스 단위 GitHub App 설정 및 Merge Queue 지원과 비교합니다.
+  </Card>
+</Cards>

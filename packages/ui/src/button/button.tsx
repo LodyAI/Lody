@@ -33,6 +33,8 @@ export interface ButtonProps extends Omit<BaseProps, 'className'> {
   fontWeight?: CSSProperties['fontWeight'];
   /** Constant label and currentColor glyph ink, independent of the variant's fills. */
   labelColor?: CSSProperties['color'];
+  /** Marks a button anchoring a floating popup so press does not translate it. */
+  'data-popup-trigger'?: string | boolean;
   xstyle?: stylex.StyleXStyles;
   className?: string;
 }
@@ -319,7 +321,66 @@ const styles = stylex.create({
     color: { default: colors.destructive, ':hover': colors.destructive },
     backgroundColor: { ':hover': `color-mix(in oklab, ${colors.destructive} 10%, transparent)` },
   },
+  /**
+   * Anchored popup triggers stay visually steady on press: dropping the sheen
+   * (`background-image`, non-transitionable) and swapping the raised shadow to
+   * `PRESSED_EDGE` flashes the button right as the menu/popover opens or closes.
+   * Restate the non-active conditions because StyleX replaces per property.
+   */
+  primaryPopupTrigger: {
+    backgroundImage: {
+      default: button.primarySheen,
+      ':disabled': button.primarySheenDisabled,
+    },
+    boxShadow: {
+      default: button.primaryEdge,
+      ':focus-visible': `${RING}, ${button.primaryEdge}`,
+      ':disabled': button.primaryEdgeDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+    transform: 'none',
+  },
+  secondaryPopupTrigger: {
+    backgroundImage: {
+      default: button.secondarySheen,
+      ':disabled': button.secondarySheenDisabled,
+    },
+    boxShadow: {
+      default: button.secondaryShadow,
+      ':focus-visible': `${RING}, ${button.secondaryShadow}`,
+      ':disabled': button.secondaryShadowDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+    transform: 'none',
+  },
+  solidPopupTrigger: {
+    backgroundImage: {
+      default: button.solidSheen,
+      ':disabled': button.solidSheenDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+  },
+  destructivePopupTrigger: {
+    backgroundImage: {
+      default: button.destructiveSheen,
+      ':disabled': button.destructiveSheenDisabled,
+    },
+    boxShadow: {
+      default: button.destructiveEdge,
+      ':focus-visible': `${RING}, ${button.destructiveEdge}`,
+      ':disabled': button.destructiveEdgeDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+    transform: 'none',
+  },
 });
+
+const popupTriggerStyles: Partial<Record<ButtonVariant, stylex.StyleXStyles>> = {
+  primary: styles.primaryPopupTrigger,
+  secondary: styles.secondaryPopupTrigger,
+  solid: styles.solidPopupTrigger,
+  destructive: styles.destructivePopupTrigger,
+};
 
 const sizeStyles = {
   mini: styles.mini,
@@ -363,6 +424,7 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
     lineHeight,
     fontWeight,
     labelColor,
+    'data-popup-trigger': popupTrigger,
     xstyle,
     className,
     children,
@@ -371,6 +433,7 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
   ref
 ) {
   const segment = useContext(ButtonGroupContext);
+  const isPopupTrigger = popupTrigger != null && popupTrigger !== false;
   const sx = stylex.props(
     styles.base,
     sizeStyles[size],
@@ -378,6 +441,7 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
     shape === 'pill' && styles.pill,
     segment && (shape === 'pill' ? styles.segmentPill : segmentStyles[size]),
     styles[variant],
+    isPopupTrigger && popupTriggerStyles[variant],
     tone === 'destructive' &&
       variant !== 'primary' &&
       variant !== 'solid' &&
@@ -406,6 +470,9 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
       data-variant={variant}
       data-size={size}
       {...rest}
+      data-popup-trigger={
+        isPopupTrigger ? (typeof popupTrigger === 'string' ? popupTrigger : '') : undefined
+      }
       data-ui-button-group-item={segment ? '' : undefined}
       className={className ? `${sx.className} ${className}` : sx.className}
       style={

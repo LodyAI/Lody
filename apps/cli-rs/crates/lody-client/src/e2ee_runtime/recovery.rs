@@ -716,6 +716,8 @@ impl LoroE2eeRuntimeEngine {
         ws: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        let ws_lock = self.desktop_workspace_lock(ws);
+        let _ws_guard = ws_lock.lock().await;
         let new_key_id = require_str(payload, "newKeyId")?;
         let new_kek = self.kek_adapter(
             ws,

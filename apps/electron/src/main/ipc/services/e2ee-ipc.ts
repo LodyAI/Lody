@@ -3148,17 +3148,29 @@ export class E2eeIpc extends ProductWindowIpcService {
     await this.agentPairing.resetLocalAgentIdentity(input, id)
   }
   @IpcMethod()
-  async resetIdentity(input: { workspaceId?: string; resetId: string; confirm: true }) {
+  async resetIdentity(input: {
+    workspaceId?: string
+    resetId: string
+    confirm: true
+    expectedAccountId?: string
+  }) {
     sender()
     if (
       !input ||
       input.confirm !== true ||
       !/^[a-f0-9-]{36}$/.test(input.resetId) ||
-      (input.workspaceId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(input.workspaceId))
+      (input.workspaceId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(input.workspaceId)) ||
+      (input.expectedAccountId !== undefined &&
+        (typeof input.expectedAccountId !== 'string' ||
+          input.expectedAccountId.trim().length === 0 ||
+          input.expectedAccountId.length > 256))
     )
       throw new Error('e2ee_invalid-input')
     const { userId: accountId } = getIpcServiceDeps().authService.getCachedSessionIdentity()
     if (!accountId) throw new Error('e2ee_account_unavailable')
+    if (input.expectedAccountId !== undefined && input.expectedAccountId.trim() !== accountId) {
+      throw new Error('e2ee_account_mismatch')
+    }
     // A reset identity cannot deliver; its pending deliveries end and never reopen it.
     this.dropKeyDeliveryWorkspace(input.workspaceId, accountId)
     if (input.workspaceId === undefined) this.keyDeliveryStore.close()

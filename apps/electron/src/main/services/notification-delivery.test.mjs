@@ -4,6 +4,7 @@ import test from 'node:test'
 import { showNativeNotification } from './notification-delivery.ts'
 import { notificationPermission, notificationSettingsUrls } from './notification-permission.ts'
 import { resolveDesktopProfile } from '../desktop-channel.ts'
+import { extractRendererWorkspaceSlug, selectConversationWindow } from '../window-selection.ts'
 
 void test('read stays passive and a grant or refusal survives subsequent requests for that Mac app', async () => {
   const nightly = resolveDesktopProfile({ platform: 'cloud' }, 'nightly')
@@ -160,4 +161,181 @@ void test('retains delivered notifications independently until clicked or dismis
   second.emit('click')
   assert.equal(selectedSession, 'session-2')
   assert.equal(activeNotifications.size, 0)
+})
+
+void test('extracts workspace slugs across packaged, devbar, and dev renderer URLs', () => {
+  assert.equal(
+    extractRendererWorkspaceSlug(
+      'file:///Applications/Lody.app/Contents/Resources/app.asar/out/renderer/index.html#/acme/sessions/ses_1?tab=session:ses_1'
+    ),
+    'acme'
+  )
+  assert.equal(
+    extractRendererWorkspaceSlug('http://localhost:5173/devbar.html#/team%20one/sessions/ses_2'),
+    'team one'
+  )
+  assert.equal(
+    extractRendererWorkspaceSlug('http://localhost:5173/local/sessions/ses_3?window=session'),
+    'local'
+  )
+  assert.equal(extractRendererWorkspaceSlug('file:///tmp/index.html'), null)
+  assert.equal(extractRendererWorkspaceSlug('http://localhost:5173/'), null)
+  assert.equal(extractRendererWorkspaceSlug('file:///tmp/index.html#/%E0%A4%A/sessions/1'), null)
+})
+
+void test('reuses visible conversation windows instead of surfacing a hidden or minimized main window', () => {
+  const hiddenMain = { id: 'main' }
+  const fullscreenAux = { id: 'aux-fullscreen' }
+  const selected = selectConversationWindow(
+    [
+      {
+        window: hiddenMain,
+        destroyed: false,
+        visible: false,
+        minimized: false,
+        isMain: true,
+        lastFocusedSeq: 10,
+        workspaceSlug: 'acme'
+      },
+      {
+        window: fullscreenAux,
+        destroyed: false,
+        visible: true,
+        minimized: false,
+        isMain: false,
+        lastFocusedSeq: 5,
+        workspaceSlug: 'acme'
+      }
+    ],
+    { workspaceSlug: 'acme' }
+  )
+  assert.equal(selected, fullscreenAux)
+
+  const minimizedMain = { id: 'main-min' }
+  assert.equal(
+    selectConversationWindow([
+      {
+        window: minimizedMain,
+        destroyed: false,
+        visible: true,
+        minimized: true,
+        isMain: true,
+        lastFocusedSeq: 20,
+        workspaceSlug: 'acme'
+      },
+      {
+        window: fullscreenAux,
+        destroyed: false,
+        visible: true,
+        minimized: false,
+        isMain: false,
+        lastFocusedSeq: 1,
+        workspaceSlug: 'acme'
+      }
+    ]),
+    fullscreenAux
+  )
+})
+
+void test('prefers matching workspace and most recently focused visible window, then falls back cleanly', () => {
+  const mainAcme = { id: 'main-acme' }
+  const auxAcme = { id: 'aux-acme' }
+  const auxTeam = { id: 'aux-team' }
+
+  // Same workspace: most recently focused visible window wins.
+  assert.equal(
+    selectConversationWindow(
+      [
+        {
+          window: mainAcme,
+          destroyed: false,
+          visible: true,
+          minimized: false,
+          isMain: true,
+          lastFocusedSeq: 2,
+          workspaceSlug: 'acme'
+        },
+        {
+          window: auxAcme,
+          destroyed: false,
+          visible: true,
+          minimized: false,
+          isMain: false,
+          lastFocusedSeq: 7,
+          workspaceSlug: 'acme'
+        }
+      ],
+      { workspaceSlug: 'acme' }
+    ),
+    auxAcme
+  )
+
+  // Cross workspace: matching visible workspace wins over a more recently focused other workspace.
+  assert.equal(
+    selectConversationWindow(
+      [
+        {
+          window: mainAcme,
+          destroyed: false,
+          visible: true,
+          minimized: false,
+          isMain: true,
+          lastFocusedSeq: 9,
+          workspaceSlug: 'acme'
+        },
+        {
+          window: auxTeam,
+          destroyed: false,
+          visible: true,
+          minimized: false,
+          isMain: false,
+          lastFocusedSeq: 3,
+          workspaceSlug: 'team'
+        }
+      ],
+      { workspaceSlug: 'team' }
+    ),
+    auxTeam
+  )
+
+  // All windows hidden: fall back to the primary window.
+  assert.equal(
+    selectConversationWindow([
+      {
+        window: mainAcme,
+        destroyed: false,
+        visible: false,
+        minimized: false,
+        isMain: true,
+        lastFocusedSeq: 1,
+        workspaceSlug: 'acme'
+      },
+      {
+        window: auxAcme,
+        destroyed: false,
+        visible: false,
+        minimized: false,
+        isMain: false,
+        lastFocusedSeq: 8,
+        workspaceSlug: 'acme'
+      }
+    ]),
+    mainAcme
+  )
+
+  // Destroyed windows are ignored; empty list returns null.
+  assert.equal(
+    selectConversationWindow([
+      {
+        window: mainAcme,
+        destroyed: true,
+        visible: true,
+        minimized: false,
+        isMain: true,
+        lastFocusedSeq: 5,
+        workspaceSlug: 'acme'
+      }
+    ]),
+    null
+  )
 })
