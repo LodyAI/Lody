@@ -378,12 +378,74 @@ const TODAY_BRIDGE_METHODS = new Set([
 ])
 
 const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
+  'prepareCreation',
+  'recordCreated',
+  'open',
+  'close',
   'status',
   'refresh',
+  'readIdentity',
+  'upgradeHalt',
+  'ingestLedgerRecords',
   'ledgerView',
+  'resetIdentity',
+  'irohReady',
+  'irohPath',
+  'irohCall',
   'managementState',
   'recentAccountSecurityEvents'
 ])
+
+const E2EE_ACCESS_LOST_CHANNEL = 'e2ee.accessLost'
+const E2EE_SEALING_HELD_CHANNEL = 'e2ee.sealingHeld'
+const E2EE_ACCOUNT_WORKSPACE_SENTINEL = '__account__'
+
+function normalizeAppServerE2eeError(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  const matched = /\b(e2ee_[a-zA-Z0-9_-]+)\b/.exec(message)
+  if (matched) {
+    const code = matched[1]!
+    return Object.assign(new Error(code), {
+      code: code.slice('e2ee_'.length),
+      cause: error
+    })
+  }
+  return error instanceof Error ? error : new Error(message || 'e2ee_host_operation_failed')
+}
+
+function translateE2eePushNotification(event: BridgeNotificationEvent): {
+  channel: typeof E2EE_ACCESS_LOST_CHANNEL | typeof E2EE_SEALING_HELD_CHANNEL
+  payload: Record<string, unknown>
+} | null {
+  if (event.method !== 'client/event') return null
+  const params = event.params as Record<string, unknown> | null | undefined
+  const kind = params?.kind as Record<string, unknown> | null | undefined
+  if (!kind || typeof kind !== 'object') return null
+  if (kind.category !== 'e2ee' && kind.type !== 'e2ee') return null
+  const state =
+    typeof kind.kind === 'string' ? kind.kind : typeof kind.state === 'string' ? kind.state : ''
+  const workspaceId =
+    typeof kind.workspace_id === 'string'
+      ? kind.workspace_id
+      : typeof kind.workspaceId === 'string'
+        ? kind.workspaceId
+        : ''
+  if (!workspaceId) return null
+  if (state === 'pin_rejected') {
+    const reason = typeof kind.reason === 'string' ? kind.reason : ''
+    if (reason.startsWith('revoked:') || reason.startsWith('pending_wipe:')) {
+      return { channel: E2EE_ACCESS_LOST_CHANNEL, payload: { workspaceId } }
+    }
+    if (reason.startsWith('sealing_held:') || reason.startsWith('awaiting_keys:')) {
+      return { channel: E2EE_SEALING_HELD_CHANNEL, payload: { workspaceId, held: true } }
+    }
+    return null
+  }
+  if (state === 'unlocked') {
+    return { channel: E2EE_SEALING_HELD_CHANNEL, payload: { workspaceId, held: false } }
+  }
+  return null
+}
 
 /**
  * Maps an Electron IPC invoke channel to its D4-A cutover module (`Step 1`
@@ -441,6 +503,49 @@ export function createAppServerIpcRouter(options: {
   const observationDocs = new Map<string, string>()
   const activeDocSessions = new Map<string, () => Promise<void>>()
   const docChannelListeners = new Set<(payload: unknown) => void>()
+  const e2eeAccessLostListeners = new Set<(payload: unknown) => void>()
+  const e2eeSealingHeldListeners = new Set<(payload: unknown) => void>()
+  let stopE2eeEventSubscription: (() => void) | null = null
+
+  const ensureE2eeEventBridge = (): void => {
+    if (stopE2eeEventSubscription) return
+    stopE2eeEventSubscription = options.docBridge.subscribeEvents((event) => {
+      const translated = translateE2eePushNotification(event)
+      if (!translated) return
+      const listeners =
+        translated.channel === E2EE_ACCESS_LOST_CHANNEL
+          ? e2eeAccessLostListeners
+          : e2eeSealingHeldListeners
+      for (const listener of [...listeners]) {
+        listener(translated.payload)
+      }
+    })
+  }
+
+  const releaseE2eeEventBridgeIfUnused = (): void => {
+    if (e2eeAccessLostListeners.size === 0 && e2eeSealingHeldListeners.size === 0) {
+      stopE2eeEventSubscription?.()
+      stopE2eeEventSubscription = null
+    }
+  }
+
+  const executeE2ee = async <TResult = unknown>(
+    action: string,
+    workspaceId: string,
+    payload: unknown
+  ): Promise<TResult> => {
+    try {
+      const res = await options.docBridge.executeCommand<{ reply?: { data?: TResult } }>({
+        domain: 'e2ee',
+        action,
+        workspace_id: workspaceId,
+        payload
+      })
+      return res?.reply?.data as TResult
+    } catch (error) {
+      throw normalizeAppServerE2eeError(error)
+    }
+  }
 
   const docOwnerKey = (workspaceId: string, docId: string): string => `${workspaceId}\0${docId}`
 
@@ -672,13 +777,106 @@ export function createAppServerIpcRouter(options: {
         }
       }
 
+      // Desktop E2EE custody & lifecycle channels routed to `lody-app-server`
+      // when `e2eeRuntime` cutover is active (`E2EE-PR 1`).
+      if (channel === 'e2ee.prepareCreation') {
+        const input = (args[0] ?? {}) as Record<string, unknown>
+        return await executeE2ee('desktop_prepare_creation', E2EE_ACCOUNT_WORKSPACE_SENTINEL, input)
+      }
+
+      if (channel === 'e2ee.recordCreated') {
+        const input = (args[0] ?? {}) as Record<string, unknown>
+        const workspaceId = extractWorkspaceIdArg(input)
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        await executeE2ee('desktop_record_created', workspaceId, input)
+        return undefined
+      }
+
+      if (channel === 'e2ee.open') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_open', workspaceId, {
+          ...(args[1] !== undefined ? { observed: args[1] } : {}),
+          ...(typeof args[2] === 'string' ? { expectedAccountId: args[2] } : {}),
+          ...(typeof args[3] === 'string' ? { readerOwner: args[3] } : {})
+        })
+      }
+
+      if (channel === 'e2ee.close') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        await executeE2ee('desktop_close', workspaceId, {
+          ...(typeof args[1] === 'string' ? { expectedAccountId: args[1] } : {}),
+          ...(typeof args[2] === 'string' ? { readerOwner: args[2] } : {})
+        })
+        return undefined
+      }
+
+      if (channel === 'e2ee.status') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_status', workspaceId, {})
+      }
+
+      if (channel === 'e2ee.refresh') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        const refreshOptions =
+          args[1] && typeof args[1] === 'object' && !Array.isArray(args[1]) ? args[1] : {}
+        return await executeE2ee('desktop_refresh', workspaceId, refreshOptions)
+      }
+
+      if (channel === 'e2ee.readIdentity') {
+        const input = (args[0] ?? {}) as Record<string, unknown>
+        const workspaceId = extractWorkspaceIdArg(input)
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_read_identity', workspaceId, input)
+      }
+
+      if (channel === 'e2ee.upgradeHalt') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        const res = await executeE2ee<{ upgradeRequiredAt?: number | null }>(
+          'desktop_upgrade_halt',
+          workspaceId,
+          {}
+        )
+        return typeof res?.upgradeRequiredAt === 'number' ? res.upgradeRequiredAt : null
+      }
+
+      if (channel === 'e2ee.ingestLedgerRecords') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_ingest_ledger_records', workspaceId, { page: args[1] })
+      }
+
+      if (channel === 'e2ee.ledgerView') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_ledger_view', workspaceId, {})
+      }
+
+      if (channel === 'e2ee.resetIdentity') {
+        const input = (args[0] ?? {}) as Record<string, unknown>
+        const workspaceId = extractWorkspaceIdArg(input) ?? E2EE_ACCOUNT_WORKSPACE_SENTINEL
+        return await executeE2ee('desktop_reset_identity', workspaceId, input)
+      }
+
+      if (channel === 'e2ee.irohReady') {
+        return false
+      }
+
+      if (channel === 'e2ee.irohPath') {
+        return 'none'
+      }
+
+      if (channel === 'e2ee.irohCall') {
+        throw new Error('e2ee_iroh_unavailable')
+      }
+
       // All remaining `nativeWorkspaceMeta.*` observation/Flock/Roost/Today helper
-      // channels and the five `e2ee.*` read channels stay on Electron Main IPC
-      // fallback rather than emitting unsupported domains/actions or mismatched
-      // DTOs (`lody-app-server` lacks handlers for `refresh`, `ledgerView`,
-      // `managementState`, and `recentAccountSecurityEvents`, and its
-      // `e2ee/status` returns app-server projection JSON rather than Desktop
-      // `E2eeRuntimeStatus` against a separate custody store).
+      // channels and not-yet-migrated `e2ee.*` channels (`managementState`,
+      // `recentAccountSecurityEvents`) stay on Electron Main IPC fallback.
       return await options.fallbackIpc.invoke(channel, ...args)
     },
     on: (channel, listener) => {
@@ -688,6 +886,21 @@ export function createAppServerIpcRouter(options: {
         return () => {
           docChannelListeners.delete(listener)
           stopFallback()
+        }
+      }
+      if (channel === E2EE_ACCESS_LOST_CHANNEL || channel === E2EE_SEALING_HELD_CHANNEL) {
+        const cutover = options.getCutoverState()
+        if (cutover.enabled && cutover.modules.e2eeRuntime && options.docBridge.isBridgeActive) {
+          const targetSet =
+            channel === E2EE_ACCESS_LOST_CHANNEL
+              ? e2eeAccessLostListeners
+              : e2eeSealingHeldListeners
+          targetSet.add(listener)
+          ensureE2eeEventBridge()
+          return () => {
+            targetSet.delete(listener)
+            releaseE2eeEventBridgeIfUnused()
+          }
         }
       }
       return options.fallbackIpc.on(channel, listener)

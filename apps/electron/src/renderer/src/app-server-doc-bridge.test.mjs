@@ -247,17 +247,24 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
   const sealRes = await router.invoke('e2ee.seal', { workspaceId: 'ws-1' })
   assert.equal(sealRes.via, 'fallback')
 
-  // Even with `e2eeRuntime` enabled, Desktop `e2ee.*` read calls stay on Main IPC
-  // fallback because `lody-app-server` does not serve Desktop `E2eeRuntimeStatus`
-  // / ledger / management / account-security DTOs against Main's custody store.
+  // With `e2eeRuntime` enabled, desktop E2EE lifecycle channels (such as `e2ee.status`)
+  // route over `METHOD_CLIENT_EXECUTE` (`domain: "e2ee"`), while not-yet-migrated channels
+  // (`e2ee.managementState`, `e2ee.seal`) stay on Main IPC fallback.
   cutoverState = {
     enabled: true,
     modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
   }
   const bridgeCountBeforeE2ee = bridgeRpcs.length
-  const enabledE2eeStatus = await router.invoke('e2ee.status', 'ws-1')
-  assert.equal(enabledE2eeStatus.via, 'fallback')
-  assert.equal(bridgeRpcs.length, bridgeCountBeforeE2ee)
+  await router.invoke('e2ee.status', 'ws-1')
+  assert.equal(bridgeRpcs.length, bridgeCountBeforeE2ee + 1)
+  assert.deepEqual(bridgeRpcs.at(-1).params.command, {
+    domain: 'e2ee',
+    action: 'desktop_status',
+    workspace_id: 'ws-1',
+    payload: {}
+  })
+  const enabledMgmt = await router.invoke('e2ee.managementState', 'ws-1')
+  assert.equal(enabledMgmt.via, 'fallback')
 
   // Disabling cutover stops probing the bridge
   const bridgeCountBeforeDisable = bridgeRpcs.length
@@ -568,7 +575,18 @@ const RUST_ADMITTED_E2EE_ACTIONS = new Set([
   'lock',
   'unlock',
   'complete_pending_wipe',
-  'security_code'
+  'security_code',
+  'desktop_prepare_creation',
+  'desktop_record_created',
+  'desktop_open',
+  'desktop_close',
+  'desktop_status',
+  'desktop_refresh',
+  'desktop_read_identity',
+  'desktop_upgrade_halt',
+  'desktop_ingest_ledger_records',
+  'desktop_ledger_view',
+  'desktop_reset_identity'
 ])
 
 function validateRustWireRpc(method, params) {
@@ -750,7 +768,12 @@ void test('full-mode createAppServerIpcRouter only emits valid Rust lody-app-pro
         })
         return
       }
-      if (command.domain === 'e2ee' && command.action === 'status') {
+      if (
+        command.domain === 'e2ee' &&
+        (command.action === 'status' ||
+          command.action === 'desktop_status' ||
+          command.action === 'desktop_refresh')
+      ) {
         port2.postMessage({
           type: 'rpc-response',
           id: data.id,
@@ -763,6 +786,25 @@ void test('full-mode createAppServerIpcRouter only emits valid Rust lody-app-pro
                 phase: 'unlocked',
                 locked: false,
                 epoch: 0
+              }
+            }
+          }
+        })
+        return
+      }
+      if (command.domain === 'e2ee' && command.action === 'desktop_ledger_view') {
+        port2.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            reply: {
+              kind: 'json',
+              schema_version: 1,
+              data: {
+                status: { workspaceId: command.workspace_id, epoch: 0 },
+                stateHex: '0102',
+                recordsHex: ['aa'],
+                recordPositions: [0]
               }
             }
           }
@@ -856,13 +898,28 @@ void test('full-mode createAppServerIpcRouter only emits valid Rust lody-app-pro
       assert.deepEqual(res, { via: 'main-fallback', channel })
     }
 
-    // 3. All 5 e2ee.* read calls stay on Main IPC fallback (never emitting
-    //    `domain: "e2ee"` without `workspace_id` or with forbidden actions, and
-    //    avoiding the incompatible projection DTO returned by `e2ee/status`).
+    // 3. Desktop E2EE lifecycle channels route over `domain: "e2ee"` with valid
+    //    Rust `ClientCommandDto::E2ee` DTOs (`workspace_id` always present), while
+    //    not-yet-migrated governance/security channels stay on Main IPC fallback.
+    assert.deepEqual(await router.invoke('e2ee.status', 'ws-active'), {
+      workspaceId: 'ws-active',
+      phase: 'unlocked',
+      locked: false,
+      epoch: 0
+    })
+    assert.deepEqual(await router.invoke('e2ee.refresh', 'ws-active', { keyMode: 'receive' }), {
+      workspaceId: 'ws-active',
+      phase: 'unlocked',
+      locked: false,
+      epoch: 0
+    })
+    assert.deepEqual(await router.invoke('e2ee.ledgerView', 'ws-active'), {
+      status: { workspaceId: 'ws-active', epoch: 0 },
+      stateHex: '0102',
+      recordsHex: ['aa'],
+      recordPositions: [0]
+    })
     for (const [channel, args] of [
-      ['e2ee.status', ['ws-active']],
-      ['e2ee.refresh', ['ws-active', { keyMode: 'receive' }]],
-      ['e2ee.ledgerView', ['ws-active']],
       ['e2ee.managementState', ['ws-active']],
       ['e2ee.recentAccountSecurityEvents', []]
     ]) {
@@ -2005,6 +2062,344 @@ void test('applyLocalUpdate requires non-empty workspaceId before sending any bi
       /doc_bridge_missing_workspace_id/
     )
     assert.equal(sentFrames.length, 0)
+  } finally {
+    client.close('test_done')
+  }
+})
+
+void test('e2eeRuntime cutover routes desktop E2EE lifecycle, iroh unavailable, and E2EE push events through app-server without touching Main IPC', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  const rustCommands = []
+  const fallbackCalls = []
+  const fallbackListeners = new Map()
+  let subscribedEvents = false
+
+  const sampleStatus = {
+    workspaceId: 'ws-e2ee-1',
+    genesisHash: 'a'.repeat(64),
+    length: 1,
+    headHash: 'a'.repeat(64),
+    stateDigest: 'b'.repeat(64),
+    position: null,
+    epoch: 0,
+    rotationRequired: false,
+    readerOwner: 'lease-1',
+    signingPublicKey: 'c'.repeat(64),
+    deviceId: 'd'.repeat(64),
+    membershipId: 'e'.repeat(32),
+    memberRole: 'owner',
+    deviceKind: 'personal',
+    hasCurrentKey: true,
+    writeEpoch: 0,
+    hasDeviceCredential: true,
+    continuityPending: false
+  }
+
+  port2.on('message', ({ data }) => {
+    if (data.type !== 'rpc-request') return
+    if (data.method === 'client/subscribe-events') {
+      subscribedEvents = true
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { subscribed: true } })
+      return
+    }
+    if (data.method === 'client/unsubscribe-events') {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { unsubscribed: true } })
+      return
+    }
+    if (data.method === METHOD_CLIENT_EXECUTE) {
+      const cmd = data.params.command
+      rustCommands.push(cmd)
+      if (cmd.domain !== 'e2ee') {
+        port2.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          error: { code: -32602, message: 'unexpected domain' }
+        })
+        return
+      }
+      switch (cmd.action) {
+        case 'desktop_prepare_creation':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: {
+                kind: 'json',
+                schema_version: 1,
+                data: {
+                  ...cmd.payload,
+                  genesisRecordHex: 'aa11',
+                  genesisHashHex: 'a'.repeat(64),
+                  deviceCredentialHash: 'f'.repeat(64)
+                }
+              }
+            }
+          })
+          return
+        case 'desktop_record_created':
+        case 'desktop_close':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+          })
+          return
+        case 'desktop_open':
+          if (cmd.workspace_id === 'ws-missing') {
+            port2.postMessage({
+              type: 'rpc-response',
+              id: data.id,
+              error: { code: -32004, message: 'not_found: e2ee_missing-binding' }
+            })
+            return
+          }
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: { reply: { kind: 'json', schema_version: 1, data: sampleStatus } }
+          })
+          return
+        case 'desktop_status':
+        case 'desktop_refresh':
+        case 'desktop_ingest_ledger_records':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: { reply: { kind: 'json', schema_version: 1, data: sampleStatus } }
+          })
+          return
+        case 'desktop_read_identity':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: {
+                kind: 'json',
+                schema_version: 1,
+                data: { workspaceId: cmd.workspace_id, genesisHash: 'a'.repeat(64) }
+              }
+            }
+          })
+          return
+        case 'desktop_upgrade_halt':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: { kind: 'json', schema_version: 1, data: { upgradeRequiredAt: 7 } }
+            }
+          })
+          return
+        case 'desktop_ledger_view':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: {
+                kind: 'json',
+                schema_version: 1,
+                data: {
+                  status: sampleStatus,
+                  stateHex: '0102',
+                  recordsHex: ['aa11'],
+                  recordPositions: [0]
+                }
+              }
+            }
+          })
+          return
+        case 'desktop_reset_identity':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: { kind: 'json', schema_version: 1, data: { archive: '/tmp/archive' } }
+            }
+          })
+          return
+        default:
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            error: { code: -32602, message: `unsupported e2ee action '${cmd.action}'` }
+          })
+      }
+    }
+  })
+
+  const fallbackIpc = {
+    async invoke(channel, ...args) {
+      fallbackCalls.push({ channel, args })
+      return { via: 'fallback', channel }
+    },
+    on(channel, listener) {
+      fallbackListeners.set(channel, listener)
+      return () => fallbackListeners.delete(channel)
+    },
+    send() {}
+  }
+
+  const docBridge = new AppServerDocBridgeAdapter({ client })
+  const router = createAppServerIpcRouter({
+    docBridge,
+    fallbackIpc,
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    })
+  })
+
+  try {
+    // Lifecycle channels all route to lody-app-server
+    const prep = await router.invoke('e2ee.prepareCreation', {
+      accountId: 'acct-1',
+      requestId: 'req-1234567890123456',
+      name: 'Vault',
+      slug: 'vault'
+    })
+    assert.equal(prep.genesisHashHex, 'a'.repeat(64))
+
+    await router.invoke('e2ee.recordCreated', {
+      workspaceId: 'ws-e2ee-1',
+      genesisHash: 'a'.repeat(64),
+      requestId: 'req-1234567890123456'
+    })
+    const opened = await router.invoke('e2ee.open', 'ws-e2ee-1', undefined, 'acct-1')
+    assert.equal(opened.readerOwner, 'lease-1')
+    assert.equal(opened.hasCurrentKey, true)
+
+    await assert.rejects(
+      () => router.invoke('e2ee.open', 'ws-missing', undefined, 'acct-1'),
+      /\be2ee_missing-binding\b/
+    )
+
+    const status = await router.invoke('e2ee.status', 'ws-e2ee-1')
+    assert.equal(status.epoch, 0)
+    const refreshed = await router.invoke('e2ee.refresh', 'ws-e2ee-1', { keyMode: 'receive' })
+    assert.equal(refreshed.epoch, 0)
+    const identity = await router.invoke('e2ee.readIdentity', {
+      accountId: 'acct-1',
+      workspaceId: 'ws-e2ee-1'
+    })
+    assert.equal(identity.genesisHash, 'a'.repeat(64))
+    assert.equal(await router.invoke('e2ee.upgradeHalt', 'ws-e2ee-1'), 7)
+    const ingested = await router.invoke('e2ee.ingestLedgerRecords', 'ws-e2ee-1', {
+      workspaceId: 'ws-e2ee-1',
+      genesisHash: 'a'.repeat(64),
+      startIndex: 0,
+      recordsHex: ['aa11'],
+      checkpoint: { headHash: 'a'.repeat(64), length: 1 },
+      nextCursor: null,
+      position: 'p1:ws-e2ee-1:1:x'
+    })
+    assert.equal(ingested.length, 1)
+    const ledgerView = await router.invoke('e2ee.ledgerView', 'ws-e2ee-1')
+    assert.deepEqual(ledgerView.recordsHex, ['aa11'])
+    await router.invoke('e2ee.close', 'ws-e2ee-1', 'acct-1', 'lease-1')
+    const reset = await router.invoke('e2ee.resetIdentity', {
+      workspaceId: 'ws-e2ee-1',
+      resetId: '11111111-2222-4333-8444-555555555555',
+      confirm: true
+    })
+    assert.deepEqual(reset, { archive: '/tmp/archive' })
+
+    // iroh returns unavailable without touching Main IPC
+    assert.equal(await router.invoke('e2ee.irohReady', 'ws-e2ee-1', 'm-1'), false)
+    assert.equal(await router.invoke('e2ee.irohPath', 'ws-e2ee-1', 'm-1'), 'none')
+    await assert.rejects(
+      () =>
+        router.invoke(
+          'e2ee.irohCall',
+          'ws-e2ee-1',
+          'm-1',
+          { id: '0'.repeat(32), frame: '00'.repeat(150) },
+          1000
+        ),
+      /e2ee_iroh_unavailable/
+    )
+
+    assert.equal(fallbackCalls.length, 0, 'Main IPC fallback must never be invoked')
+    assert.deepEqual(
+      rustCommands.map((c) => c.action),
+      [
+        'desktop_prepare_creation',
+        'desktop_record_created',
+        'desktop_open',
+        'desktop_open',
+        'desktop_status',
+        'desktop_refresh',
+        'desktop_read_identity',
+        'desktop_upgrade_halt',
+        'desktop_ingest_ledger_records',
+        'desktop_ledger_view',
+        'desktop_close',
+        'desktop_reset_identity'
+      ]
+    )
+
+    // Event bridge translates app-server E2EE notifications into e2ee.accessLost / e2ee.sealingHeld
+    const accessLostEvents = []
+    const sealingHeldEvents = []
+    const stopLost = router.on('e2ee.accessLost', (payload) => accessLostEvents.push(payload))
+    const stopHeld = router.on('e2ee.sealingHeld', (payload) => sealingHeldEvents.push(payload))
+    assert.equal(fallbackListeners.has('e2ee.accessLost'), false)
+    assert.equal(fallbackListeners.has('e2ee.sealingHeld'), false)
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(subscribedEvents, true)
+
+    port2.postMessage({
+      type: 'rpc-notification',
+      method: 'client/event',
+      params: {
+        seq: 1,
+        timestampMs: 1000,
+        kind: {
+          category: 'e2ee',
+          kind: 'pin_rejected',
+          workspace_id: 'ws-e2ee-1',
+          reason: 'sealing_held:epoch=1'
+        }
+      }
+    })
+    port2.postMessage({
+      type: 'rpc-notification',
+      method: 'client/event',
+      params: {
+        seq: 2,
+        timestampMs: 1001,
+        kind: {
+          category: 'e2ee',
+          kind: 'unlocked',
+          workspace_id: 'ws-e2ee-1',
+          genesis_hash: 'a'.repeat(64)
+        }
+      }
+    })
+    port2.postMessage({
+      type: 'rpc-notification',
+      method: 'client/event',
+      params: {
+        seq: 3,
+        timestampMs: 1002,
+        kind: {
+          category: 'e2ee',
+          kind: 'pin_rejected',
+          workspace_id: 'ws-e2ee-1',
+          reason: 'revoked:device_revoked'
+        }
+      }
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.deepEqual(sealingHeldEvents, [
+      { workspaceId: 'ws-e2ee-1', held: true },
+      { workspaceId: 'ws-e2ee-1', held: false }
+    ])
+    assert.deepEqual(accessLostEvents, [{ workspaceId: 'ws-e2ee-1' }])
+    stopLost()
+    stopHeld()
   } finally {
     client.close('test_done')
   }

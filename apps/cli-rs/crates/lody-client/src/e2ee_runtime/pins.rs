@@ -232,6 +232,36 @@ impl WorkspaceModePins {
     pub fn is_empty(&self) -> bool {
         self.pins.read().is_empty()
     }
+
+    /// Removes a workspace pin (or all encrypted pins when `workspace_id` is `None`)
+    /// strictly as part of a user-confirmed explicit identity reset.
+    pub(super) fn remove_pin_for_explicit_reset(
+        &self,
+        expected_server_id: &str,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> PortResult<bool> {
+        let mut guard = self.pins.write();
+        let mut next_map = guard.clone();
+        let removed = match workspace_id {
+            Some(ws) => next_map.remove(ws).is_some(),
+            None => {
+                let before = next_map.len();
+                next_map.retain(|_, mode| !matches!(mode, WorkspaceSecurityMode::Encrypted { .. }));
+                next_map.len() != before
+            }
+        };
+        if !removed {
+            return Ok(false);
+        }
+        let iso = self.isolation.read();
+        if iso.whole_file_error.is_none()
+            && let Some(path) = self.pin_store_path.read().as_ref()
+        {
+            persist_pins_atomically(path, expected_server_id, &next_map, &iso.corrupt_entries)?;
+        }
+        *guard = next_map;
+        Ok(true)
+    }
 }
 
 #[derive(Debug, Clone, Default)]

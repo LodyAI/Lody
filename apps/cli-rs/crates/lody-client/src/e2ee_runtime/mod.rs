@@ -16,6 +16,7 @@
 
 mod at_rest;
 mod custody;
+mod desktop_lifecycle;
 mod intent;
 mod lifecycle;
 mod member_admission;
@@ -196,6 +197,11 @@ pub struct LoroE2eeRuntimeEngine {
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
+    pub(super) desktop_readers: RwLock<BTreeMap<WorkspaceId, BTreeSet<String>>>,
+    pending_desktop_creations:
+        AsyncMutex<BTreeMap<String, desktop_lifecycle::PendingDesktopCreation>>,
+    pub(super) desktop_ledger_records: RwLock<BTreeMap<WorkspaceId, BTreeMap<u64, String>>>,
+    pub(super) desktop_ledger_positions: RwLock<BTreeMap<WorkspaceId, String>>,
 }
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
@@ -258,6 +264,10 @@ impl LoroE2eeRuntimeEngine {
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
+            desktop_readers: RwLock::new(desktop_lifecycle::desktop_readers_map()),
+            pending_desktop_creations: AsyncMutex::new(BTreeMap::new()),
+            desktop_ledger_records: RwLock::new(BTreeMap::new()),
+            desktop_ledger_positions: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -758,6 +768,29 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             "unlock" => self.handle_unlock(workspace_id, &payload).await?,
             "complete_pending_wipe" => self.handle_complete_pending_wipe(workspace_id).await?,
             "security_code" => self.handle_security_code(workspace_id, &payload).await?,
+            "desktop_prepare_creation" => self.handle_desktop_prepare_creation(&payload).await?,
+            "desktop_record_created" => {
+                self.handle_desktop_record_created(workspace_id, &payload)
+                    .await?
+            }
+            "desktop_open" => self.handle_desktop_open(workspace_id, &payload).await?,
+            "desktop_close" => self.handle_desktop_close(workspace_id, &payload).await?,
+            "desktop_status" => self.handle_desktop_status(workspace_id, &payload).await?,
+            "desktop_refresh" => self.handle_desktop_refresh(workspace_id, &payload).await?,
+            "desktop_read_identity" => {
+                self.handle_desktop_read_identity(workspace_id, &payload)
+                    .await?
+            }
+            "desktop_upgrade_halt" => self.handle_desktop_upgrade_halt(workspace_id).await?,
+            "desktop_ingest_ledger_records" => {
+                self.handle_desktop_ingest_ledger_records(workspace_id, &payload)
+                    .await?
+            }
+            "desktop_ledger_view" => self.handle_desktop_ledger_view(workspace_id).await?,
+            "desktop_reset_identity" => {
+                self.handle_desktop_reset_identity(workspace_id, &payload)
+                    .await?
+            }
             other => {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,

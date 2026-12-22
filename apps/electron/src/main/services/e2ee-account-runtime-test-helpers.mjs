@@ -346,7 +346,8 @@ async function account(options = {}) {
       },
       '../ipc/ipc-service-deps': {
         getIpcServiceDeps: () => ({
-          authService: auth
+          authService: auth,
+          ...(options.appServerRuntime ? { appServerRuntime: options.appServerRuntime } : {})
         })
       },
       ...(options.nativeWorkspaces

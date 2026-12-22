@@ -435,6 +435,15 @@ export class AppServerRuntime {
     )
   }
 
+  /**
+   * True when `lody-app-server` owns desktop E2EE custody (`e2eeRuntime` cutover
+   * enabled and HostControl is active), fencing legacy Main `e2ee-account-runtime`.
+   */
+  isE2eeCutoverActive(): boolean {
+    const cutover = this.getCutoverSwitch()
+    return cutover.enabled && cutover.modules.e2eeRuntime && this.isHostControlActive
+  }
+
   getStatus(): AppServerBridgeStatus {
     const cutover = this.getCutoverSwitch()
     return {

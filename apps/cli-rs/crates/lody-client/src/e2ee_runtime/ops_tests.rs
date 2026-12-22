@@ -1105,3 +1105,358 @@ async fn invite_list_pending_preserves_seat_preview_and_handles_absence() {
 
     wire_srv.abort();
 }
+
+#[tokio::test]
+async fn desktop_e2ee_lifecycle_prepare_record_open_status_ledger_view_read_identity_and_reset() {
+    use crate::ClientReply;
+    let dir = std::env::temp_dir().join(format!(
+        "lody-desktop-e2ee-lifecycle-{}",
+        hex::encode(crate::util::random_bytes::<8>().unwrap())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (wire, wire_srv) = spawn_dummy_wire();
+    let backend = Arc::new(OfferTestBackend(test_profile()));
+    let kek = Arc::new(TestKekPort::default());
+    let bridge = Arc::new(OfferTestBridge {
+        kek: Arc::clone(&kek),
+    });
+    let store = Arc::new(MemE2eeStore::new());
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let sim_cloud = Arc::new(SimControlCloud::default());
+    let engine = LoroE2eeRuntimeEngine::new(wire, backend, bridge, store, clock)
+        .with_blind_backend(Arc::clone(&sim_cloud) as Arc<dyn E2eeBackend>);
+    engine
+        .pins
+        .load_and_bind(&dir, "official-cloud")
+        .expect("bind pins");
+    engine.set_legacy_ts_data_dir(&dir);
+
+    let account_id = "user-race-owner";
+    let request_id = "req_desktop_e2ee_000001";
+    let ws_id = WorkspaceId("ws-desktop-e2ee-1".to_string());
+
+    // Even if a legacy TS `<dataDir>/e2ee/<account-hash>/<ws>/binding.json` exists,
+    // full-mode desktop lifecycle must treat missing SQLite custody as `e2ee_missing-binding`
+    // (fresh device offering pairing/recovery), never `local_data_incompatible`.
+    let legacy_dir = dir
+        .join("e2ee")
+        .join("a".repeat(64))
+        .join("ws-legacy-existing");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join("binding.json"), b"{}").unwrap();
+
+    let legacy_open_err = engine
+        .execute_e2ee_command(
+            &WorkspaceId("ws-legacy-existing".to_string()),
+            "desktop_open",
+            json!({ "expectedAccountId": account_id }),
+        )
+        .await
+        .expect_err("legacy-only workspace without app-server custody must return missing-binding");
+    assert!(
+        legacy_open_err.message.contains("e2ee_missing-binding"),
+        "expected e2ee_missing-binding, got: {}",
+        legacy_open_err.message
+    );
+
+    let legacy_read_err = engine
+        .execute_e2ee_command(
+            &WorkspaceId("ws-legacy-existing".to_string()),
+            "desktop_read_identity",
+            json!({ "accountId": account_id, "workspaceId": "ws-legacy-existing" }),
+        )
+        .await
+        .expect_err("readIdentity without app-server custody must return missing-binding");
+    assert!(
+        legacy_read_err.message.contains("e2ee_missing-binding"),
+        "expected e2ee_missing-binding, got: {}",
+        legacy_read_err.message
+    );
+
+    // 1. desktop_prepare_creation produces public signed genesis + credential hash and is idempotent.
+    let prepared_reply = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": request_id,
+                "name": "Vault Alpha",
+                "slug": "vault-alpha",
+            }),
+        )
+        .await
+        .expect("prepare creation");
+    let ClientReply::Json { data: prepared, .. } = prepared_reply else {
+        panic!("expected json reply");
+    };
+    assert_eq!(prepared["accountId"], account_id);
+    assert_eq!(prepared["requestId"], request_id);
+    assert_eq!(prepared["name"], "Vault Alpha");
+    assert_eq!(prepared["slug"], "vault-alpha");
+    let genesis_hash = prepared["genesisHashHex"]
+        .as_str()
+        .expect("genesisHashHex")
+        .to_string();
+    let genesis_record_hex = prepared["genesisRecordHex"]
+        .as_str()
+        .expect("genesisRecordHex")
+        .to_string();
+    let cred_hash = prepared["deviceCredentialHash"]
+        .as_str()
+        .expect("deviceCredentialHash")
+        .to_string();
+    assert_eq!(genesis_hash.len(), 64);
+    assert!(!genesis_record_hex.is_empty());
+    assert_eq!(cred_hash.len(), 64);
+
+    // Exact retry returns the exact same genesis & credential hash.
+    let prepared_retry = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": request_id,
+                "name": "Vault Alpha",
+                "slug": "vault-alpha",
+            }),
+        )
+        .await
+        .expect("idempotent prepare creation");
+    let ClientReply::Json {
+        data: prepared_again,
+        ..
+    } = prepared_retry
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(prepared_again, prepared);
+
+    // Mutating name/slug under the same requestId fails with e2ee_conflict.
+    let conflict_err = engine
+        .execute_e2ee_command(
+            &WorkspaceId("__account__".to_string()),
+            "desktop_prepare_creation",
+            json!({
+                "accountId": account_id,
+                "requestId": request_id,
+                "name": "Mutated Name",
+                "slug": "vault-alpha",
+            }),
+        )
+        .await
+        .expect_err("changed intent for same requestId must fail");
+    assert!(
+        conflict_err.message.contains("e2ee_conflict"),
+        "expected e2ee_conflict, got: {}",
+        conflict_err.message
+    );
+
+    // 2. desktop_record_created binds real workspaceId, rewraps KEK, commits pin, and is idempotent.
+    engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_id.0,
+                "genesisHash": genesis_hash,
+                "requestId": request_id,
+            }),
+        )
+        .await
+        .expect("record created");
+    engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_record_created",
+            json!({
+                "workspaceId": ws_id.0,
+                "genesisHash": genesis_hash,
+                "requestId": request_id,
+            }),
+        )
+        .await
+        .expect("idempotent record created");
+
+    // 3. desktop_read_identity returns { workspaceId, genesisHash } without opening a reader lease.
+    let read_id_reply = engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_read_identity",
+            json!({ "accountId": account_id, "workspaceId": ws_id.0 }),
+        )
+        .await
+        .expect("readIdentity for recorded workspace");
+    let ClientReply::Json { data: read_id, .. } = read_id_reply else {
+        panic!("expected json reply");
+    };
+    assert_eq!(read_id["workspaceId"], ws_id.0);
+    assert_eq!(read_id["genesisHash"], genesis_hash);
+
+    // Account mismatch is rejected.
+    let mismatch_err = engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_read_identity",
+            json!({ "accountId": "other-account", "workspaceId": ws_id.0 }),
+        )
+        .await
+        .expect_err("mismatched accountId must fail");
+    assert!(mismatch_err.message.contains("e2ee_account_mismatch"));
+
+    // 4. desktop_open returns full Desktop E2eeRuntimeStatus with readerOwner.
+    let open_reply = engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_open",
+            json!({ "expectedAccountId": account_id }),
+        )
+        .await
+        .expect("desktop_open");
+    let ClientReply::Json { data: status, .. } = open_reply else {
+        panic!("expected json reply");
+    };
+    assert_eq!(status["workspaceId"], ws_id.0);
+    assert_eq!(status["genesisHash"], genesis_hash);
+    assert_eq!(status["length"], 1);
+    assert_eq!(status["headHash"], genesis_hash);
+    assert_eq!(status["stateDigest"].as_str().map(str::len), Some(64));
+    assert_eq!(status["epoch"], 0);
+    assert_eq!(status["rotationRequired"], false);
+    assert_eq!(status["signingPublicKey"].as_str().map(str::len), Some(64));
+    assert_eq!(status["deviceId"].as_str().map(str::len), Some(64));
+    assert_eq!(status["membershipId"].as_str().map(str::len), Some(32));
+    assert_eq!(status["memberRole"], "owner");
+    assert_eq!(status["deviceKind"], "personal");
+    assert_eq!(status["hasCurrentKey"], true);
+    assert_eq!(status["writeEpoch"], 0);
+    assert_eq!(status["hasDeviceCredential"], true);
+    assert_eq!(status["continuityPending"], false);
+    let reader_owner = status["readerOwner"]
+        .as_str()
+        .expect("readerOwner")
+        .to_string();
+    assert!(!reader_owner.is_empty());
+
+    // 5. desktop_status, desktop_upgrade_halt, desktop_ledger_view, and desktop_ingest_ledger_records.
+    let status_reply = engine
+        .execute_e2ee_command(&ws_id, "desktop_status", json!({}))
+        .await
+        .expect("desktop_status");
+    let ClientReply::Json {
+        data: status_again, ..
+    } = status_reply
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(status_again["genesisHash"], genesis_hash);
+    assert_eq!(status_again["hasCurrentKey"], true);
+
+    // Regular `status` also remains a backward-compatible superset.
+    let legacy_status_reply = engine
+        .execute_e2ee_command(&ws_id, "status", json!({}))
+        .await
+        .expect("e2ee status");
+    let ClientReply::Json {
+        data: legacy_status,
+        ..
+    } = legacy_status_reply
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(legacy_status["phase"], "unlocked");
+    assert_eq!(legacy_status["canSealWrites"], true);
+    assert_eq!(legacy_status["hasCurrentKey"], true);
+    assert_eq!(legacy_status["length"], 1);
+    assert_eq!(legacy_status["memberRole"], "owner");
+
+    let halt_reply = engine
+        .execute_e2ee_command(&ws_id, "desktop_upgrade_halt", json!({}))
+        .await
+        .expect("desktop_upgrade_halt");
+    let ClientReply::Json {
+        data: halt_data, ..
+    } = halt_reply
+    else {
+        panic!("expected json reply");
+    };
+    assert!(halt_data["upgradeRequiredAt"].is_null());
+
+    let view_reply = engine
+        .execute_e2ee_command(&ws_id, "desktop_ledger_view", json!({}))
+        .await
+        .expect("desktop_ledger_view");
+    let ClientReply::Json { data: view, .. } = view_reply else {
+        panic!("expected json reply");
+    };
+    assert_eq!(view["status"]["genesisHash"], genesis_hash);
+    assert!(!view["stateHex"].as_str().unwrap_or_default().is_empty());
+    assert_eq!(view["recordsHex"], json!([genesis_record_hex]));
+    assert_eq!(view["recordPositions"], json!([0]));
+
+    // Re-ingesting the same genesis page succeeds idempotently.
+    let ingested = engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_ingest_ledger_records",
+            json!({
+                "page": {
+                    "workspaceId": ws_id.0,
+                    "genesisHash": genesis_hash,
+                    "startIndex": 0,
+                    "recordsHex": [genesis_record_hex],
+                    "checkpoint": { "headHash": genesis_hash, "length": 1 },
+                    "nextCursor": null,
+                    "position": format!("p1:{}:1:genesis", ws_id.0),
+                }
+            }),
+        )
+        .await
+        .expect("idempotent ingest genesis page");
+    let ClientReply::Json {
+        data: ingested_status,
+        ..
+    } = ingested
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(ingested_status["length"], 1);
+
+    // 6. desktop_close releases the reader lease, and desktop_reset_identity wipes custody + pin.
+    engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_close",
+            json!({ "expectedAccountId": account_id, "readerOwner": reader_owner }),
+        )
+        .await
+        .expect("desktop_close");
+
+    engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_reset_identity",
+            json!({
+                "workspaceId": ws_id.0,
+                "resetId": "11111111-2222-4333-8444-555555555555",
+                "confirm": true,
+            }),
+        )
+        .await
+        .expect("desktop_reset_identity");
+
+    let post_reset_err = engine
+        .execute_e2ee_command(
+            &ws_id,
+            "desktop_read_identity",
+            json!({ "accountId": account_id, "workspaceId": ws_id.0 }),
+        )
+        .await
+        .expect_err("readIdentity after reset must return missing-binding");
+    assert!(post_reset_err.message.contains("e2ee_missing-binding"));
+
+    wire_srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
