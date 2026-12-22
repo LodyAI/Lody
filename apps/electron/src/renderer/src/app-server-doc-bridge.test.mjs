@@ -2302,7 +2302,8 @@ void test('e2eeRuntime cutover routes desktop E2EE lifecycle, iroh unavailable, 
     const reset = await router.invoke('e2ee.resetIdentity', {
       workspaceId: 'ws-e2ee-1',
       resetId: '11111111-2222-4333-8444-555555555555',
-      confirm: true
+      confirm: true,
+      expectedAccountId: 'acct-1'
     })
     assert.deepEqual(reset, { archive: '/tmp/archive' })
 
@@ -2400,6 +2401,59 @@ void test('e2eeRuntime cutover routes desktop E2EE lifecycle, iroh unavailable, 
     assert.deepEqual(accessLostEvents, [{ workspaceId: 'ws-e2ee-1' }])
     stopLost()
     stopHeld()
+  } finally {
+    client.close('test_done')
+  }
+})
+
+void test('e2ee.resetIdentity attaches expectedAccountId from auth.getLoginState when omitted by caller', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  const seenCommands = []
+  port2.on('message', (ev) => {
+    const msg = ev.data
+    if (msg.type !== 'rpc-request') return
+    if (msg.method === METHOD_CLIENT_EXECUTE) {
+      seenCommands.push(msg.params.command)
+      port2.postMessage({
+        type: 'rpc-response',
+        id: msg.id,
+        result: { reply: { kind: 'json', schema_version: 1, data: { archive: '/tmp/arch' } } }
+      })
+    }
+  })
+
+  try {
+    const router = createAppServerIpcRouter({
+      docBridge: new AppServerDocBridgeAdapter({ client }),
+      getCutoverState: () => ({
+        enabled: true,
+        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      }),
+      fallbackIpc: {
+        invoke: async (channel) => {
+          if (channel === 'auth.getLoginState') {
+            return { phase: 'authenticated', session: { user: { id: 'acct-from-login-state' } } }
+          }
+          throw new Error(`unexpected fallback ${channel}`)
+        },
+        on: () => () => {},
+        send() {}
+      }
+    })
+    await router.invoke('e2ee.resetIdentity', {
+      resetId: '11111111-2222-4333-8444-555555555555',
+      confirm: true
+    })
+    assert.equal(seenCommands.length, 1)
+    assert.equal(seenCommands[0].action, 'desktop_reset_identity')
+    assert.equal(
+      seenCommands[0].payload.expectedAccountId,
+      'acct-from-login-state',
+      'e2ee.resetIdentity must attach expectedAccountId from active auth session'
+    )
   } finally {
     client.close('test_done')
   }

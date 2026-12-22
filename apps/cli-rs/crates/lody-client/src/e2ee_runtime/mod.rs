@@ -198,6 +198,7 @@ pub struct LoroE2eeRuntimeEngine {
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
     pub(super) desktop_readers: RwLock<BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>>>,
+    pub(super) desktop_creation_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pending_desktop_creations:
         AsyncMutex<BTreeMap<String, desktop_lifecycle::PendingDesktopCreation>>,
     pub(super) desktop_ledger_records: RwLock<BTreeMap<WorkspaceId, BTreeMap<u64, String>>>,
@@ -265,6 +266,7 @@ impl LoroE2eeRuntimeEngine {
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
             desktop_readers: RwLock::new(desktop_lifecycle::desktop_readers_map()),
+            desktop_creation_locks: RwLock::new(BTreeMap::new()),
             pending_desktop_creations: AsyncMutex::new(BTreeMap::new()),
             desktop_ledger_records: RwLock::new(BTreeMap::new()),
             desktop_ledger_positions: RwLock::new(BTreeMap::new()),
@@ -448,6 +450,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             self.mark_workspace_unlocked(ws, false);
         }
         self.desktop_readers.write().clear();
+        *self.last_bound_account_id.write() = None;
         self.clear_slot_content_remotes();
         if let Some(ring) = self.at_rest_keys.as_ref() {
             ring.forget_all();

@@ -857,8 +857,21 @@ export function createAppServerIpcRouter(options: {
       }
 
       if (channel === 'e2ee.resetIdentity') {
-        const input = (args[0] ?? {}) as Record<string, unknown>
+        const input = { ...((args[0] ?? {}) as Record<string, unknown>) }
         const workspaceId = extractWorkspaceIdArg(input) ?? E2EE_ACCOUNT_WORKSPACE_SENTINEL
+        if (typeof input.expectedAccountId !== 'string' && typeof input.accountId !== 'string') {
+          const loginState = (await options.fallbackIpc
+            .invoke('auth.getLoginState')
+            .catch(() => null)) as {
+            phase?: string
+            session?: { user?: { id?: string } } | null
+          } | null
+          const userId =
+            loginState?.phase === 'authenticated' ? loginState.session?.user?.id : undefined
+          if (typeof userId === 'string' && userId.trim().length > 0) {
+            input.expectedAccountId = userId.trim()
+          }
+        }
         return await executeE2ee('desktop_reset_identity', workspaceId, input)
       }
 
