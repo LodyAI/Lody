@@ -1960,6 +1960,49 @@ impl LoroE2eeRuntimeEngine {
                 self.handle_desktop_revoke_device_and_rotate(workspace_id, payload)
                     .await
             }
+            "desktop_create_member_invitation" => {
+                Box::pin(self.handle_desktop_create_member_invitation(workspace_id, payload)).await
+            }
+            "desktop_revoke_member_invitation" => {
+                Box::pin(self.handle_desktop_revoke_member_invitation(workspace_id, payload)).await
+            }
+            "desktop_prepare_member_join" => {
+                Box::pin(self.handle_desktop_prepare_member_join(workspace_id, payload)).await
+            }
+            "desktop_claim_member_join" => {
+                Box::pin(self.handle_desktop_claim_member_join(workspace_id, payload)).await
+            }
+            "desktop_cancel_pending_member_join" => {
+                Box::pin(self.handle_desktop_cancel_pending_member_join(workspace_id, payload))
+                    .await
+            }
+            "desktop_approve_member_join" => {
+                Box::pin(self.handle_desktop_approve_member_join(workspace_id, payload)).await
+            }
+            "desktop_reject_member_join" => {
+                Box::pin(self.handle_desktop_reject_member_join(workspace_id, payload)).await
+            }
+            "desktop_retry_member_key_delivery" => {
+                Box::pin(self.handle_desktop_retry_member_key_delivery(workspace_id, payload)).await
+            }
+            "desktop_remove_member" => {
+                Box::pin(self.handle_desktop_remove_member(workspace_id, payload)).await
+            }
+            "desktop_set_member_role" => {
+                Box::pin(self.handle_desktop_set_member_role(workspace_id, payload)).await
+            }
+            "desktop_transfer_ownership" => {
+                Box::pin(self.handle_desktop_transfer_ownership(workspace_id, payload)).await
+            }
+            "desktop_pending_member_join" => {
+                Box::pin(self.handle_desktop_pending_member_join(workspace_id)).await
+            }
+            "desktop_member_join_requests" => {
+                Box::pin(self.handle_desktop_member_join_requests(workspace_id)).await
+            }
+            "desktop_member_key_deliveries" => {
+                Box::pin(self.handle_desktop_member_key_deliveries(workspace_id)).await
+            }
             "desktop_recovery_replacement_plan" => {
                 self.handle_desktop_recovery_replacement_plan().await
             }

@@ -614,6 +614,20 @@ const RUST_ADMITTED_E2EE_ACTIONS = new Set([
   'desktop_update_keys',
   'desktop_revoke_device',
   'desktop_revoke_device_and_rotate',
+  'desktop_create_member_invitation',
+  'desktop_revoke_member_invitation',
+  'desktop_prepare_member_join',
+  'desktop_claim_member_join',
+  'desktop_pending_member_join',
+  'desktop_cancel_pending_member_join',
+  'desktop_member_join_requests',
+  'desktop_approve_member_join',
+  'desktop_reject_member_join',
+  'desktop_member_key_deliveries',
+  'desktop_retry_member_key_delivery',
+  'desktop_remove_member',
+  'desktop_set_member_role',
+  'desktop_transfer_ownership',
   'desktop_recovery_replacement_plan',
   'desktop_recent_account_security_events',
   'desktop_recovery_passkey_available',
@@ -2330,6 +2344,127 @@ void test('e2eeRuntime routes account pairing and device management channels to 
     } else {
       globalThis.window = prevWindow
     }
+    client.close('test_done')
+  }
+})
+
+void test('e2eeRuntime routes member management channels to lody-app-server without Main fallback', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  const seen = []
+  const fallbackInvocations = []
+  let joinError = null
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request' || data.method !== 'client/execute') return
+    const cmd = data.params.command
+    seen.push([cmd.action, cmd.workspace_id, cmd.payload])
+    port2.postMessage(
+      joinError && cmd.action === 'desktop_prepare_member_join'
+        ? { type: 'rpc-response', id: data.id, error: { code: -32000, message: joinError } }
+        : {
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: { kind: 'json', schema_version: 1, data: { echo: cmd.action } }
+            }
+          }
+    )
+  })
+  const router = createAppServerIpcRouter({
+    docBridge: new AppServerDocBridgeAdapter({ client }),
+    fallbackIpc: {
+      async invoke(channel, ...args) {
+        fallbackInvocations.push({ channel, args })
+        return { via: 'fallback' }
+      },
+      on() {
+        return () => {}
+      },
+      send() {}
+    },
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    })
+  })
+  const offer = { workspaceId: 'ws-m', token: 'f'.repeat(64) }
+  const anchor = { checkpointPosition: 3, checkpointHash: 'a'.repeat(64) }
+  const member = '1'.repeat(32)
+  const cases = [
+    [
+      'createMemberInvitation',
+      [{ workspaceId: 'ws-m', mode: 'email', email: 'bob@example.test' }],
+      'desktop_create_member_invitation',
+      { mode: 'email', email: 'bob@example.test' }
+    ],
+    [
+      'revokeMemberInvitation',
+      ['ws-m', 'tok'],
+      'desktop_revoke_member_invitation',
+      { token: 'tok' }
+    ],
+    [
+      'prepareMemberJoin',
+      [offer, { linkSecret: 'secret' }],
+      'desktop_prepare_member_join',
+      { offer, linkSecret: 'secret' }
+    ],
+    [
+      'claimMemberJoin',
+      ['ws-m', 'req', anchor],
+      'desktop_claim_member_join',
+      { requestId: 'req', recoveryAnchor: anchor }
+    ],
+    ['pendingMemberJoin', ['ws-m'], 'desktop_pending_member_join', {}],
+    [
+      'cancelPendingMemberJoin',
+      ['ws-m', 'req'],
+      'desktop_cancel_pending_member_join',
+      { expectedRequestId: 'req' }
+    ],
+    ['memberJoinRequests', ['ws-m'], 'desktop_member_join_requests', {}],
+    [
+      'approveMemberJoin',
+      ['ws-m', 'req', 'explicit'],
+      'desktop_approve_member_join',
+      { requestId: 'req', mode: 'explicit' }
+    ],
+    ['rejectMemberJoin', ['ws-m', 'req'], 'desktop_reject_member_join', { requestId: 'req' }],
+    ['memberKeyDeliveries', ['ws-m'], 'desktop_member_key_deliveries', {}],
+    [
+      'retryMemberKeyDelivery',
+      ['ws-m', 'req'],
+      'desktop_retry_member_key_delivery',
+      { requestId: 'req' }
+    ],
+    ['removeMember', ['ws-m', member], 'desktop_remove_member', { membershipId: member }],
+    [
+      'setMemberRole',
+      ['ws-m', member, 'admin'],
+      'desktop_set_member_role',
+      { membershipId: member, role: 'admin' }
+    ],
+    ['transferOwnership', ['ws-m', member], 'desktop_transfer_ownership', { membershipId: member }]
+  ]
+  const voidMethods = new Set(['removeMember', 'setMemberRole', 'transferOwnership'])
+
+  try {
+    for (const [method, args, action, payload] of cases) {
+      const result = await router.invoke(`e2ee.${method}`, ...args)
+      assert.deepEqual(result, voidMethods.has(method) ? undefined : { echo: action }, method)
+      const [seenAction, workspaceId, seenPayload] = seen.at(-1)
+      assert.equal(seenAction, action)
+      assert.equal(workspaceId, 'ws-m', method)
+      assert.deepEqual(JSON.parse(JSON.stringify(seenPayload)), payload, method)
+    }
+    joinError = 'e2eeMembers:submit refused (already_member)'
+    await assert.rejects(
+      () => router.invoke('e2ee.prepareMemberJoin', offer),
+      (err) => err instanceof Error && err.message === 'already_member'
+    )
+    assert.deepEqual(fallbackInvocations, [])
+  } finally {
     client.close('test_done')
   }
 })

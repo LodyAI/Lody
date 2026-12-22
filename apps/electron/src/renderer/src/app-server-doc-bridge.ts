@@ -429,6 +429,20 @@ const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
   'revokeDevice',
   'revokeDeviceAndRotate',
   'recentAccountSecurityEvents',
+  'createMemberInvitation',
+  'revokeMemberInvitation',
+  'prepareMemberJoin',
+  'claimMemberJoin',
+  'pendingMemberJoin',
+  'cancelPendingMemberJoin',
+  'memberJoinRequests',
+  'approveMemberJoin',
+  'rejectMemberJoin',
+  'memberKeyDeliveries',
+  'retryMemberKeyDelivery',
+  'removeMember',
+  'setMemberRole',
+  'transferOwnership',
   'recoveryReplacementPlan',
   'recoveryPasskeyAvailable',
   'recoveryPasskeyDefaultLabel',
@@ -447,6 +461,62 @@ const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
   'abandonRecoveryReplacement',
   'inspectRecoveryFile',
   'restoreFromRecoveryFile'
+])
+
+type E2eeMemberRoute = readonly [
+  action: string,
+  payload: (args: readonly unknown[]) => Record<string, unknown>
+]
+
+/** Positional `e2ee.*` member arguments become one `desktop_*` action payload. */
+const E2EE_MEMBER_ROUTES: Readonly<Record<string, E2eeMemberRoute>> = {
+  'e2ee.createMemberInvitation': [
+    'desktop_create_member_invitation',
+    ([input]) => {
+      const { mode, email } = (input ?? {}) as { mode?: unknown; email?: unknown }
+      return { mode, email }
+    }
+  ],
+  'e2ee.revokeMemberInvitation': ['desktop_revoke_member_invitation', ([, token]) => ({ token })],
+  'e2ee.prepareMemberJoin': [
+    'desktop_prepare_member_join',
+    ([offer, options]) => ({
+      offer,
+      linkSecret: (options as { linkSecret?: unknown } | undefined)?.linkSecret
+    })
+  ],
+  'e2ee.claimMemberJoin': [
+    'desktop_claim_member_join',
+    ([, requestId, recoveryAnchor]) => ({ requestId, recoveryAnchor })
+  ],
+  'e2ee.pendingMemberJoin': ['desktop_pending_member_join', () => ({})],
+  'e2ee.cancelPendingMemberJoin': [
+    'desktop_cancel_pending_member_join',
+    ([, expectedRequestId]) => ({ expectedRequestId })
+  ],
+  'e2ee.memberJoinRequests': ['desktop_member_join_requests', () => ({})],
+  'e2ee.approveMemberJoin': [
+    'desktop_approve_member_join',
+    ([, requestId, mode]) => ({ requestId, mode })
+  ],
+  'e2ee.rejectMemberJoin': ['desktop_reject_member_join', ([, requestId]) => ({ requestId })],
+  'e2ee.memberKeyDeliveries': ['desktop_member_key_deliveries', () => ({})],
+  'e2ee.retryMemberKeyDelivery': [
+    'desktop_retry_member_key_delivery',
+    ([, requestId]) => ({ requestId })
+  ],
+  'e2ee.removeMember': ['desktop_remove_member', ([, membershipId]) => ({ membershipId })],
+  'e2ee.setMemberRole': [
+    'desktop_set_member_role',
+    ([, membershipId, role]) => ({ membershipId, role })
+  ],
+  'e2ee.transferOwnership': ['desktop_transfer_ownership', ([, membershipId]) => ({ membershipId })]
+}
+/** Member channels whose contract resolves to `void`. */
+const E2EE_VOID_MEMBER_CHANNELS = new Set([
+  'e2ee.removeMember',
+  'e2ee.setMemberRole',
+  'e2ee.transferOwnership'
 ])
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -1510,6 +1580,23 @@ export function createAppServerIpcRouter(options: {
         return undefined
       }
 
+      const memberRoute = E2EE_MEMBER_ROUTES[channel]
+      if (memberRoute) {
+        // The first argument is a workspace id, or an input or offer that carries one.
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        const [action, payload] = memberRoute
+        const result = await executeE2ee(action, workspaceId, payload(args)).catch(
+          (error: unknown) => {
+            // The join page tells this apart from other failures by the bare code.
+            if (error instanceof Error && /\balready_member\b/.test(error.message)) {
+              throw new Error('already_member')
+            }
+            throw error
+          }
+        )
+        return E2EE_VOID_MEMBER_CHANNELS.has(channel) ? undefined : result
+      }
       if (channel === 'e2ee.recoveryReplacementPlan') {
         return await executeE2ee(
           'desktop_recovery_replacement_plan',
@@ -1724,8 +1811,8 @@ export function createAppServerIpcRouter(options: {
       }
 
       // All remaining `nativeWorkspaceMeta.*` observation/Flock/Roost/Today helper
-      // channels and not-yet-migrated `e2ee.*` channels (`managementState`,
-      // `recentAccountSecurityEvents`) stay on Electron Main IPC fallback.
+      // channels and not-yet-migrated `e2ee.*` channels (machine sharing, remote machine
+      // pairing and `account`) stay on Electron Main IPC fallback.
       return await options.fallbackIpc.invoke(channel, ...args)
     },
     on: (channel, listener) => {

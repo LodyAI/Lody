@@ -9,6 +9,7 @@ mod desktop_content_rpc;
 mod desktop_lifecycle;
 mod desktop_local_agent;
 mod desktop_management;
+mod desktop_members;
 mod desktop_pairing;
 mod desktop_recovery;
 mod desktop_reset;
