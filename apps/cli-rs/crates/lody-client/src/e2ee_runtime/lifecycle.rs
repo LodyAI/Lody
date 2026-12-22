@@ -798,6 +798,7 @@ impl LoroE2eeRuntimeEngine {
             // workspace unlocked=false, and fire the synchronous pre-logout hook (halting
             // session observers + purging decrypted caches & `local_owner_hex`).
             let logout_fence = LogoutFenceGuard::enter(self);
+            self.desktop_readers.write().clear();
             *self.cached_recovery_vault.lock().await = None;
             let mounted: Vec<(WorkspaceId, Arc<E2eeRuntime>)> = self
                 .workspaces
@@ -1329,7 +1330,8 @@ pub(super) fn map_runtime_err(err: &RuntimeError) -> PortError {
         RuntimeError::Backend(BackendError::RateLimited) => {
             PortError::with_code(ErrorCode::RateLimited, err.to_string())
         }
-        RuntimeError::Backend(BackendError::Network(msg)) => PortError::retryable(msg, None),
+        RuntimeError::Backend(BackendError::Network(msg))
+        | RuntimeError::Kek(KekError::Platform(msg)) => PortError::retryable(msg, None),
         RuntimeError::Kek(KekError::UnwrapFailed(msg)) => {
             PortError::new(PortErrorKind::Forbidden, msg)
         }

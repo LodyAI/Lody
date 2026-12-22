@@ -475,6 +475,7 @@ export interface E2eeWorkspaceRuntime
     workspaceId?: string;
     resetId: string;
     confirm: true;
+    expectedAccountId?: string;
   }): Promise<{ archive: string | null }>;
   /** Archive the local CLI machine identity; retain the desktop personal identity. */
   resetLocalAgent?(input: { workspaceId: string; resetId: string; confirm: true }): Promise<void>;

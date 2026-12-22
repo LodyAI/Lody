@@ -3401,3 +3401,317 @@ void test('Round 8 P1: same-account cookie with persisted binding reuses existin
   )
   assert.equal(mintCalls, 1, 'must not call /api/cli/api-key/create without online verification')
 })
+
+void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently of local-agent auto-start on cold start, sign-out/sign-in, and account switch', async () => {
+  const { runtime } = await loadRuntimeModules()
+  const hostCalls = []
+  let activeAccount = { userId: 'user-a', generation: 1 }
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => activeAccount,
+    getVerifiedSessionAccountId: () => activeAccount.userId,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    }
+  }
+  const emitIdentity = (next) => {
+    activeAccount = next
+    for (const listener of identityListeners) listener()
+  }
+
+  let autoStartEnabled = false
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    isLocalPlatform: () => false,
+    authService,
+    getLocalAgentAutoStartEnabled: () => autoStartEnabled,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-p1-2-test.sock',
+      ipcPath: '/tmp/lody-p1-2-test.sock',
+      dataDir: '/tmp/lody-p1-2-data',
+      hostSecret: 'secret-p1-2',
+      uiToken: 'ui-p1-2',
+      metadata: { version: '0.1.0', pid: 4242 }
+    }),
+    createHostControl: () => ({
+      isConnected: true,
+      isPreempted: false,
+      connect: async () => ({
+        protocolVersion: 1,
+        serverVersion: '0.1.0',
+        serverInstanceId: 'srv-p1-2',
+        assignedConnectionId: 'conn-p1-2',
+        connectionEpoch: 1
+      }),
+      mintUiToken: async () => ({ uiToken: 'ui-p1-2' }),
+      startDaemon: async (params = {}) => {
+        hostCalls.push({ op: 'daemon/start', params })
+        return { running: true, state: 'running', pid: 4242, connectionEpoch: 1 }
+      },
+      stopDaemon: async (params = {}) => {
+        hostCalls.push({ op: 'daemon/stop', params })
+        return { stopped: true }
+      },
+      agentSubsystem: {
+        setEnabled: async (enabled, params = {}) => {
+          hostCalls.push({ op: enabled ? 'agent/enable' : 'agent/disable', params })
+          return enabled
+            ? { running: true, state: 'running', pid: 4242, cloudSyncActive: true }
+            : { stopped: true }
+        },
+        status: async () => ({ running: false, state: 'stopped', cloudSyncActive: false })
+      },
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  // 1. Cold start with auto-start OFF: ensureWorkspaceClientStarted() + setAgentSubsystemEnabled(false)
+  //    (same sequence as application.ts boot) starts workspace client (daemon/start) while keeping
+  //    the local agent stopped.
+  assert.equal(await rt.start(), true)
+  await rt.ensureWorkspaceClientStarted()
+  await rt.setAgentSubsystemEnabled(false)
+  assert.ok(
+    hostCalls.some((c) => c.op === 'daemon/start' && c.params?.accountId === 'user-a'),
+    `cold start with auto-start off must still call daemon/start for workspace access, got ${JSON.stringify(hostCalls)}`
+  )
+  assert.equal(
+    hostCalls.some((c) => c.op === 'agent/enable'),
+    false,
+    'local agent must stay disabled when auto-start is off'
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: false }).phase,
+    'stopped'
+  )
+
+  // 2. Sign-out -> sign-in with auto-start OFF must stop old client, then restart workspace client
+  //    for the signed-in account without enabling the local agent.
+  hostCalls.length = 0
+  await rt.prepareSignOut()
+  emitIdentity({ userId: null, generation: 2 })
+  assert.ok(hostCalls.some((c) => c.op === 'daemon/stop'))
+
+  hostCalls.length = 0
+  emitIdentity({ userId: 'user-b', generation: 3 })
+  await rt.onAuthenticated({
+    restartAutoStart: async () => {},
+    getCliAutoStartEnabled: () => autoStartEnabled
+  })
+  assert.ok(
+    hostCalls.some((c) => c.op === 'daemon/start' && c.params?.accountId === 'user-b'),
+    `sign-in with auto-start off must restart workspace client via daemon/start for user-b, got ${JSON.stringify(hostCalls)}`
+  )
+  assert.equal(
+    hostCalls.some((c) => c.op === 'agent/enable'),
+    false,
+    'sign-in with auto-start off must not enable local agent'
+  )
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: false }).phase,
+    'stopped'
+  )
+
+  await rt.shutdown('test_done')
+})
+
+void test('E2EE-PR1 R2 P1-2: workspace client start survives racing agent disable on account switch and cold-start agent enable while client is starting', async () => {
+  const { runtime } = await loadRuntimeModules()
+  const hostCalls = []
+  let activeAccount = { userId: 'user-a', generation: 1 }
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => activeAccount,
+    getVerifiedSessionAccountId: () => activeAccount.userId,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    }
+  }
+  const emitIdentity = (next) => {
+    activeAccount = next
+    for (const listener of identityListeners) listener()
+  }
+
+  let autoStartEnabled = true
+  let holdStopDaemon = false
+  let releaseStopDaemon = null
+  let stopDaemonEntered = null
+  let holdStartDaemon = false
+  let releaseStartDaemon = null
+  let startDaemonEntered = null
+  let clientRunningOnServer = false
+  let agentRunningOnServer = false
+
+  const makeRt = () =>
+    new runtime.AppServerRuntime({
+      getCutoverSwitch: () => ({
+        enabled: true,
+        source: 'environment',
+        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      }),
+      isLocalPlatform: () => false,
+      authService,
+      getLocalAgentAutoStartEnabled: () => autoStartEnabled,
+      discoverEndpoint: () => ({
+        status: 'ready',
+        endpoint: 'unix:///tmp/lody-r2-p1-2-test.sock',
+        ipcPath: '/tmp/lody-r2-p1-2-test.sock',
+        dataDir: '/tmp/lody-r2-p1-2-data',
+        hostSecret: 'secret-r2-p1-2',
+        uiToken: 'ui-r2-p1-2',
+        metadata: { version: '0.1.0', pid: 4343 }
+      }),
+      createHostControl: () => ({
+        isConnected: true,
+        isPreempted: false,
+        connect: async () => ({
+          protocolVersion: 1,
+          serverVersion: '0.1.0',
+          serverInstanceId: 'srv-r2-p1-2',
+          assignedConnectionId: 'conn-r2-p1-2',
+          connectionEpoch: 1
+        }),
+        mintUiToken: async () => ({ uiToken: 'ui-r2-p1-2' }),
+        startDaemon: async (params = {}) => {
+          hostCalls.push({ op: 'daemon/start', params })
+          if (holdStartDaemon) {
+            holdStartDaemon = false
+            startDaemonEntered?.()
+            await new Promise((r) => {
+              releaseStartDaemon = r
+            })
+          }
+          clientRunningOnServer = true
+          return { running: true, state: 'running', pid: 4343, connectionEpoch: 1 }
+        },
+        stopDaemon: async (params = {}) => {
+          hostCalls.push({ op: 'daemon/stop', params })
+          if (holdStopDaemon) {
+            holdStopDaemon = false
+            stopDaemonEntered?.()
+            await new Promise((r) => {
+              releaseStopDaemon = r
+            })
+          }
+          clientRunningOnServer = false
+          return { stopped: true }
+        },
+        agentSubsystem: {
+          setEnabled: async (enabled, params = {}) => {
+            hostCalls.push({ op: enabled ? 'agent/enable' : 'agent/disable', params })
+            if (enabled) clientRunningOnServer = true
+            agentRunningOnServer = enabled
+            return enabled
+              ? { running: true, state: 'running', pid: 4343, cloudSyncActive: true }
+              : { stopped: true }
+          },
+          status: async () => ({
+            running: agentRunningOnServer,
+            state: agentRunningOnServer ? 'running' : 'stopped',
+            cloudSyncActive: agentRunningOnServer
+          })
+        },
+        close: () => {}
+      }),
+      createBridgeManager: () => ({
+        isReady: true,
+        start: async () => {},
+        configure: () => {},
+        updateAccessFence: () => {},
+        acquireWindowPort: async () => ({}),
+        shutdown: async () => {}
+      }),
+      registerPortBroker: () => () => {}
+    })
+
+  // --- Interleaving 1: A -> B switch, while daemon/stop is pending, user turns agent OFF and B's login callback fires ---
+  const rt1 = makeRt()
+  assert.equal(await rt1.start(), true)
+  await rt1.setAgentSubsystemEnabled(true)
+  hostCalls.length = 0
+
+  holdStopDaemon = true
+  const stopEnteredP = new Promise((r) => {
+    stopDaemonEntered = r
+  })
+  emitIdentity({ userId: 'user-b', generation: 2 })
+  await stopEnteredP
+
+  // While daemon/stop is pending: B's onAuthenticated fires (autoStart still true),
+  // THEN the user turns local agent OFF (superseding both handleAccountIdentityChange & onAuthenticated opGens)!
+  const authBP = rt1.onAuthenticated({
+    restartAutoStart: async () => {},
+    getCliAutoStartEnabled: () => autoStartEnabled
+  })
+  autoStartEnabled = false
+  const userDisableP = rt1.setAgentSubsystemEnabled(false)
+  releaseStopDaemon?.()
+  await Promise.all([authBP, userDisableP])
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.equal(
+    clientRunningOnServer,
+    true,
+    `workspace client must end RUNNING for user-b even when agent disable raced daemon/stop; calls=${JSON.stringify(hostCalls)}`
+  )
+  assert.ok(
+    hostCalls.some((c) => c.op === 'daemon/start' && c.params?.accountId === 'user-b'),
+    `daemon/start must run for user-b after daemon/stop; calls=${JSON.stringify(hostCalls)}`
+  )
+  assert.equal(agentRunningOnServer, false, 'agent must stay stopped per latest user toggle')
+  assert.equal(
+    rt1.getAgentSubsystemCliState({ localAgentEnabled: false, preventSleepEnabled: false }).phase,
+    'stopped'
+  )
+  await rt1.shutdown('interleaving_1_done')
+
+  // --- Interleaving 2: cold start with auto-start OFF; while workspace client start is waiting, user turns agent ON ---
+  hostCalls.length = 0
+  clientRunningOnServer = false
+  agentRunningOnServer = false
+  autoStartEnabled = false
+  activeAccount = { userId: 'user-b', generation: 3 }
+  const rt2 = makeRt()
+  assert.equal(await rt2.start(), true)
+
+  holdStartDaemon = true
+  const startEnteredP = new Promise((r) => {
+    startDaemonEntered = r
+  })
+  const bootP = rt2.initializeWorkspaceAndAgent(() => autoStartEnabled)
+  await startEnteredP
+
+  // User turns agent ON while workspace client init is still waiting!
+  autoStartEnabled = true
+  const userEnableP = rt2.setAgentSubsystemEnabled(true)
+  releaseStartDaemon?.()
+  await Promise.all([bootP, userEnableP])
+
+  assert.equal(clientRunningOnServer, true, 'workspace client must be running')
+  assert.equal(
+    agentRunningOnServer,
+    true,
+    `agent must stay RUNNING when turned on during cold-start client init; calls=${JSON.stringify(hostCalls)}`
+  )
+  assert.equal(
+    rt2.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: false }).phase,
+    'running'
+  )
+  await rt2.shutdown('interleaving_2_done')
+})

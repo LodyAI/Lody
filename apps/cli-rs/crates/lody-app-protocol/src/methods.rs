@@ -1300,6 +1300,17 @@ pub const UI_CLIENT_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "unlock",
     "complete_pending_wipe",
     "security_code",
+    "desktop_prepare_creation",
+    "desktop_record_created",
+    "desktop_open",
+    "desktop_close",
+    "desktop_status",
+    "desktop_refresh",
+    "desktop_read_identity",
+    "desktop_upgrade_halt",
+    "desktop_ingest_ledger_records",
+    "desktop_ledger_view",
+    "desktop_reset_identity",
 ];
 
 /// Explicit allowlist of E2EE actions permitted for `DesktopHost` (including `export_notification_keys`).
@@ -1336,6 +1347,17 @@ pub const DESKTOP_HOST_ALLOWED_E2EE_ACTIONS: &[&str] = &[
     "unlock",
     "complete_pending_wipe",
     "security_code",
+    "desktop_prepare_creation",
+    "desktop_record_created",
+    "desktop_open",
+    "desktop_close",
+    "desktop_status",
+    "desktop_refresh",
+    "desktop_read_identity",
+    "desktop_upgrade_halt",
+    "desktop_ingest_ledger_records",
+    "desktop_ledger_view",
+    "desktop_reset_identity",
 ];
 
 /// Explicit allowlist of read/presence `machine` actions permitted for `UiClient`.
