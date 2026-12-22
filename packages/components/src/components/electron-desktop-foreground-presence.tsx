@@ -9,9 +9,9 @@ import {
 } from '@/lib/desktop-foreground-presence';
 
 /**
- * Publishes this Electron window's focused state into the active workspace's
- * presence room so Hosts can skip mobile pushes while the user is at a desktop.
- * Renders nothing; only the active workspace is covered.
+ * Publishes "this Lody desktop app is open" into the active workspace's presence
+ * room so Hosts skip mobile pushes while the app is open and the computer is
+ * awake. Renders nothing; only the active workspace is covered.
  */
 export function ElectronDesktopForegroundPresence() {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);

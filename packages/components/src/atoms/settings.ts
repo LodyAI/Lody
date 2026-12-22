@@ -262,8 +262,8 @@ export const electronSessionCompletionNotificationsEnabledAtom = atomWithStorage
   true
 );
 
-// Desktop app, per computer: while this window is focused, the Host that finishes
-// one of your turns skips the mobile push (published as `desktop-foreground` presence).
+// Desktop app, per computer: while the app is open (computer awake and unlocked), Hosts
+// skip your mobile pushes (published as `desktop-foreground` presence).
 export const electronSuppressMobilePushWhenFocusedAtom = atomWithStorage<boolean>(
   'lody-electron-suppress-mobile-push-when-focused',
   true

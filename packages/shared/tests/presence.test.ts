@@ -413,7 +413,7 @@ describe('presence helpers', () => {
     expect([...viewed]).toEqual([sessionId]);
   });
 
-  it('suppresses a mobile push only for a fresh focused desktop of the same user, in any hosted workspace', () => {
+  it('suppresses a mobile push only for a fresh open desktop of the same user, in any hosted workspace', () => {
     const userId = 'Abcdef0123456789Abcdef0123456789';
     const nowMs = 1_790_000_000_000;
     const desktop = (forUser: string, updatedAt: number) => ({
