@@ -3983,6 +3983,7 @@
   "settings.about.developerMode": "Modo desarrollador",
   "settings.about.earlyAccess": "Acceso anticipado",
   "settings.about.developerModeHelper": "Muestra controles de diagnóstico local en la configuración.",
+  "settings.about.runtimeDiagnostics": "Entorno de ejecución",
   "settings.about.devbar": "Lody Devbar",
   "settings.about.devbarHelper": "Inicia el diagnóstico de rendimiento local para esta sesión de Lody.",
   "settings.about.devbarStart": "Abrir Devbar",

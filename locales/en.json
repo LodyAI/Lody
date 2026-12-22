@@ -4148,6 +4148,7 @@
   "settings.about.developerMode": "Developer mode",
   "settings.about.earlyAccess": "Early access",
   "settings.about.developerModeHelper": "Shows local diagnostic controls in settings.",
+  "settings.about.runtimeDiagnostics": "Runtime",
   "settings.about.devbar": "Lody Devbar",
   "settings.about.devbarHelper": "Starts local performance diagnostics for this Lody session.",
   "settings.about.devbarStart": "Open Devbar",
