@@ -126,8 +126,8 @@ quit/retry dialog. See the
 
 Read [M1](../../../../../.agents/notes/implemented/architecture/2026-10-21-e2ee-m1-runtime-boundaries.md),
 [M2](../../../../../.agents/notes/proposed/architecture/2026-10-22-e2ee-m2-product-integration.md),
-[join](../../../../../.agents/notes/proposed/architecture/2026-10-26-e2ee-personal-desktop-join.md),
-[machine](../../../../../.agents/notes/proposed/architecture/2026-10-26-e2ee-machine-pairing-journal.md)
+[join](../../../../../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md),
+[machine](../../../../../.agents/notes/implemented/architecture/2026-10-26-e2ee-machine-pairing-journal.md)
 and [bootstrap](../../../../../.agents/docs/e2ee-workspace-bootstrap.md).
 Fence opens/late D03 registration by identity/generation; pin D03 before signing.
 Workspace custody; reset binds account/generation; recheck after lock/drain before archive.
@@ -159,4 +159,4 @@ Content frames at most four epochs ahead or from an unknown current-epoch author
 
 `e2ee-iroh.mts` lives with its workspace entry and follows [these rules](../../../../../packages/iroh-native/AGENTS.md).
 
-Machine sharing (`packages/e2ee-machine-sharing`) passive inspection uses existing entries only (never `openWorkspace`/`readMachineSharing`); counts are diagnostic. Policy errors stay scoped; invalidate sharing before exposing changed heads/counts while unchanged ingest keeps freshness; narrow methods keep secrets in main ([policy](../../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md)).
+Machine sharing (`packages/e2ee-machine-sharing`) passive inspection uses existing entries only (never `openWorkspace`/`readMachineSharing`); counts are diagnostic. Policy errors stay scoped; invalidate sharing before exposing changed heads/counts while unchanged ingest keeps freshness; narrow methods keep secrets in main ([policy](../../../../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md)).

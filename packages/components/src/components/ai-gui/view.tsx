@@ -507,7 +507,7 @@ const EMPTY_GALLERY_ENTRIES: readonly SessionImageGalleryEntry[] = [];
  * Colours read the app theme's variables; sizes keep the existing scale.
  * Opacity declarations must match the locked compiler's exact HSL or color-mix
  * expression. Legacy conversions still need per-state visual verification;
- * `style/MIGRATION.md` owns that contract.
+ * `style/README.md` owns that contract.
  *
  * Retained dark variants and child-spacing utilities preserve their current
  * theme selectors, DOM ownership and cascade until those contracts are migrated.

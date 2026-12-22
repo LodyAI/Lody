@@ -11,7 +11,7 @@ A native Nightly trace records twelve session-switch clicks taking 96–271 ms t
 
 ## Scope and provenance
 
-This extends the [hosted session-switch investigation](../../proposed/architecture/2026-10-17-session-switch-rendering-cost.md) with a separate native recording. It does not revise that investigation's owner-read correction or its four-second readiness observation. The [scroll engine decision](../../implemented/architecture/2026-09-27-conversation-scroll-engine.md) remains the behavioral contract.
+This extends the [hosted session-switch investigation](../architecture/2026-10-17-session-switch-rendering-cost.md) with a separate native recording. It does not revise that investigation's owner-read correction or its four-second readiness observation. The [scroll engine decision](../../implemented/architecture/2026-09-27-conversation-scroll-engine.md) remains the behavioral contract.
 
 The supplied `Trace-20261020T161455.json.gz` starts at 2026-10-20 08:14:55.200 UTC and contains 164,257 events over about eight seconds. Its compressed SHA-256 is `a5493d631325215f3b3be96597fb30c813fd6db6c365839cbc75dff80d2efc1f`. The renderer is PID 2198, main thread 31877262. The installed bundle matching the trace URL is `main-C6-XEjWR.js`, SHA-256 `ab0c182fbf998cd5b62c76e1ccf0a4816e0449c12643e745483ef91a4505a45d`.
 

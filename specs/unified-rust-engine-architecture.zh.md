@@ -147,7 +147,7 @@ flowchart LR
 现有分支 `origin/arch/rust-cli-daemon-analysis`（`apps/cli-rs/`，18 个 crate）已经具备极佳的工程基础，**不要推倒重来，直接以此为基底做拆分升级**。
 
 ### 当前分支的 3 个结构性缺口
-1. **E2EE 仍是占位/v0**：`engine/src/hub.rs` 仍用 `ed25519-dalek` 与 fallback 种子，`engine/src/intent.rs` 仍是 `execution-intent/v1`（缺少 0.21 后量子体系、Ledger v2、Epoch、Recovery、MachineSharing v4 与分叉声明）。
+1. **E2EE 仍是占位/v0**：`engine/src/hub.rs` 仍用 `ed25519-dalek` 与 fallback 种子，`engine/src/intent.rs` 仍是 `execution-intent/v1`（缺少 0.21 后量子体系、Ledger v2、Epoch、Recovery、MachineSharing v4 与分叉声明）。（补注 2026-12-22：这一条描述的是当时的分支。现在执行意图是 `execution-intent/v2`，机器共享策略是 v4，加密代码在 loro-repo 的 `loro-e2ee-core` 和 `loro-e2ee` 两个 crate 中。）
 2. **共用层与桌面 Daemon 依赖混装**：`apps/cli-rs` 将可复用的云端/同步代码（`convex_client`、`loro_streams`、`session_loro`、`history`）与桌面专属依赖（`portable-pty`、`sysinfo`、`rquickjs`、`fd-lock`、`axum`）放在同一视角，无法直接给移动端编译。
 3. **缺少 Client 分支与移动端适配**：无 `lody-client` 视图投影层，且上游 `loro-roost` 仍间接引入 `native-tls`/`openssl-sys`，阻塞移动端纯 `rustls` 编译。
 

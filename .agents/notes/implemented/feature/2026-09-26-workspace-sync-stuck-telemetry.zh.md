@@ -65,8 +65,7 @@ Translation: current
 
 ## 验证
 
-- `tests/use-workspace-sync-stuck-report.test.tsx` 使用假计时器和捕获式 PostHog 客户端：阈值前不上报、
-  每次等待只报一次、上报时的卡点与连接状态、离线时不上报异常，以及每种结束方式。
+- 目前没有随仓库提交的测试覆盖上报阈值和每次等待的结束方式。
 - `tests/workspace-data-scope.test.ts` 断言每个卡点。
 - `tests/doc-meta-subscription.test.ts` 断言被拒绝的扫描会记在 scope 上。
 - 尚未在真实卡住的用户身上验证：30 秒阈值是判断，应由首批线上数据确认或调整。

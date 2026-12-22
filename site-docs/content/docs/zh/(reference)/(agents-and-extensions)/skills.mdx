@@ -23,7 +23,7 @@ Lody 会自动从项目目录与目标机器的全局目录中发现可复用的
 本地项目中即使技能目录被 `.gitignore` 忽略，只要磁盘上存在就会被正常扫描。对于依赖 `skills-lock.json` 的 GitHub 仓库，外部锁定技能并未落盘在仓库树中，因此不会出现在 `$` 提及列表里，直到通过 [Worktree 初始化脚本](/zh/docs/worktrees)完成安装：
 
 ```bash
-# Worktree 初始化脚本示例（设置 → 项目 → [仓库] → 初始化脚本）
+# Worktree 初始化脚本示例（设置 → 项目 → [仓库] → worktree 设置）
 npx -y skills install --frozen-lockfile
 ```
 </Callout>

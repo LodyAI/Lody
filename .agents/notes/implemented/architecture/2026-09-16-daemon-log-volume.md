@@ -122,6 +122,4 @@ The replay is an estimate against one machine's days: the session-started saving
 summary size rather than the real one, the Loro saving assumes the threshold keeps healthy flushes
 out (every observed flush was under 40 ms, which is not guaranteed under load), and hot-span savings
 move with how much the user streams. The change does not alter the 20 MB rotation size, the 7-day
-retention, or `[pr-poller]` volume. `apps/cli/AGENTS.md` still links `context/cli-startup.md` and
-linked `context/cli-logs.md`, neither of which exists in this repository; the dangling logs link was
-replaced by the rule itself, and the startup one is left as found.
+retention, or `[pr-poller]` volume.

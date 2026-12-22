@@ -222,9 +222,9 @@ The Spec carries the contract; the reasoning that shaped it:
   the intended answer to hitting it is re-authorization through a Schedule,
   not a larger number.
 - Related active notes, cross-linked rather than superseded: the
-  [automation coordinator](../../proposed/architecture/2026-10-25-session-automation-coordinator.md)
+  [automation coordinator](2026-10-25-session-automation-coordinator.md)
   (whose "automations do not replace Schedules" boundary this design sharpens),
-  [external checks](../../proposed/architecture/2026-10-28-automation-external-checks.md),
+  [external checks](2026-10-28-automation-external-checks.md),
   [managed long runs](../feature/2026-11-16-managed-long-runs.md),
   [automation guidance scope](../simplification/2026-11-21-automation-guidance-scope.md),
   and [bound agent message chains](../bug-fix/2026-10-11-bound-agent-message-chains.md)

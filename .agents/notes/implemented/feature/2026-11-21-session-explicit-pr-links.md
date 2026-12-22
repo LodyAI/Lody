@@ -71,7 +71,7 @@ a linked PR only after the provider returns it. The owner approved the design on
   ([action tools](2026-11-21-mcp-action-tools.md)).
 - An unreadable link is retried at the discovery cadence and stays listed with a reason.
 - Pending rows show the case-folded URL until the provider returns the PR.
-- Auto delivery is unchanged; several PRs still stall it with `multiple_prs`.
+- Auto delivery takes several PRs one after another (#3296).
 
 ## Verification
 

@@ -51,7 +51,7 @@ Les instances connectées apparaissent en premier sous **Instances GitLab**. Cli
 Cliquez sur **Ajouter une instance** (ou **Configurer** sur une ligne existante) pour renseigner :
 
 - **URL de base :** par exemple `https://gitlab.com`, `https://git.corp.internal:8443` ou `https://corp.example.com/gitlab`
-- **Hôtes / alias SSH :** noms d'hôtes SSH supplémentaires ou alias `Host` de `~/.ssh/config` pointant vers le même serveur
+- **SSH host aliases :** noms d'hôtes SSH supplémentaires ou alias `Host` de `~/.ssh/config` pointant vers le même serveur
 - **Mode d'authentification :** `auto` (par défaut), `pat`, `env` ou `cli`
 - **Variable d'environnement personnalisée :** nom de variable facultatif en mode `env` ou `auto`
 - **Options TLS :** chemin vers le bundle PEM de la CA d'entreprise, ou contournement de la vérification TLS par instance pour les serveurs internes de développement
@@ -136,11 +136,11 @@ Les jetons résident exclusivement sur la machine où l'hôte est configuré, da
 
 ### Mon dépôt distant Git utilise un alias SSH de `~/.ssh/config`. Lody saura-t-il le reconnaître ?
 
-Oui. La découverte automatique lit les correspondances `Host` et `HostName` de `~/.ssh/config`, et vous pouvez ajouter des alias supplémentaires sous **Hôtes SSH** (ou `--ssh-host` en CLI) afin que des dépôts distants tels que `git@corp-gitlab:platform/team/app.git` correspondent proprement à votre URL de base GitLab.
+Oui. La découverte automatique lit les correspondances `Host` et `HostName` de `~/.ssh/config`, et vous pouvez ajouter des alias supplémentaires sous **SSH host aliases** (ou `--ssh-host` en CLI) afin que des dépôts distants tels que `git@corp-gitlab:platform/team/app.git` correspondent proprement à votre URL de base GitLab.
 
 ### Que faire si notre GitLab interne utilise un certificat CA privé d'entreprise ?
 
-Indiquez le chemin de votre bundle de certificats PEM dans **Fichier de certificat CA** (ou `--ca-file /path/to/ca.pem` dans `lody git-host add`). Lody fait confiance à ce bundle CA uniquement pour cette instance GitLab, sans désactiver globalement la vérification TLS.
+Indiquez le chemin de votre bundle de certificats PEM dans **Custom CA certificate file (PEM)** (ou `--ca-file /path/to/ca.pem` dans `lody git-host add`). Lody fait confiance à ce bundle CA uniquement pour cette instance GitLab, sans désactiver globalement la vérification TLS.
 
 ## Pour continuer
 

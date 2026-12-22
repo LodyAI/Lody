@@ -103,12 +103,12 @@ lody mcp auth status
 | Подкоманда | Назначение |
 | --- | --- |
 | `lody today [date]` | Прочитать страницу Today (`today`, `yesterday` или `YYYY-MM-DD`) |
-| `lody today list` | Список непустых страниц Today за диапазон дат |
+| `lody today list` | Список страниц Today за диапазон дат |
 | `lody today search` | Поиск узлов по тексту, статусу todo или упоминанию |
 | `lody today add` | Добавить или вставить узел (`--todo`, `--outline`, `--kind code --lang <lang>`, `--markdown`) |
 | `lody today edit <ref>` | Заменить текст узла, блок кода или всю таблицу GFM (`--expect-text`, `--kind text\|code`) |
 | `lody today cell <ref> <row> <col> <text>` | Обновить одну ячейку таблицы (`row 0` — заголовок; одновременные правки сливаются поячеечно) |
-| `lody today todo <ref> <done\|open\|clear>` | Установить или снять статус чекбокса задачи |
+| `lody today todo <ref> [--done\|--open\|--clear]` | Установить или снять статус чекбокса задачи |
 | `lody today move` | Изменить порядок или родителя узлов на той же странице |
 | `lody today rm` | Удалить узлы (`--recursive` для поддеревьев) |
 | `lody today image <upload\|edit\|remove\|get>` | Прикрепить (локальный файл или публичный `http(s)` URL до 10 МБ), обновить `--alt` / `--display-width`, открепить или скачать изображение узла |
@@ -122,7 +122,7 @@ lody today add --kind code --lang ts "const ok = true;"
 lody today image upload <ref> ./screenshot.png --alt "Latency chart"
 lody today cell <ref> 1 2 "Shipped"
 lody today search --todo open --json
-lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
 ```
 
 ## lody schedule

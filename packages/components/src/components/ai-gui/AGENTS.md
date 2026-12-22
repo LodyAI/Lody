@@ -75,7 +75,7 @@ Ownership: [README.md](README.md).
 - `ConversationColumn` owns the gutter; row shells add no horizontal pad. EVERY
   row shares one rail: prose, process labels/steps, live status and the mobile
   footer sit at `conversation.railInset`; thought prose aligns with its label.
-  Footer bleed is trailing-only (`-mr-[7px]`). See `AssistantTurnAlignment.stories`.
+  Footer bleed is trailing-only (`marginRight: '-7px'`). See `AssistantTurnAlignment.stories`.
 - The trailing row (`trailingContent`: pending sends, continuation notes) is
   full-bleed like the scroller, so each item mounts its own `ConversationColumn`.
   Stream rows never rely on the row shell for width or gutter.
@@ -119,8 +119,7 @@ Ownership: [README.md](README.md).
   never into the `ConversationView` that copy/share/replay read. Extraction
   stays in `chat-failed-error-report.ts`. Invariants, tones, and capacity-retry
   consent: [agent-notices.md](agent-notices.md).
-- Terminal persistence and legacy preview bounds live in
-  `context/terminal-output-lifecycle.md`. Never send full legacy output through
+- Legacy terminal preview bounds live in `terminal-preview.ts`. Never send full legacy output through
   ANSI parsing, search, or React rendering.
 - `assistant-edited-files.tsx` shows four paths before expanding, no per-file
   pills, list on `--background`.

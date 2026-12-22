@@ -47,7 +47,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
   reads the selected agent's Machine Flock subscription limits; hide it for
   custom or environment-overridden providers.
 - Desktop "Recently used" (`lib/recent-run-configs.ts`) is device-local localStorage
-  history per workspace, recorded only on chat START, never on setting changes.
+  history per workspace, recorded on accepted manual sends, never on setting changes.
   Rows offer the entire agent/model/config combination, filter by selected machine,
   and exclude the current combination. Apply the agent first; wait for
   `appliedTargetKey` in `use-acp-session-config-selection.ts` to name it before

@@ -50,7 +50,7 @@ Translation: current
   Loro 浏览器插件、`types/lody-app-components.d.ts`、对 `packages/components` 的
   `@source` 扫描、只为预览存在的 CSS（Radix portal 配色、镜头变量），以及
   `@lody/components`、`@lody/shared`、jotai、i18next、react-i18next 依赖。
-- 站点 `test` 运行的 `scripts/app-boundary.mjs` 会在出现 `@/*`、`@lody/components`
+- 站点 `test` 运行的 `site-docs/scripts/app-boundary.mjs` 会在出现 `@/*`、`@lody/components`
   或 `@lody/shared` 导入、构建输入指向 `packages/components/src`、或 `package.json`
   声明这些依赖时失败。
 
@@ -81,10 +81,10 @@ Translation: current
 
 ## 验证与局限
 
-- `scripts/app-boundary.test.mjs` 检出违规的应用依赖。`scripts/verify-static-browser.mjs`
+- `site-docs/scripts/app-boundary.test.mjs` 检出违规的应用依赖。`site-docs/scripts/verify-static-browser.mjs`
   在禁用 JavaScript 时检查首屏截图。这些测试无法判断页面展示与最新应用的视觉差距。
 - 已移除的用量演示曾用手绘 SVG 模拟应用中的 Recharts 图表，省略了悬停提示。
-- `scripts/generate-landing-agents.mjs` 在生成时仍读取应用的 agent 图标资源；产物是
+- `site-docs/scripts/generate-landing-agents.mjs` 在生成时仍读取应用的 agent 图标资源；产物是
   提交在仓库里、归站点所有的文件。
 
 相关：#937 临时方案。

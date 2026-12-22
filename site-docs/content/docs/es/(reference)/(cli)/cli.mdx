@@ -119,7 +119,7 @@ lody logout                        # borrar credenciales locales en esta máquin
 | --- | --- |
 | `lody daemon start` | Inicia el daemon en segundo plano (`--auth`, `--machine-name`, `--skip-auth-check`) |
 | `lody daemon stop` | Vacía con seguridad y detiene el daemon en ejecución |
-| `lody daemon status` | Muestra el PID del daemon, identidad de la máquina, versión y estado de conexión |
+| `lody daemon status` | Muestra el PID del daemon, identidad de la máquina y estado de conexión |
 | `lody daemon logs` | Imprime registros recientes del daemon desde `~/.lody/logs` (`-n, --lines <n>`, por defecto `50`) |
 | `lody daemon restart` | Detiene y reinicia el daemon reutilizando sus opciones de inicio guardadas |
 | `lody daemon install` | Instala el binario independiente como servicio gestionado (`--auth`, `--start`, `--autostart`, `--replace`, `--no-modify-path`) |
@@ -183,7 +183,6 @@ lody app reset-cache --cancel # cancelar un restablecimiento pendiente antes de 
 | `lody workspace members` | Lista los miembros del espacio de trabajo (útil para `lody today --member`) |
 | `lody workspace export --out <file>` | Exporta un paquete reimportable del espacio de trabajo (propietarios y administradores; admite `--offline`) |
 | `lody workspace import <file>` | Combina un paquete de espacio de trabajo en uno existente (`--dry-run`, `--yes`) |
-| `lody workspace reset-identity` | Restablece la identidad local del espacio de trabajo (`--reset-id <uuid>` para reintentos seguros) |
 
 ```bash
 lody workspace list

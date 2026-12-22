@@ -119,7 +119,7 @@ lody logout                        # 이 머신의 로컬 자격 증명 삭제
 | --- | --- |
 | `lody daemon start` | 백그라운드 데몬 시작 (`--auth`, `--machine-name`, `--skip-auth-check`) |
 | `lody daemon stop` | 실행 중인 데몬을 정상 정리 후 중지 |
-| `lody daemon status` | 데몬 PID, 머신 ID, 버전, 연결 상태 표시 |
+| `lody daemon status` | 데몬 PID, 머신 ID, 연결 상태 표시 |
 | `lody daemon logs` | `~/.lody/logs`에서 최근 데몬 로그 출력 (`-n, --lines <count>`, 기본 `50`) |
 | `lody daemon restart` | 저장된 시작 옵션을 재사용해 데몬 중지 후 재시작 |
 | `lody daemon install` | 독립형 바이너리를 관리형 서비스 항목으로 설치 (`--auth`, `--start`, `--autostart`, `--replace`, `--no-modify-path`) |
@@ -183,7 +183,6 @@ lody app reset-cache --cancel # 재실행 전 예약된 초기화 취소
 | `lody workspace members` | 워크스페이스 멤버 목록 조회 (`lody today --member`에 유용) |
 | `lody workspace export --out <file>` | 다시 가져올 수 있는 워크스페이스 번들 내보내기 (Owner/Admin 전용; `--offline` 지원) |
 | `lody workspace import <file>` | 워크스페이스 번들을 워크스페이스에 병합 (`--dry-run`, `--yes`) |
-| `lody workspace reset-identity` | 로컬 워크스페이스 신원 초기화 (안전한 재시도를 위한 `--reset-id <uuid>` 지원) |
 
 ```bash
 lody workspace list

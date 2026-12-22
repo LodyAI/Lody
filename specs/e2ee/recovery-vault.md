@@ -1,6 +1,6 @@
 # Recovery vault
 
-Status: approved · pre-freeze X-Wing / credentialSecret revision ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) and whitepaper 0.21 post-quantum signature revision with package format version 2 ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Status: approved · pre-freeze X-Wing / credentialSecret revision ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) and whitepaper 0.21 post-quantum signature revision with package format version 2 ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#recovery-file-service-locator) · [earlier](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery)
 Translation: current
 
@@ -8,15 +8,16 @@ Translation: current
 
 ## Approved format boundaries
 
-On 2026-10-28, owner Zixuan Chen (zxch3n) approved only these boundaries, recorded in the [approval note](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md) ([approval update #2032](https://github.com/LodyAI/Lody/pull/2032)). Recovery admission uses the existing ledger tag 4 and needs no genesis change of its own. The encrypted recovery package contains the recovery generation and trusted ledger material; the trust anchor comes from an authenticated package, as [set out below](#trust-anchor). A source locator or a server response alone does not establish that anchor, and no package proves the latest ledger head. That approval kept the `lody-e2ee/possess/v2\0` bytes and `formatVersion: 1`; the proposed [post-quantum signature revision](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#7-possession-evidence-off-the-ledger) replaces both. Like every admission, R's tag 4 admission carries R's key bundle and the digest of R's possession evidence, signed under `lody-e2ee/possess/v3\0`, whose exact bytes travel with the append but stay off the ledger; the package moves to `formatVersion: 2`.
+On 2026-10-28, owner Zixuan Chen (zxch3n) approved only these boundaries, recorded in the [approval note](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md) ([approval update #2032](https://github.com/LodyAI/Lody/pull/2032)). Recovery admission uses the existing ledger tag 4 and needs no genesis change of its own. The encrypted recovery package contains the recovery generation and trusted ledger material; the trust anchor comes from an authenticated package, as [set out below](#trust-anchor). A source locator or a server response alone does not establish that anchor, and no package proves the latest ledger head. That approval kept the `lody-e2ee/possess/v2\0` bytes and `formatVersion: 1`; the proposed [post-quantum signature revision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#7-possession-evidence-off-the-ledger) replaces both. Like every admission, R's tag 4 admission carries R's key bundle and the digest of R's possession evidence, signed under `lody-e2ee/possess/v3\0`, whose exact bytes travel with the append but stay off the ledger; the package moves to `formatVersion: 2`.
 
-Before recovery is accepted, import R's keys, replay the ledger from the package's genesis and check that it contains the package's pinned head at its pinned length, actually decrypt a current-epoch envelope addressed to R and verify the recovered key against its ledger commitment. R may admit the new device with the newest committed epoch key that opens, falling back past envelopes that are missing, invalid or still in delivery, and the client then reports partial recovery ([new-device recovery](#new-device-recovery-and-retention)). R's possession evidence binds its encryption public key but proves possession only of its two signing keys; only the decrypted envelope proves R holds the encryption private key. Package format version 1 and these boundaries were approved on 2026-10-28; on 2026-10-31 the owner approved this Spec as a whole ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#recovery-vault-desktop-integration)). The recovery vault remains outside the MVP. Under this revision the package moves to `formatVersion: 2`, the only version core will accept; version 1 packages are not migrated, because no production E2EE workspace exists. Current code still reads and writes version 1. Version 2 adds R's 32-byte signature seed; the 48-byte RFC 8410 PKCS#8 Ed25519 key that version 1 stores as its signing key remains as R's transport key. Its other key material is listed under [package keys](#desktop-product-integration). Approval does not establish deployed or real-device behavior.
+Before recovery is accepted, import R's keys, replay the ledger from the package's genesis and check that it contains the package's pinned head at its pinned length, actually decrypt a current-epoch envelope addressed to R and verify the recovered key against its ledger commitment. R may admit the new device with the newest committed epoch key that opens, falling back past envelopes that are missing, invalid or still in delivery, and the client then reports partial recovery ([new-device recovery](#new-device-recovery-and-retention)). R's possession evidence binds its encryption public key but proves possession only of its two signing keys; only the decrypted envelope proves R holds the encryption private key. Package format version 1 and these boundaries were approved on 2026-10-28; on 2026-10-31 the owner approved this Spec as a whole ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#recovery-vault-desktop-integration)). The recovery vault remains outside the MVP. Under this revision the package moves to `formatVersion: 2`, the only version core will accept; version 1 packages are not migrated, because no production E2EE workspace exists. Current code reads and writes only version 2. Version 2 adds R's 32-byte signature seed; the 48-byte RFC 8410 PKCS#8 Ed25519 key that version 1 stores as its signing key remains as R's transport key. Its other key material is listed under [package keys](#desktop-product-integration). Approval does not establish deployed or real-device behavior.
 
 ## Recovery material and ciphertext
 
 One canonical CBOR `vault-v1` recovery file opens an encrypted vault. Its fixed tuple is
 `["vault-v1", 1, vaultId, serviceLocator, U]`: `vaultId` and U are independent random
-32-byte values. Generate a separate random 32-byte vault master key V. Derive a
+32-byte values; the file carries `vaultId` as 64 lower-case hex characters and U as a
+byte string. Generate a separate random 32-byte vault master key V. Derive a
 32-byte wrapping key with HKDF-SHA256, salt `vaultId` and the domain
 `lody-e2ee/vault-v1/<purpose>\0`; wrap V with XChaCha20-Poly1305. The file is a
 vault unlock capability, not a seed from which future workspace identities can be
@@ -105,7 +106,8 @@ length on the device's verified chain (checked through archived records back fro
 device's anchor when that position precedes it), and a current key whose commitment
 was checked. Until the head check completes, the client reports only the envelope test. Keep last test
 time and tested epoch separately; a successful old test does not cover a later
-epoch. The user may explicitly skip setup after acknowledging recovery-path loss.
+epoch. The user may explicitly skip setup after acknowledging recovery-path loss; core
+implements this skip, and no client offers it today.
 
 ## New-device recovery and retention
 
@@ -129,7 +131,9 @@ active-device cap, C's admission waits until a slot frees; R cannot revoke the l
 device itself. C's admission also counts toward the membership's limits of 32 active
 devices and 128 lifetime admissions ([control-plane availability](control-plane-availability.md));
 at either limit it fails, and the recovery state reports that this membership can add
-no device, distinct from waiting for a workspace slot. Guest memberships may admit
+no device, distinct from waiting for a workspace slot. Known gap, checked 2026-12-22: core
+returns the same `device-quota-exceeded` for every one of these limits, and the clients
+show only a failed restore for that workspace. Guest memberships may admit
 personal devices and their own R, so Guests can use recovery; a restored device keeps the
 Guest's read-only role. Continue as C and drop temporary R handles and wipe owned secret
 byte buffers, including R's signature seed. WebCrypto exposes no native-handle
@@ -147,30 +151,38 @@ Deleting cloud ciphertext does not revoke already copied secrets. Failed candida
 entries are retained permanently in this revision: there is no candidate garbage
 collection API. A local journal cannot prove that another session has no pending
 reference. Explicit risk-confirmed cleanup of retired indexed entries remains a
-separate operation and requires an up-to-date index CAS.
+separate operation and requires an up-to-date index CAS. Core implements routine
+replacement and that cleanup, but no client offers either today; clients offer only
+[whole-vault replacement](#whole-vault-replacement).
 
 ## Desktop product integration
 
 On 2026-10-31 the owner decided the six integration questions, relayed by the E2EE
 coordinator, and approved this section with the rest of the Spec.
-Research, rejected options and evidence are in the [desktop integration note](../../.agents/notes/proposed/feature/2026-10-30-e2ee-recovery-vault-desktop.md).
-Nothing here changes MVP behavior: every capability stays behind a default-off
-gate, and existing encrypted workspaces, pairing and ledgers behave as before.
+Research, rejected options and evidence are in the [desktop integration note](../../.agents/notes/implemented/feature/2026-10-30-e2ee-recovery-vault-desktop.md).
+The vault is enabled by default. `LODY_E2EE_RECOVERY_VAULT` is read by the desktop main
+process and, separately, by the service: unset or `on` enables the vault, and any other
+value, such as `off`, disables it there. A separate client setting, also on by default,
+only hides the recovery screens. Existing encrypted workspaces,
+pairing and ledgers behave as before.
 
 **Scenario.** A user who lost every paired device signs in on a new desktop and
 uses an offline recovery file to regain their encrypted workspaces. Pairing with a
 surviving device remains the primary path; the vault covers the case where no
 device survives. Without a vault or a surviving device, that content is lost.
 
-**One vault per account.** An account has one current vault and one recovery file;
+**One vault per account.** An account has one current vault, which a recovery
+file, a passkey or a recovery password can open;
 [whole-vault replacement](#whole-vault-replacement) is the only time a second vault
 exists. An account with a vault does not create another. The
 vault index holds one entry per workspace membership. Desktop security settings
-create the vault and write the file only to a location the user chooses; Lody never
-uploads or syncs the file. The user enables recovery per workspace explicitly.
+create the vault with any of the three. A recovery file is written only when the user saves
+one, to a location the user chooses; Lody never uploads or syncs it. The user enables recovery per workspace explicitly.
 Setup admits that workspace's R through the user's active personal device and runs
 the real envelope test. Status is shown per workspace and per epoch; a new epoch
-needs a new test.
+needs a new test. Known gap, checked 2026-12-22: the screens show status per workspace
+only. After a key rotation a workspace still reads as backed up, without saying that the
+new epoch is untested, until setup or another real test runs again.
 
 **V on a desktop requires user presence for every use.** A personal desktop may keep
 V only under an OS key whose every use requires the user's presence: on macOS a
@@ -179,7 +191,8 @@ on Windows a Windows Hello or credential prompt. This is a deliberate exception,
 for V alone, to the rule that personal-device keys need no per-use approval. When
 the platform cannot enforce presence, V is not stored and the user selects the
 recovery file whenever V is needed. V is never stored silently. Retaining V lets
-setup of a new workspace and per-epoch tests run without the file.
+setup of a new workspace and per-epoch tests run without the file. The desktop client
+does not retain V today: every use takes the file, a passkey or a recovery password.
 
 **Recovery-device authentication.** R's service access credential is derived with
 HKDF-SHA256 from R's independent random 32-byte `credentialSecret` stored in the
@@ -194,13 +207,18 @@ R's recovery package already confers R's ledger authority, so the credential add
 no new capability.
 
 **Restore and notification.** On a device without an identity for a workspace,
-"Restore from recovery file" sits next to pairing. It opens the vault, verifies the
-ledger from the package's genesis, decrypts the newest envelope R has,
-checks its commitment, then has R admit a new personal device C. After C's admission
-commits, the service notifies every active device of the account and the account
-email that workspace X was restored on a new device with the recovery file. There
+restoring from a recovery file, a passkey or a recovery password sits next to pairing. It
+opens the vault, verifies the ledger from the package's genesis, decrypts the newest
+envelope R has, checks its commitment, then has R admit a new personal device C. After C's admission
+commits, the design has the service tell the account's active devices and email that
+workspace X was restored on a new device with the recovery file. There
 is no forced R replacement, owner approval or cooldown. The notification informs
 the user; it is not a security control, and a hostile service can suppress it.
+Known gap, checked 2026-12-22: the event carries only its kind and time, so it names
+neither the workspace nor the unlock method.
+Today the service only attempts delivery, to eligible notification subscriptions and a
+verified account email. It may merge or limit repeated notices and does not guarantee
+that one arrives, so a missing notice does not prove that nothing was restored.
 The R-signed admission remains visible in the verified ledger.
 
 **Passkey PRF.** Desktop passkey support uses a native macOS AuthenticationServices
@@ -209,24 +227,21 @@ desktops use the file or the password.
 
 **Package keys.** Format version 2 adds R's 32-byte signature seed, from which R's
 control key (ML-DSA-65 plus ECDSA-P384) and its ECDSA-P384 device signing key are
-derived as for every device ([proposal §2](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)).
+derived as for every device ([proposal §2](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)).
 The exact 48-byte RFC 8410 PKCS#8 Ed25519 key that version 1 stores as
 `signingPrivate` remains and becomes R's transport key, which R's role does not use. `encryptionPublic` is the 1,216-byte X-Wing public key, `encryptionPrivate`
 is the 32-byte X-Wing seed, and `credentialSecret` is an independent 32-byte random
 secret (pre-freeze X-Wing revision; supersedes the earlier 48-byte X25519 PKCS#8
 choice in [#2124](https://github.com/LodyAI/Lody/pull/2124)). The exact version 2
-layout is fixed with the independent vectors in phase 1 of the
-[implementation plan](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#implementation-plan) and implemented in phase 2;
-current code still uses version 1.
+layout is fixed by the independent vectors and implemented.
 
 **Service and current gap.** The service stores only opaque immutable entries and
 the index CAS declared in `packages/cloud-api`, isolated per account. CAS checks in
-the same transaction that every referenced entry exists. As inspected on 2026-11-05,
-the private backend implements this storage, R-authenticated mailbox read and R's
-admission append behind a default-off switch. It has no R read of committed staged
-envelopes and no restore notification. No shipped client calls the storage, and this
-repository cannot establish what is deployed. Until those gaps close, the loop cannot
-run against the real service.
+the same transaction that every referenced entry exists. The
+private backend implements this storage, R-authenticated reads of the mailbox and of
+committed staged envelopes, R's admission append and restore notifications, all enabled
+by default. The desktop client calls the storage. This repository cannot establish what
+is deployed.
 
 **Threat model.** Account access controls retrieval and the file controls
 decryption. Anyone holding both can read every recovered workspace and admit
@@ -249,8 +264,9 @@ the extra account device; the vault adds no other capability.
 
 **Dependencies.** A passkey only wraps V, so it has nothing to unlock until a platform
 can run the file-based restore. A passkey cannot ship on a platform before that
-restore works there; both are built in parallel, behind default-off gates. The recovery file is
-still created with every vault. It remains the fallback when a passkey is lost, the
+restore works there; both are enabled by default. A vault created
+with a passkey or a password has no recovery file until the user saves one. Only a saved
+file, or another unlock method already added, is a fallback when a passkey is lost, the
 iCloud account is lost, or the platform has no PRF.
 
 **One RP in the Web client — approved revision, 2026-11-10.** The approved RP ID
@@ -259,7 +275,9 @@ is `lody.ai` on macOS, iOS and Web. This supersedes the 2026-11-06 dedicated
 and “然后就都在网页端里面做就好了”. Web opens with a passkey or recovery file,
 creates its first empty recovery file, and adds passkeys directly in the existing
 Web client. There is no isolated origin, second-device browser identity, cross-page
-handoff, or manual pairing-code fallback for this path.
+handoff, or manual pairing-code fallback for this path. Since
+[password unlock](#password-unlock) was added, Web also opens with a recovery password, and
+a new vault may start from a file, a passkey or a password.
 
 The cost is explicit: `lody.ai`, its subdomains and every script they serve are
 inside the passkey ceremony boundary, including marketing pages and analytics.
@@ -280,10 +298,14 @@ The owner reports E2EE is not in production and no recovery passkeys are enrolle
 Use only the latest RP/format: no migration, old-RP retry, or compatibility wrapper.
 If enrolled credentials existed this change would orphan them; that deployment
 assumption is not a claim of a production-data audit. All feature gates stay off
-until separate rollout/acceptance. Existing authorized content remains usable
-independently of recovery setup. Browser-first workspace creation remains unsupported.
+until separate rollout/acceptance. The gates have since changed to default-on. Existing
+authorized content remains usable independently of recovery setup. Browser-first
+workspace creation remains unsupported. The code has since gained a Web creation path,
+which this approval does not cover ([client custody](client-custody.md)); this repository
+cannot establish whether a deployed Web build offers it.
 
-**Ceremony contract.** These rules are the same on every platform:
+**Ceremony contract.** These rules are the same on desktop, Web and the Capacitor app. They
+do not cover the opt-in native mobile runtime yet; see [Evidence](#evidence).
 
 - Registration requires a discoverable credential, user verification, and PRF
   `enabled: true`. `user.id` is the 32-byte vaultId, and the user name shown by the
@@ -331,18 +353,20 @@ unreviewed dependency on V's path. The API exists from iOS 18.0, but public repo
 describe data-loss bugs in cross-device PRF through iOS 18.3. The iPhone unlocks and
 restores in the first phase. V is never retained, and the app must not gain
 over-the-air JavaScript updates while this path exists, or it falls under the Web
-risk below.
+risk below. This describes the Capacitor app and does not cover the separate opt-in
+native mobile runtime; see [Evidence](#evidence).
 
 **Web — approved revision, 2026-11-10.** Web ships after macOS and iPhone. The ordinary
 Web client at `lody.ai` directly creates/opens the vault and restores its existing
 browser identity. There is no isolated build, intermediary device C or cross-page
-transfer. A real ceremony decides PRF support; recovery files use the same page when
-PRF is unavailable. V, R and PRF output are transient plaintext within this application's
-operation, wiped after actual settlement, never persisted as plaintext or sent to
-telemetry. Approved ciphertext packages and protected retry journals remain durable.
+transfer. Web offers passkeys only when the browser reports the `extension:prf`
+capability, and a real ceremony then decides PRF support; recovery files use the same
+page when PRF is unavailable. V, R and PRF output are transient plaintext within this
+application's operation, wiped after actual settlement, never persisted as plaintext or
+sent to telemetry. Approved ciphertext packages and protected retry journals remain durable.
 An empty vault/recovery file can be created on first sign-in, but backing up a workspace
 requires an already authorized browser with its keys. Browser-first workspace creation
-is not offered in this phase.
+was not offered in this phase; for the current code see the note above.
 
 **Web risk.** All code at `lody.ai` and origins under it that can request the parent RP
 (including marketing, analytics and compromised subdomains) can attempt a ceremony.
@@ -364,17 +388,18 @@ first native phase uses only the platform provider, so hardware keys can work on
 Web, where the browser passes PRF through.
 
 **Removal and compromise.** Removing a passkey commits the index, then deletes its
-wrap. That stops future use only: a copied wrap plus the credential still opens V. A
+wrap. Core refuses to remove the last way to open the vault. Removal stops future use
+only: a copied wrap plus the credential still opens V. A
 suspected passkey or sync-account compromise is treated like a leaked file: replace the
 vault and R, and revoke the old R. Sync means the provider account joins the trust base,
 so its takeover plus Lody account access can open V.
 
 **Unchanged.** Passkeys change neither ledger records nor the package format. A passkey grants
 R's existing authority and nothing more. Restore notifications, with no forced
-replacement, approval or cooldown, apply the same way and name the passkey path.
+replacement, approval or cooldown, apply the same way and name the passkey path. Naming
+the path is not implemented: the event does not carry the method.
 Recovery and passkey work proceed in parallel with the MVP but are not part of its
-acceptance, and stay behind default-off gates that leave creation, joining, pairing
-and rotation unchanged.
+acceptance, and leave creation, joining, pairing and rotation unchanged.
 
 ### Owner decisions
 
@@ -382,7 +407,7 @@ The 2026-11-06 dedicated-host/isolated-Web direction is superseded by the
 **approved 2026-11-10 revision above**, based on the owner's quoted direction to
 `lody.ai` and in-client operation, followed by the explicit approval recorded above.
 This does not authorize rollout. Unchanged: passkey capability requires iOS 18.4 and recovery/passkey work
-runs behind default-off gates in parallel with the MVP.
+runs behind default-off gates in parallel with the MVP. The gates have since changed to default-on.
 
 On the same date the owner decided two more. Authenticators use standard WebAuthn with
 PRF and no allow-list, as [described above](#passkey-unlock). The trust anchor
@@ -401,7 +426,7 @@ complete signed history from that genesis, recomputing every checkpoint's state 
 the way. Restore does not start from a checkpoint as a new device's join does: the package
 holds genesis and a pinned head and length, not the authorization state there. The replay reads archived
 and hot records by position in resumable pages with no total cap, and needs no online
-administrator ([proposal §8](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)).
+administrator ([proposal §8](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)).
 The history must contain the package's pinned `head` at its pinned `length` and must show
 R active; a shorter or forked history stops. Before reporting current content ready, the client must also decrypt R's
 current-epoch envelope and check the recovered key against its ledger commitment;
@@ -441,12 +466,13 @@ personal device. Without the file there is no V, so nothing inside the old vault
 [Routine replacement](#new-device-recovery-and-retention) cannot help, because it needs V
 and produces no new file. The user replaces the whole vault instead.
 
-**Flow.** Desktop security settings offer "Replace recovery file" once the account has a
-vault. The device then:
+**Flow.** Encryption settings on desktop, on Web and in the Capacitor mobile app offer
+whole-vault replacement once the account has a vault. The device then:
 
 1. shows what will happen, and lists any workspace it cannot act on;
-2. creates a new vault and saves the new file, proving the saved file reopens it before
-   anything else happens;
+2. creates a new vault that opens with a new recovery file, a passkey or a recovery
+   password; with a file, it saves the file and proves the saved file reopens the vault
+   before anything else happens;
 3. for each workspace where this device is an active member, admits a new R and passes the
    real envelope test, as in ordinary setup;
 4. when every one has passed, revokes each old R through the ledger;
@@ -455,20 +481,25 @@ vault. The device then:
 The new vault needs no V from the old one. The device finds each old R in the verified
 ledger: an active recovery device of this membership that is not the new package's R.
 Admission and revocation use existing ledger records, so replacement changes neither
-the ledger format nor the package format. The flow is default-off behind the same gates.
+the ledger format nor the package format. The flow follows the same switches.
 
 **Failure.** Until step 4 starts, the old vault and file work exactly as before, and a
 failure leaves the unfinished vault in the `replacing` state. Steps run from durable local
-intents without re-signing, and resuming needs the new file. From step 4, each workspace
-already has a tested new R, and a crash before step 5 is finished by resuming. If the new
-file is lost mid-way, the user abandons the attempt on the device that started it. Only that
-device's intents tell a new R from an old one, so it revokes the new Rs it admitted, then
-marks the unfinished vault `retired`. The user can then start again.
+intents without re-signing, and resuming needs the new file, passkey or password. From
+step 4, each workspace already has a tested new R, and a crash before step 5 is finished by
+resuming. If the new unlock method is lost mid-way, the user abandons the attempt on the
+device that started it. Only that device's intents tell a new R from an old one, so it
+revokes the new Rs it admitted, then marks the unfinished vault `retired`. The user can then
+start again.
+
+This Spec promises that revocation only for an abandon on the starting device, and only for
+workspaces whose local intents that device can read.
 
 **Workspaces this device cannot act on.** A device can only act on workspaces it belongs
 to. Others are named in step 1, and the user may pair the device first or continue. If they
 continue, the old R of those workspaces stays active, so the old file can still restore and
 admit devices there until a member device revokes it. The warning names those workspaces.
+A workspace this device loses access to during the run is treated the same way.
 
 **Current vault.** The service keeps one state per account vault: `current`, `replacing`
 or `retired`. A vault written before this revision counts as `current`.
@@ -496,16 +527,23 @@ new vault has an index.
   from opening. It cannot delete retired ciphertext through this flow.
 - _So a hijacked login_ can make the product show the wrong vault, or block ordinary
   creation, but cannot remove real recovery. The real file still opens the real vault and
-  its R still works. Beginning and finishing a replacement notify the account's active
-  devices and email. This informs the user, and a hostile service can suppress it.
+  its R still works. Beginning and finishing a replacement each create their own
+  account security notice, delivered like the one for a
+  [restore](#new-device-recovery-and-retention) and with the same delivery limits.
+  This informs the user, and a hostile service can suppress it.
 
 **What the old file can still do.** The warning must say this plainly before step 2 and
 again before step 4: for the workspaces replaced, the old file can no longer admit new
 devices and receives no new keys, but anyone holding the old file and the account can still
 open the keys it already has.
 That covers history up to the revocation. Revocation marks the workspace for key rotation,
-and content stays readable to that holder until the rotation is published. Replacement
+and content sealed with a key that holder has stays readable to them. Publishing the rotation
+protects only content sealed with the new key: a device still missing it may keep sealing
+with the earlier key for at most 15 minutes after it first verifies the new epoch
+([whitepaper §4.2](whitepaper.md)). Replacement
 does not erase copies, as [deleting ciphertext](#new-device-recovery-and-retention) never did.
+Known gap, checked 2026-12-22: the one-step flow warns only before step 2. The warning
+appears again only when the user continues an interrupted replacement.
 
 **Leaks.** For a suspected leak, the existing rule applies: revocation takes priority. The
 user may revoke an old R before its new R passes, accepting a gap in recovery for that
@@ -529,14 +567,19 @@ Password otherwise; an offline recovery file can be created immediately or saved
 **KDF and slot format.** Password normalization uses Unicode NFC, requiring at least 12 code
 points and at most 1024 UTF-8 bytes. Key derivation uses RFC 9106 Argon2id (`m = 65536` KiB,
 `t = 3`, `p = 1`; verifier bounds `m in [19456, 262144]`, `t in [2, 10]`, `p in [1, 4]`)
-with a fresh 32-byte random salt, followed by HKDF-SHA256 (`vaultId` salt, `password-wrap`
-purpose) and XChaCha20-Poly1305 under the immutable `password-wrap` entry and a CAS-referenced
-index `password` descriptor (`entryId`, `salt`, `kdf`).
+with a fresh 32-byte random salt. HKDF-SHA256 with the same random salt and the canonical CBOR
+info `["vault-v1", "password-kdf", 1, vaultId, entryId, m, t, p]` turns the Argon2id output into
+a 32-byte key. That key wraps V like every other entry: HKDF-SHA256 (`vaultId` salt,
+`password-wrap` purpose), then XChaCha20-Poly1305. The immutable `password-wrap` entry stores
+the salt, `m`, `t` and `p` in the clear beside the ciphertext; the CAS-referenced index
+`password` descriptor holds only `entryId` and `generation`. Each new password uses the next
+generation, and one vault accepts at most eight.
 
 **Post-passkey hardening.** Because cloud password wraps remain bounded by password entropy if
 account ciphertext is obtained, once a passkey is active alongside a password wrap the UI
-encourages removing the password wrap via index CAS plus `deleteUnreferenced`. Suspected
-password compromise still requires whole-vault replacement.
+encourages removing the password wrap via index CAS plus `deleteUnreferenced`. It says that
+removal helps if the user's other devices use passkeys or a recovery file; it does not check
+that. Suspected password compromise still requires whole-vault replacement.
 
 ## Boundaries and validation
 
@@ -566,19 +609,25 @@ Intended behavior is the text above. Inspected on 2026-11-05 and not executed:
   `results.first` (`verifiedPasskeyPrf`) in [`crypto.ts`](../../packages/e2ee-core/src/internal/recovery/crypto.ts).
 - [`vault.ts`](../../packages/e2ee-core/src/internal/recovery/vault.ts) already keys
   one `prf-wrap` entry per credential, but needs vaultId and locator from its caller,
-  and leaves those entries outside index references.
-- No package outside core and the Lab consumes the vault. [#2125](https://github.com/LodyAI/Lody/pull/2125)
-  is an unmerged draft with conflicts.
+  and leaves those entries outside index references. Since corrected: the index lists each
+  passkey, CAS references those entries, and hosts take vaultId from the returned user handle.
+
+Inspected on 2026-12-22 and not executed: the native mobile clients also contain a separate
+runtime that is used only when the user opts in. It shares the vault formats. The ceremony,
+custody, setup, removal and replacement guarantees above do not cover it yet, and a passkey
+registered there does not open the vault in the other clients.
+
+The native iOS and Android clients and the Rust client also write password-encrypted recovery
+files (`lody-e2ee-recovery-file/v2`). These are a different format, not `vault-v1` files: they
+do not open this vault, desktop, Web and the Capacitor app reject them, and this Spec does not
+cover them.
 
 Executed: [`recovery-vault-vector.json`](../../packages/e2ee-core/test/recovery-vault-vector.json),
 written by an independent generator, fixes the recovery file, the file-wrap, prf-wrap,
-workspace-entry and index ciphertexts, the `formatVersion: 1` package and the passkey
+workspace-entry and index ciphertexts, the `formatVersion: 2` package and the passkey
 index, with inputs that must be rejected. `recovery-package.test.ts` opens it through
 the recovery file and through a passkey PRF. Its nonces are fixed only for
-reproducibility. This code and vector predate the post-quantum signature revision: they
-fix `formatVersion: 1` with an Ed25519 signing key, and nothing implements version 2,
-possession evidence or R's checkpoint appends yet. Version 2 vectors come from the
-independent generator in the proposal's [implementation plan](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#implementation-plan).
+reproducibility.
 
 Inspected and executed on 2026-11-23 against synthetic services only: `openRecoveryVault`
 takes the caller's locator and rejects a different file locator as `locator-mismatch`

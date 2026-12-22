@@ -51,7 +51,7 @@ Lody 会从该机器的四个本地来源自动探测候选主机：
 点击 **添加实例**（或已有条目的 **配置**）设置详细参数：
 
 - **服务地址（Base URL）**：如 `https://gitlab.com`、`https://git.corp.internal:8443` 或 `https://corp.example.com/gitlab`
-- **SSH 主机 / 别名**：映射到同一 GitLab 实例的额外 SSH 主机名或 `~/.ssh/config` 别名
+- **SSH 主机别名**：映射到同一 GitLab 实例的额外 SSH 主机名或 `~/.ssh/config` 别名
 - **认证方式**：`auto`（默认）、`pat`、`env` 或 `cli`
 - **自定义环境变量**：使用 `env` 或 `auto` 时优先读取的环境变量名
 - **TLS 选项**：企业私有 CA PEM 证书路径，或仅对该实例生效的跳过 TLS 校验开关
@@ -136,11 +136,11 @@ Token 仅保存在配置该主机的机器本地 `~/.lody/git-host-credentials.j
 
 ### Git remote 使用了 `~/.ssh/config` 里的 SSH 别名，能自动匹配吗？
 
-可以。自动探测会读取 `~/.ssh/config` 的 `Host` / `HostName` 映射，你也可以在 **SSH 主机** 字段（或 CLI 的 `--ssh-host`）补充任意别名，让 `git@corp-gitlab:platform/team/app.git` 准确映射到对应 GitLab 地址。
+可以。自动探测会读取 `~/.ssh/config` 的 `Host` / `HostName` 映射，你也可以在 **SSH 主机别名** 字段（或 CLI 的 `--ssh-host`）补充任意别名，让 `git@corp-gitlab:platform/team/app.git` 准确映射到对应 GitLab 地址。
 
 ### 内网自部署 GitLab 使用私有企业 CA 证书怎么办？
 
-在实例配置的 **CA 证书文件路径** 填入企业 PEM 证书路径（或在 `lody git-host add` 传入 `--ca-file /path/to/ca.pem`）。该证书包仅对该 GitLab 实例生效，无需全局关闭 TLS 校验。
+在实例配置的 **自定义 CA 证书路径（PEM）** 填入企业 PEM 证书路径（或在 `lody git-host add` 传入 `--ca-file /path/to/ca.pem`）。该证书包仅对该 GitLab 实例生效，无需全局关闭 TLS 校验。
 
 ## 下一步
 

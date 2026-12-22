@@ -84,9 +84,9 @@ overrides live in `pr-poller-config.ts`. Module invariants: `src/lib/pr-poller/A
 
 ## Builtin agents and adapter provenance
 
-Builtin Claude, Codex, and Grok use bundled adapters plus managed native runtimes; builtin Kimi
-launches its managed Node package directly. `src/agent/setting.ts` resolves those four through
-`src/agent/managed-agent-runtime.ts`.
+Builtin Claude, Codex, Grok, and Devin use bundled adapters plus managed native runtimes; builtin
+Kimi, Pi, and Antigravity launch their managed runtime directly. `src/agent/setting.ts` resolves
+those seven through `src/agent/managed-agent-runtime.ts`.
 
 Builtin DeepSeek Harness is deliberately not a managed runtime: `src/agent/deepseek-harness-runtime.ts`
 consumes the pinned profile from the `packages/acp-extension-dsh` submodule, launches it through
@@ -105,23 +105,23 @@ bugs or behaviors should be fixed in their package sources first:
 - `codex` → `packages/acp-extension-codex`, https://github.com/LodyAI/acp-extension-codex
 - shared contracts → `packages/acp-extension-core`, https://github.com/LodyAI/acp-extension-core
 - `deepseek` → `packages/acp-extension-dsh`, https://github.com/LodyAI/acp-extension-dsh
+- `devin` → `packages/acp-extension-devin`, `grok` → `packages/acp-extension-grok`,
+  `minimax` → `packages/acp-extension-minimax-code`
 
 When debugging Codex-side ACP behavior (tool_call update shapes, collaboration events, goal
 metadata, image generation, history recovery), check the workspace adapter source first. Managed
 runtime artifact pins and checksums live in `src/agent/managed-agent-runtime.ts`; artifact
-production and publication are external distribution responsibilities. Observed per-agent
-edit-evidence behavior and the ACP protocol reference are documented in context/acp-protocol.md
-and context/acp-agent-edit-evidence.md.
+production and publication are external distribution responsibilities.
 
 Clean checkouts have no adapter `dist/` outputs, and existing checkouts may have stale outputs
 after a submodule update, which is why `prepare:acp-adapters` runs before both
 `scripts/dev-build.mjs` in the CLI `dev` script and Vite in the CLI `build` chain. The
-`src/claude-acp-entry.ts` and `src/codex-acp-entry.ts` entries import the adapters' package roots,
+`src/*-acp-entry.ts` entries import the adapters' package roots,
 whose runtime exports point at adapter `dist/`.
 
 `packages/acp-extension-core` is the exception: it builds its own `dist/` through its `prepare`
 script on every install, because `packages/shared` (and every other workspace consumer) imports
-its runtime export directly. `prepare:acp-adapters` therefore only compiles the four adapters.
+its runtime export directly. `prepare:acp-adapters` therefore only compiles the six adapters.
 
 ## Machine catalog freshness during session creation
 

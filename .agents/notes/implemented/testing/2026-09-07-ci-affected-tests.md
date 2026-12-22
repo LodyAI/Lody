@@ -484,7 +484,7 @@ packages/code-review-helper/prompts/**
 
 | Path | Kind | Seeds |
 | --- | --- | --- |
-| `site-docs/content/**`, `site-docs/public/**`, `site-docs/context/**` | **test-only** (no fan-out) | `@lody/site-docs`. Required because `lib/docs-faq.test.ts` reads `content/docs/en/(features)/session-handoff.mdx` and the zh counterpart. MDX must hit this row **before** `**/*.{md,mdx}`. |
+| `site-docs/content/**`, `site-docs/public/**`, `site-docs/context/**` | **test-only** (no fan-out) | `@lody/site-docs`. Required because `lib/docs-faq.test.ts` reads `content/docs/en/(guides)/session-handoff.mdx` and the zh counterpart. MDX must hit this row **before** `**/*.{md,mdx}`. |
 | `locales/**` | source (fan-out) | `@lody/components`, `@lody/electron` |
 | `e2e/**` | seed only | `@lody/e2e` (no `test`/`typecheck` scripts → may yield empty those sets; `runCheckQuick=true`) |
 
@@ -894,7 +894,7 @@ Implement these cases (names are the test titles):
 12. **empty** — `files=[]` without `gitError` → `skip-tests`, `reason=empty_diff`.
 13. **shallow-clone / git failure** — `gitError='git_diff_failed'` even with docs files → `full`.
 14. **site-docs public asset** — `site-docs/public/favicon.ico` alone → `affected`, `testPackages=['@lody/site-docs']`, `fanoutPackages=[]`.
-14a. **site-docs MDX only** — **only** `site-docs/content/docs/en/(features)/session-handoff.mdx` (no favicon, no other files) → `affected`, `testPackages=['@lody/site-docs']`, `fanoutPackages=[]`, `runCheckQuick=true`, `runTypecheck=true`. This fixture fails if `**/*.{md,mdx}` runs before the extra map.
+14a. **site-docs MDX only** — **only** `site-docs/content/docs/en/(guides)/session-handoff.mdx` (no favicon, no other files) → `affected`, `testPackages=['@lody/site-docs']`, `fanoutPackages=[]`, `runCheckQuick=true`, `runTypecheck=true`. This fixture fails if `**/*.{md,mdx}` runs before the extra map.
 15. **site-docs code** — `site-docs/lib/metadata.ts` → `affected`, `testPackages=['@lody/site-docs']`.
 16. **locales** — `locales/en.json` → seeds components + electron, fan-out includes helper/cli/site-docs.
 17. **e2e only** — `e2e/src/steps/lifecycle.steps.ts` → `affected`, `runTests=false`, `runTypecheck=false`, `runCheckQuick=true`.

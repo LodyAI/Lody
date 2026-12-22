@@ -89,11 +89,8 @@ CLI：
 
 ## 验证与限制
 
-- `event-loop-stall-profiler.test.ts` 真实阻塞主线程，直到 worker 写出 profile，再断言
-  结果点出了阻塞代码和当前轮转文件。第二个用例在 `spawnSync` 中阻塞，子进程只在看门狗写出
-  原生卡顿日志后退出，再断言 `after-stall` 标签。两个用例都以显式信号结束，截止时间只用来
-  限定失败。（`Atomics.wait` 不算原生阻塞：V8 会在其中处理中断。）延迟监控和桌面日志测试使用
-  注入的时钟。
+- 目前没有随仓库提交的测试覆盖卡顿 profiler 或延迟监控。`Atomics.wait` 不算原生阻塞：V8
+  会在其中处理中断。桌面日志测试使用注入的时钟。
 - 从 Vite 构建产物中提取的 profiler 分别在 Node 24 和 Electron 39.5.1
   （`ELECTRON_RUN_AS_NODE=1`，Node 22.22.0，与用户运行时一致）下运行。两者都在约 30 ms 内
   附着，并定位到阻塞帧。尚未在已签名打包的 macOS 应用中验证。

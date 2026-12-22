@@ -572,6 +572,55 @@ describe('docMetaSubscriptionAtom', () => {
     }
   });
 
+  it('keeps archived and restored conversations in the right lists after a mixed-format sync', async () => {
+    const repo = (await LoroRepo.create({})) as RepoWithSyncRunner;
+    const remote = await LoroRepo.create({});
+    const store = createStore();
+    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      store.set(runtimeAtom, createRuntime(repo));
+      await waitForDocMetaCache(store, repo);
+      vi.useFakeTimers();
+
+      // Span several projection batches so a delayed metadata patch can follow
+      // the full read triggered by the session's existence event.
+      const flock = remote.getMeta();
+      const sync = async () => {
+        repo.getMeta().importJson(flock.exportJson());
+        await Promise.resolve();
+        await repo.syncRunner.metaHydrationQueue;
+        await vi.runAllTimersAsync();
+      };
+      const restored = 'mixed-0' as SessionId;
+      for (let i = 0; i < 101; i++) {
+        const id = `mixed-${i}` as SessionId;
+        const room = getSessionRoomId(id);
+        flock.put(['e', room], true);
+        flock.put(['m', room], { id, isArchived: id === restored, status: { type: 'idle' } });
+        flock.put(['m', room, 'isArchived'], id !== restored);
+      }
+      await sync();
+
+      const activeIds = () => store.get(sessionListAtom).map((session) => session.id);
+      expect(activeIds()).toEqual([restored]);
+      expect(store.get(archivedSessionListAtom)).toHaveLength(100);
+
+      // A later restore must still move the session back to the active list.
+      const archived = 'mixed-1' as SessionId;
+      flock.put(['m', getSessionRoomId(archived), 'isArchived'], false);
+      await sync();
+      expect(activeIds().sort()).toEqual([restored, archived]);
+
+      await repo.upsertDocMeta(getSessionRoomId(archived), { isArchived: true });
+      await vi.runAllTimersAsync();
+      expect(activeIds()).toEqual([restored]);
+    } finally {
+      vi.useRealTimers();
+      unmount();
+      await Promise.all([repo.destroy(), remote.destroy()]);
+    }
+  });
+
   it('immediately projects same-repo archive and restore writes into session lists', async () => {
     const repo = await LoroRepo.create({});
     const sessionId = 'local-archive-session' as SessionId;

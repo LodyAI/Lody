@@ -1,6 +1,6 @@
 ---
 title: 本地项目
-description: 将本机或远程服务器上的任意目录添加为 Lody 本地项目，享受离线可用、自动 Git 工作树、同步 Codex / Claude Code 历史与团队共享。
+description: 将本机或远程服务器上的任意目录添加为 Lody 本地项目，享受离线可用、可选的 Git 工作树、同步 Codex / Claude Code 历史与团队共享。
 ---
 
 # 本地项目
@@ -53,7 +53,7 @@ lody app .
 
 ## 本地 Git 项目的工作树
 
-本地 Git 项目同样享有与 GitHub / GitLab 仓库一致的隔离[工作树流程](/zh/docs/worktrees)：每个会话按需自动创建独立 Worktree，归档时自动回收，且绝不改动你原本的工作目录和分支。
+本地 Git 项目支持与 GitHub / GitLab 仓库一致的隔离[工作树流程](/zh/docs/worktrees)，但会话默认直接在你的原目录中工作。在输入框勾选 **Worktree** 后，会话才会使用独立的工作树；它会在归档时自动回收，不改动你原本的工作目录和分支。同一项目要同时跑多个会话时，请务必开启。
 
 创建工作树前，Lody 会先向远端拉取所选分支，并按以下规则确定起始提交：
 

@@ -251,7 +251,7 @@ states, and the "no output" status).
   A directory placeholder keeps the local body until formal history is hydrated;
   the formal row then wins once under the same key. These rows stay outside
   authoritative history and outline/export facts. Sending feedback does not imply
-  owner delivery or execution. [Decision](../../../../../.agents/notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md#local-row-anchoring-and-hydrated-handoff).
+  owner delivery or execution. [Decision](../../../../../.agents/notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md#local-row-anchoring-and-hydrated-handoff).
 - **Touch input before scroll delivery.** The adapter releases following on a single
   upward conversation pan, including its final touch position when no move was
   delivered. The controller adopts post-touch momentum as reader movement even if
@@ -273,7 +273,7 @@ states, and the "no output" status).
   follow at the exact edge; near-edge recovery needs that native signal.
   [Decision and verification](../../../../../.agents/notes/implemented/bug-fix/2026-10-11-mobile-conversation-bottom-ownership.md).
 - **`buildChatStreamItems()` filtering.** An empty assistant entry renders `null`,
-  which Virtua cannot measure, and a duplicate history id produces a duplicate key
+  which the scroll engine cannot measure, and a duplicate history id produces a duplicate key
   that desyncs the list.
 - **`message.finished`.** It is also set during teardown, so it cannot prove that a
   turn completed.
@@ -292,7 +292,7 @@ states, and the "no output" status).
 - **No replay on a live row remount.** A session switch or virtualized row
   remount can mount a stream with existing text. The patched engine seeds that
   text as revealed and continues to animate later additions.
-- **The gutter rule.** Virtua rows are absolutely positioned and ignore scroller
+- **The gutter rule.** Conversation rows are absolutely positioned and ignore scroller
   padding, so the rail has to come from `ConversationColumn`.
 - **The Mermaid viewer replacement, and click-to-activate in a message.**
   The earlier bundled overlay could not be left on touch, and the pan/zoom canvas

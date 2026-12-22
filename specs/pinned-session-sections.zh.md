@@ -78,7 +78,7 @@ pin 对话的顺序，并把它们放进自己命名的分组（pin section）�
 - 定时任务运行结果自动进入某个分组。需要固定位置的事务性任务使用复用同一对话的投递方式
   （`own_session` / `existing_session`），pin 一次即可。
 - 个人私有的 pin 布局（不同成员看到不同分组）。
-- 原生 iOS / Android 客户端上的加密工作区：它们目前完全打不开加密工作区。手机 WebView 支持。
+- 原生 iOS / Android 客户端上的加密工作区。手机 WebView 支持。
 
 ## 权限
 

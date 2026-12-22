@@ -21,7 +21,7 @@ description: 既存の Codex や Claude Code のサブスクリプションと C
 | 現在の CLI での操作 | Lody での仕組み |
 | --- | --- |
 | ターミナルタブを開いて `claude` / `codex` を実行する | [セッション](/ja/docs/session)を開始する（またはターミナルから `lody app .` を実行） |
-| 同じリポジトリで 2〜3 個のターミナルを開き、ファイル競合を気にする | Git セッションごとに独立した [Worktree](/ja/docs/worktrees) とブランチが自動で割り当てられる |
+| 同じリポジトリで 2〜3 個のターミナルを開き、ファイル競合を気にする | GitHub と GitLab のセッションには独立した [Worktree](/ja/docs/worktrees) とブランチが自動で割り当てられる。ローカルプロジェクトでは **Worktree** を選択する |
 | ターミナル出力を遡って変更点を探す | ラウンドごとに整理された[差分と行コメント](/ja/docs/diff-viewer)を確認する |
 | ターミナルログやスクリーンショットをチームメンバーに貼り付ける | [ライブセッションを引き継ぎ](/ja/docs/session-handoff)、相手が同じスレッドと Worktree で続行する |
 | `/model` を入力したり、プロジェクトごとのフラグを覚えたりする | [`/` スラッシュコマンドハブ](/ja/docs/slash-commands)を開くか、プリセットを [Agent Roles](/ja/docs/agent-roles) に保存する |

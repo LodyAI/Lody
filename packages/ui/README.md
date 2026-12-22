@@ -120,7 +120,7 @@ label weights on the rendered label.
 ```
 
 `Checkbox`, `Radio` and `Switch` are the same well as a box: off is the well
-rung, on is ink. Each renders a real `<button>` with Base UI's hidden input
+rung, on is the accent. Each renders a real `<button>` with Base UI's hidden input
 beside it, so a `<label>` points at it and the family's `:disabled` and
 `:focus-visible` rules reach it without a second mechanism.
 
@@ -501,7 +501,7 @@ useEffect(() => installFocusModality(), []);
 Tab and the arrow keys outside a text field make the modality `keyboard`; a
 pointer press makes it `pointer`, which zeroes `focus.ringWidth` — the width every
 family's ring reads — and publishes `data-focus-modality` on `<html>` for styles
-this package does not own. Text fields keep their own 2px ring.
+this package does not own. Text fields keep their own 1px ring.
 
 `Tabs`, `Accordion` and `Collapsible` are one family too, and what they share is
 the question rather than the shape: a trigger, and the thing it shows. A tab
@@ -579,7 +579,7 @@ message under it. Off it is a ghost `Button`, because that is what it is; on it
 sinks into the well.
 
 That is the family's one real decision, and it is the elevation rules read
-carefully rather than literally. The rules give a stored state ink — but ink is
+carefully rather than literally. The rules give a stored state the accent — but the accent is
 what a control that _already sits in a well_ becomes when it is on: a switch's
 off state occupies the well, so on has to leave it. A toggle rests on nothing at
 all, so the well is still free, and sinking into it is the plainest thing this
@@ -1072,8 +1072,7 @@ which widens the thumb. Rationale: [UI scroll area note](../../.agents/notes/imp
 Open the gallery with `pnpm storybook` and pick _Design System / UI Gallery_.
 It renders each sample once per palette and reads its values back off the
 rendered nodes, so a token that changes shows its new value there without the
-board being edited. A new token or primitive state lands with its board entry;
-`test/gallery.test.tsx` fails when a token has no entry.
+board being edited. A new token or primitive state lands with its board entry.
 
 Run `pnpm --filter @lody/ui typecheck` and `pnpm --filter @lody/ui test` after
 changing a primitive or token.

@@ -5,7 +5,7 @@ Translation: current
 
 [English](workspace-streams-content.md)
 
-普通工作区继续使用现有 transport 工厂，后续需要保护内容的调用方可以注入处理实现。
+普通工作区继续使用现有 transport 工厂，需要保护内容的调用方可以注入处理实现。
 此接口不开放 E2EE，不判断持久化的工作区模式，也不证明设备具有权限。
 
 ## 契约
@@ -25,7 +25,7 @@ Translation: current
 ## 未定事项与边界
 
 单文档验证失败要停该文档还是整个工作区，仍待决定。持久化模式发现、旧版隔离、真实缺钥
-状态、密码学实现与服务端快照准入属于后续工作。当前 SDK 清洗保护器错误，Repo 错误消息
+状态、密码学实现与服务端快照准入不在此接口范围内。当前 SDK 清洗保护器错误，Repo 错误消息
 保留 `payload_protection_error`，但错误码归入 `internal`。
 
 ## 证据

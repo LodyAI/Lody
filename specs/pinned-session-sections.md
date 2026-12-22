@@ -112,8 +112,7 @@ their recent-activity order among themselves. There is no migration.
   tasks that need a fixed place use a destination that reuses one conversation
   (`own_session` or `existing_session`) and are pinned once.
 - Private, per-member pin layouts.
-- Encrypted workspaces on the native iOS and Android clients, which do not open
-  encrypted workspaces at all yet. The phone WebView supports them.
+- Encrypted workspaces on the native iOS and Android clients. The phone WebView supports them.
 
 ## Permissions
 

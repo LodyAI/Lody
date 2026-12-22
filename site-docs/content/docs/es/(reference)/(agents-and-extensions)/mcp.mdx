@@ -49,7 +49,7 @@ Los servidores MCP personalizados en Lody solo admiten **`stdio`** y **Streamabl
 Lody separa la configuración compartida de las credenciales privadas para que los equipos compartan definiciones de servidores MCP con seguridad:
 
 - **Compartido en el espacio de trabajo:** nombre del servidor, descripción, transporte (`stdio` o `http`), URL del endpoint o comando/argumentos de inicio y encabezados no secretos o marcadores `${VAR}`.
-- **Privado en cada máquina:** los tokens OAuth y tokens personales de acceso se guardan exclusivamente en el almacén local de credenciales del sistema operativo de esa máquina (nunca se sincronizan al espacio de trabajo ni a otros dispositivos).
+- **Privado en cada máquina:** los tokens OAuth y tokens personales de acceso se guardan sin cifrar en archivos locales de esa máquina que solo tu cuenta de usuario puede leer (nunca se sincronizan al espacio de trabajo ni a otros dispositivos).
 - **Referencias compartidas seguras:** referencia variables de entorno del host con `${VAR}` (por ejemplo `${GITHUB_PERSONAL_ACCESS_TOKEN}` en un token bearer HTTP) o `envPassthrough` en comandos `stdio` para que cada compañero use las credenciales de su propia máquina.
 - **Estado por máquina:** cada fila en **Configuración → MCP** muestra un resumen sin credenciales del estado de la máquina seleccionada (número de herramientas detectadas o aviso de inicio de sesión / token requerido) e indica cuáles de tus máquinas están listas.
 

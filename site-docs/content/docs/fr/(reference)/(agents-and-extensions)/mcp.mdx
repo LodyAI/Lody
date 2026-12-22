@@ -49,7 +49,7 @@ Les serveurs MCP personnalisés dans Lody prennent en charge uniquement **`stdio
 Lody sépare la configuration partagée des identifiants privés afin que les équipes partagent leurs définitions MCP en toute sécurité :
 
 - **Partagé dans l'espace de travail :** nom du serveur, description, transport (`stdio` ou `http`), URL du point de terminaison ou commande/arguments de lancement, et en-têtes non secrets ou espaces réservés `${VAR}`.
-- **Privé sur chaque machine :** les jetons OAuth et jetons d'accès personnels sont stockés exclusivement dans le trousseau local du système de cette machine (jamais synchronisés vers l'espace de travail ni d'autres appareils).
+- **Privé sur chaque machine :** les jetons OAuth et jetons d'accès personnels sont stockés sans chiffrement dans des fichiers locaux de cette machine, lisibles uniquement par votre compte utilisateur (jamais synchronisés vers l'espace de travail ni d'autres appareils).
 - **Références partagées sûres :** référencez des variables d'environnement de l'hôte avec `${VAR}` (par exemple `${GITHUB_PERSONAL_ACCESS_TOKEN}` dans un jeton Bearer HTTP) ou `envPassthrough` pour les commandes `stdio` afin que chaque coéquipier utilise les identifiants de sa propre machine.
 - **Statut par machine :** chaque ligne dans **Paramètres → MCP** indique le résumé de disponibilité sans secret de la machine sélectionnée (nombre d'outils découverts, ou connexion/jeton requis) et montre lesquelles de vos machines sont prêtes.
 

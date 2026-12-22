@@ -156,7 +156,7 @@ The [storage follow-up](2026-10-16-roost-storage-write-amplification.md) separat
 removes repeated full-content batch receipts on the hot streaming path.
 
 This complements the
-[native runtime decision](../../proposed/architecture/2026-10-09-roost-native-runtime.md)
+[native runtime decision](../architecture/2026-10-09-roost-native-runtime.md)
 and the [single writer](../architecture/2026-09-07-single-history-writer.md);
 it does not change accepted-input identity, provider dispatch, or native storage
 format. Current implementation responsibilities are documented in the

@@ -63,7 +63,7 @@ app components to a standalone replica.
   the `@source` scan of `packages/components`, preview-only CSS (Radix portal
   palettes, focus-camera variables), and the `@lody/components`, `@lody/shared`,
   jotai, i18next, and react-i18next dependencies.
-- `scripts/app-boundary.mjs`, run by the site's `test`, fails on `@/*`,
+- `site-docs/scripts/app-boundary.mjs`, run by the site's `test`, fails on `@/*`,
   `@lody/components`, or `@lody/shared` imports, on a build input that points at
   `packages/components/src`, and on those dependencies in `package.json`.
 
@@ -101,12 +101,12 @@ app components to a standalone replica.
 
 ## Verification and limits
 
-- `scripts/app-boundary.test.mjs` detects forbidden app imports. The homepage
-  checks in `scripts/verify-static-browser.mjs` check the screenshot without
+- `site-docs/scripts/app-boundary.test.mjs` detects forbidden app imports. The homepage
+  checks in `site-docs/scripts/verify-static-browser.mjs` check the screenshot without
   JavaScript. They cannot detect visual drift from the current app.
 - The retired usage preview used hand-drawn SVG approximations of the app's
   Recharts output and omitted hover tooltips.
-- `scripts/generate-landing-agents.mjs` still reads the app's agent icon assets
+- `site-docs/scripts/generate-landing-agents.mjs` still reads the app's agent icon assets
   at generation time; the output is a committed, site-owned file.
 
 Related: #937 stop-gap.

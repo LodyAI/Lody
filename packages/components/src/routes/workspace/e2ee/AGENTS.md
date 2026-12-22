@@ -50,9 +50,10 @@ A device waiting for approval always has one way out, `E2eeLostAccessEntry`
 offers restore through the host's `RecoveryPort` first, never promising recovery
 without a configured backup. It then states that the content cannot be recovered,
 and only then offers account removal through `e2ee-workspace-removal.ts`. The Owner
-can delete the encrypted workspace, and other members can leave. The
+can delete the encrypted workspace. Other members cannot leave it themselves
+(`canLeave` is `false`); the page tells them to ask an owner or admin to remove them. The
 listed account role only chooses which one to show; the server's ownership and
-billing checks decide. Leaving or closing these steps never cancels the request or
+billing checks decide. Closing these steps never cancels the request or
 touches keys or recovery material. A removal is reported as done only when the
 server answers success or both the organization list and encrypted directory omit the
 workspace. An unanswered or unreadable result stays unknown with a retry, never failed, and a

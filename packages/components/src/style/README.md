@@ -6,19 +6,17 @@ colours and layout scales; a legacy theme alias is not proof of design-system
 conformance. [Design-system convergence](../../../../.agents/notes/implemented/architecture/2026-11-07-design-system-convergence.md)
 owns the deliberate replacement of preserved legacy overrides.
 
-| Part                                   | Responsibility                                                        |
-| -------------------------------------- | --------------------------------------------------------------------- |
-| [Theme colors](theme-colors.stylex.ts) | App semantic colors, including portals and VS Code themes.            |
-| [Theme scale](theme-scale.stylex.ts)   | Existing spacing, radius, type, motion, shadow and stacking scales.   |
-| [Migration guide](MIGRATION.md)        | Style ownership, cascade, compatibility and real visual verification. |
+| Part                                   | Responsibility                                                      |
+| -------------------------------------- | ------------------------------------------------------------------- |
+| [Theme colors](theme-colors.stylex.ts) | App semantic colors, including portals and VS Code themes.          |
+| [Theme scale](theme-scale.stylex.ts)   | Existing spacing, radius, type, motion, shadow and stacking scales. |
 
 The declaration bridge, its Tailwind-dependent profile and the Electron Tailwind
 plugin have been removed. Browser normalization and ordinary theme defaults live
 in `./{reset,theme-defaults}.css`; the product stylesheet has no utility
 compiler input. Storybook also uses local StyleX without a utility compiler.
 Components use local StyleX directly; primitive overrides compose through typed
-`xstyle` props. The [migration guide](MIGRATION.md) describes the remaining
-transition and verification rules.
+`xstyle` props.
 
 ## Palette and roles
 
@@ -106,13 +104,12 @@ material before introducing a new token.
 `text-*` sets a size **and** a line height in Tailwind v4. A surface that keeps
 only the size re-wraps its copy; keep the pair.
 
-These mappings require the [compiled variable contract](MIGRATION.md#preserve-the-computed-contract).
 Some radius and weight tokens retain literal legacy defaults; they cannot
 replace a runtime variable merely because the default screenshot matches.
 
 Spacing tokens read `--spacing`, the theme's one spacing unit, at their definition
 scope. Root theme changes keep them coupled to the spacing scale; descendant overrides
-need the [local variable contract](MIGRATION.md#preserve-the-computed-contract)
+need the [local variable contract](#variable-scope)
 because an inherited StyleX alias has already resolved its dependencies. Type sizes retain the original rem scale: the
 interface-font-size tiers (`--ui-font-size`) resized the body copy only, and a
 migrated surface must not start following them.
@@ -133,14 +130,61 @@ local palette for the reviewed message action Buttons. Its complete typed
 `inherit` maps preserve parent layout, material and focus tokens while changing
 only the existing color roles. These themes assume the fixed `currentColor`
 glyph/label subtrees audited by their callers; they are not a general Button skin.
-The [migration guide](MIGRATION.md#ownership-and-cascade) records the same-element
-inline token and portal limits.
 
-## What a migration produces
+## Authoring
 
-- A `stylex.create` block in the component, or a shared `surface.ts` beside it
-  when an area's rows share a look (`components/settings/surface.ts` is the
-  model).
-- Tokens from this directory.
-- No new abstraction between the component and its styles: a component's
-  styles live with the component.
+- A component owns a local `stylex.create` block; what an area shares lives in an
+  adjacent `surface.ts` (`components/settings/surface.ts` is the model). Do not add
+  a utility-object layer between a component and its styles, global utility aliases
+  or specificity patches.
+- Use the primitive's variant and size before overriding its material. Import the
+  owning `.stylex` module instead of repeating a CSS variable, spacing formula,
+  palette value or shadow. A matching default value is not enough: the token must
+  name the same role and keep the required override scope.
+- Themeable values use `defineVars` and `createTheme`; shared compile-time constants
+  use `defineConsts`.
+- Keep `em` where a component already follows the interface font size.
+
+## Composing props
+
+```tsx
+const props = stylex.props(styles.row, selected && styles.selected);
+return <div {...withClassName(props, className)}>…</div>;
+```
+
+`withClassName` is in `lib/stylex.ts`; merging `props.className` with `cn` also works.
+Never spread StyleX props and separately supply an unmerged `className`, in either
+order: one silently replaces the other. Combine style blocks in one `stylex.props`
+call; later arguments win. Merge inline styles too when dynamic StyleX variables and
+a caller's `style` share an element.
+
+A later declaration also replaces that property's conditional states. A `color`
+override with a null default and only `:disabled:hover` can erase an earlier `:hover`
+color, so keep the normal, hover and disabled values in one property definition. A
+media-scoped hover rule can outrank an unscoped active rule; scrollbar thumbs use
+`:hover:not(:active)` so a held pointer keeps its active color.
+
+## Variable scope
+
+A `stylex.defineVars` value that references an app CSS variable resolves it where the
+StyleX variable is defined. An inherited alias does not re-read a descendant override.
+A component that supports scoped `--spacing`, radius or ink overrides keeps that
+expression local. A host that owns a complete isolated palette or spacing boundary
+applies `scopedThemeColors` / `scopedThemeSpace` at the element carrying those CSS
+variables, as the share card does; a partial replacement may reset omitted values.
+Portalled content needs its own scope check.
+
+## Conditional states
+
+- Declare forced-colors outlines with matching longhand conditions (`outlineStyle`,
+  `outlineWidth`, `outlineColor`, `outlineOffset`). A media-scoped `outline` shorthand
+  combined with an unconditional `outlineStyle: 'none'` can leave the reset winning.
+- The dark selector is the `:where(.dark, .dark *, .dark-scope, .dark-scope
+*):not(:where(.light-scope, .light-scope *))` predicate that StyleX files repeat as a
+  `DARK` constant. Do not replace it with `prefers-color-scheme`: users select a theme
+  independently of the OS, and nested light/dark scopes and portals must keep working.
+- A light `:hover` rule must not outrank the dark resting fill on a touch device; put
+  it under `(hover: hover)`.
+- For ancestor or sibling state, use `defineMarker` and `stylex.when.*`. The default
+  marker is shared across components, so qualify an ancestor selector with an owned
+  data attribute.

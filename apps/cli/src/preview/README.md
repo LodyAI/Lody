@@ -81,13 +81,13 @@ verifier waits for the bounded DNS publication check and the native connector's
 first registration, reported through typed IPC, before its first public request. All stages
 share the existing 90-second readiness deadline and cancellation signal.
 
-Negative DNS answers retry for at most ten seconds before falling back to the
+Negative DNS answers retry for at most 1.5 seconds before falling back to the
 existing proxy HTTP verification: filtered/split local DNS may stay negative even
 when the proxy can resolve the hostname. Unavailable DNS transport falls back
 immediately. The DNS budget cancels in-flight queries without resetting the
 shared startup deadline; parent cancellation still aborts readiness. No IP
 is pinned, no external resolver is selected, and DNS never grants access or proves
-readiness. Five-second active health checks and local viewing skip this startup gate.
+readiness. Local viewing skips this startup gate.
 
 Startup also retries network/host-unreachable errors within the same deadline.
 Dual-stack connection errors are inspected across bounded aggregate branches;
