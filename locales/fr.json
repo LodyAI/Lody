@@ -8300,7 +8300,7 @@
   "settings.beta.rustDaemon": "Démon Rust pour les nouvelles machines (expérimental)",
   "settings.beta.rustDaemonHelper": "Les commandes d'installation des nouvelles machines macOS et Linux utilisent le démon Rust expérimental du canal nightly. Les commandes Windows restent inchangées.",
   "settings.rustEngine.label": "Moteur Rust de Lody (expérimental)",
-  "settings.rustEngine.helper": "Exécute l’agent local et les clés des espaces de travail chiffrés (E2EE) sur le moteur Rust expérimental, tandis que la liste des sessions, le contenu des discussions et Today utilisent encore l’implémentation actuelle. Les espaces de travail cloud en clair sont repris automatiquement, mais pas les espaces locaux uniquement. Seuls les espaces chiffrés créés dans ce mode s’ouvrent ; l’ajout d’appareils, la récupération et la gestion des membres n’y sont pas encore disponibles.",
+  "settings.rustEngine.helper": "Exécute l’agent local et les clés des espaces de travail chiffrés (E2EE) sur le moteur Rust expérimental, tandis que la liste des sessions, le contenu des discussions et Today utilisent encore l’implémentation actuelle. Les espaces de travail cloud en clair sont repris automatiquement, mais pas les espaces locaux uniquement. Les espaces chiffrés existants s’ouvrent après avoir de nouveau appairé cet ordinateur ; la récupération et la gestion des membres ne sont pas encore disponibles dans ce mode.",
   "settings.rustEngine.environment": "Défini par la variable d’environnement LODY_DESKTOP_APP_SERVER.",
   "settings.rustEngine.restartPending": "Redémarrez Lody pour appliquer ce changement.",
   "settings.rustEngine.restartNote": "Les changements s’appliquent après le redémarrage de Lody.",

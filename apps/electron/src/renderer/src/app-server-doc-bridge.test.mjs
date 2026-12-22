@@ -248,9 +248,9 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
   const recoveryRes = await router.invoke('e2ee.createRecoveryVault', { workspaceId: 'ws-1' })
   assert.equal(recoveryRes.via, 'fallback')
 
-  // With `e2eeRuntime` enabled, desktop E2EE lifecycle & content channels route over
-  // `METHOD_CLIENT_EXECUTE` (`domain: "e2ee"`), while not-yet-migrated channels
-  // (`e2ee.managementState`) stay on Main IPC fallback.
+  // With `e2eeRuntime` enabled, desktop E2EE lifecycle, pairing, & management channels route
+  // over `METHOD_CLIENT_EXECUTE` (`domain: "e2ee"`), while not-yet-migrated channels
+  // (`e2ee.recentAccountSecurityEvents`) stay on Main IPC fallback.
   cutoverState = {
     enabled: true,
     modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
@@ -264,8 +264,8 @@ void test('createAppServerIpcRouter gates D4-A Step 1-3 modules over MessagePort
     workspace_id: 'ws-1',
     payload: {}
   })
-  const enabledMgmt = await router.invoke('e2ee.managementState', 'ws-1')
-  assert.equal(enabledMgmt.via, 'fallback')
+  const enabledSecurityEvents = await router.invoke('e2ee.recentAccountSecurityEvents', {})
+  assert.equal(enabledSecurityEvents.via, 'fallback')
 
   // Disabling cutover stops probing the bridge
   const bridgeCountBeforeDisable = bridgeRpcs.length
@@ -587,7 +587,31 @@ const RUST_ADMITTED_E2EE_ACTIONS = new Set([
   'desktop_upgrade_halt',
   'desktop_ingest_ledger_records',
   'desktop_ledger_view',
-  'desktop_reset_identity'
+  'desktop_reset_identity',
+  'desktop_content_streams_token',
+  'desktop_seal',
+  'desktop_open_content',
+  'desktop_prepare_dispatch',
+  'desktop_accept_dispatch_response',
+  'desktop_prepare_feature_rpc',
+  'desktop_accept_feature_rpc_response',
+  'desktop_sign_permission_response',
+  'desktop_sign_schedule_declaration',
+  'desktop_sign_fork_claim_resolution',
+  'desktop_prepare_local_agent',
+  'desktop_admit_local_agent',
+  'desktop_reset_local_agent',
+  'desktop_request_account_pairing',
+  'desktop_account_pairing_request',
+  'desktop_cancel_account_pairing',
+  'desktop_account_pairing_code',
+  'desktop_inspect_account_pairing',
+  'desktop_approve_account_pairing',
+  'desktop_decline_account_pairing',
+  'desktop_management_state',
+  'desktop_update_keys',
+  'desktop_revoke_device',
+  'desktop_revoke_device_and_rotate'
 ])
 
 function validateRustWireRpc(method, params) {
@@ -920,10 +944,7 @@ void test('full-mode createAppServerIpcRouter only emits valid Rust lody-app-pro
       recordsHex: ['aa'],
       recordPositions: [0]
     })
-    for (const [channel, args] of [
-      ['e2ee.managementState', ['ws-active']],
-      ['e2ee.recentAccountSecurityEvents', []]
-    ]) {
+    for (const [channel, args] of [['e2ee.recentAccountSecurityEvents', []]]) {
       const res = await router.invoke(channel, ...args)
       assert.deepEqual(res, { via: 'main-fallback', channel })
     }
@@ -1957,6 +1978,337 @@ void test('E2EE-PR 2: renderer router routes content crypto, signed RPC, and loc
       ]
     )
   } finally {
+    client.close('test_done')
+  }
+})
+
+void test('e2eeRuntime routes account pairing and device management channels to lody-app-server without Main fallback', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  const seenCommands = []
+  const fallbackInvocations = []
+  const sampleHint = {
+    workspaceId: 'ws-pair-1',
+    name: 'Encrypted Vault',
+    genesisHash: 'a'.repeat(64)
+  }
+  const sampleTransportKey = 'b'.repeat(64)
+
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request') return
+    if (data.method === 'client/execute') {
+      const cmd = data.params.command
+      seenCommands.push(cmd)
+      switch (cmd.action) {
+        case 'desktop_request_account_pairing':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: {
+                kind: 'json',
+                schema_version: 1,
+                data: {
+                  lookupId: '11'.repeat(16),
+                  direction: 'requester-shows',
+                  pairingString: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG',
+                  expiresAt: 1_800_000_000_000,
+                  status: 'waiting',
+                  workspaces: [
+                    {
+                      workspaceId: 'ws-pair-1',
+                      name: 'Encrypted Vault',
+                      state: 'pending',
+                      approval: 'waiting'
+                    }
+                  ]
+                }
+              }
+            }
+          })
+          return
+        case 'desktop_account_pairing_request':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: {
+                kind: 'json',
+                schema_version: 1,
+                data: {
+                  lookupId: '11'.repeat(16),
+                  direction: 'requester-shows',
+                  pairingString: null,
+                  expiresAt: 1_800_000_000_000,
+                  status: 'joined',
+                  workspaces: [
+                    {
+                      workspaceId: 'ws-pair-1',
+                      name: 'Encrypted Vault',
+                      state: 'joined',
+                      approval: 'approved'
+                    }
+                  ]
+                }
+              }
+            }
+          })
+          return
+        case 'desktop_cancel_account_pairing':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+          })
+          return
+        case 'desktop_account_pairing_code':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: {
+                kind: 'json',
+                schema_version: 1,
+                data: {
+                  pairingString: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG',
+                  expiresAt: 1_800_000_000_000,
+                  lookupId: '22'.repeat(16)
+                }
+              }
+            }
+          })
+          return
+        case 'desktop_inspect_account_pairing':
+          if (cmd.payload?.pairingString === 'EXPIRED-CODE') {
+            port2.postMessage({
+              type: 'rpc-response',
+              id: data.id,
+              error: { code: -32000, message: 'e2ee_pairing-expired' }
+            })
+            return
+          }
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: {
+                kind: 'json',
+                schema_version: 1,
+                data: {
+                  requestId: 'req-pair-1',
+                  deviceName: 'MacBook Pro',
+                  approximateLocation: null,
+                  requestedAt: 1_799_999_400_000,
+                  expiresAt: 1_800_000_000_000,
+                  workspaces: [
+                    {
+                      workspaceId: 'ws-pair-1',
+                      name: 'Encrypted Vault',
+                      deviceId: 'c'.repeat(64)
+                    }
+                  ],
+                  unavailable: []
+                }
+              }
+            }
+          })
+          return
+        case 'desktop_approve_account_pairing':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: {
+                kind: 'json',
+                schema_version: 1,
+                data: {
+                  workspaces: [{ workspaceId: 'ws-pair-1', outcome: 'admitted' }]
+                }
+              }
+            }
+          })
+          return
+        case 'desktop_decline_account_pairing':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+          })
+          return
+        case 'desktop_management_state':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: {
+              reply: {
+                kind: 'json',
+                schema_version: 1,
+                data: {
+                  epoch: 2,
+                  rotationRequired: false,
+                  updatePending: false,
+                  updateInProgress: false,
+                  mayRotate: true,
+                  devices: [
+                    {
+                      key: sampleTransportKey,
+                      deviceId: 'd'.repeat(64),
+                      kind: 'personal',
+                      cryptoUserId: 'e'.repeat(64),
+                      machineId: null,
+                      self: true,
+                      mayRevoke: true,
+                      mayRevokeAndRotate: false,
+                      requiresRecoveryConfirmation: false,
+                      recoveryDeviceAvailable: false
+                    }
+                  ]
+                }
+              }
+            }
+          })
+          return
+        case 'desktop_update_keys':
+        case 'desktop_revoke_device':
+        case 'desktop_revoke_device_and_rotate':
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            result: { reply: { kind: 'json', schema_version: 1, data: { ok: true } } }
+          })
+          return
+        default:
+          port2.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            error: { code: -32602, message: `unsupported e2ee action '${cmd.action}'` }
+          })
+      }
+    }
+  })
+
+  const fallbackIpc = {
+    async invoke(channel, ...args) {
+      fallbackInvocations.push({ channel, args })
+      return { via: 'fallback', channel }
+    },
+    on() {
+      return () => {}
+    },
+    send() {}
+  }
+
+  const docBridge = new AppServerDocBridgeAdapter({ client })
+  const router = createAppServerIpcRouter({
+    docBridge,
+    fallbackIpc,
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    })
+  })
+
+  const prevWindow = globalThis.window
+  globalThis.window = {
+    __LODY_PLATFORM__: {
+      machineName: 'Studio-Mac',
+      os: 'darwin',
+      osVersion: '15.4.1'
+    }
+  }
+  try {
+    const reqState = await router.invoke(
+      'e2ee.requestAccountPairing',
+      { workspaceId: 'ws-pair-1' },
+      [sampleHint]
+    )
+    assert.equal(reqState.status, 'waiting')
+    assert.equal(reqState.lookupId, '11'.repeat(16))
+    const reqCmd = seenCommands.find((c) => c.action === 'desktop_request_account_pairing')
+    assert.equal(reqCmd?.payload?.deviceName, 'Studio-Mac · macOS 15.4.1')
+
+    const polled = await router.invoke('e2ee.accountPairingRequest', [sampleHint])
+    assert.equal(polled.status, 'joined')
+
+    await router.invoke('e2ee.cancelAccountPairing', { expectedLookupId: '11'.repeat(16) })
+
+    const code = await router.invoke('e2ee.accountPairingCode')
+    assert.equal(code.lookupId, '22'.repeat(16))
+
+    const preview = await router.invoke(
+      'e2ee.inspectAccountPairing',
+      'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG',
+      [sampleHint]
+    )
+    assert.equal(preview.requestId, 'req-pair-1')
+
+    await assert.rejects(
+      () => router.invoke('e2ee.inspectAccountPairing', 'EXPIRED-CODE', [sampleHint]),
+      (err) =>
+        err instanceof Error &&
+        err.message === 'e2ee_pairing-expired' &&
+        err.code === 'pairing-expired'
+    )
+
+    const approval = await router.invoke(
+      'e2ee.approveAccountPairing',
+      {
+        pairingString: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG',
+        requestId: 'req-pair-1',
+        workspaceIds: ['ws-pair-1']
+      },
+      [sampleHint]
+    )
+    assert.deepEqual(approval, {
+      workspaces: [{ workspaceId: 'ws-pair-1', outcome: 'admitted' }]
+    })
+
+    await router.invoke(
+      'e2ee.declineAccountPairing',
+      { pairingString: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG', requestId: 'req-pair-1' },
+      [sampleHint]
+    )
+
+    const mgmt = await router.invoke('e2ee.managementState', 'ws-pair-1')
+    assert.equal(mgmt.epoch, 2)
+    assert.equal(mgmt.devices[0].key, sampleTransportKey)
+
+    await router.invoke('e2ee.updateKeys', 'ws-pair-1')
+    await router.invoke('e2ee.revokeDevice', 'ws-pair-1', sampleTransportKey, {
+      confirmedRecoveryOnly: true
+    })
+    await router.invoke('e2ee.revokeDeviceAndRotate', 'ws-pair-1', sampleTransportKey)
+
+    assert.deepEqual(fallbackInvocations, [])
+    assert.deepEqual(
+      seenCommands.map((c) => c.action),
+      [
+        'desktop_request_account_pairing',
+        'desktop_account_pairing_request',
+        'desktop_cancel_account_pairing',
+        'desktop_account_pairing_code',
+        'desktop_inspect_account_pairing',
+        'desktop_inspect_account_pairing',
+        'desktop_approve_account_pairing',
+        'desktop_decline_account_pairing',
+        'desktop_management_state',
+        'desktop_update_keys',
+        'desktop_revoke_device',
+        'desktop_revoke_device_and_rotate'
+      ]
+    )
+    assert.equal(seenCommands[0].workspace_id, '__account__')
+    assert.equal(seenCommands[8].workspace_id, 'ws-pair-1')
+    assert.equal(seenCommands[10].payload.signingPublicKey, sampleTransportKey)
+    assert.equal(seenCommands[10].payload.confirmedRecoveryOnly, true)
+  } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window
+    } else {
+      globalThis.window = prevWindow
+    }
     client.close('test_done')
   }
 })

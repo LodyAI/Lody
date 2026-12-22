@@ -407,7 +407,7 @@ impl LoroE2eeRuntimeEngine {
     /// Appends any fixed-position writer prefix due before an ordinary record:
     /// - position 1: `DeclareCapabilities([1, 2])` (formats-v1 §4.5)
     /// - position 129*k (k >= 1): `Checkpoint` (formats-v1 §4.7)
-    async fn ensure_desktop_ledger_writer_prefix(
+    pub(super) async fn ensure_desktop_ledger_writer_prefix(
         &self,
         workspace_id: &WorkspaceId,
         cloud: &dyn E2eeCloudRpcPort,

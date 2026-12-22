@@ -8296,7 +8296,7 @@
   "settings.beta.rustDaemon": "新机器使用 Rust 守护进程（实验性）",
   "settings.beta.rustDaemonHelper": "新 macOS 和 Linux 机器的安装命令会使用 nightly 渠道的实验性 Rust 守护进程。Windows 命令保持不变。",
   "settings.rustEngine.label": "Lody Rust 引擎（实验性）",
-  "settings.rustEngine.helper": "在实验性的 Rust 引擎上运行本地 Agent 与加密（E2EE）工作区密钥，而会话列表、对话内容与 Today 仍使用当前实现。明文云端工作区会自动沿用；仅本地工作区不会沿用。仅可打开在此模式下创建的加密工作区；添加设备、恢复和成员管理尚不可用。",
+  "settings.rustEngine.helper": "在实验性的 Rust 引擎上运行本地 Agent 与加密（E2EE）工作区密钥，而会话列表、对话内容与 Today 仍使用当前实现。明文云端工作区会自动沿用；仅本地工作区不会沿用。已有加密工作区在重新配对此电脑后即可打开；恢复和成员管理在此模式下尚不可用。",
   "settings.rustEngine.environment": "由环境变量 LODY_DESKTOP_APP_SERVER 设置。",
   "settings.rustEngine.restartPending": "重启 Lody 后生效。",
   "settings.rustEngine.restartNote": "更改在重启 Lody 后生效。",

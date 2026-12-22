@@ -1,3 +1,4 @@
+import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
 import {
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
@@ -387,10 +388,20 @@ const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
   'prepareLocalAgent',
   'admitLocalAgent',
   'resetLocalAgent',
+  'requestAccountPairing',
+  'accountPairingRequest',
+  'cancelAccountPairing',
+  'accountPairingCode',
+  'inspectAccountPairing',
+  'approveAccountPairing',
+  'declineAccountPairing',
   'irohReady',
   'irohPath',
   'irohCall',
   'managementState',
+  'updateKeys',
+  'revokeDevice',
+  'revokeDeviceAndRotate',
   'recentAccountSecurityEvents'
 ])
 
@@ -506,6 +517,33 @@ function extractWorkspaceIdArg(arg: unknown): string | undefined {
  * Electron Main IPC fallback so unknown `ClientCommandDto` domains or missing
  * required fields are never emitted.
  */
+const DESKTOP_PLATFORM_OS_LABELS: Readonly<Record<string, string>> = {
+  darwin: 'macOS',
+  win32: 'Windows',
+  linux: 'Linux'
+}
+
+function defaultDesktopDeviceLabel(): string | undefined {
+  const platform =
+    typeof window !== 'undefined'
+      ? (
+          window as {
+            __LODY_PLATFORM__?: {
+              machineName?: string
+              os?: string
+              osVersion?: string
+            }
+          }
+        ).__LODY_PLATFORM__
+      : undefined
+  if (!platform) return undefined
+  return formatE2eeDeviceLabel({
+    name: platform.machineName,
+    os: platform.os ? (DESKTOP_PLATFORM_OS_LABELS[platform.os] ?? platform.os) : undefined,
+    osVersion: platform.osVersion
+  })
+}
+
 export function createAppServerIpcRouter(options: {
   readonly docBridge: AppServerDocBridgeAdapter
   readonly fallbackIpc: RendererIpcFallback
@@ -960,6 +998,112 @@ export function createAppServerIpcRouter(options: {
         }
         await executeE2ee('desktop_reset_local_agent', workspaceId, input)
         void options.fallbackIpc.invoke('cli.getState').catch(() => {})
+        return undefined
+      }
+
+      if (channel === 'e2ee.requestAccountPairing') {
+        const input = (args[0] ?? {}) as Record<string, unknown>
+        const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
+        const explicitName =
+          typeof input.deviceName === 'string' && input.deviceName.trim().length > 0
+            ? input.deviceName
+            : undefined
+        const deviceName = explicitName ?? defaultDesktopDeviceLabel()
+        return await executeE2ee(
+          'desktop_request_account_pairing',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            ...input,
+            ...(deviceName ? { deviceName } : {}),
+            ...hints
+          }
+        )
+      }
+      if (channel === 'e2ee.accountPairingRequest') {
+        const hints = Array.isArray(args[0]) ? { hints: args[0] } : {}
+        return await executeE2ee(
+          'desktop_account_pairing_request',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          hints
+        )
+      }
+      if (channel === 'e2ee.cancelAccountPairing') {
+        const input =
+          args[0] && typeof args[0] === 'object' && !Array.isArray(args[0]) ? args[0] : {}
+        await executeE2ee('desktop_cancel_account_pairing', E2EE_ACCOUNT_WORKSPACE_SENTINEL, input)
+        return undefined
+      }
+      if (channel === 'e2ee.accountPairingCode') {
+        return await executeE2ee(
+          'desktop_account_pairing_code',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {}
+        )
+      }
+      if (channel === 'e2ee.inspectAccountPairing') {
+        const pairingString = typeof args[0] === 'string' ? args[0] : ''
+        if (!pairingString) throw new Error('e2ee_invalid-input')
+        const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
+        return await executeE2ee(
+          'desktop_inspect_account_pairing',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            pairingString,
+            ...hints
+          }
+        )
+      }
+      if (channel === 'e2ee.approveAccountPairing') {
+        const input = (args[0] ?? {}) as Record<string, unknown>
+        const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
+        return await executeE2ee(
+          'desktop_approve_account_pairing',
+          E2EE_ACCOUNT_WORKSPACE_SENTINEL,
+          {
+            ...input,
+            ...hints
+          }
+        )
+      }
+      if (channel === 'e2ee.declineAccountPairing') {
+        const input = (args[0] ?? {}) as Record<string, unknown>
+        const hints = Array.isArray(args[1]) ? { hints: args[1] } : {}
+        await executeE2ee('desktop_decline_account_pairing', E2EE_ACCOUNT_WORKSPACE_SENTINEL, {
+          ...input,
+          ...hints
+        })
+        return undefined
+      }
+      if (channel === 'e2ee.managementState') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return await executeE2ee('desktop_management_state', workspaceId, {})
+      }
+      if (channel === 'e2ee.updateKeys') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        await executeE2ee('desktop_update_keys', workspaceId, {})
+        return undefined
+      }
+      if (channel === 'e2ee.revokeDevice') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        const signingPublicKey = typeof args[1] === 'string' ? args[1] : ''
+        const conf =
+          args[2] && typeof args[2] === 'object'
+            ? (args[2] as { confirmedRecoveryOnly?: unknown })
+            : null
+        if (!workspaceId || !signingPublicKey) throw new Error('e2ee_invalid-input')
+        await executeE2ee('desktop_revoke_device', workspaceId, {
+          signingPublicKey,
+          confirmedRecoveryOnly: conf?.confirmedRecoveryOnly === true
+        })
+        return undefined
+      }
+      if (channel === 'e2ee.revokeDeviceAndRotate') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        const signingPublicKey = typeof args[1] === 'string' ? args[1] : ''
+        if (!workspaceId || !signingPublicKey) throw new Error('e2ee_invalid-input')
+        await executeE2ee('desktop_revoke_device_and_rotate', workspaceId, { signingPublicKey })
         return undefined
       }
 

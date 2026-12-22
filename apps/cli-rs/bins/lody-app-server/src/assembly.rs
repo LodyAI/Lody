@@ -824,10 +824,26 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 })
                 .with_clock(Arc::clone(&self.config.clock));
                 let machine_id = identity_store.get_or_create_machine_id()?;
+                // Keep the embedded daemon's machine E2EE state out of `<data_dir>/e2ee/`
+                // when DesktopHost-managed so an existing old-mode TS CLI daemon directory
+                // is never flagged `local_data_incompatible` or overwritten (switching back
+                // to old mode must continue to work).
+                let e2ee_data_dir = if self.config.desktop_host_managed {
+                    let dir = self.config.data_dir.join("app-server-machine-e2ee");
+                    std::fs::create_dir_all(&dir).map_err(|e| {
+                        PortError::new(
+                            PortErrorKind::Internal,
+                            format!("create app-server machine E2EE dir {}: {e}", dir.display()),
+                        )
+                    })?;
+                    dir
+                } else {
+                    self.config.data_dir.clone()
+                };
                 Some(
                     lody::e2ee_wiring::WiredE2eeBundle::prepare_with_profile_and_token(
                         &host_env,
-                        &self.config.data_dir,
+                        &e2ee_data_dir,
                         machine_id.0,
                         cloud_profile,
                         None,
@@ -2859,3 +2875,7 @@ pub async fn build_assembled_server_state(
 #[cfg(test)]
 #[path = "assembly_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "assembly_e2ee_dir_tests.rs"]
+mod e2ee_dir_tests;
