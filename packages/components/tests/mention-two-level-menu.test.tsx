@@ -7,6 +7,7 @@ import { Mention, MentionInput, useMentionContext } from '../src/ui/mention';
 
 import type { Mention as MentionRange } from '../src/ui/mention/mention-root';
 import {
+  MentionTwoLevelMenu,
   MentionTwoLevelMenuBody,
   useMentionCategoryActivation,
 } from '../src/components/mentions/mention-two-level-menu';
@@ -617,5 +618,615 @@ describe('MentionTwoLevelMenuBody', () => {
       secondChip?.click();
     });
     expect(activatedIndex).toBe(1);
+  });
+});
+
+describe('MentionTwoLevelMenu navigation highlight and motion', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+  let originalRequestAnimationFrame: typeof requestAnimationFrame | undefined;
+  let originalCancelAnimationFrame: typeof cancelAnimationFrame | undefined;
+  let originalScrollIntoView: typeof HTMLElement.prototype.scrollIntoView | undefined;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    originalRequestAnimationFrame = globalThis.requestAnimationFrame;
+    originalCancelAnimationFrame = globalThis.cancelAnimationFrame;
+    originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = () => {};
+    globalThis.requestAnimationFrame = ((callback) => {
+      callback(0);
+      return 1;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = () => {};
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    if (root) act(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    if (originalRequestAnimationFrame) {
+      globalThis.requestAnimationFrame = originalRequestAnimationFrame;
+    }
+    if (originalCancelAnimationFrame) {
+      globalThis.cancelAnimationFrame = originalCancelAnimationFrame;
+    }
+    if (originalScrollIntoView) {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    } else {
+      Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+    }
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function makeFullCategories(): MentionCategory[] {
+    return [
+      ...makeCategories(),
+      {
+        id: 'pr',
+        namespace: 'pr',
+        label: 'Pull Requests',
+        icon: 'pr',
+        status: 'ready',
+        getCandidates: () => [
+          {
+            value: '#4862',
+            label: '4862',
+            insertText: '#4862',
+            kind: 'pr',
+            icon: 'pr',
+            title: 'Rust Engine switch',
+            trailing: '#4862',
+          },
+        ],
+      },
+      {
+        id: 'skill',
+        namespace: 'skill',
+        label: 'Skills',
+        icon: 'skill',
+        status: 'ready',
+        getCandidates: () => [
+          {
+            value: '$motion',
+            label: 'motion',
+            insertText: '$motion',
+            kind: 'skill',
+            icon: 'skill',
+            title: 'motion',
+          },
+        ],
+      },
+    ];
+  }
+
+  function MenuHarness({
+    initialValue = '@',
+    open: openProp,
+    onOpenChange,
+    categories,
+    menuSide = 'top',
+  }: {
+    initialValue?: string;
+    open?: boolean;
+    onOpenChange?: (open: boolean) => void;
+    categories: MentionCategory[];
+    menuSide?: 'top' | 'bottom';
+  }) {
+    const [value, setValue] = React.useState(initialValue);
+    const [openState, setOpenState] = React.useState(openProp ?? true);
+    const open = openProp ?? openState;
+    const handleOpenChange = React.useCallback(
+      (next: boolean) => {
+        setOpenState(next);
+        onOpenChange?.(next);
+      },
+      [onOpenChange]
+    );
+
+    return (
+      <Mention
+        trigger="@"
+        open={open}
+        onOpenChange={handleOpenChange}
+        inputValue={value}
+        onInputValueChange={setValue}
+        onFilter={(options) => options}
+        autoCloseOnEmpty={false}
+      >
+        <Probe />
+        <MentionInput value={value} onChange={() => {}} />
+        <MentionTwoLevelMenu categories={categories} menuSide={menuSide} />
+      </Mention>
+    );
+  }
+
+  function highlightedOptionText() {
+    return (
+      document
+        .querySelector<HTMLElement>('[data-slot="mention-item"][data-highlighted]')
+        ?.textContent?.trim() ?? null
+    );
+  }
+
+  function pressKey(input: ReturnType<typeof composerIn>, key: string) {
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    });
+  }
+
+  it('restores highlight on the active category when returning via Backspace, ArrowLeft, or Back button', () => {
+    // Queue rAF callbacks like a real browser so any stray onOpenChange(true)
+    // rAF runs after the layout commit rather than synchronously before it.
+    const queuedFrames: FrameRequestCallback[] = [];
+    globalThis.requestAnimationFrame = ((callback) => {
+      queuedFrames.push(callback);
+      return queuedFrames.length;
+    }) as typeof requestAnimationFrame;
+    const flushFrames = () => {
+      act(() => {
+        while (queuedFrames.length > 0) {
+          queuedFrames.shift()?.(0);
+        }
+      });
+    };
+
+    const categories = makeFullCategories();
+    act(() => {
+      root?.render(<MenuHarness categories={categories} />);
+    });
+    flushFrames();
+    const input = composerIn(container!);
+    input.focus();
+    input.setSelectionRange(1, 1);
+
+    expect(highlightedOptionText()).toBe('Files');
+
+    // Navigate down to Issues, enter it, then return with Backspace.
+    pressKey(input, 'ArrowDown');
+    expect(highlightedOptionText()).toBe('Issues');
+    pressKey(input, 'Enter');
+    flushFrames();
+    expect(latest.inputValue).toBe('@issue:');
+    expect(highlightedOptionText()).toContain('Broken menu');
+
+    pressKey(input, 'Backspace');
+    flushFrames();
+    expect(latest.inputValue).toBe('@');
+    expect(highlightedOptionText()).toBe('Issues');
+
+    // Navigate down to Pull Requests, enter it, then return with ArrowLeft.
+    pressKey(input, 'ArrowDown');
+    expect(highlightedOptionText()).toBe('Pull Requests');
+    pressKey(input, 'Enter');
+    flushFrames();
+    expect(latest.inputValue).toBe('@pr:');
+    expect(highlightedOptionText()).toContain('Rust Engine switch');
+
+    pressKey(input, 'ArrowLeft');
+    flushFrames();
+    expect(latest.inputValue).toBe('@');
+    expect(highlightedOptionText()).toBe('Pull Requests');
+
+    // Navigate down to Skills, enter it, then click the Back button.
+    pressKey(input, 'ArrowDown');
+    expect(highlightedOptionText()).toBe('Skills');
+    pressKey(input, 'Enter');
+    flushFrames();
+    expect(latest.inputValue).toBe('@skill:');
+
+    const backButton = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Skills, back to all categories"]'
+    );
+    expect(backButton).toBeTruthy();
+    act(() => {
+      backButton?.click();
+    });
+    flushFrames();
+    expect(latest.inputValue).toBe('@');
+    expect(highlightedOptionText()).toBe('Skills');
+  });
+
+  it('resets highlight to the first category after closing and reopening the menu', () => {
+    const categories = makeFullCategories();
+    act(() => {
+      root?.render(<MenuHarness categories={categories} />);
+    });
+    const input = composerIn(container!);
+    input.focus();
+    input.setSelectionRange(1, 1);
+
+    pressKey(input, 'ArrowDown');
+    pressKey(input, 'Enter');
+    expect(latest.inputValue).toBe('@issue:');
+
+    // Close directly from inside Issues via Escape, reset input to `@`, and reopen.
+    pressKey(input, 'Escape');
+    const positioner = document.querySelector<HTMLElement>('[data-slot="mention-content"]');
+    expect(positioner === null || positioner.getAttribute('data-state') === 'closed').toBe(true);
+    input.edit('', 0);
+    input.edit('@', 1);
+    expect(highlightedOptionText()).toBe('Files');
+  });
+
+  it('configures trigger-edge origin and non-blocking exit on the open/close surface', () => {
+    const categories = makeFullCategories();
+    act(() => {
+      root?.render(<MenuHarness categories={categories} open menuSide="top" />);
+    });
+    const surface = document.querySelector<HTMLElement>('[data-slot="mention-surface"]');
+    expect(surface?.style.transformOrigin).toBe('left bottom');
+
+    // Entering a category keeps the same mounted surface node with instant level switch.
+    const input = composerIn(container!);
+    input.focus();
+    input.setSelectionRange(1, 1);
+    pressKey(input, 'ArrowDown');
+    pressKey(input, 'Enter');
+    expect(latest.inputValue).toBe('@issue:');
+    expect(document.querySelector('[data-slot="mention-surface"]')).toBe(surface);
+
+    // Closing immediately marks the positioner closed and non-interactive while exit runs.
+    act(() => {
+      root?.render(<MenuHarness categories={categories} open={false} menuSide="top" />);
+    });
+    const positioner = document.querySelector<HTMLElement>('[data-slot="mention-content"]');
+    if (positioner) {
+      expect(positioner.getAttribute('data-state')).toBe('closed');
+      expect(positioner.style.pointerEvents).toBe('none');
+    }
+  });
+
+  it('unmounts immediately on close under prefers-reduced-motion', () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(prefers-reduced-motion: reduce)',
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    const categories = makeFullCategories();
+
+    act(() => {
+      root?.render(<MenuHarness categories={categories} open menuSide="top" />);
+    });
+    expect(document.querySelector('[data-slot="mention-surface"]')).toBeTruthy();
+
+    act(() => {
+      root?.render(<MenuHarness categories={categories} open={false} menuSide="top" />);
+    });
+    expect(document.querySelector('[data-slot="mention-content"]')).toBeNull();
+  });
+
+  it('restores highlight on the active category after returning from an empty or filtered-empty category', () => {
+    const queuedFrames: FrameRequestCallback[] = [];
+    globalThis.requestAnimationFrame = ((callback) => {
+      queuedFrames.push(callback);
+      return queuedFrames.length;
+    }) as typeof requestAnimationFrame;
+    const flushFrames = () => {
+      act(() => {
+        while (queuedFrames.length > 0) {
+          queuedFrames.shift()?.(0);
+        }
+      });
+    };
+
+    const categories = makeFullCategories().map((entry) =>
+      entry.id === 'pr' ? { ...entry, getCandidates: () => [] } : entry
+    );
+    act(() => {
+      root?.render(<MenuHarness categories={categories} />);
+    });
+    flushFrames();
+    const input = composerIn(container!);
+    input.focus();
+    input.setSelectionRange(1, 1);
+
+    // Enter empty Pull Requests via keyboard and return via Backspace.
+    pressKey(input, 'ArrowDown');
+    pressKey(input, 'ArrowDown');
+    expect(highlightedOptionText()).toBe('Pull Requests');
+    pressKey(input, 'Enter');
+    flushFrames();
+    expect(latest.inputValue).toBe('@pr:');
+    expect(highlightedOptionText()).toBeNull();
+
+    pressKey(input, 'Backspace');
+    flushFrames();
+    expect(latest.inputValue).toBe('@');
+    expect(highlightedOptionText()).toBe('Pull Requests');
+
+    // Re-enter empty Pull Requests, click Back with slight mouse jitter over row 0.
+    pressKey(input, 'Enter');
+    flushFrames();
+    const backButton = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Pull Requests, back to all categories"]'
+    );
+    expect(backButton).toBeTruthy();
+    act(() => {
+      backButton?.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          pointerType: 'mouse',
+          clientX: 40,
+          clientY: 20,
+        })
+      );
+      backButton?.click();
+    });
+    flushFrames();
+    const firstRow = document.querySelector<HTMLElement>('[data-slot="mention-item"]');
+    act(() => {
+      firstRow?.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          pointerType: 'mouse',
+          clientX: 41,
+          clientY: 21,
+        })
+      );
+    });
+    expect(latest.inputValue).toBe('@');
+    expect(highlightedOptionText()).toBe('Pull Requests');
+
+    // Enter Issues, filter to 0 matches, then click Back: Issues stays highlighted.
+    pressKey(input, 'ArrowUp');
+    expect(highlightedOptionText()).toBe('Issues');
+    pressKey(input, 'Enter');
+    flushFrames();
+    input.edit('@issue:zzz', 10);
+    flushFrames();
+    expect(highlightedOptionText()).toBeNull();
+    const issueBack = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Issues, back to all categories"]'
+    );
+    act(() => {
+      issueBack?.click();
+    });
+    flushFrames();
+    expect(latest.inputValue).toBe('@');
+    expect(highlightedOptionText()).toBe('Issues');
+  });
+
+  it('locks second-level views to the root category list height', () => {
+    const categories = makeFullCategories();
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      function (this: HTMLElement) {
+        return {
+          x: 0,
+          y: 0,
+          left: 0,
+          top: 0,
+          width: 200,
+          height: 196,
+          right: 200,
+          bottom: 196,
+          toJSON: () => ({}),
+        };
+      }
+    );
+
+    act(() => {
+      root?.render(<MenuHarness categories={categories} />);
+    });
+    const input = composerIn(container!);
+    input.focus();
+    input.setSelectionRange(1, 1);
+
+    const bodyNode = () =>
+      document.querySelector<HTMLElement>('[data-slot="mention-surface"] > div');
+    // Root list itself stays unconstrained so it measures naturally.
+    expect(bodyNode()?.style.height).toBe('');
+
+    // Entering Issues locks to the root list's 196px baseline height.
+    pressKey(input, 'ArrowDown');
+    pressKey(input, 'Enter');
+    expect(latest.inputValue).toBe('@issue:');
+    expect(bodyNode()?.style.height).toBe('196px');
+
+    // Returning to root drops the inline height while retaining the measurement.
+    pressKey(input, 'Backspace');
+    expect(latest.inputValue).toBe('@');
+    expect(bodyNode()?.style.height).toBe('');
+  });
+
+  it('keeps file folder drill-downs inside Files with symmetric ArrowLeft/ArrowRight navigation', () => {
+    const categories: MentionCategory[] = [
+      {
+        id: 'file',
+        namespace: 'file',
+        label: 'Files',
+        icon: 'file',
+        status: 'ready',
+        getCandidates: (term) =>
+          [
+            {
+              value: 'src/components/mentions/',
+              label: 'src/components/mentions/',
+              insertText: '@src/components/mentions',
+              navigateText: '@src/components/mentions/',
+              kind: 'dir' as const,
+              icon: 'dir' as const,
+              title: 'mentions/',
+              hint: 'src/components',
+            },
+            {
+              value: 'src/components/mentions/mention-registry.ts',
+              label: 'src/components/mentions/mention-registry.ts',
+              insertText: '@src/components/mentions/mention-registry.ts',
+              kind: 'file' as const,
+              icon: 'file' as const,
+              title: 'mention-registry.ts',
+              hint: 'src/components/mentions',
+            },
+          ].filter((entry) => entry.label.includes(term)),
+      },
+      ...makeCategories().filter((entry) => entry.id !== 'file'),
+    ];
+
+    act(() => {
+      root?.render(<MenuHarness categories={categories} />);
+    });
+    const input = composerIn(container!);
+    input.focus();
+    input.setSelectionRange(1, 1);
+
+    // ArrowRight descends into Files, then into mentions/.
+    expect(highlightedOptionText()).toBe('Files');
+    pressKey(input, 'ArrowRight');
+    expect(latest.inputValue).toBe('@file:');
+    expect(highlightedOptionText()).toContain('mentions/');
+
+    pressKey(input, 'ArrowRight');
+    expect(latest.inputValue).toBe('@src/components/mentions/');
+    // Stays scoped to Files with a back button in the header and no redundant `Files` source labels.
+    const backButton = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Back to Files"]'
+    );
+    expect(backButton).toBeTruthy();
+    expect(document.querySelector('[data-slot="mention-surface"]')?.textContent).toContain(
+      'src/components/mentions/'
+    );
+    const rows = Array.from(document.querySelectorAll<HTMLElement>('[data-slot="mention-item"]'));
+    expect(rows.every((row) => !row.textContent?.includes('Files'))).toBe(true);
+
+    // ArrowLeft steps back to `@file:` and restores highlight on mentions/; another ArrowLeft returns to `@`.
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@file:');
+    expect(highlightedOptionText()).toContain('mentions/');
+
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@');
+    expect(highlightedOptionText()).toBe('Files');
+
+    // ArrowLeft also steps back from a path without trailing slash (e.g. after Backspace).
+    pressKey(input, 'ArrowRight');
+    pressKey(input, 'ArrowRight');
+    input.edit('@src/components/mentions', 24);
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@src/components/');
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@src/');
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@file:');
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@');
+    expect(highlightedOptionText()).toBe('Files');
+
+    // Re-enter Files -> mentions/, commit the directory itself, move caret back to its end,
+    // and verify ArrowLeft steps back through the menu instead of jumping over the chip.
+    pressKey(input, 'ArrowRight');
+    pressKey(input, 'ArrowRight');
+    pressKey(input, 'Enter');
+    expect(latest.inputValue).toBe('@src/components/mentions ');
+    expect(latest.mentions).toEqual([
+      { value: 'src/components/mentions/', start: 0, end: 24, kind: 'dir' },
+    ]);
+    input.edit('@src/components/mentions', 24);
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@src/components/');
+    expect(latest.mentions).toEqual([]);
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@src/');
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@file:');
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@');
+    expect(highlightedOptionText()).toBe('Files');
+
+    // Re-enter Files -> mentions/, ArrowDown to the file, and confirm with ArrowRight.
+    pressKey(input, 'ArrowRight');
+    pressKey(input, 'ArrowRight');
+    pressKey(input, 'ArrowDown');
+    expect(highlightedOptionText()).toContain('mention-registry.ts');
+    // Option+ArrowRight (altKey) must not commit the highlighted mention.
+    act(() => {
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowRight',
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect(latest.inputValue).toBe('@src/components/mentions/');
+    pressKey(input, 'ArrowRight');
+    expect(latest.inputValue).toBe('@src/components/mentions/mention-registry.ts ');
+    expect(latest.mentions).toEqual([
+      {
+        value: 'src/components/mentions/mention-registry.ts',
+        start: 0,
+        end: 44,
+        kind: 'file',
+      },
+    ]);
+  });
+
+  it('does not jump into @file: when clicking Back or pressing ArrowLeft on a slash-containing non-file query', () => {
+    const categories = makeFullCategories();
+    act(() => {
+      root?.render(<MenuHarness categories={categories} />);
+    });
+    const input = composerIn(container!);
+    input.focus();
+    input.setSelectionRange(1, 1);
+
+    // Enter Issues and type a query containing `/` (e.g. `@issue:ui/mention`).
+    pressKey(input, 'ArrowDown');
+    pressKey(input, 'Enter');
+    input.edit('@issue:ui/mention', 17);
+
+    // ArrowLeft stays inside the text rather than popping into `@file:`.
+    pressKey(input, 'ArrowLeft');
+    expect(latest.inputValue).toBe('@issue:ui/mention');
+
+    // Clicking Back returns cleanly to `@` (never `@issue:ui/` or `@file:`).
+    const backButton = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Issues, back to all categories"]'
+    );
+    act(() => {
+      backButton?.click();
+    });
+    expect(latest.inputValue).toBe('@');
+    expect(highlightedOptionText()).toBe('Issues');
+  });
+
+  it('clamps short root heights to the 168px minimum floor on second-level views', () => {
+    const categories = makeCategories();
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      function (this: HTMLElement) {
+        return {
+          x: 0,
+          y: 0,
+          left: 0,
+          top: 0,
+          width: 200,
+          height: 56,
+          right: 200,
+          bottom: 56,
+          toJSON: () => ({}),
+        };
+      }
+    );
+
+    act(() => {
+      root?.render(<MenuHarness categories={categories} />);
+    });
+    const input = composerIn(container!);
+    input.focus();
+    input.setSelectionRange(1, 1);
+
+    const bodyNode = () =>
+      document.querySelector<HTMLElement>('[data-slot="mention-surface"] > div');
+    pressKey(input, 'ArrowDown');
+    pressKey(input, 'Enter');
+    expect(latest.inputValue).toBe('@issue:');
+    expect(bodyNode()?.style.height).toBe('168px');
   });
 });

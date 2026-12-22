@@ -327,6 +327,21 @@ export function selectMentionMenuView(
     }
   }
 
+  // A slash-delimited query (`@src/components/mentions/` or `@src/foo`) is a
+  // file-path drill-down rather than a cross-category search: keep it in the
+  // Files level so the back header stays visible and rows drop redundant labels.
+  if (search.includes('/')) {
+    const fileCategory = categories.find((entry) => entry.id === 'file');
+    if (fileCategory && fileCategory.status !== 'disabled') {
+      return {
+        level: 'category',
+        category: fileCategory,
+        term: search,
+        candidates: fileCategory.getCandidates(search),
+      };
+    }
+  }
+
   if (!search) {
     const pinnedGroups: MentionPinnedRootGroup[] = [];
     const fullyPinnedCategoryIds = new Set<MentionCategoryId>();
@@ -778,8 +793,7 @@ export type MentionSourceKey = keyof MentionCategorySources;
  */
 export function useMentionCategories(sources: MentionCategorySources): MentionCategory[] {
   const { t } = useTranslation();
-  const { attachment, file, issuePr, skill, command, promptShortcut, session, agentRole } =
-    sources;
+  const { attachment, file, issuePr, skill, command, promptShortcut, session, agentRole } = sources;
 
   // Partitioned once: the cache holds both types, and re-splitting it inside
   // `getCandidates` would walk the whole list twice on every keystroke.

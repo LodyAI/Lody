@@ -22,15 +22,17 @@ import { Spinner } from '@lody/ui/spinner';
 import { Toggle } from '@lody/ui/toggle';
 import { ToggleGroup } from '@lody/ui/toggle-group';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, duration, ease, space, text } from '@lody/ui/tokens/scales.stylex';
+import { control, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useFireOnKeyChange, useFireOncePerCycle } from '@/hooks/use-fire-once';
 import { FileIcon, FolderIcon } from '@/components/icons/file-icons';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
+import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { scoreFuzzy } from '@/components/mentions/vscode-fuzzy-score';
 import { AgentRoleDetailPane } from '@/components/sessions/agent-role-detail-pane';
 import { MentionContent, MentionItem, useMentionContext } from '@/ui/mention';
 import { useIsMentionMobile } from '@/ui/mention/mention-mobile-content';
+import { parseMentionNamespaceSearch } from '@/ui/mention/mention-trigger';
 import {
   getCategoryNavigateText,
   getMentionViewCandidates,
@@ -53,11 +55,19 @@ import {
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
-/** Too narrow for the rows and the 300px detail side by side. */
-const NARROW_MENU = '@container mention-menu (max-width: 480px)';
+/** Too narrow for the rows and the 204px detail side by side. */
+const NARROW_MENU = '@container mention-menu (max-width: 340px)';
 
 /** The list's cap; the detail pane beside it follows the list's height. */
 const LIST_CAP = 'min(320px, 60vh)';
+
+/** Minimum baseline height for locked `@` second-level views so 1–3 category workspaces never clip rows or detail panes. */
+const MIN_BASELINE_HEIGHT_PX = 168;
+
+function getFileDirectoryPrefix(categoryId: MentionCategory['id'], term: string): string | null {
+  if (categoryId !== 'file' || !term.includes('/')) return null;
+  return term.slice(0, term.lastIndexOf('/') + 1);
+}
 
 /**
  * Starts each lazy source the open menu needs, at most once while it stays
@@ -100,22 +110,6 @@ export function useMentionCategoryActivation(
 }
 
 /**
- * A level arrives from the side it lies on: a category is one step in, so its
- * rows come from the trailing edge, and the way back brings the level above in
- * from the leading edge. Retyping within a level never moves it.
- */
-const enterDeeper = stylex.keyframes({
-  from: { opacity: 0, transform: 'translateX(12px)' },
-  to: { opacity: 1, transform: 'none' },
-});
-const enterShallower = stylex.keyframes({
-  from: { opacity: 0, transform: 'translateX(-12px)' },
-  to: { opacity: 1, transform: 'none' },
-});
-
-const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
-
-/**
  * The letters of `label` the typed term matched, by the same scorer the sources
  * rank with. A path term (`comp/ment`) is matched by its last segment, because a
  * file row's title is the name alone. Returns null when nothing matched, so the
@@ -156,6 +150,7 @@ const styles = stylex.create({
     flexDirection: 'column',
     minWidth: 0,
     minHeight: 0,
+    flexGrow: 1,
     flexShrink: 1,
     maxHeight: LIST_CAP,
     overflowX: 'hidden',
@@ -163,16 +158,24 @@ const styles = stylex.create({
     overscrollBehavior: 'contain',
   },
   listDocked: { maxHeight: 'none', overflowX: 'clip', overflowY: 'visible' },
-  level: { display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0 },
-  levelDeeper: {
-    animationName: { default: enterDeeper, [REDUCED_MOTION]: 'none' },
-    animationDuration: duration.regular,
-    animationTimingFunction: ease.standard,
+  body: {
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+    minHeight: 0,
+    flexShrink: 1,
   },
-  levelShallower: {
-    animationName: { default: enterShallower, [REDUCED_MOTION]: 'none' },
-    animationDuration: duration.regular,
-    animationTimingFunction: ease.standard,
+  bodyFixedHeight: {
+    maxHeight: '100%',
+    overflow: 'hidden',
+  },
+  level: {
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+    minHeight: 0,
+    flexGrow: 1,
+    flexShrink: 1,
   },
   /**
    * The rows and the detail, side by side. It is a container so the detail can
@@ -181,9 +184,11 @@ const styles = stylex.create({
    */
   withDetail: {
     display: 'flex',
+    flexDirection: 'row',
     alignItems: 'stretch',
     minWidth: 0,
     minHeight: 0,
+    flexShrink: 1,
     containerName: 'mention-menu',
     containerType: 'inline-size',
   },
@@ -305,6 +310,18 @@ const styles = stylex.create({
     lineHeight: text.captionLeading,
     fontWeight: 500,
   },
+  headerPath: {
+    display: 'flex',
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: 0,
+    paddingInlineEnd: space[2],
+    color: colors.tertiaryLabel,
+    fontFamily: MONO,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    whiteSpace: 'nowrap',
+  },
   headerOptions: { marginInlineStart: 'auto' },
   /** A hint rather than a row: it cannot be picked. */
   message: {
@@ -355,8 +372,7 @@ const styles = stylex.create({
     display: { default: 'block', [NARROW_MENU]: 'none' },
     position: 'relative',
     flexShrink: 0,
-    width: '300px',
-    minHeight: '168px',
+    width: '204px',
     marginInlineStart: space[1],
     borderInlineStartWidth: '1px',
     borderInlineStartStyle: 'solid',
@@ -365,13 +381,17 @@ const styles = stylex.create({
   },
   /**
    * The Role pane draws its own box and edge; the slot gives it the detail
-   * column's width and the list's height, and steps it aside when narrow.
+   * column's exact width, inset, and height, and steps it aside when narrow.
    */
   detailSlot: {
     display: { default: 'block', [NARROW_MENU]: 'none' },
     position: 'relative',
     flexShrink: 0,
-    width: '300px',
+    width: '204px',
+    marginInlineStart: space[1],
+  },
+  /** Applied only when no fixed root height governs the menu (direct `/` / `$` triggers). */
+  detailUnconstrained: {
     minHeight: '168px',
   },
   /** Fixed heading and facts surround the description's share of the pane. */
@@ -477,14 +497,7 @@ function CandidateIcon({
   path?: string;
 }) {
   if (thumbnailUrl) {
-    return (
-      <img
-        src={thumbnailUrl}
-        alt=""
-        draggable={false}
-        {...stylex.props(styles.thumbnail)}
-      />
-    );
+    return <img src={thumbnailUrl} alt="" draggable={false} {...stylex.props(styles.thumbnail)} />;
   }
   if (emoji) {
     return (
@@ -648,8 +661,8 @@ function CandidateRow({
     [candidate.disabled, candidate.title, term]
   );
   // A row that descends (a folder) opens rather than inserts, and says so the
-  // way a category row does.
-  const descends = candidate.navigateText != null;
+  // way a category row does — except when we are already inside that exact folder.
+  const descends = candidate.navigateText != null && candidate.label !== term;
   const trailing =
     candidate.trailing ??
     (candidate.activityAt != null ? formatCompactRelativeTime(candidate.activityAt, now) : null);
@@ -783,12 +796,18 @@ function CandidateDescription({ children }: { children: string }) {
   );
 }
 
-function CandidateDetailPane({ detail }: { detail: MentionCandidateDetail }) {
+function CandidateDetailPane({
+  detail,
+  fixedHeight = false,
+}: {
+  detail: MentionCandidateDetail;
+  fixedHeight?: boolean;
+}) {
   // A Role is the composer's object, read with the composer's pane: same rows,
   // same wording for the ids, same instruction block — sized to this menu.
   if (detail.agentRole) {
     return (
-      <div {...stylex.props(styles.detailSlot)}>
+      <div {...stylex.props(styles.detailSlot, !fixedHeight && styles.detailUnconstrained)}>
         <AgentRoleDetailPane
           role={detail.agentRole.role}
           agentConfig={detail.agentRole.agentConfig}
@@ -801,7 +820,10 @@ function CandidateDetailPane({ detail }: { detail: MentionCandidateDetail }) {
     );
   }
   return (
-    <div data-mention-detail="" {...stylex.props(styles.detail)}>
+    <div
+      data-mention-detail=""
+      {...stylex.props(styles.detail, !fixedHeight && styles.detailUnconstrained)}
+    >
       <div {...stylex.props(styles.detailContent)}>
         {detail.title ? (
           <p {...stylex.props(styles.detailPart, styles.detailTitle)}>{detail.title}</p>
@@ -899,22 +921,33 @@ function CategoryHeader({
   showBack,
   onBack,
   category,
+  pathPrefix,
 }: {
   showBack: boolean;
   onBack: () => void;
   category: MentionCategory;
+  /** Current drilled-in directory path (e.g. `src/components/mentions/`) shown beside the back button. */
+  pathPrefix?: string;
 }) {
   const { t } = useTranslation();
+  const isNestedPath = Boolean(pathPrefix);
   return (
     <div {...stylex.props(styles.header)}>
       {showBack ? (
         <Button
           variant="ghost"
           size="mini"
-          aria-label={t('mention.menu.backFrom', {
-            category: category.label,
-            defaultValue: '{{category}}, back to all categories',
-          })}
+          aria-label={
+            isNestedPath
+              ? t('mention.menu.backToParent', {
+                  category: category.label,
+                  defaultValue: 'Back to {{category}}',
+                })
+              : t('mention.menu.backFrom', {
+                  category: category.label,
+                  defaultValue: '{{category}}, back to all categories',
+                })
+          }
           onPointerDown={keepComposerFocus}
           onClick={onBack}
         >
@@ -924,6 +957,11 @@ function CategoryHeader({
       ) : (
         <span {...stylex.props(styles.headerLabel)}>{category.label}</span>
       )}
+      {pathPrefix ? (
+        <span title={pathPrefix} {...stylex.props(styles.headerPath)}>
+          <MiddleTruncated value={pathPrefix} />
+        </span>
+      ) : null}
       {category.header ? <CategoryHeaderOptions header={category.header} /> : null}
     </div>
   );
@@ -939,6 +977,9 @@ export function MentionTwoLevelMenuBody({
   showBack,
   onCategoryNavigate,
   onCandidateSelect,
+  onViewCommitted,
+  onRootHeightMeasure,
+  baselineHeight,
   detail,
   docked = false,
 }: {
@@ -947,6 +988,12 @@ export function MentionTwoLevelMenuBody({
   showBack: boolean;
   onCategoryNavigate?: (category: MentionCategory) => void;
   onCandidateSelect?: (category: MentionCategory, rank: number) => void;
+  /** Fires after the body's `MentionItem` children have registered in layout commit. */
+  onViewCommitted?: () => void;
+  /** Reports the root category list's natural height so deeper views match it without vertical shift. */
+  onRootHeightMeasure?: (height: number) => void;
+  /** Fixed height (in px) inherited from the root category list on desktop `@` navigation. */
+  baselineHeight?: number | null;
   /** Side panel for the highlighted candidate; omitted on mobile. */
   detail?: MentionCandidateDetail | null;
   /** The docked mobile strip scrolls itself; the rows only flow inside it. */
@@ -956,41 +1003,86 @@ export function MentionTwoLevelMenuBody({
   const now = useStableNow();
   const listStyle = [styles.list, docked && styles.listDocked];
   const term = view.level === 'categories' ? '' : view.term;
-
-  // Which way the menu just moved: into a category, or back out of one. Read
-  // against the level last committed, so typing inside a level never replays it.
-  const depth = view.level === 'category' ? 1 : 0;
-  const levelKey = view.level === 'category' ? `category:${view.category.id}` : view.level;
-  const committed = React.useRef({ key: levelKey, depth });
-  const moved = levelKey !== committed.current.key;
-  const entering = !moved
-    ? null
-    : depth > committed.current.depth
-      ? styles.levelDeeper
-      : depth < committed.current.depth
-        ? styles.levelShallower
-        : null;
-  // The class stays on the keyed level after the commit, so the animation it
-  // started is not cut off by the next render.
-  const [motion, setMotion] = React.useState<typeof entering>(null);
+  const bodyRef = React.useRef<HTMLDivElement>(null);
+  const lastPointerPosRef = React.useRef<{ x: number; y: number } | null>(null);
+  const pointerGuardOriginRef = React.useRef<{ x: number; y: number } | null>(null);
+  const fileDirPrefix =
+    view.level === 'category' ? getFileDirectoryPrefix(view.category.id, term) : null;
+  const levelKey =
+    view.level === 'category' ? `category:${view.category.id}:${fileDirPrefix ?? ''}` : view.level;
+  const prevLevelKeyRef = React.useRef(levelKey);
   React.useLayoutEffect(() => {
-    if (!moved) return;
-    committed.current = { key: levelKey, depth };
-    setMotion(entering);
-  }, [depth, entering, levelKey, moved]);
+    if (prevLevelKeyRef.current === levelKey) return;
+    prevLevelKeyRef.current = levelKey;
+    // Arm a tiny movement threshold after level changes so a stationary pointer
+    // or Back-button click jitter over row 0 cannot hijack restored highlight.
+    pointerGuardOriginRef.current = lastPointerPosRef.current;
+  }, [levelKey]);
 
-  const list = (
-    <div key={levelKey} {...stylex.props(styles.level, moved ? entering : motion)}>
-      {renderLevel()}
-    </div>
-  );
+  const recordTrackedPointer = (event: React.PointerEvent): boolean => {
+    if (event.pointerType !== 'mouse' && event.pointerType !== 'pen') return false;
+    lastPointerPosRef.current = { x: event.clientX, y: event.clientY };
+    return true;
+  };
+
+  const handlePointerDownCapture = (event: React.PointerEvent) => {
+    recordTrackedPointer(event);
+  };
+
+  const handlePointerMoveCapture = (event: React.PointerEvent) => {
+    if (!recordTrackedPointer(event)) return;
+    const guard = pointerGuardOriginRef.current;
+    if (!guard) return;
+    if (Math.hypot(event.clientX - guard.x, event.clientY - guard.y) < 4) {
+      event.stopPropagation();
+      return;
+    }
+    pointerGuardOriginRef.current = null;
+  };
+
+  React.useLayoutEffect(() => {
+    onViewCommitted?.();
+  }, [onViewCommitted, view]);
+
+  const isRootLevel = view.level === 'categories';
+  React.useLayoutEffect(() => {
+    if (docked || !isRootLevel || !onRootHeightMeasure) return undefined;
+    const node = bodyRef.current;
+    if (!node) return undefined;
+    const report = () => {
+      // Use `offsetHeight` (falling back to bounding rect in jsdom) so an active
+      // open scale transform on the surface never shrinks the measured baseline height.
+      const measured = node.offsetHeight || Math.round(node.getBoundingClientRect().height);
+      if (measured > 0) onRootHeightMeasure(measured);
+    };
+    report();
+    return observeResizeOnAnimationFrame(node, report);
+  }, [docked, isRootLevel, onRootHeightMeasure]);
+
+  const list = <div {...stylex.props(styles.level)}>{renderLevel()}</div>;
+  const resolvedBaselineHeight =
+    !docked && !isRootLevel && baselineHeight != null && baselineHeight > 0
+      ? Math.max(baselineHeight, MIN_BASELINE_HEIGHT_PX)
+      : null;
+  const hasFixedHeight = resolvedBaselineHeight !== null;
+  const bodyHeightStyle = hasFixedHeight ? { height: `${resolvedBaselineHeight}px` } : undefined;
 
   // Keep the scroller mounted when hover adds or removes a detail pane;
   // replacing its ancestors resets scroll and moves the row under the pointer.
   return (
-    <div {...stylex.props(detail && styles.withDetail)}>
+    <div
+      ref={bodyRef}
+      onPointerDownCapture={handlePointerDownCapture}
+      onPointerMoveCapture={handlePointerMoveCapture}
+      {...stylex.props(
+        styles.body,
+        hasFixedHeight && styles.bodyFixedHeight,
+        detail && styles.withDetail
+      )}
+      style={bodyHeightStyle}
+    >
       <div {...stylex.props(styles.withDetailList)}>{list}</div>
-      {detail ? <CandidateDetailPane detail={detail} /> : null}
+      {detail ? <CandidateDetailPane detail={detail} fixedHeight={hasFixedHeight} /> : null}
     </div>
   );
 
@@ -1128,7 +1220,12 @@ export function MentionTwoLevelMenuBody({
     const anyOwn = candidates.some((candidate) => carriesOwnMark(candidate, category));
     return (
       <>
-        <CategoryHeader showBack={showBack} onBack={onBack} category={category} />
+        <CategoryHeader
+          showBack={showBack}
+          onBack={onBack}
+          category={category}
+          pathPrefix={fileDirPrefix ?? undefined}
+        />
         {category.notice ? <div {...stylex.props(styles.notice)}>{category.notice}</div> : null}
         {category.message ? (
           <Message tone={category.status === 'error' ? 'error' : undefined}>
@@ -1169,14 +1266,22 @@ export function MentionTwoLevelMenuBody({
   }
 }
 
-/** Never wider than the composer it belongs to, nor the window. */
+/**
+ * Fixed baseline widths so browsing categories, filtering results, or toggling
+ * a side detail pane never jitters horizontally — always capped to the composer
+ * and viewport.
+ */
 const width = stylex.create({
-  menu: {
-    width: 'max-content',
+  /** Root category index: compact 220px column matching the detail view's list column. */
+  menuRoot: {
+    width: 'min(220px, var(--mention-input-width), calc(100vw - 2rem))',
     maxWidth: 'min(var(--mention-input-width), calc(100vw - 2rem)) !important',
   },
-  /** About 220px of names beside the 300px detail; below 480px the detail steps aside. */
-  menuWithDetail: { width: 'min(536px, var(--mention-input-width), calc(100vw - 2rem))' },
+  /** Second-level categories and aggregate search share one fixed 408px width. */
+  menuExpanded: {
+    width: 'min(408px, var(--mention-input-width), calc(100vw - 2rem))',
+    maxWidth: 'min(var(--mention-input-width), calc(100vw - 2rem)) !important',
+  },
 });
 
 /**
@@ -1220,8 +1325,54 @@ export function MentionTwoLevelMenu({
 
   const activateCategory = useMentionCategoryActivation(open, view, categories);
 
+  // Register the product-owned `@` file-path back-target resolver on the
+  // product-neutral `ui/mention` primitive so ArrowLeft and Back step up
+  // manually typed or edited file paths (`@src/a/b` -> `@src/a/` -> `@file:`)
+  // without leaking `file:` or `/` rules into `ui/mention` or non-`@` triggers.
+  const { registerNavigateBackResolver } = context;
+  React.useLayoutEffect(() => {
+    return registerNavigateBackResolver(({ trigger: activeTrigger, search: currentSearch }) => {
+      if (activeTrigger !== '@') return null;
+      if (parseMentionNamespaceSearch(currentSearch) !== null) return null;
+      if (!currentSearch.includes('/')) return null;
+      const fileCategory = categories.find((entry) => entry.id === 'file');
+      if (!fileCategory || fileCategory.status === 'disabled') return null;
+      const trimmed = currentSearch.replace(/\/+$/, '');
+      const lastSlash = trimmed.lastIndexOf('/');
+      return lastSlash > 0
+        ? `${activeTrigger}${trimmed.slice(0, lastSlash + 1)}`
+        : getCategoryNavigateText(fileCategory);
+    });
+  }, [categories, registerNavigateBackResolver]);
+
+  // Remember which category (and directory inside Files) the user came from so
+  // navigating back restores highlight on that row instead of jumping to row 0.
+  const lastCategoryIdRef = React.useRef<MentionCategory['id'] | null>(null);
+  const lastFileFolderRef = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (view === null || view.level === 'aggregate') {
+      lastCategoryIdRef.current = null;
+      lastFileFolderRef.current = null;
+    } else if (view.level === 'category') {
+      lastCategoryIdRef.current = view.category.id;
+      const nextFolder = getFileDirectoryPrefix(view.category.id, view.term);
+      if (nextFolder) {
+        // Keep a deeper stored folder while stepping back (e.g. through an
+        // async loading render) so highlight restoration still knows which child
+        // directory was just exited.
+        const currentStored = lastFileFolderRef.current;
+        if (!currentStored || !currentStored.startsWith(nextFolder)) {
+          lastFileFolderRef.current = nextFolder;
+        }
+      } else if (view.category.id !== 'file') {
+        lastFileFolderRef.current = null;
+      }
+    }
+  }, [view]);
+
   // Highlight the first row whenever the level or result set changes, so Enter
-  // always has a target. Keyed so typing does not re-highlight on every render.
+  // always has a target — or restore the active category when returning to root.
+  // Keyed so typing does not re-highlight on every render.
   const highlightKey =
     view === null
       ? null
@@ -1229,27 +1380,71 @@ export function MentionTwoLevelMenu({
         ? `categories:${view.categories.length}:${view.pinnedGroups?.map((group) => `${group.category.id}:${group.candidates.map((c) => c.value).join(',')}`).join('|') ?? ''}`
         : view.level === 'aggregate'
           ? `aggregate:${view.term}:${view.groups.map((group) => `${group.category.id}:${group.candidates.length}`).join(',')}`
-          : `category:${view.category.id}:${view.term}:${view.candidates.length}`;
-  const shouldHighlightFirst = useFireOnKeyChange<string | null>();
+          : `category:${view.category.id}:${view.term}:${view.candidates.length}:${view.candidates.filter((c) => !c.disabled).length}`;
+  const highlightedKeyRef = React.useRef<string | null>(null);
   const { getEnabledItems, onHighlightedItemChange } = context;
-  React.useEffect(() => {
-    // Called first so closing the menu (`null`) is recorded as the previous key
-    // and reopening on the same view highlights again.
-    if (!shouldHighlightFirst(highlightKey) || highlightKey === null) return;
+  const viewLevel = view?.level ?? null;
+  const viewCategoryId = view?.level === 'category' ? view.category.id : null;
+  const viewTerm = view?.level === 'category' ? view.term : '';
+
+  const applyInitialHighlight = React.useCallback(() => {
+    if (highlightKey === null) {
+      highlightedKeyRef.current = null;
+      return;
+    }
+    if (highlightedKeyRef.current === highlightKey) return;
     const items = getEnabledItems();
-    if (!items.length) return;
-    requestAnimationFrame(() => {
-      const first = getEnabledItems()[0] ?? null;
-      if (first) onHighlightedItemChange(first);
-    });
-  }, [getEnabledItems, highlightKey, onHighlightedItemChange, shouldHighlightFirst]);
+    if (!items.length) {
+      // Advance the latch even on empty/loading/error levels so returning back
+      // to the root category list still triggers active-category restoration.
+      highlightedKeyRef.current = highlightKey;
+      return;
+    }
+    const returningCategoryId = viewLevel === 'categories' ? lastCategoryIdRef.current : null;
+    if (viewLevel === 'categories') {
+      lastCategoryIdRef.current = null;
+      lastFileFolderRef.current = null;
+    }
+    const storedFolder = lastFileFolderRef.current;
+    const returningFolder =
+      viewLevel === 'category' &&
+      viewCategoryId === 'file' &&
+      storedFolder !== null &&
+      storedFolder !== viewTerm &&
+      storedFolder.startsWith(viewTerm)
+        ? storedFolder
+        : null;
+    if (returningFolder) {
+      lastFileFolderRef.current = getFileDirectoryPrefix('file', viewTerm);
+    }
+    const target =
+      (returningCategoryId
+        ? items.find((item) => item.value === `category:${returningCategoryId}`)
+        : null) ??
+      (returningFolder ? items.find((item) => item.value === returningFolder) : null) ??
+      items[0] ??
+      null;
+    if (!target) return;
+    highlightedKeyRef.current = highlightKey;
+    onHighlightedItemChange(target);
+    target.ref.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [getEnabledItems, highlightKey, onHighlightedItemChange, viewCategoryId, viewLevel, viewTerm]);
+
+  // Reset the highlight latch when the menu closes; highlighting on open and
+  // level changes runs from `MentionTwoLevelMenuBody`'s `onViewCommitted`
+  // layout effect so child `MentionItem`s inside the Portal have registered.
+  React.useLayoutEffect(() => {
+    if (highlightKey === null) {
+      highlightedKeyRef.current = null;
+    }
+  }, [highlightKey]);
 
   // The click equivalent of the primitive's Backspace/ArrowLeft contract; mobile
   // has no Backspace habit, so the second level always carries a visible way
   // out. Focus stays in the composer — the menu closes the moment it blurs.
   const { onNavigateBack, inputRef } = context;
   const handleBack = React.useCallback(() => {
-    if (onNavigateBack()) inputRef.current?.focus();
+    if (onNavigateBack({ allowResolver: true })) inputRef.current?.focus();
   }, [inputRef, onNavigateBack]);
 
   // Side panel follows the highlight. Falls back to the first candidate so the
@@ -1312,11 +1507,49 @@ export function MentionTwoLevelMenu({
     [analyticsBase, postHog, search.length, view?.level]
   );
 
-  if (!view) return null;
+  // Lock deeper/detail views to the root category list's height so switching
+  // levels, filtering results, or toggling detail panes never shifts vertically.
+  const [rootHeight, setRootHeight] = React.useState<number | null>(null);
+  const handleRootHeightMeasure = React.useCallback((height: number) => {
+    setRootHeight((previous) => (previous === height ? previous : height));
+  }, []);
 
-  // A category reached through its own trigger has no level above it to go back
-  // to; only the `@` route shows the way out.
-  const showBack = view.level === 'category' && trigger === '@';
+  // Retain the last committed open view while MentionContent runs its close
+  // exit transition; only retain when `!open` so an open null-view state never
+  // traps a stale menu on screen.
+  type RetainedMenuContent = {
+    view: MentionMenuView;
+    detail: MentionCandidateDetail | null;
+    showBack: boolean;
+    baselineHeight: number | null;
+  };
+  const currentContent: RetainedMenuContent | null = React.useMemo(
+    () =>
+      view
+        ? {
+            view,
+            detail,
+            // A category reached through its own trigger has no level above it to go
+            // back to; only the `@` route shows the way out.
+            showBack: view.level === 'category' && trigger === '@',
+            baselineHeight: trigger === '@' ? rootHeight : null,
+          }
+        : null,
+    [detail, rootHeight, trigger, view]
+  );
+  const [closingContent, setClosingContent] = React.useState<RetainedMenuContent | null>(null);
+  React.useLayoutEffect(() => {
+    if (open) {
+      setClosingContent(currentContent);
+    }
+  }, [currentContent, open]);
+  const handleExitComplete = React.useCallback(() => {
+    setClosingContent(null);
+    setRootHeight(null);
+  }, []);
+
+  const displayContent = open ? currentContent : closingContent;
+  if (!displayContent) return null;
 
   return (
     // The docked mobile panel places itself; this width is the desktop popup's.
@@ -1327,17 +1560,27 @@ export function MentionTwoLevelMenu({
       sideOffset={8}
       dockedOnMobile={mobileDocked}
       fitViewport={anchor === 'caret'}
+      onExitComplete={handleExitComplete}
       style={anchor === 'caret' ? { overflowY: 'auto', overscrollBehavior: 'contain' } : undefined}
       mobilePanelPlacement={mobilePanelPlacement}
-      className={stylex.props(width.menu, detail && width.menuWithDetail).className}
+      className={
+        stylex.props(
+          displayContent.view.level === 'categories' && !displayContent.detail
+            ? width.menuRoot
+            : width.menuExpanded
+        ).className
+      }
     >
       <MentionTwoLevelMenuBody
-        view={view}
+        view={displayContent.view}
         onBack={handleBack}
-        showBack={showBack}
+        showBack={displayContent.showBack}
         onCategoryNavigate={activateCategory}
         onCandidateSelect={handleCandidateSelect}
-        detail={detail}
+        onViewCommitted={open ? applyInitialHighlight : undefined}
+        onRootHeightMeasure={open ? handleRootHeightMeasure : undefined}
+        baselineHeight={displayContent.baselineHeight}
+        detail={displayContent.detail}
         docked={isMobile}
       />
     </MentionContent>

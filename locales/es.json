@@ -5725,6 +5725,7 @@
   "mention.category.skill.label": "Skills",
   "mention.category.command.label": "Comandos del agente",
   "mention.menu.backFrom": "{{category}}, volver a todas las categorías",
+  "mention.menu.backToParent": "Volver a {{category}}",
   "mention.menu.noResults": "Sin resultados",
   "mention.menu.noMatch": "Nada coincide con “{{term}}”",
   "mention.menu.loading": "Cargando…",

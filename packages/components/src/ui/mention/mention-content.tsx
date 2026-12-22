@@ -3,7 +3,6 @@ import {
   type AnchorPositionerProps,
   createContext,
   type PointerDownOutsideEvent,
-  Presence,
   Primitive,
   type Side,
   useAnchorPositioner,
@@ -12,6 +11,7 @@ import {
   useScrollLock,
 } from '@diceui/shared';
 import { FloatingFocusManager, type VirtualElement } from '@floating-ui/react';
+import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'framer-motion';
 import * as stylex from '@stylexjs/stylex';
 import * as React from 'react';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
@@ -33,6 +33,13 @@ const MIN_TOP_CARET_ROOM_PX = 72;
 /** A composer marks the box a menu belongs to: its chip row and its input. */
 const MENTION_FRAME_SELECTOR = '[data-mention-frame]';
 
+/** Strong ease-out for desktop popup open/close; exit is faster than enter. */
+const MOTION_EASE_OUT = [0.22, 1, 0.36, 1] as const;
+const POPUP_ENTER_S = 0.16;
+const POPUP_EXIT_S = 0.12;
+const POPUP_SCALE = 0.96;
+const POPUP_OFFSET_PX = 4;
+
 type ContentElement = React.ElementRef<typeof Primitive.div>;
 type InputBoundaryRect = {
   x: number;
@@ -43,15 +50,62 @@ type InputBoundaryRect = {
 type MentionContentStyle = React.CSSProperties & {
   '--mention-input-width'?: string;
   '--mention-top-max-height'?: string;
-  /** Where the entrance starts: one step further from the caret, on the side the menu landed. */
-  '--mention-rise'?: string;
 };
 
 const styles = stylex.create({
+  positioner: {
+    display: 'flex',
+    flexDirection: 'column',
+    outlineStyle: 'none',
+    overflow: 'visible',
+  },
+  surface: {
+    position: 'relative',
+    minWidth: '8rem',
+    minHeight: 0,
+    maxHeight: '100%',
+    flexShrink: 1,
+    overflow: 'hidden',
+  },
   // Floating UI writes a viewport-sized inline max-height. The caret's
   // smaller upward space must win without losing its viewport width fit.
   topCaretCap: { maxHeight: 'var(--mention-top-max-height) !important' },
 });
+
+function matchesReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function hiddenOffsetForSide(side: Side): { x: number; y: number } {
+  switch (side) {
+    case 'top':
+      return { x: 0, y: POPUP_OFFSET_PX };
+    case 'left':
+      return { x: POPUP_OFFSET_PX, y: 0 };
+    case 'right':
+      return { x: -POPUP_OFFSET_PX, y: 0 };
+    case 'bottom':
+    default:
+      return { x: 0, y: -POPUP_OFFSET_PX };
+  }
+}
+
+function transformOriginForPlacement(side: Side, align: Align): string {
+  const alignX = align === 'end' ? 'right' : align === 'center' ? 'center' : 'left';
+  const alignY = align === 'end' ? 'bottom' : align === 'center' ? 'center' : 'top';
+  switch (side) {
+    case 'top':
+      return `${alignX} bottom`;
+    case 'left':
+      return `right ${alignY}`;
+    case 'right':
+      return `left ${alignY}`;
+    case 'bottom':
+    default:
+      return `${alignX} top`;
+  }
+}
 
 interface MentionContentContextValue {
   side: Side;
@@ -110,6 +164,15 @@ interface MentionContentProps
    * input sits. Defaults to true (docked), preserving composer behavior.
    */
   dockedOnMobile?: boolean;
+
+  /** Class names applied to the visual floating surface inside the positioner. */
+  surfaceClassName?: string;
+
+  /** Inline styles applied to the visual floating surface inside the positioner. */
+  surfaceStyle?: React.CSSProperties;
+
+  /** Called once the close transition finishes and the desktop popup unmounts. */
+  onExitComplete?: () => void;
 }
 
 const MentionContent = React.forwardRef<ContentElement, MentionContentProps>(
@@ -134,12 +197,18 @@ const MentionContent = React.forwardRef<ContentElement, MentionContentProps>(
       mobilePanelPlacement = 'above-composer',
       onEscapeKeyDown,
       onPointerDownOutside,
+      surfaceClassName,
+      surfaceStyle,
+      onExitComplete,
+      className,
       style,
+      children,
       ...contentProps
     } = props;
 
     const context = useMentionContext(CONTENT_NAME);
     const isMobileViewport = useIsMentionMobile();
+    const reducedMotion = Boolean(useReducedMotion()) || matchesReducedMotion();
     // A floating-anchored editor opts out of the bottom-composer dock; the
     // desktop popover handles the small viewport by flipping.
     const isMobile = isMobileViewport && dockedOnMobile;
@@ -151,6 +220,15 @@ const MentionContent = React.forwardRef<ContentElement, MentionContentProps>(
     const [lockedSide, setLockedSide] = React.useState<Side | null>(null);
     const composerAnchor = positionAnchor === 'composer';
     const side = requestedSide ?? 'bottom';
+
+    const wantsOpen = forceMount || context.open;
+    const [rendered, setRendered] = React.useState(wantsOpen);
+    if (wantsOpen && !rendered) {
+      setRendered(true);
+    }
+
+    const onExitCompleteRef = React.useRef(onExitComplete);
+    onExitCompleteRef.current = onExitComplete;
 
     const rtlAwareAlign = React.useMemo(() => {
       if (context.dir !== 'rtl') return align;
@@ -378,13 +456,102 @@ const MentionContent = React.forwardRef<ContentElement, MentionContentProps>(
       trackAnchor,
     });
 
+    const composerMaxHeight =
+      composerAnchor && frameRoom
+        ? Math.max(0, (placedSide === 'top' ? frameRoom.above : frameRoom.below) - sideOffset)
+        : undefined;
+
+    // Snapshot the full open placement in a layout effect so the 120ms close
+    // exit keeps the exact coordinates, height cap, and exit direction even
+    // after `virtualAnchor`, `frameRoom`, and `lockedSide` clear on dismiss.
+    type PlacementSnapshot = {
+      floatingStyles: React.CSSProperties;
+      placedSide: Side;
+      resolvedSide: Side;
+      composerMaxHeight: number | undefined;
+      topCaretMaxHeight: number | undefined;
+    };
+    const [frozenPlacement, setFrozenPlacement] = React.useState<PlacementSnapshot>(() => ({
+      floatingStyles: positionerContext.floatingStyles,
+      placedSide,
+      resolvedSide: positionerContext.side,
+      composerMaxHeight,
+      topCaretMaxHeight,
+    }));
+    React.useLayoutEffect(() => {
+      if (!context.open) return;
+      setFrozenPlacement((previous) => {
+        if (
+          previous.floatingStyles.top === positionerContext.floatingStyles.top &&
+          previous.floatingStyles.left === positionerContext.floatingStyles.left &&
+          previous.floatingStyles.transform === positionerContext.floatingStyles.transform &&
+          previous.floatingStyles.position === positionerContext.floatingStyles.position &&
+          previous.placedSide === placedSide &&
+          previous.resolvedSide === positionerContext.side &&
+          previous.composerMaxHeight === composerMaxHeight &&
+          previous.topCaretMaxHeight === topCaretMaxHeight
+        ) {
+          return previous;
+        }
+        return {
+          floatingStyles: positionerContext.floatingStyles,
+          placedSide,
+          resolvedSide: positionerContext.side,
+          composerMaxHeight,
+          topCaretMaxHeight,
+        };
+      });
+    }, [
+      composerMaxHeight,
+      context.open,
+      placedSide,
+      positionerContext.floatingStyles,
+      positionerContext.side,
+      topCaretMaxHeight,
+    ]);
+
+    const effectiveFloatingStyles = context.open
+      ? positionerContext.floatingStyles
+      : frozenPlacement.floatingStyles;
+    const effectivePlacedSide = context.open ? placedSide : frozenPlacement.placedSide;
+    const effectiveResolvedSide = context.open
+      ? positionerContext.side
+      : frozenPlacement.resolvedSide;
+    const effectiveComposerMaxHeight = context.open
+      ? composerMaxHeight
+      : frozenPlacement.composerMaxHeight;
+    const effectiveTopCaretMaxHeight = context.open
+      ? topCaretMaxHeight
+      : frozenPlacement.topCaretMaxHeight;
+
+    const updatePosition = positionerContext.update;
     // Resize observation can arrive a frame after new rows or a detail pane
     // change the popup height. Reposition after the commit so an upward menu
     // cannot paint its new height at the previous top coordinate.
-    const updatePosition = positionerContext.update;
     React.useLayoutEffect(() => {
       if (context.open && !isMobile) updatePosition();
-    }, [context.open, isMobile, contentProps.children, updatePosition]);
+    }, [context.open, isMobile, children, updatePosition]);
+
+    // Mobile and reduced-motion close unmount immediately without holding an exit.
+    React.useLayoutEffect(() => {
+      if (!wantsOpen && rendered && (isMobile || reducedMotion)) {
+        setRendered(false);
+        onExitCompleteRef.current?.();
+      }
+    }, [isMobile, reducedMotion, rendered, wantsOpen]);
+
+    const handlePresenceExitComplete = React.useCallback(() => {
+      if (!wantsOpen) {
+        setRendered(false);
+        onExitCompleteRef.current?.();
+      }
+    }, [wantsOpen]);
+
+    const surfaceTransformOrigin = transformOriginForPlacement(
+      effectiveResolvedSide,
+      rtlAwareAlign
+    );
+    const hiddenOffset = hiddenOffsetForSide(effectiveResolvedSide);
 
     const setFloatingRef = React.useRef(positionerContext.refs.setFloating);
     setFloatingRef.current = positionerContext.refs.setFloating;
@@ -392,34 +559,54 @@ const MentionContent = React.forwardRef<ContentElement, MentionContentProps>(
       setFloatingRef.current(node);
     }, []);
     const composedRef = useComposedRefs(forwardedRef, handleFloatingRef);
-    const resolvedSide = positionerContext.side;
-    const composerMaxHeight =
-      composerAnchor && frameRoom
-        ? Math.max(0, (placedSide === 'top' ? frameRoom.above : frameRoom.below) - sideOffset)
-        : undefined;
-    const composedStyle = React.useMemo<MentionContentStyle>(() => {
+
+    const composedPositionerStyle = React.useMemo<MentionContentStyle>(() => {
       return {
         ...inputWidthStyle,
-        '--mention-rise': resolvedSide === 'top' ? '-4px' : '4px',
-        ...(composerMaxHeight !== undefined ? { maxHeight: `${composerMaxHeight}px` } : {}),
-        ...style,
-        ...positionerContext.floatingStyles,
-        ...(topCaretMaxHeight !== undefined && placedSide === 'top'
-          ? { '--mention-top-max-height': `${topCaretMaxHeight}px` }
+        ...(effectiveComposerMaxHeight !== undefined
+          ? { maxHeight: `${effectiveComposerMaxHeight}px` }
           : {}),
+        ...effectiveFloatingStyles,
+        ...(effectiveTopCaretMaxHeight !== undefined && effectivePlacedSide === 'top'
+          ? { '--mention-top-max-height': `${effectiveTopCaretMaxHeight}px` }
+          : {}),
+        ...(!context.open ? { pointerEvents: 'none' } : {}),
         ...(!context.open && forceMount ? { visibility: 'hidden' } : {}),
       };
     }, [
       inputWidthStyle,
-      resolvedSide,
-      composerMaxHeight,
-      topCaretMaxHeight,
-      placedSide,
-      style,
-      positionerContext.floatingStyles,
+      effectiveComposerMaxHeight,
+      effectiveFloatingStyles,
+      effectiveTopCaretMaxHeight,
+      effectivePlacedSide,
       forceMount,
       context.open,
     ]);
+
+    const resolvedSurfaceClassName = surfaceClassName ?? className;
+    const resolvedPositionerClassName = surfaceClassName ? className : undefined;
+    const composedSurfaceStyle: React.CSSProperties = {
+      ...(surfaceStyle ?? style),
+      transformOrigin: surfaceTransformOrigin,
+    };
+
+    const surfaceInitial = reducedMotion
+      ? { opacity: 0 }
+      : { opacity: 0, scale: POPUP_SCALE, x: hiddenOffset.x, y: hiddenOffset.y };
+    const surfaceAnimate = reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, x: 0, y: 0 };
+    const surfaceExit = reducedMotion
+      ? { opacity: 0, transition: { duration: 0 } }
+      : {
+          opacity: 0,
+          scale: POPUP_SCALE,
+          x: hiddenOffset.x,
+          y: hiddenOffset.y,
+          transition: { duration: POPUP_EXIT_S, ease: MOTION_EASE_OUT },
+        };
+    const surfaceTransition = {
+      duration: reducedMotion ? POPUP_EXIT_S : POPUP_ENTER_S,
+      ease: MOTION_EASE_OUT,
+    };
 
     useDismiss({
       /* Disabled on mobile: the docked panel manages its own lifetime
@@ -444,7 +631,7 @@ const MentionContent = React.forwardRef<ContentElement, MentionContentProps>(
 
     /* Mobile: dock a full-width panel above the composer instead of the
        caret-anchored floating popover. Reuses the same candidate rows
-       (`contentProps.children`) and selection logic; only the container
+       (`children`) and selection logic; only the container
        + positioning differ. Skips FloatingFocusManager / floating-ui so
        none of vaul's drag / pointer-capture / dismiss conflicts apply. */
     if (isMobile) {
@@ -458,11 +645,11 @@ const MentionContent = React.forwardRef<ContentElement, MentionContentProps>(
           forceMount={forceMount}
         >
           <MentionMobilePanel
-            open={forceMount || context.open}
+            open={wantsOpen}
             anchorRef={context.inputRef}
             placement={mobilePanelPlacement}
           >
-            {contentProps.children}
+            {children}
           </MentionMobilePanel>
         </MentionContentProvider>
       );
@@ -477,32 +664,56 @@ const MentionContent = React.forwardRef<ContentElement, MentionContentProps>(
         onArrowChange={positionerContext.onArrowChange}
         forceMount={forceMount}
       >
-        <FloatingFocusManager
-          context={positionerContext.context}
-          modal={false}
-          initialFocus={context.inputRef}
-          returnFocus={false}
-          disabled={!context.open}
-          visuallyHiddenDismiss
-        >
-          <Presence present={forceMount || context.open}>
+        {rendered ? (
+          <FloatingFocusManager
+            context={positionerContext.context}
+            modal={false}
+            initialFocus={context.inputRef}
+            returnFocus={false}
+            disabled={!context.open}
+            visuallyHiddenDismiss
+          >
             <Primitive.div
               ref={composedRef}
               role="listbox"
               aria-orientation="vertical"
+              aria-hidden={!context.open || undefined}
               data-state={getDataState(context.open)}
               dir={context.dir}
               {...positionerContext.getFloatingProps(contentProps)}
               className={cn(
-                contentProps.className,
-                topCaretMaxHeight !== undefined &&
-                  placedSide === 'top' &&
+                stylex.props(styles.positioner).className,
+                resolvedPositionerClassName,
+                effectiveTopCaretMaxHeight !== undefined &&
+                  effectivePlacedSide === 'top' &&
                   stylex.props(styles.topCaretCap).className
               )}
-              style={composedStyle}
-            />
-          </Presence>
-        </FloatingFocusManager>
+              style={composedPositionerStyle}
+            >
+              <MotionConfig reducedMotion="user">
+                <AnimatePresence onExitComplete={handlePresenceExitComplete}>
+                  {wantsOpen ? (
+                    <motion.div
+                      key="mention-surface"
+                      data-slot="mention-surface"
+                      initial={surfaceInitial}
+                      animate={surfaceAnimate}
+                      exit={surfaceExit}
+                      transition={surfaceTransition}
+                      className={cn(
+                        stylex.props(styles.surface).className,
+                        resolvedSurfaceClassName
+                      )}
+                      style={composedSurfaceStyle}
+                    >
+                      {children}
+                    </motion.div>
+                  ) : null}
+                </AnimatePresence>
+              </MotionConfig>
+            </Primitive.div>
+          </FloatingFocusManager>
+        ) : null}
       </MentionContentProvider>
     );
   }

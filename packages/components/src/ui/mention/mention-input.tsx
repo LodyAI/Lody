@@ -1030,9 +1030,8 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         }
       }
 
-      if (horizontalMove) {
-        const { direction, isWordJump } = horizontalMove;
-
+      function tryCrossAdjacentMention(move: HorizontalCaretMove) {
+        const { direction, isWordJump } = move;
         const adjacentMention = findAdjacentMentionForHorizontalNavigation({
           mentions: ctx.mentions,
           value,
@@ -1040,28 +1039,26 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
           direction,
           isWordJump,
         });
-
-        if (adjacentMention) {
-          event.preventDefault();
-          const newPosition = isWordJump
-            ? direction === 'left'
+        if (!adjacentMention) return false;
+        event.preventDefault();
+        const newPosition = isWordJump
+          ? direction === 'left'
+            ? adjacentMention.start
+            : adjacentMention.end
+          : direction === 'left'
+            ? cursorPosition > adjacentMention.end
+              ? adjacentMention.end
+              : adjacentMention.start
+            : cursorPosition < adjacentMention.start
               ? adjacentMention.start
-              : adjacentMention.end
-            : direction === 'left'
-              ? cursorPosition > adjacentMention.end
-                ? adjacentMention.end
-                : adjacentMention.start
-              : cursorPosition < adjacentMention.start
-                ? adjacentMention.start
-                : adjacentMention.end;
+              : adjacentMention.end;
+        writeSelection(newPosition, newPosition);
+        return true;
+      }
 
-          writeSelection(newPosition, newPosition);
-          return;
-        }
-
-        if (event.metaKey || event.ctrlKey) {
-          return;
-        }
+      if (horizontalMove && (!ctx.open || horizontalMove.isWordJump || event.ctrlKey)) {
+        if (tryCrossAdjacentMention(horizontalMove)) return;
+        if (event.metaKey || event.ctrlKey) return;
       }
 
       if (event.key === 'Delete' && !ctx.open && !hasSelection && !ctx.readonly) {
@@ -1159,25 +1156,44 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         return ctx.getEnabledItems().find((item) => item.value === itemValue) ?? null;
       }
 
-      /** Descend into the highlighted navigation item, if it is one. */
+      const hasModifier = event.shiftKey || event.altKey || event.metaKey || event.ctrlKey;
+
+      /** Descend into the highlighted navigation item, if it is one and not already current. */
       function tryNavigateInto() {
-        if (hasSelection || event.shiftKey) return false;
+        if (hasSelection || hasModifier) return false;
         const highlighted = ctx.highlightedItem;
         if (!highlighted) return false;
         const registered = getRegisteredItem(highlighted.value);
         if (!registered?.navigateText) return false;
         const span = getTriggerSpan();
         if (!span) return false;
+        // Already inside this exact directory/prefix: let the caller commit
+        // instead of rewriting the trigger span to itself.
+        if (registered.label === span.search) return false;
         void ctx.onMentionAdd(registered.value, span.triggerIndex);
         return true;
       }
 
-      /** Pop a `@ns:` category prefix back to the bare trigger in one keystroke. */
-      function tryNavigateBack() {
-        if (hasSelection || event.shiftKey) return false;
+      /** Pop a `<namespace>:` prefix (or recorded/resolved drill-down on ArrowLeft) one step back. */
+      function tryNavigateBack(allowResolver = false) {
+        if (hasSelection || hasModifier) return false;
         const span = getTriggerSpan();
-        if (!span || !isMentionNavigationPrefix(span.search)) return false;
-        return ctx.onNavigateBack();
+        if (!span) return false;
+        if (isMentionNavigationPrefix(span.search)) {
+          return ctx.onNavigateBack();
+        }
+        if (!allowResolver || !isCaretAtTokenEnd()) return false;
+        const currentSpan = `${ctx.trigger}${span.search}`;
+        if (ctx.hasNavigationBackEntry(currentSpan) || ctx.canResolveNavigateBack(span.search)) {
+          return ctx.onNavigateBack({ allowResolver: true });
+        }
+        return false;
+      }
+
+      /** Whether the caret sits at the end of the active trigger token (no trailing word text). */
+      function isCaretAtTokenEnd() {
+        const nextChar = value[cursorPosition];
+        return !nextChar || /\s/.test(nextChar);
       }
 
       /** Commit the highlighted (or exact-match) item, matching Enter. */
@@ -1236,15 +1252,29 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
           break;
         }
         case 'ArrowRight': {
-          if (tryNavigateInto()) event.preventDefault();
+          if (tryNavigateInto()) {
+            event.preventDefault();
+            break;
+          }
+          // At the end of the active trigger token, unmodified ArrowRight
+          // confirms the highlighted leaf or exact-match folder just like Enter.
+          if (!hasSelection && !hasModifier && isCaretAtTokenEnd() && trySelectHighlighted()) {
+            event.preventDefault();
+            break;
+          }
+          if (horizontalMove) tryCrossAdjacentMention(horizontalMove);
           break;
         }
         case 'ArrowLeft': {
-          if (tryNavigateBack()) event.preventDefault();
+          if (tryNavigateBack(true)) {
+            event.preventDefault();
+            break;
+          }
+          if (horizontalMove) tryCrossAdjacentMention(horizontalMove);
           break;
         }
         case 'Backspace': {
-          if (tryNavigateBack()) event.preventDefault();
+          if (tryNavigateBack(false)) event.preventDefault();
           break;
         }
         case 'ArrowDown': {
