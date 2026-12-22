@@ -1971,13 +1971,7 @@ impl LoroE2eeRuntimeEngine {
 
                 if matches!(
                     status_str.as_str(),
-                    "expired"
-                        | "cancelled"
-                        | "canceled"
-                        | "conflict"
-                        | "admitted"
-                        | "ready"
-                        | "approved"
+                    "expired" | "cancelled" | "canceled" | "conflict" | "ready" | "approved"
                 ) {
                     let mut offers = self.pending_machine_offers.lock().await;
                     if offers.get(&offer_id).is_some_and(|entry| {
@@ -2046,7 +2040,9 @@ impl LoroE2eeRuntimeEngine {
                     })
                     .await?;
                 let status_str = reply["status"].as_str().unwrap_or("pending");
-                if status_str != "claimed" {
+                // An admission that already started may finish after the command ran out.
+                let resuming = matches!(status_str, "admitting" | "admitted");
+                if status_str != "claimed" && !resuming {
                     return Err(PortError::new(
                         PortErrorKind::Conflict,
                         format!("machine offer cannot be approved in status '{status_str}'"),
@@ -2125,8 +2121,8 @@ impl LoroE2eeRuntimeEngine {
                         )
                     })?;
                     let now = self.clock.now_epoch_ms().as_u64();
-                    if now >= current.expires_at
-                        || expires_at.is_some_and(|t| now >= t)
+                    let expired = now >= current.expires_at || expires_at.is_some_and(|t| now >= t);
+                    if (expired && !resuming)
                         || target.machine_id != resolved_machine_id
                         || p.machine_id.as_deref() != Some(resolved_machine_id.as_str())
                     {
@@ -2176,21 +2172,18 @@ impl LoroE2eeRuntimeEngine {
                         self.pending_machine_offers.lock().await.remove(&offer_id);
                     }
                     Err(err) => {
+                        // The offer stays, so the user can approve again.
                         let mut offers = self.pending_machine_offers.lock().await;
-                        if is_retryable_machine_admit_error(&err) {
-                            if let Some(entry) = offers.get_mut(&offer_id)
-                                && let MachineOfferLifecycle::Admitting {
-                                    displayed_mac,
-                                    displayed_summary,
-                                } = &entry.lifecycle
-                            {
-                                entry.lifecycle = MachineOfferLifecycle::ClaimVerified {
-                                    displayed_mac: displayed_mac.clone(),
-                                    displayed_summary: displayed_summary.clone(),
-                                };
-                            }
-                        } else {
-                            offers.remove(&offer_id);
+                        if let Some(entry) = offers.get_mut(&offer_id)
+                            && let MachineOfferLifecycle::Admitting {
+                                displayed_mac,
+                                displayed_summary,
+                            } = &entry.lifecycle
+                        {
+                            entry.lifecycle = MachineOfferLifecycle::ClaimVerified {
+                                displayed_mac: displayed_mac.clone(),
+                                displayed_summary: displayed_summary.clone(),
+                            };
                         }
                         return Err(err);
                     }
@@ -2315,8 +2308,14 @@ impl LoroE2eeRuntimeEngine {
         };
         let active = |view: &LedgerStateSnapshot| !view.rotation_required && device_admitted(view);
         if snapshot.devices.contains_key(&target.device_id) {
-            if !active(&snapshot) {
+            if !device_admitted(&snapshot) {
                 return Err(invalid_machine_admission());
+            }
+            // An earlier approval can have stopped before the replaced machine's rotation.
+            if snapshot.rotation_required {
+                let _rotated_epoch = Box::pin(runtime.rotate_epoch(RotationKind::PublishEpoch))
+                    .await
+                    .map_err(|e| map_runtime_err(&e))?;
             }
             let result = cloud
                 .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachinePairingAuthorizeExisting {
@@ -2446,13 +2445,6 @@ fn invalid_machine_admission() -> PortError {
     PortError::new(PortErrorKind::Forbidden, "unverified machine admission")
 }
 
-fn is_retryable_machine_admit_error(err: &PortError) -> bool {
-    matches!(
-        err.kind,
-        PortErrorKind::Unavailable | PortErrorKind::Timeout
-    ) || err.disposition.is_retryable()
-}
-
 fn normalize_summary(summary: &str) -> String {
     summary
         .split_whitespace()
@@ -2487,7 +2479,7 @@ fn extract_claimed_machine_id(reply: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn verify_machine_claim_mac(
+pub(super) fn verify_machine_claim_mac(
     claim_secret: &[u8; 32],
     genesis_hash: &GroupId,
     offer_id: &str,

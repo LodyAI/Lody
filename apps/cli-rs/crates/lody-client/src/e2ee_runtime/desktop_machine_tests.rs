@@ -18,6 +18,7 @@ pub(crate) struct MachineRelay {
     /// (machine, owner membership, generation) -> committed originals
     sharing: BTreeMap<(String, String, String), Vec<Value>>,
     lose_next_commit_reply: bool,
+    lose_next_admission_reply: bool,
 }
 
 impl MachineRelay {
@@ -25,6 +26,14 @@ impl MachineRelay {
         if let Some(pairing) = self.pairings.get_mut(session) {
             pairing["status"] = json!("admitted");
         }
+    }
+
+    /// The network drops after the admission record committed.
+    pub(crate) fn take_admission_fault(&mut self) -> PortResult<()> {
+        if std::mem::take(&mut self.lose_next_admission_reply) {
+            return Err(PortError::new(PortErrorKind::Unavailable, "network down"));
+        }
+        Ok(())
     }
 
     pub(super) fn call(&mut self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
@@ -125,12 +134,17 @@ impl Team {
 
     /// The machine runs the copied command: it claims the pairing with fresh keys.
     fn claim(&self, begun: &Value, machine_id: &str) -> RemoteMachine {
+        self.claim_as(begun, machine_id, 0x11)
+    }
+
+    /// `claim` with the machine's keys derived from `seed`.
+    fn claim_as(&self, begun: &Value, machine_id: &str, seed: u8) -> RemoteMachine {
         let command =
             RemoteMachineCommandV2::decode_payload(begun["payload"].as_str().unwrap()).unwrap();
         let secrets = NodeDeviceSecrets {
-            transport_seed: [0x11; 32],
-            encryption_seed: [0x22; 32],
-            signature_seed: [0x33; 32],
+            transport_seed: [seed; 32],
+            encryption_seed: [seed + 0x11; 32],
+            signature_seed: [seed + 0x22; 32],
         };
         let profile = ProtocolProfile::LODY_V1;
         let identity = secrets.derive_identity(&profile).unwrap();
@@ -187,18 +201,67 @@ impl Team {
         let begun = self.begin_pairing().await;
         let machine = self.claim(&begun, machine_id);
         let seen = self.inspect_pairing(&begun).await;
-        let approved = self
-            .ok(
-                &self.owner,
-                "desktop_approve_remote_machine_pairing",
-                json!({
-                    "pairingSessionId": begun["pairingSessionId"],
-                    "summary": seen["summary"],
-                }),
-            )
-            .await;
+        let approved = self.approve_pairing(&begun, &seen).await.unwrap();
         assert_eq!(approved, json!({ "admitted": true, "ready": true }));
         machine
+    }
+
+    /// The user approves what `seen` showed.
+    async fn approve_pairing(&self, begun: &Value, seen: &Value) -> PortResult<Value> {
+        self.run(
+            &self.owner,
+            "desktop_approve_remote_machine_pairing",
+            json!({
+                "pairingSessionId": begun["pairingSessionId"],
+                "summary": seen["summary"],
+            }),
+        )
+        .await
+    }
+
+    /// Whether some mailbox envelope gives the machine the current epoch key.
+    async fn holds_current_key(&self, machine: &RemoteMachine) -> bool {
+        let gid = self
+            .owner
+            .engine
+            .unseal_workspace_custody(&self.ws)
+            .await
+            .unwrap()
+            .scope
+            .group_id;
+        let cloud: Arc<dyn E2eeCloudRpcPort> = self.cloud.clone();
+        let (_records, ledger) = crate::e2ee_runtime::recovery::fetch_and_verify_ledger_from_cloud(
+            &self.owner.engine,
+            &cloud,
+            &self.ws.0,
+            gid,
+        )
+        .await
+        .unwrap();
+        let current = ledger.inspect_state().epoch;
+        let frames: Vec<Vec<u8>> = self.cloud.mailbox.lock()[&self.ws.0]
+            .iter()
+            .map(|(_, frame)| hex::decode(frame).unwrap())
+            .collect();
+        frames.iter().any(|frame| {
+            let routing = envelope_routing(frame).unwrap();
+            routing.recipient_device_id == machine.device_id
+                && routing.epoch == current
+                && open_epoch_envelope(
+                    &routing,
+                    &ProtocolProfile::LODY_V1,
+                    ledger
+                        .historical_device_signing_key(&routing.sender_device_id)
+                        .unwrap(),
+                    &machine.secrets.encryption_seed,
+                    &ledger
+                        .epoch_history_packet(routing.epoch)
+                        .unwrap()
+                        .commitment,
+                    frame,
+                )
+                .is_ok()
+        })
     }
 
     async fn sharing(&self, who: &Person, machine_id: &str) -> Value {
@@ -270,68 +333,73 @@ async fn desktop_remote_machine_pairing_lets_the_machine_decrypt() {
     // The UI reads once more after approving.
     assert_eq!(team.inspect_pairing(&begun).await["status"], "admitted");
 
-    let gid = team
-        .owner
-        .engine
-        .unseal_workspace_custody(&team.ws)
-        .await
-        .unwrap()
-        .scope
-        .group_id;
-    let cloud: Arc<dyn E2eeCloudRpcPort> = team.cloud.clone();
-    let (_records, ledger) = crate::e2ee_runtime::recovery::fetch_and_verify_ledger_from_cloud(
-        &team.owner.engine,
-        &cloud,
-        &team.ws.0,
-        gid,
-    )
-    .await
-    .unwrap();
-    let frames: Vec<Vec<u8>> = team.cloud.mailbox.lock()[&team.ws.0]
-        .iter()
-        .map(|(_, frame)| hex::decode(frame).unwrap())
-        .collect();
-    let opened = frames.iter().any(|frame| {
-        let routing = envelope_routing(frame).unwrap();
-        routing.recipient_device_id == machine.device_id
-            && open_epoch_envelope(
-                &routing,
-                &ProtocolProfile::LODY_V1,
-                ledger
-                    .historical_device_signing_key(&routing.sender_device_id)
-                    .unwrap(),
-                &machine.secrets.encryption_seed,
-                &ledger
-                    .epoch_history_packet(routing.epoch)
-                    .unwrap()
-                    .commitment,
-                frame,
-            )
-            .is_ok()
-    });
-    assert!(opened, "the machine holds the current epoch key");
+    assert!(
+        team.holds_current_key(&machine).await,
+        "the machine holds the current epoch key"
+    );
 }
 
 #[tokio::test]
-async fn desktop_remote_machine_pairing_recovers_when_the_key_send_fails() {
+async fn desktop_remote_machine_pairing_resumes_when_the_key_send_fails() {
     let team = Team::new().await;
     let begun = team.begin_pairing().await;
-    team.claim(&begun, "m-flaky");
+    let machine = team.claim(&begun, "m-flaky");
     let seen = team.inspect_pairing(&begun).await;
 
     team.cloud.members.lock().failing_mailbox_puts = 1;
-    team.run(
-        &team.owner,
-        "desktop_approve_remote_machine_pairing",
-        json!({ "pairingSessionId": begun["pairingSessionId"], "summary": seen["summary"] }),
-    )
-    .await
-    .expect_err("the key did not reach the machine");
-    // In the ledger without a key: not reported as ready.
-    assert_eq!(team.inspect_pairing(&begun).await["status"], "admitted");
+    team.approve_pairing(&begun, &seen)
+        .await
+        .expect_err("the key did not reach the machine");
+    // The command runs out meanwhile; a machine already admitted still gets its key.
+    team.clock
+        .set_epoch_ms(begun["expiresAt"].as_u64().unwrap() + 1);
+    let admitted = team.inspect_pairing(&begun).await;
+    assert_eq!(admitted["status"], "admitted");
+    assert_eq!(admitted["macVerified"], true);
+    assert_eq!(admitted["material"]["machineId"], "m-flaky");
+    assert_eq!(admitted["summary"], seen["summary"]);
 
-    // Running a new command on the same machine delivers it.
-    team.pair_machine("m-flaky").await;
+    let approved = team.approve_pairing(&begun, &admitted).await.unwrap();
+    assert_eq!(approved, json!({ "admitted": true, "ready": true }));
+    assert!(team.holds_current_key(&machine).await);
+}
+
+#[tokio::test]
+async fn desktop_remote_machine_pairing_resumes_when_the_append_reply_is_lost() {
+    let team = Team::new().await;
+    team.pair_machine("m-again").await;
+    // The same machine pairs again with new keys, so the ledger also has to rotate.
+    let begun = team.begin_pairing().await;
+    let machine = team.claim_as(&begun, "m-again", 0x44);
+    let seen = team.inspect_pairing(&begun).await;
+
+    team.cloud.members.lock().machines.lose_next_admission_reply = true;
+    team.approve_pairing(&begun, &seen)
+        .await
+        .expect_err("the append reply was lost");
+    let admitted = team.inspect_pairing(&begun).await;
+    assert_eq!(admitted["status"], "admitted");
+    assert_eq!(admitted["summary"], seen["summary"]);
+
+    let approved = team.approve_pairing(&begun, &admitted).await.unwrap();
+    assert_eq!(approved, json!({ "admitted": true, "ready": true }));
+    assert!(team.holds_current_key(&machine).await);
+}
+
+#[tokio::test]
+async fn desktop_remote_machine_pairing_does_not_approve_an_expired_claim() {
+    let team = Team::new().await;
+    let begun = team.begin_pairing().await;
+    team.claim(&begun, "m-late");
+    let seen = team.inspect_pairing(&begun).await;
+
+    team.clock
+        .set_epoch_ms(begun["expiresAt"].as_u64().unwrap() + 1);
+    let refused = team
+        .approve_pairing(&begun, &seen)
+        .await
+        .expect_err("the command ran out before approval");
+    assert!(refused.message.contains("expired"), "{refused}");
 }
 
 #[tokio::test]

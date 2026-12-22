@@ -521,6 +521,9 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                     .append_ledger_event(&gid, page.head_seq, bytes)
                     .await
                     .map_err(|e| PortError::new(PortErrorKind::Conflict, e.to_string()))?;
+                if machine_pairing_session_id.is_some() {
+                    self.members.lock().machines.take_admission_fault()?;
+                }
                 Ok(json!({
                     "status": "committed",
                     "recordHash": hex::encode(hash),

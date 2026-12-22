@@ -9,9 +9,11 @@ use super::ops::{
     OpenedSharingPolicy, open_sharing_policy, parse_sharing_head, read_sharing_head,
     seal_sharing_policy,
 };
+use super::pairing::verify_machine_claim_mac;
 use crate::e2ee::E2eeCloudRpcPort;
 use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use crate::util::require_str;
+use lody_core::e2ee::machine_pairing::{LocalE2eePrepareResponseV2, remote_machine_summary_v2};
 use lody_core::e2ee::machine_sharing::{
     MachineSharingAudience, MachineSharingChange, MachineSharingScope, MachineSharingSessionGrant,
     update_machine_sharing_state,
@@ -392,17 +394,40 @@ impl LoroE2eeRuntimeEngine {
             .lock()
             .await
             .get(session)
-            .is_some_and(|offer| offer.workspace_id == ws.0);
-        if relay["status"] != "claimed" || !held {
+            .filter(|offer| offer.workspace_id == ws.0)
+            .cloned();
+        let Some(held) = held else {
             return Ok(view);
-        }
-        let polled = self
-            .desktop_machine_offer(ws, json!({ "operation": "poll", "offerId": session }))
-            .await?;
-        view["macVerified"] = json!(polled["status"] == "claimed");
-        if polled["status"] == "claimed" {
-            view["material"] = self.shown_machine_claim(session).await["material"].clone();
-            view["summary"] = polled["confirmationSummary"].clone();
+        };
+        match relay["status"].as_str() {
+            Some("claimed") => {
+                let polled = self
+                    .desktop_machine_offer(ws, json!({ "operation": "poll", "offerId": session }))
+                    .await?;
+                view["macVerified"] = json!(polled["status"] == "claimed");
+                if polled["status"] == "claimed" {
+                    view["material"] = self.shown_machine_claim(session).await["material"].clone();
+                    view["summary"] = polled["confirmationSummary"].clone();
+                }
+            }
+            // The admission already started; approving again finishes the key delivery.
+            Some("admitting" | "admitted") => {
+                let verified = verify_machine_claim_mac(
+                    &held.claim_secret,
+                    &custody.scope.group_id,
+                    session,
+                    &relay,
+                );
+                view["macVerified"] = json!(verified);
+                if verified {
+                    let target: LocalE2eePrepareResponseV2 =
+                        serde_json::from_value(relay["material"].clone())
+                            .map_err(|_| invalid_input())?;
+                    view["material"] = relay["material"].clone();
+                    view["summary"] = json!(remote_machine_summary_v2(&held.offer, &target)?);
+                }
+            }
+            _ => {}
         }
         Ok(view)
     }
