@@ -4760,12 +4760,16 @@ export class MessageHandler {
             this.encryptedAttachments || !this.sorbetCredentials
               ? undefined
               : async (operation) => {
-                  const response = await this.handleLocalMachineRpc({
-                    ...operation,
-                    machineId: this.machineId,
-                    workspaceId: this.workspaceId,
-                    timeoutMs: 35_000,
-                  } as LocalMachineRpcRequestValidated);
+                  const response = await this.handleLocalMachineRpc(
+                    {
+                      ...operation,
+                      machineId: this.machineId,
+                      workspaceId: this.workspaceId,
+                      timeoutMs: 35_000,
+                    } as LocalMachineRpcRequestValidated,
+                    undefined,
+                    { allowMachineOwnerGitHubCredentials: false }
+                  );
                   if (!response.ok) throw new Error('Sorbet remote operation failed.');
                   return response.result;
                 },
@@ -4774,6 +4778,7 @@ export class MessageHandler {
             : async (operation) =>
                 await handleMachineGitHostControl(operation, undefined, {
                   listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+                  allowMachineOwnerGitHubCredentials: false,
                 }),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
@@ -9795,7 +9800,8 @@ export class MessageHandler {
   }
   async handleLocalMachineRpc(
     request: LocalMachineRpcRequestValidated,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { allowMachineOwnerGitHubCredentials?: boolean }
   ): Promise<LocalMachineRpcResponse> {
     if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
       const reader = this.collabReads;
@@ -9865,7 +9871,7 @@ export class MessageHandler {
             }
             return await this.handlePluginMachineRpc(request, this.userId, true, signal, grant);
           }
-          const result = await this.dispatchLocalMachineRpc(request, signal);
+          const result = await this.dispatchLocalMachineRpc(request, signal, options);
           return { ok: true, result };
         } catch (error) {
           if (isCodeCollabV2ServiceErrorForLocalRpc(error)) {
@@ -10044,7 +10050,8 @@ export class MessageHandler {
 
   private async dispatchLocalMachineRpc(
     request: Exclude<LocalMachineRpcRequestValidated, PluginMachineRequest>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { allowMachineOwnerGitHubCredentials?: boolean }
   ): Promise<LocalMachineRpcResult> {
     const assertOwner = async (sessionId: SessionId): Promise<void> => {
       if (!request.ownerSessionId) {
@@ -10599,6 +10606,8 @@ export class MessageHandler {
       case 'machine/git-host-control':
         return await handleMachineGitHostControl(request.params, undefined, {
           listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+          allowMachineOwnerGitHubCredentials: options?.allowMachineOwnerGitHubCredentials ?? true,
+          signal,
         });
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(

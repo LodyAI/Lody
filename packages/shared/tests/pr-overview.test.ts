@@ -1,15 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION,
+  GIT_HOST_CONTROL_MR_PROTOCOL_VERSION,
+  GIT_HOST_CONTROL_PROTOCOL_VERSION,
   GitHubAuthError,
   GitHubPermissionError,
+  MachineGitHostControlOperationSchema,
+  MachineGitHostControlResultSchema,
   buildPrOverviewRepoOptions,
   buildSessionPullRequestIndex,
   filterPrOverviewItems,
   githubFetchRepoPullRequests,
   groupAndSortPrOverviewItems,
+  machineSupportsGitHostControl,
   mergeRemotePullRequests,
   pullRequestLifecycleField,
   remoteRepoKey,
+  requiredGitHostControlVersion,
   type MachineId,
   type RemotePullRequestSummary,
   type SessionId,
@@ -664,5 +671,93 @@ describe('githubFetchRepoPullRequests', () => {
     expect(prs).toHaveLength(1);
     expect(prs[0]).toMatchObject({ number: 700, ci: null, merge: 'c' });
     expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe('machine/git-host-control v3 protocol contracts', () => {
+  it('negotiates v3 capability for PR/MR listing while preserving v1 and v2 floors', () => {
+    expect(GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION).toBe(1);
+    expect(GIT_HOST_CONTROL_MR_PROTOCOL_VERSION).toBe(2);
+    expect(GIT_HOST_CONTROL_PROTOCOL_VERSION).toBe(3);
+
+    expect(requiredGitHostControlVersion('list')).toBe(1);
+    expect(requiredGitHostControlVersion('mr-get-details')).toBe(2);
+    expect(requiredGitHostControlVersion('list-github-prs')).toBe(3);
+    expect(requiredGitHostControlVersion('list-gitlab-mrs')).toBe(3);
+
+    const v2Machine = { protocolCapabilities: { gitHostControl: 2 } };
+    const v3Machine = { protocolCapabilities: { gitHostControl: 3 } };
+    expect(machineSupportsGitHostControl(v2Machine, 2)).toBe(true);
+    expect(machineSupportsGitHostControl(v2Machine, 3)).toBe(false);
+    expect(machineSupportsGitHostControl(v3Machine, 3)).toBe(true);
+  });
+
+  it('validates list-github-prs and list-gitlab-mrs operations and strict result payloads', () => {
+    expect(
+      MachineGitHostControlOperationSchema.parse({
+        action: 'list-github-prs',
+        repoFullName: 'LodyAI/Lody',
+        states: 'open',
+        limit: 25,
+      })
+    ).toEqual({
+      action: 'list-github-prs',
+      repoFullName: 'LodyAI/Lody',
+      states: 'open',
+      limit: 25,
+    });
+
+    expect(() =>
+      MachineGitHostControlOperationSchema.parse({
+        action: 'list-github-prs',
+        repoFullName: '../escape',
+      })
+    ).toThrow();
+
+    expect(
+      MachineGitHostControlOperationSchema.parse({
+        action: 'list-gitlab-mrs',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'team/sub/repo',
+        },
+        states: 'all',
+        limit: 50,
+      })
+    ).toMatchObject({ action: 'list-gitlab-mrs', states: 'all', limit: 50 });
+
+    const parsedResult = MachineGitHostControlResultSchema.parse({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [
+        {
+          key: 'https://github.com/lodyai/lody/pull/4939',
+          provider: 'github',
+          baseUrl: 'https://github.com',
+          repoFullName: 'LodyAI/Lody',
+          repoKey: 'github:lodyai/lody',
+          number: 4939,
+          url: 'https://github.com/LodyAI/Lody/pull/4939',
+          title: 'feat: PR overview',
+          status: 'open',
+          displayStatus: 'queued',
+          ci: 's',
+          merge: 'q',
+          updatedAtMs: NOW_MS,
+        },
+      ],
+    });
+    expect(parsedResult.ok && parsedResult.pullRequests).toHaveLength(1);
+
+    const unavailable = MachineGitHostControlResultSchema.parse({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'gh_not_authenticated',
+    });
+    expect(unavailable.ok && unavailable.pullRequestsUnavailableReason).toBe(
+      'gh_not_authenticated'
+    );
   });
 });

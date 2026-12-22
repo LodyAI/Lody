@@ -132,6 +132,7 @@ export type PrOverviewRemoteStatus = {
   hasHostedGitHub: boolean;
   hasAnyRemoteAccess: boolean;
   canRefresh?: boolean;
+  isLocalPlatform?: boolean;
   isFetching: boolean;
   lastUpdatedAtMs: number | null;
   error: string | null;
@@ -496,10 +497,15 @@ export function PrOverviewContent({
                 <div {...stylex.props(styles.noticeTextGroup)}>
                   <Info {...stylex.props(styles.glyph14)} />
                   <p {...stylex.props(styles.noticeText)}>
-                    {t(
-                      'prs.notice.sessionDerivedOnly',
-                      'Showing pull requests observed from your conversations. Connect GitHub in Settings to include all repository pull requests and live review status.'
-                    )}
+                    {remoteStatus.isLocalPlatform
+                      ? t(
+                          'prs.notice.localSessionDerivedOnly',
+                          'Showing pull requests observed from your conversations. Sign in with GitHub CLI (gh) or configure GitLab on this machine to include all repository pull requests.'
+                        )
+                      : t(
+                          'prs.notice.sessionDerivedOnly',
+                          'Showing pull requests observed from your conversations. Connect GitHub in Settings to include all repository pull requests and live review status.'
+                        )}
                   </p>
                 </div>
                 {onOpenGitHubSettings ? (
@@ -781,9 +787,22 @@ export function PrOverviewView() {
   const groupMode: PrOverviewGroupMode = parsedSearch.group ?? 'repo';
   const sortMode: PrOverviewSortMode = parsedSearch.sort ?? 'attention';
 
+  const preferredMachineByRepoKey = useMemo(() => {
+    const map = new Map<string, MachineId>();
+    const recentSessionItems = [...sessionItems].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    for (const item of recentSessionItems) {
+      const machineId = item.primarySession?.machineId as MachineId | undefined;
+      if (machineId && !map.has(item.repoKey)) {
+        map.set(item.repoKey, machineId);
+      }
+    }
+    return map;
+  }, [sessionItems]);
+
   const remote = useRepoPullRequests({
     workspaceId,
     candidateRepos: localAndSessionKnownRepos,
+    preferredMachineByRepoKey,
     selectedRepoKey: filter.repoKey,
     stateFilter: filter.state,
   });
@@ -1011,6 +1030,7 @@ export function PrOverviewView() {
         hasHostedGitHub: remote.hasHostedGitHub,
         hasAnyRemoteAccess: remote.hasAnyRemoteAccess,
         canRefresh: remote.canRefresh,
+        isLocalPlatform: platform.kind === 'local',
         isFetching: remote.isFetching,
         lastUpdatedAtMs: remote.lastUpdatedAtMs,
         error: remote.error,

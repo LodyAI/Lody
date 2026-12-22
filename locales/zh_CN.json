@@ -9549,6 +9549,7 @@
   "prs.group.flat": "平铺列表",
   "prs.sort.attention": "优先待处理",
   "prs.sort.updated": "最近更新",
+  "prs.notice.localSessionDerivedOnly": "当前展示来自你历史与活跃对话的拉取请求视图。在本机登录 GitHub CLI (gh) 或配置 GitLab 后，可补齐仓库全量拉取请求及实时状态。",
   "prs.notice.sessionDerivedOnly": "当前展示来自你历史与活跃对话的拉取请求视图。前往设置授权 GitHub 后，可补齐仓库全量拉取请求及实时评审与标题详情。",
   "prs.notice.connectGitHub": "连接 GitHub",
   "prs.notice.remoteError": "部分远端拉取请求刷新失败：{{message}}",

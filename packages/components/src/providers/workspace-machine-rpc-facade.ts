@@ -3364,9 +3364,11 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         )
       ) {
         return fail(
-          requiredVersion > 1
-            ? 'Update Lody on this machine to use GitLab Merge Requests and managed repositories.'
-            : 'Update Lody on this machine to configure Git hosts.'
+          requiredVersion >= 3
+            ? 'Update Lody on this machine to list Pull Requests and Merge Requests from machine-local Git hosts.'
+            : requiredVersion > 1
+              ? 'Update Lody on this machine to use GitLab Merge Requests and managed repositories.'
+              : 'Update Lody on this machine to configure Git hosts.'
         );
       }
       const plane = targetRouter.getPlaneForMachine(machineId);

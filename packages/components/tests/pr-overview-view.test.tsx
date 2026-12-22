@@ -578,4 +578,197 @@ describe('planRepoPullRequestFetches security and priority boundaries', () => {
       'hosted:LodyAI/dormant',
     ]);
   });
+
+  it('routes local-only desktop and E2EE repos through eligible v3 machines without hosted or public fallback', () => {
+    const gitlabRepo = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://git.corp.internal/gitlab',
+      repoFullName: 'team/service',
+    };
+    const privateKey = remoteRepoKey({
+      provider: 'github',
+      baseUrl: 'https://github.com',
+      repoPath: privateRepo.repoFullName,
+    });
+    const gitlabKey = remoteRepoKey({
+      provider: 'gitlab',
+      baseUrl: gitlabRepo.baseUrl,
+      repoPath: gitlabRepo.repoFullName,
+    });
+
+    const localMachine = {
+      machineId: 'machine-local' as MachineId,
+      canListGitHubPrs: true,
+      canListGitLabMrs: true,
+      isLocal: true,
+      localRepoKeys: new Set([privateKey]),
+    };
+    const sharedMachine = {
+      machineId: 'machine-shared' as MachineId,
+      canListGitHubPrs: false,
+      canListGitLabMrs: true,
+      isLocal: false,
+      localRepoKeys: new Set([privateKey, gitlabKey]),
+    };
+
+    // Local-only desktop: never uses hosted or public; uses local v3 machine for GitHub and matching machine for GitLab.
+    const localPlans = planRepoPullRequestFetches({
+      enabled: true,
+      isLocalPlatform: true,
+      workspaceId: 'local-ws',
+      legacyStatus: 'allowed',
+      githubStatus: 'allowed',
+      hostedReposSettled: true,
+      hostedRepoByKey: hostedMap,
+      candidateRepos: [privateRepo, gitlabRepo],
+      machineCandidates: [sharedMachine, localMachine],
+    });
+    expect(localPlans).toEqual([
+      {
+        repoKey: privateKey,
+        repoFullName: 'corp/secret-repo',
+        mode: 'machine_github',
+        machineId: 'machine-local',
+        allowPublicFallback: false,
+      },
+      {
+        repoKey: gitlabKey,
+        repoFullName: 'team/service',
+        baseUrl: 'https://git.corp.internal/gitlab',
+        mode: 'machine_gitlab',
+        machineId: 'machine-shared',
+      },
+    ]);
+
+    // Shared non-owned machine only -> NEVER selected for machine_github, still allowed for GitLab.
+    const sharedOnlyE2ee = planRepoPullRequestFetches({
+      enabled: true,
+      isLocalPlatform: false,
+      workspaceId: 'ws-e2ee',
+      legacyStatus: 'blocked',
+      githubStatus: 'blocked',
+      hostedReposSettled: true,
+      hostedRepoByKey: new Map(),
+      candidateRepos: [privateRepo, gitlabRepo],
+      machineCandidates: [sharedMachine],
+    });
+    expect(sharedOnlyE2ee).toEqual([
+      {
+        repoKey: gitlabKey,
+        repoFullName: 'team/service',
+        baseUrl: 'https://git.corp.internal/gitlab',
+        mode: 'machine_gitlab',
+        machineId: 'machine-shared',
+      },
+    ]);
+
+    // Plaintext cloud desktop: hosted wins Tier 1; unlinked GitHub uses local v3 machine with public fallback enabled.
+    const hybridPlans = planRepoPullRequestFetches({
+      enabled: true,
+      isLocalPlatform: false,
+      workspaceId: 'ws-plain',
+      legacyStatus: 'allowed',
+      githubStatus: 'allowed',
+      hostedReposSettled: true,
+      hostedRepoByKey: hostedMap,
+      candidateRepos: [privateRepo, hostedRepo],
+      machineCandidates: [localMachine],
+    });
+    expect(hybridPlans).toEqual([
+      {
+        repoKey: LODY_REPO_KEY,
+        repoFullName: 'LodyAI/Lody',
+        mode: 'hosted',
+        repositoryId: 123,
+      },
+      {
+        repoKey: privateKey,
+        repoFullName: 'corp/secret-repo',
+        mode: 'machine_github',
+        machineId: 'machine-local',
+        allowPublicFallback: true,
+      },
+    ]);
+
+    // E2EE owned remote machine uses machine_github with allowPublicFallback strictly false.
+    const e2eeOwned = planRepoPullRequestFetches({
+      enabled: true,
+      isLocalPlatform: false,
+      workspaceId: 'ws-e2ee',
+      legacyStatus: 'blocked',
+      githubStatus: 'blocked',
+      hostedReposSettled: true,
+      hostedRepoByKey: new Map(),
+      candidateRepos: [privateRepo],
+      machineCandidates: [
+        {
+          machineId: 'machine-owned-remote' as MachineId,
+          canListGitHubPrs: true,
+          canListGitLabMrs: true,
+          isLocal: false,
+        },
+      ],
+    });
+    expect(e2eeOwned).toEqual([
+      {
+        repoKey: privateKey,
+        repoFullName: 'corp/secret-repo',
+        mode: 'machine_github',
+        machineId: 'machine-owned-remote',
+        allowPublicFallback: false,
+      },
+    ]);
+  });
+
+  it('prefers machines with local repo checkout, then session-preferred machine, then local machine', () => {
+    const repoA = {
+      provider: 'github' as const,
+      baseUrl: 'https://github.com',
+      repoFullName: 'acme/alpha',
+    };
+    const repoAKey = remoteRepoKey({
+      provider: 'github',
+      baseUrl: 'https://github.com',
+      repoPath: repoA.repoFullName,
+    });
+    const mRemote = {
+      machineId: 'm-remote' as MachineId,
+      canListGitHubPrs: true,
+      canListGitLabMrs: true,
+      isLocal: false,
+    };
+    const mLocal = {
+      machineId: 'm-local' as MachineId,
+      canListGitHubPrs: true,
+      canListGitLabMrs: true,
+      isLocal: true,
+    };
+
+    const withPreferred = planRepoPullRequestFetches({
+      enabled: true,
+      isLocalPlatform: false,
+      workspaceId: 'ws-e2ee',
+      legacyStatus: 'blocked',
+      githubStatus: 'blocked',
+      hostedReposSettled: true,
+      hostedRepoByKey: new Map(),
+      candidateRepos: [repoA],
+      machineCandidates: [mRemote, mLocal],
+      preferredMachineByRepoKey: new Map([[repoAKey, 'm-remote' as MachineId]]),
+    });
+    expect(withPreferred[0]).toMatchObject({ mode: 'machine_github', machineId: 'm-remote' });
+
+    const withoutPreferred = planRepoPullRequestFetches({
+      enabled: true,
+      isLocalPlatform: false,
+      workspaceId: 'ws-e2ee',
+      legacyStatus: 'blocked',
+      githubStatus: 'blocked',
+      hostedReposSettled: true,
+      hostedRepoByKey: new Map(),
+      candidateRepos: [repoA],
+      machineCandidates: [mRemote, mLocal],
+    });
+    expect(withoutPreferred[0]).toMatchObject({ mode: 'machine_github', machineId: 'm-local' });
+  });
 });

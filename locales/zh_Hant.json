@@ -9553,6 +9553,7 @@
   "prs.group.flat": "平鋪列表",
   "prs.sort.attention": "優先待處理",
   "prs.sort.updated": "最近更新",
+  "prs.notice.localSessionDerivedOnly": "目前顯示來自你歷史與活躍對話的拉取請求檢視。在本機登入 GitHub CLI (gh) 或設定 GitLab 後，可補齊儲存庫全量拉取請求與即時狀態。",
   "prs.notice.sessionDerivedOnly": "目前顯示來自你歷史與活躍對話的拉取請求檢視。前往設定授權 GitHub 後，可補齊儲存庫全量拉取請求與即時審查詳情。",
   "prs.notice.connectGitHub": "連接 GitHub",
   "prs.notice.remoteError": "部分遠端拉取請求重新整理失敗：{{message}}",

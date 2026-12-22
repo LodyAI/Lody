@@ -1,8 +1,13 @@
 import {
+  formatPullRequestUrl,
+  normalizeRepoPathSegments,
+  parsePullRequestUrl,
+  remoteRepoKey,
   sniffLooksLikeText,
   type GitHostBranchListResult,
   type GitHostDeploymentStatus,
   type GitHostEnvironmentDeployment,
+  type GitHostPullRequestListState,
   GitHostMrActionInput,
   GitHostMrActionResult,
   GitHostMrChangesPayload,
@@ -21,10 +26,12 @@ import {
   GitHubReviewComment,
   GitHubReviewThread,
   GitHubUser,
+  type RemotePullRequestSummary,
 } from '@lody/shared';
 import {
   classifyGitLabCiStatus,
   classifyGitLabMergeability,
+  mapGitLabMergeRequestStatus,
   parseNextPageHeader,
   type GitLabInstanceConfig,
 } from './gitlab-protocol';
@@ -1312,4 +1319,155 @@ export async function listGitLabBranches(
     branches: branchNames,
     ...(nextPage ? { nextPage } : {}),
   };
+}
+
+function parseTimestampMs(raw: unknown): number | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/**
+ * List read-only Merge Request summaries for one GitLab repository using the
+ * interactive transport lane and canonical `gitlab-protocol` classifiers.
+ */
+export async function listGitLabMergeRequests(
+  transport: GitLabTransport,
+  args: ApiAuth & {
+    repoPath: string;
+    states?: GitHostPullRequestListState;
+    limit?: number;
+  }
+): Promise<RemotePullRequestSummary[]> {
+  const base = transport.resolveProjectApiBase(args.instance, args.repoPath);
+  const gitlabState =
+    args.states === 'merged'
+      ? 'merged'
+      : args.states === 'closed'
+        ? 'closed'
+        : args.states === 'all'
+          ? 'all'
+          : 'opened';
+  const perPage = Math.max(1, Math.min(50, Math.trunc(args.limit ?? 50)));
+  const params = new URLSearchParams({
+    state: gitlabState,
+    order_by: 'updated_at',
+    sort: 'desc',
+    per_page: String(perPage),
+    with_merge_status_recheck: 'false',
+  });
+
+  const { data } = await transport.restJson<unknown[]>(
+    args,
+    `${base}/merge_requests?${params.toString()}`
+  );
+
+  const canonicalRepoPath =
+    normalizeRepoPathSegments(args.repoPath)?.join('/') ??
+    args.repoPath.trim().replace(/^\/+|\/+$/g, '');
+  const repoKey = remoteRepoKey({
+    provider: 'gitlab',
+    baseUrl: args.instance.baseUrl,
+    repoPath: canonicalRepoPath,
+  });
+
+  const summaries: RemotePullRequestSummary[] = [];
+  for (const raw of Array.isArray(data) ? data : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const mr = raw as Record<string, unknown>;
+    const iid = typeof mr.iid === 'number' ? mr.iid : Number(mr.iid);
+    if (!Number.isSafeInteger(iid) || iid <= 0) continue;
+
+    const status = mapGitLabMergeRequestStatus(
+      typeof mr.state === 'string' ? mr.state : null,
+      mr.draft === true,
+      mr.work_in_progress === true
+    );
+    if (!status) continue;
+
+    const canonicalUrl = formatPullRequestUrl({
+      provider: 'gitlab',
+      baseUrl: args.instance.baseUrl,
+      repoFullName: canonicalRepoPath,
+      number: iid,
+    });
+    const rawWebUrl = typeof mr.web_url === 'string' ? mr.web_url.trim() : '';
+    const url = (rawWebUrl || canonicalUrl).slice(0, 1024);
+    const key = (
+      parsePullRequestUrl(url)?.key ??
+      parsePullRequestUrl(canonicalUrl)?.key ??
+      canonicalUrl.toLowerCase()
+    ).slice(0, 1024);
+
+    const headPipeline =
+      mr.head_pipeline && typeof mr.head_pipeline === 'object'
+        ? (mr.head_pipeline as Record<string, unknown>)
+        : null;
+    const ci =
+      classifyGitLabCiStatus(typeof headPipeline?.status === 'string' ? headPipeline.status : null)
+        ?.compactState ?? null;
+
+    const isOpen = status === 'open' || status === 'draft';
+    const merge = isOpen
+      ? classifyGitLabMergeability({
+          detailedMergeStatus:
+            typeof mr.detailed_merge_status === 'string' ? mr.detailed_merge_status : null,
+          mergeStatus: typeof mr.merge_status === 'string' ? mr.merge_status : null,
+          hasConflicts: mr.has_conflicts === true,
+          draft: status === 'draft',
+        }).compactState
+      : null;
+
+    const author =
+      mr.author && typeof mr.author === 'object' ? (mr.author as Record<string, unknown>) : null;
+    const authorLogin =
+      typeof author?.username === 'string' && author.username.trim()
+        ? author.username.trim().slice(0, 256)
+        : undefined;
+    const authorAvatarUrl =
+      typeof author?.avatar_url === 'string' && author.avatar_url.trim()
+        ? author.avatar_url.trim().slice(0, 1024)
+        : undefined;
+    const headRefName =
+      typeof mr.source_branch === 'string' && mr.source_branch.trim()
+        ? mr.source_branch.trim().slice(0, 512)
+        : undefined;
+    const baseRefName =
+      typeof mr.target_branch === 'string' && mr.target_branch.trim()
+        ? mr.target_branch.trim().slice(0, 512)
+        : undefined;
+    const createdAtMs = parseTimestampMs(mr.created_at) ?? undefined;
+    const updatedAtMs = parseTimestampMs(mr.updated_at) ?? createdAtMs ?? 0;
+    const commentCount =
+      typeof mr.user_notes_count === 'number' &&
+      Number.isInteger(mr.user_notes_count) &&
+      mr.user_notes_count >= 0
+        ? mr.user_notes_count
+        : undefined;
+
+    summaries.push({
+      key,
+      provider: 'gitlab',
+      baseUrl: args.instance.baseUrl,
+      repoFullName: canonicalRepoPath,
+      repoKey,
+      number: iid,
+      url,
+      title: (typeof mr.title === 'string' ? mr.title.trim() : '').slice(0, 1024),
+      status,
+      displayStatus: status,
+      ...(authorLogin ? { authorLogin } : {}),
+      ...(authorAvatarUrl ? { authorAvatarUrl } : {}),
+      ...(headRefName ? { headRefName } : {}),
+      ...(baseRefName ? { baseRefName } : {}),
+      updatedAtMs,
+      ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+      ci,
+      merge,
+      reviewDecision: null,
+      ...(commentCount !== undefined ? { commentCount } : {}),
+    });
+  }
+
+  return summaries;
 }

@@ -9553,6 +9553,7 @@
   "prs.group.flat": "フラット表示",
   "prs.sort.attention": "要対応順",
   "prs.sort.updated": "更新日時順",
+  "prs.notice.localSessionDerivedOnly": "会話に紐づくプルリクエストを表示しています。このマシンで GitHub CLI (gh) にサインインするか GitLab を設定すると、リポジトリ全体の PR を確認できます。",
   "prs.notice.sessionDerivedOnly": "会話に紐づくプルリクエストを表示しています。設定で GitHub を連携すると、リポジトリ全体の PR やレビュー状況も確認できます。",
   "prs.notice.connectGitHub": "GitHub を連携",
   "prs.notice.remoteError": "一部のリモート PR を更新できませんでした: {{message}}",

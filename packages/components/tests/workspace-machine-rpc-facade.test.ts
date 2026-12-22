@@ -1544,6 +1544,51 @@ describe('rpc-secret peer requirements in the facade', () => {
     expect(result.ok ? '' : result.error).not.toMatch(/could not be prepared/);
   });
 
+  it('requires gitHostControl v3 before sending list-github-prs or list-gitlab-mrs', async () => {
+    const sent: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+        gitHostControl: 2,
+        rpcSecretV2: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestMachineGitHostControl: async (params: unknown) => {
+            sent.push(params);
+            return null;
+          },
+        }) as never,
+    });
+    const ghRes = await facade.requestMachineGitHostControl(remoteMachineId, {
+      action: 'list-github-prs',
+      repoFullName: 'LodyAI/Lody',
+    });
+    const glRes = await facade.requestMachineGitHostControl(remoteMachineId, {
+      action: 'list-gitlab-mrs',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://gitlab.com',
+        repoPath: 'team/app',
+      },
+    });
+    expect(sent).toEqual([]);
+    expect(ghRes).toMatchObject({
+      type: 'machine/git-host-control',
+      ok: false,
+      error: expect.stringMatching(/Pull Requests and Merge Requests/i),
+    });
+    expect(glRes).toMatchObject({
+      type: 'machine/git-host-control',
+      ok: false,
+      error: expect.stringMatching(/Pull Requests and Merge Requests/i),
+    });
+  });
+
   it('decrypts large remote Sorbet model catalogs (>30 KB)', async () => {
     const configId = 'sorbet-config' as import('@lody/shared').AgentConfigId;
     const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');

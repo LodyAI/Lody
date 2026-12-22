@@ -9550,6 +9550,7 @@
   "prs.group.flat": "Flat list",
   "prs.sort.attention": "Attention first",
   "prs.sort.updated": "Recently updated",
+  "prs.notice.localSessionDerivedOnly": "Showing pull requests observed from your conversations. Sign in with GitHub CLI (gh) or configure GitLab on this machine to include all repository pull requests.",
   "prs.notice.sessionDerivedOnly": "Showing pull requests observed from your conversations. Connect GitHub in Settings to include all repository pull requests and live review status.",
   "prs.notice.connectGitHub": "Connect GitHub",
   "prs.notice.remoteError": "Some remote pull requests could not be refreshed: {{message}}",

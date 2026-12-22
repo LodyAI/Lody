@@ -9553,6 +9553,7 @@
   "prs.group.flat": "Liste simple",
   "prs.sort.attention": "Priorité aux actions",
   "prs.sort.updated": "Récemment mises à jour",
+  "prs.notice.localSessionDerivedOnly": "Affichage des pull requests issues de vos conversations. Connectez-vous avec GitHub CLI (gh) ou configurez GitLab sur cette machine pour inclure toutes les PR du dépôt.",
   "prs.notice.sessionDerivedOnly": "Affichage des pull requests issues de vos conversations. Connectez GitHub dans les Paramètres pour inclure toutes les PR du dépôt et les revues en direct.",
   "prs.notice.connectGitHub": "Connecter GitHub",
   "prs.notice.remoteError": "Impossible d’actualiser certaines pull requests distantes : {{message}}",

@@ -5,13 +5,18 @@ import {
   DEFAULT_GITHUB_BASE_URL,
   GitHubPermissionError,
   githubFetchRepoPullRequests,
+  machineSupportsGitHostControl,
   remoteRepoKey,
+  type MachineId,
   type PrOverviewKnownRepo,
   type PrOverviewStateFilter,
   type RemotePullRequestSummary,
 } from '@lody/shared';
 import { usePlatform } from '@lody/platform/react';
 import { userAtom } from '@/atoms';
+import { localCliStartingAtom, localMachineIdAtom } from '@/atoms/local-probe';
+import { realOnlineMachineIdsAtom } from '@/atoms/presence';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import {
   subscribeGitHubWorkspaceInvalidation,
@@ -19,6 +24,9 @@ import {
 } from '@/lib/github-token';
 import type { LegacyWorkspaceQueryStatus } from '@/lib/legacy-workspace-admission';
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from './use-github-workspace';
+import { useVisibleLocalProjects } from './use-visible-local-projects';
+import { useVisibleMachineMetas } from './use-visible-machine-metas';
+import { useVisibleMachineIdSet } from './use-visible-session-metas';
 import { useLegacyWorkspaceQueryStatus } from './use-workspace-feature';
 
 const DEFAULT_MAX_ALL_REPOS = 8;
@@ -26,17 +34,51 @@ const DEFAULT_MAX_PUBLIC_REPOS = 4;
 const PR_OVERVIEW_STALE_TIME_MS = 60_000;
 const PR_OVERVIEW_GC_TIME_MS = 5 * 60_000;
 
-export type RepoFetchPlan = {
-  repoKey: string;
-  repoFullName: string;
-  mode: 'hosted' | 'public';
-  repositoryId?: number;
+export type MachinePrFetchCandidate = {
+  machineId: MachineId;
+  /** True when the daemon can safely serve `list-github-prs` (local IPC or E2EE owned machine). */
+  canListGitHubPrs: boolean;
+  /** True when the daemon is reachable online and supports `machine/git-host-control` v3. */
+  canListGitLabMrs: boolean;
+  /** True when this is the local desktop's own machine. */
+  isLocal: boolean;
+  /** Canonical repo keys registered as local projects on this machine. */
+  localRepoKeys?: ReadonlySet<string>;
 };
+
+export type RepoFetchPlan =
+  | {
+      repoKey: string;
+      repoFullName: string;
+      mode: 'hosted';
+      repositoryId?: number;
+    }
+  | {
+      repoKey: string;
+      repoFullName: string;
+      mode: 'machine_github';
+      machineId: MachineId;
+      /** True only when Tier 3 anonymous public REST fallback is allowed if local `gh` is absent. */
+      allowPublicFallback: boolean;
+    }
+  | {
+      repoKey: string;
+      repoFullName: string;
+      baseUrl: string;
+      mode: 'machine_gitlab';
+      machineId: MachineId;
+    }
+  | {
+      repoKey: string;
+      repoFullName: string;
+      mode: 'public';
+    };
 
 type RepoFetchResult = {
   repoKey: string;
   prs: RemotePullRequestSummary[];
   accessible: boolean;
+  publicReadable: boolean;
 };
 
 export type PlanRepoPullRequestFetchesInput = {
@@ -50,20 +92,51 @@ export type PlanRepoPullRequestFetchesInput = {
   hostedRepoByKey: ReadonlyMap<string, { fullName: string; id?: number }>;
   /** Candidate repos ordered by relevance (active PRs/sessions first). */
   candidateRepos: readonly PrOverviewKnownRepo[];
+  /** Reachable v3 machines eligible for Tier 2 machine-local PR/MR listing. */
+  machineCandidates?: readonly MachinePrFetchCandidate[];
+  /** Optional session-derived preferred machine per canonical repo key. */
+  preferredMachineByRepoKey?: ReadonlyMap<string, MachineId>;
   selectedRepoKey?: string | null;
   maxAllRepos?: number;
   maxPublicRepos?: number;
 };
 
+function pickMachineForRepo(
+  candidates: readonly MachinePrFetchCandidate[],
+  provider: 'github' | 'gitlab',
+  repoKey: string,
+  preferredMachineId?: MachineId
+): MachinePrFetchCandidate | null {
+  const eligible = candidates.filter((candidate) =>
+    provider === 'github' ? candidate.canListGitHubPrs : candidate.canListGitLabMrs
+  );
+  if (eligible.length === 0) return null;
+
+  // 1. Prefer a machine that already has this repo registered as a local project (local machine wins ties).
+  const withLocalRepo = eligible.filter((candidate) => candidate.localRepoKeys?.has(repoKey));
+  if (withLocalRepo.length > 0) {
+    return withLocalRepo.find((candidate) => candidate.isLocal) ?? withLocalRepo[0]!;
+  }
+
+  // 2. Prefer the machine associated with the repo's most recent linked session.
+  if (preferredMachineId) {
+    const preferred = eligible.find((candidate) => candidate.machineId === preferredMachineId);
+    if (preferred) return preferred;
+  }
+
+  // 3. Prefer the local desktop machine, then deterministic first eligible machine.
+  return eligible.find((candidate) => candidate.isLocal) ?? eligible[0]!;
+}
+
 /**
- * Pure fetch planner enforcing privacy, E2EE, and local-only boundaries:
- * - Local-only desktop builds never issue outbound GitHub requests (Layer 1 stays local).
- * - E2EE workspaces (`legacyStatus === 'blocked'`) and pending admission (`'pending'`)
- *   NEVER issue unauthenticated public probes, so private repo names cannot leak out.
- * - While hosted workspace repositories are still loading, public probes wait so
- *   authorized private repos never fall through to anonymous 404 requests.
- * - Hosted repos with active/recent sessions (earlier in `candidateRepos`) are
- *   prioritized ahead of dormant workspace repos when capped at `maxAllRepos`.
+ * Pure fetch planner enforcing privacy, E2EE, ownership, and local-only boundaries:
+ * - Tier 1 (`hosted`): Authorized workspace GitHub repos via hosted token (cloud builds only).
+ * - Tier 2 (`machine_github` / `machine_gitlab`): Direct machine-local `gh` / GitLab RPC on
+ *   reachable v3 machines — works in local-only desktop, E2EE, and unlinked cloud workspaces
+ *   without touching Lody product cloud. `machine_github` is strictly limited to local IPC or
+ *   E2EE owned machines so shared teammates never borrow the owner's `gh` credentials.
+ * - Tier 3 (`public`): Anonymous GitHub REST fallback ONLY for plaintext cloud workspaces once
+ *   hosted repositories have settled — NEVER in local-only desktop, E2EE, or pending admission.
  */
 export function planRepoPullRequestFetches({
   enabled,
@@ -74,42 +147,67 @@ export function planRepoPullRequestFetches({
   hostedReposSettled,
   hostedRepoByKey,
   candidateRepos,
+  machineCandidates = [],
+  preferredMachineByRepoKey,
   selectedRepoKey,
   maxAllRepos = DEFAULT_MAX_ALL_REPOS,
   maxPublicRepos = DEFAULT_MAX_PUBLIC_REPOS,
 }: PlanRepoPullRequestFetchesInput): RepoFetchPlan[] {
-  if (!enabled || isLocalPlatform) return [];
+  if (!enabled) return [];
 
-  const allowHosted = Boolean(workspaceId && githubStatus === 'allowed');
+  const allowHosted = Boolean(!isLocalPlatform && workspaceId && githubStatus === 'allowed');
   const allowPublicFallback =
-    legacyStatus === 'allowed' && githubStatus !== 'pending' && hostedReposSettled;
+    !isLocalPlatform &&
+    legacyStatus === 'allowed' &&
+    githubStatus !== 'pending' &&
+    hostedReposSettled;
+  const allowMachineGitHubRpc =
+    isLocalPlatform || (legacyStatus !== 'pending' && githubStatus !== 'pending' && hostedReposSettled);
+  const allowMachineGitLabRpc = isLocalPlatform || legacyStatus !== 'pending';
 
-  // Build ordered github.com candidate map: session/recent repos first, then remaining hosted repos.
+  // Build ordered candidate map (GitHub + GitLab): session/recent repos first, then remaining hosted repos.
   const orderedCandidates = new Map<string, PrOverviewKnownRepo>();
   for (const repo of candidateRepos) {
-    if (repo.provider !== 'github' || repo.baseUrl.toLowerCase() !== DEFAULT_GITHUB_BASE_URL) {
+    if (repo.provider === 'github' && repo.baseUrl.toLowerCase() !== DEFAULT_GITHUB_BASE_URL) {
       continue;
     }
     const key = remoteRepoKey({
-      provider: 'github',
-      baseUrl: DEFAULT_GITHUB_BASE_URL,
+      provider: repo.provider,
+      baseUrl: repo.provider === 'github' ? DEFAULT_GITHUB_BASE_URL : repo.baseUrl,
       repoPath: repo.repoFullName,
     });
     if (!orderedCandidates.has(key)) {
       orderedCandidates.set(key, repo);
     }
   }
-  for (const [key, hosted] of hostedRepoByKey) {
-    if (!orderedCandidates.has(key)) {
-      orderedCandidates.set(key, {
-        provider: 'github',
-        baseUrl: DEFAULT_GITHUB_BASE_URL,
-        repoFullName: hosted.fullName,
-      });
+  if (!isLocalPlatform) {
+    for (const [key, hosted] of hostedRepoByKey) {
+      if (!orderedCandidates.has(key)) {
+        orderedCandidates.set(key, {
+          provider: 'github',
+          baseUrl: DEFAULT_GITHUB_BASE_URL,
+          repoFullName: hosted.fullName,
+        });
+      }
     }
   }
 
   const toPlan = (key: string, repo: PrOverviewKnownRepo): RepoFetchPlan | null => {
+    const preferredMachineId = preferredMachineByRepoKey?.get(key);
+
+    if (repo.provider === 'gitlab') {
+      if (!allowMachineGitLabRpc) return null;
+      const machine = pickMachineForRepo(machineCandidates, 'gitlab', key, preferredMachineId);
+      if (!machine) return null;
+      return {
+        repoKey: key,
+        repoFullName: repo.repoFullName,
+        baseUrl: repo.baseUrl,
+        mode: 'machine_gitlab',
+        machineId: machine.machineId,
+      };
+    }
+
     const hosted = hostedRepoByKey.get(key);
     if (hosted && allowHosted) {
       return {
@@ -119,6 +217,20 @@ export function planRepoPullRequestFetches({
         repositoryId: hosted.id,
       };
     }
+
+    if (allowMachineGitHubRpc) {
+      const machine = pickMachineForRepo(machineCandidates, 'github', key, preferredMachineId);
+      if (machine) {
+        return {
+          repoKey: key,
+          repoFullName: repo.repoFullName,
+          mode: 'machine_github',
+          machineId: machine.machineId,
+          allowPublicFallback,
+        };
+      }
+    }
+
     if (!allowPublicFallback) {
       return null;
     }
@@ -137,26 +249,32 @@ export function planRepoPullRequestFetches({
   }
 
   const hostedPlans: RepoFetchPlan[] = [];
+  const machinePlans: RepoFetchPlan[] = [];
   const publicPlans: RepoFetchPlan[] = [];
   for (const [key, repo] of orderedCandidates) {
     const plan = toPlan(key, repo);
     if (!plan) continue;
     if (plan.mode === 'hosted') {
       hostedPlans.push(plan);
-    } else {
+    } else if (plan.mode === 'public') {
       publicPlans.push(plan);
+    } else {
+      machinePlans.push(plan);
     }
   }
 
   const selectedHosted = hostedPlans.slice(0, maxAllRepos);
-  const remainingBudget = Math.max(0, maxAllRepos - selectedHosted.length);
+  const afterHostedBudget = Math.max(0, maxAllRepos - selectedHosted.length);
+  const selectedMachine = machinePlans.slice(0, afterHostedBudget);
+  const remainingBudget = Math.max(0, afterHostedBudget - selectedMachine.length);
   const selectedPublic = publicPlans.slice(0, Math.min(remainingBudget, maxPublicRepos));
-  return [...selectedHosted, ...selectedPublic];
+  return [...selectedHosted, ...selectedMachine, ...selectedPublic];
 }
 
 export type UseRepoPullRequestsOptions = {
   workspaceId?: string | null;
   candidateRepos: readonly PrOverviewKnownRepo[];
+  preferredMachineByRepoKey?: ReadonlyMap<string, MachineId>;
   selectedRepoKey?: string | null;
   stateFilter: PrOverviewStateFilter;
   enabled?: boolean;
@@ -168,6 +286,7 @@ export type UseRepoPullRequestsResult = {
   hostedRepos: PrOverviewKnownRepo[];
   hostedRepoKeys: ReadonlySet<string>;
   publicReadableRepoKeys: ReadonlySet<string>;
+  machineAccessibleRepoKeys: ReadonlySet<string>;
   hasHostedGitHub: boolean;
   hasAnyRemoteAccess: boolean;
   canRefresh: boolean;
@@ -178,9 +297,31 @@ export type UseRepoPullRequestsResult = {
   refetch: () => void;
 };
 
+async function fetchPublicGitHubPrsSafely(
+  repoKey: string,
+  repoFullName: string,
+  stateFilter: PrOverviewStateFilter,
+  signal: AbortSignal
+): Promise<RepoFetchResult> {
+  try {
+    const prs = await githubFetchRepoPullRequests('', repoFullName, {
+      states: stateFilter,
+      limit: 30,
+      signal,
+    });
+    return { repoKey, prs, accessible: true, publicReadable: true };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
+    return { repoKey, prs: [], accessible: false, publicReadable: false };
+  }
+}
+
 export function useRepoPullRequests({
   workspaceId,
   candidateRepos,
+  preferredMachineByRepoKey,
   selectedRepoKey,
   stateFilter,
   enabled = true,
@@ -189,6 +330,14 @@ export function useRepoPullRequests({
   const queryClient = useQueryClient();
   const platform = usePlatform();
   const accountId = useAtomValue(userAtom)?.id ?? null;
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const localCliStarting = useAtomValue(localCliStartingAtom);
+  const realOnlineMachineIds = useAtomValue(realOnlineMachineIdsAtom);
+  const workspaceRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const { machines: visibleMachines } = useVisibleMachineMetas({ includeMachineFlock: false });
+  const { ownedMachineIds } = useVisibleMachineIdSet();
+  const localProjectIndex = useVisibleLocalProjects({ includeMachineFlock: false });
+
   const isLocalPlatform = platform.kind === 'local';
   const legacyStatus = useLegacyWorkspaceQueryStatus(workspaceId);
   const githubStatus = useGithubWorkspaceStatus(workspaceId);
@@ -255,6 +404,63 @@ export function useRepoPullRequests({
     [hostedRepoByKey]
   );
 
+  const localRepoKeysByMachine = useMemo(() => {
+    const map = new Map<MachineId, Set<string>>();
+    for (const entry of localProjectIndex.projects.values()) {
+      let key: string | null = null;
+      if (entry.project.remoteRepo) {
+        key = remoteRepoKey(entry.project.remoteRepo);
+      } else if (entry.project.githubRepoFullName) {
+        key = remoteRepoKey({
+          provider: 'github',
+          baseUrl: DEFAULT_GITHUB_BASE_URL,
+          repoPath: entry.project.githubRepoFullName,
+        });
+      }
+      if (!key) continue;
+      let set = map.get(entry.machineId);
+      if (!set) {
+        set = new Set<string>();
+        map.set(entry.machineId, set);
+      }
+      set.add(key);
+    }
+    return map;
+  }, [localProjectIndex.projects]);
+
+  const machineCandidates = useMemo<MachinePrFetchCandidate[]>(() => {
+    if (!workspaceRuntime) return [];
+    const list: MachinePrFetchCandidate[] = [];
+    for (const [machineId, machine] of visibleMachines) {
+      const isLocal = machineId === localMachineId;
+      const isReachable = (isLocal && !localCliStarting) || realOnlineMachineIds.has(machineId);
+      if (!isReachable || !machineSupportsGitHostControl(machine, 3)) {
+        continue;
+      }
+      const isOwned = isLocal || ownedMachineIds.has(machineId);
+      // Ambient `gh` listing requires verified local IPC or E2EE machine-owner identity.
+      const canListGitHubPrs = isLocal || (!isLocalPlatform && legacyStatus === 'blocked' && isOwned);
+      list.push({
+        machineId,
+        canListGitHubPrs,
+        canListGitLabMrs: true,
+        isLocal,
+        localRepoKeys: localRepoKeysByMachine.get(machineId),
+      });
+    }
+    return list;
+  }, [
+    isLocalPlatform,
+    legacyStatus,
+    localCliStarting,
+    localMachineId,
+    localRepoKeysByMachine,
+    ownedMachineIds,
+    realOnlineMachineIds,
+    visibleMachines,
+    workspaceRuntime,
+  ]);
+
   const hasHostedGitHub = !isLocalPlatform && githubStatus === 'allowed' && hostedRepoByKey.size > 0;
   const hostedReposSettled = !canQueryHostedRepos || workspaceRepos !== undefined;
 
@@ -269,6 +475,8 @@ export function useRepoPullRequests({
         hostedReposSettled,
         hostedRepoByKey,
         candidateRepos,
+        machineCandidates,
+        preferredMachineByRepoKey,
         selectedRepoKey,
         maxAllRepos,
       }),
@@ -280,15 +488,18 @@ export function useRepoPullRequests({
       hostedReposSettled,
       isLocalPlatform,
       legacyStatus,
+      machineCandidates,
       maxAllRepos,
+      preferredMachineByRepoKey,
       selectedRepoKey,
       workspaceId,
     ]
   );
 
   const queryResults = useQueries({
-    queries: fetchPlans.map((plan) => ({
-      queryKey:
+    queries: fetchPlans.map((plan) => {
+      const isMachinePlan = plan.mode === 'machine_github' || plan.mode === 'machine_gitlab';
+      const queryKey =
         plan.mode === 'hosted'
           ? ([
               'pr-overview-remote',
@@ -298,51 +509,116 @@ export function useRepoPullRequests({
               plan.repoFullName.toLowerCase(),
               stateFilter,
             ] as const)
-          : ([
-              'pr-overview-remote',
-              'public',
-              'public',
-              plan.repoFullName.toLowerCase(),
-              stateFilter,
-            ] as const),
-      enabled,
-      staleTime: PR_OVERVIEW_STALE_TIME_MS,
-      gcTime: PR_OVERVIEW_GC_TIME_MS,
-      retry: false,
-      queryFn: async ({ signal }: { signal: AbortSignal }): Promise<RepoFetchResult> => {
-        if (plan.mode === 'hosted' && workspaceId) {
-          const prs = await withGitHubTokenRetry(
-            workspaceId,
+          : isMachinePlan
+            ? ([
+                'machine-rpc',
+                workspaceId ?? 'local',
+                plan.machineId,
+                'git-host-pr-overview',
+                accountId ?? 'anon',
+                plan.mode,
+                plan.repoKey,
+                stateFilter,
+              ] as const)
+            : ([
+                'pr-overview-remote',
+                'public',
+                'public',
+                plan.repoFullName.toLowerCase(),
+                stateFilter,
+              ] as const);
+
+      return {
+        queryKey,
+        enabled: enabled && (!isMachinePlan || workspaceRuntime !== null),
+        staleTime: PR_OVERVIEW_STALE_TIME_MS,
+        gcTime: PR_OVERVIEW_GC_TIME_MS,
+        retry: false,
+        queryFn: async ({ signal }: { signal: AbortSignal }): Promise<RepoFetchResult> => {
+          if (plan.mode === 'hosted' && workspaceId) {
+            const prs = await withGitHubTokenRetry(
+              workspaceId,
+              plan.repoFullName,
+              (token) =>
+                githubFetchRepoPullRequests(token, plan.repoFullName, {
+                  states: stateFilter,
+                  limit: 50,
+                  signal,
+                }),
+              plan.repositoryId
+            );
+            return { repoKey: plan.repoKey, prs, accessible: true, publicReadable: false };
+          }
+
+          if (plan.mode === 'machine_github') {
+            if (!workspaceRuntime) {
+              return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+            }
+            const res = await workspaceRuntime.requestMachineGitHostControl(plan.machineId, {
+              action: 'list-github-prs',
+              repoFullName: plan.repoFullName,
+              states: stateFilter,
+              limit: 50,
+            });
+            if (res.ok && !res.pullRequestsUnavailableReason) {
+              return {
+                repoKey: plan.repoKey,
+                prs: res.pullRequests ?? [],
+                accessible: true,
+                publicReadable: false,
+              };
+            }
+            // In plaintext cloud desktop builds without `gh`, preserve Tier 3 public REST fallback.
+            if (
+              plan.allowPublicFallback &&
+              (!res.ok ||
+                res.pullRequestsUnavailableReason === 'gh_missing' ||
+                res.pullRequestsUnavailableReason === 'gh_not_authenticated')
+            ) {
+              return await fetchPublicGitHubPrsSafely(
+                plan.repoKey,
+                plan.repoFullName,
+                stateFilter,
+                signal
+              );
+            }
+            return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+          }
+
+          if (plan.mode === 'machine_gitlab') {
+            if (!workspaceRuntime) {
+              return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+            }
+            const res = await workspaceRuntime.requestMachineGitHostControl(plan.machineId, {
+              action: 'list-gitlab-mrs',
+              remoteRepo: {
+                provider: 'gitlab',
+                baseUrl: plan.baseUrl,
+                repoPath: plan.repoFullName,
+              },
+              states: stateFilter,
+              limit: 50,
+            });
+            if (res.ok && !res.pullRequestsUnavailableReason) {
+              return {
+                repoKey: plan.repoKey,
+                prs: res.pullRequests ?? [],
+                accessible: true,
+                publicReadable: false,
+              };
+            }
+            return { repoKey: plan.repoKey, prs: [], accessible: false, publicReadable: false };
+          }
+
+          return await fetchPublicGitHubPrsSafely(
+            plan.repoKey,
             plan.repoFullName,
-            (token) =>
-              githubFetchRepoPullRequests(token, plan.repoFullName, {
-                states: stateFilter,
-                limit: 50,
-                signal,
-              }),
-            plan.repositoryId
+            stateFilter,
+            signal
           );
-          return { repoKey: plan.repoKey, prs, accessible: true };
-        }
-        try {
-          const prs = await githubFetchRepoPullRequests('', plan.repoFullName, {
-            states: stateFilter,
-            limit: 30,
-            signal,
-          });
-          return { repoKey: plan.repoKey, prs, accessible: true };
-        } catch (err) {
-          if (err instanceof Error && err.name === 'AbortError') {
-            throw err;
-          }
-          // Private, missing, or rate-limited public probes quietly stay on Layer 1.
-          if (err instanceof GitHubPermissionError) {
-            return { repoKey: plan.repoKey, prs: [], accessible: false };
-          }
-          return { repoKey: plan.repoKey, prs: [], accessible: false };
-        }
-      },
-    })),
+        },
+      };
+    }),
   });
 
   const remotePrs = useMemo(() => {
@@ -358,7 +634,17 @@ export function useRepoPullRequests({
   const publicReadableRepoKeys = useMemo<ReadonlySet<string>>(() => {
     const set = new Set<string>();
     for (const result of queryResults) {
-      if (result.data?.accessible) {
+      if (result.data?.publicReadable) {
+        set.add(result.data.repoKey);
+      }
+    }
+    return set;
+  }, [queryResults]);
+
+  const machineAccessibleRepoKeys = useMemo<ReadonlySet<string>>(() => {
+    const set = new Set<string>();
+    for (const result of queryResults) {
+      if (result.data?.accessible && !result.data.publicReadable) {
         set.add(result.data.repoKey);
       }
     }
@@ -366,8 +652,9 @@ export function useRepoPullRequests({
   }, [queryResults]);
 
   const hasAnyRemoteAccess = useMemo(
-    () => hasHostedGitHub || publicReadableRepoKeys.size > 0,
-    [hasHostedGitHub, publicReadableRepoKeys]
+    () =>
+      hasHostedGitHub || publicReadableRepoKeys.size > 0 || machineAccessibleRepoKeys.size > 0,
+    [hasHostedGitHub, machineAccessibleRepoKeys, publicReadableRepoKeys]
   );
 
   const isFetching = queryResults.some((result) => result.isFetching);
@@ -403,6 +690,7 @@ export function useRepoPullRequests({
     hostedRepos,
     hostedRepoKeys,
     publicReadableRepoKeys,
+    machineAccessibleRepoKeys,
     hasHostedGitHub,
     hasAnyRemoteAccess,
     canRefresh: fetchPlans.length > 0,

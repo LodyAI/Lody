@@ -9697,6 +9697,7 @@
   "prs.group.flat": "Общий список",
   "prs.sort.attention": "Сначала требующие внимания",
   "prs.sort.updated": "Недавно обновлённые",
+  "prs.notice.localSessionDerivedOnly": "Показаны Pull Requests из ваших диалогов. Войдите в GitHub CLI (gh) или настройте GitLab на этой машине, чтобы видеть все PR репозитория.",
   "prs.notice.sessionDerivedOnly": "Показаны Pull Requests из ваших диалогов. Подключите GitHub в настройках, чтобы видеть все PR репозитория и статусы ревью.",
   "prs.notice.connectGitHub": "Подключить GitHub",
   "prs.notice.remoteError": "Не удалось обновить часть удалённых PR: {{message}}",

@@ -9553,6 +9553,7 @@
   "prs.group.flat": "목록 보기",
   "prs.sort.attention": "우선 확인순",
   "prs.sort.updated": "최근 업데이트순",
+  "prs.notice.localSessionDerivedOnly": "대화에서 감지된 Pull Request를 표시하고 있습니다. 이 머신에서 GitHub CLI (gh)에 로그인하거나 GitLab을 구성하면 저장소의 모든 PR을 확인할 수 있습니다.",
   "prs.notice.sessionDerivedOnly": "대화에서 감지된 Pull Request를 표시하고 있습니다. 설정에서 GitHub를 연결하면 저장소의 모든 PR과 실시간 리뷰 상태를 확인할 수 있습니다.",
   "prs.notice.connectGitHub": "GitHub 연결",
   "prs.notice.remoteError": "일부 원격 PR을 새로고침하지 못했습니다: {{message}}",

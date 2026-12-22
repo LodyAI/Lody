@@ -9553,6 +9553,7 @@
   "prs.group.flat": "Lista plana",
   "prs.sort.attention": "Priorizar pendientes",
   "prs.sort.updated": "Actualizadas recientemente",
+  "prs.notice.localSessionDerivedOnly": "Mostrando pull requests detectadas en tus conversaciones. Inicia sesión con GitHub CLI (gh) o configura GitLab en esta máquina para incluir todas las PR del repositorio.",
   "prs.notice.sessionDerivedOnly": "Mostrando pull requests detectadas en tus conversaciones. Conecta GitHub en Ajustes para incluir todas las PR del repositorio y su estado de revisión.",
   "prs.notice.connectGitHub": "Conectar GitHub",
   "prs.notice.remoteError": "No se pudieron actualizar algunas pull requests remotas: {{message}}",
