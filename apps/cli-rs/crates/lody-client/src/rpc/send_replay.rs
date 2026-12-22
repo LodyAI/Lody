@@ -13,9 +13,9 @@ use lody_mobile_projection::{
 };
 use lody_ports::{PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, RoomKey, RoomKind, RoostIndexKey, RoostQuery, RpcResult, WirePath,
+    ClientRequest, RepoError, RoomKey, RoomKind, RoostIndexKey, RoostQuery, RpcResult, WirePath,
 };
-use loro_repo_client::{Namespace, ReadMode, RoostHandle};
+use loro_repo_client::{ClientError, Namespace, ReadMode, RoostHandle};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -1157,15 +1157,20 @@ fn roost_supp_scan_matches_turn(json_val: &Value, tid: &str) -> bool {
     })
 }
 
-/// Strictly zero-write, `:meta`-independent local SQLite outbox probe (`INV-4`, `INV-7`,
-/// `REQ-WRITE-08`, `REQ-WRITE-24`).
+/// Custody-first, zero-write local SQLite outbox probe (`INV-4`, `INV-7`, `REQ-WRITE-08`,
+/// `REQ-WRITE-24`).
 ///
-/// Uses `RepoClient::raw_call` (`ClientRequest::DocRead` and `ClientRequest::RoostRead`) directly:
-/// - ZERO `open_guarded_namespace` / `RepoClient::namespace` registration
-/// - ZERO `CreateRoom` / `ensure_room` / SQLite writes (absent rooms return `RoomNotFound` cleanly)
-/// - ZERO `RoostCompareAndWriteIndex` index mutations
-/// - ZERO dependency on `:meta` presence or `is_roost`
-/// - ZERO network I/O, `current_user_id()`, or `ROOST_WRITER_SEED` disk writes
+/// Single entry point for pre-gate, preflight, and quota rejection paths:
+/// 1. Evaluates `resolve_e2ee_custody_state` FIRST — any `purge_cache: true` state (`Revoked`,
+///    `PendingWipe`, `Wiped`, `Locked`, `AwaitingApproval`, `LocalDataIncompatible`, `Unknown`,
+///    `CorruptCustody`) immediately returns `false` without touching memory caches or SQLite.
+/// 2. Requires `runtime.is_workspace_attached_for_local_probe(ws)` (`!read_only_offline` and
+///    namespace already attached in `runtime`) — never cold-opens unattached/evicted/offline
+///    namespaces, preventing SQLite DB file creation, post-wipe resurrection, or
+///    `RepoEngine::namespace_inner(wake=true)` background pushes.
+/// 3. Uses `RepoClient::raw_call(DocRead | RoostRead)` on the already-attached namespace (zero
+///    `CreateRoom`, zero index mutations, `:meta`-independent) and fails safe (`true`) if an
+///    unreadable `RepoError::AtRest` error is ever surfaced.
 pub(super) async fn is_turn_already_sealed_locally(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
@@ -1176,12 +1181,34 @@ pub(super) async fn is_turn_already_sealed_locally(
     let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    if session_coord.is_some_and(|coord| coord.is_uncertain_input(sid, tid)) {
+
+    let custody =
+        super::roost_access::resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await;
+    let custody_allows_probe = matches!(
+        custody,
+        super::roost_access::CustodyVerdict::Plaintext
+            | super::roost_access::CustodyVerdict::Active(_)
+            | super::roost_access::CustodyVerdict::Terminal {
+                purge_cache: false,
+                ..
+            }
+    );
+    if !custody_allows_probe || !runtime.is_workspace_attached_for_local_probe(ws) {
+        return false;
+    }
+
+    let coord_owned = if session_coord.is_none() {
+        runtime.get_s2_workspace(ws)
+    } else {
+        None
+    };
+    let effective_coord = session_coord.or(coord_owned.as_deref());
+    if effective_coord.is_some_and(|coord| coord.is_uncertain_input(sid, tid)) {
         return true;
     }
 
-    // 1. Probe `:s:<sid>` via zero-write `DocRead` (`mq`, `history`, `humanInputReceipts`).
-    if let Ok(RpcResult::DocSnapshot { value, .. }) = runtime
+    // 1. Probe `:s:<sid>` via zero-room-create `DocRead` (`mq`, `history`, `humanInputReceipts`).
+    match runtime
         .repo_client()
         .raw_call(ClientRequest::DocRead {
             namespace: ws.0.clone(),
@@ -1189,23 +1216,31 @@ pub(super) async fn is_turn_already_sealed_locally(
             path: WirePath(Vec::new()),
         })
         .await
-        && let Ok(root) = json_from_wire_value(value)
     {
-        let in_history = root
-            .get("history")
-            .and_then(Value::as_array)
-            .is_some_and(|hist| {
-                hist.iter().any(|row| {
-                    row.get("role").and_then(Value::as_str) == Some("user")
-                        && row.get("id").and_then(Value::as_str) == Some(tid)
-                })
-            });
-        if doc_has_mq_item(&root, tid) || in_history || doc_has_human_input_receipt(&root, tid) {
-            return true;
+        Ok(RpcResult::DocSnapshot { value, .. }) => {
+            if let Ok(root) = json_from_wire_value(value) {
+                let in_history =
+                    root.get("history")
+                        .and_then(Value::as_array)
+                        .is_some_and(|hist| {
+                            hist.iter().any(|row| {
+                                row.get("role").and_then(Value::as_str) == Some("user")
+                                    && row.get("id").and_then(Value::as_str) == Some(tid)
+                            })
+                        });
+                if doc_has_mq_item(&root, tid)
+                    || in_history
+                    || doc_has_human_input_receipt(&root, tid)
+                {
+                    return true;
+                }
+            }
         }
+        Err(ClientError::Rpc(RepoError::AtRest { .. })) => return true,
+        Err(_) | Ok(_) => {}
     }
 
-    // 2. Probe `{ws}:sh:{sid}` via zero-write `RoostRead` (`CLIENT_ONCE_TURNS_TABLE` written
+    // 2. Probe `{ws}:sh:{sid}` via zero-room-create `RoostRead` (`CLIENT_ONCE_TURNS_TABLE` written
     //    atomically on seal, `MC_IDX_BIZ_TABLE` for indexed turns, and `MC_IDX_SUPP_TABLE`).
     let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
     let once_key = roost_binding_key_b64("message", tid, "primary");
@@ -1237,10 +1272,11 @@ pub(super) async fn is_turn_already_sealed_locally(
                 return true;
             }
         }
+        Err(ClientError::Rpc(RepoError::AtRest { .. })) => return true,
         Err(_) | Ok(_) => return false,
     }
 
-    if let Ok(RpcResult::DocSnapshot { value, .. }) = runtime
+    match runtime
         .repo_client()
         .raw_call(ClientRequest::RoostRead {
             namespace: ws.0.clone(),
@@ -1254,12 +1290,12 @@ pub(super) async fn is_turn_already_sealed_locally(
             },
         })
         .await
-        && let Ok(json_val) = json_from_wire_value(value)
-        && roost_supp_scan_matches_turn(&json_val, tid)
     {
-        return true;
+        Ok(RpcResult::DocSnapshot { value, .. }) => json_from_wire_value(value)
+            .is_ok_and(|json_val| roost_supp_scan_matches_turn(&json_val, tid)),
+        Err(ClientError::Rpc(RepoError::AtRest { .. })) => true,
+        Err(_) | Ok(_) => false,
     }
-    false
 }
 
 /// Maps a pre-write transient/remote-sync failure in `handle_send_turn` to `Unknown` when
@@ -1289,10 +1325,11 @@ pub(super) async fn send_turn_preflight_failure_result(
 }
 
 /// Maps a workspace-level `pregate_workspace_write` failure in `handle_send_turn`:
-/// - Unwritten turns return `NotSent` with ZERO network I/O, ZERO workspace attachment, ZERO
-///   `open_guarded_namespace`, ZERO `CreateRoom`/SQLite writes, and ZERO writer-seed creation
+/// - Unattached, offline, revoked/locked (`purge_cache: true`), or unwritten turns return
+///   `NotSent` with ZERO SQLite opens, ZERO network I/O, and ZERO writer-seed creation
 ///   (`REQ-GATE-10`, `REQ-WRITE-24`, `INV-7`).
-/// - Already-sealed local SQLite turns (independent of `:meta` presence) return `Unknown` (`INV-4`).
+/// - Already-sealed local turns on an attached online workspace with non-purge custody return
+///   `Unknown` (`INV-4`).
 pub(super) async fn send_turn_pregate_failure_result(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
@@ -1300,33 +1337,8 @@ pub(super) async fn send_turn_pregate_failure_result(
     caller_id: Option<&str>,
     reason: String,
 ) -> SendTurnResult {
-    let Some(tid) = caller_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return SendTurnResult::NotSent { reason, id: None };
-    };
-    let existing_coord = runtime.get_s2_workspace(ws);
-    if existing_coord
-        .as_ref()
-        .is_some_and(|coord| coord.is_uncertain_input(sid, tid))
-    {
-        return SendTurnResult::Unknown {
-            id: tid.to_string(),
-            reason: Some(reason),
-        };
-    }
-    let custody =
-        super::roost_access::resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await;
-    let can_probe_local_outbox = matches!(
-        custody,
-        super::roost_access::CustodyVerdict::Plaintext
-            | super::roost_access::CustodyVerdict::Active(_)
-            | super::roost_access::CustodyVerdict::Terminal {
-                purge_cache: false,
-                ..
-            }
-    );
-    if can_probe_local_outbox
-        && is_turn_already_sealed_locally(runtime, ws, sid, existing_coord.as_deref(), Some(tid))
-            .await
+    if let Some(tid) = caller_id.map(str::trim).filter(|s| !s.is_empty())
+        && is_turn_already_sealed_locally(runtime, ws, sid, None, Some(tid)).await
     {
         return SendTurnResult::Unknown {
             id: tid.to_string(),

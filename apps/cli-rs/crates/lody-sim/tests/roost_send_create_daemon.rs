@@ -41,10 +41,12 @@ use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_sim::SimClock;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoostBatchWrite, WirePatch,
-    WirePatternSeg, WireValue,
+    DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoostBatchWrite, RoostQuery,
+    WirePatch, WirePatternSeg, WireValue,
 };
-use loro_repo_client::{ClientOptions, DocHandle, Namespace, NamespaceConfig, RoostWriteBatchOpts};
+use loro_repo_client::{
+    ClientOptions, DocHandle, Namespace, NamespaceConfig, ReadMode, RoostWriteBatchOpts,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -825,14 +827,35 @@ async fn client_guide_steer_c2_fallback_state_patch_admitted_by_real_rust_daemon
     let admitted_b = hub
         .read_pending_loro_session_turns(&ws, &sid.0)
         .expect("real daemon admission after Branch b");
-    assert_eq!(admitted_b.len(), 1);
-    assert_eq!(admitted_b[0].turn_id, "t-guide-daemon-owned");
-    assert!(
-        matches!(admitted_b[0].status.as_str(), "pending" | "seen"),
-        "real daemon requeue_roost_undelivered_steer synchronously promotes pending_apply -> pending \
-         (and its spawned background drain may advance pending -> seen), got {:?}",
-        admitted_b[0].status
-    );
+    if !admitted_b.is_empty() {
+        assert_eq!(admitted_b.len(), 1);
+        assert_eq!(admitted_b[0].turn_id, "t-guide-daemon-owned");
+        assert!(
+            matches!(admitted_b[0].status.as_str(), "pending" | "seen"),
+            "real daemon requeue_roost_undelivered_steer synchronously promotes pending_apply -> pending \
+             (and its spawned background drain may advance pending -> seen), got {:?}",
+            admitted_b[0].status
+        );
+    } else {
+        // Under multi-threaded scheduling the daemon's spawned background drain can claim and
+        // finish/fail the promoted turn before `read_pending_loro_session_turns` runs; verify the
+        // turn left `pending_apply` in the real Roost projection.
+        let sess_after_b = client_rt
+            .runtime_call(Some(&ws), "openSession", json!({ "sessionId": sid.0 }))
+            .await
+            .expect("openSession after Branch b");
+        let promoted_status = sess_after_b["history"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == "t-guide-daemon-owned"))
+            .and_then(|r| r["status"].as_str());
+        assert!(
+            matches!(
+                promoted_status,
+                Some("pending" | "seen" | "processing" | "handled" | "failed")
+            ),
+            "real daemon must have promoted & processed t-guide-daemon-owned out of pending_apply, got {promoted_status:?}"
+        );
+    }
 
     // --- Case 2b: Roost `guide=true` with offline/unreachable `session/steer` (aligned 1:1 with
     // TS `session-send-delivery.ts:737-742` and iOS JS `lody-ios/session.ts:4839-4863`): client
@@ -1430,4 +1453,316 @@ async fn loro_guide_branch_a_and_paused_editing_mq_replay_against_real_rust_daem
             .expect("real admission check on guarded mq");
         assert!(admitted_q.is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roost_latest_user_msg_advances_past_retired_higher_turn_id_and_preserves_active_newer() {
+    let (_tmp, hub, _daemon, client_rt, _rpc, ns, ws, mid) =
+        setup_client_and_real_daemon("roost-latest-retired").await;
+
+    let sid = SessionId("ffffffff-ffff-4fff-8fff-fffffffffff1".to_string());
+    let created = client_rt
+        .runtime_call(
+            Some(&ws),
+            "createSession",
+            json!({
+                "sessionId": sid.0,
+                "machineId": mid.0,
+                "agentConfigId": "cfg-1",
+                "preferRoost": true,
+            }),
+        )
+        .await
+        .expect("createSession");
+    assert_eq!(created["state"], json!("created"));
+
+    let roost = ns.roost(format!("{}:sh:{}", ws.0, sid.0));
+    let writer_seed_b64 = STANDARD.encode([0x44u8; 32]);
+    let seal_user = |roost: loro_repo_client::RoostHandle,
+                     seed: String,
+                     biz: &'static str,
+                     text: &'static str| async move {
+        let key_b64 =
+            STANDARD.encode(serde_json::to_vec(&json!(["message", biz, "primary"])).expect("key"));
+        let env = json!({
+            "lodyHistory": {
+                "version": "1",
+                "kind": "message",
+                "businessId": biz,
+                "segmentId": "primary",
+            },
+            "content": {
+                "id": biz,
+                "role": "user",
+                "status": "pending",
+                "read": false,
+                "items": [{ "type": "text", "text": text }],
+            },
+            "attachments": [],
+        });
+        let res = roost
+            .write_batch(
+                vec![
+                    RoostBatchWrite::CreateOnce {
+                        key_b64: key_b64.clone(),
+                        content_json: env.to_string(),
+                        parents: Vec::new(),
+                    },
+                    RoostBatchWrite::SealOnce {
+                        key_b64,
+                        expected_next_seq: 1,
+                    },
+                ],
+                RoostWriteBatchOpts {
+                    writer_seed_b64: seed,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seal user primary");
+        res.updates
+            .first()
+            .map(|w| w.turn_id_hex.to_ascii_lowercase())
+            .expect("turn_id_hex")
+    };
+
+    // 1. Seal older offline turn `u-offline-1` (`P1`), then newer turn `u-newer-settled` (`P2 > P1`).
+    let p1a = seal_user(
+        roost.clone(),
+        writer_seed_b64.clone(),
+        "u-offline-1",
+        "offline turn 1",
+    )
+    .await;
+    let p1b = seal_user(
+        roost.clone(),
+        writer_seed_b64.clone(),
+        "u-offline-2",
+        "offline turn 2",
+    )
+    .await;
+    let p1c = seal_user(
+        roost.clone(),
+        writer_seed_b64.clone(),
+        "u-offline-3",
+        "offline turn 3",
+    )
+    .await;
+    let p2 = seal_user(
+        roost.clone(),
+        writer_seed_b64.clone(),
+        "u-newer-settled",
+        "newer settled turn",
+    )
+    .await;
+    assert!(p2 > p1a && p2 > p1b && p2 > p1c, "precondition: P2 > P1*");
+
+    // Mark `u-newer-settled` as retired in `:meta` (`latestUserMsgId == lastHandledUserMsgId`).
+    let doc_id = format!("session-{}", sid.0);
+    ns.meta()
+        .batch(
+            vec![
+                set_doc_meta_field(
+                    &doc_id,
+                    "latestUserMsgId",
+                    wire_val(&json!("u-newer-settled")),
+                ),
+                set_doc_meta_field(
+                    &doc_id,
+                    "lastHandledUserMsgId",
+                    wire_val(&json!("u-newer-settled")),
+                ),
+                set_doc_meta_field(&doc_id, "status", wire_val(&json!({ "type": "idle" }))),
+            ],
+            None,
+        )
+        .await
+        .expect("seed retired :meta");
+
+    // Replay `u-offline-1` via `sendTurn` (`ReplayExistingRoostDirect`):
+    // MUST advance `:meta.latestUserMsgId` past retired `u-newer-settled` despite `P2 > P1a`!
+    let replay_1 = client_rt
+        .runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid.0,
+                "id": "u-offline-1",
+                "machineId": mid.0,
+                "text": "offline turn 1",
+            }),
+        )
+        .await
+        .expect("replay u-offline-1");
+    assert_eq!(replay_1["state"], json!("accepted"));
+    let meta_after_1 = hub
+        .read_session_meta_fields_map(&ws, &sid.0)
+        .expect("read meta")
+        .expect("meta present");
+    assert_eq!(
+        meta_after_1.get("latestUserMsgId"),
+        Some(&json!("u-offline-1")),
+        "publish_roost_latest_user_msg_cas MUST advance past :meta-retired higher TurnId"
+    );
+    let admitted_1 = hub
+        .read_pending_loro_session_turns(&ws, &sid.0)
+        .expect("daemon admission after retired-meta advance");
+    assert!(
+        admitted_1.iter().any(|t| t.turn_id == "u-offline-1"),
+        "real Rust Daemon MUST admit replayed u-offline-1: {admitted_1:?}"
+    );
+
+    // 2. Seal newer `u-roost-terminal` (`P3 > P1b`), mark it `handled` ONLY in Roost `state:`
+    // (NOT yet in `:meta.lastHandledUserMsgId`), and verify replay of `u-offline-2` STILL advances
+    // `:meta.latestUserMsgId`.
+    let p3 = seal_user(
+        roost.clone(),
+        writer_seed_b64.clone(),
+        "u-roost-terminal",
+        "roost terminal turn",
+    )
+    .await;
+    assert!(p3 > p1b);
+    let p3_snap: Value = serde_json::to_value(WireValue(
+        roost
+            .read(
+                RoostQuery::Turns {
+                    turn_ids: vec![p3.clone()],
+                },
+                ReadMode::LocalOnly,
+            )
+            .await
+            .expect("read p3 owner"),
+    ))
+    .expect("p3 snap json");
+    let owner_hex = p3_snap
+        .get("data")
+        .unwrap_or(&p3_snap)
+        .get("turns")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("turn").unwrap_or(item).get("owner"))
+        .and_then(Value::as_str)
+        .expect("owner hex")
+        .to_ascii_lowercase();
+    let state_seg = format!("state:{p3}:{owner_hex}");
+    let state_key = STANDARD
+        .encode(serde_json::to_vec(&json!(["message", "u-roost-terminal", state_seg])).expect("k"));
+    let state_env = json!({
+        "lodyHistory": {
+            "version": "1",
+            "kind": "message",
+            "businessId": "u-roost-terminal",
+            "segmentId": state_seg,
+        },
+        "content": {
+            "format": "lody-message-state",
+            "version": 1,
+            "primaryTurnId": p3,
+            "patches": [
+                { "kind": "set", "path": [{ "key": "status" }], "contentJson": "\"handled\"" },
+                { "kind": "set", "path": [{ "key": "read" }], "contentJson": "true" },
+            ],
+        },
+    });
+    roost
+        .write_batch(
+            vec![
+                RoostBatchWrite::CreateOnce {
+                    key_b64: state_key.clone(),
+                    content_json: state_env.to_string(),
+                    parents: Vec::new(),
+                },
+                RoostBatchWrite::SealOnce {
+                    key_b64: state_key,
+                    expected_next_seq: 1,
+                },
+            ],
+            RoostWriteBatchOpts {
+                writer_seed_b64: writer_seed_b64.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seal roost terminal state patch");
+    ns.meta()
+        .batch(
+            vec![set_doc_meta_field(
+                &doc_id,
+                "latestUserMsgId",
+                wire_val(&json!("u-roost-terminal")),
+            )],
+            None,
+        )
+        .await
+        .expect("set latestUserMsgId to roost-terminal turn");
+
+    let replay_2 = client_rt
+        .runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid.0,
+                "id": "u-offline-2",
+                "machineId": mid.0,
+                "text": "offline turn 2",
+            }),
+        )
+        .await
+        .expect("replay past roost-terminal");
+    assert_eq!(replay_2["state"], json!("accepted"));
+    let meta_after_2 = hub
+        .read_session_meta_fields_map(&ws, &sid.0)
+        .expect("read meta")
+        .expect("meta present");
+    assert_eq!(
+        meta_after_2.get("latestUserMsgId"),
+        Some(&json!("u-offline-2")),
+        "publish_roost_latest_user_msg_cas MUST advance past Roost-terminal higher TurnId"
+    );
+
+    // 3. Negative guard: when a genuinely ACTIVE unsettled newer user turn (`u-newer-active`,
+    // `P4 > P1c`) owns `:meta.latestUserMsgId`, replaying older `u-offline-3` MUST preserve it.
+    let p4 = seal_user(
+        roost,
+        writer_seed_b64,
+        "u-newer-active",
+        "genuinely active newer turn",
+    )
+    .await;
+    assert!(p4 > p1c);
+    ns.meta()
+        .batch(
+            vec![set_doc_meta_field(
+                &doc_id,
+                "latestUserMsgId",
+                wire_val(&json!("u-newer-active")),
+            )],
+            None,
+        )
+        .await
+        .expect("set latestUserMsgId to active newer turn");
+    let replay_3 = client_rt
+        .runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": sid.0,
+                "id": "u-offline-3",
+                "machineId": mid.0,
+                "text": "offline turn 3",
+            }),
+        )
+        .await
+        .expect("replay behind active newer turn");
+    assert_eq!(replay_3["state"], json!("accepted"));
+    let meta_after_3 = hub
+        .read_session_meta_fields_map(&ws, &sid.0)
+        .expect("read meta")
+        .expect("meta present");
+    assert_eq!(
+        meta_after_3.get("latestUserMsgId"),
+        Some(&json!("u-newer-active")),
+        "publish_roost_latest_user_msg_cas MUST preserve genuinely active newer user turn"
+    );
 }

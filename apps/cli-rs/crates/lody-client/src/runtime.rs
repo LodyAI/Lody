@@ -1075,6 +1075,28 @@ impl LodyClientRuntime {
         self.session_sync.get_workspace(workspace_id)
     }
 
+    /// Returns `true` only when `workspace_id` has completed attachment in this running online
+    /// runtime (`!read_only_offline`, `catalog_sync` attached, and `workspaces.get(ws).ns.is_some()`),
+    /// so local outbox probes never cold-open unattached/failed-attach namespaces or wake
+    /// `RepoEngine` background push loops.
+    pub(crate) fn is_workspace_attached_for_local_probe(&self, workspace_id: &WorkspaceId) -> bool {
+        if self.catalog_sync.get_workspace(workspace_id).is_none() {
+            return false;
+        }
+        let guard = self.state.lock();
+        match &*guard {
+            RuntimePhase::Running {
+                connectivity,
+                workspaces,
+                ..
+            } => {
+                !connectivity.is_offline()
+                    && workspaces.get(workspace_id).is_some_and(|w| w.ns.is_some())
+            }
+            RuntimePhase::Stopped => false,
+        }
+    }
+
     pub(crate) fn ensure_started(&self) -> PortResult<()> {
         if !self.state.lock().is_running() {
             return Err(PortError::new(

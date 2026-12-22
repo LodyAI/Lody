@@ -53,13 +53,12 @@ use lody_ports::{
 use loro_e2ee::{E2eeBackend, SimControlCloud, SqliteE2eeStore};
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    ClientRequest, DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RepoError,
-    RoomKey, RoomKind, RoostBatchWrite, RoostParentRef, RoostQuery, WirePatch, WirePath,
-    WirePatternSeg, WireValue,
+    ClientRequest, DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoomKey,
+    RoomKind, RoostBatchWrite, RoostParentRef, RoostQuery, WirePatch, WirePatternSeg, WireValue,
 };
 use loro_repo_client::{
-    ClientError, ClientOptions, DocHandle, Namespace, NamespaceConfig, ReadMode, RepoClient,
-    RoostHandle, RoostWriteBatchOpts,
+    ClientOptions, DocHandle, Namespace, NamespaceConfig, ReadMode, RepoClient, RoostHandle,
+    RoostWriteBatchOpts,
 };
 use loro_repo_engine::{
     LodyKeyringProtector, RepoEngine, SimFault, SimOp, SimStreamsCloud, StreamsBackend,
@@ -2349,7 +2348,7 @@ async fn pregate_rejection_performs_zero_sqlite_room_writes_and_zero_network() {
     let dir = make_temp_dir("pregate-zero-write");
     let cloud = SimStreamsCloud::new();
     let rpc = Arc::new(ScriptedRpcPort::new());
-    let (_eng, client, rt, e2ee) =
+    let (eng, _client, rt, e2ee) =
         start_sim_runtime(&dir, Arc::clone(&cloud), [0x71u8; 32], "u-guest", rpc).await;
 
     let ws = WorkspaceId("ws-guest-zero-write".to_string());
@@ -2381,54 +2380,111 @@ async fn pregate_rejection_performs_zero_sqlite_room_writes_and_zero_network() {
         0,
         "pre-gate rejection must never create/load ROOST_WRITER_SEED"
     );
-    // CRITICAL (`REQ-WRITE-24`): Verify ZERO room rows were created in SQLite by the rejected
-    // `sendTurn`! Both `DocRead` and `RoostRead` must still return `RoomNotFound`.
-    let doc_probe = client
-        .raw_call(ClientRequest::DocRead {
-            namespace: ws.0.clone(),
-            room: RoomKey::doc(session_doc_id(&cold_sid)),
-            path: WirePath(Vec::new()),
-        })
-        .await;
+    // CRITICAL (`REQ-WRITE-24`): Rejected pre-gate on an unattached workspace MUST NOT open
+    // the namespace in `RepoEngine`, create `ns_<hex>.sqlite3` on disk, or emit network traffic.
     assert!(
-        matches!(doc_probe, Err(ClientError::Rpc(RepoError::RoomNotFound(_)))),
-        "pre-gate rejection must NOT create :s:<sid> room in SQLite, got {doc_probe:?}"
+        eng.loaded_namespaces().is_empty(),
+        "pre-gate rejection must NOT load unattached namespace into RepoEngine: {:?}",
+        eng.loaded_namespaces()
     );
-    let roost_probe = client
-        .raw_call(ClientRequest::RoostRead {
-            namespace: ws.0.clone(),
-            room: RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &cold_sid)),
-            query: RoostQuery::Headers {
-                before: None,
-                after: None,
-                limit: 1,
-            },
+    let ns_files: Vec<_> = std::fs::read_dir(dir.join("namespaces"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext == "sqlite3")
         })
-        .await;
+        .collect();
     assert!(
-        matches!(
-            roost_probe,
-            Err(ClientError::Rpc(RepoError::RoomNotFound(_)))
-        ),
-        "pre-gate rejection must NOT create {{ws}}:sh:<sid> room in SQLite, got {roost_probe:?}"
+        ns_files.is_empty(),
+        "pre-gate rejection must NOT create any SQLite DB file on disk: {ns_files:?}"
+    );
+    assert!(
+        cloud.recorded_requests().await.is_empty(),
+        "pre-gate rejection must perform ZERO cloud HTTP requests"
     );
 
-    // Also verify `read_only_offline = true` on a cold session writes 0 SQLite rooms.
-    let dir_off = make_temp_dir("pregate-offline");
+    // Cold-restart `read_only_offline = true` on a workspace that ALREADY HAS a persisted remote
+    // (`paused=0`) + pending outbox on disk MUST NOT wake `RepoEngine` or emit any HTTP POSTs.
+    let dir_off = make_temp_dir("pregate-offline-cold-outbox");
     let off_cloud = SimStreamsCloud::new();
-    let off_eng = RepoEngine::open_dir_with_streams_backend(
-        &dir_off,
-        None,
-        off_cloud as Arc<dyn StreamsBackend>,
-    )
-    .expect("open offline engine");
+    let off_ws = WorkspaceId("ws-offline-pending-outbox".to_string());
+    let off_sid = SessionId("77777777-7777-4777-8777-777777777702".to_string());
+    {
+        let (_eng_seed, client_seed, rt_seed, e2ee_seed) = start_sim_runtime(
+            &dir_off,
+            Arc::clone(&off_cloud),
+            [0x72u8; 32],
+            "u-off",
+            Arc::new(ScriptedRpcPort::new()),
+        )
+        .await;
+        e2ee_seed.set_plaintext(&off_ws);
+        attach_workspace(&rt_seed, &off_ws).await;
+        let ns_seed = client_seed.namespace(&off_ws.0, NamespaceConfig::default());
+        seed_machine(
+            &ns_seed,
+            &off_ws,
+            "m-1",
+            json!({ "sessionHistory": 5 }),
+            "cfg-1",
+        )
+        .await;
+        sync_rooms_ok(&ns_seed, vec![RoomKey::meta()]).await;
+        // Leave an unuploaded Roost primary in local SQLite outbox (`v2_remotes.paused = 0`).
+        let filter = format!("%3Ash%3A{}", off_sid.0);
+        off_cloud
+            .set_sticky_fault(SimOp::AppendBatch, &filter, Some(SimFault::Retryable))
+            .await;
+        let _ = rt_seed
+            .runtime_call(
+                Some(&off_ws),
+                "createSession",
+                json!({
+                    "sessionId": off_sid.0,
+                    "machineId": "m-1",
+                    "agentConfigId": "cfg-1",
+                    "preferRoost": true,
+                    "prompt": "persisted outbox turn",
+                    "turnId": "t-off-persisted",
+                }),
+            )
+            .await
+            .expect("createSession with failed upload");
+        off_cloud
+            .set_sticky_fault(SimOp::AppendBatch, &filter, None)
+            .await;
+        rt_seed.stop().await.expect("stop seed runtime");
+        drop(client_seed);
+        drop(
+            _eng_seed
+                .suspend(loro_repo_engine::SuspendOptions::default())
+                .await,
+        );
+    }
+
+    // Reopen a brand-new `RepoEngine` from disk outside tokio runtime (matching production
+    // `lody-mobile-uniffi/src/lib.rs:508`) against a fresh `SimStreamsCloud`, and call `sendTurn`
+    // in `read_only_offline = true`: MUST emit 0 HTTP requests and keep `loaded_namespaces` empty.
+    let off_cloud_reopen = SimStreamsCloud::new();
+    let dir_off_clone = dir_off.clone();
+    let off_cloud_backend: Arc<dyn StreamsBackend> =
+        Arc::clone(&off_cloud_reopen) as Arc<dyn StreamsBackend>;
+    let off_eng = std::thread::spawn(move || {
+        RepoEngine::open_dir_with_streams_backend(&dir_off_clone, None, off_cloud_backend)
+            .expect("reopen offline engine outside tokio")
+    })
+    .join()
+    .expect("join reopen thread");
     let off_client = off_eng.connect_in_process(ClientOptions::default());
     let off_e2ee = Arc::new(PlaintextE2eeEngine::new([0x72u8; 32]));
-    let off_ws = WorkspaceId("ws-offline-zero-write".to_string());
     off_e2ee.set_plaintext(&off_ws);
     let off_profile = test_profile(Some("https://sim-streams.invalid".to_string()));
     let off_rt = Arc::new(LodyClientRuntime::new(
-        off_client.clone(),
+        off_client,
         Arc::new(TestBackend {
             profile: off_profile.clone(),
             user_id: "u-off".to_string(),
@@ -2449,13 +2505,12 @@ async fn pregate_rejection_performs_zero_sqlite_room_writes_and_zero_network() {
         })
         .await
         .expect("start offline runtime");
-    let off_sid = SessionId("77777777-7777-4777-8777-777777777702".to_string());
     let res_off = send_turn_res(
         &off_rt,
         &off_ws,
         json!({
             "sessionId": off_sid.0,
-            "id": "t-off-cold",
+            "id": "t-off-persisted",
             "machineId": "m-1",
             "text": "offline cold send",
         }),
@@ -2465,25 +2520,78 @@ async fn pregate_rejection_performs_zero_sqlite_room_writes_and_zero_network() {
         res_off,
         SendTurnResult::NotSent {
             reason: "workspace_read_only".to_string(),
-            id: Some("t-off-cold".to_string()),
+            id: Some("t-off-persisted".to_string()),
         }
     );
-    let off_doc = off_client
-        .raw_call(ClientRequest::DocRead {
-            namespace: off_ws.0.clone(),
-            room: RoomKey::doc(session_doc_id(&off_sid)),
-            path: WirePath(Vec::new()),
+    tokio::task::yield_now().await;
+    assert!(
+        off_eng.loaded_namespaces().is_empty(),
+        "read_only_offline pre-gate rejection must NOT load/wake persisted namespace: {:?}",
+        off_eng.loaded_namespaces()
+    );
+    assert!(
+        off_cloud_reopen.recorded_requests().await.is_empty(),
+        "read_only_offline pre-gate rejection must emit ZERO background HTTP requests, got {:?}",
+        off_cloud_reopen.recorded_requests().await
+    );
+
+    // Post-eviction / revoked (`purge_cache: true`) MUST NOT resurrect a dropped namespace.
+    let dir_rev = make_temp_dir("pregate-revoked-no-resurrect");
+    let rev_cloud = SimStreamsCloud::new();
+    let (rev_eng, rev_client, rev_rt, rev_e2ee) = start_sim_runtime(
+        &dir_rev,
+        Arc::clone(&rev_cloud),
+        [0x73u8; 32],
+        "u-rev",
+        Arc::new(ScriptedRpcPort::new()),
+    )
+    .await;
+    let rev_ws = WorkspaceId("ws-revoked-no-resurrect".to_string());
+    let rev_sid = SessionId("77777777-7777-4777-8777-777777777703".to_string());
+    rev_e2ee.set_plaintext(&rev_ws);
+    attach_workspace(&rev_rt, &rev_ws).await;
+    let _ = rev_rt
+        .execute(ClientCommand::Workspace {
+            action: "detach".to_string(),
+            workspace_id: Some(rev_ws.clone()),
+            payload: Value::Null,
         })
-        .await;
-    assert!(matches!(
-        off_doc,
-        Err(ClientError::Rpc(RepoError::RoomNotFound(_)))
-    ));
+        .await
+        .expect("detach workspace");
+    rev_client
+        .drop_namespace(&rev_ws.0)
+        .await
+        .expect("drop wiped namespace");
+    assert!(rev_eng.loaded_namespaces().is_empty());
+    rev_rt.set_workspace_role_policy(&rev_ws, WorkspaceRolePolicy::ReadOnlyRole);
+    let res_rev = send_turn_res(
+        &rev_rt,
+        &rev_ws,
+        json!({
+            "sessionId": rev_sid.0,
+            "id": "t-after-wipe",
+            "machineId": "m-1",
+            "text": "after wipe",
+        }),
+    )
+    .await;
+    assert_eq!(
+        res_rev,
+        SendTurnResult::NotSent {
+            reason: "workspace_read_only".to_string(),
+            id: Some("t-after-wipe".to_string()),
+        }
+    );
+    assert!(
+        rev_eng.loaded_namespaces().is_empty(),
+        "sendTurn after eviction/wipe MUST NOT resurrect namespace into RepoEngine: {:?}",
+        rev_eng.loaded_namespaces()
+    );
 }
 
 // ============================================================================
 // 8. P1-2 Regression (`INV-4`, `REQ-WRITE-08`): Sealed Turn Never Returns `NotSent`
-//    Even Without `:meta` / After Restart + Post-Seal `ReadMode::LocalOnly` Receipt
+//    On Attached Workspaces Without `:meta` + Post-Seal `ReadMode::LocalOnly` Receipt
 // ============================================================================
 
 #[tokio::test]
@@ -2538,11 +2646,8 @@ async fn sealed_turn_never_returns_not_sent_without_meta_and_post_seal_receipt_i
         "precondition: :meta must be absent"
     );
 
-    // Simulate full app restart (fresh `LodyClientRuntime` over the same `RepoEngine`, so in-memory
-    // `uncertain_inputs` is completely empty!) in TWO modes:
-    // (1) `read_only_offline = true` (pre-gate rejection)
-    // (2) Online with `:meta` remote pull 503 (`load_session_meta_for_write` fails, both `guide=false` & `guide=true`)
-    // Also wipe `:s:<sid>` receipt to prove the probe detects the Roost `CLIENT_ONCE_TURNS_TABLE` directly!
+    // Wipe `:s:<sid>` receipt to prove the attached local probe detects Roost
+    // `CLIENT_ONCE_TURNS_TABLE` directly without `:meta` or `:s:` receipt!
     let doc_no_meta = session_doc(&ns, &sid_no_meta);
     patch_doc(
         &doc_no_meta,
@@ -2550,7 +2655,7 @@ async fn sealed_turn_never_returns_not_sent_without_meta_and_post_seal_receipt_i
     )
     .await;
 
-    let make_restarted = |offline: bool| {
+    let make_restarted = || {
         let profile = test_profile(Some("https://sim-streams.invalid".to_string()));
         let e2ee_r = Arc::new(PlaintextE2eeEngine::new([0x81u8; 32]));
         e2ee_r.set_plaintext(&ws);
@@ -2567,36 +2672,14 @@ async fn sealed_turn_never_returns_not_sent_without_meta_and_post_seal_receipt_i
             e2ee_r as Arc<dyn ClientE2eeEngine>,
             Arc::new(VirtualClock::new(1_760_000_000_000)),
         ));
-        (rt_r, profile, offline)
+        (rt_r, profile)
     };
 
-    let (rt_off, prof_off, _) = make_restarted(true);
-    rt_off
-        .start(ClientStartConfig {
-            server_profile: prof_off,
-            base_data_dir: dir.clone(),
-            initial_workspace_id: None,
-            read_only_offline: true,
-        })
-        .await
-        .expect("start restarted offline");
-    let off_retry = send_turn_res(
-        &rt_off,
-        &ws,
-        json!({
-            "sessionId": sid_no_meta.0,
-            "id": "t-init-sealed",
-            "machineId": "m-1",
-            "text": "sealed without meta",
-        }),
-    )
-    .await;
-    assert!(
-        matches!(off_retry, SendTurnResult::Unknown { ref id, .. } if id == "t-init-sealed"),
-        "restarted offline retry of sealed turn WITHOUT :meta or :s: receipt MUST return Unknown, got {off_retry:?}"
-    );
-
-    let (rt_on, prof_on, _) = make_restarted(false);
+    // Restarted attached online runtime (empty in-memory `uncertain_inputs`):
+    // (1) `:meta` remote pull 503 (`guide=false` and `guide=true`) -> MUST return `Unknown`
+    // (2) Role downgraded to `ReadOnlyRole` on attached workspace -> MUST return `Unknown` for
+    //     sealed `t-init-sealed` and `NotSent` for unwritten `t-unwritten-ro`
+    let (rt_on, prof_on) = make_restarted();
     rt_on
         .start(ClientStartConfig {
             server_profile: prof_on,
@@ -2629,14 +2712,50 @@ async fn sealed_turn_never_returns_not_sent_without_meta_and_post_seal_receipt_i
             "restarted online :meta 503 retry (guide={guide}) of sealed Roost turn MUST return Unknown, got {on_retry:?}"
         );
     }
+    rt_on.set_workspace_role_policy(&ws, WorkspaceRolePolicy::ReadOnlyRole);
+    let ro_sealed = send_turn_res(
+        &rt_on,
+        &ws,
+        json!({
+            "sessionId": sid_no_meta.0,
+            "id": "t-init-sealed",
+            "machineId": "m-1",
+            "text": "sealed without meta",
+        }),
+    )
+    .await;
+    assert_eq!(
+        ro_sealed,
+        SendTurnResult::Unknown {
+            id: "t-init-sealed".to_string(),
+            reason: Some("workspace_read_only".to_string()),
+        },
+        "attached ReadOnlyRole pre-gate retry of sealed turn MUST return Unknown"
+    );
+    let ro_fresh = send_turn_res(
+        &rt_on,
+        &ws,
+        json!({
+            "sessionId": sid_no_meta.0,
+            "id": "t-unwritten-ro",
+            "machineId": "m-1",
+            "text": "unwritten",
+        }),
+    )
+    .await;
+    assert_eq!(
+        ro_fresh,
+        SendTurnResult::NotSent {
+            reason: "workspace_read_only".to_string(),
+            id: Some("t-unwritten-ro".to_string()),
+        }
+    );
 
     // 8b. Post-seal `persist_roost_control_receipt` uses `ReadMode::LocalOnly` (zero extra
     // remote pull of `:s:<sid>` after sealing Roost primary!).
     let sid_local_rcpt = SessionId("88888888-8888-4888-8888-888888888802".to_string());
     seed_session_meta(&ns, &sid_local_rcpt, "m-1", "roost").await;
     sync_rooms_ok(&ns, vec![RoomKey::meta()]).await;
-    // Open session so `tracked_synced == true` and `:s:<sid>` is hydrated locally; then confirm
-    // a direct send succeeds cleanly even if remote `:s:<sid>` has zero cold_pull_once entry.
     let _ = rt
         .runtime_call(
             Some(&ws),
@@ -2671,7 +2790,7 @@ async fn sealed_turn_never_returns_not_sent_without_meta_and_post_seal_receipt_i
 
     // 8c. `createSession` `:meta` upload 503 preserves `uncertain_input` on the opened session,
     // and pre-gate retry under `ReceiveHalted` returns `Unknown` for the sealed turn while
-    // returning `NotSent` for a fresh unwritten turn (P1-1 + P1-2).
+    // returning `NotSent` for a fresh unwritten turn.
     let sid_meta_fail = SessionId("88888888-8888-4888-8888-888888888803".to_string());
     cloud
         .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", Some(SimFault::Retryable))
@@ -2700,9 +2819,6 @@ async fn sealed_turn_never_returns_not_sent_without_meta_and_post_seal_receipt_i
         init_meta_503,
         CreateSessionResult::Unknown { session: Some(_) }
     ));
-    // Latch real `ReceiveHalted` via `RepoEngine`'s `KeyringHoldReceiving` on `ws` (proves both
-    // P1-1 `uncertain_input` retention after failed `:meta` upload AND P1-2 zero-write local
-    // probe under `ReceiveHalted` after restart).
     client
         .raw_call(ClientRequest::KeyringHoldReceiving {
             namespace: ws.0.clone(),
@@ -2748,9 +2864,10 @@ async fn sealed_turn_never_returns_not_sent_without_meta_and_post_seal_receipt_i
         },
         "ReceiveHalted fresh unwritten turn MUST return NotSent"
     );
-    // Restart runtime (empty in-memory `uncertain_inputs`), attach & latch `KeyringHoldReceiving`,
-    // and verify the zero-write local SQLite probe STILL classifies `t-init-meta-503` as `Unknown`!
-    let (rt_halted_cold, prof_halted_cold, _) = make_restarted(false);
+    // Restart runtime (empty in-memory `uncertain_inputs`), attach `ws` (which inherits active
+    // `KeyringHoldReceiving` on the engine), and verify the attached local SQLite probe STILL
+    // classifies `t-init-meta-503` as `Unknown`!
+    let (rt_halted_cold, prof_halted_cold) = make_restarted();
     rt_halted_cold
         .start(ClientStartConfig {
             server_profile: prof_halted_cold,
@@ -2778,6 +2895,6 @@ async fn sealed_turn_never_returns_not_sent_without_meta_and_post_seal_receipt_i
             id: "t-init-meta-503".to_string(),
             reason: Some("e2ee_upgrade_required".to_string()),
         },
-        "restarted ReceiveHalted zero-write probe MUST still return Unknown for sealed turn"
+        "restarted attached ReceiveHalted probe MUST still return Unknown for sealed turn"
     );
 }

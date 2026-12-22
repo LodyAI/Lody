@@ -50,7 +50,8 @@ use crate::e2ee_runtime::{ROOST_WRITER_SEED, turn_execution_content};
 use crate::error::map_client_err;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
-    ensure_client_roost_index_caught_up, load_suppressed_turn_ids, read_turn_entries_batch,
+    McTurnKind, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
+    read_reply_turn_ids_for_users, read_state_turn_ids_for_primaries, read_turn_entries_batch,
     resolve_authoritative_primary_turn_ids,
 };
 use crate::runtime::LodyClientRuntime;
@@ -818,6 +819,7 @@ pub(crate) async fn publish_roost_latest_user_msg_cas(
         let should_set_latest = match cur_latest {
             None => true,
             Some(ref id) if id == turn_id => false,
+            Some(other_biz) if meta_fields_mark_turn_retired(&fields, &other_biz) => true,
             Some(other_biz) => {
                 if let Err(err) = ensure_client_roost_index_caught_up(&roost, encrypted).await {
                     return Err(map_roost_read_error(runtime, ws, err).await);
@@ -909,40 +911,19 @@ pub(crate) async fn publish_roost_latest_user_msg_cas(
                 }
 
                 if let Some(cur_tid) = resolved.authoritative.get(&other_biz) {
-                    let turn_entries = match read_turn_entries_batch(
+                    let is_active_user = roost_turn_is_active_user_turn(
+                        runtime,
+                        ws,
                         &roost,
-                        std::slice::from_ref(cur_tid),
+                        cur_tid,
+                        &other_biz,
+                        &roost_opts,
+                        &resolved.authoritative,
                     )
-                    .await
-                    {
-                        Ok(map) => map,
-                        Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-                    };
-                    let is_user = if let Some(info) = turn_entries.get(cur_tid) {
-                        info.role.as_deref() == Some("user")
-                    } else {
-                        let fetched = match fetch_roost_turns_batch(
-                            &roost,
-                            vec![cur_tid.clone()],
-                            ReadMode::LocalOnly,
-                        )
-                        .await
-                        {
-                            Ok(map) => map,
-                            Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-                        };
-                        fetched.get(cur_tid).is_some_and(|t| {
-                            t.content
-                                .get("content")
-                                .and_then(|c| c.get("role"))
-                                .or_else(|| t.content.get("role"))
-                                .and_then(Value::as_str)
-                                == Some("user")
-                        })
-                    };
+                    .await?;
                     match target_primary_lower.as_deref() {
-                        Some(target_lower) => !(is_user && cur_tid.as_str() > target_lower),
-                        None => !is_user && cur_activity <= now_ms,
+                        Some(target_lower) => !(is_active_user && cur_tid.as_str() > target_lower),
+                        None => !is_active_user && cur_activity <= now_ms,
                     }
                 } else if resolved.eliminated_business_ids.contains(&other_biz) {
                     true
@@ -1003,20 +984,149 @@ pub(crate) struct RoostSendTurnContext<'a> {
     pub background_task_id: Option<&'a str>,
 }
 
-fn meta_turn_is_retired(
-    meta_fields: &BTreeMap<String, Value>,
-    entry_slices: &[&[Value]],
-    id: &str,
-) -> bool {
+/// Returns `true` only when `cur_tid` projects as an active, non-terminal user turn in Roost
+/// (not `handled`/`canceled`/`cancelled`/`failed`/`delivery_unknown`, not an applied steer, and
+/// without an authoritative completed assistant reply).
+async fn roost_turn_is_active_user_turn(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    roost: &RoostHandle,
+    cur_tid: &str,
+    business_id: &str,
+    roost_opts: &RoostProjectionOptions,
+    authoritative_base: &HashMap<String, String>,
+) -> PortResult<bool> {
+    let mut primary_tids = vec![cur_tid.to_string()];
+    let mut authoritative = authoritative_base.clone();
+
+    let reply_map = match read_reply_turn_ids_for_users(roost, &[business_id.to_string()]).await {
+        Ok(m) => m,
+        Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+    };
+    let reply_candidates: Vec<String> = reply_map
+        .get(business_id)
+        .into_iter()
+        .flatten()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|tid| !roost_opts.suppressed_turn_ids.contains(tid))
+        .collect();
+    if !reply_candidates.is_empty() {
+        let reply_entries = match read_turn_entries_batch(roost, &reply_candidates).await {
+            Ok(m) => m,
+            Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+        };
+        let mut assistant_candidates: Vec<(String, Option<String>)> = Vec::new();
+        let mut reply_biz_set: HashSet<String> = HashSet::new();
+        for tid in reply_candidates {
+            if let Some(info) = reply_entries.get(&tid)
+                && info.kind == McTurnKind::Primary
+                && !info.superseded
+                && info.role.as_deref() == Some("assistant")
+                && info.user_turn_id.as_deref() == Some(business_id)
+            {
+                if let Some(ref biz) = info.business_id {
+                    reply_biz_set.insert(biz.clone());
+                }
+                assistant_candidates.push((tid, info.business_id.clone()));
+            }
+        }
+        if !assistant_candidates.is_empty() {
+            let empty_loaded = HashMap::new();
+            let resolved_replies = match resolve_authoritative_primary_turn_ids(
+                roost,
+                &reply_biz_set,
+                &empty_loaded,
+                roost_opts,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+            };
+            for (tid, biz_opt) in assistant_candidates {
+                if resolved_replies.superseded_turn_ids.contains(&tid) {
+                    continue;
+                }
+                let keep = match biz_opt {
+                    Some(ref biz) => {
+                        !resolved_replies.eliminated_business_ids.contains(biz)
+                            && resolved_replies
+                                .authoritative
+                                .get(biz)
+                                .is_some_and(|auth| auth.eq_ignore_ascii_case(&tid))
+                    }
+                    None => true,
+                };
+                if keep {
+                    if let Some(biz) = biz_opt {
+                        authoritative.insert(biz, tid.clone());
+                    }
+                    primary_tids.push(tid);
+                }
+            }
+        }
+    }
+
+    let state_map = match read_state_turn_ids_for_primaries(roost, &primary_tids).await {
+        Ok(m) => m,
+        Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+    };
+    let mut fetch_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for tid in &primary_tids {
+        let lower = tid.to_ascii_lowercase();
+        if seen.insert(lower.clone()) {
+            fetch_ids.push(lower);
+        }
+        if let Some(st_ids) = state_map.get(tid) {
+            for st_id in st_ids {
+                let st_lower = st_id.to_ascii_lowercase();
+                if !roost_opts.suppressed_turn_ids.contains(&st_lower)
+                    && seen.insert(st_lower.clone())
+                {
+                    fetch_ids.push(st_lower);
+                }
+            }
+        }
+    }
+
+    let fetched = match fetch_roost_turns_batch(roost, fetch_ids, ReadMode::LocalOnly).await {
+        Ok(m) => m,
+        Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+    };
+    let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
+    ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
+    let recon_opts = RoostProjectionOptions {
+        encrypted: roost_opts.encrypted,
+        local_owner_hex: roost_opts.local_owner_hex.clone(),
+        suppressed_turn_ids: roost_opts.suppressed_turn_ids.clone(),
+        authoritative_primary_by_business_id: Some(authoritative),
+    };
+    let entries = reconstruct_roost_entries_with_options(&ordered, &recon_opts);
+    let has_user_row = entries.iter().any(|row| {
+        row.get("role").and_then(Value::as_str) == Some("user")
+            && row.get("id").and_then(Value::as_str) == Some(business_id)
+    });
+    Ok(has_user_row && !turn_is_terminal_in_history(&[&entries], business_id))
+}
+
+fn meta_fields_mark_turn_retired(meta_fields: &BTreeMap<String, Value>, id: &str) -> bool {
     trimmed_str(meta_fields.get("lastHandledUserMsgId")).as_deref() == Some(id)
         || trimmed_str(meta_fields.get("settledActivationUserMsgId")).as_deref() == Some(id)
         || trimmed_str(meta_fields.get("lastCanceledTurn")).as_deref() == Some(id)
         || trimmed_str(meta_fields.get("lastFailedUserMsgId")).as_deref() == Some(id)
         || super::roost_ops::meta_marks_missing_history(meta_fields, id)
-        || turn_is_terminal_in_history(entry_slices, id)
 }
 
-fn turn_is_terminal_in_history(entry_slices: &[&[Value]], id: &str) -> bool {
+fn meta_turn_is_retired(
+    meta_fields: &BTreeMap<String, Value>,
+    entry_slices: &[&[Value]],
+    id: &str,
+) -> bool {
+    meta_fields_mark_turn_retired(meta_fields, id) || turn_is_terminal_in_history(entry_slices, id)
+}
+
+pub(crate) fn turn_is_terminal_in_history(entry_slices: &[&[Value]], id: &str) -> bool {
     let mut found_user_row = None;
     for entries in entry_slices {
         if entries.iter().any(|row| {

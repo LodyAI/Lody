@@ -730,10 +730,9 @@ pub(super) enum LatestUserMsgPolicy {
     ForceActivate,
 }
 
-struct LoroDocTurnInfo<'a> {
+struct LoroDocTurnInfo {
     band: u8,
     idx: usize,
-    status: Option<&'a str>,
     paused: bool,
     timestamp_iso: Option<String>,
 }
@@ -741,7 +740,7 @@ struct LoroDocTurnInfo<'a> {
 /// Inspects `target_id` inside `:s:<sid>` (`history` user rows in band 0, `mq` items in band 1)
 /// so monotonic Loro `:meta.latestUserMsgId` CAS never regresses from a newer turn `u2` back to
 /// an older `u1` (`INV-6`, `REQ-WRITE-20`).
-fn loro_doc_turn_info<'a>(doc_root: &'a Value, target_id: &str) -> Option<LoroDocTurnInfo<'a>> {
+fn loro_doc_turn_info(doc_root: &Value, target_id: &str) -> Option<LoroDocTurnInfo> {
     if let Some(history) = doc_root.get("history").and_then(Value::as_array)
         && let Some((idx, row)) = history.iter().enumerate().rev().find(|(_, entry)| {
             entry.get("role").and_then(Value::as_str) == Some("user")
@@ -751,7 +750,6 @@ fn loro_doc_turn_info<'a>(doc_root: &'a Value, target_id: &str) -> Option<LoroDo
         return Some(LoroDocTurnInfo {
             band: 0,
             idx,
-            status: row.get("status").and_then(Value::as_str),
             paused: false,
             timestamp_iso: trimmed_str(row.get("timestamp")),
         });
@@ -772,7 +770,6 @@ fn loro_doc_turn_info<'a>(doc_root: &'a Value, target_id: &str) -> Option<LoroDo
         return Some(LoroDocTurnInfo {
             band: 1,
             idx,
-            status: None,
             paused: queue_paused || item_paused,
             timestamp_iso: trimmed_str(item.get("timestamp")),
         });
@@ -846,6 +843,8 @@ pub(super) async fn publish_send_meta_cas_with_policy(
                                 == Some(other_biz.as_str())
                             || trimmed_str(fields.get("lastCanceledTurn")).as_deref()
                                 == Some(other_biz.as_str())
+                            || trimmed_str(fields.get("lastFailedUserMsgId")).as_deref()
+                                == Some(other_biz.as_str())
                             || super::roost_ops::meta_marks_missing_history(&fields, &other_biz);
                         if other_settled_in_meta {
                             true
@@ -910,12 +909,17 @@ pub(super) async fn publish_send_meta_cas_with_policy(
                                 }
                             }
 
+                            let doc_history = doc_root
+                                .get("history")
+                                .and_then(Value::as_array)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
                             match loro_doc_turn_info(&doc_root, &other_biz) {
                                 Some(cur) => {
                                     if (cur.band == 0
-                                        && matches!(
-                                            cur.status,
-                                            Some("canceled" | "cancelled" | "failed" | "handled")
+                                        && super::roost_write::turn_is_terminal_in_history(
+                                            &[doc_history],
+                                            &other_biz,
                                         ))
                                         || (cur.band == 1 && cur.paused)
                                     {
