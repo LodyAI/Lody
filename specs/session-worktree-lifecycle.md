@@ -141,7 +141,8 @@ the conversation changes, and there is no backup commit because only clean workt
   local refs or HEAD's reflog reach in every submodule Git directory, deinitialized ones included,
   already on one of its remotes (submodule Git data is removed with the worktree). A
   repository anywhere in the worktree, inside
-  build-artifact directories too, keeps it. Unpushed commits of the worktree's own branch
+  build-artifact directories too, keeps it, and so do a `git worktree lock` and an ignored
+  SQLite database that is in use. Unpushed commits of the worktree's own branch
   are fine: the branch is kept.
 - Gitignored files outside ignored directories with a known build-artifact name (for example `.env`, design
   artifacts, attachments, generated files) are copied beside the repository data first and put

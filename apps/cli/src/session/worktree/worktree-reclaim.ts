@@ -31,6 +31,8 @@ export type ReclaimRetainReason =
   | 'detached-head'
   | 'dirty'
   | 'operation-in-progress'
+  | 'locked'
+  | 'database-in-use'
   | 'submodule-unpublished'
   | 'submodule-kept-files'
   | 'hidden-local-changes'
@@ -150,6 +152,18 @@ const gitSucceeds = async (
 const hasErrorCode = (error: unknown, ...codes: string[]): boolean =>
   error instanceof Error && 'code' in error && codes.includes(String(error.code));
 
+/**
+ * SQLite keeps these beside a database while a connection has it open. A service that
+ * outlived the conversation would go on writing to the removed file.
+ */
+const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'];
+
+const isSqliteSidecar = (file: string): boolean =>
+  SQLITE_SIDECAR_SUFFIXES.some((suffix) => file.endsWith(suffix));
+
+const isDatabaseInUse = (file: string): boolean =>
+  SQLITE_SIDECAR_SUFFIXES.some((suffix) => fs.existsSync(`${file}${suffix}`));
+
 const splitNul = (output: string): string[] =>
   output.split('\0').filter((entry) => entry.length > 0);
 
@@ -217,6 +231,8 @@ export async function inspectDormantWorktree(
   if (IN_PROGRESS_MARKERS.some((marker) => fs.existsSync(path.join(gitDir, marker)))) {
     return { eligible: false, reason: 'operation-in-progress' };
   }
+  // `git worktree lock`: Git refuses to unregister it, and someone asked to keep it.
+  if (fs.existsSync(path.join(gitDir, 'locked'))) return { eligible: false, reason: 'locked' };
 
   // Submodule Git directories live in this worktree's admin directory and are removed
   // with it, including those of deinitialized submodules, so everything any local ref
@@ -278,10 +294,10 @@ export async function inspectDormantWorktree(
         limit - keptBytes,
         checkedArtifactDirs
       );
-      if (verdict === 'nested-repository' || verdict === 'over-limit') {
+      if (typeof verdict !== 'number') {
         return {
           eligible: false,
-          reason: verdict === 'nested-repository' ? 'nested-repository' : 'kept-files-over-limit',
+          reason: verdict === 'over-limit' ? 'kept-files-over-limit' : verdict,
         };
       }
       keptBytes += verdict;
@@ -368,7 +384,7 @@ async function collectKept(
   entries: KeptEntry[],
   budget: number,
   artifactDirs: Set<string>
-): Promise<number | 'nested-repository' | 'over-limit'> {
+): Promise<number | 'nested-repository' | 'over-limit' | 'database-in-use'> {
   const absolute = path.join(worktreePath, relative);
   const stat = await fs.promises.lstat(absolute);
   if (stat.isSymbolicLink()) {
@@ -376,6 +392,7 @@ async function collectKept(
     return 0;
   }
   if (stat.isFile()) {
+    if (isSqliteSidecar(relative)) return 'database-in-use';
     if (stat.size > budget) return 'over-limit';
     entries.push({ path: relative, type: 'file', mode: stat.mode & 0o777, size: stat.size });
     return stat.size;
@@ -665,7 +682,11 @@ async function collectCopyable(
   return used;
 }
 
-/** Puts held files in place; differing versions move to a new `.conflicts-*` directory. */
+/**
+ * Puts held files in place; differing versions move to a new `.conflicts-*` directory. A
+ * database in use, for example by a service setup started, stays, and the held copy moves
+ * there instead.
+ */
 async function reapplyHeldFiles(
   worktreePath: string,
   held: string,
@@ -688,6 +709,10 @@ async function reapplyHeldFiles(
       if (await sameEntry(source, destination, entry)) continue;
       const setAside = path.join(setAsideDir, FILES_DIR, entry.path);
       await fs.promises.mkdir(path.dirname(setAside), { recursive: true });
+      if (isDatabaseInUse(destination)) {
+        await writeEntry(source, setAside, entry);
+        continue;
+      }
       await fs.promises.rename(destination, setAside);
       replaced.push(entry.path);
     }

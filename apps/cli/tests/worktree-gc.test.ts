@@ -1248,8 +1248,20 @@ describe('WorktreeGarbageCollector', () => {
       runGit(hidden.root, ['update-index', '--skip-worktree', 'settings.json']);
       fs.writeFileSync(path.join(hidden.root, 'settings.json'), '{"local":true}');
 
+      // Someone asked Git to keep this checkout.
+      const lockedId = 'gc-reclaim-locked' as SessionId;
+      const locked = await createSettledGitHubWorktree(lockedId);
+      runGit(locked.root, ['worktree', 'lock', locked.root]);
+      // A service that outlived the conversation still has its database open.
+      const databaseId = 'gc-reclaim-database' as SessionId;
+      const database = await createSettledGitHubWorktree(databaseId);
+      fs.writeFileSync(path.join(database.root, '.artideck', 'dev.db'), 'db');
+      fs.writeFileSync(path.join(database.root, '.artideck', 'dev.db-wal'), 'wal');
+
       const { gc } = createGc(
         {
+          [lockedId]: settled(lockedId),
+          [databaseId]: settled(databaseId),
           [dirtyId]: settled(dirtyId),
           [detachedId]: settled(detachedId),
           [largeId]: settled(largeId),
@@ -1262,7 +1274,16 @@ describe('WorktreeGarbageCollector', () => {
       const result = await gc.sweep();
 
       expect(result.removed).toEqual([]);
-      for (const { root } of [dirty, detached, large, nested, nestedArtifact, hidden]) {
+      for (const { root } of [
+        dirty,
+        detached,
+        large,
+        nested,
+        nestedArtifact,
+        hidden,
+        locked,
+        database,
+      ]) {
         expect(fs.existsSync(path.join(root, '.env'))).toBe(true);
         expect(fs.existsSync(path.join(root, 'node_modules'))).toBe(false);
         expect(hasReclaimedFiles(root)).toBe(false);
@@ -1515,6 +1536,32 @@ describe('WorktreeGarbageCollector', () => {
       nowMs = Date.now() + 2 * 60 * 60 * 1000;
       await gc.sweep();
       expect(trash()).toEqual([]);
+    });
+
+    it('leaves a database alone that a service started by setup is using', async () => {
+      const { root } = await createSettledGitHubWorktree('gc-reclaim-setup-db' as SessionId);
+      const db = path.join(root, '.artideck', 'dev.db');
+      fs.writeFileSync(db, 'before');
+
+      await runSetupKeepingLocalFiles(root, 1, async () => {
+        fs.writeFileSync(db, 'written by the running service');
+        fs.writeFileSync(`${db}-wal`, 'wal');
+      });
+
+      expect(fs.readFileSync(db, 'utf8')).toBe('written by the running service');
+      const [setAside] = fs.readdirSync(path.dirname(getReclaimedFilesDir(root)));
+      expect(
+        fs.readFileSync(
+          path.join(
+            path.dirname(getReclaimedFilesDir(root)),
+            setAside ?? '',
+            'files',
+            '.artideck',
+            'dev.db'
+          ),
+          'utf8'
+        )
+      ).toBe('before');
     });
 
     it('never reclaims a worktree whose interrupted setup still owes files back', async () => {
