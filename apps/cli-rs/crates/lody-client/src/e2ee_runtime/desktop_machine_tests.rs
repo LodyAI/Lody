@@ -39,6 +39,11 @@ impl MachineRelay {
         }
     }
 
+    /// `lody machine pair` completes as soon as it sees `admitted`, with or without the key.
+    pub(crate) fn completed_by_machine(&mut self, session: &str) {
+        self.pairings.get_mut(session).unwrap()["status"] = json!("ready");
+    }
+
     /// The network drops after the admission record committed.
     pub(crate) fn take_admission_fault(&mut self) -> PortResult<()> {
         if std::mem::take(&mut self.lose_next_admission_reply) {
@@ -61,7 +66,10 @@ impl MachineRelay {
             E2eeConvexEndpoint::E2eeMachinePairingAuthorizeExisting {
                 pairing_session_id, ..
             } => {
-                self.admitted(&pairing_session_id);
+                // The backend only moves a claimed session forward here.
+                if self.pairings[&pairing_session_id]["status"] == "claimed" {
+                    self.admitted(&pairing_session_id);
+                }
                 Ok(self.pairings[&pairing_session_id].clone())
             }
             E2eeConvexEndpoint::E2eeMachinePairingCancel {
@@ -347,6 +355,12 @@ async fn desktop_remote_machine_pairing_resumes_when_the_key_send_fails() {
     team.approve_pairing(&begun, &seen)
         .await
         .expect_err("the key did not reach the machine");
+    let session = begun["pairingSessionId"].as_str().unwrap();
+    team.cloud
+        .members
+        .lock()
+        .machines
+        .completed_by_machine(session);
     // The command runs out meanwhile; a machine already admitted still gets its key.
     team.clock
         .set_epoch_ms(begun["expiresAt"].as_u64().unwrap() + 1);
@@ -359,6 +373,7 @@ async fn desktop_remote_machine_pairing_resumes_when_the_key_send_fails() {
     let approved = team.approve_pairing(&begun, &admitted).await.unwrap();
     assert_eq!(approved, json!({ "admitted": true, "ready": true }));
     assert!(team.holds_current_key(&machine).await);
+    assert_eq!(team.inspect_pairing(&begun).await["status"], "ready");
 }
 
 #[test]

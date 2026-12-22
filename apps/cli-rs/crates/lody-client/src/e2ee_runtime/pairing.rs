@@ -2041,7 +2041,7 @@ impl LoroE2eeRuntimeEngine {
                     .await?;
                 let status_str = reply["status"].as_str().unwrap_or("pending");
                 // An admission that already started may finish after the command ran out.
-                let resuming = matches!(status_str, "admitting" | "admitted");
+                let resuming = matches!(status_str, "admitting" | "admitted" | "ready");
                 if status_str != "claimed" && !resuming {
                     return Err(PortError::new(
                         PortErrorKind::Conflict,

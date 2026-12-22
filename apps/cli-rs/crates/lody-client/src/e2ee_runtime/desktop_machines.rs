@@ -410,8 +410,10 @@ impl LoroE2eeRuntimeEngine {
                     view["summary"] = polled["confirmationSummary"].clone();
                 }
             }
-            // The admission already started; approving again finishes the key delivery.
-            Some("admitting" | "admitted") => {
+            // Approving removes the offer, so one still held here means the approval stopped
+            // part way and approving again finishes the key delivery. That includes `ready`:
+            // the machine completes as soon as the ledger admits it, key or no key.
+            Some(state @ ("admitting" | "admitted" | "ready")) => {
                 let verified = verify_machine_claim_mac(
                     &held.claim_secret,
                     &custody.scope.group_id,
@@ -420,6 +422,10 @@ impl LoroE2eeRuntimeEngine {
                 );
                 view["macVerified"] = json!(verified);
                 if verified {
+                    // The dialog offers to resume only before `ready`.
+                    if state == "ready" {
+                        view["status"] = json!("admitted");
+                    }
                     let target: LocalE2eePrepareResponseV2 =
                         serde_json::from_value(relay["material"].clone())
                             .map_err(|_| invalid_input())?;
