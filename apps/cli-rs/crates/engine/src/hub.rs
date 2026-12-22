@@ -408,6 +408,10 @@ impl LoroEngineHub {
         *self.push_sink_slot.write() = Some(sink);
     }
 
+    pub fn clear_push_sink(&self) {
+        *self.push_sink_slot.write() = None;
+    }
+
     pub(crate) fn notify_push_sink(&self, workspace_id: &str, room: DataPlaneRoom) {
         if let Some(sink) = self.push_sink_slot.read().clone() {
             sink.notify_room_updated(workspace_id, room);

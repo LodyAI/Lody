@@ -1,0 +1,12 @@
+{
+  "title": "エージェントと拡張機能",
+  "pages": [
+    "ai-providers",
+    "claude-codex-capabilities",
+    "acp-feature-support",
+    "mcp",
+    "skills",
+    "lody-skills",
+    "magpie"
+  ]
+}

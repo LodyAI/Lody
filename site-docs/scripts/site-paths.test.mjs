@@ -631,3 +631,50 @@ await test('all MDX internal routes, locale prefixes, and #fragment anchors reso
 
   assert.deepEqual(violations, []);
 });
+
+await test('public docs exclude Developer mode and Beta-gated features across all 8 locales', () => {
+  const forbiddenPatterns = [
+    {
+      label: 'Developer mode',
+      regex:
+        /\bDeveloper mode\b|开发者模式|開發者模式|開発者モード|개발자 모드|modo desarrollador|mode développeur|режим разработчика/iu,
+    },
+    { label: 'Beta features switch', regex: /\bBeta features\b|Beta 功能|ベータ機能|베타 기능/iu },
+    {
+      label: 'Gated Lody Agent docs/references',
+      regex: /\/docs\/lody-agent\b|\bLody Agent\b/u,
+    },
+    {
+      label: 'Gated Cloud Machine docs/references',
+      regex:
+        /\/docs\/cloud-machine\b|\bCloud Machines?\b|\/cloud-machine\b|cloud-keepalive|云端机器|雲端機器|雲端主機|クラウドマシン|클라우드 머신|máquinas? en la nube|облачн(?:ая|ые|ой|ую) машин/iu,
+    },
+    {
+      label: 'Gated Encrypted Workspaces docs/references',
+      regex:
+        /\/docs\/encrypted-workspaces(?:-ledger)?\b|--e2ee-offer\b|lody machine pair --offer|encrypted workspace|端到端加密|加密工作区|端對端加密|加密工作區|暗号化ワークスペース|エンドツーエンド暗号化|암호화(?:된)? 워크스페이스|종단 간 암호화|espacios?(?: de trabajo)? cifrados?|cifrado de extremo a extremo|espaces?(?: de travail)? chiffrés?|chiffrement de bout en bout|зашифрованн(?:ое|ые|ых|ом) рабоч|сквозн(?:ое|ым|ого) шифрован/iu,
+    },
+    {
+      label: 'Gated Internal extensions / lody plugin',
+      regex:
+        /\blody plugin\b|\bInternal extensions\b|内部扩展|內部擴充|内部拡張|내부 확장|extensiones internas|extensions internes|внутренн(?:ие|их) расширен/iu,
+    },
+  ];
+
+  const violations = [];
+  for (const locale of SITE_LOCALES) {
+    const docsDir = path.join(packageRoot, 'content', 'docs', locale);
+    for (const file of walkMdx(docsDir)) {
+      const rel = path.relative(packageRoot, file);
+      const raw = readFileSync(file, 'utf8');
+      for (const { label, regex } of forbiddenPatterns) {
+        const match = raw.match(regex);
+        if (match) {
+          violations.push(`${rel}: forbidden ${label} (${match[0]})`);
+        }
+      }
+    }
+  }
+
+  assert.deepEqual(violations, []);
+});

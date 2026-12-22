@@ -5,10 +5,18 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 
 - This tree is the content SSOT for docs, blog, changelog, and legal pages. Edit
   these MDX files directly; the site renders them through Fumadocs MDX.
+- Public documentation under `content/docs/` must only cover generally available
+  features that users can reach without enabling Developer mode or Beta opt-ins.
+  Never document Developer mode switches, hidden unlock gestures, or Beta /
+  developer-gated features (such as Lody Agent, Cloud Machines, End-to-End
+  Encrypted workspace creation, or internal extensions / `lody plugin`) in
+  published docs pages, sidebar `meta.json` files, or `components/docs-replica/`
+  previews; keep `site-docs/scripts/site-paths.test.mjs` enforcing this boundary.
 - Docs under `content/docs/{en,zh,zh-hant,ja,ko,es,fr,ru}` use matching Fumadocs folder groups such as
-  `(sessions)/` and `(agents-and-cli)/`. Keep all locale trees and every folder's
-  `meta.json` in sync. Parenthesized group names are intentional: they provide
-  physical/sidebar hierarchy without changing established docs URLs.
+  `(getting-started)/`, `(core-concepts)/`, `(guides)/`, `(workspace-tools)/`, and `(reference)/`.
+  Keep all locale trees and every folder's `meta.json` in sync. Parenthesized group names are intentional:
+  they provide physical/sidebar hierarchy without changing established docs URLs. Retired/consolidated slugs
+  must be added to `RETIRED_DOC_SLUG_REDIRECTS` in `site-docs/scripts/finalize-prerender-html.mjs`.
 - `content/docs/{en,zh,zh-hant,ja,ko,es,fr,ru}/compare/` is crawler-only SEO: real `/docs/compare/…`
   URLs, omitted from the root and Features `meta.json` `pages` arrays so the
   folder does not appear in the docs sidebar. Do not add `compare` to those

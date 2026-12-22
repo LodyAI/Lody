@@ -982,6 +982,7 @@ impl LoroEngineHub {
                 if let RpcResult::Ack {
                     tx_id: ns_tx_after,
                     room_tx_id: room_tx_after,
+                    ..
                 } = res
                 {
                     self.flock_sync_cache.record_import(
@@ -1129,6 +1130,7 @@ impl LoroEngineHub {
                     && let RpcResult::Ack {
                         tx_id: ns_tx_after,
                         room_tx_id: room_tx_after,
+                        ..
                     } = res
                 {
                     self.flock_sync_cache.record_import(
@@ -1290,6 +1292,10 @@ fn stream_flock_replica_to_json_chunks(
 impl DataPlaneSyncPort for LoroEngineHub {
     fn set_push_sink(&self, sink: std::sync::Arc<dyn DataPlanePushSink>) {
         LoroEngineHub::set_push_sink(self, sink);
+    }
+
+    fn clear_push_sink(&self) {
+        LoroEngineHub::clear_push_sink(self);
     }
 
     fn stream_room_delta_wire_chunks(

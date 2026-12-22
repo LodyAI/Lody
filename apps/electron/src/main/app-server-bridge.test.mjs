@@ -303,6 +303,10 @@ function makeFakeUdsServer(options = {}) {
             sendRpcResponse(parsed.id, { enabled: !parsed.params?.readOnlyOffline })
             continue
           }
+          if (parsed.method === 'agentSubsystem/disable') {
+            sendRpcResponse(parsed.id, { enabled: false, state: 'stopped' })
+            continue
+          }
           if (parsed.method === METHOD_DAEMON_STOP) {
             sendRpcResponse(parsed.id, { stopped: true })
             continue

@@ -1,0 +1,80 @@
+---
+title: Raccourcis clavier et Palette de commandes
+description: Mémento interactif des raccourcis clavier Lody pour macOS, Windows et Linux — Palette de commandes, accès rapide aux sessions de la barre latérale, navigation par onglets, historique du compositeur et raccourcis globaux sur ordinateur.
+---
+
+# Raccourcis clavier et Palette de commandes
+
+Naviguez entre vos sessions, onglets, panneaux et réglages sans lever les mains du clavier. Filtrez par catégorie ou basculez entre **macOS** et **Windows / Linux** dans la référence interactive ci-dessous.
+
+<KeyboardShortcutsPreview locale="fr" />
+
+## Palette de commandes (`Cmd/Ctrl+K`)
+
+Appuyez sur `Cmd/Ctrl+K` ou `Cmd/Ctrl+Maj+P` — ou cliquez sur **Rechercher** dans la barre latérale gauche — pour ouvrir la Palette de commandes :
+
+- Recherche toutes les commandes disponibles sur l'écran courant et affiche leur raccourci actif.
+- Accède directement aux sessions par titre, nom de projet/dépôt ou nom de branche.
+- Prend en charge la navigation `↑` / `↓`, `Entrée` pour exécuter et `Échap` pour fermer.
+
+Pour rechercher du texte *à l'intérieur* de la conversation ouverte plutôt que de changer de session, appuyez sur `Cmd/Ctrl+F` sur ordinateur (`Cmd/Ctrl+Alt+F` sur le web).
+
+## Sessions et changement d'onglet
+
+Sur ordinateur, l'accès rapide aux sessions de la barre latérale et le parcours d'onglets sont volontairement séparés :
+
+- **Accéder aux sessions visibles 1–9 de la barre latérale :** `Cmd/Ctrl+1` à `Cmd/Ctrl+9` ouvrent directement les **9 premières sessions visibles dans la barre latérale gauche** à travers les sections dépliées (`Cmd/Ctrl+9` sélectionne la 9e session visible, et non le dernier onglet). Uniquement sur ordinateur — les navigateurs web réservent `Cmd/Ctrl+<chiffre>` aux onglets du navigateur.
+- **Passer d'une session visible à l'autre :** `Cmd/Ctrl+Maj+[` (précédente) et `Cmd/Ctrl+Maj+]` (suivante) sur ordinateur.
+- **Changer d'onglet dans la session courante :** `Cmd/Ctrl+Maj+,` (onglet précédent) et `Cmd/Ctrl+Maj+.` (onglet suivant) sur ordinateur.
+- **Ouvrir un nouvel onglet :** `Alt+N` (ainsi que `Cmd/Ctrl+T` sur ordinateur). Lorsque le terminal intégré a le focus, `Alt+N` ouvre un nouvel onglet de terminal.
+
+## Rappeler les messages envoyés
+
+Lorsque le compositeur est **vide**, appuyez sur `↑` pour rappeler le dernier message que vous avez envoyé dans cette conversation. Continuez d'appuyer sur `↑` pour remonter dans l'historique et sur `↓` pour avancer (appuyer sur `↓` après l'entrée la plus récente vide de nouveau le compositeur).
+
+- Rappelle uniquement le texte du message (pas les pièces jointes ni les commentaires cités).
+- Taper du texte, appuyer sur `←` / `→` ou cliquer dans le brouillon repasse en édition normale. Lorsque le compositeur contient déjà du texte, `↑` et `↓` déplacent le curseur normalement.
+
+## Personnaliser les raccourcis et les sélecteurs cycliques non assignés
+
+<SettingsSpotlightPreview locale="fr" target="shortcuts" />
+
+Ouvrez **Paramètres → Préférences → Raccourcis clavier** pour consulter et personnaliser vos raccourcis :
+
+- Réassignez n'importe quelle commande, effacez un raccourci ou réinitialisez tous les raccourcis applicatifs aux valeurs par défaut.
+- Les conflits sont détectés et refusés avant l'enregistrement.
+- Les personnalisations sont stockées **par appareil** et ne se synchronisent pas entre machines. Certaines combinaisons réservées par les navigateurs (comme `Cmd/Ctrl+N`, `Cmd/Ctrl+T` et `Cmd/Ctrl+W`) ne peuvent pas être interceptées dans l'application web.
+
+### Sélecteurs cycliques assignables
+
+Alors que **Faire défiler le mode d'agent** est assigné par défaut à `Maj+Tab` dans le compositeur, quatre sélecteurs cycliques supplémentaires sont **non assignés par défaut** afin que vous puissiez définir vos propres raccourcis dans **Paramètres → Préférences → Raccourcis clavier** :
+
+- **Changer de fournisseur**
+- **Changer de modèle**
+- **Changer l'effort de réflexion**
+- **Changer de thème**
+
+## Raccourcis globaux sur ordinateur
+
+L'application de bureau enregistre deux raccourcis à l'échelle du système qui fonctionnent même lorsque Lody est en arrière-plan. Gérez-les dans la section **Raccourcis globaux** de **Paramètres → Préférences → Raccourcis clavier** :
+
+| Action globale | macOS | Windows / Linux | Effet |
+| --- | --- | --- | --- |
+| **Mettre Lody au premier plan** | `⌘⇧L` | `Ctrl+Shift+L` | Donne le focus et ramène au premier plan la fenêtre principale Lody depuis n'importe où. |
+| **Afficher/masquer la fenêtre Today** | `⌥⇧N` | `Alt+Shift+N` | Affiche ou masque la fenêtre autonome [Today](/fr/docs/today). |
+
+Les raccourcis globaux doivent inclure `Command`, `Control` ou `Alt`. Si votre système d'exploitation ou une autre application utilise déjà une combinaison, Lody conserve le raccourci précédent et signale le conflit.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/slash-commands" title="Hub de commandes slash (/)">
+    Changez de modèle, rôle, permission et lancez des actions de session depuis le menu clavier du compositeur.
+  </Card>
+  <Card href="/fr/docs/today" title="Today">
+    Capturez vos plans quotidiens dans la fenêtre autonome Today et transformez des puces en sessions.
+  </Card>
+  <Card href="/fr/docs/terminal" title="Terminal intégré">
+    Affichez ou masquez les onglets de terminal de bureau avec Ctrl+` ou Cmd/Ctrl+J.
+  </Card>
+</Cards>

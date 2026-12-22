@@ -45,6 +45,11 @@ impl AtRestKeyRing {
     pub(super) fn forget(&self, namespace: &str) {
         self.keys.write().remove(namespace);
     }
+
+    /// Clears all cached namespace at-rest keys (e.g. on client teardown or stop).
+    pub fn forget_all(&self) {
+        self.keys.write().clear();
+    }
 }
 
 impl std::fmt::Debug for AtRestKeyRing {

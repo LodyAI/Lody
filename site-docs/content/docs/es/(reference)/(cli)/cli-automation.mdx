@@ -1,0 +1,196 @@
+---
+title: "CLI: Agentes, MCP, Today y Automatizaciones"
+description: "Referencia de los comandos lody agent-config, dsh, agent-role, mcp, today, schedule, automation y operation."
+---
+
+# CLI: Agentes, MCP, Today y Automatizaciones
+
+Esta página cubre los comandos CLI para Proveedores de IA, plugins de DeepSeek Harness, Roles de agente, servidores MCP, notas de esquema Today, tareas programadas, automatizaciones basadas en condiciones y operaciones. Para instalación y Modo daemon, consulta [Referencia CLI](/es/docs/cli).
+
+## lody agent-config
+
+Gestiona [Proveedores de IA](/es/docs/ai-providers) propiedad de la máquina desde la terminal. Los comandos `create`, `update` y `delete` requieren al propietario de la máquina y que la máquina esté en línea. Los valores guardados de variables de entorno son de solo escritura y nunca se imprimen de vuelta.
+
+| Subcomando | Propósito |
+| --- | --- |
+| `lody agent-config list` | Lista configuraciones de agente del espacio de trabajo (`--machine`, `--query`, `--limit`, `--cursor`, `--all-pages`, `--json`) |
+| `lody agent-config get <id>` | Obtiene un resumen seguro y metadatos de capacidades de una configuración |
+| `lody agent-config show [idOrName]` | Muestra campos de configuración y qué claves de variables de entorno están definidas (admite `LODY_AGENT_CONFIG_ID`) |
+| `lody agent-config create` | Crea una configuración de proveedor integrado o del ACP Registry |
+| `lody agent-config update <idOrName>` | Actualiza nombre, descripción, prompt o combina/elimina variables de entorno |
+| `lody agent-config delete <idOrName>` | Elimina una configuración por ID o nombre único |
+| `lody agent-config refresh-capabilities <idOrName>` | Actualiza modelos, modos y opciones en caché en la **máquina actual** |
+| `lody agent-config import-magpie` | Importa endpoints locales de la pasarela [Magpie](/es/docs/magpie) en esta máquina |
+
+### Tipos integrados vs. Registry en `agent-config create`
+
+`--agent-type <tipo>` clasifica automáticamente **9 identificadores integrados** como entornos integrados: `claude`, `codex`, `antigravity`, `grok`, `pi`, `deepseek`, `bub`, `dimcode` y `minimax`. Todos los demás identificadores —incluidos `kimi` y `devin`, conservados por retrocompatibilidad— se resuelven mediante la ruta del ACP Registry.
+
+```bash
+lody agent-config create \
+  --workspace my-team \
+  --agent-type codex \
+  --name "Codex CI" \
+  --env OPENAI_API_KEY=... \
+  --prompt "Always run unit tests before finishing"
+
+lody agent-config update "Codex CI" --unset-env OLD_KEY --prompt ""
+lody agent-config refresh-capabilities "Codex CI" --workspace my-team
+```
+
+## lody dsh
+
+Ejecuta comandos nativos de plugins de DeepSeek Harness (`dsh`) dentro del perfil gestionado por Lody de un proveedor local DeepSeek Harness:
+
+```bash
+lody dsh plugin add <package> --agent-config <configId>
+lody dsh plugin remove <package> --agent-config <configId>
+```
+
+- Omite `--agent-config` en una terminal interactiva para elegir entre los proveedores DSH locales.
+- **No** pases `--profile` / `-p`; Lody enlaza el perfil directamente al proveedor seleccionado.
+
+## lody agent-role
+
+Inspecciona [Roles de agente](/es/docs/agent-roles) o propón crear/actualizar un Rol de tu propiedad. Las propuestas aparecen como una tarjeta de confirmación dentro de una sesión activa (`--session <id>` o `LODY_SESSION_ID`); haz clic en **Guardar** en Lody para aplicarlas.
+
+| Subcomando | Propósito |
+| --- | --- |
+| `lody agent-role list` | Lista Roles del espacio de trabajo (`--query`, `--limit`, `--cursor`, `--all-pages`, `--json`) |
+| `lody agent-role get <roleId>` | Muestra todos los detalles del Rol incluido su `promptPrefix` |
+| `lody agent-role create` | Propone un nuevo Rol privado (`--name`, `--machine-id`, `--agent-config-id`, opcional `--description`, `--prompt-prefix` o `--file role.json`) |
+| `lody agent-role update <roleId>` | Propone cambios en `--name`, `--description` o `--prompt-prefix` (pasa `""` para limpiar; o `--file patch.json`) |
+
+```bash
+lody agent-role list --workspace my-team --all-pages --json
+lody agent-role create --session SESSION_ID \
+  --name "Reviewer" --description "Review PRs for P0/P1 bugs" \
+  --prompt-prefix "$(cat reviewer.md)" \
+  --machine-id MACHINE_ID --agent-config-id CONFIG_ID
+lody agent-role update ROLE_ID --session SESSION_ID --file patch.json --request-id req-1
+```
+
+Reutiliza `--request-id <id>` con entradas idénticas para reintentar con seguridad. Los archivos JSON usan claves en camelCase (`name`, `machineId`, `agentConfigId`, `description`, `promptPrefix`) y no pueden mezclarse con flags directos de campo.
+
+## lody mcp
+
+Gestiona [servidores MCP](/es/docs/mcp) del espacio de trabajo y autoriza OAuth o tokens en máquinas sin entorno gráfico (los servidores personalizados admiten únicamente **`stdio`** y **Streamable HTTP**):
+
+| Subcomando | Propósito |
+| --- | --- |
+| `lody mcp list` | Lista servidores MCP configurados en el espacio de trabajo (`--workspace`, `--offline`, `--json`) |
+| `lody mcp catalog` | Lista las 15 integraciones oficiales en un clic y si cada una está añadida |
+| `lody mcp add` | Añade un servidor oficial (`--official <id>`) o personalizado (`--command`/`--arg`/`--env`/`--env-passthrough` o `--url`/`--bearer-token`/`--header`); `--default` / `--no-default` |
+| `lody mcp set <idOrName>` | Actualiza nombre, descripción, conexión o selección predeterminada |
+| `lody mcp remove <idOrName>` | Elimina un servidor MCP del espacio de trabajo |
+| `lody mcp auth status` | Muestra el estado de autorización de esta máquina para cada servidor |
+| `lody mcp auth login <server>` | Ejecuta inicio de sesión OAuth en esta máquina (`--open` abre el navegador local; admite pegar URLs remotas de retorno `http://127.0.0.1/...`) |
+| `lody mcp auth token <server>` | Lee un token desde stdin hacia el almacén local de credenciales de esta máquina (`--header <nombre>` o `--env <NOMBRE>`) |
+| `lody mcp auth logout <server>` | Elimina las credenciales almacenadas en esta máquina para un servidor |
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth token github
+lody mcp auth status
+```
+
+## lody today
+
+Lee, busca, edita y exporta notas diarias de esquema de [Today](/es/docs/today). Las referencias de nodos aceptan enlaces canónicos `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`, enlaces web en la nube o `TreeID` directos dentro de una misma página, y siguen automáticamente los nodos movidos a otro día.
+
+| Subcomando | Propósito |
+| --- | --- |
+| `lody today [date]` | Lee una página de Today (`today`, `yesterday` o `YYYY-MM-DD`) |
+| `lody today list` | Lista páginas de Today no vacías en un rango de fechas |
+| `lody today search` | Busca nodos por texto, estado de tarea o mención |
+| `lody today add` | Añade o inserta un nodo (`--todo`, `--outline`, `--kind code --lang <lang>`, `--markdown`) |
+| `lody today edit <ref>` | Reemplaza texto de nodo, código o tabla GFM completa (`--expect-text`, `--kind text\|code`) |
+| `lody today cell <ref> <row> <col> <text>` | Actualiza una celda de tabla (`row 0` es el encabezado; las ediciones simultáneas se fusionan por celda) |
+| `lody today todo <ref> <done\|open\|clear>` | Define o limpia el estado de la casilla de tarea |
+| `lody today move` | Reordena o cambia el padre de nodos en la misma página |
+| `lody today rm` | Elimina nodos (`--recursive` para subárboles) |
+| `lody today image <upload\|edit\|remove\|get>` | Adjunta (archivo local o URL pública `http(s)`, hasta 10 MB), actualiza `--alt` / `--display-width`, desvincula o descarga la imagen de un nodo |
+| `lody today export` | Exporta páginas de Today como Markdown o JSON |
+| `lody today open` | Abre una página de Today o un nodo enfocado en Lody Desktop |
+
+```bash
+lody today
+lody today add --todo "Verify release checklist"
+lody today add --kind code --lang ts "const ok = true;"
+lody today image upload <ref> ./screenshot.png --alt "Latency chart"
+lody today cell <ref> 1 2 "Shipped"
+lody today search --todo open --json
+lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+```
+
+## lody schedule
+
+Gestiona [Tareas programadas](/es/docs/scheduled-tasks) recurrentes o puntuales (ejecutadas por el daemon de la máquina destino):
+
+| Subcomando | Propósito |
+| --- | --- |
+| `lody schedule list` | Lista programaciones (`--query`, `--limit`, `--offset`, `--json`) |
+| `lody schedule show <schedule-id>` | Inspecciona el disparador, destino y políticas de una programación |
+| `lody schedule create --file <draft.json>` | Crea una programación (sobrescribe el disparador con `--every 90m\|5h`, `--time-zone <IANA>`, `--mcp-server-ids <json>`, `--request-id`) |
+| `lody schedule edit <schedule-id> --file <draft.json>` | Actualiza una programación existente |
+| `lody schedule pause <schedule-id>` | Pausa una programación |
+| `lody schedule resume <schedule-id>` | Reanuda una programación pausada |
+| `lody schedule run <schedule-id>` | Dispara una ejecución inmediata |
+| `lody schedule delete <schedule-id>` | Elimina una programación |
+
+```bash
+lody schedule list --workspace my-team --json
+lody schedule create --workspace my-team --file daily-triage.json --every 6h --time-zone America/Los_Angeles
+lody schedule run <schedule-id> --workspace my-team
+```
+
+## lody automation
+
+Registra esperas por condición en JavaScript o comandos de larga duración bajo Lody para que una sesión se reanude automáticamente cuando se cumpla la condición o termine el comando (consulta [Automatizaciones](/es/docs/automations)):
+
+| Subcomando | Propósito |
+| --- | --- |
+| `lody automation register --file <check.js>` | Evalúa periódicamente una condición JS (`--key <slot>`, `--reason`, `--interval <ms>`, `--expires-at <ISO\|epochMs>`) |
+| `lody automation run <cmd> [args...]` | Ejecuta un comando largo directamente sin shell y reanuda la sesión al terminar (`--cwd`, `--env CLAVE=VALOR` repetible, `--reason`) |
+| `lody automation list` | Lista esperas y ejecuciones activas de la sesión (`--session` o `LODY_SESSION_ID`) |
+| `lody automation show <id>` | Inspecciona un registro de automatización |
+| `lody automation cancel <id>` | Cancela una espera o ejecución sin concluir |
+| `lody automation activities` | Pagina entradas recientes de actividad de automatizaciones (`--limit`, `--before <cursor>`) |
+| `lody automation settings` | Muestra los ajustes actuales de automatización de la sesión |
+| `lody automation configure --file <settings.json>` | Aplica ajustes de automatización de sesión (como opciones de Auto Delivery) |
+
+```bash
+lody automation register --session SESSION_ID --file wait-for-ci.js --key ci --interval 30000 --reason "Wait for PR checks"
+lody automation run --session SESSION_ID --reason "Full integration suite" -- pnpm test:e2e
+lody automation list --session SESSION_ID --json
+```
+
+## lody operation
+
+Inspecciona operaciones de orquestación multisesión registradas en **esta máquina**, acotadas a la sesión solicitante y al usuario autenticado (no agrega almacenes locales de otras máquinas):
+
+```bash
+lody operation list --workspace my-team --session SESSION_ID --state active --json
+lody operation list --workspace my-team --session SESSION_ID --state finished --limit 20
+```
+
+Flags: `--workspace`, `--session` (por defecto `LODY_SESSION_ID`), `--state <active|finished>`, `--limit` (1–100), `--cursor`, `--json`.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/cli" title="Referencia CLI">
+    Volver a instalación, Modo daemon, actualizaciones, espacios de trabajo y el resumen de los 28 comandos.
+  </Card>
+  <Card href="/es/docs/cli-sessions" title="CLI: Sesiones, Proyectos y Git">
+    Consulta `session`, `project`, `machine`, `github`, `git-host` y `git-identity`.
+  </Card>
+  <Card href="/es/docs/mcp" title="Servidores MCP">
+    Explora las 15 integraciones oficiales de MCP en un clic y la configuración OAuth.
+  </Card>
+  <Card href="/es/docs/automations" title="Automatizaciones">
+    Aprende cómo funcionan en la práctica las esperas por condición, los comandos supervisados y Auto Delivery.
+  </Card>
+</Cards>

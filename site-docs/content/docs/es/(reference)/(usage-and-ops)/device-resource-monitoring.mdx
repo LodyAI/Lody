@@ -1,0 +1,124 @@
+---
+title: "Supervisión de recursos del dispositivo"
+description: "Detén con seguridad procesos residentes de sesiones ACP desbocados o inactivos sin perder el historial de chat, e inspecciona en vivo el consumo de CPU y memoria de la CLI, sesiones ACP y la máquina."
+---
+
+# Supervisión de recursos del dispositivo
+
+¿Los ventiladores del portátil suenan fuerte, queda poca memoria o un proceso de agente se ha quedado bloqueado? Usa la Supervisión de recursos del dispositivo para inspeccionar cada proceso residente de sesión ACP en una máquina en línea y liberar su CPU y memoria **sin eliminar tu conversación, rama ni archivos**.
+
+## Guía segura de detención en 3 pasos
+
+<Steps>
+<Step>
+
+### Abre Configuración → Máquinas
+
+Ve a **Configuración → Máquinas** y selecciona la máquina en línea que quieras inspeccionar. El muestreo en vivo empieza automáticamente, sin necesidad de pulsar ningún botón de actualización manual.
+
+</Step>
+<Step>
+
+### Localiza la sesión ACP residente
+
+Ordena o recorre la tabla **Sesiones ACP** en busca de alto uso de CPU, mucha memoria o un estado bloqueado. Haz clic en el título de cualquier sesión para saltar directamente a esa conversación si quieres comprobarla antes.
+
+</Step>
+<Step>
+
+### Haz clic en Detener para liberar el proceso
+
+Haz clic en **Detener (Stop)** al final de la fila de la sesión:
+- Las sesiones **inactivas (`idle`)** se detienen al instante.
+- Las sesiones activas (`running`, `initializing`, `waiting_permission`, `finalizing`) piden confirmación porque detener interrumpe el turno actual.
+
+Tu **historial de chat, metadatos de la sesión, rama, worktree y archivos permanecen intactos**. Cuando envíes el siguiente mensaje en esa sesión, Lody reinicia automáticamente el proceso ACP y reanuda desde el contexto guardado.
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="Las escrituras interrumpidas no se revierten">
+Detener un agente en ejecución activa termina de inmediato su árbol de procesos y **no** deshace automáticamente ediciones parciales de archivos. Revisa el diff de la sesión si detienes un turno a mitad de una edición. En una máquina compartida, detener una sesión afecta a todos los que la estén viendo.
+</Callout>
+
+## Vista previa interactiva
+
+Prueba a detener una sesión inactiva (al instante) frente a una sesión en ejecución (confirmación en dos pasos):
+
+<DeviceResourceMonitorPreview locale="es" />
+
+## Los 3 ámbitos de recursos
+
+Las tarjetas de resumen separan tres ámbitos para que las cifras nunca se cuenten dos veces:
+
+| Ámbito | Qué mide |
+| --- | --- |
+| **CLI** | CPU y memoria utilizadas por el propio proceso de control del daemon CLI de Lody |
+| **Sesiones ACP** | CPU y memoria combinadas de los árboles de procesos de sesiones ACP residentes (la tabla lista hasta **100 sesiones residentes**) |
+| **Información de la máquina** | CPU global de la máquina y memoria `usada / total efectivo` entre Lody, agentes, sistema operativo y el resto de aplicaciones |
+
+**La información de la máquina no es la suma de CLI y Sesiones ACP**: incluye todo lo demás que se ejecuta en el equipo.
+
+## Referencia de estados de sesión
+
+| Estado | Significado |
+| --- | --- |
+| `initializing` | Iniciando o conectando con el proceso ACP |
+| `running` | Atendiendo activamente un turno del agente |
+| `waiting_permission` | En pausa hasta responder una solicitud de permiso |
+| `finalizing` | El turno principal del agente terminó; Lody está cerrando la ronda |
+| `idle` | El proceso permanece residente en memoria para turnos siguientes rápidos, sin ejecutarse activamente |
+| `stopping` | Terminación solicitada; esperando a que finalice el árbol de procesos |
+| `failed` | La sesión residente o el proceso ACP encontró un error |
+
+## Detalles técnicos y contabilidad del sistema operativo
+
+<Accordions>
+<Accordion title="Cómo funciona el porcentaje de CPU en máquinas multinúcleo">
+
+Los tres ámbitos utilizan la convención estándar multinúcleo donde **un núcleo lógico al 100 % = `100%`**:
+
+- Dos núcleos completos muestran `200%`; 1,5 núcleos muestran `150%`.
+- En una máquina de 8 núcleos, el máximo global de la máquina ronda el `800%`.
+- Pequeñas diferencias entre el total de la máquina, la CLI, el agregado ACP y las filas por sesión son normales porque las muestras se toman en ventanas breves y la atribución de árboles de procesos varía según el sistema operativo.
+
+</Accordion>
+<Accordion title="Cómo se miden la memoria, la huella física y los límites cgroup">
+
+La memoria refleja la **huella residente actual**, no la asignación acumulada:
+
+- Lody usa contabilidad de cgroup cuando está disponible y, en caso contrario, mide el árbol de procesos rastreado de cada sesión.
+- En macOS, el reporte de **huella física (physical footprint)** puede diferir de herramientas que solo suman RSS sin filtrar.
+- La memoria de la máquina aparece como `usada / total efectivo`: dentro de un contenedor o un host limitado por cgroup, el `total efectivo` refleja el límite del contenedor y no la RAM física del host. Debido a páginas compartidas y cachés del sistema operativo, las filas individuales no sumarán exactamente el total de la máquina.
+
+</Accordion>
+<Accordion title="Por qué una métrica puede mostrar '-'">
+
+El porcentaje de CPU se calcula a partir de la diferencia entre dos muestras consecutivas, por lo que la primera muestra tras abrir la página o reiniciar la CLI muestra `-`. Una sesión también puede mostrar `-` en CPU, memoria o recuento de procesos cuando el SO no puede atribuir su árbol de procesos con fiabilidad. Espera primero un ciclo de actualización; si `-` persiste, confirma que la máquina esté en línea y con la CLI de Lody actualizada.
+
+</Accordion>
+<Accordion title="Sondeo bajo demanda e instantáneas efímeras">
+
+La supervisión de recursos es efímera por diseño:
+
+- Una máquina en línea emite instantáneas solo mientras alguien tiene abierta su página de máquina, y deja de sondear automáticamente cuando nadie la consulta.
+- Las instantáneas caducan y **no** se guardan como base de datos histórica de métricas.
+- Las máquinas desconectadas no pueden reportar muestras nuevas ni aceptar solicitudes de detención hasta volver a estar en línea.
+- Detener un proceso ACP residente libera únicamente CPU y memoria: no archiva ni elimina la sesión ni recupera el espacio en disco del worktree. Consulta [Sesiones](/es/docs/session) para archivar y eliminar.
+
+</Accordion>
+</Accordions>
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/machines" title="Máquinas y conexiones">
+    Gestiona daemons de escritorio locales, servidores remotos y máquinas compartidas del espacio de trabajo.
+  </Card>
+  <Card href="/es/docs/session" title="Sesiones y pestañas">
+    Aprende cómo archivar, restaurar y eliminar sesiones controla la visibilidad y el espacio de worktrees.
+  </Card>
+  <Card href="/es/docs/usage-and-quota" title="Contexto, uso de tokens y cuotas">
+    Haz seguimiento del consumo de tokens, costes estimados y ventanas de cuotas de suscripción.
+  </Card>
+</Cards>

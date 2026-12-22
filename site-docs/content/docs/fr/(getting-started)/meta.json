@@ -1,7 +1,8 @@
 {
-  "title": "Premiers pas",
+  "title": "Démarrage",
   "pages": [
     "quickstart",
-    "first-session"
+    "first-session",
+    "from-codex-claude-code"
   ]
 }

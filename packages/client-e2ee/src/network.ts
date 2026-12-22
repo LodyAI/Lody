@@ -99,6 +99,7 @@ const grant = z.object({
   attachmentToken: hash.optional(),
   bucketId: z.string().min(1),
   gatewayBaseUrl: z.string().url(),
+  routeCandidates: z.array(z.string().max(32)).max(8).optional(),
   expiresIn: integer.min(1).max(900),
   expiresAt: integer,
 });

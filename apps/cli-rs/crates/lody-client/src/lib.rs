@@ -22,6 +22,7 @@ pub mod rooms;
 pub(crate) mod roost_index_client;
 mod rpc;
 pub mod runtime;
+mod runtime_rpc_method;
 mod session_sync;
 mod session_sync_recovery;
 mod session_sync_roost;
@@ -66,6 +67,7 @@ pub use port::{
 };
 pub use rpc::roost_access::{
     check_e2ee_read_pregate_for_engine, check_e2ee_write_pregate_for_policy,
+    check_workspace_e2ee_read_pregate, pregate_workspace_write,
 };
 pub use runtime::{LodyClientRuntime, RuntimeRpcAccessClass, RuntimeRpcMethod};
 pub use today::{MetaSessionTitleResolver, RepoTodayMetaStore};

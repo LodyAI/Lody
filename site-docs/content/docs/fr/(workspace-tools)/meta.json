@@ -1,0 +1,16 @@
+{
+  "title": "Espace de travail et outils",
+  "pages": [
+    "slash-commands",
+    "prompt-shortcuts",
+    "mention",
+    "diff-viewer",
+    "preview",
+    "file-list",
+    "file-attachments",
+    "genui",
+    "terminal",
+    "keyboard-shortcuts",
+    "notification"
+  ]
+}

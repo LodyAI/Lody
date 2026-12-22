@@ -1,0 +1,196 @@
+---
+title: CLI：Agent、MCP、Today 與自動化
+description: 查閱 lody agent-config、dsh、agent-role、mcp、today、schedule、automation 與 operation 指令參考。
+---
+
+# CLI：Agent、MCP、Today 與自動化
+
+本頁彙整 AI Providers、DeepSeek Harness 外掛、Agent 角色、MCP 伺服器、Today 每日大綱、排程任務、條件自動化與編排操作的 CLI 指令。安裝與 Daemon 模式請見 [CLI 指令參考](/zh-hant/docs/cli)。
+
+## lody agent-config
+
+在終端機管理歸屬於各台機器的 [AI Providers](/zh-hant/docs/ai-providers)。`create`、`update` 與 `delete` 僅限機器擁有者在目標機器在線時操作；已儲存的環境變數值均為唯寫，不會回顯。
+
+| 子指令 | 用途 |
+| --- | --- |
+| `lody agent-config list` | 列出工作區中的設定（`--machine`、`--query`、`--limit`、`--cursor`、`--all-pages`、`--json`） |
+| `lody agent-config get <id>` | 取得單個設定的安全摘要與能力中繼資料 |
+| `lody agent-config show [idOrName]` | 展示設定欄位與已設定的環境變數鍵名（支援 `LODY_AGENT_CONFIG_ID`） |
+| `lody agent-config create` | 建立內建或 ACP Registry Provider 設定 |
+| `lody agent-config update <idOrName>` | 更新名稱、描述、預設提示詞或增刪環境變數 |
+| `lody agent-config delete <idOrName>` | 依 ID 或唯一名稱刪除設定 |
+| `lody agent-config refresh-capabilities <idOrName>` | 在**目前機器**上重新整理模型、模式與設定項快取 |
+| `lody agent-config import-magpie` | 匯入本機 [Magpie](/zh-hant/docs/magpie) 閘道端點 |
+
+### `agent-config create` 的內建類型與 Registry 推斷
+
+`--agent-type <type>` 會將 **9 個內建類型識別**自動識別為內建執行環境：`claude`、`codex`、`antigravity`、`grok`、`pi`、`deepseek`、`bub`、`dimcode`、`minimax`。其餘所有識別（包括為向下相容保留的 `kimi` 與 `devin`）會依 ACP Registry 路徑解析。
+
+```bash
+lody agent-config create \
+  --workspace my-team \
+  --agent-type codex \
+  --name "Codex CI" \
+  --env OPENAI_API_KEY=... \
+  --prompt "結束前務必執行單元測試"
+
+lody agent-config update "Codex CI" --unset-env OLD_KEY --prompt ""
+lody agent-config refresh-capabilities "Codex CI" --workspace my-team
+```
+
+## lody dsh
+
+在本機某個 DeepSeek Harness Provider 的 Lody 託管設定中執行原生 `dsh plugin` 子指令：
+
+```bash
+lody dsh plugin add <package> --agent-config <configId>
+lody dsh plugin remove <package> --agent-config <configId>
+```
+
+- 在互動式終端機中省略 `--agent-config` 時，會提示從本機 DSH Provider 中選擇。
+- **不要**手動傳入 `--profile` 或 `-p`；Lody 會自動綁定對應 Provider 的專屬 Profile。
+
+## lody agent-role
+
+查詢工作區 [Agent 角色](/zh-hant/docs/agent-roles)，或向活躍工作階段（`--session <id>` 或 `LODY_SESSION_ID`）發起建立/更新提議——提議會在對話中以審查卡片展示，點擊 **儲存（Save）** 後生效。
+
+| 子指令 | 用途 |
+| --- | --- |
+| `lody agent-role list` | 列出工作區角色（`--query`、`--limit`、`--cursor`、`--all-pages`、`--json`） |
+| `lody agent-role get <roleId>` | 檢視角色完整詳情（包含 `promptPrefix`） |
+| `lody agent-role create` | 提議新建私有角色（`--name`、`--machine-id`、`--agent-config-id`、可選 `--description`、`--prompt-prefix` 或 `--file role.json`） |
+| `lody agent-role update <roleId>` | 提議更新 `--name`、`--description` 或 `--prompt-prefix`（傳 `""` 清空；或用 `--file patch.json`） |
+
+```bash
+lody agent-role list --workspace my-team --all-pages --json
+lody agent-role create --session SESSION_ID \
+  --name "Reviewer" --description "審查 PR 中的 P0/P1 問題" \
+  --prompt-prefix "$(cat reviewer.md)" \
+  --machine-id MACHINE_ID --agent-config-id CONFIG_ID
+lody agent-role update ROLE_ID --session SESSION_ID --file patch.json --request-id req-1
+```
+
+重試時請複用相同的 `--request-id <id>` 與相同輸入。JSON 檔案使用 camelCase 欄位（`name`、`machineId`、`agentConfigId`、`description`、`promptPrefix`），不可與指令列欄位參數混用。
+
+## lody mcp
+
+管理工作區 [MCP 伺服器](/zh-hant/docs/mcp) 並在無頭伺服器上完成 OAuth 或 Token 授權（自訂伺服器**僅支援 `stdio` 與 Streamable HTTP**）：
+
+| 子指令 | 用途 |
+| --- | --- |
+| `lody mcp list` | 列出工作區已設定的 MCP 伺服器（`--workspace`、`--offline`、`--json`） |
+| `lody mcp catalog` | 列出全部 15 個官方一鍵整合及其新增狀態 |
+| `lody mcp add` | 新增官方（`--official <id>`）或自訂（`--command`/`--arg`/`--env`/`--env-passthrough` 或 `--url`/`--bearer-token`/`--header`）伺服器；支援 `--default` / `--no-default` |
+| `lody mcp set <idOrName>` | 更新名稱、描述、連線資訊或預設勾選狀態 |
+| `lody mcp remove <idOrName>` | 刪除工作區 MCP 伺服器 |
+| `lody mcp auth status` | 檢視目前機器上各伺服器的授權狀態 |
+| `lody mcp auth login <server>` | 在本機發起 OAuth 登入（`--open` 開啟本機瀏覽器；支援貼上遠端瀏覽器跳轉後的 `http://127.0.0.1/...` 回呼位址） |
+| `lody mcp auth token <server>` | 從標準輸入將 Token 寫入本機憑證庫（`--header <名>` 或 `--env <變數名稱>`） |
+| `lody mcp auth logout <server>` | 刪除本機為該伺服器儲存的憑證 |
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth token github
+lody mcp auth status
+```
+
+## lody today
+
+讀取、搜尋、編輯與匯出每日 [Today](/zh-hant/docs/today) 大綱筆記。節點引用同時支援規範連結 `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`、雲端網頁連結以及同頁內的 `TreeID`，且當節點被移動到其他日期時會自動追蹤新位址。
+
+| 子指令 | 用途 |
+| --- | --- |
+| `lody today [date]` | 讀取指定日期頁面（`today`、`yesterday` 或 `YYYY-MM-DD`） |
+| `lody today list` | 列出日期範圍內的非空 Today 頁面 |
+| `lody today search` | 依文字、待辦狀態或提及搜尋節點 |
+| `lody today add` | 追加或插入節點（`--todo`、`--outline`、`--kind code --lang <語言>`、`--markdown`） |
+| `lody today edit <ref>` | 替換文字、程式碼區塊或整張 GFM 表格（`--expect-text`、`--kind text\|code`） |
+| `lody today cell <ref> <row> <col> <text>` | 修改單個表格儲存格（第 0 列為表頭；並行編輯不同儲存格自動合併） |
+| `lody today todo <ref> <done\|open\|clear>` | 設定或清除待辦狀態 |
+| `lody today move` | 在同頁內調整順序或父子層級 |
+| `lody today rm` | 刪除節點（`--recursive` 連同子樹一起刪除） |
+| `lody today image <upload\|edit\|remove\|get>` | 為節點上傳圖片（本機檔案或公開 `http(s)` 位址，上限 10 MB）、修改 `--alt` / `--display-width`、移除或下載原圖 |
+| `lody today export` | 將 Today 頁面匯出為 Markdown 或 JSON |
+| `lody today open` | 在 Lody 桌面端中開啟 Today 頁面或定位到指定節點 |
+
+```bash
+lody today
+lody today add --todo "核對發版清單"
+lody today add --kind code --lang ts "const ok = true;"
+lody today image upload <ref> ./screenshot.png --alt "延遲曲線"
+lody today cell <ref> 1 2 "已上線"
+lody today search --todo open --json
+lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+```
+
+## lody schedule
+
+管理由目標機器背景 Daemon 負責觸發執行的[排程任務](/zh-hant/docs/scheduled-tasks)：
+
+| 子指令 | 用途 |
+| --- | --- |
+| `lody schedule list` | 列出排程任務（`--query`、`--limit`、`--offset`、`--json`） |
+| `lody schedule show <schedule-id>` | 檢視單個排程任務的觸發器、目標與原則 |
+| `lody schedule create --file <draft.json>` | 建立排程任務（可用 `--every 90m\|5h`、`--time-zone <IANA>`、`--mcp-server-ids <json>`、`--request-id` 覆蓋） |
+| `lody schedule edit <schedule-id> --file <draft.json>` | 修改既有排程任務 |
+| `lody schedule pause <schedule-id>` | 暫停排程任務 |
+| `lody schedule resume <schedule-id>` | 恢復已暫停的排程任務 |
+| `lody schedule run <schedule-id>` | 立即手動觸發一次 |
+| `lody schedule delete <schedule-id>` | 刪除排程任務 |
+
+```bash
+lody schedule list --workspace my-team --json
+lody schedule create --workspace my-team --file daily-triage.json --every 6h --time-zone Asia/Taipei
+lody schedule run <schedule-id> --workspace my-team
+```
+
+## lody automation
+
+註冊 JavaScript 條件等待或由 Lody 託管執行長耗時指令，達成條件或指令退出後自動喚醒原工作階段繼續推進（詳見 [自動化](/zh-hant/docs/automations)）：
+
+| 子指令 | 用途 |
+| --- | --- |
+| `lody automation register --file <check.js>` | 輪詢 JS 條件函式（`--key <槽位>`、`--reason`、`--interval <毫秒>`、`--expires-at <ISO\|時間戳>`） |
+| `lody automation run <cmd> [args...]` | 無 Shell 直接託管執行長指令，退出後喚醒工作階段（`--cwd`、可重複 `--env KEY=VALUE`、`--reason`） |
+| `lody automation list` | 列出工作階段目前的自動化等待與託管任務（`--session` 或 `LODY_SESSION_ID`） |
+| `lody automation show <id>` | 檢視單條自動化任務詳情 |
+| `lody automation cancel <id>` | 取消尚未完成的等待或任務 |
+| `lody automation activities` | 分頁檢視自動化活動日誌（`--limit`、`--before <cursor>`） |
+| `lody automation settings` | 檢視目前工作階段的自動化功能開關 |
+| `lody automation configure --file <settings.json>` | 套用工作階段自動化設定（例如 Auto Delivery 參數） |
+
+```bash
+lody automation register --session SESSION_ID --file wait-for-ci.js --key ci --interval 30000 --reason "等待 PR 檢查完成"
+lody automation run --session SESSION_ID --reason "執行完整端對端測試" -- pnpm test:e2e
+lody automation list --session SESSION_ID --json
+```
+
+## lody operation
+
+檢視記錄在**本機**上的跨工作階段編排操作（僅依發起工作階段與目前登入使用者查詢本機儲存，不彙整其他機器的紀錄）：
+
+```bash
+lody operation list --workspace my-team --session SESSION_ID --state active --json
+lody operation list --workspace my-team --session SESSION_ID --state finished --limit 20
+```
+
+參數：`--workspace`、`--session`（預設取 `LODY_SESSION_ID`）、`--state <active|finished>`、`--limit`（1–100）、`--cursor`、`--json`。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/cli" title="CLI 指令參考">
+    返回檢視安裝、Daemon 模式、升級解除安裝、工作區與 28 個指令總覽。
+  </Card>
+  <Card href="/zh-hant/docs/cli-sessions" title="CLI：工作階段、專案與 Git">
+    查閱 `session`、`project`、`machine`、`github`、`git-host` 與 `git-identity`。
+  </Card>
+  <Card href="/zh-hant/docs/mcp" title="MCP 伺服器">
+    瀏覽全部 15 個官方一鍵 MCP 整合與跨機 OAuth 授權。
+  </Card>
+  <Card href="/zh-hant/docs/automations" title="自動化">
+    了解條件等待、託管指令與 Auto Delivery 自動交付的實際用法。
+  </Card>
+</Cards>

@@ -7,6 +7,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -42,7 +43,15 @@ import {
 } from '@lody/shared';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { useWindowClipboard } from '@/lib/popup-window-context';
+import { usePopupWindow, useWindowClipboard } from '@/lib/popup-window-context';
+import {
+  clearFileViewerUnsavedDraft,
+  getFileViewerViewStateEpoch,
+  peekFileViewerUnsavedDraft,
+  readFileViewerScrollTop,
+  saveFileViewerScrollTop,
+  saveFileViewerUnsavedDraft,
+} from './side-panel/file-viewer-view-state-cache';
 import { useActiveVSCodeTheme, useResolvedTheme } from '../../theme-provider';
 import {
   conversationFontSizeAtom,
@@ -1274,6 +1283,10 @@ function SessionFileContentViewImpl({
     });
   }, [liveFileId, liveTextUpdate, normalizedPath, sessionId]);
 
+  const openedSnapshotTextRef = useRef<string | undefined>(undefined);
+  openedSnapshotTextRef.current =
+    data.status === 'ready' && data.snapshot.kind === 'text' ? data.snapshot.text : undefined;
+
   const handleProviderEditorContentChange = useCallback(
     (text: string) => {
       if (latestEditorTextRef.current === text) return;
@@ -1284,10 +1297,24 @@ function SessionFileContentViewImpl({
       hasAcceptedLocalContentChangeRef.current = true;
       latestEditorTextRef.current = text;
       recentLocalTextEchoTrackerRef.current.remember(text);
+      const baseText = openedSnapshotTextRef.current;
+      if (effectiveWorkspaceId && baseText !== undefined) {
+        if (text === baseText) {
+          clearFileViewerUnsavedDraft(sessionId, normalizedPath);
+        } else {
+          saveFileViewerUnsavedDraft({
+            workspaceId: effectiveWorkspaceId,
+            sessionId,
+            filePath: normalizedPath,
+            baseText,
+            text,
+          });
+        }
+      }
       providerEditorDirtyRef.current = true;
       handleEditorContentChange(text);
     },
-    [handleEditorContentChange, openedLiveText]
+    [effectiveWorkspaceId, handleEditorContentChange, normalizedPath, openedLiveText, sessionId]
   );
 
   const handleExternalTextUpdateApplied = useCallback(
@@ -1411,13 +1438,24 @@ function SessionFileContentViewImpl({
       if (hasAcceptedLocalContentChangeRef.current || isProviderEditorDirty) {
         return latestEditorTextRef.current ?? snapshot.text;
       }
+      if (isProviderFileWritable && effectiveWorkspaceId) {
+        const cachedDraft = peekFileViewerUnsavedDraft(
+          effectiveWorkspaceId,
+          sessionId,
+          normalizedPath,
+          snapshot.text
+        );
+        if (cachedDraft !== null) {
+          return cachedDraft;
+        }
+      }
       const acked = lastAckedExternalTextRef.current;
       if (acked && acked.snapshot === snapshot) {
         return acked.text;
       }
       return snapshot.text;
     },
-    [isProviderEditorDirty]
+    [effectiveWorkspaceId, isProviderEditorDirty, isProviderFileWritable, normalizedPath, sessionId]
   );
   const htmlScriptSupport = getExecutableHtmlPreviewSupport();
   const isHtmlFile = isHtmlPath(normalizedPath);
@@ -1513,7 +1551,49 @@ function SessionFileContentViewImpl({
   markProviderConflictPendingRef.current = markProviderConflictPending;
   useEffect(() => {
     providerEditorDirtyRef.current = isProviderEditorDirty;
-  }, [isProviderEditorDirty]);
+    if (saveStatus.kind === 'saved') {
+      clearFileViewerUnsavedDraft(sessionId, normalizedPath);
+    }
+  }, [isProviderEditorDirty, normalizedPath, saveStatus.kind, sessionId]);
+  const restoredDraftTargetKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      !isProviderFileWritable ||
+      !effectiveWorkspaceId ||
+      data.status !== 'ready' ||
+      data.snapshot.kind !== 'text' ||
+      restoredDraftTargetKeyRef.current === contentTargetKey
+    ) {
+      return;
+    }
+    const cachedDraft = peekFileViewerUnsavedDraft(
+      effectiveWorkspaceId,
+      sessionId,
+      normalizedPath,
+      data.snapshot.text
+    );
+    restoredDraftTargetKeyRef.current = contentTargetKey;
+    if (cachedDraft === null) return;
+    if (cachedDraft === data.snapshot.text) {
+      clearFileViewerUnsavedDraft(sessionId, normalizedPath);
+      return;
+    }
+    handleProviderEditorContentChange(cachedDraft);
+    preservePendingOnNextExternalTextAppliedRef.current = true;
+    externalSeqRef.current += 1;
+    setExternalTextUpdate({
+      seq: externalSeqRef.current,
+      text: cachedDraft,
+    });
+  }, [
+    contentTargetKey,
+    data,
+    effectiveWorkspaceId,
+    handleProviderEditorContentChange,
+    isProviderFileWritable,
+    normalizedPath,
+    sessionId,
+  ]);
   const canSaveProviderEditor =
     isActiveSurface &&
     shouldUseProviderFileContent &&
@@ -2121,12 +2201,124 @@ function SessionFileContentViewImpl({
 
   // PDF and Office own their scrollports and need a definite height; the outer
   // ScrollArea content wrapper sizes itself from its children instead.
+  const popupWindow = usePopupWindow();
+  const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  const restoredScrollKeyRef = useRef<string | null>(null);
   const bodyUsesNativeScrolling =
     useLocalHtml ||
     (isTextFileReady && !showSvgRendered && !showMarkdownRendered) ||
     (data.status === 'ready' &&
       data.snapshot.kind === 'binary' &&
       (isPdfFilePath(normalizedPath) || getOfficePreviewKind(normalizedPath) !== null));
+
+  useEffect(() => {
+    if (bodyUsesNativeScrolling || data.status !== 'ready' || !effectiveWorkspaceId) {
+      return undefined;
+    }
+    const viewport = scrollViewportRef.current;
+    if (!viewport) return undefined;
+    const mountEpoch = getFileViewerViewStateEpoch();
+    const onScroll = () => {
+      saveFileViewerScrollTop(effectiveWorkspaceId, sessionId, normalizedPath, viewport.scrollTop);
+    };
+    viewport.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      viewport.removeEventListener('scroll', onScroll);
+      if (viewport.scrollTop > 0) {
+        saveFileViewerScrollTop(
+          effectiveWorkspaceId,
+          sessionId,
+          normalizedPath,
+          viewport.scrollTop,
+          mountEpoch
+        );
+      }
+    };
+  }, [bodyUsesNativeScrolling, data.status, effectiveWorkspaceId, normalizedPath, sessionId]);
+
+  useLayoutEffect(() => {
+    if (
+      bodyUsesNativeScrolling ||
+      data.status !== 'ready' ||
+      startLine != null ||
+      !effectiveWorkspaceId
+    ) {
+      return undefined;
+    }
+    const viewport = scrollViewportRef.current;
+    if (!viewport) return undefined;
+    const scrollRestoreKey = `${contentTargetKey}:${showMarkdownRendered ? 'md' : 'other'}`;
+    if (restoredScrollKeyRef.current === scrollRestoreKey) return undefined;
+    const savedScrollTop = readFileViewerScrollTop(effectiveWorkspaceId, sessionId, normalizedPath);
+    if (savedScrollTop === undefined || savedScrollTop <= 0) {
+      restoredScrollKeyRef.current = scrollRestoreKey;
+      return undefined;
+    }
+    const apply = () => {
+      const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+      if (maxScroll <= 0) return false;
+      viewport.scrollTop = Math.min(savedScrollTop, maxScroll);
+      restoredScrollKeyRef.current = scrollRestoreKey;
+      return true;
+    };
+    if (apply()) {
+      return undefined;
+    }
+    const ownerWindow = popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+    if (!ownerWindow) return undefined;
+    let disposed = false;
+    let rafId: number | null = null;
+    let settleTimer: ReturnType<typeof ownerWindow.setTimeout> | null = null;
+    let observer: ResizeObserver | null = null;
+    const cleanup = () => {
+      if (disposed) return;
+      disposed = true;
+      if (rafId !== null) {
+        ownerWindow.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (settleTimer !== null) {
+        ownerWindow.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      observer?.disconnect();
+      observer = null;
+      viewport.removeEventListener('wheel', cleanup);
+      viewport.removeEventListener('pointerdown', cleanup);
+    };
+    const tryApply = () => {
+      if (disposed) return;
+      if (apply()) cleanup();
+    };
+    viewport.addEventListener('wheel', cleanup, { passive: true, once: true });
+    viewport.addEventListener('pointerdown', cleanup, { passive: true, once: true });
+    settleTimer = ownerWindow.setTimeout(cleanup, 1500);
+    rafId = ownerWindow.requestAnimationFrame(() => {
+      rafId = null;
+      tryApply();
+    });
+    const ResizeObserverCtor = (
+      ownerWindow as Window & { readonly ResizeObserver?: typeof ResizeObserver }
+    ).ResizeObserver;
+    if (typeof ResizeObserverCtor === 'function') {
+      const nextObserver = new ResizeObserverCtor(tryApply);
+      observer = nextObserver;
+      nextObserver.observe(viewport);
+      const firstChild = viewport.firstElementChild;
+      if (firstChild) nextObserver.observe(firstChild);
+    }
+    return cleanup;
+  }, [
+    bodyUsesNativeScrolling,
+    contentTargetKey,
+    data.status,
+    effectiveWorkspaceId,
+    normalizedPath,
+    popupWindow,
+    sessionId,
+    showMarkdownRendered,
+    startLine,
+  ]);
   const showRealtimeStatusBar = shouldUseProviderFileContent || shouldWaitForFileProvider;
   // Top toolbar controls. The render-mode toggle moved here from the bottom
   // status bar (which now only carries save/live/offline state). The search
@@ -2413,7 +2605,7 @@ function SessionFileContentViewImpl({
         {bodyUsesNativeScrolling ? (
           <div {...stylex.props(styles.fullSize)}>{body}</div>
         ) : (
-          <ScrollArea {...stylex.props(styles.fullSize)}>
+          <ScrollArea viewportRef={scrollViewportRef} {...stylex.props(styles.fullSize)}>
             <div {...stylex.props(styles.fullMinContent)}>{body}</div>
           </ScrollArea>
         )}

@@ -591,4 +591,59 @@ describe('PrTabView merge card', () => {
     render(queuedPr, { embedded: true });
     expect(container?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
   });
+
+  it('renders a single safe environment URL link in the tab row next to Summary/Changes', () => {
+    const { card } = render(pullRequest, {
+      provider: 'gitlab',
+      data: {
+        ...data,
+        environments: [
+          {
+            id: 11,
+            name: 'review/feat-preview',
+            url: 'https://feat-preview.example.com',
+            status: 'success',
+          },
+          {
+            id: 12,
+            name: 'review/unsafe',
+            url: 'javascript:alert(1)',
+            status: 'success',
+          },
+        ],
+      },
+    });
+    const tabRow = container?.querySelector<HTMLElement>('[data-pr-tab-row]');
+    expect(tabRow).not.toBeNull();
+    const envLink = tabRow?.querySelector<HTMLAnchorElement>('[data-pr-environment-link]');
+    expect(envLink).not.toBeNull();
+    expect(envLink?.href).toBe('https://feat-preview.example.com/');
+    expect(envLink?.target).toBe('_blank');
+    expect(envLink?.title).toBe('review/feat-preview — https://feat-preview.example.com');
+    expect(card?.querySelector('[data-pr-environment-link]')).toBeNull();
+  });
+
+  it('renders an environments menu trigger in the tab row when multiple safe environments are present', () => {
+    const { card } = render(pullRequest, {
+      provider: 'gitlab',
+      data: {
+        ...data,
+        environments: [
+          { id: 1, name: 'review/web', url: 'https://web.preview.example.com', status: 'success' },
+          {
+            id: 2,
+            name: 'review/docs',
+            url: 'https://docs.preview.example.com',
+            status: 'success',
+          },
+        ],
+      },
+    });
+    const tabRow = container?.querySelector<HTMLElement>('[data-pr-tab-row]');
+    expect(tabRow?.querySelector('[data-pr-environment-link]')).toBeNull();
+    const menuTrigger = tabRow?.querySelector<HTMLButtonElement>('[data-pr-environment-menu]');
+    expect(menuTrigger).not.toBeNull();
+    expect(menuTrigger?.textContent).toContain('Environments (2)');
+    expect(card?.querySelector('[data-pr-environment-menu]')).toBeNull();
+  });
 });

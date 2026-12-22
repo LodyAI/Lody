@@ -128,7 +128,7 @@ const LONG_PRESS_DETACH_MS = 220;
 const pulse = stylex.keyframes({ '0%, 100%': { opacity: 1 }, '50%': { opacity: 0.5 } });
 
 const styles = stylex.create({
-  busySpinner: { width: '14px', height: '14px', color: colors.tertiaryLabel },
+  busySpinner: { width: '14px', height: '14px', flexShrink: 0, color: colors.tertiaryLabel },
   addMenu: { minWidth: '160px' },
   emptyState: {
     containerName: 'empty-panel',
@@ -141,7 +141,7 @@ const styles = stylex.create({
   },
   emptyContent: {
     width: '100%',
-    maxWidth: '20rem',
+    maxWidth: '25rem',
     textAlign: 'center',
   },
   emptyTitle: {
@@ -155,7 +155,7 @@ const styles = stylex.create({
     gridAutoRows: 'minmax(40px, 1fr)',
     gridTemplateColumns: {
       default: 'repeat(1, minmax(0, 1fr))',
-      '@container empty-panel (min-width: 320px)': 'repeat(2, minmax(0, 1fr))',
+      '@container empty-panel (min-width: 360px)': 'repeat(2, minmax(0, 1fr))',
     },
     gap: space[2],
     marginTop: '16px',
@@ -180,6 +180,7 @@ const styles = stylex.create({
         '@media (hover: hover)': 'hsl(var(--background))',
       },
     },
+    paddingBlock: space[2],
     paddingInline: space[3],
     textAlign: 'left',
     fontSize: '0.875rem',
@@ -486,10 +487,12 @@ const styles = stylex.create({
   tabGlyph: {
     width: '14px',
     height: '14px',
+    flexShrink: 0,
   },
   tabGlyphDimmed: {
     width: '14px',
     height: '14px',
+    flexShrink: 0,
     opacity: 0.7,
   },
   addGlyph: {

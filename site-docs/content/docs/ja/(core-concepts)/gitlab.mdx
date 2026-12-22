@@ -1,81 +1,160 @@
 ---
-title: GitLab・セルフホスト Git 連携
-description: マシン単位で gitlab.com とセルフホスト GitLab を接続し、Merge Request 追跡・パイプライン状態同期・ローカル完結の認証管理を利用できます。
+title: GitLab 連携
+description: マシン単位で gitlab.com およびセルフホスト GitLab インスタンスを接続し、Merge Request の自動追跡、アプリ内 MR レビュー、管理下 Worktree、GitLab Auto Delivery、ローカル完結の認証情報管理を利用します。
 ---
 
-# GitLab・セルフホスト Git 連携
+# GitLab 連携
 
-Lody は **gitlab.com** および **セルフホスト GitLab** をマシン単位でファーストクラスにサポートします。社内ドメイン、カスタムポート、サブパス（`/gitlab`）、ネストされたサブグループ、SSH ホストエイリアス、社内 CA 証明書に対応しています。
+Lody は **`gitlab.com`** と**セルフホスト GitLab** インスタンスの両方をマシン単位でネイティブサポートしています。社内専用ドメイン、カスタムポート、`/gitlab` のようなサブパス、ネストされたサブグループ、SSH ホストエイリアス、社内独自の CA 証明書にも対応しています。
 
-クラウドホスト型の [GitHub App 連携](/ja/docs/github) と異なり、GitLab ホストはマシンごとに設定され、各マシンの Lody CLI デーモンが直接 GitLab サーバーへ通信します。VPN 内や閉域網の GitLab でも外部公開せずに利用でき、ローカル専用のオープンソースビルドでも動作します。
+ワークスペース単位で構成する [GitHub 連携](/ja/docs/github)とは異なり、GitLab 接続はマシンごとに設定され、そのマシンの Lody デーモンから GitLab サーバーへ直接通信します。社内 VPN やファイアウォール内にあるプライベートインスタンスでもそのまま動作し、クラウドバックエンドを持たないオープンソースのローカル専用ビルドでも同一の機能を利用できます。
 
-<Callout type="info" title="認証情報はマシン内にのみ保存されます">
-  Personal Access Token は対象マシンの `~/.lody/git-host-credentials.json`（権限 `0600`）にのみ保存されます。Loro ワークスペースドキュメントやクラウドには同期されず、ファイルプレビューからも遮断されます。
+<Callout type="info" title="認証情報がマシンの外へ出ることはありません">
+  Personal Access Token は対象マシン上の `~/.lody/git-host-credentials.json` にパーミッション `0600` でローカル保存されます。トークンがワークスペース同期データに含まれたり、Lody Cloud にアップロードされたりすることはなく、ファイルプレビューからもブロックされます。
 </Callout>
 
-## 設定画面からのセットアップ
+## セットアップ
+
+<SettingsSpotlightPreview locale="ja" target="git-gitlab" />
+
+デスクトップ・Web・モバイルの設定画面、またはヘッドレスサーバー上の CLI から GitLab を設定できます。
+
+<Tabs items={['設定 UI', 'CLI']}>
+<Tab value="設定 UI">
 
 <Steps>
-  <Step>
-    ### Git 連携を開く
+<Step>
 
-    **設定 → Git 連携** を開き、**GitLab** タブに切り替えます。複数マシンがある場合は上部のマシン一覧から対象マシンを選択します。
-  </Step>
-  <Step>
-    ### セルフホスト GitLab を自動検出する
+### 1. GitLab 設定を開き、マシンを選択する
 
-    Lody は以下の 4 つのローカル情報源から GitLab 候補を自動検出します。
+**Settings → Git integrations → GitLab**（デスクトップ・Web・iOS・Android 対応）を開き、パネル上部で設定したいマシンを選択します。
 
-    - 登録済み[ローカルプロジェクト](/ja/docs/local-project)の Git リモート
-    - `glab` CLI の設定（`glab-cli/config.yml`）
-    - `~/.ssh/config` の `Host` / `HostName` エイリアス
-    - `GITLAB_HOST` 環境変数
+</Step>
+<Step>
 
-    検出されたホストはライブ接続チェック結果とともに **このマシンで検出** に表示され、**追加** ボタンでワンクリック登録できます。
-  </Step>
-  <Step>
-    ### 手動でホストを追加・編集する
+### 2. 自動検出されたホストを確認する
 
-    **ホストを追加** からベース URL、SSH ホストエイリアス、認証モード（`auto` / `pat` / `env` / `cli`）、カスタム環境変数、CA 証明書 PEM パス、またはインスタンス単位の TLS 検証スキップを設定できます。**テスト** で接続・アカウント・API モードを検証できます。
-  </Step>
+Lody は選択したマシン上の 4 つのローカルソースから GitLab ホストをスキャンします。
+
+- 登録済み[ローカルプロジェクト](/ja/docs/local-project)の Git リモート
+- 既存の `glab` CLI 設定（`glab-cli/config.yml`）
+- `~/.ssh/config` の SSH ホストエイリアス
+- `GITLAB_HOST` 環境変数
+
+接続済みのインスタンスが **GitLab instances** の先頭に表示されます。未接続のホストをクリックして既存の認証情報を再利用するか Personal Access Token を入力してください。インスタンス横の **…** から接続テストや設定編集も行えます。
+
+</Step>
+<Step>
+
+### 3. 手動でホストを追加・カスタマイズする
+
+**Add instance**（または既存行の **Configure**）をクリックして以下を設定します。
+
+- **Base URL：** 例 `https://gitlab.com`、`https://git.corp.internal:8443`、`https://corp.example.com/gitlab`
+- **SSH hosts / aliases：** 同じサーバーにマッピングされる追加の SSH ホスト名または `~/.ssh/config` の `Host` エイリアス
+- **Authentication mode：** `auto`（デフォルト）、`pat`、`env`、または `cli`
+- **Custom environment variable：** `env` または `auto` 使用時の任意の環境変数名
+- **TLS options：** 社内 CA PEM バンドルのパス、または社内開発サーバー向けのインスタンス単位 TLS 検証スキップ
+
+**Test connection** をクリックすれば、到達性、アカウント名義、GitLab バージョンをいつでも確認できます。
+
+</Step>
+<Step>
+
+### 4. New Chat で使うプロジェクトを有効化する
+
+**GitLab projects** で選択中インスタンスのリポジトリを検索またはページ送りし、New Chat ピッカーに表示したいプロジェクトをオンにします。選択内容はワークスペースとマシンごとに保存され、オフにしても GitLab リポジトリ自体には影響せずピッカーから非表示になるだけです。
+
+</Step>
 </Steps>
 
-## CLI からの設定
+</Tab>
+<Tab value="CLI">
+
+任意のターミナルまたは SSH セッションから GitLab ホストを直接管理できます。
 
 ```bash
+# このマシン上のセルフホスト GitLab 候補をスキャン
 lody git-host discover
+
+# インスタンスを追加（シェル履歴に残らないよう stdin から安全にトークンを読み込み）
 printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
   --url https://git.corp.internal/gitlab \
   --name "Corp GitLab" \
   --ssh-host corp-gitlab \
   --ca-file /etc/ssl/certs/corp-root-ca.pem \
   --token-stdin
+
+# 接続性とアカウント名義をテスト
 lody git-host test https://git.corp.internal/gitlab
+
+# 設定済みホストとライブ接続ステータスを一覧表示
 lody git-host list --probe
 ```
 
-詳細は [CLI コマンド](/ja/docs/cli) を参照してください。
+`lody git-host` のすべてのオプションとサブコマンドについては [CLI リファレンス](/ja/docs/cli)を参照してください。
 
-## セッションでの Merge Request 追跡
+</Tab>
+</Tabs>
 
-対象ホストに一致する[ローカルプロジェクト](/ja/docs/local-project)では以下が自動的に有効になります。
+## PAT スコープと認証情報の解決順序
 
-- **MR ステータスバッジ（`!iid`）**：Open / Draft / Merged / Closed を示す GitLab 専用アイコンを表示
-- **ブランチの MR 自動検出**：プッシュ済みブランチの MR を自動でセッションに紐付け
-- **パイプライン / CI ステータス同期**：GitLab Pipeline の進行中・成功・失敗を同期表示
-- **クイックアクション**：**MR を作成** / **ドラフト MR を作成** および外部ブラウザで開くリンク
-- **GraphQL と REST v4 フォールバック**：旧バージョンのセルフホスト GitLab にも自動対応
+### 必要な Personal Access Token スコープ
+
+| スコープ | 有効になる機能 |
+| --- | --- |
+| `read_api` | Merge Request の自動追跡、CI パイプライン状況、読み取り専用のアプリ内 MR レビュー |
+| `api` + `write_repository` | アプリ内 MR コメント・返信・スレッド解決、Approve / Unapprove、Ready for review、Merge / Squash / Rebase、Close / Reopen、プッシュ対応の管理下 GitLab Worktree |
+
+### 認証情報の解決順序（`auto` モード）
+
+**Authentication mode** が `auto` の場合、マシンは次の優先順位で認証情報を探します。
+
+1. `~/.lody/git-host-credentials.json` に保存されたホスト固有の Personal Access Token
+2. 設定したカスタム環境変数、または `GITLAB_TOKEN` / `GL_TOKEN`（`GITLAB_HOST` が一致する場合）
+3. `glab` CLI によってそのホスト向けに保存済みの認証情報
+
+## アプリ内 MR レビュー、管理下 Worktree、Auto Delivery
+
+マシンに GitLab ホストを設定すると、そのホストに一致する Git リモートを持つ[ローカルプロジェクト](/ja/docs/local-project)と、**New Chat** で選んだ GitLab プロジェクトの双方でフル機能が利用できます。
+
+- **アプリ内 MR レビュータブ：** チャット内の MR バッジ（`!iid`）、紐付け MR、または GitLab MR URL をクリックすると、**Summary**、**Commits**、**Changes / Diff**、ライブの **CI パイプラインジョブ**、スレッド形式の **Discussions** を Lody 内でそのまま閲覧できます（マシンがオフラインの場合はブラウザーへフォールバックします）。
+- **レビューとマージ操作：** MR タブやセッションバーから、コメント・返信・ディスカッションの解決 / 未解決化、**Approve / Unapprove**、**Ready for review**、**Merge / Squash / Rebase**、**Close / Reopen**、ソースブランチ削除を行えます。
+- **手動クローン不要の管理下 Worktree：** New Chat で有効化した GitLab リポジトリとベースブランチを選ぶだけで、Lody が共有のベアリポジトリとセッションごとの独立 [Worktree](/ja/docs/worktrees) を管理します。`.git/config` にトークンを書き込まず、Git 操作ごとにホスト限定の認証情報と社内 CA 証明書を供給します。
+- **自動 MR バッジとサーバー互換性：** Open / Draft / Merged / Closed の MR バッジがサイドバーとセッションヘッダーで常時同期され、古いバージョンや権限制限のあるセルフホスト GitLab サーバーにも自動で適合します。
+- **GitLab Auto Delivery：** GitLab MR セッションでセッション単位の [Auto Delivery](/ja/docs/automations) を有効にすると、ドラフト MR の作成・Ready 化、失敗した CI パイプラインの修復、コンフリクト解消、マージ完了までを自動化できます。
 
 ## よくある質問
 
-### Lody クラウドから社内 GitLab へアクセスできる必要がありますか？
+### Lody Cloud から社内のセルフホスト GitLab サーバーへネットワーク接続できる必要はありますか？
 
-いいえ。すべての GitLab API 通信はローカルマシンの Lody CLI デーモンから直接行われるため、VPN や社内ネットワーク内の GitLab をそのまま利用できます。
+いいえ。GitLab へのリクエストはすべてお使いのマシンの Lody デーモンから直接実行されます。VPN や社内ネットワーク内にあるプライベート GitLab インスタンスも、インターネットへ公開することなくそのまま利用できます。
 
-### トークンはどこに保存されますか？
+### GitLab トークンはどこに保存されますか？
 
-設定したマシンの `~/.lody/git-host-credentials.json`（`0600`）にのみ保存され、Loro ドキュメントやクラウドには一切送信されません。
+トークンはホストを設定したマシン上の `~/.lody/git-host-credentials.json`（パーミッション `0600`）にのみ保存されます。ワークスペース同期データに入ったり、Lody Cloud にアップロードされたりすることはありません。デスクトップやモバイルからリモートマシンを設定する場合も、トークンは暗号化されたマシン RPC チャネルで送信され、ログからもマスクされます。
 
-### 社内プライベート CA 証明書を使う場合はどうしますか？
+### Git リモートで `~/.ssh/config` の SSH エイリアスを使っています。Lody は認識できますか？
 
-ホスト設定の CA 証明書ファイル（または `lody git-host add --ca-file`）に PEM バンドルを指定してください。そのインスタンスへの通信のみに適用されます。
+はい。自動検出機能が `~/.ssh/config` の `Host` と `HostName` の対応を自動で読み込みます。また **SSH hosts**（CLI では `--ssh-host`）で追加のエイリアスを指定すれば、`git@corp-gitlab:platform/team/app.git` のようなリモートも GitLab Base URL へ正確にマッピングされます。
+
+### 社内 GitLab がプライベート CA 証明書を使っている場合はどうすればよいですか？
+
+**CA certificate file**（`lody git-host add` では `--ca-file /path/to/ca.pem`）に PEM 証明書バンドルのパスを指定してください。TLS 検証をグローバルに無効化することなく、その GitLab インスタンスに限定して CA バンドルを信頼できます。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/automations" title="オートメーションと Auto Delivery">
+    失敗した GitLab CI パイプラインを自動修復し、MR のマージまでを自動化します。
+  </Card>
+  <Card href="/ja/docs/worktrees" title="Worktree">
+    GitLab セッション向けの独立チェックアウトと自動クリーンアップのルールを理解します。
+  </Card>
+  <Card href="/ja/docs/cli" title="CLI リファレンス">
+    スクリプト化やヘッドレスサーバー設定に使える `lody git-host` の全オプションを確認します。
+  </Card>
+  <Card href="/ja/docs/github" title="GitHub 連携">
+    ワークスペース単位の GitHub App 設定や Merge Queue 対応と比較します。
+  </Card>
+</Cards>

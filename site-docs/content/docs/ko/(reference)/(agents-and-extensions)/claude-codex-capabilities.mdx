@@ -1,0 +1,101 @@
+---
+title: 고급 세션 기능
+description: Claude Code, Codex 및 기타 프로바이더에서 제공하는 실시간 턴 중 방향 전환(Steer), AskUserQuestion 카드, Fast/Ultrafast 모드, 지속형 Goal 모드, 백그라운드·예약 작업 패널, 후속 제안을 살펴봅니다.
+---
+
+# 고급 세션 기능
+
+Lody는 세션이 초기화될 때 각 런타임의 기능을 감지해 대화 UI에 고급 제어 기능을 바로 표시합니다. 이러한 핵심 기능은 **Claude Code**와 **Codex**가 선도하며, 상당수는 Kimi Code, DeepSeek Harness, Grok, Pi, Dimcode, MiniMax Code 같은 다른 내장 프로바이더에서도 지원됩니다. 프로바이더별 전체 지원 현황은 [ACP 기능 지원](/ko/docs/acp-feature-support)을 참고하세요.
+
+<Callout type="idea" title="업그레이드 후 기능이 보이지 않나요?">
+**Settings → AI Providers**에서 해당 설정의 **Refresh**를 클릭하거나 소유 머신에서 `lody agent-config refresh-capabilities <idOrName>`을 실행하세요.
+</Callout>
+
+## 실행 중인 작업 방향 전환
+
+에이전트가 턴을 진행하던 중 잘못된 방향으로 가고 있거나 추가 제약 조건이 떠올랐을 때 **방향 전환(Steer)**을 사용하면 이미 수행한 작업을 취소하지 않고 진행 중인 턴에 지침을 주입할 수 있습니다.
+
+- **자동 방향 전환:** **Settings → Preferences → Queued message behavior**를 **Guide**로 설정하면 에이전트가 작업 중일 때 보낸 메시지가 자동으로 현재 턴의 방향을 조정합니다.
+- **필요 시 방향 전환:** 기본값이 **Queue**라면 첫 번째 대기 메시지에서 **Steer**를 클릭해 활성 턴의 방향을 즉시 바꿀 수 있습니다.
+- **적용 대기 확인:** Lody는 프로바이더가 지침 반영을 확정할 때까지 상태를 **Pending**으로 유지한 뒤, 변경된 방향을 같은 턴으로 이어서 스트리밍합니다.
+- **방향 전환 미지원 또는 설정이 다른 경우:** **Settings → Preferences**에서 **Force interrupt and send when steering isn't supported**를 켜면 실시간 방향 전환을 선언하지 않은 프로바이더에서 자동으로 중단 후 전송으로 폴백합니다. 방향 전환을 지원하는 프로바이더에서도 대기 메시지가 모델, 모드 또는 설정 옵션을 변경하는 경우에는 그 재정의가 유실되지 않도록 **Interrupt and send now**를 선택할 수 있게 대기 상태로 둡니다.
+- **백그라운드 작업 보존:** Claude Code에서 메인 턴의 방향을 전환해도 실행 중인 백그라운드 작업이 자동으로 취소되지 않으며, 새 방향에 여전히 맞는지 Claude Code가 판단합니다.
+
+## AskUserQuestion
+
+번호 매긴 질문을 일반 텍스트로 쏟아내는 대신, 지원하는 에이전트는 턴 도중에 멈추고 단일 선택, 다중 선택 체크박스, 선택적 자유 입력을 갖춘 구조화된 **AskUserQuestion** 카드를 띄웁니다. 선택을 제출하면 구조화된 응답을 받아 턴이 즉시 재개됩니다.
+
+<AskQuestionPreview locale="ko" />
+
+## Fast 및 Ultrafast 모드
+
+활성 모델과 프로바이더가 가속 추론 티어를 제공하면 작성기의 실행 설정 바에 속도 토글(⚡)이 나타납니다. 클릭할 때마다 세 단계를 순환합니다.
+
+**`Off` → `Fast` → `Ultrafast (2.5×)`**
+
+- 높은 단계일수록 토큰당 비용이 올라가는 대신 턴 지연 시간이 줄어듭니다.
+- 선택 내용은 세션별로 유지되며 다음 전송 메시지부터 적용됩니다.
+- 토글은 선택한 설정이 속도 티어를 선언할 때만 표시됩니다.
+
+<FastModePreview locale="ko" />
+
+## Goal 모드
+
+**Goal 모드**는 세션에 지속적인 다중 턴 목표 배너를 고정해 에이전트가 경과 시간과 토큰 예산을 추적하면서 명확한 목표를 향해 여러 턴에 걸쳐 작업을 이어가도록 돕습니다.
+
+- 배너 컨트롤로 활성 목표를 언제든 **Pause**, **Resume** 또는 **Clear**할 수 있습니다.
+- Claude Code, Codex, DeepSeek Harness, Dimcode, MiniMax Code에서 지원됩니다.
+- **Codex**에서 아직 머신에 기능이 켜져 있지 않다면 먼저 Codex에서 활성화하세요.
+
+```bash
+codex features enable goals
+```
+
+<GoalPreview locale="ko" />
+
+## 백그라운드 작업 및 후속 제안
+
+### 백그라운드 작업 vs 예약 작업 패널
+
+Lody는 프로바이더의 ACP 작업 선언을 바탕으로 읽기 전용 진행 패널을 렌더링합니다. 프로바이더는 두 종류의 작업 패널 중 하나만 선언합니다(두 가지를 모두 선언하는 내장 프로바이더는 없습니다).
+
+| 패널 | 프로바이더 | Lody 표시 내용 |
+| --- | --- | --- |
+| **백그라운드 작업(Background tasks)** | Claude Code, Codex, Kimi Code, DeepSeek Harness | 활성 하위 에이전트 또는 백그라운드 셸 명령(`Waiting on N background tasks`), 현재 실행 주체 및 도구, 완료 후 토큰·도구 횟수가 담긴 접이식 요약을 표시하는 인라인 패널입니다. |
+| **예약 작업(Scheduled tasks)** | Grok | 대기 중인 향후 실행(`Session will continue · N scheduled tasks pending`), 실시간 카운트다운, **Wakeup** / **Scheduled** / **Recurring** 배지 및 설명을 작성기 위 배너에 나열합니다. |
+
+두 패널 모두 읽기 전용 진행 표시기이며 개별 하위 작업을 취소하는 용도는 아닙니다.
+
+### 후속 제안 (Codex)
+
+Plan 모드가 아닌 상태에서 응답이 성공적으로 끝나면 Codex가 빈 작성기 안에 다음 프롬프트 제안을 표시할 수 있습니다.
+
+- 데스크톱에서 **Tab**을 누르거나 모바일에서 **Apply**를 탭하면 제안이 작성기에 들어가며 전송 전에 편집할 수 있습니다.
+- 제안 기능은 기본 활성화되어 있으며 답변마다 세션 모델을 1회 추가 호출하므로 사용량에 포함됩니다.
+- 후속 제안을 끄려면 **Settings → AI Providers → [Codex] → Environment Variables**를 열고 다음을 추가하세요.
+
+```text
+CODEX_ACP_PROMPT_SUGGESTIONS=false
+```
+
+## 슬래시 명령어, 파일 및 생성 이미지
+
+- **슬래시 명령어**(`/review`, `/compact`, `/model`, `/mcp` 및 프로바이더가 노출하는 ACP 명령어)는 통합 [슬래시 명령어 허브](/ko/docs/slash-commands)에서 사용할 수 있습니다.
+- **파일 입력 및 생성 이미지 출력**(스레드로 업로드되는 Codex 이미지 생성 응답 포함)은 [파일 및 이미지 첨부](/ko/docs/file-attachments)에서 다룹니다.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/acp-feature-support" title="ACP 기능 지원 매트릭스">
+    모든 내장 프로바이더의 표준 ACP 및 Lody 확장 기능을 나란히 비교합니다.
+  </Card>
+  <Card href="/ko/docs/slash-commands" title="슬래시 명령어 허브">
+    `/`에서 모델, 역할, MCP 서버, 프롬프트, 에이전트 명령어를 전환합니다.
+  </Card>
+  <Card href="/ko/docs/file-attachments" title="파일 및 이미지 첨부">
+    스크린샷, CSV, 문서를 첨부하고 에이전트가 생성한 이미지를 인라인으로 확인합니다.
+  </Card>
+  <Card href="/ko/docs/ai-providers" title="AI 프로바이더">
+    환경 변수 구성, 기능 새로고침, 격리 프로필을 관리합니다.
+  </Card>
+</Cards>

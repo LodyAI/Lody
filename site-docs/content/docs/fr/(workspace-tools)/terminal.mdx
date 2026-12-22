@@ -1,0 +1,55 @@
+---
+title: Terminal intégré
+description: Ouvrez jusqu'à 8 onglets de terminal interactifs dans les sessions locales Lody sur ordinateur, avec répertoire de travail automatique sur le worktree, synchronisation des thèmes VS Code et polices personnalisées.
+---
+
+# Terminal intégré
+
+L'application de bureau Lody intègre un terminal interactif pour les sessions locales. Chaque terminal s'ouvre directement dans le répertoire de travail de la session afin de lancer vos tests, vérifier `git status` ou exécuter des outils locaux sans quitter Lody.
+
+## Disponibilité
+
+Le terminal intégré est disponible pour :
+
+- L'**application de bureau** (Electron)
+- Les **sessions locales** appartenant à l'ordinateur courant (actives ou inactives, tant que le répertoire de travail existe et que la session n'est ni archivée ni supprimée)
+
+Les sessions distantes, l'application web et les clients mobiles ne proposent pas de terminal intégré.
+
+## Ouvrir et gérer les onglets de terminal
+
+<SessionActionSpotlightPreview locale="fr" target="terminal" />
+
+Cliquez sur l'**icône du panneau inférieur de terminal** en haut à droite de la barre de session, ou appuyez sur `` Ctrl+` `` ou `Cmd/Ctrl+J`, pour ouvrir ou masquer le panneau terminal inférieur sous la conversation.
+
+Vous pouvez exécuter jusqu'à **8 onglets de terminal** par session :
+
+- Cliquez sur `+` dans la barre d'onglets du terminal pour ouvrir un nouvel onglet shell.
+- Lorsque le terminal a le focus, appuyez sur `Alt+N` pour ouvrir un nouvel onglet de terminal (hors du terminal, `Alt+N` ouvre un nouvel onglet de session).
+- Fermez n'importe quel onglet individuel pour terminer son processus shell.
+- Faites glisser le séparateur du panneau pour ajuster sa hauteur.
+
+## Répertoire de travail et cycle de vie du daemon
+
+- **Répertoire de travail lié à la session :** Lody résout directement le répertoire de travail depuis la session — le worktree Git isolé pour les sessions sur dépôt, ou le dossier du projet pour les projets locaux.
+- **Géré par le daemon local :** Les processus shell appartiennent au daemon d'arrière-plan de Lody ; vos terminaux restent donc actifs lorsque vous changez de session ou rechargez l'interface.
+- **Nettoyage :** Les processus de terminal se ferment lorsque la session est archivée ou supprimée, ou lorsque le daemon local s'arrête. L'historique de défilement n'est pas conservé entre deux redémarrages du daemon.
+
+## Synchronisation du thème et typographie
+
+- **Synchronisation du thème de couleurs :** Le terminal suit automatiquement le mode clair/sombre de Lody ainsi que les **thèmes de couleurs VS Code** intégrés et personnalisés, y compris la palette ANSI.
+- **Police et taille de police :** Sur ordinateur, ouvrez **Paramètres → Préférences → Avancé** pour personnaliser la **famille de police** et la **taille de police** du terminal intégré indépendamment de la police de l'interface principale. Sélectionnez **Par défaut** pour revenir à la pile de polices intégrée de Lody.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/keyboard-shortcuts" title="Raccourcis clavier">
+    Consultez tous les raccourcis terminal, session et globaux de bureau dans une référence filtrable.
+  </Card>
+  <Card href="/fr/docs/file-list" title="Fichiers et éditeur en direct">
+    Parcourez le worktree, prévisualisez les fichiers, éditez en direct ou ouvrez le dossier dans un éditeur externe.
+  </Card>
+  <Card href="/fr/docs/worktrees" title="Worktrees">
+    Découvrez comment Lody isole chaque session Git dans son propre checkout et exécute les scripts de préparation/nettoyage.
+  </Card>
+</Cards>

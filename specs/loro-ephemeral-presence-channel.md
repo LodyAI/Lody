@@ -7,8 +7,8 @@ Translation: current
 
 A workspace publishes liveness over a Loro ephemeral channel that is separate from durable
 document synchronization: machine heartbeats, active-session status, "who is viewing this
-session", and "this user has a focused desktop" (which lets a Host skip that user's mobile
-push). Readers decide that a machine is online only from a heartbeat whose `updatedAt` is
+session", and "this user has a Lody desktop app open" (which lets a Host skip that user's mobile
+pushes). Readers decide that a machine is online only from a heartbeat whose `updatedAt` is
 inside the freshness window. Durable conversation content travels on its own transport and is
 unaffected by anything below.
 

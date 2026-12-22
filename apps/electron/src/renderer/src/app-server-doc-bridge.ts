@@ -122,7 +122,7 @@ export interface AppServerDocBridgeAdapterOptions {
       onUpdate: (update: Uint8Array) => void
     ) => Promise<RendererDocOpenResult>
     applyLocalUpdate?: (
-      params: { workspaceId?: string; docId: string },
+      params: { workspaceId: string; docId: string },
       updates: readonly Uint8Array[]
     ) => Promise<void>
     requestRpc?: <TResult = unknown>(method: string, params?: unknown) => Promise<TResult>
@@ -222,13 +222,21 @@ export class AppServerDocBridgeAdapter {
   }
 
   async applyLocalUpdate(
-    params: { workspaceId?: string; docId: string },
+    params: { workspaceId: string; docId: string },
     updates: Uint8Array | readonly Uint8Array[]
   ): Promise<void> {
+    const workspaceId = typeof params?.workspaceId === 'string' ? params.workspaceId.trim() : ''
+    if (workspaceId.length === 0) {
+      throw new Error('doc_bridge_missing_workspace_id')
+    }
+    const docId = typeof params?.docId === 'string' ? params.docId.trim() : ''
+    if (docId.length === 0) {
+      throw new Error('doc_bridge_missing_doc_id')
+    }
     const list = updates instanceof Uint8Array ? [updates] : updates
     if (!this.isBridgeActive) {
       if (this.fallback?.applyLocalUpdate) {
-        await this.fallback.applyLocalUpdate(params, list)
+        await this.fallback.applyLocalUpdate({ workspaceId, docId }, list)
         return
       }
       throw new Error('app_server_doc_bridge_inactive')
@@ -237,8 +245,8 @@ export class AppServerDocBridgeAdapter {
     for (const update of list) {
       const view = toUint8ArrayView(update)
       const receipt = await this.client.sendBinaryWithAck<unknown>('doc_local_update', view, {
-        streamKey: params.docId,
-        ...(params.workspaceId ? { workspaceId: params.workspaceId } : {})
+        streamKey: docId,
+        workspaceId
       })
       if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
         throw new Error('doc_bridge_missing_receipt')
@@ -261,18 +269,18 @@ export class AppServerDocBridgeAdapter {
           `doc_bridge_commit_bytes_mismatch: expected ${view.byteLength}, got ${record.appliedBytes}`
         )
       }
-      if (typeof record.docId === 'string' && record.docId !== params.docId) {
-        throw new Error(
-          `doc_bridge_commit_doc_mismatch: expected ${params.docId}, got ${record.docId}`
-        )
+      if (typeof record.docId !== 'string' || record.docId.length === 0) {
+        throw new Error('doc_bridge_missing_receipt')
       }
-      if (
-        params.workspaceId &&
-        typeof record.workspaceId === 'string' &&
-        record.workspaceId !== params.workspaceId
-      ) {
+      if (record.docId !== docId) {
+        throw new Error(`doc_bridge_commit_doc_mismatch: expected ${docId}, got ${record.docId}`)
+      }
+      if (typeof record.workspaceId !== 'string' || record.workspaceId.length === 0) {
+        throw new Error('doc_bridge_missing_receipt')
+      }
+      if (record.workspaceId !== workspaceId) {
         throw new Error(
-          `doc_bridge_commit_workspace_mismatch: expected ${params.workspaceId}, got ${record.workspaceId}`
+          `doc_bridge_commit_workspace_mismatch: expected ${workspaceId}, got ${record.workspaceId}`
         )
       }
     }
@@ -363,6 +371,7 @@ const TODAY_BRIDGE_METHODS = new Set([
   'ownsTodayPages',
   'openDoc',
   'commitDoc',
+  'legacyDocState',
   'needsLegacyDoc',
   'importLegacyDoc',
   'syncShortcutRoom'
@@ -424,8 +433,65 @@ export function createAppServerIpcRouter(options: {
   readonly getCutoverState: () => AppServerCutoverRoutingState
 }): RendererIpcFallback {
   const workspaceDocOwners = new Map<string, 'main' | 'app-server'>()
+  const mainLegacyDocs = new Set<string>()
+  const openDocBackends = new Map<
+    string,
+    { backend: 'main' | 'app-server'; observations: Set<string>; anonCount: number }
+  >()
+  const observationDocs = new Map<string, string>()
   const activeDocSessions = new Map<string, () => Promise<void>>()
   const docChannelListeners = new Set<(payload: unknown) => void>()
+
+  const docOwnerKey = (workspaceId: string, docId: string): string => `${workspaceId}\0${docId}`
+
+  const resolveDocBackend = (workspaceId: string, docId: string): 'main' | 'app-server' => {
+    const key = docOwnerKey(workspaceId, docId)
+    const active = openDocBackends.get(key)
+    if (active) return active.backend
+    const owner = workspaceDocOwners.get(workspaceId)
+    if (owner !== 'app-server' || mainLegacyDocs.has(key)) {
+      if (owner === undefined) workspaceDocOwners.set(workspaceId, 'main')
+      return 'main'
+    }
+    return 'app-server'
+  }
+
+  const trackOpenDoc = (
+    key: string,
+    backend: 'main' | 'app-server',
+    observationId?: string
+  ): void => {
+    let entry = openDocBackends.get(key)
+    if (!entry) {
+      entry = { backend, observations: new Set(), anonCount: 0 }
+      openDocBackends.set(key, entry)
+    }
+    if (observationId) {
+      entry.observations.add(observationId)
+      observationDocs.set(observationId, key)
+    } else {
+      entry.anonCount += 1
+    }
+  }
+
+  const untrackOpenDoc = (key: string, observationId?: string): void => {
+    const entry = openDocBackends.get(key)
+    if (!entry) return
+    if (observationId) {
+      entry.observations.delete(observationId)
+      observationDocs.delete(observationId)
+    } else if (entry.anonCount > 0) {
+      entry.anonCount -= 1
+    }
+    if (entry.observations.size === 0 && entry.anonCount === 0) {
+      openDocBackends.delete(key)
+    }
+  }
+
+  const untrackObservation = (observationId: string): void => {
+    const key = observationDocs.get(observationId)
+    if (key) untrackOpenDoc(key, observationId)
+  }
 
   const emitDocChannelEvent = (payload: unknown): void => {
     for (const listener of [...docChannelListeners]) {
@@ -470,6 +536,42 @@ export function createAppServerIpcRouter(options: {
         return available
       }
 
+      if (channel === 'nativeWorkspaceMeta.legacyDocState') {
+        const input = (args[0] ?? {}) as { workspaceId?: string; docId?: string }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        const state = await options.fallbackIpc.invoke(channel, ...args)
+        if ((state === 'needs-import' || state === 'already-imported') && workspaceId && docId) {
+          mainLegacyDocs.add(docOwnerKey(workspaceId, docId))
+        }
+        return state
+      }
+
+      if (channel === 'nativeWorkspaceMeta.needsLegacyDoc') {
+        const input = (args[0] ?? {}) as { workspaceId?: string; docId?: string }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        const state = await options.fallbackIpc.invoke(
+          'nativeWorkspaceMeta.legacyDocState',
+          ...args
+        )
+        if ((state === 'needs-import' || state === 'already-imported') && workspaceId && docId) {
+          mainLegacyDocs.add(docOwnerKey(workspaceId, docId))
+        }
+        return state === 'needs-import'
+      }
+
+      if (channel === 'nativeWorkspaceMeta.importLegacyDoc') {
+        const input = (args[0] ?? {}) as { workspaceId?: string; docId?: string }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        const result = await options.fallbackIpc.invoke(channel, ...args)
+        if (result === 'imported' && workspaceId && docId) {
+          mainLegacyDocs.add(docOwnerKey(workspaceId, docId))
+        }
+        return result
+      }
+
       if (channel === 'nativeWorkspaceMeta.openDoc') {
         const input = (args[0] ?? {}) as {
           workspaceId?: string
@@ -482,10 +584,14 @@ export function createAppServerIpcRouter(options: {
         if (!workspaceId || !docId) {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
-        const owner = workspaceDocOwners.get(workspaceId)
-        if (owner !== 'app-server') {
-          if (owner === undefined) workspaceDocOwners.set(workspaceId, 'main')
-          return await options.fallbackIpc.invoke(channel, ...args)
+        const key = docOwnerKey(workspaceId, docId)
+        const backend = resolveDocBackend(workspaceId, docId)
+        if (backend === 'main') {
+          const result = await options.fallbackIpc.invoke(channel, ...args)
+          if (input.observationId) {
+            trackOpenDoc(key, 'main', input.observationId)
+          }
+          return result
         }
         const queuedUpdates: Uint8Array[] = []
         let snapshotEmitted = false
@@ -507,8 +613,16 @@ export function createAppServerIpcRouter(options: {
             })
           }
         )
+        let closed = false
+        const close = async (): Promise<void> => {
+          if (closed) return
+          closed = true
+          untrackOpenDoc(key, input.observationId)
+          await handle.close()
+        }
+        trackOpenDoc(key, 'app-server', input.observationId)
         if (input.observationId) {
-          activeDocSessions.set(input.observationId, handle.close)
+          activeDocSessions.set(input.observationId, close)
           const initialFile = handle.snapshot ?? handle.update ?? new Uint8Array(0)
           emitDocChannelEvent({
             observationId: input.observationId,
@@ -522,7 +636,7 @@ export function createAppServerIpcRouter(options: {
             })
           }
         }
-        return handle
+        return { ...handle, close }
       }
 
       if (channel === 'nativeWorkspaceMeta.commitDoc') {
@@ -536,9 +650,7 @@ export function createAppServerIpcRouter(options: {
         if (!workspaceId || !docId || !input.updates) {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
-        const owner = workspaceDocOwners.get(workspaceId)
-        if (owner !== 'app-server') {
-          if (owner === undefined) workspaceDocOwners.set(workspaceId, 'main')
+        if (resolveDocBackend(workspaceId, docId) === 'main') {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
         await options.docBridge.applyLocalUpdate({ workspaceId, docId }, input.updates)
@@ -553,7 +665,11 @@ export function createAppServerIpcRouter(options: {
           await closer()
           return
         }
-        return await options.fallbackIpc.invoke(channel, ...args)
+        try {
+          return await options.fallbackIpc.invoke(channel, ...args)
+        } finally {
+          if (input.observationId) untrackObservation(input.observationId)
+        }
       }
 
       // All remaining `nativeWorkspaceMeta.*` observation/Flock/Roost/Today helper

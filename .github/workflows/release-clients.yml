@@ -534,11 +534,6 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/zig-toolchain"
           "$RUNNER_TEMP/zig-toolchain/bin/pip" install --require-hashes -r apps/electron/scripts/linux-zig-toolchain.txt
           echo "$RUNNER_TEMP/zig-toolchain/bin" >> "$GITHUB_PATH"
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: apps/cli-rs
-          key: electron-rust-cli-${{ matrix.target }}-${{ matrix.build_script }}
       - name: Build and stage Rust lody CLI (--features connected)
         shell: bash
         run: |
