@@ -190,6 +190,9 @@ A notification failure cannot replay Agent execution.
   [specs/session-worktree-lifecycle.md](../../../../specs/session-worktree-lifecycle.md).
   It also cleans `<data>/chats/<rootSessionId>`: deleted roots remove recursively,
   archived roots remove only empty directories, with no scripts or Git operations.
+  `worktree-reclaim.ts` decides whether a long-settled worktree may go and removes it;
+  `worktree-local-files.ts` carries the conversation's gitignored files across that, and
+  across every setup rerun. Both state their invariants at the top of the file.
 
 ## Background
 

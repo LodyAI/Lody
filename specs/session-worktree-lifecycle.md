@@ -144,20 +144,20 @@ the conversation changes, and there is no backup commit because only clean workt
   build-artifact directories too, keeps it, and so do a `git worktree lock` and an ignored
   SQLite database that is in use. Unpushed commits of the worktree's own branch
   are fine: the branch is kept.
-- Gitignored files outside ignored directories with a known build-artifact name (for example `.env`, design
-  artifacts, attachments, generated files) are copied beside the repository data first and put
-  back when the worktree is recreated, before setup runs. Build artifacts are
-  discarded. If the
-  kept files exceed 20 MB, or a submodule holds any (they would be restored before the
+- Settled artifact cleanup has removed build output by then. Every other gitignored file (for
+  example `.env`, design artifacts, attachments, generated files) is copied beside the
+  repository data first and put back when the next turn sets the recreated worktree up. If
+  those files exceed 20 MB, or a submodule holds any (they would be restored before the
   submodule is checked out again), the worktree is not reclaimed.
 - The configured cleanup script runs before removal; setup runs again on recreation, also when
   a child Tab's turn recreates its root's worktree. If the conversation wakes up after the
   cleanup script ran, the worktree stays and its next turn reruns setup.
-- Whenever setup runs again in a worktree, after a reclaim or after artifact cleanup, the
-  conversation's gitignored files win: they are copied first (up to 20 MB) and put back
-  afterwards, so a script that writes a default `.env` does not replace the user's. A version
-  written meanwhile is set aside beside the repository data, not dropped. An interrupted run
-  keeps the copy for the next one, and the worktree is not reclaimed until then.
+- Whenever setup runs again in a single-repository worktree, after a reclaim or after artifact
+  cleanup, the conversation's gitignored files win: they are copied first (up to 20 MB), are in
+  place while the script runs, and are put back afterwards, so a script that writes a default
+  `.env` does not replace the user's. Only a file Git now tracks and a database in use stay as
+  they are. The version that loses is set aside beside the repository data, not dropped. An
+  interrupted run keeps the copy for the next one, and the worktree is not reclaimed until then.
 - The branch name Git reports is written back before removal; a failed write keeps the worktree.
 - Pinned, child-Tab, running and project-group worktrees, and worktrees with an open terminal,
   are never reclaimed. A worktree found ineligible is inspected again later.
@@ -165,7 +165,9 @@ the conversation changes, and there is no backup commit because only clean workt
   turn, child Tab or terminal therefore either keeps the worktree or finds it gone and
   recreates it, and a failed deletion leaves disk to reclaim later, never a partial checkout.
   Before deletion, any file change since the clean check, such as a save from the file viewer
-  or an external editor, moves the directory back and keeps the worktree.
+  or an external editor, moves the directory back and keeps the worktree. The copy of the
+  gitignored files is what commits a reclaim: a directory moved away without one is moved back,
+  also after a restart.
 - When recreation fails, including restoring the kept files into a recreated checkout, the
   turn fails instead of running the agent in another directory; the next turn retries.
   Reading files or opening a terminal before the next turn reports that the workspace was
@@ -247,7 +249,8 @@ their Sessions are covered by the archived or deleted state those clients also w
 
 - Reported behavior: [#377](https://github.com/LodyAI/Lody/issues/377).
 - Intended target set for archive, restore, and delete: [session relations](session-relations.md).
-- Settled reclaim, kept files and restore: [`worktree-reclaim.ts`](../apps/cli/src/session/worktree/worktree-reclaim.ts).
+- Settled reclaim: [`worktree-reclaim.ts`](../apps/cli/src/session/worktree/worktree-reclaim.ts);
+  local files across a rebuild: [`worktree-local-files.ts`](../apps/cli/src/session/worktree/worktree-local-files.ts).
 - Reconciliation: [`worktree-gc.ts`](../apps/cli/src/session/worktree/worktree-gc.ts) and
   its wiring in [`message-handler.ts`](../apps/cli/src/lib/message-handler.ts).
 - Removal with backup commit and preserved branch: [`worktree-manager.ts`](../apps/cli/src/session/worktree/worktree-manager.ts).

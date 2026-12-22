@@ -46,23 +46,11 @@ import {
   resolveAvailableBranchName,
 } from './branch-name-allocation';
 import {
-  discardReclaimedFiles,
-  getReclaimMovedDir,
-  getReclaimTrashDir,
-  hasChangedSince,
-  hasReclaimedFiles,
-  hasUnfinishedRestore,
-  inspectDormantWorktree,
-  readFilesystemClock,
-  restoreReclaimedFiles,
-  saveReclaimedFiles,
-  type DormantWorktreeInspection,
-  type ReclaimRetainReason,
+  reclaimWorktree,
+  recoverInterruptedReclaim,
+  type ReclaimOutcome,
+  type ReclaimOwner,
 } from './worktree-reclaim';
-
-export type DormantWorktreeReclaimResult =
-  | { kind: 'reclaimed'; branchName: string; keptFiles: number; keptBytes: number }
-  | { kind: 'retained'; reason: ReclaimRetainReason | 'aborted' | 'missing' };
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const LODY_LOCAL_BRANCH_PREFIX = 'lody/';
@@ -1441,6 +1429,7 @@ export class WorktreeManager {
       let localBase: LocalProjectWorktreeBase | undefined;
       const worktreePath = this.getWorktreeHostPath(sessionId);
       const gitAdminCwd = this.getGitAdminCwd();
+      recoverInterruptedReclaim(worktreePath);
 
       // Check if worktree already exists. Restoring an on-disk worktree only
       // reads local git state, so it must not depend on origin being reachable.
@@ -1455,8 +1444,6 @@ export class WorktreeManager {
         this.logger.debug(
           `[${this.repoId}] Worktree already exists (sessionId=${sessionId} branch=${info.branch} head=${info.headSha ?? 'unknown'}): ${info.hostPath}`
         );
-        // Finishes a restore interrupted after the worktree itself was recreated.
-        await this.restoreReclaimedWorktreeFiles(sessionId);
         return info;
       }
 
@@ -1560,7 +1547,6 @@ export class WorktreeManager {
       }
 
       this.ensureWorktreeGitdirIsRelative(sessionId);
-      await this.restoreReclaimedWorktreeFiles(sessionId);
       const headSha =
         knownHeadSha ??
         ((
@@ -1799,151 +1785,26 @@ export class WorktreeManager {
     });
   }
 
-  /** Read-only reclaim eligibility; the reclaim itself inspects again under the lock. */
-  inspectDormantWorktree(
-    sessionId: SessionId,
-    options?: { keptBytesLimit?: number }
-  ): Promise<DormantWorktreeInspection | null> {
-    return withRepoLock(this.repoId, async () => {
-      assertSafeSessionId(sessionId);
-      if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
-      const worktreePath = this.getWorktreeHostPath(sessionId);
-      if (!fs.existsSync(worktreePath)) return null;
-      if (hasUnfinishedRestore(worktreePath)) {
-        return { eligible: false, reason: 'kept-files-pending' };
-      }
-      return inspectDormantWorktree(worktreePath, (args, cwd) => this.runGit(args, cwd), options);
-    });
-  }
-
-  /**
-   * Removes a settled Session's clean worktree, keeping its branch and its gitignored
-   * non-artifact files, so the next `createWorktree` recreates the same state. Runs
-   * under the repo lock: a turn starting meanwhile waits and then recreates it.
-   */
-  async reclaimDormantWorktree(
-    sessionId: SessionId,
-    options: {
-      keptBytesLimit?: number;
-      nowMs: number;
-      /** Rechecked under the lock; true leaves the worktree untouched. */
-      shouldAbort: () => Promise<boolean>;
-      /** Synchronous: a turn, child Tab or terminal is using or opening the directory. */
-      isInUse: () => boolean;
-      /** Persists the branch the recreation must reattach; a failure keeps the worktree. */
-      recordBranch: (branchName: string) => Promise<void>;
-    }
-  ): Promise<DormantWorktreeReclaimResult> {
-    return withRepoLock(this.repoId, async () => {
-      assertSafeSessionId(sessionId);
-      if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
-      const worktreePath = this.getWorktreeHostPath(sessionId);
-      if (!fs.existsSync(worktreePath)) return { kind: 'retained', reason: 'missing' };
-      if (hasUnfinishedRestore(worktreePath)) {
-        return { kind: 'retained', reason: 'kept-files-pending' };
-      }
-      if (await options.shouldAbort()) return { kind: 'retained', reason: 'aborted' };
-      const inspectedSinceMs = await readFilesystemClock(worktreePath);
-      const inspection = await inspectDormantWorktree(
-        worktreePath,
-        (args, cwd) => this.runGit(args, cwd),
-        options
-      );
-      if (!inspection.eligible) return { kind: 'retained', reason: inspection.reason };
-      await options.recordBranch(inspection.branchName);
-      await saveReclaimedFiles(worktreePath, inspection, options.nowMs);
-      const moved = getReclaimMovedDir(worktreePath, options.nowMs);
-      const trash = getReclaimTrashDir(worktreePath, options.nowMs);
-      try {
-        const aborted = await options.shouldAbort();
-        // Users register before they resolve the directory, so with no await between this
-        // check and the rename each one is either seen here or finds the directory gone.
-        // Moving it whole also means a failed deletion never leaves a partial checkout.
-        if (aborted || options.isInUse()) {
-          await discardReclaimedFiles(worktreePath);
-          return { kind: 'retained', reason: 'aborted' };
-        }
-        const topLevelChanged = fs.statSync(worktreePath).mtimeMs >= inspectedSinceMs;
-        if (!topLevelChanged) fs.renameSync(worktreePath, moved);
-        // File saves and external editors register nowhere. Now that the path is gone no
-        // new write can reach it, so anything written since the inspection shows up here.
-        if (
-          topLevelChanged ||
-          (await hasChangedSince(moved, inspectedSinceMs, inspection.discardedDirs))
-        ) {
-          if (!topLevelChanged) fs.renameSync(moved, worktreePath);
-          await discardReclaimedFiles(worktreePath);
-          return { kind: 'retained', reason: 'changed-meanwhile' };
-        }
-        fs.renameSync(moved, trash);
-      } catch (error) {
-        if (!fs.existsSync(worktreePath) && fs.existsSync(moved)) {
-          fs.renameSync(moved, worktreePath);
-        }
-        await discardReclaimedFiles(worktreePath);
-        throw error;
-      }
-      await this.deleteReclaimedDirectory(sessionId, trash);
-      return {
-        kind: 'reclaimed',
-        branchName: inspection.branchName,
-        keptFiles: inspection.entries.length,
-        keptBytes: inspection.keptBytes,
-      };
-    });
-  }
-
-  /**
-   * Drops the Git registration and data of a directory already moved to `trash`, then the
-   * trash. Failures only cost disk: creation prunes a stale registration and the sweep
-   * retries the trash.
-   */
-  private async deleteReclaimedDirectory(sessionId: SessionId, trash: string): Promise<void> {
-    try {
-      await this.runGit(
-        ['worktree', 'remove', '--force', this.getWorktreeHostPath(sessionId)],
-        this.getGitAdminCwd()
-      );
-    } catch (error) {
-      rethrowWorktreeGitInfrastructureFailure(error);
-      this.logger.warn(
-        `[${this.repoId}] Could not unregister reclaimed worktree ${sessionId}: ${formatErrorMessage(error)}`
-      );
-    }
-    try {
-      await fs.promises.rm(trash, { recursive: true, force: true });
-    } catch (error) {
-      this.logger.warn(
-        `[${this.repoId}] Could not finish deleting reclaimed worktree ${trash}; will retry: ${formatErrorMessage(error)}`
-      );
-    }
-  }
-
-  /** Kept files are not all back in place yet; the worktree itself may already exist again. */
-  hasPendingReclaim(sessionId: SessionId): boolean {
-    if (!SAFE_SESSION_ID_RE.test(sessionId) || this.worktreeSubdirectory) return false;
-    return hasUnfinishedRestore(this.getWorktreeHostPath(sessionId));
-  }
-
-  /** A reclaimed worktree that has not been recreated yet. */
-  isWorktreeReclaimed(sessionId: SessionId): boolean {
-    if (!SAFE_SESSION_ID_RE.test(sessionId) || this.worktreeSubdirectory) return false;
+  /** Reclaims a settled Session's worktree under this repository's lock (`worktree-reclaim.ts`). */
+  async reclaimDormantWorktree(sessionId: SessionId, owner: ReclaimOwner): Promise<ReclaimOutcome> {
+    assertSafeSessionId(sessionId);
+    if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
     const worktreePath = this.getWorktreeHostPath(sessionId);
-    return !fs.existsSync(worktreePath) && hasReclaimedFiles(worktreePath);
-  }
-
-  private async restoreReclaimedWorktreeFiles(sessionId: SessionId): Promise<void> {
-    if (this.worktreeSubdirectory) return;
-    const result = await restoreReclaimedFiles(this.getWorktreeHostPath(sessionId), Date.now());
-    if (!result) return;
-    this.logger.info(
-      `[${this.repoId}] Restored ${result.restored} kept file(s) into recreated worktree ${sessionId}`
-    );
-    if (result.conflicts.length > 0) {
-      this.logger.warn(
-        `[${this.repoId}] ${result.conflicts.length} kept file(s) for ${sessionId} now collide with the checkout and stay in the reclaimed directory: ${result.conflicts.slice(0, 5).join(', ')}`
-      );
-    }
+    return await reclaimWorktree({
+      worktreePath,
+      owner,
+      withRepoLock: (run) => withRepoLock(this.repoId, run),
+      unregister: async () => {
+        try {
+          await this.runGit(['worktree', 'remove', '--force', worktreePath], this.getGitAdminCwd());
+        } catch (error) {
+          // The directory is gone either way; creation prunes a stale registration.
+          this.logger.warn(
+            `[${this.repoId}] Could not unregister reclaimed worktree ${sessionId}: ${formatErrorMessage(error)}`
+          );
+        }
+      },
+    });
   }
 
   /**

@@ -128,17 +128,21 @@ and file responsibilities: [../README.md](../README.md).
   [../AGENTS.md](../AGENTS.md): do not write per-session `sessionLaunchConfig`.
 - `resolveBaseRef` fails closed with `BRANCH_NOT_FOUND` for missing explicit remote branches except synthesized `main`/`master`.
 - Worktree archive/delete keeps branches and requires a backup commit. `worktree-gc.ts`
-  reconciles Session state (no command/acknowledgement): only archived/deleted root owners
-  remove worktrees after complete metadata; unknown stays intact. Root owners that remain
+  reconciles Session state (no command/acknowledgement): except for settled reclaim below,
+  only archived/deleted root owners remove worktrees after complete metadata; unknown stays intact. Root owners that remain
   in the Settled tier past the 24h grace period with no active/starting runtime or shared
   workdir terminals have only their gitignored build-artifact directories
   (`worktree-artifact-cleaner.ts`, excluding recovery/user-state dirs, nested `.git` repos,
   and symlinks) removed while keeping the worktree and branch intact.
   Chat workdirs: delete recursively for deleted roots; archive uses empty-only `rmdir`.
   Contract: specs/session-worktree-lifecycle.md.
-- Settled reclaim (`worktree-reclaim.ts`) follows the Spec's eligibility rules and keeps the
-  `artifact-cleaned` marker, so any recreation reruns setup. `createWorktree` restores kept
-  files on every path; a reclaimed resume fails rather than degrading elsewhere.
+- INVARIANT: the held copy `reclaimed/<sessionId>` (`worktree-local-files.ts`) is files owed to
+  a worktree. Only `rerunWorktreeSetup` puts them back and deletes it, so every path that
+  recreates or reuses a worktree must check `needsSetupRerun`, and a start that leaves files
+  owed fails instead of degrading to another directory.
+- INVARIANT: in `worktree-reclaim.ts` that copy is the commit point; a directory moved aside
+  without one goes back. Never add an `await` between `owner.isInUse()` and the rename. Turns,
+  child Tabs and terminals must register before resolving the directory. Retain on any doubt.
 
 - Project roots use registrations. Repair links, never removing a correct one (tabs share
   it); archive unlinks without following targets.

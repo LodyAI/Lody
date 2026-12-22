@@ -3,11 +3,9 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import {
-  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -47,11 +45,6 @@ import {
   type GitCredentialBrokerAuth,
   type WorktreeManagerSource,
 } from './worktree/worktree-manager';
-import {
-  hasWorktreeArtifactsCleaned,
-  markWorktreeArtifactsCleaned,
-} from './worktree/worktree-artifact-cleaner';
-import { getReclaimedFilesDir } from './worktree/worktree-reclaim';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
 import * as agentProfiles from '../agent/agent-profile-store';
@@ -1749,179 +1742,77 @@ describe('SessionManager worktree setup', () => {
     ).rejects.toThrow();
   });
 
-  it('fails a resume whose reclaimed worktree cannot be recreated instead of running elsewhere', async () => {
+  it('restores a reclaimed worktree for every kind of start, or fails instead of running elsewhere', async () => {
     const sourceDir = createLocalRepo(tempHome);
-    const sessionId = 'resume-reclaimed-session' as SessionId;
-    const manager = new SessionManager(
-      createLogger(),
-      'token',
-      'machine-1' as MachineId,
-      'workspace-1' as WorkspaceId,
-      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
-      {
-        sessionSandboxFactory: async () => createNoopSessionSandbox(),
-        cloudPort: createTestCloudPort(),
-      }
-    );
-    const config = createSessionConfig({
-      sessionId,
+    writeFileSync(path.join(sourceDir, '.git', 'info', 'exclude'), '.env\n');
+    const sessionId = 'reclaimed-session' as SessionId;
+    const project = {
+      kind: 'local',
+      localProjectId: 'local-project-1' as LocalProjectId,
       branch: 'main',
-      workdir: sourceDir,
-      project: {
-        kind: 'local',
-        localProjectId: 'local-project-1' as LocalProjectId,
-        branch: 'main',
-        useWorktree: true,
-      },
-    });
-    await createSessionInner(manager, config);
-    const worktrees = getWorktreeManager({
-      repoId: deriveRepoIdFromLocalProjectPath(sourceDir),
-      source: { kind: 'local-shared', originalRootPath: sourceDir },
-      logger: createLogger(),
-    });
-    const worktreePath = worktrees.getWorktreeHostPath(sessionId);
-    appendFileSync(path.join(sourceDir, '.git', 'info', 'exclude'), '.env\n');
-    writeFileSync(path.join(worktreePath, '.env'), 'TOKEN=local\n');
-    const reclaimed = await worktrees.reclaimDormantWorktree(sessionId, {
-      nowMs: 1,
-      shouldAbort: async () => false,
-      isInUse: () => false,
-      recordBranch: async () => {},
-    });
-    expect(reclaimed.kind).toBe('reclaimed');
-    renameSync(sourceDir, `${sourceDir}-moved`);
-    const warnings: Array<{ message: string; source?: string }> = [];
-    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
-
-    await expect(createSessionInner(manager, { ...config, resume: true })).rejects.toThrow(
-      /reclaimed workspace/
-    );
-
-    // The checkout comes back but its kept files cannot: the turn still fails.
-    renameSync(`${sourceDir}-moved`, sourceDir);
-    const savedEnv = path.join(getReclaimedFilesDir(worktreePath), 'files', '.env');
-    renameSync(savedEnv, `${savedEnv}-hidden`);
-    await expect(createSessionInner(manager, { ...config, resume: true })).rejects.toThrow(
-      /reclaimed workspace/
-    );
-    expect(existsSync(worktreePath)).toBe(true);
-
-    // A child Tab may not adopt that half-restored directory either.
-    // (Its root is not loaded, as for any reclaimed conversation.)
-    const parentDoc = createSessionDoc({
+      useWorktree: true,
+    } as const;
+    const rootDoc = createSessionDoc({
       id: sessionId,
       machineId: 'machine-1' as MachineId,
       userId: 'user-1',
       createdAt: '2026-06-20T00:00:00.000Z',
       cliType: 'builtin',
       agentType: 'codex',
-      project: config.project,
+      project,
       baseBranch: 'refs/heads/main',
       isWorktree: true,
     });
-    const childManager = new SessionManager(
-      createLogger(),
-      'token',
-      'machine-1' as MachineId,
-      'workspace-1' as WorkspaceId,
-      createWorkspaceDocument(new Map([[sessionId, parentDoc]])),
-      {
-        sessionSandboxFactory: async () => createNoopSessionSandbox(),
-        cloudPort: createTestCloudPort(),
-      }
-    );
-    const childConfig = createSessionConfig({
-      ...config,
-      sessionId: 'resume-reclaimed-child' as SessionId,
-      parentSessionId: sessionId,
-    });
-    await expect(createSessionInner(childManager, childConfig)).rejects.toThrow(/ENOENT/);
-
-    // Once the file is available the turn restores it, and setup cannot replace it.
-    renameSync(`${savedEnv}-hidden`, savedEnv);
-    vi.mocked(runWorktreeSetup).mockImplementationOnce(async ({ workdir }) => {
-      writeFileSync(path.join(workdir, '.env'), 'TOKEN=example\n');
-    });
-    await markWorktreeArtifactsCleaned(worktreePath);
-    await createSessionInner(manager, { ...config, resume: true });
-    expect(readFileSync(path.join(worktreePath, '.env'), 'utf8')).toBe('TOKEN=local\n');
-    expect(worktrees.hasPendingReclaim(sessionId)).toBe(false);
-    expect(warnings).toEqual([]);
-  });
-
-  it('keeps local files when setup runs again, fails, or races with an edit', async () => {
-    const sourceDir = createLocalRepo(tempHome);
-    appendFileSync(path.join(sourceDir, '.git', 'info', 'exclude'), '.env\n');
-    const sessionId = 'setup-rerun-session' as SessionId;
-    const manager = new SessionManager(
-      createLogger(),
-      'token',
-      'machine-1' as MachineId,
-      'workspace-1' as WorkspaceId,
-      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
-      {
-        sessionSandboxFactory: async () => createNoopSessionSandbox(),
-        cloudPort: createTestCloudPort(),
-      }
-    );
-    const config = createSessionConfig({
-      sessionId,
-      branch: 'main',
-      workdir: sourceDir,
-      project: {
-        kind: 'local',
-        localProjectId: 'local-project-1' as LocalProjectId,
-        branch: 'main',
-        useWorktree: true,
-      },
-    });
-    await createSessionInner(manager, config);
-    const worktreePath = getWorktreeManager({
+    const createManager = () => {
+      const manager = new SessionManager(
+        createLogger(),
+        'token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        createWorkspaceDocument(new Map([[sessionId, rootDoc]])),
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+      vi.spyOn(manager, 'resolveLocalProjectRootPath').mockResolvedValue(sourceDir);
+      return manager;
+    };
+    const config = createSessionConfig({ sessionId, branch: 'main', workdir: sourceDir, project });
+    await createSessionInner(createManager(), config);
+    const worktrees = getWorktreeManager({
       repoId: deriveRepoIdFromLocalProjectPath(sourceDir),
       source: { kind: 'local-shared', originalRootPath: sourceDir },
       logger: createLogger(),
-    }).getWorktreeHostPath(sessionId);
-    const env = path.join(worktreePath, '.env');
-    const writesTemplate = async () => writeFileSync(env, 'TOKEN=example\n');
-    writeFileSync(env, 'TOKEN=local\n');
-    await markWorktreeArtifactsCleaned(worktreePath);
-
-    // The script copies its template, then a later step fails; the next turn runs it again.
-    vi.mocked(runWorktreeSetup).mockImplementationOnce(async () => {
-      await writesTemplate();
-      throw new Error('install failed');
     });
-    await createSessionInner(manager, { ...config, resume: true }).catch(() => undefined);
-    expect(readFileSync(env, 'utf8')).toBe('TOKEN=local\n');
-    expect(hasWorktreeArtifactsCleaned(worktreePath)).toBe(true);
+    const worktreePath = worktrees.getWorktreeHostPath(sessionId);
+    const env = path.join(worktreePath, '.env');
+    writeFileSync(env, 'mine');
 
-    // The root and a child Tab ask for it together: it runs once.
-    const rerun = (run: () => Promise<void>) =>
-      (
-        manager as unknown as {
-          rerunWorktreeSetup(id: SessionId, dir: string, run: () => Promise<void>): Promise<void>;
-        }
-      ).rerunWorktreeSetup(sessionId, worktreePath, run);
-    let runs = 0;
-    const countedTemplate = async () => {
-      runs += 1;
-      await writesTemplate();
-    };
-    await Promise.all([rerun(countedTemplate), rerun(countedTemplate)]);
-    expect(runs).toBe(1);
-    expect(readFileSync(env, 'utf8')).toBe('TOKEN=local\n');
+    // Edit & Resend starts without a project directory; a child Tab names only its root.
+    const starts: Partial<SessionConfig>[] = [
+      { resume: true },
+      { resume: true, workdir: undefined },
+      { sessionId: 'reclaimed-child' as SessionId, parentSessionId: sessionId },
+    ];
+    for (const start of starts) {
+      const outcome = await worktrees.reclaimDormantWorktree(sessionId, {
+        prepareRemoval: async () => {},
+        recordBranch: async (branchName) => rootDoc.setBranchName(branchName),
+        isStillDormant: async () => true,
+        isInUse: () => false,
+      });
+      expect(outcome.kind).toBe('reclaimed');
 
-    // An edit made while setup runs is replaced but stays recoverable.
-    const reclaimedDir = path.dirname(getReclaimedFilesDir(worktreePath));
-    rmSync(reclaimedDir, { recursive: true, force: true });
-    await markWorktreeArtifactsCleaned(worktreePath);
-    await rerun(async () => writeFileSync(env, 'TOKEN=edited\n'));
-    expect(readFileSync(env, 'utf8')).toBe('TOKEN=local\n');
-    const [setAside] = readdirSync(reclaimedDir);
-    expect(readFileSync(path.join(reclaimedDir, setAside ?? '', 'files', '.env'), 'utf8')).toBe(
-      'TOKEN=edited\n'
-    );
+      renameSync(sourceDir, `${sourceDir}-moved`);
+      await expect(createSessionInner(createManager(), { ...config, ...start })).rejects.toThrow();
+      renameSync(`${sourceDir}-moved`, sourceDir);
+
+      vi.mocked(runWorktreeSetup).mockImplementationOnce(async () => writeFileSync(env, 'example'));
+      const session = await createSessionInner(createManager(), { ...config, ...start });
+      expect(session.getWorkdir()).toBe(worktreePath);
+      expect(readFileSync(env, 'utf8')).toBe('mine');
+    }
   });
 
   it('never degrades a worktree resume into the original project directory', async () => {

@@ -1,5 +1,5 @@
 import { projectGroupDirectory } from '@/session/worktree/project-worktrees';
-import { hasReclaimedFiles } from '@/session/worktree/worktree-reclaim';
+import { isWorktreeReclaimed } from '@/session/worktree/worktree-reclaim';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -53,7 +53,7 @@ function requireWorktreeDirectory(
   worktreePath: string,
   isDirectory: (path: string) => boolean
 ): string {
-  if (!isDirectory(worktreePath) && hasReclaimedFiles(worktreePath)) {
+  if (isWorktreeReclaimed(worktreePath)) {
     throw new Error(`workdir_unavailable:workspace_reclaimed:${worktreePath}`);
   }
   return requireExistingDirectory(worktreePath, isDirectory);

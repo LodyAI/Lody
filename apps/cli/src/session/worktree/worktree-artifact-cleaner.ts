@@ -7,6 +7,9 @@ import { toShared } from '@/platform/process-options';
 import { formatErrorMessage } from '@/utils/format-error';
 
 const GIT_CHECK_IGNORE_TIMEOUT_MS = 15_000;
+const GIT_READ_TIMEOUT_MS = 120_000;
+/** File lists of large repositories run to several megabytes, past the default limit. */
+const GIT_READ_MAX_OUTPUT_BYTES = 256 * 1024 * 1024;
 
 export const DEFAULT_ARTIFACT_DIR_NAMES: ReadonlySet<string> = new Set([
   'target',
@@ -181,7 +184,7 @@ async function verifyRealDirectoryWithinBoundary(
   return isStrictDescendant(realBoundaryRoot, realTarget) ? 'ok' : 'unsafe';
 }
 
-export async function containsNestedGitRepo(
+async function containsNestedGitRepo(
   dirPath: string,
   shouldAbort?: () => boolean | Promise<boolean>
 ): Promise<{ hasGit: boolean; aborted: boolean }> {
@@ -300,6 +303,32 @@ export async function scanArtifactDirs(
   return { candidates: Array.from(new Set(results)), errors, aborted: false };
 }
 
+/** Runs a git command that writes nothing, not even the index, outside any inherited repository. */
+const runReadOnlyGit = (cwd: string, args: string[], timeout: number) =>
+  runCommandTextLegacy(
+    {
+      command: 'git',
+      args: ['--no-optional-locks', ...args],
+      cwd,
+      env: Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))
+      ),
+      timeout,
+      maxOutputBytes: GIT_READ_MAX_OUTPUT_BYTES,
+      check: 'none',
+    },
+    toShared()
+  );
+
+/** Stdout of a read-only git command; any exit but 0 rejects. */
+export async function readGit(cwd: string, args: string[]): Promise<string> {
+  const output = await runReadOnlyGit(cwd, args, GIT_READ_TIMEOUT_MS);
+  if (output.code === 0) return output.stdout;
+  throw new Error(
+    `git ${args.join(' ')} failed in ${cwd} (${output.code ?? output.signal ?? 'unknown'}): ${output.stderr.trim()}`
+  );
+}
+
 export async function isGitIgnored(repoRoot: string, targetPath: string): Promise<boolean> {
   const resolvedRoot = path.resolve(repoRoot);
   const resolvedTarget = path.resolve(targetPath);
@@ -307,18 +336,10 @@ export async function isGitIgnored(repoRoot: string, targetPath: string): Promis
     throw new Error(`Path is not under repo root: repo=${resolvedRoot}, path=${resolvedTarget}`);
   }
   const rel = path.relative(resolvedRoot, resolvedTarget).split(path.sep).join('/');
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))
-  );
-  const output = await runCommandTextLegacy(
-    {
-      command: 'git',
-      args: ['--no-optional-locks', '-C', resolvedRoot, 'check-ignore', '--quiet', '--', rel],
-      env,
-      timeout: GIT_CHECK_IGNORE_TIMEOUT_MS,
-      check: 'none',
-    },
-    toShared()
+  const output = await runReadOnlyGit(
+    resolvedRoot,
+    ['check-ignore', '--quiet', '--', rel],
+    GIT_CHECK_IGNORE_TIMEOUT_MS
   );
   if (output.code === 0) return true;
   if (output.code === 1) return false;

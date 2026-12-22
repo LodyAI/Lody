@@ -432,6 +432,7 @@ import {
 } from 'src/agent/agent-client';
 import type { SessionUsageUpdate } from 'acp-extension-core';
 import { getWorktreeManager, WorktreeManager } from '@/session/worktree/worktree-manager';
+import { isWorktreeReclaimed } from '@/session/worktree/worktree-reclaim';
 import { activeMachineTurnCount } from '@/session/machine-turn-admission';
 import {
   resolveReclaimBusyReason,
@@ -4498,8 +4499,6 @@ export class MessageHandler {
       reclaimBusyReason: async () =>
         resolveReclaimBusyReason({
           activeTurns: Math.max(activeMachineTurnCount(), this.getActiveTurnCount()),
-          loadAverage: os.loadavg()[0] ?? 0,
-          cpuCount: os.cpus().length,
           memoryPressure: await this.readMemoryPressureReasonFn().catch(() => null),
         }),
       archiveProjectGroup: (input) =>
@@ -8351,6 +8350,11 @@ export class MessageHandler {
       };
     };
 
+    /** No turn is recreating the reclaimed worktree, so waiting for one would only time out. */
+    const awaitsNextTurn = (worktreePath: string): boolean =>
+      isWorktreeReclaimed(worktreePath) &&
+      !this.sessionManager.isWorktreeSessionBusy(path.basename(worktreePath) as SessionId);
+
     const waitForSessionWorkspaceRoot = async (input: {
       readonly targetSessionId: SessionId;
       readonly activeSource: string;
@@ -8527,10 +8531,7 @@ export class MessageHandler {
         };
       }
 
-      if (
-        worktreeManager.isWorktreeReclaimed(ownerSessionId) &&
-        !this.sessionManager.isWorktreeSessionBusy(ownerSessionId)
-      ) {
+      if (awaitsNextTurn(worktreeManager.getWorktreeHostPath(ownerSessionId))) {
         return WORKSPACE_RECLAIMED_RESOLUTION;
       }
 
@@ -8635,10 +8636,7 @@ export class MessageHandler {
         };
       }
 
-      if (
-        worktreeManager.isWorktreeReclaimed(ownerSessionId) &&
-        !this.sessionManager.isWorktreeSessionBusy(ownerSessionId)
-      ) {
+      if (awaitsNextTurn(worktreeManager.getWorktreeHostPath(ownerSessionId))) {
         return WORKSPACE_RECLAIMED_RESOLUTION;
       }
 

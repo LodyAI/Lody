@@ -126,10 +126,7 @@ import type {
   RateLimitsSnapshot,
   SessionUsageUpdate,
 } from 'acp-extension-core';
-import {
-  clearWorktreeArtifactsCleaned,
-  hasWorktreeArtifactsCleaned,
-} from './worktree/worktree-artifact-cleaner';
+import { hasHeldFiles, needsSetupRerun, rerunWorktreeSetup } from './worktree/worktree-local-files';
 import { getWorktreeManager, type WorktreeGitAuth } from './worktree/worktree-manager';
 import type {
   GitCredentialBrokerAuth,
@@ -148,7 +145,6 @@ import {
   scriptApprovalItem,
   stdioApprovalItem,
 } from '@/lib/execution-approval';
-import { runSetupKeepingLocalFiles } from './worktree/worktree-reclaim';
 import { runWorktreeSetup } from './worktree/worktree-setup-runner';
 import {
   deriveRepoIdFromGitLabRepo,
@@ -498,7 +494,6 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   /** Per-instance listener teardown for `detachSession`; see `registerSessionEvents`. */
   private readonly sessionEventDetachers = new WeakMap<ISession, () => void>();
   private readonly pendingSessionCreates = new Map<SessionId, Promise<ISession>>();
-  private readonly worktreeSetupReruns = new Map<string, Promise<void>>();
   private readonly pendingCreateParentBySession = new Map<SessionId, SessionId>();
   private readonly pendingCreateControllers = new Map<SessionId, AbortController>();
   private readonly pendingTerminationPromises = new Map<SessionId, Promise<void>>();
@@ -1983,10 +1978,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         },
         logger: this.logger,
       });
-      if (
-        !worktreeManager.hasWorktree(config.parentSessionId) ||
-        worktreeManager.hasPendingReclaim(config.parentSessionId)
-      ) {
+      if (!worktreeManager.hasWorktree(config.parentSessionId)) {
         config.onPresencePhase?.('git-clone', 'Preparing worktree');
         this.logger.debug(
           `[${config.sessionId}] Shared local parent worktree missing for ${config.parentSessionId}; creating it now`
@@ -2086,10 +2078,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       };
     }
 
-    if (
-      !worktreeManager.hasWorktree(config.parentSessionId) ||
-      worktreeManager.hasPendingReclaim(config.parentSessionId)
-    ) {
+    if (!worktreeManager.hasWorktree(config.parentSessionId)) {
       config.onPresencePhase?.('git-clone', 'Cloning repository');
       this.logger.debug(
         `[${config.sessionId}] Shared parent worktree missing for ${config.parentSessionId}; creating it now`
@@ -2229,6 +2218,54 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return null;
   }
 
+  /** Runs the project's setup script, sparing local files if the worktree had it before. */
+  private async setUpWorktree(
+    config: SessionConfig,
+    workdir: string,
+    branch: string,
+    signal: AbortSignal | undefined
+  ): Promise<void> {
+    const sessionId = config.sessionId!;
+    const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+    const history = createWorktreeScriptHistoryRecorder({
+      sessionDoc,
+      sessionId,
+      phase: 'setup',
+      logger: this.logger,
+      backend: await createSessionBackend(sessionDoc),
+      insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
+    });
+    const setupConfig = await this.resolveWorktreeSetupConfig(config);
+    const runSetup = () =>
+      runWorktreeSetup({
+        config: setupConfig,
+        sessionId,
+        workspaceId: config.workspaceId,
+        workdir,
+        branch,
+        repoFullName: config.githubRepo,
+        localProjectId:
+          config.project?.kind === 'local' ? config.project.localProjectId : undefined,
+        logger: this.logger,
+        events: {
+          ...history,
+          // Only a script that actually starts makes this start unsafe to repeat.
+          onStart: async (event) => {
+            this.reportStartStage(config, 'worktree-setup');
+            config.onPresencePhase?.('git-clone', 'Running worktree setup');
+            await history.onStart?.(event);
+          },
+        },
+      });
+    if (!needsSetupRerun(workdir)) return await runSetup();
+    const replaced = await rerunWorktreeSetup(workdir, runSetup, signal);
+    if (replaced.length > 0) {
+      this.logger.info(
+        `[${sessionId}] Set aside another version of ${replaced.length} local file(s) while setting up ${workdir} again`
+      );
+    }
+  }
+
   private async resolveWorktreeSetupConfig(config: SessionConfig) {
     if (config.project?.kind === 'local' && config.project.useWorktree === true) {
       return await readLocalProjectWorktreeSetup(config.project.localProjectId);
@@ -2295,11 +2332,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     } finally {
       if (authorize) config.authorizeExecutionInputs = authorize;
     }
-    // A reclaimed worktree still exists as its branch and kept files; running the
-    // agent in another directory would act on the wrong files.
-    if (this.isReclaimedWorktreeOwner(config)) {
+    // Its files are still held aside: the agent would work without them, or elsewhere.
+    const owner = { ...config, sessionId: config.parentSessionId ?? config.sessionId };
+    const target = this.resolveSessionWorktreeTarget({ ...owner, parentSessionId: undefined });
+    if (target && hasHeldFiles(target.manager.getWorktreeHostPath(owner.sessionId!))) {
       throw new Error(
-        `Could not recreate this conversation's reclaimed workspace: ${formatErrorMessage(failure)}`,
+        `Could not restore this conversation's reclaimed workspace: ${formatErrorMessage(failure)}`,
         { cause: failure }
       );
     }
@@ -2312,51 +2350,6 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       message: formatErrorMessage(failure),
     });
     return { workdir };
-  }
-
-  /**
-   * Reruns setup after artifact cleanup or a reclaim, then clears the marker asking for it.
-   * The root and its child Tabs share the directory, so runs queue and a run that finds the
-   * marker already cleared has nothing left to do.
-   */
-  private async rerunWorktreeSetup(
-    sessionId: SessionId,
-    workdir: string,
-    runSetup: () => Promise<void>
-  ): Promise<void> {
-    const previous = this.worktreeSetupReruns.get(workdir);
-    const run = (async () => {
-      await previous?.catch(() => undefined);
-      if (!hasWorktreeArtifactsCleaned(workdir)) return;
-      const { replaced } = await runSetupKeepingLocalFiles(workdir, Date.now(), runSetup);
-      if (replaced.length > 0) {
-        this.logger.info(
-          `[${sessionId}] Kept ${replaced.length} local file(s) over versions written while worktree setup ran; those were set aside in its reclaimed directory`
-        );
-      }
-      await clearWorktreeArtifactsCleaned(workdir);
-    })();
-    this.worktreeSetupReruns.set(workdir, run);
-    try {
-      await run;
-    } finally {
-      if (this.worktreeSetupReruns.get(workdir) === run) this.worktreeSetupReruns.delete(workdir);
-    }
-  }
-
-  private isReclaimedWorktreeOwner(config: SessionConfig): boolean {
-    const ownerId = config.parentSessionId ?? config.sessionId;
-    if (!ownerId || config.projectRun) return false;
-    try {
-      return (
-        this.resolveSessionWorktreeTarget({
-          ...config,
-          parentSessionId: undefined,
-        })?.manager.hasPendingReclaim(ownerId) === true
-      );
-    } catch {
-      return false;
-    }
   }
 
   /** Temporary OS exhaustion keeps its own bounded start retry; cancellation stays fatal. */
@@ -2415,6 +2408,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     credentials: SessionCredentials = nativeSessionCredentials,
     signal?: AbortSignal
   ): Promise<{ workdir: string | undefined; branchName?: string }> {
+    const { project } = config;
+    if (project?.kind === 'local' && project.useWorktree === true && !config.workdir) {
+      // Without its project directory a worktree conversation would start somewhere else.
+      const rootPath = await this.resolveLocalProjectRootPath(project.localProjectId);
+      if (rootPath) config.workdir = rootPath;
+    }
     let workdir: string | undefined = config.workdir;
     let branchName: string | undefined;
     const repoId = config.repoId;
@@ -2552,50 +2551,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.logger.debug(
         `[${config.sessionId}] Worktree details (branch=${worktreeInfo.branch} head=${worktreeInfo.headSha ?? 'unknown'}): host=${worktreeInfo.hostPath}`
       );
-      const artifactsWereCleaned = hasWorktreeArtifactsCleaned(workdir);
-      if (config.resume && worktreeAlreadyExisted && !artifactsWereCleaned) {
+      if (config.resume && worktreeAlreadyExisted && !needsSetupRerun(workdir)) {
         this.logger.debug(
           `[${config.sessionId}] Skipping worktree setup for restored session because the worktree already exists`
         );
       } else {
-        const setupHistory = createWorktreeScriptHistoryRecorder({
-          sessionDoc,
-          sessionId: config.sessionId!,
-          phase: 'setup',
-          logger: this.logger,
-          backend: await createSessionBackend(sessionDoc),
-          insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
-        });
-        const setupOptions: Parameters<typeof runWorktreeSetup>[0] = {
-          config: await this.resolveWorktreeSetupConfig(config),
-          sessionId: config.sessionId!,
-          workspaceId: config.workspaceId,
-          workdir,
-          branch: worktreeInfo.branch,
-          repoFullName: config.githubRepo,
-          localProjectId:
-            config.project?.kind === 'local' ? config.project.localProjectId : undefined,
-          logger: this.logger,
-          events: {
-            // Only a script that actually starts makes this start unsafe to repeat.
-            onStart: async (event) => {
-              this.reportStartStage(config, 'worktree-setup');
-              config.onPresencePhase?.('git-clone', 'Running worktree setup');
-              await setupHistory.onStart?.(event);
-            },
-            onStepStart: (event) => setupHistory.onStepStart?.(event),
-            onOutput: (event) => setupHistory.onOutput?.(event),
-            onStepEnd: (event) => setupHistory.onStepEnd?.(event),
-            onEnd: (event) => setupHistory.onEnd?.(event),
-          },
-        };
-        if (artifactsWereCleaned) {
-          await this.rerunWorktreeSetup(config.sessionId!, workdir, () =>
-            runWorktreeSetup(setupOptions)
-          );
-        } else {
-          await runWorktreeSetup(setupOptions);
-        }
+        await this.setUpWorktree(config, workdir, worktreeInfo.branch, signal);
       }
     } else if (config.parentSessionId) {
       const parentSessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(
@@ -2604,39 +2565,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       const parentMeta = await parentSessionDoc.getMetaState();
       if (parentMeta?.isWorktree) {
         await sessionDoc.setIsWorktree(true);
-        if (workdir && hasWorktreeArtifactsCleaned(workdir)) {
-          const setupHistory = createWorktreeScriptHistoryRecorder({
-            sessionDoc,
-            sessionId: config.sessionId!,
-            phase: 'setup',
-            logger: this.logger,
-            backend: await createSessionBackend(sessionDoc),
-            insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
-          });
-          const setupOptions: Parameters<typeof runWorktreeSetup>[0] = {
-            config: await this.resolveWorktreeSetupConfig(config),
-            sessionId: config.sessionId!,
-            workspaceId: config.workspaceId,
-            workdir,
-            branch: parentMeta.branchName?.trim() ?? config.branch ?? '',
-            repoFullName: config.githubRepo,
-            localProjectId:
-              config.project?.kind === 'local' ? config.project.localProjectId : undefined,
-            logger: this.logger,
-            events: {
-              onStart: async (event) => {
-                this.reportStartStage(config, 'worktree-setup');
-                await setupHistory.onStart?.(event);
-              },
-              onStepStart: (event) => setupHistory.onStepStart?.(event),
-              onOutput: (event) => setupHistory.onOutput?.(event),
-              onStepEnd: (event) => setupHistory.onStepEnd?.(event),
-              onEnd: (event) => setupHistory.onEnd?.(event),
-            },
-          };
-          await this.rerunWorktreeSetup(config.sessionId!, workdir, () =>
-            runWorktreeSetup(setupOptions)
-          );
+        if (workdir && needsSetupRerun(workdir)) {
+          const branch = parentMeta.branchName?.trim() ?? config.branch ?? '';
+          await this.setUpWorktree(config, workdir, branch, signal);
         }
       }
       this.logger.debug(

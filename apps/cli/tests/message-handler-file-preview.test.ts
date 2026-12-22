@@ -40,7 +40,7 @@ import {
 } from '@lody/shared/code-collab-v3';
 import { createCloudStreamsTokenPort } from '../src/lib/cloud-cli-port';
 import { createTestCloudPort } from './test-cloud-port';
-import { getReclaimedFilesDir } from '../src/session/worktree/worktree-reclaim';
+import { heldFilesDir } from '../src/session/worktree/worktree-local-files';
 import {
   deriveRepoIdFromGitHubRepo,
   getWorktreeHostPathFromDotlodyPath,
@@ -1219,9 +1219,7 @@ describe('MessageHandler file preview workspace lifecycle', () => {
       sessionId,
       dataDir
     );
-    const reclaimed = getReclaimedFilesDir(worktreePath);
-    fs.mkdirSync(reclaimed, { recursive: true });
-    fs.writeFileSync(path.join(reclaimed, 'manifest.json'), '{}');
+    fs.mkdirSync(heldFilesDir(worktreePath), { recursive: true });
     (manager as unknown as { isWorktreeSessionBusy: () => boolean }).isWorktreeSessionBusy = () =>
       false;
 
