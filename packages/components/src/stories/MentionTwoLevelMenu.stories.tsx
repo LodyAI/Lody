@@ -339,8 +339,8 @@ const CATEGORIES: MentionCategory[] = [
   category('file', 'file', 'Files', 'file', FILES),
   category('issue', 'issue', 'Issues', 'issue', ISSUES),
   category('pr', 'pr', 'Pull Requests', 'pr', []),
-  category('skill', 'skill', 'Skills', 'skill', SKILLS, { directTrigger: '$' }),
-  category('agent_role', 'role', 'Agent Roles', 'agent_role', AGENT_ROLES),
+  category('skill', 'skill', 'Skills', 'skill', SKILLS, { directTrigger: '$', hasDetail: true }),
+  category('agent_role', 'role', 'Agent Roles', 'agent_role', AGENT_ROLES, { hasDetail: true }),
   category('session', 'session', 'Sessions', 'session', SESSION_CANDIDATES),
   category('command', 'cmd', 'Commands', 'command', COMMANDS, { directTrigger: '/' }),
 ];
@@ -473,6 +473,7 @@ const FLOATING_CATEGORIES: MentionCategory[] = CATEGORIES.map((entry) =>
   entry.id === 'skill'
     ? category('skill', 'skill', 'Skills', 'skill', [...SYSTEM_SKILLS, ...SKILLS], {
         directTrigger: '$',
+        hasDetail: true,
       })
     : entry
 );
@@ -897,6 +898,109 @@ export const FloatingInComposer: Story = {
 export const MainComposerAboveFrame: Story = {
   args: { search: '' },
   render: () => <FloatingHarness mainComposer />,
+};
+
+function AsyncLoadingHarness() {
+  const [loaded, setLoaded] = React.useState<{ issue: boolean; skill: boolean }>({
+    issue: false,
+    skill: false,
+  });
+  const timersRef = React.useRef<number[]>([]);
+
+  const clearTimers = React.useCallback(() => {
+    for (const id of timersRef.current) window.clearTimeout(id);
+    timersRef.current = [];
+  }, []);
+
+  React.useEffect(() => clearTimers, [clearTimers]);
+
+  const scheduleLoad = React.useCallback((key: 'issue' | 'skill') => {
+    const id = window.setTimeout(() => {
+      setLoaded((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+    }, 650);
+    timersRef.current.push(id);
+  }, []);
+
+  const categories = React.useMemo<MentionCategory[]>(
+    () =>
+      FLOATING_CATEGORIES.map((entry) => {
+        if (entry.id === 'issue' && !loaded.issue) {
+          return {
+            ...entry,
+            status: 'loading',
+            activation: { sourceKey: 'issuePr', activate: () => scheduleLoad('issue') },
+            getCandidates: () => [],
+          };
+        }
+        if (entry.id === 'skill' && !loaded.skill) {
+          return {
+            ...entry,
+            status: 'loading',
+            activation: { sourceKey: 'skill', activate: () => scheduleLoad('skill') },
+            getCandidates: () => [],
+          };
+        }
+        return entry;
+      }),
+    [loaded.issue, loaded.skill, scheduleLoad]
+  );
+
+  const [value, setValue] = React.useState('');
+  const [mentions, setMentions] = React.useState<MentionRange[]>([]);
+  const [selected, setSelected] = React.useState<string[]>([]);
+
+  return (
+    <div {...stylex.props(harness.floatingPage)}>
+      <div data-mention-frame="" {...stylex.props(harness.composerFrame)}>
+        <div {...stylex.props(harness.chipRow)}>
+          <Button
+            variant="secondary"
+            size="mini"
+            onClick={() => {
+              clearTimers();
+              setLoaded({ issue: false, skill: false });
+            }}
+          >
+            Reset loading
+          </Button>
+          <Button variant="secondary" size="mini" disabled>
+            Issues: {loaded.issue ? 'ready' : 'cold'} · Skills: {loaded.skill ? 'ready' : 'cold'}
+          </Button>
+        </div>
+        <Mention
+          triggers={['@', '$', '/']}
+          autoCloseOnEmpty={false}
+          inputValue={value}
+          onInputValueChange={setValue}
+          mentions={mentions}
+          onMentionsChange={setMentions}
+          value={selected}
+          onValueChange={setSelected}
+          onFilter={(options) => options}
+        >
+          <MentionInput
+            value={value}
+            onChange={() => {}}
+            xstyle={menuStory.input}
+            aria-label="composer"
+            rows={3}
+          />
+          <MentionTwoLevelMenu
+            categories={categories}
+            surface="unknown"
+            anchor="composer"
+            menuSide="top"
+          />
+        </Mention>
+      </div>
+    </div>
+  );
+}
+
+/** Simulates cold async loading for Issues (408px) and Skills (536px split frame). */
+export const MainComposerAsyncLoading: Story = {
+  args: { search: '' },
+  render: () => <AsyncLoadingHarness />,
 };
 
 /** The main composer's top caret menu with a full Role catalog and varied prompts. */

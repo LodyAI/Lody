@@ -208,6 +208,11 @@ export type MentionCategory = {
   /** When true, bare `@` pins this in-memory category's top candidates above category rows. */
   pinOnRoot?: boolean;
   /**
+   * When true, this category renders a side detail column on desktop and keeps
+   * the split-frame width reserved during loading, empty, or filtered-empty states.
+   */
+  hasDetail?: boolean;
+  /**
    * Candidates for a term inside this category. Lazy on purpose: ranking the
    * file index is the expensive one, and a query aimed at another category
    * must not pay for it. `limit` is passed down to the source so the aggregate
@@ -880,6 +885,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
         directTrigger: SKILL_MENTION_TRIGGER,
         label: t('mention.category.skill.label', 'Skills'),
         icon: 'skill',
+        hasDetail: true,
         ...sourceCategoryFields('skill', skill),
         getCandidates: (term, limit) =>
           buildSkillCandidates(
@@ -929,6 +935,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
         namespace: 'role',
         label: t('mention.category.agentRole.label', 'Agent Roles'),
         icon: 'agent_role',
+        hasDetail: true,
         ...sourceCategoryFields('agentRole', agentRole),
         getCandidates: (term, limit) =>
           buildAgentRoleCandidates(agentRole.items, term, limit, (item) => {

@@ -342,6 +342,14 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   messageError: { color: colors.destructive },
+  /** Centered framing when a loading, empty, or error state fills the whole panel body. */
+  messageCentered: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    textAlign: 'center',
+    paddingInline: space[4],
+    paddingBlock: space[4],
+  },
   notice: {
     flexShrink: 0,
     paddingInline: space[2],
@@ -354,11 +362,14 @@ const styles = stylex.create({
   emptyState: {
     display: 'flex',
     flexDirection: 'column',
-    alignItems: 'flex-start',
-    gap: space[1],
+    alignItems: 'center',
+    justifyContent: 'center',
+    textAlign: 'center',
+    gap: space[1.5],
+    flexGrow: 1,
     flexShrink: 0,
-    paddingInline: space[2],
-    paddingBlock: space[1.5],
+    paddingInline: space[4],
+    paddingBlock: space[4],
     color: colors.tertiaryLabel,
     fontWeight: 400,
   },
@@ -853,11 +864,23 @@ function GroupLabel({ children }: { children: React.ReactNode }) {
   return <div {...stylex.props(styles.groupLabel)}>{children}</div>;
 }
 
-function Message({ children, tone }: { children: React.ReactNode; tone?: 'error' | 'loading' }) {
+function Message({
+  children,
+  tone,
+  centered = false,
+}: {
+  children: React.ReactNode;
+  tone?: 'error' | 'loading';
+  centered?: boolean;
+}) {
   return (
     <div
-      role={tone === 'error' ? 'alert' : undefined}
-      {...stylex.props(styles.message, tone === 'error' && styles.messageError)}
+      role={tone === 'error' ? 'alert' : tone === 'loading' ? 'status' : undefined}
+      {...stylex.props(
+        styles.message,
+        tone === 'error' && styles.messageError,
+        centered && styles.messageCentered
+      )}
     >
       {tone === 'loading' ? <Spinner size="small" label={null} /> : null}
       {children}
@@ -972,6 +995,7 @@ export function MentionTwoLevelMenuBody({
   onRootHeightMeasure,
   baselineHeight,
   detail,
+  reserveDetail = false,
   docked = false,
 }: {
   view: MentionMenuView;
@@ -987,6 +1011,8 @@ export function MentionTwoLevelMenuBody({
   baselineHeight?: number | null;
   /** Side panel for the highlighted candidate; omitted on mobile. */
   detail?: MentionCandidateDetail | null;
+  /** Reserve the right detail column while a detail category is loading or empty so width never jumps. */
+  reserveDetail?: boolean;
   /** The docked mobile strip scrolls itself; the rows only flow inside it. */
   docked?: boolean;
 }) {
@@ -1062,6 +1088,8 @@ export function MentionTwoLevelMenuBody({
         }
       : undefined;
 
+  const hasDetailColumn = Boolean(detail) || (!docked && reserveDetail);
+
   // Keep the scroller mounted when hover adds or removes a detail pane;
   // replacing its ancestors resets scroll and moves the row under the pointer.
   return (
@@ -1069,11 +1097,19 @@ export function MentionTwoLevelMenuBody({
       ref={bodyRef}
       onPointerDownCapture={handlePointerDownCapture}
       onPointerMoveCapture={handlePointerMoveCapture}
-      {...stylex.props(styles.body, detail && styles.withDetail)}
+      {...stylex.props(styles.body, hasDetailColumn && styles.withDetail)}
       style={bodyHeightStyle}
     >
       <div {...stylex.props(styles.withDetailList)}>{list}</div>
-      {detail ? <CandidateDetailPane detail={detail} /> : null}
+      {detail ? (
+        <CandidateDetailPane detail={detail} />
+      ) : hasDetailColumn ? (
+        <div
+          aria-hidden="true"
+          data-mention-detail-placeholder=""
+          {...stylex.props(styles.detail)}
+        />
+      ) : null}
     </div>
   );
 
@@ -1129,7 +1165,7 @@ export function MentionTwoLevelMenuBody({
           pendingGroups.length === 0 &&
           view.categories.length === 0
         ) {
-          return <Message>{noMatch(view.term)}</Message>;
+          return <Message centered>{noMatch(view.term)}</Message>;
         }
         return (
           <div {...stylex.props(listStyle)}>
@@ -1163,7 +1199,7 @@ export function MentionTwoLevelMenuBody({
         );
       }
       if (view.categories.length === 0 && view.groups.length === 0) {
-        return <Message>{noMatch(view.term)}</Message>;
+        return <Message centered>{noMatch(view.term)}</Message>;
       }
       // Category rows each lead with their own glyph; a result leads with one
       // only when its kind is not the group heading's.
@@ -1219,7 +1255,7 @@ export function MentionTwoLevelMenuBody({
         />
         {category.notice ? <div {...stylex.props(styles.notice)}>{category.notice}</div> : null}
         {category.message ? (
-          <Message tone={category.status === 'error' ? 'error' : undefined}>
+          <Message centered tone={category.status === 'error' ? 'error' : undefined}>
             {category.message}
           </Message>
         ) : candidates.length > 0 ? (
@@ -1236,7 +1272,9 @@ export function MentionTwoLevelMenuBody({
             ))}
           </div>
         ) : category.status === 'loading' ? (
-          <Message tone="loading">{t('mention.menu.loading', 'Loading…')}</Message>
+          <Message centered tone="loading">
+            {t('mention.menu.loading', 'Loading…')}
+          </Message>
         ) : category.emptyState ? (
           // The category's own empty state knows more (a scope to widen) than
           // a generic line does.
@@ -1248,9 +1286,9 @@ export function MentionTwoLevelMenuBody({
           </div>
         ) : term ? (
           // A term that names nothing says so; it never falls back to the list.
-          <Message>{noMatch(term)}</Message>
+          <Message centered>{noMatch(term)}</Message>
         ) : (
-          <Message>{t('mention.menu.noResults', 'No results')}</Message>
+          <Message centered>{t('mention.menu.noResults', 'No results')}</Message>
         )}
       </>
     );
@@ -1516,6 +1554,7 @@ export function MentionTwoLevelMenu({
   type RetainedMenuContent = {
     view: MentionMenuView;
     detail: MentionCandidateDetail | null;
+    reserveDetail: boolean;
     showBack: boolean;
     baselineHeight: number | null;
   };
@@ -1525,13 +1564,16 @@ export function MentionTwoLevelMenu({
         ? {
             view,
             detail,
+            reserveDetail:
+              !isMobile &&
+              (Boolean(detail) || (view.level === 'category' && Boolean(view.category.hasDetail))),
             // A category reached through its own trigger has no level above it to go
             // back to; only the `@` route shows the way out.
             showBack: view.level === 'category' && trigger === '@',
             baselineHeight: trigger === '@' ? rootHeight : null,
           }
         : null,
-    [detail, rootHeight, trigger, view]
+    [detail, isMobile, rootHeight, trigger, view]
   );
   const [closingContent, setClosingContent] = React.useState<RetainedMenuContent | null>(null);
   React.useLayoutEffect(() => {
@@ -1561,7 +1603,7 @@ export function MentionTwoLevelMenu({
       mobilePanelPlacement={mobilePanelPlacement}
       className={
         stylex.props(
-          displayContent.detail
+          displayContent.reserveDetail
             ? width.menuWithDetail
             : displayContent.view.level === 'categories'
               ? width.menuRoot
@@ -1579,6 +1621,7 @@ export function MentionTwoLevelMenu({
         onRootHeightMeasure={open ? handleRootHeightMeasure : undefined}
         baselineHeight={displayContent.baselineHeight}
         detail={displayContent.detail}
+        reserveDetail={displayContent.reserveDetail}
         docked={isMobile}
       />
     </MentionContent>

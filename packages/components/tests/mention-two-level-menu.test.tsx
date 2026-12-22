@@ -1271,4 +1271,65 @@ describe('MentionTwoLevelMenu navigation highlight and motion', () => {
       'min(240px, calc(var(--mention-available-height, 100vh) - 10px))'
     );
   });
+
+  it('keeps the split detail column reserved for detail categories while loading or filtered empty', () => {
+    let skillStatus: 'loading' | 'ready' = 'loading';
+    const makeAsyncCategories = (): MentionCategory[] => [
+      {
+        id: 'skill',
+        namespace: 'skill',
+        label: 'Skills',
+        icon: 'skill',
+        hasDetail: true,
+        status: skillStatus,
+        getCandidates: (term) =>
+          skillStatus === 'loading'
+            ? []
+            : [
+                {
+                  value: 'review',
+                  label: 'review',
+                  insertText: '$review',
+                  kind: 'skill',
+                  icon: 'skill',
+                  title: 'Review',
+                  detail: { title: 'Review', description: 'Review diff' },
+                },
+              ].filter((candidate) => candidate.label.includes(term)),
+      },
+    ];
+
+    act(() => {
+      root?.render(<MenuHarness categories={makeAsyncCategories()} />);
+    });
+    const input = composerIn(container!);
+    input.focus();
+    input.setSelectionRange(1, 1);
+
+    const surfaceNode = () => document.querySelector<HTMLElement>('[data-slot="mention-surface"]');
+    const rootClass = surfaceNode()?.className;
+
+    // Enter Skills while still loading: reserves the right detail placeholder and status live region.
+    pressKey(input, 'Enter');
+    expect(latest.inputValue).toBe('@skill:');
+    const loadingClass = surfaceNode()?.className;
+    expect(loadingClass).not.toBe(rootClass);
+    expect(document.querySelector('[data-mention-detail-placeholder]')).not.toBeNull();
+    expect(document.querySelector('[role="status"]')?.textContent).toContain('Loading');
+
+    // Data settles: same surface width class, placeholder replaced by real detail pane.
+    skillStatus = 'ready';
+    act(() => {
+      root?.render(<MenuHarness categories={makeAsyncCategories()} />);
+    });
+    expect(surfaceNode()?.className).toBe(loadingClass);
+    expect(document.querySelector('[data-mention-detail]')).not.toBeNull();
+    expect(document.querySelector('[data-mention-detail-placeholder]')).toBeNull();
+
+    // Filtering to zero matches preserves the same split width class and placeholder.
+    input.edit('@skill:zzz', 10);
+    expect(surfaceNode()?.className).toBe(loadingClass);
+    expect(document.querySelector('[data-mention-detail-placeholder]')).not.toBeNull();
+    expect(document.querySelector('[data-mention-detail]')).toBeNull();
+  });
 });
