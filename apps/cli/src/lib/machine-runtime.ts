@@ -574,6 +574,7 @@ export class MachineRuntime {
       gcManager.evictIdleForWasmPressure(trigger)
     );
 
+    handler.setReadMemoryPressureReason(async () => gcManager.readMemoryPressureReason());
     handler.setEvictForMemoryPressure(async (excludeSessionId) => {
       if (this.gcManager) {
         return await this.gcManager.evictForMemoryPressure(excludeSessionId);

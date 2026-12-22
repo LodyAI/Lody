@@ -550,6 +550,24 @@ export class SessionGCManager {
     return cleaned;
   }
 
+  private pressureThresholds(): MemoryPressureThresholds {
+    const thresholdBytes = this.config.memoryThresholdBytes;
+    return {
+      platform: this.platform,
+      thresholdBytes,
+      commitThresholdBytes: getWindowsCommitThresholdBytes(thresholdBytes),
+      commitRefusalFloorBytes: WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES,
+      psiStallAvg10: DEFAULT_PSI_STALL_AVG10,
+      cgroupHardFloorBytes: DEFAULT_CGROUP_HARD_FLOOR_BYTES,
+    };
+  }
+
+  /** Memory pressure in the latest cached sample, or null. Never evicts or refreshes. */
+  async readMemoryPressureReason(): Promise<MemoryPressureReason | null> {
+    const snapshot = await this.deps.memoryPressure.getLatest();
+    return evaluateMemoryPressure(snapshot, this.pressureThresholds()).reason;
+  }
+
   /**
    * Reclaim idle sessions under memory pressure, and report whether a turn may start.
    *
@@ -591,16 +609,8 @@ export class SessionGCManager {
     if (result) return result;
 
     // Cleanup completion never decides refusal; retain the existing live-probe and recheck rules.
-    const thresholdBytes = this.config.memoryThresholdBytes;
-    const commitThresholdBytes = getWindowsCommitThresholdBytes(thresholdBytes);
-    const thresholds: MemoryPressureThresholds = {
-      platform: this.platform,
-      thresholdBytes,
-      commitThresholdBytes,
-      commitRefusalFloorBytes: WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES,
-      psiStallAvg10: DEFAULT_PSI_STALL_AVG10,
-      cgroupHardFloorBytes: DEFAULT_CGROUP_HARD_FLOOR_BYTES,
-    };
+    const thresholds = this.pressureThresholds();
+    const { thresholdBytes, commitThresholdBytes } = thresholds;
     let snapshot = await this.deps.memoryPressure.refresh();
     let verdict = evaluateMemoryPressure(snapshot, thresholds);
     for (
@@ -625,16 +635,8 @@ export class SessionGCManager {
   private async collectForMemoryPressure(
     excludeSessionId?: SessionId
   ): Promise<MemoryPressureEvictionResult> {
-    const thresholdBytes = this.config.memoryThresholdBytes;
-    const commitThresholdBytes = getWindowsCommitThresholdBytes(thresholdBytes);
-    const thresholds: MemoryPressureThresholds = {
-      platform: this.platform,
-      thresholdBytes,
-      commitThresholdBytes,
-      commitRefusalFloorBytes: WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES,
-      psiStallAvg10: DEFAULT_PSI_STALL_AVG10,
-      cgroupHardFloorBytes: DEFAULT_CGROUP_HARD_FLOOR_BYTES,
-    };
+    const thresholds = this.pressureThresholds();
+    const { thresholdBytes, commitThresholdBytes } = thresholds;
     let memorySnapshot = await this.deps.memoryPressure.getLatest();
     let verdict = evaluateMemoryPressure(memorySnapshot, thresholds);
 

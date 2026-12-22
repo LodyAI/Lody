@@ -432,7 +432,10 @@ import {
 } from 'src/agent/agent-client';
 import type { SessionUsageUpdate } from 'acp-extension-core';
 import { getWorktreeManager, WorktreeManager } from '@/session/worktree/worktree-manager';
+import { isWorktreeReclaimed } from '@/session/worktree/worktree-reclaim';
+import { activeMachineTurnCount } from '@/session/machine-turn-admission';
 import {
+  resolveReclaimBusyReason,
   resolveSettledSinceMs,
   WorktreeGarbageCollector,
   type WorktreeOwnerState,
@@ -668,6 +671,13 @@ type CodeCollabWorkspaceRootResolution =
     };
 
 const CODE_COLLAB_WORKSPACE_WAIT_TIMEOUT_MS = 8_000;
+/** The renderer recognises this wording (`session-file-error-state.tsx`); keep them in step. */
+const WORKSPACE_RECLAIMED_RESOLUTION: CodeCollabWorkspaceRootResolution = {
+  ok: false,
+  error: 'workspace_reclaimed',
+  message:
+    'Session workspace was reclaimed to free disk space. Send a message to restore it from its branch.',
+};
 const CODE_COLLAB_WORKSPACE_WAIT_INTERVAL_MS = 100;
 
 async function withTimeoutOrUndefined<T>(
@@ -1164,6 +1174,8 @@ export class MessageHandler {
     evictedSessionIds: [],
     pressureReason: null,
   });
+  /** Late-bound memory pressure probe, set by MachineRuntime after GC init */
+  private readMemoryPressureReasonFn: () => Promise<string | null> = async () => null;
   private executionService: SessionExecutionService;
   /** Encrypted workspaces only: claims, derivation origins and agent-control grants. */
   private readonly encryptedExecution?: EncryptedAgentExecution;
@@ -4484,6 +4496,11 @@ export class MessageHandler {
         this.isWorktreeRuntimeActive(sessionId, worktreePath),
       now: () => getServerNow(),
       runCleanupScript: (input) => this.runArchivedWorktreeCleanupScript(input),
+      reclaimBusyReason: async () =>
+        resolveReclaimBusyReason({
+          activeTurns: Math.max(activeMachineTurnCount(), this.getActiveTurnCount()),
+          memoryPressure: await this.readMemoryPressureReasonFn().catch(() => null),
+        }),
       archiveProjectGroup: (input) =>
         archiveProjectGroup({
           ...input,
@@ -4496,7 +4513,7 @@ export class MessageHandler {
         }),
       // Restore reattaches by `branchName`; a branch renamed in a terminal is
       // only known to git, so the name archiving reports is written back.
-      recordArchivedBranch: async (sessionId, branchName) => {
+      recordWorktreeBranch: async (sessionId, branchName) => {
         await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
           branchName,
         } as Partial<SessionMeta>);
@@ -8333,6 +8350,11 @@ export class MessageHandler {
       };
     };
 
+    /** No turn is recreating the reclaimed worktree, so waiting for one would only time out. */
+    const awaitsNextTurn = (worktreePath: string): boolean =>
+      isWorktreeReclaimed(worktreePath) &&
+      !this.sessionManager.isWorktreeSessionBusy(path.basename(worktreePath) as SessionId);
+
     const waitForSessionWorkspaceRoot = async (input: {
       readonly targetSessionId: SessionId;
       readonly activeSource: string;
@@ -8509,6 +8531,10 @@ export class MessageHandler {
         };
       }
 
+      if (awaitsNextTurn(worktreeManager.getWorktreeHostPath(ownerSessionId))) {
+        return WORKSPACE_RECLAIMED_RESOLUTION;
+      }
+
       // Fork metadata is persisted before asynchronous worktree creation starts. Never fall
       // back to originalRootPath here: it is the shared main checkout, so All Changes would
       // show another checkout's edits. Wait for the session, then recheck the worktree manager.
@@ -8608,6 +8634,10 @@ export class MessageHandler {
               : `github-worktree-existing:${ownerSessionId}`,
           ...ownerSessionIdField(ownerSessionId),
         };
+      }
+
+      if (awaitsNextTurn(worktreeManager.getWorktreeHostPath(ownerSessionId))) {
+        return WORKSPACE_RECLAIMED_RESOLUTION;
       }
 
       this.logCodeCollabDebug(
@@ -15700,6 +15730,10 @@ export class MessageHandler {
     fn: (excludeSessionId?: SessionId) => Promise<MemoryPressureEvictionResult>
   ): void {
     this.evictForMemoryPressureFn = fn;
+  }
+
+  setReadMemoryPressureReason(fn: () => Promise<string | null>): void {
+    this.readMemoryPressureReasonFn = fn;
   }
 
   /**

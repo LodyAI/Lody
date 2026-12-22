@@ -60,6 +60,17 @@ Archiving a root session makes its Lody-managed worktree eligible for automatic 
 - **Safe ownership boundaries:** The owning daemon only cleans directories inside its Lody data directory after workspace metadata sync completes and the session runtime is released. Active sessions are never touched, and archiving a child chat tab alone does not delete the root session's shared worktree. If a backup commit fails, cleanup retries later instead of deleting uncommitted work.
 - **Restoring a cleaned-up session:** When you unarchive and continue a session whose worktree was reclaimed, Lody recreates the worktree from the preserved local branch and re-runs your setup script. Git-ignored files must be recreated separately. Manually deleting `~/.lody/repos` wipes those local branches and backups too, so always archive through Lody rather than deleting files by hand.
 
+## Idle worktree reclaim
+
+A session that has been settled for three days (or idle long enough to show as idle, plus three days) gives its worktree back to the disk, as long as nothing in it exists only on this machine. The conversation itself is untouched. When you send it a message, Lody recreates the worktree from the same local branch, puts the saved files back, and re-runs your setup script.
+
+- **Only clean worktrees:** no uncommitted or untracked changes, no merge or rebase in progress, a branch checked out, and submodule commits already pushed. Unpushed commits on the session's own branch are safe because the branch is kept.
+- **Ignored files are kept:** files such as `.env` come back with the worktree, and your versions win over defaults written by the setup script. Ignored build output such as `node_modules` and `dist` is discarded. If the kept files exceed 20 MB, the worktree stays in place.
+- **Never reclaimed:** pinned sessions, running sessions, project groups, and worktrees with an open terminal.
+- **Waits for a quiet machine:** nothing is reclaimed while a session is running, the CPU is busy, or memory is low. Only a few worktrees are reclaimed at a time, oldest first, so a large backlog drains over several hours.
+
+Until the next message, the file list and terminal report that the workspace was reclaimed. Archiving or deleting the session discards the saved files.
+
 ## Worktree setup & cleanup scripts
 
 Project-level scripts prepare every new worktree consistently before the agent receives its first prompt, and optionally clean up heavy artifacts when a session is archived.
@@ -76,7 +87,7 @@ Open **Settings → Projects** and select a local Git project or GitHub reposito
 
 ### 2. Add Setup and Cleanup commands
 
-Open **Worktree setup** (runs right after worktree creation, before turn 1) and **Worktree cleanup** (runs on archive, before backup commit and directory removal). Leaving the editor saves automatically.
+Open **Worktree setup** (runs right after worktree creation, before turn 1) and **Worktree cleanup** (runs on archive, before backup commit and directory removal, and before an idle worktree is reclaimed). Leaving the editor saves automatically.
 
 <Tabs items={['Bash (macOS / Linux)', 'PowerShell (Windows)']}>
 <Tab value="Bash (macOS / Linux)">

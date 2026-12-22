@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   encodeProjectPreparationProgress,
@@ -1739,6 +1740,79 @@ describe('SessionManager worktree setup', () => {
     await expect(
       createSessionInner(manager, { ...config, sessionId: 'fresh-broken' as SessionId })
     ).rejects.toThrow();
+  });
+
+  it('restores a reclaimed worktree for every kind of start, or fails instead of running elsewhere', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    writeFileSync(path.join(sourceDir, '.git', 'info', 'exclude'), '.env\n');
+    const sessionId = 'reclaimed-session' as SessionId;
+    const project = {
+      kind: 'local',
+      localProjectId: 'local-project-1' as LocalProjectId,
+      branch: 'main',
+      useWorktree: true,
+    } as const;
+    const rootDoc = createSessionDoc({
+      id: sessionId,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      createdAt: '2026-06-20T00:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'codex',
+      project,
+      baseBranch: 'refs/heads/main',
+      isWorktree: true,
+    });
+    const createManager = () => {
+      const manager = new SessionManager(
+        createLogger(),
+        'token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        createWorkspaceDocument(new Map([[sessionId, rootDoc]])),
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+      vi.spyOn(manager, 'resolveLocalProjectRootPath').mockResolvedValue(sourceDir);
+      return manager;
+    };
+    const config = createSessionConfig({ sessionId, branch: 'main', workdir: sourceDir, project });
+    await createSessionInner(createManager(), config);
+    const worktrees = getWorktreeManager({
+      repoId: deriveRepoIdFromLocalProjectPath(sourceDir),
+      source: { kind: 'local-shared', originalRootPath: sourceDir },
+      logger: createLogger(),
+    });
+    const worktreePath = worktrees.getWorktreeHostPath(sessionId);
+    const env = path.join(worktreePath, '.env');
+    writeFileSync(env, 'mine');
+
+    // Edit & Resend starts without a project directory; a child Tab names only its root.
+    const starts: Partial<SessionConfig>[] = [
+      { resume: true },
+      { resume: true, workdir: undefined },
+      { sessionId: 'reclaimed-child' as SessionId, parentSessionId: sessionId },
+    ];
+    for (const start of starts) {
+      const outcome = await worktrees.reclaimDormantWorktree(sessionId, {
+        prepareRemoval: async () => {},
+        recordBranch: async (branchName) => rootDoc.setBranchName(branchName),
+        isStillDormant: async () => true,
+        isInUse: () => false,
+      });
+      expect(outcome.kind).toBe('reclaimed');
+
+      renameSync(sourceDir, `${sourceDir}-moved`);
+      await expect(createSessionInner(createManager(), { ...config, ...start })).rejects.toThrow();
+      renameSync(`${sourceDir}-moved`, sourceDir);
+
+      vi.mocked(runWorktreeSetup).mockImplementationOnce(async () => writeFileSync(env, 'example'));
+      const session = await createSessionInner(createManager(), { ...config, ...start });
+      expect(session.getWorkdir()).toBe(worktreePath);
+      expect(readFileSync(env, 'utf8')).toBe('mine');
+    }
   });
 
   it('never degrades a worktree resume into the original project directory', async () => {
