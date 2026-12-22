@@ -325,6 +325,72 @@ fn make_trust(
     )
 }
 
+/// Same workspace, but the member admitted the local machine, so it is the member's machine.
+fn member_machine_fixture() -> TrustFixture {
+    let mut fixture = trust_fixture();
+    let owner_user = lody_runtime::e2ee_gateway::ledger_user_id_from_account_id("teamacct1")
+        .expect("owner account id");
+    let member_user = lody_runtime::e2ee_gateway::ledger_user_id_from_account_id("memberacct")
+        .expect("member account id");
+    let mut builder = LedgerBuilder::new(&fixture.owner, owner_user, fixture.owner_membership_id);
+    builder.append(
+        &fixture.owner,
+        Operation::AdmitMember {
+            membership_id: [0x33; 16],
+            request: MemberAdmission {
+                request_id: [0x44; 16],
+                user_id: member_user,
+                key_bundle: fixture.member.key_set.bundle.clone(),
+                expires_at: None,
+                possession_digest: [0xA4; 32],
+            },
+        },
+    );
+    builder.append(
+        &fixture.member,
+        Operation::AdmitDevice {
+            kind: DeviceKind::Machine,
+            key_bundle: fixture.machine.key_set.bundle.clone(),
+            possession_digest: [0xA2; 32],
+            machine_id: Some(fixture.machine_id.0.clone()),
+            replaces: None,
+        },
+    );
+    fixture.ledger = builder.view();
+    fixture
+}
+
+#[tokio::test]
+async fn the_machine_belongs_to_the_member_who_admitted_it() {
+    let fixture = member_machine_fixture();
+    let (trust, _snapshots) = make_trust(&fixture);
+    let state = trust
+        .workspace_trust(&fixture.workspace_id)
+        .expect("read trust")
+        .expect("admitted workspace");
+    assert_eq!(state.owner_membership_id, hex::encode([0x33; 16]));
+
+    let resolve = |keys: &DeviceKeys| {
+        trust
+            .resolve_device(&fixture.workspace_id, &keys.key_set.device_id)
+            .expect("resolve device")
+            .expect("device exists")
+    };
+    assert!(resolve(&fixture.member).is_owner);
+    assert!(!resolve(&fixture.owner).is_owner);
+
+    let gateway = build_gateway(&fixture, trust.clone());
+    let own = gateway
+        .authorize_request_async(&member_session_read(&fixture, "machine-owner"))
+        .await
+        .expect("the member controls their own machine without a sharing policy");
+    assert!(own.caller_is_owner);
+    gateway
+        .authorize_request_async(&session_read(&fixture, &fixture.owner, "workspace-owner"))
+        .await
+        .expect_err("the workspace Owner needs a sharing policy like any other member");
+}
+
 #[tokio::test]
 async fn live_ledger_trust_checks_devices_tips_lifecycle_and_machine_sharing_revocation() {
     let fixture = trust_fixture();
@@ -760,13 +826,21 @@ fn sharing_reply(
 }
 
 fn member_session_read(fixture: &TrustFixture, request_id: &str) -> RemoteE2eeRpcEnvelope {
+    session_read(fixture, &fixture.member, request_id)
+}
+
+fn session_read(
+    fixture: &TrustFixture,
+    requester: &DeviceKeys,
+    request_id: &str,
+) -> RemoteE2eeRpcEnvelope {
     RemoteE2eeRpcEnvelope {
         workspace_id: fixture.workspace_id.clone(),
         machine_id: fixture.machine_id.clone(),
         request_id: request_id.into(),
         method: "session/live-status".into(),
         params: json!({ "sessionId": "session-shared" }),
-        requester_device_id_hex: hex::encode(fixture.member.key_set.device_id),
+        requester_device_id_hex: hex::encode(requester.key_set.device_id),
         e2ee_intent: None,
     }
 }
