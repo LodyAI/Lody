@@ -534,10 +534,16 @@ impl LoroE2eeRuntimeEngine {
         }
 
         // Before Phase 1 of this request, finish every unfinished intent for the confirmed account
-        // (oldest first) so an interrupted reset is always completed even after a restart picks a
-        // new `resetId`. Intents belonging to other accounts are never touched.
+        // (oldest first) scoped to this request (`req_target`: single workspace or account-wide).
+        // Intents belonging to other accounts and groups outside this request's scope are untouched.
         let prior_skipped = self
-            .drain_unfinished_intents(&scoped_dir, &acct_hash, &confirmed_account, reset_id)
+            .drain_unfinished_intents(
+                &scoped_dir,
+                &acct_hash,
+                &confirmed_account,
+                reset_id,
+                req_target.as_deref(),
+            )
             .await?;
 
         let intent_path = scoped_dir
@@ -717,20 +723,23 @@ impl LoroE2eeRuntimeEngine {
                 &intent,
                 &intent_path,
                 &prior_skipped,
+                None,
             )
             .await?;
         Ok(json!({ "archive": archive, "skipped": skipped }))
     }
 
     /// Finishes every unfinished intent for `confirmed_account` (those without a receipt), oldest
-    /// first, running Phase 2-4 identically to a same-ID retry. Returns the merged `skipped`
-    /// entries, or fails closed with a retryable error before the caller writes any new intent.
+    /// first, scoped to `scope_filter` (`None` = account-wide, `Some(ws)` = single workspace).
+    /// Returns the merged `skipped` entries, or fails closed with a retryable error before the
+    /// caller writes any new intent.
     async fn drain_unfinished_intents(
         &self,
         scoped_dir: &Path,
         acct_hash: &str,
         confirmed_account: &str,
         current_reset_id: &str,
+        scope_filter: Option<&str>,
     ) -> PortResult<Vec<ResetSkippedTarget>> {
         let intents_dir = scoped_dir.join(DESKTOP_RESET_INTENTS_DIR).join(acct_hash);
         let entries = match fs::read_dir(&intents_dir) {
@@ -788,7 +797,14 @@ impl LoroE2eeRuntimeEngine {
                 confirmed_account,
             )?;
             let (_, old_skipped) = self
-                .execute_reset_intent(scoped_dir, acct_hash, &old_intent, &old_intent_path, &[])
+                .execute_reset_intent(
+                    scoped_dir,
+                    acct_hash,
+                    &old_intent,
+                    &old_intent_path,
+                    &[],
+                    scope_filter,
+                )
                 .await
                 .map_err(|err| {
                     if err.disposition().is_retryable() {
@@ -802,6 +818,116 @@ impl LoroE2eeRuntimeEngine {
         Ok(merged_skipped)
     }
 
+    /// Pure read-only check verifying whether every target of `intent` outside `scope_filter`
+    /// already has a valid archive and no remaining active matching state. Any read error or
+    /// still-active target returns `false` so the intent stays receipt-less without failing.
+    async fn out_of_scope_targets_already_done(
+        &self,
+        scoped_dir: &Path,
+        archive_dir: &Path,
+        intent: &ResetIntent,
+        scope_filter: Option<&str>,
+        intent_ws_geneses: &BTreeMap<String, Option<String>>,
+    ) -> bool {
+        let Some(scope_ws) = scope_filter else {
+            return true;
+        };
+        let scope_ws_gh = intent_ws_geneses.get(scope_ws).and_then(Option::as_deref);
+
+        for target in &intent.workspaces {
+            if target.workspace_id == scope_ws {
+                continue;
+            }
+            let ws_file = archive_dir.join(workspace_archive_filename(target));
+            if !ws_file.exists()
+                || !validate_workspace_archive(&ws_file, &intent.account_id, target)
+            {
+                return false;
+            }
+            let ws = WorkspaceId(target.workspace_id.clone());
+            match self.pins.read_pin_strict(&intent.server_id, &ws) {
+                Ok(Some(WorkspaceSecurityMode::Encrypted { genesis_hash }))
+                    if target
+                        .genesis_hash
+                        .as_deref()
+                        .is_none_or(|gh| gh == genesis_hash) =>
+                {
+                    return false;
+                }
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+            if let Some(gid) = target
+                .genesis_hash
+                .as_deref()
+                .and_then(|gh| decode_hex_32(gh, "genesisHash").ok())
+            {
+                match self.store.load(&self.custody_scope(gid)).await {
+                    Ok(Some(row)) => {
+                        let is_tombstone = row.custody_blob.is_empty()
+                            && row.ledger_checkpoint_cbor.is_empty()
+                            && target
+                                .custody_rev
+                                .is_some_and(|r| row.rev == r.saturating_add(1));
+                        let matches_target =
+                            target
+                                .custody_blob_sha256
+                                .as_deref()
+                                .is_some_and(|expected| {
+                                    sha256_hex(&row.custody_blob) == expected
+                                        && target.custody_rev.is_none_or(|r| row.rev == r)
+                                });
+                        if is_tombstone || matches_target {
+                            return false;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => return false,
+                }
+            }
+            let rec_path = workspace_records_path(scoped_dir, &ws);
+            match workspace_records_match_genesis_strict(&rec_path, target.genesis_hash.as_deref())
+            {
+                Ok(None) | Ok(Some(false)) => {}
+                Ok(Some(true)) | Err(_) => return false,
+            }
+        }
+
+        let mut remaining_creations = Vec::new();
+        for target in &intent.creations {
+            let in_scope = match resolve_creation_link(
+                target.bound_workspace_id.as_deref(),
+                &target.genesis_hash_hex,
+                intent_ws_geneses,
+            ) {
+                CreationLink::Workspace(ref owner) => owner == scope_ws,
+                CreationLink::Conflict => scope_ws_gh == Some(target.genesis_hash_hex.as_str()),
+                CreationLink::Standalone => false,
+            };
+            if !in_scope {
+                remaining_creations.push(target);
+            }
+        }
+        if !remaining_creations.is_empty() {
+            let Ok(current_creations) = self.read_creations_map_strict().await else {
+                return false;
+            };
+            for target in remaining_creations {
+                let c_file = archive_dir.join(creation_archive_filename(target));
+                if !c_file.exists() || !validate_creation_archive(&c_file, target) {
+                    return false;
+                }
+                if current_creations
+                    .get(&target.key)
+                    .is_some_and(|curr| creation_entry_matches_target(curr, target))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     async fn execute_reset_intent(
         &self,
         scoped_dir: &Path,
@@ -809,7 +935,48 @@ impl LoroE2eeRuntimeEngine {
         intent: &ResetIntent,
         intent_path: &Path,
         prior_skipped: &[ResetSkippedTarget],
+        scope_filter: Option<&str>,
     ) -> PortResult<(Option<String>, Vec<ResetSkippedTarget>)> {
+        let intent_ws_geneses: BTreeMap<String, Option<String>> = intent
+            .workspaces
+            .iter()
+            .map(|w| (w.workspace_id.clone(), w.genesis_hash.clone()))
+            .collect();
+        let scope_ws_gh =
+            scope_filter.and_then(|ws_id| intent_ws_geneses.get(ws_id).and_then(Option::as_deref));
+        let in_scope_ws = |ws_id: &str| scope_filter.is_none_or(|s| ws_id == s);
+        let in_scope_creation = |c: &ResetIntentCreation| match scope_filter {
+            None => true,
+            Some(s) => match resolve_creation_link(
+                c.bound_workspace_id.as_deref(),
+                &c.genesis_hash_hex,
+                &intent_ws_geneses,
+            ) {
+                CreationLink::Workspace(ref owner) => owner == s,
+                CreationLink::Conflict => scope_ws_gh == Some(c.genesis_hash_hex.as_str()),
+                CreationLink::Standalone => false,
+            },
+        };
+
+        let matched_any_ws = intent
+            .workspaces
+            .iter()
+            .any(|w| in_scope_ws(&w.workspace_id));
+        let matched_any_creation = intent.creations.iter().any(&in_scope_creation);
+        let covers_all_targets = scope_filter.is_none()
+            || (intent
+                .workspaces
+                .iter()
+                .all(|w| in_scope_ws(&w.workspace_id))
+                && intent.creations.iter().all(&in_scope_creation));
+        if let Some(s) = scope_filter
+            && !matched_any_ws
+            && !matched_any_creation
+            && intent.target_workspace_id.as_deref() != Some(s)
+        {
+            return Ok((None, prior_skipped.to_vec()));
+        }
+
         let archive_dir = scoped_dir
             .join(DESKTOP_RESET_ARCHIVES_DIR)
             .join(acct_hash)
@@ -831,6 +998,9 @@ impl LoroE2eeRuntimeEngine {
         let mut skipped_creation_keys: BTreeSet<String> = BTreeSet::new();
 
         for target in &intent.workspaces {
+            if !in_scope_ws(&target.workspace_id) {
+                continue;
+            }
             let ws = WorkspaceId(target.workspace_id.clone());
             let ws_file = archive_dir.join(workspace_archive_filename(target));
             if ws_file.exists() && validate_workspace_archive(&ws_file, &intent.account_id, target)
@@ -940,9 +1110,12 @@ impl LoroE2eeRuntimeEngine {
             }
         }
 
-        if !intent.creations.is_empty() {
+        if matched_any_creation {
             let current_creations_res = self.read_creations_map_strict().await;
             for target in &intent.creations {
+                if !in_scope_creation(target) {
+                    continue;
+                }
                 let c_file = archive_dir.join(creation_archive_filename(target));
                 if c_file.exists() && validate_creation_archive(&c_file, target) {
                     valid_creation_archives.insert(target.key.clone());
@@ -1016,13 +1189,11 @@ impl LoroE2eeRuntimeEngine {
         // Group each workspace with creations linked via `resolve_creation_link`, acquire linked
         // creation locks (sorted by key) then the workspace lock, validate the entire group
         // (including `genesis_conflict`) before any delete, and keep or delete together.
-        let intent_ws_geneses: BTreeMap<String, Option<String>> = intent
-            .workspaces
-            .iter()
-            .map(|w| (w.workspace_id.clone(), w.genesis_hash.clone()))
-            .collect();
         let mut handled_creation_keys: BTreeSet<String> = BTreeSet::new();
         for target in &intent.workspaces {
+            if !in_scope_ws(&target.workspace_id) {
+                continue;
+            }
             let mut linked_creations: Vec<&ResetIntentCreation> = intent
                 .creations
                 .iter()
@@ -1300,68 +1471,90 @@ impl LoroE2eeRuntimeEngine {
         }
 
         // Phase 3b (Standalone creation records with no linked workspace):
+        // Only runs when scope is account-wide (`scope_filter.is_none()`).
         // Take each target's per-(accountId, requestId) lock for atomic check-and-delete.
-        for target in &intent.creations {
-            if handled_creation_keys.contains(&target.key)
-                || !valid_creation_archives.contains(&target.key)
-            {
-                continue;
-            }
-            if skipped_genesis_hashes.contains(&target.genesis_hash_hex)
-                || target
-                    .bound_workspace_id
-                    .as_ref()
-                    .is_some_and(|ws_id| skipped_ws_ids.contains(ws_id))
-            {
-                if skipped_creation_keys.insert(target.key.clone()) {
-                    skipped.push(ResetSkippedTarget {
-                        kind: "creation".to_string(),
-                        id: target.request_id.clone(),
-                        reason: "workspace_kept".to_string(),
-                    });
+        if scope_filter.is_none() {
+            for target in &intent.creations {
+                if handled_creation_keys.contains(&target.key)
+                    || !valid_creation_archives.contains(&target.key)
+                {
+                    continue;
                 }
-                continue;
-            }
-            let op_lock = self.desktop_creation_lock(&target.key);
-            let _op_guard = op_lock.lock().await;
-            if let Err(reason) = self.read_creations_map_strict().await {
-                if skipped_creation_keys.insert(target.key.clone()) {
-                    skipped.push(ResetSkippedTarget {
-                        kind: "creation".to_string(),
-                        id: target.request_id.clone(),
-                        reason,
-                    });
-                }
-                continue;
-            }
-            let target_clone = target.clone();
-            let maybe_skip = self
-                .mutate_creations_map(|map| {
-                    if let Some(curr) = map.get(&target_clone.key) {
-                        if creation_entry_matches_target(curr, &target_clone) {
-                            map.remove(&target_clone.key);
-                            Ok(None)
-                        } else {
-                            Ok(Some(ResetSkippedTarget {
-                                kind: "creation".to_string(),
-                                id: target_clone.request_id.clone(),
-                                reason: "creation_version_mismatch".to_string(),
-                            }))
-                        }
-                    } else {
-                        Ok(None)
+                if skipped_genesis_hashes.contains(&target.genesis_hash_hex)
+                    || target
+                        .bound_workspace_id
+                        .as_ref()
+                        .is_some_and(|ws_id| skipped_ws_ids.contains(ws_id))
+                {
+                    if skipped_creation_keys.insert(target.key.clone()) {
+                        skipped.push(ResetSkippedTarget {
+                            kind: "creation".to_string(),
+                            id: target.request_id.clone(),
+                            reason: "workspace_kept".to_string(),
+                        });
                     }
-                })
-                .await?;
-            if let Some(skip_item) = maybe_skip
-                && skipped_creation_keys.insert(target.key.clone())
-            {
-                skipped.push(skip_item);
+                    continue;
+                }
+                let op_lock = self.desktop_creation_lock(&target.key);
+                let _op_guard = op_lock.lock().await;
+                if let Err(reason) = self.read_creations_map_strict().await {
+                    if skipped_creation_keys.insert(target.key.clone()) {
+                        skipped.push(ResetSkippedTarget {
+                            kind: "creation".to_string(),
+                            id: target.request_id.clone(),
+                            reason,
+                        });
+                    }
+                    continue;
+                }
+                let target_clone = target.clone();
+                let maybe_skip = self
+                    .mutate_creations_map(|map| {
+                        if let Some(curr) = map.get(&target_clone.key) {
+                            if creation_entry_matches_target(curr, &target_clone) {
+                                map.remove(&target_clone.key);
+                                Ok(None)
+                            } else {
+                                Ok(Some(ResetSkippedTarget {
+                                    kind: "creation".to_string(),
+                                    id: target_clone.request_id.clone(),
+                                    reason: "creation_version_mismatch".to_string(),
+                                }))
+                            }
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .await?;
+                if let Some(skip_item) = maybe_skip
+                    && skipped_creation_keys.insert(target.key.clone())
+                {
+                    skipped.push(skip_item);
+                }
             }
         }
 
-        // Phase 4 (Receipt last): every target is now either deleted or skipped.
-        let archive = (!valid_ws_archives.is_empty() || !valid_creation_archives.is_empty())
+        // Phase 4 (Receipt last): write the intent receipt ONLY when every group in `intent` has
+        // completed (either covered by this scope, or all remaining groups are already done).
+        let all_targets_completed = if covers_all_targets {
+            true
+        } else {
+            self.out_of_scope_targets_already_done(
+                scoped_dir,
+                &archive_dir,
+                intent,
+                scope_filter,
+                &intent_ws_geneses,
+            )
+            .await
+        };
+        if !all_targets_completed {
+            return Ok((None, skipped));
+        }
+
+        let archive = (!valid_ws_archives.is_empty()
+            || !valid_creation_archives.is_empty()
+            || !covers_all_targets)
             .then(|| archive_dir.display().to_string());
         write_private_json_atomic(
             &receipt_path,

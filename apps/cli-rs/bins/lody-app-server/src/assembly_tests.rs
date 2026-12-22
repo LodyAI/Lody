@@ -7898,7 +7898,11 @@ async fn p1_r10_full_interrupt_matrix_all_scopes_groups_steps_same_and_new_id_on
                     let hooked = Arc::new(R10HookedStore::new(Arc::clone(&sqlite)));
                     let kek = Arc::new(PauseHookDiskKekPort::new(dir.path().join("r10_kek.json")));
                     let ws = WorkspaceId("ws-r10-matrix".to_string());
+                    let ws_sibling = WorkspaceId("ws-r10-sibling".to_string());
+                    let ws_other = WorkspaceId("ws-r10-other-acct".to_string());
                     let req_id = "req_r10_matrix_00001";
+                    let req_sibling = "req_r10_sibling_0002";
+                    let req_other = "req_r10_other_b_0003";
                     let code =
                         (s_idx << 5) | (g_idx << 4) | (b_idx << 1) | usize::from(retry_with_new_id);
                     let orig_reset_id = format!("aaaa1010-2222-4333-8444-5555555500{:02x}", code);
@@ -7926,7 +7930,52 @@ async fn p1_r10_full_interrupt_matrix_all_scopes_groups_steps_same_and_new_id_on
                         }),
                     };
 
-                    let (gh, orig_blob_hex) = {
+                    let (gh, gh_sibling, gh_other, orig_blob_hex) = {
+                        // Seed another account's workspace (`acct-b`) first so every matrix case
+                        // verifies cross-account isolation.
+                        let gh_other = {
+                            let (_hub_other, engine_other) = build_r7_sqlite_e2ee_engine(
+                                dir.path(),
+                                "hub-r10-other",
+                                "acct-b",
+                                Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+                                Arc::clone(&kek),
+                            );
+                            let ClientReply::Json {
+                                data: prep_other, ..
+                            } = engine_other
+                                .execute_e2ee_command(
+                                    &acct_ws,
+                                    "desktop_prepare_creation",
+                                    json!({
+                                        "accountId": "acct-b",
+                                        "requestId": req_other,
+                                        "name": "Other Acct Vault",
+                                        "slug": "other-acct-vault",
+                                    }),
+                                )
+                                .await
+                                .expect("prepare other account")
+                            else {
+                                panic!("expected json");
+                            };
+                            let gh_other =
+                                prep_other["genesisHashHex"].as_str().unwrap().to_string();
+                            engine_other
+                                .execute_e2ee_command(
+                                    &ws_other,
+                                    "desktop_record_created",
+                                    json!({
+                                        "workspaceId": ws_other.0,
+                                        "genesisHash": gh_other,
+                                        "requestId": req_other,
+                                    }),
+                                )
+                                .await
+                                .expect("record other account");
+                            gh_other
+                        };
+
                         let (_hub1, engine1) = build_r7_sqlite_e2ee_engine(
                             dir.path(),
                             "hub-r10-1",
@@ -7934,6 +7983,37 @@ async fn p1_r10_full_interrupt_matrix_all_scopes_groups_steps_same_and_new_id_on
                             Arc::clone(&hooked) as Arc<dyn E2eeStore>,
                             Arc::clone(&kek),
                         );
+                        // Seed a second same-account workspace (`ws_sibling`) under `acct-a`.
+                        let ClientReply::Json { data: prep_sib, .. } = engine1
+                            .execute_e2ee_command(
+                                &acct_ws,
+                                "desktop_prepare_creation",
+                                json!({
+                                    "accountId": "acct-a",
+                                    "requestId": req_sibling,
+                                    "name": "Sibling Vault",
+                                    "slug": "sibling-vault",
+                                }),
+                            )
+                            .await
+                            .expect("prepare sibling")
+                        else {
+                            panic!("expected json");
+                        };
+                        let gh_sibling = prep_sib["genesisHashHex"].as_str().unwrap().to_string();
+                        engine1
+                            .execute_e2ee_command(
+                                &ws_sibling,
+                                "desktop_record_created",
+                                json!({
+                                    "workspaceId": ws_sibling.0,
+                                    "genesisHash": gh_sibling,
+                                    "requestId": req_sibling,
+                                }),
+                            )
+                            .await
+                            .expect("record sibling");
+
                         let ClientReply::Json { data: prep, .. } = engine1
                             .execute_e2ee_command(
                                 &acct_ws,
@@ -8147,7 +8227,7 @@ async fn p1_r10_full_interrupt_matrix_all_scopes_groups_steps_same_and_new_id_on
                             assert!(first_res.is_err(), "{label}: injected fault must fail");
                         }
 
-                        (gh, orig_blob_hex)
+                        (gh, gh_sibling, gh_other, orig_blob_hex)
                     };
 
                     // Restart cleanly and retry with either the same resetId or a new resetId.
@@ -8328,7 +8408,81 @@ async fn p1_r10_full_interrupt_matrix_all_scopes_groups_steps_same_and_new_id_on
                             failures.push(format!(
                                 "{label}: original byte-exact custody archive missing"
                             ));
+                            continue;
                         }
+                    }
+
+                    // Verify second same-account workspace (`ws_sibling`) respects scope:
+                    // untouched & openable for SingleWorkspace, deleted for AccountWide.
+                    let gid_sib: [u8; 32] = hex::decode(&gh_sibling).unwrap().try_into().unwrap();
+                    match scope {
+                        ResetScope::SingleWorkspace => {
+                            if engine2
+                                .execute_e2ee_command(
+                                    &ws_sibling,
+                                    "desktop_open",
+                                    json!({ "expectedAccountId": "acct-a" }),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                failures.push(format!(
+                                    "{label}: sibling workspace outside SingleWorkspace scope was damaged"
+                                ));
+                                continue;
+                            }
+                        }
+                        ResetScope::AccountWide => {
+                            if sqlite
+                                .load(&CustodyScope {
+                                    server_id: server_id.clone(),
+                                    group_id: gid_sib,
+                                })
+                                .await
+                                .unwrap()
+                                .is_some()
+                            {
+                                failures.push(format!(
+                                    "{label}: sibling workspace custody not deleted in AccountWide reset"
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Verify another account's workspace (`ws_other`, `acct-b`) is ALWAYS untouched
+                    // and openable across all 64 scenarios!
+                    let gid_other: [u8; 32] = hex::decode(&gh_other).unwrap().try_into().unwrap();
+                    if sqlite
+                        .load(&CustodyScope {
+                            server_id: server_id.clone(),
+                            group_id: gid_other,
+                        })
+                        .await
+                        .unwrap()
+                        .is_none()
+                    {
+                        failures.push(format!("{label}: other account custody was touched"));
+                        continue;
+                    }
+                    let (_hub_other_chk, engine_other_chk) = build_r7_sqlite_e2ee_engine(
+                        dir.path(),
+                        "hub-r10-other-chk",
+                        "acct-b",
+                        Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+                        Arc::clone(&kek),
+                    );
+                    if let Err(err) = engine_other_chk
+                        .execute_e2ee_command(
+                            &ws_other,
+                            "desktop_open",
+                            json!({ "expectedAccountId": "acct-b" }),
+                        )
+                        .await
+                    {
+                        failures.push(format!(
+                            "{label}: other account workspace no longer openable: {err:?}"
+                        ));
                     }
                 }
             }
@@ -8631,22 +8785,22 @@ async fn p1_r10_unfinished_intent_isolation_other_account_and_old_intent_errors_
             .await;
         assert!(fail_a_old.is_err());
 
-        // While archives dir is STILL read-only, calling reset with a NEW resetId for ws_a2 MUST
-        // fail retryably while draining reset_a_old and MUST NOT write reset_a_new's intent!
+        // While archives dir is STILL read-only, calling reset with a NEW resetId covering ws_a1
+        // MUST fail retryably while draining reset_a_old and MUST NOT write reset_a_new's intent!
         let reset_a_new = "aaaa1010-aaaa-4333-8444-555555550003";
         let err_new = engine_a
             .execute_e2ee_command(
-                &ws_a2,
+                &ws_a1,
                 "desktop_reset_identity",
                 json!({
-                    "workspaceId": ws_a2.0,
+                    "workspaceId": ws_a1.0,
                     "resetId": reset_a_new,
                     "confirm": true,
                     "expectedAccountId": "acct-a",
                 }),
             )
             .await
-            .expect_err("new reset must fail retryably while old intent fails");
+            .expect_err("new reset covering ws_a1 must fail retryably while old intent fails");
         std::fs::set_permissions(&a_archives_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(
             err_new.disposition().is_retryable(),
@@ -8676,16 +8830,16 @@ async fn p1_r10_unfinished_intent_isolation_other_account_and_old_intent_errors_
             .await
             .expect("bump ws_a1 rev");
 
-        // Now retry reset_a_new for ws_a2:
+        // Now retry reset_a_new for ws_a1:
         // - reset_a_old drains cleanly and skips ws_a1 (version mismatch = normal completion)
-        // - reset_a_new deletes ws_a2
+        // - reset_a_new archives & deletes ws_a1 at its bumped rev, leaving ws_a2 untouched
         // - reset_a_new's result AND idempotent receipt include reset_a_old's skipped ws_a1!
         let ClientReply::Json { data: res_new1, .. } = engine_a
             .execute_e2ee_command(
-                &ws_a2,
+                &ws_a1,
                 "desktop_reset_identity",
                 json!({
-                    "workspaceId": ws_a2.0,
+                    "workspaceId": ws_a1.0,
                     "resetId": reset_a_new,
                     "confirm": true,
                     "expectedAccountId": "acct-a",
@@ -8698,10 +8852,10 @@ async fn p1_r10_unfinished_intent_isolation_other_account_and_old_intent_errors_
         };
         let ClientReply::Json { data: res_new2, .. } = engine_a
             .execute_e2ee_command(
-                &ws_a2,
+                &ws_a1,
                 "desktop_reset_identity",
                 json!({
-                    "workspaceId": ws_a2.0,
+                    "workspaceId": ws_a1.0,
                     "resetId": reset_a_new,
                     "confirm": true,
                     "expectedAccountId": "acct-a",
@@ -8728,7 +8882,7 @@ async fn p1_r10_unfinished_intent_isolation_other_account_and_old_intent_errors_
                 .exists(),
             "old intent receipt must be written"
         );
-        // ws_a1 was skipped (still openable), ws_a2 was deleted (unopenable).
+        // ws_a1 was deleted by reset_a_new; ws_a2 was outside scope and remains openable.
         assert!(
             engine_a
                 .execute_e2ee_command(
@@ -8737,8 +8891,8 @@ async fn p1_r10_unfinished_intent_isolation_other_account_and_old_intent_errors_
                     json!({ "expectedAccountId": "acct-a" }),
                 )
                 .await
-                .is_ok(),
-            "skipped ws_a1 must remain openable"
+                .is_err(),
+            "ws_a1 must be deleted by reset_a_new"
         );
         assert!(
             engine_a
@@ -8748,8 +8902,8 @@ async fn p1_r10_unfinished_intent_isolation_other_account_and_old_intent_errors_
                     json!({ "expectedAccountId": "acct-a" }),
                 )
                 .await
-                .is_err(),
-            "ws_a2 must be deleted"
+                .is_ok(),
+            "ws_a2 outside single-workspace scope must remain openable"
         );
 
         // 4. Corrupt old intent for A fails closed with retryable error and writes no new intent.
@@ -8786,11 +8940,11 @@ async fn p1_r10_unfinished_intent_isolation_other_account_and_old_intent_errors_
                 .exists(),
             "corrupt old intent must prevent writing a new intent"
         );
-        // ws_a1 must still be intact!
+        // ws_a2 must still be intact!
         assert!(
             engine_a
                 .execute_e2ee_command(
-                    &ws_a1,
+                    &ws_a2,
                     "desktop_open",
                     json!({ "expectedAccountId": "acct-a" }),
                 )
@@ -8854,4 +9008,686 @@ async fn p1_r10_unfinished_intent_isolation_other_account_and_old_intent_errors_
             .is_ok(),
         "B2 must remain openable after single-workspace reset of B1"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_r11_p1_1_persistent_fault_on_workspace_a_never_blocks_resetting_b_on_sqlite() {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use loro_e2ee::{E2eeStore, SqliteE2eeStore};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let acct_hash = hex::encode(Sha256::digest(b"acct-a"));
+
+    // =========================================================================
+    // P1-1: Persistent archive fault on workspace A MUST NOT block resetting B
+    // =========================================================================
+    {
+        let dir = tempfile::tempdir().expect("tempdir p1-1");
+        let sqlite =
+            Arc::new(SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("open sqlite"));
+        let kek = Arc::new(PauseHookDiskKekPort::new(
+            dir.path().join("r11_p1_kek.json"),
+        ));
+        let ws_a = WorkspaceId("ws-r11-p1-a".to_string());
+        let ws_b = WorkspaceId("ws-r11-p1-b".to_string());
+        let reset_a_fault = "aaaa1111-1111-4333-8444-555555550001";
+
+        let a_archive_dir = dir
+            .path()
+            .join("e2ee_reset_archives")
+            .join(&acct_hash)
+            .join(reset_a_fault);
+        {
+            let (_hub1, engine1) = build_r7_sqlite_e2ee_engine(
+                dir.path(),
+                "hub-r11-p1-1",
+                "acct-a",
+                Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+                Arc::clone(&kek),
+            );
+            for (ws, req_id, slug) in [
+                (&ws_a, "req_r11_p1_ws_a_0001", "r11-p1-a"),
+                (&ws_b, "req_r11_p1_ws_b_0002", "r11-p1-b"),
+            ] {
+                let ClientReply::Json { data: prep, .. } = engine1
+                    .execute_e2ee_command(
+                        &acct_ws,
+                        "desktop_prepare_creation",
+                        json!({
+                            "accountId": "acct-a",
+                            "requestId": req_id,
+                            "name": slug,
+                            "slug": slug,
+                        }),
+                    )
+                    .await
+                    .expect("prepare")
+                else {
+                    panic!("expected json");
+                };
+                let gh = prep["genesisHashHex"].as_str().unwrap().to_string();
+                engine1
+                    .execute_e2ee_command(
+                        ws,
+                        "desktop_record_created",
+                        json!({
+                            "workspaceId": ws.0,
+                            "genesisHash": gh,
+                            "requestId": req_id,
+                        }),
+                    )
+                    .await
+                    .expect("record");
+            }
+
+            // Make ONLY reset_a_fault's archive directory unwritable (`0o500`), leaving parent
+            // `e2ee_reset_archives/<acct-hash>` writable (`0o700`) so B's reset can write its own.
+            std::fs::create_dir_all(&a_archive_dir).unwrap();
+            std::fs::set_permissions(&a_archive_dir, std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+            let err_a = engine1
+                .execute_e2ee_command(
+                    &ws_a,
+                    "desktop_reset_identity",
+                    json!({
+                        "workspaceId": ws_a.0,
+                        "resetId": reset_a_fault,
+                        "confirm": true,
+                        "expectedAccountId": "acct-a",
+                    }),
+                )
+                .await;
+            assert!(
+                err_a.is_err(),
+                "A's reset must fail on unwritable archive dir"
+            );
+        }
+
+        // Restart while A's archive dir is STILL unwritable (`0o500`).
+        let (_hub2, engine2) = build_r7_sqlite_e2ee_engine(
+            dir.path(),
+            "hub-r11-p1-2",
+            "acct-a",
+            Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+            Arc::clone(&kek),
+        );
+        // Resetting B with two different new resetIds MUST succeed (never blocked by A's fault!).
+        let reset_b_1 = "bbbb1111-1111-4333-8444-555555550001";
+        let ClientReply::Json { data: res_b1, .. } = engine2
+            .execute_e2ee_command(
+                &ws_b,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws_b.0,
+                    "resetId": reset_b_1,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("P1-1: resetting B MUST NOT be blocked by A's persistent archive fault")
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(res_b1["skipped"], json!([]));
+        assert!(
+            engine2
+                .execute_e2ee_command(
+                    &ws_b,
+                    "desktop_open",
+                    json!({ "expectedAccountId": "acct-a" }),
+                )
+                .await
+                .is_err(),
+            "B must be reset"
+        );
+        assert!(
+            engine2
+                .execute_e2ee_command(
+                    &ws_a,
+                    "desktop_open",
+                    json!({ "expectedAccountId": "acct-a" }),
+                )
+                .await
+                .is_ok(),
+            "A must remain untouched and openable"
+        );
+        // A second new-ID reset of B also succeeds cleanly.
+        let reset_b_2 = "bbbb1111-1111-4333-8444-555555550002";
+        engine2
+            .execute_e2ee_command(
+                &ws_b,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws_b.0,
+                    "resetId": reset_b_2,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("second single reset of B must also succeed");
+
+        // Account-wide reset STILL drains A and returns a retryable error while A's fault persists!
+        let reset_acct_blocked = "cccc1111-1111-4333-8444-555555550001";
+        let err_acct = engine2
+            .execute_e2ee_command(
+                &acct_ws,
+                "desktop_reset_identity",
+                json!({
+                    "resetId": reset_acct_blocked,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect_err("account-wide reset must still fail retryably while A's fault persists");
+        assert!(err_acct.disposition().is_retryable());
+        assert!(
+            !dir.path()
+                .join("e2ee_reset_intents")
+                .join(&acct_hash)
+                .join(format!("{reset_acct_blocked}.json"))
+                .exists(),
+            "account-wide intent must not be written when draining A fails"
+        );
+
+        // Restore A's archive dir perms -> account-wide reset finishes A cleanly!
+        std::fs::set_permissions(&a_archive_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        engine2
+            .execute_e2ee_command(
+                &acct_ws,
+                "desktop_reset_identity",
+                json!({
+                    "resetId": reset_acct_blocked,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("account-wide reset succeeds once A's fault clears");
+        assert!(
+            engine2
+                .execute_e2ee_command(
+                    &ws_a,
+                    "desktop_open",
+                    json!({ "expectedAccountId": "acct-a" }),
+                )
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p1_r11_p1_2_single_reset_keeps_other_account_targets_and_finishes_on_account_reset_on_sqlite()
+ {
+    use lody_client::{ClientE2eeEngine, ClientReply};
+    use lody_core::ServerId;
+    use loro_e2ee::{CustodyScope, E2eeStore, SqliteE2eeStore};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let acct_ws = WorkspaceId("__account__".to_string());
+    let acct_hash = hex::encode(Sha256::digest(b"acct-a"));
+    let server_id = ServerId::official_cloud().as_str().to_string();
+
+    // =========================================================================
+    // P1-2 + Idempotency: Single-workspace reset of B MUST NOT wipe A from an
+    // old account-wide intent; partial drain stays receipt-less, re-running B
+    // is an idempotent no-op, and a later account-wide reset finishes A + receipt.
+    // =========================================================================
+    {
+        let dir = tempfile::tempdir().expect("tempdir p1-2");
+        let sqlite =
+            Arc::new(SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("open sqlite"));
+        let kek = Arc::new(PauseHookDiskKekPort::new(
+            dir.path().join("r11_p2_kek.json"),
+        ));
+        let ws_a = WorkspaceId("ws-r11-p2-a".to_string());
+        let ws_b = WorkspaceId("ws-r11-p2-b".to_string());
+        let ws_c = WorkspaceId("ws-r11-p2-c".to_string());
+        let reset_acct_old = "aaaa1111-2222-4333-8444-555555550001";
+
+        let (gh_a, gh_b, gh_c, blob_a_hex, blob_b_hex, blob_c_hex) = {
+            let (_hub1, engine1) = build_r7_sqlite_e2ee_engine(
+                dir.path(),
+                "hub-r11-p2-1",
+                "acct-a",
+                Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+                Arc::clone(&kek),
+            );
+            let mut ghs = Vec::new();
+            let mut blobs = Vec::new();
+            for (ws, req_id, slug) in [
+                (&ws_a, "req_r11_p2_ws_a_0001", "r11-p2-a"),
+                (&ws_b, "req_r11_p2_ws_b_0002", "r11-p2-b"),
+                (&ws_c, "req_r11_p2_ws_c_0003", "r11-p2-c"),
+            ] {
+                let ClientReply::Json { data: prep, .. } = engine1
+                    .execute_e2ee_command(
+                        &acct_ws,
+                        "desktop_prepare_creation",
+                        json!({
+                            "accountId": "acct-a",
+                            "requestId": req_id,
+                            "name": slug,
+                            "slug": slug,
+                        }),
+                    )
+                    .await
+                    .expect("prepare")
+                else {
+                    panic!("expected json");
+                };
+                let gh = prep["genesisHashHex"].as_str().unwrap().to_string();
+                engine1
+                    .execute_e2ee_command(
+                        ws,
+                        "desktop_record_created",
+                        json!({
+                            "workspaceId": ws.0,
+                            "genesisHash": gh,
+                            "requestId": req_id,
+                        }),
+                    )
+                    .await
+                    .expect("record");
+                let gid: [u8; 32] = hex::decode(&gh).unwrap().try_into().unwrap();
+                let blob_hex = hex::encode(
+                    sqlite
+                        .load(&CustodyScope {
+                            server_id: server_id.clone(),
+                            group_id: gid,
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .custody_blob,
+                );
+                ghs.push(gh);
+                blobs.push(blob_hex);
+            }
+
+            // Confirm account-wide reset, fail on first archive write -> intent written, all
+            // three workspaces stay intact.
+            let old_archive_dir = dir
+                .path()
+                .join("e2ee_reset_archives")
+                .join(&acct_hash)
+                .join(reset_acct_old);
+            std::fs::create_dir_all(&old_archive_dir).unwrap();
+            std::fs::set_permissions(&old_archive_dir, std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+            let err_old = engine1
+                .execute_e2ee_command(
+                    &acct_ws,
+                    "desktop_reset_identity",
+                    json!({
+                        "resetId": reset_acct_old,
+                        "confirm": true,
+                        "expectedAccountId": "acct-a",
+                    }),
+                )
+                .await;
+            std::fs::set_permissions(&old_archive_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            assert!(err_old.is_err(), "account reset archive write must fail");
+            (
+                ghs[0].clone(),
+                ghs[1].clone(),
+                ghs[2].clone(),
+                blobs[0].clone(),
+                blobs[1].clone(),
+                blobs[2].clone(),
+            )
+        };
+
+        let old_intent_path = dir
+            .path()
+            .join("e2ee_reset_intents")
+            .join(&acct_hash)
+            .join(format!("{reset_acct_old}.json"));
+        let old_receipt_path = dir
+            .path()
+            .join("e2ee_reset_receipts")
+            .join(&acct_hash)
+            .join(format!("{reset_acct_old}.json"));
+        assert!(old_intent_path.exists());
+        assert!(!old_receipt_path.exists());
+
+        // Restart cleanly: A, B, C all open fine.
+        let (_hub2, engine2) = build_r7_sqlite_e2ee_engine(
+            dir.path(),
+            "hub-r11-p2-2",
+            "acct-a",
+            Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+            Arc::clone(&kek),
+        );
+        for ws in [&ws_a, &ws_b, &ws_c] {
+            engine2
+                .execute_e2ee_command(ws, "desktop_open", json!({ "expectedAccountId": "acct-a" }))
+                .await
+                .expect("all three workspaces open fine before B reset");
+        }
+
+        // User confirms a single-workspace reset of B ONLY (new resetId).
+        let reset_b_only = "bbbb1111-2222-4333-8444-555555550001";
+        let ClientReply::Json { data: res_b, .. } = engine2
+            .execute_e2ee_command(
+                &ws_b,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws_b.0,
+                    "resetId": reset_b_only,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("single-workspace reset of B must succeed")
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(res_b["skipped"], json!([]));
+        // B is deleted.
+        assert!(
+            engine2
+                .execute_e2ee_command(
+                    &ws_b,
+                    "desktop_open",
+                    json!({ "expectedAccountId": "acct-a" }),
+                )
+                .await
+                .is_err(),
+            "B must be deleted"
+        );
+        // P1-2: A and C MUST remain completely intact and openable!
+        let ClientReply::Json { data: open_a, .. } = engine2
+            .execute_e2ee_command(
+                &ws_a,
+                "desktop_open",
+                json!({ "expectedAccountId": "acct-a" }),
+            )
+            .await
+            .expect("P1-2: A MUST remain openable after single-workspace reset of B")
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(open_a["genesisHash"], json!(gh_a));
+        let ClientReply::Json { data: open_c, .. } = engine2
+            .execute_e2ee_command(
+                &ws_c,
+                "desktop_open",
+                json!({ "expectedAccountId": "acct-a" }),
+            )
+            .await
+            .expect("P1-2: C MUST remain openable after single-workspace reset of B")
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(open_c["genesisHash"], json!(gh_c));
+        // Old account-wide intent MUST still be unfinished (no receipt yet)!
+        assert!(
+            old_intent_path.exists(),
+            "old account-wide intent must stay pending"
+        );
+        assert!(
+            !old_receipt_path.exists(),
+            "P1-2: partially drained old account-wide intent must NOT write a receipt yet"
+        );
+
+        // Idempotency check (Requirement 4): re-running single-workspace reset of B (which was
+        // already finished inside reset_acct_old) MUST be an idempotent no-op with empty skipped,
+        // leaving A & C intact and old intent still pending!
+        let reset_b_idemp = "bbbb1111-2222-4333-8444-555555550002";
+        let ClientReply::Json {
+            data: res_b_idemp, ..
+        } = engine2
+            .execute_e2ee_command(
+                &ws_b,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws_b.0,
+                    "resetId": reset_b_idemp,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("re-running already-finished B group must be an idempotent no-op")
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(res_b_idemp["skipped"], json!([]));
+        assert!(
+            engine2
+                .execute_e2ee_command(
+                    &ws_a,
+                    "desktop_open",
+                    json!({ "expectedAccountId": "acct-a" }),
+                )
+                .await
+                .is_ok(),
+            "A still openable after idempotent B re-run"
+        );
+        assert!(!old_receipt_path.exists());
+
+        // Now run an account-wide reset with a new ID -> finishes the remainder (A & C), treats
+        // already-finished B as an idempotent no-op, and writes old intent's receipt!
+        let reset_acct_new = "cccc1111-2222-4333-8444-555555550001";
+        let ClientReply::Json {
+            data: res_acct_new, ..
+        } = engine2
+            .execute_e2ee_command(
+                &acct_ws,
+                "desktop_reset_identity",
+                json!({
+                    "resetId": reset_acct_new,
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("account-wide reset with new ID must finish remainder of old intent")
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(res_acct_new["skipped"], json!([]));
+        assert!(
+            old_receipt_path.exists(),
+            "old account-wide intent receipt MUST now exist"
+        );
+        assert!(
+            !old_intent_path.exists(),
+            "old account-wide intent file should be cleaned up"
+        );
+        for (ws, gh) in [(&ws_a, &gh_a), (&ws_b, &gh_b), (&ws_c, &gh_c)] {
+            let gid: [u8; 32] = hex::decode(gh).unwrap().try_into().unwrap();
+            assert!(
+                sqlite
+                    .load(&CustodyScope {
+                        server_id: server_id.clone(),
+                        group_id: gid,
+                    })
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{} custody must be deleted",
+                ws.0
+            );
+            assert!(
+                engine2
+                    .execute_e2ee_command(
+                        ws,
+                        "desktop_open",
+                        json!({ "expectedAccountId": "acct-a" }),
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        // Verify old archive dir holds byte-exact blobs for all three workspaces A, B, and C.
+        let old_archive_dir = dir
+            .path()
+            .join("e2ee_reset_archives")
+            .join(&acct_hash)
+            .join(reset_acct_old);
+        let mut archived = std::collections::HashMap::new();
+        for entry in std::fs::read_dir(&old_archive_dir).expect("read old archive dir") {
+            let p = entry.unwrap().path();
+            let name = p.file_name().unwrap().to_str().unwrap().to_string();
+            if name.starts_with("workspace-") && name.ends_with(".json") {
+                let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+                archived.insert(
+                    v["workspaceId"].as_str().unwrap().to_string(),
+                    v["custodyBlobHex"].as_str().unwrap().to_string(),
+                );
+            }
+        }
+        assert_eq!(
+            archived.get(&ws_a.0).map(String::as_str),
+            Some(blob_a_hex.as_str())
+        );
+        assert_eq!(
+            archived.get(&ws_b.0).map(String::as_str),
+            Some(blob_b_hex.as_str())
+        );
+        assert_eq!(
+            archived.get(&ws_c.0).map(String::as_str),
+            Some(blob_c_hex.as_str())
+        );
+    }
+
+    // =========================================================================
+    // Requirement 2 (remaining groups already done): completing every group of
+    // an old account-wide intent via individual single-workspace resets writes
+    // the old intent's receipt once the last remaining group finishes.
+    // =========================================================================
+    {
+        let dir = tempfile::tempdir().expect("tempdir req2");
+        let sqlite =
+            Arc::new(SqliteE2eeStore::open(dir.path().join("e2ee.sqlite3")).expect("open sqlite"));
+        let kek = Arc::new(PauseHookDiskKekPort::new(
+            dir.path().join("r11_r2_kek.json"),
+        ));
+        let (_hub, engine) = build_r7_sqlite_e2ee_engine(
+            dir.path(),
+            "hub-r11-r2",
+            "acct-a",
+            Arc::clone(&sqlite) as Arc<dyn E2eeStore>,
+            Arc::clone(&kek),
+        );
+        let ws_x = WorkspaceId("ws-r11-req2-x".to_string());
+        let ws_y = WorkspaceId("ws-r11-req2-y".to_string());
+        for (ws, req_id, slug) in [
+            (&ws_x, "req_r11_req2_x_00001", "r11-req2-x"),
+            (&ws_y, "req_r11_req2_y_00002", "r11-req2-y"),
+        ] {
+            let ClientReply::Json { data: prep, .. } = engine
+                .execute_e2ee_command(
+                    &acct_ws,
+                    "desktop_prepare_creation",
+                    json!({
+                        "accountId": "acct-a",
+                        "requestId": req_id,
+                        "name": slug,
+                        "slug": slug,
+                    }),
+                )
+                .await
+                .expect("prepare")
+            else {
+                panic!("expected json");
+            };
+            let gh = prep["genesisHashHex"].as_str().unwrap().to_string();
+            engine
+                .execute_e2ee_command(
+                    ws,
+                    "desktop_record_created",
+                    json!({ "workspaceId": ws.0, "genesisHash": gh, "requestId": req_id }),
+                )
+                .await
+                .expect("record");
+        }
+
+        let reset_xy_old = "aaaa1111-3333-4333-8444-555555550001";
+        let xy_archive = dir
+            .path()
+            .join("e2ee_reset_archives")
+            .join(&acct_hash)
+            .join(reset_xy_old);
+        std::fs::create_dir_all(&xy_archive).unwrap();
+        std::fs::set_permissions(&xy_archive, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            engine
+                .execute_e2ee_command(
+                    &acct_ws,
+                    "desktop_reset_identity",
+                    json!({
+                        "resetId": reset_xy_old,
+                        "confirm": true,
+                        "expectedAccountId": "acct-a",
+                    }),
+                )
+                .await
+                .is_err()
+        );
+        std::fs::set_permissions(&xy_archive, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let xy_receipt = dir
+            .path()
+            .join("e2ee_reset_receipts")
+            .join(&acct_hash)
+            .join(format!("{reset_xy_old}.json"));
+        // Drain X only -> Y openable, receipt not written yet.
+        engine
+            .execute_e2ee_command(
+                &ws_x,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws_x.0,
+                    "resetId": "bbbb1111-3333-4333-8444-555555550001",
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("single reset X");
+        assert!(!xy_receipt.exists());
+        assert!(
+            engine
+                .execute_e2ee_command(
+                    &ws_y,
+                    "desktop_open",
+                    json!({ "expectedAccountId": "acct-a" }),
+                )
+                .await
+                .is_ok()
+        );
+        // Drain Y -> now every group of reset_xy_old is done -> receipt IS written!
+        engine
+            .execute_e2ee_command(
+                &ws_y,
+                "desktop_reset_identity",
+                json!({
+                    "workspaceId": ws_y.0,
+                    "resetId": "bbbb1111-3333-4333-8444-555555550002",
+                    "confirm": true,
+                    "expectedAccountId": "acct-a",
+                }),
+            )
+            .await
+            .expect("single reset Y");
+        assert!(
+            xy_receipt.exists(),
+            "old intent receipt must be written once all remaining groups are done"
+        );
+    }
 }
