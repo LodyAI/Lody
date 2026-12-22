@@ -42,9 +42,8 @@ use super::roost_ops::{
 use super::roost_write::{
     ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostInitialTurnWriteOutcome, RoostSendTurnContext,
     RoostUploadOutcome, confirm_room_upload_bounded, dispatch_roost_initial_turn_rpc,
-    hydrate_roost_turns_if_cold, normalize_roost_input_config, promote_roost_queued_item_to_stream,
-    replay_existing_roost_direct_turn, send_roost_direct_turn, should_queue_roost_send_turn,
-    write_and_sync_roost_initial_turn,
+    hydrate_roost_turns_if_cold, normalize_roost_input_config, replay_existing_roost_direct_turn,
+    send_roost_direct_turn, should_queue_roost_send_turn, write_and_sync_roost_initial_turn,
 };
 use super::send_replay::{
     is_turn_already_sealed_locally, send_turn_preflight_failure_result,
@@ -1032,7 +1031,6 @@ pub(super) async fn handle_manage_message_queue(
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
     let doc = session_doc(&ns, &sid);
-    let mode = read_mode(runtime);
     let now_ms = now_epoch_ms(runtime);
     let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid).await?;
     let is_roost = is_roost_session(&meta_fields);
@@ -1055,17 +1053,22 @@ pub(super) async fn handle_manage_message_queue(
                 },
             );
         }
-        if let ManageMessageQueueParams::Send { item_id, .. } = &parsed {
-            let result = promote_roost_queued_item_to_stream(
+        if let ManageMessageQueueParams::Send {
+            item_id,
+            machine_id,
+            ..
+        } = &parsed
+        {
+            let result = super::roost_mq::promote_roost_queued_item_to_stream(
                 runtime,
                 &ws,
                 &ns,
                 &sid,
                 &doc,
-                mode,
                 &meta_fields,
                 &catalog_coord,
                 &session_coord,
+                machine_id,
                 item_id,
                 now_ms,
             )

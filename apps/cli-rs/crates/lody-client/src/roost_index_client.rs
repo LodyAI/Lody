@@ -1999,7 +1999,6 @@ pub(crate) async fn load_burned_primaries(
 }
 
 /// Records a burned `CreateOnce` primary in `lody_mc_supp_v1` (`REQ-WRITE-07`).
-#[cfg(test)]
 pub(crate) async fn mark_burned_primary(
     roost: &RoostHandle,
     record: &BurnedPrimaryRecord,
@@ -2025,7 +2024,6 @@ pub(crate) async fn mark_burned_primary(
 }
 
 /// Reads a burned primary record without removing it.
-#[cfg(test)]
 pub(crate) async fn peek_burned_primary(
     roost: &RoostHandle,
     logical_turn_id: &str,
@@ -2107,7 +2105,6 @@ pub(crate) async fn load_pending_roost_dispatches(
 }
 
 /// Persists or updates one pending Roost `:meta` dispatch record in `lody_mc_supp_v1`.
-#[cfg(test)]
 pub(crate) async fn upsert_pending_roost_dispatch(
     roost: &RoostHandle,
     record: &PendingRoostDispatchRecord,
