@@ -111,7 +111,7 @@ loginctl enable-linger "$USER"
 | **Revoke machine access** | マシンを**すべての**ワークスペースから即座にサインアウトします。再接続には新しいペアリングが必要です。 |
 | **Remove from workspace** | 該当マシン上のファイルを消去せずに、オフラインマシンの項目を現在のワークスペース一覧から削除します。 |
 
-<Callout type="info" title="Restore ID を使うタイミング">
+<Callout type="info" title="Restore old machine identity を使うタイミング">
   **Restore old machine identity**（または `lody machine restore-id <machineId>`）は、再インストールやローカルの `~/.lody` 状態の消失後に、古い ID で稼働しているマシンが他に存在しない場合にのみ使用してください。会話履歴との紐付けは復元されますが、削除済みのローカルファイルやプロバイダー設定は復元されません。
 </Callout>
 
