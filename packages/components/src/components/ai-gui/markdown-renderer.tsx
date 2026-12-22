@@ -699,7 +699,7 @@ function MarkdownExternalLinkMenuItems({
           <span {...stylex.props(markdownStyles.menuHostText)}>{menu.displayHost}</span>
         </ContextMenu.GroupLabel>
         <ContextMenu.Item
-          icon={<Copy {...stylex.props(markdownStyles.menuGlyph)} />}
+          icon={Copy}
           onClick={() => {
             void handleCopyUrl();
           }}
@@ -707,7 +707,7 @@ function MarkdownExternalLinkMenuItems({
           {t('sessions.browser.copyLink', 'Copy link')}
         </ContextMenu.Item>
         <ContextMenu.Item
-          icon={<ExternalLink {...stylex.props(markdownStyles.menuGlyph)} />}
+          icon={ExternalLink}
           onClick={() => {
             void openExternalUrl(menu.url);
           }}
@@ -715,10 +715,7 @@ function MarkdownExternalLinkMenuItems({
           {t('sessions.browser.openInSystemBrowser', 'Open in system browser')}
         </ContextMenu.Item>
         {menu.openInBuiltInBrowser ? (
-          <ContextMenu.Item
-            icon={<Globe {...stylex.props(markdownStyles.menuGlyph)} />}
-            onClick={menu.openInBuiltInBrowser}
-          >
+          <ContextMenu.Item icon={Globe} onClick={menu.openInBuiltInBrowser}>
             {t('sessions.browser.openInBuiltInBrowser', 'Open in Lody Browser')}
           </ContextMenu.Item>
         ) : null}
@@ -727,7 +724,7 @@ function MarkdownExternalLinkMenuItems({
         <>
           <ContextMenu.Separator />
           <ContextMenu.Item
-            icon={<Copy {...stylex.props(markdownStyles.menuGlyph)} />}
+            icon={Copy}
             onClick={() => {
               void writeTextToClipboard(selectedText);
             }}
