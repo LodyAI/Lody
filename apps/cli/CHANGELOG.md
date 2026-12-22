@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.124.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.123.0...lody-cli-v0.124.0) (2026-12-22)
+
+
+### Features
+
+* **cli:** redesign E2EE remote machine pairing terminal output ([#4819](https://github.com/LodyAI/Lody/issues/4819)) ([407b688](https://github.com/LodyAI/Lody/commit/407b688dcbc45875f6e93af88fbac51e9923f944))
+* install the experimental Rust daemon with install.sh --runtime rust (nightly) ([#4849](https://github.com/LodyAI/Lody/issues/4849)) ([65dacd0](https://github.com/LodyAI/Lody/commit/65dacd0b82279ec4d388858c1afe76716a737bca))
+* let Streams grants, not build flags, enable route selection ([#4863](https://github.com/LodyAI/Lody/issues/4863)) ([26c4dcb](https://github.com/LodyAI/Lody/commit/26c4dcbb9145c1d58ab991efd83994727b6ac41d))
+* **lody-agent:** bump Sorbet to 0.1.0-alpha.49 and configure tool policy ([#4832](https://github.com/LodyAI/Lody/issues/4832)) ([56896d3](https://github.com/LodyAI/Lody/commit/56896d3b2f7ae349a486b25eb0929c6c00f11a62))
+
+
+### Bug Fixes
+
+* **acp:** never let an empty catalog replace a usable capability entry ([#4845](https://github.com/LodyAI/Lody/issues/4845)) ([3594f1a](https://github.com/LodyAI/Lody/commit/3594f1ac651311cd2f32bb6672c9292d0303fea7))
+* **automations:** ignore local workspace state in auto delivery ([#4825](https://github.com/LodyAI/Lody/issues/4825)) ([d939d1d](https://github.com/LodyAI/Lody/commit/d939d1dcaa95cb547894db7f7c73ae980449208b))
+* **cli:** assign top-of-Focus orderKey for standalone sessions ([#4824](https://github.com/LodyAI/Lody/issues/4824)) ([9c2f6e0](https://github.com/LodyAI/Lody/commit/9c2f6e0dcf7eb02df2e1239a78fac9989666e2ea))
+* **cli:** detect missing Linux shared libraries in install.sh with copy-pasteable commands ([#4817](https://github.com/LodyAI/Lody/issues/4817)) ([7d2eeca](https://github.com/LodyAI/Lody/commit/7d2eecaf7b6ff02e7b9d2ef87ab7e2885a54204c))
+* **cli:** keep MCP HTTP server and daemon runner in sync across crashes and restarts ([#4815](https://github.com/LodyAI/Lody/issues/4815)) ([cb29f24](https://github.com/LodyAI/Lody/commit/cb29f24073caade426c5fd60158ea80a5e72e9df))
+* **cli:** never let repository preparation block a session resume ([#4861](https://github.com/LodyAI/Lody/issues/4861)) ([3dba732](https://github.com/LodyAI/Lody/commit/3dba73203f00934e2f753c680fea5bd8d53ce839))
+* **codex:** align custom API endpoint verification and broker with Codex Responses wire format ([#4818](https://github.com/LodyAI/Lody/issues/4818)) ([2444b99](https://github.com/LodyAI/Lody/commit/2444b994ed5437d2c87a4a82e651cc6e46cb467f))
+* **instabox:** align InstaBox REST API, prevent provision timeout, and rebuild settings UI ([#4843](https://github.com/LodyAI/Lody/issues/4843)) ([d945622](https://github.com/LodyAI/Lody/commit/d94562293cf5061d33a7c2b716f0e411647add50))
+* keep child tab unread off the workspace main tab ([#4844](https://github.com/LodyAI/Lody/issues/4844)) ([42623ce](https://github.com/LodyAI/Lody/commit/42623ce609bdf0165621ffa07d7a86bf56e31837))
+* **lody-agent:** project Sorbet RPC reads and preserve harnessFeedback on host-settings updates ([#4840](https://github.com/LodyAI/Lody/issues/4840)) ([574c904](https://github.com/LodyAI/Lody/commit/574c904fe63b15c71c827e455dbc5a74905af3f9))
+* **plugins:** enable local-IPC plugin host in plaintext cloud workspaces ([#4807](https://github.com/LodyAI/Lody/issues/4807)) ([7fd4bcd](https://github.com/LodyAI/Lody/commit/7fd4bcdd834c7de08cdb0f800e6a092e397a3aa6))
+* reuse Workspace Meta peers after verified replica handoff ([#4814](https://github.com/LodyAI/Lody/issues/4814)) ([a1ef26c](https://github.com/LodyAI/Lody/commit/a1ef26c8253e2b3b9fba8440c87496b21ce1bb3d))
+* **sessions:** chunk and accelerate bulk conversation archiving ([#4809](https://github.com/LodyAI/Lody/issues/4809)) ([37f0c9f](https://github.com/LodyAI/Lody/commit/37f0c9f5229bdbe1058dcbd52ecda93e336b045c))
+* stop prompting agents to settle completed sub-conversations ([#4835](https://github.com/LodyAI/Lody/issues/4835)) ([3c4e826](https://github.com/LodyAI/Lody/commit/3c4e8262580c3e8b32959596545d3e74b04de474))
+
+
+### Refactors
+
+* **codex:** consolidate endpoint verification into codex-credential-broker with stronger invariants ([#4823](https://github.com/LodyAI/Lody/issues/4823)) ([848eb0a](https://github.com/LodyAI/Lody/commit/848eb0a3ce37072f5652e5fb3af1476f48474009))
+
 ## [0.123.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.122.0...lody-cli-v0.123.0) (2026-12-20)
 
 

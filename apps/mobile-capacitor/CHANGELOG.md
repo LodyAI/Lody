@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.124.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.123.0...lody-mobile-v0.124.0) (2026-12-22)
+
+
+### Features
+
+* **i18n:** localize ui primitive defaults and desktop main-process text ([#4859](https://github.com/LodyAI/Lody/issues/4859)) ([1109873](https://github.com/LodyAI/Lody/commit/1109873df8b65932b559275f859137d2aaa04409))
+* let Streams grants, not build flags, enable route selection ([#4863](https://github.com/LodyAI/Lody/issues/4863)) ([26c4dcb](https://github.com/LodyAI/Lody/commit/26c4dcbb9145c1d58ab991efd83994727b6ac41d))
+
 ## [0.123.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.122.0...lody-mobile-v0.123.0) (2026-12-20)
 
 
