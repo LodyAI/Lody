@@ -1,0 +1,96 @@
+---
+title: Slash Command Hub（/）
+description: 使用桌面端 Slash Command Hub（/）在句中快捷調整執行設定、透過中英文或拼音執行工作階段操作、插入常用 Prompt，並呼叫 Agent 暴露的 ACP 指令。
+---
+
+# Slash Command Hub（/）
+
+在輸入框中鍵入 `/` 或中文頓號 `、`，即可開啟 Lody 統一的 **Slash Command Hub**。在一個純鍵盤面板裡，你可以在句中隨時切換模型與 Agent 角色、執行 `⋯` 選單裡的全部工作階段操作、插入工作區儲存的 Prompt，以及呼叫 Agent 提供的 ACP 指令。
+
+<SlashCommandsPreview locale="zh-hant" />
+
+## 觸發方式
+
+- **輸入框內觸發**：在行首或空格後輸入 `/` 或中文 `、`。
+- **工作階段內快捷喚起**：焦點不在可編輯輸入框時，直接按 `/` 會立即聚焦輸入框並開啟 Hub。
+- **鍵盤導覽**：使用 `↑` / `↓` 移動高亮，`Enter` 確認或進入分組，`Escape` 關閉選單。
+
+## 四大能力支柱
+
+Hub 聚合了 21 個內建分組、目前執行環境宣告的動態 ACP `config:<id>` 設定項，以及根目錄直達開關（**Attach / 新增附件**、**Plan**、**Fast**、**Schedule / 排程任務**），在根 `/` 下即可全域搜尋。
+
+### 1. 執行設定控制
+
+無需動滑鼠即可就地修改下一輪執行的設定：
+
+| 分組 | 作用 |
+| --- | --- |
+| `/model` | 切換目前模型（如 `/model:opus`） |
+| `/role` | 套用 [Agent 角色](/zh-hant/docs/agent-roles) 預設，或將其作為 `@mention` 插入 |
+| `/agent` | 切換目前工作階段使用的 AI Provider / Agent 設定 |
+| `/reasoning` | 調整推理 / 思考強度 |
+| `/permission` | 切換工作階段權限模式 |
+| `/mcp` | 為目前工作階段啟用或停用 [MCP 伺服器](/zh-hant/docs/mcp) |
+| `/usage` | 檢視目前訂閱額度與用量狀態 |
+| `/machine` | 切換目標執行[機器](/zh-hant/docs/machines) |
+| `/project` | 選擇或切換關聯的專案 / 儲存庫 |
+| `/branch` | 選擇或切換工作階段分支 |
+| `config:<id>` | 目前執行環境透過 ACP 暴露的動態設定選項 |
+
+在根 `/` 檢視下，還可直接觸發 **Attach（附件）**、**Plan（規劃模式）**、**Fast（快速模式，視執行環境支援）** 與 **Schedule（[排程任務](/zh-hant/docs/scheduled-tasks)）** 開關。
+
+<Callout type="idea" title="高效鍵盤組合">
+- **句中冒號語法**：在空格後任意位置輸入 `/model:opus` 或 `/role:reviewer`，選取後 Lody 會生效該設定並自動清理內文中的指令片段。
+- **連續串聯修改（`⇧Enter`）**：按 `Shift+Enter` 套用目前項後自動回到根 `/` 面板，方便連續調整多項設定。
+- **插入角色提及而非切換（`⌥Enter`）**：在 `/role` 中高亮某個角色後按 `Alt/Option+Enter`，會插入 `@提及` 而不改變目前工作階段的角色設定。
+- **MCP 多選確認（`⌘Enter`）**：在 `/mcp` 清單中勾選多個伺服器後，按 `Cmd/Ctrl+Enter` 完成多選。
+- **復原上次設定變更（`⌘Z`）**：透過 Hub 修改設定後立即按 `Cmd/Ctrl+Z`，即可復原剛剛的執行設定變更。
+</Callout>
+
+### 2. 全部 `⋯` 工作階段操作
+
+工作階段右上角 `⋯` 選單中的全部操作都可以在根 `/` 下直接搜尋，或進入 `/session-actions`、`/status`、`/snooze`、`/fork`、`/automation`、`/share`、`/copy`、`/open` 子分組。
+
+搜尋同時支援 **英文、中文與拼音**：
+
+| 操作 | 範例搜尋詞 |
+| --- | --- |
+| 標記完成（Settle） | `settle`、`wancheng`、`完成` |
+| 稍後處理（Snooze） | `snooze`、`shaohou`、`稍後` |
+| 分叉工作階段（Fork） | `fork`、`fencha`、`分叉` |
+| 開關自動交付（Auto Delivery） | `auto-delivery`、`zidongjiaofu`、`自動交付` |
+| 共享、複製、開啟、封存、釘選 | `share`、`copy`、`open`、`archive`、`pin` |
+
+### 3. Prompt 快捷指令
+
+<SettingsSpotlightPreview locale="zh-hant" target="prompts" />
+
+在 **設定 → Prompt** 中管理工作區可複用的 [Prompt 快捷指令](/zh-hant/docs/prompt-shortcuts)（`/prompts`），在根 `/` 搜尋或輸入 `/slug` 即可展開本文並完整保留內嵌的 [`@提及`、`$技能` 與 `#Issue`](/zh-hant/docs/mention)，自動依專案、機器與 Agent 作用域過濾。
+
+### 4. Agent ACP 指令
+
+當輸入框為空時，`/commands`（及根 `/` 搜尋）會列出目前 AI Provider 透過 ACP 宣告的指令（例如 `/review`、`/compact`、`/undo`，具體取決於 CLI 類型和安裝版本）。
+
+指令清單依機器上的 AI Provider 快取。升級 CLI 或調整環境後，可透過以下任一方式重新整理：
+
+- **介面重新整理**：進入 **設定 → AI Providers**，在對應 Provider 列點擊重新整理按鈕。
+- **CLI 重新整理**：在所屬機器上執行 `lody agent-config refresh-capabilities <idOrName>`。
+
+詳見 [AI Providers](/zh-hant/docs/ai-providers) 與 [CLI：Agent、MCP、Today 與自動化](/zh-hant/docs/cli-automation)。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/prompt-shortcuts" title="Prompt 快捷指令">
+    建立含專案/機器/Agent 作用域與內嵌引用的可複用 `/指令` 提示詞範本。
+  </Card>
+  <Card href="/zh-hant/docs/mention" title="引用與提及（@ 與 $）">
+    在對話中精準引用檔案、工作階段、Agent 角色、Issue、PR 與技能。
+  </Card>
+  <Card href="/zh-hant/docs/keyboard-shortcuts" title="快捷鍵與指令面板">
+    掌握指令面板、工作階段切換與系統級全域快捷鍵。
+  </Card>
+  <Card href="/zh-hant/docs/agent-roles" title="Agent 角色">
+    把常用的機器、模型、權限與指令固化成可用 /role 或 @role 呼叫的角色。
+  </Card>
+</Cards>

@@ -1,43 +1,39 @@
 ---
-title: "はじめに"
-description: "Lody ドキュメントの全体案内です。Lody のインストール方法、最初のセッションの実行手順、Codex や Claude Code からの移行方法、各種ガイドや機能ページの案内をまとめています。"
+title: はじめに
+description: 3 分で Lody を始めましょう。インストール、最初のセッションの実行、Codex や Claude Code からの移行、各種ワークフローやリファレンスガイドをご案内します。
 ---
 
 # Lody
 
-Lody.ai を使うと、デスクトップ、モバイル、あらゆるブラウザーからコーディングエージェントを並列実行し、チームとコンテキストを共有できます。Claude Code、Codex、Grok、Kimi Code、Devin、Pi、DeepSeek Harness、Bub、Dimcode といった Lody 組み込みのプロバイダーをすべて利用できるほか、カスタム ACP エージェントや [ACP Registry](https://agentclientprotocol.com/get-started/registry) にある任意の CLI も実行できます。
+Lody は、ノート PC、リモートサーバー、ブラウザー、スマートフォンをまたいでコーディングエージェントを並列実行できるローカルファーストのワークスペースです。ライブ差分（diff）、ビジュアルプレビュー、リアルタイムのチーム引き継ぎを備えています。
 
-## ここから始める
+## スタート地点を選ぶ
 
 <Cards>
-  <Card href="/ja/docs/quickstart" title="インストールとサインイン">
-    デスクトップアプリ、モバイルアプリ、ブラウザー、またはリモートマシン上の CLI をセットアップします。
+  <Card href="/ja/docs/quickstart" title="インストールとクイックスタート">
+    macOS、Windows、Linux、またはヘッドレスのリモートサーバーで 3 分以内に環境を構築します。
   </Card>
   <Card href="/ja/docs/first-session" title="最初のセッションを実行する">
-    プロンプトの入力から結果のレビューまで、1 つの小さなタスクを実行します（GitHub 連携やエージェントの並列実行は不要です）。
+    プロンプトの送信から差分レビュー、PR 作成まで、ローカルでの 1 つのタスクを順を追って体験します。
   </Card>
-  <Card href="/ja/docs/concepts" title="メンタルモデルを学ぶ">
-    Lody の各画面を構成する基本的なオブジェクトと、わかりやすい用語集です。
+  <Card href="/ja/docs/from-codex-claude-code" title="Codex・Claude Code からの移行">
+    既存のサブスクリプションや CLI の使い方を維持しつつ、履歴のインポートと並列 Worktree を活用できます。
   </Card>
-  <Card href="/ja/docs/from-codex-claude-code" title="Codex や Claude Code からの移行">
-    引き継がれる要素、Lody で追加される機能、移行チェックリストを紹介します。
+  <Card href="/ja/docs/team" title="チームワークスペースを構築する">
+    メンバーの招待、マシンの選択的な共有、ライブエージェントセッションの引き継ぎを設定します。
   </Card>
 </Cards>
 
-## Lody の主な特長
+## Lody の全体像
 
-- **作業を並列で実行できます。** 各セッションには専用の Git worktree が割り当てられるため、エージェント同士が互いの変更を上書きしません。詳しくは[並列コーディングエージェント](/ja/docs/parallel-agents)を参照してください。
-- **使い慣れたエージェントをそのまま使えます。** Lody には Claude Code や Codex だけでなく多くのプロバイダーが組み込まれており、ACP Registry のすべてのランタイムやカスタム ACP コマンドも動作します。詳しくは [Agent Config](/ja/docs/quickstart) および [CLI ランタイムタイプ](/ja/docs/cli-runtimes)を参照してください。
-- **エージェントの作業中にレビューできます。** ラウンド単位の差分表示、行コメント、GitHub PR のレビュー同期に対応しています。詳しくは [Diff Viewer](/ja/docs/diff-viewer) および [Diff Comments](/ja/docs/diff-comments) を参照してください。
-- **1 つのエージェントに他のエージェントを統括させられます。** [エージェントのセッション制御](/ja/docs/session-orchestration)や[マルチエージェントコラボレーション](/ja/docs/agent-collaboration)を通じて、タスクの分割、委任、結果の収集を行えます。
-- **チームへの状況共有もスムーズです。** トランスクリプトの代わりにライブセッションを共有できる[セッションのハンドオフ](/ja/docs/session-handoff)や、[チーム機能](/ja/docs/team)で作業状況を可視化できます。
-- **デスクを離れても作業を続けられます。** [モバイルアクセス](/ja/docs/mobile)を使えば、iOS、Android、または任意のブラウザーから確認や指示出しが行えます。
-- **CLI を稼働させ続けられます。** [デーモンモード](/ja/docs/cli#daemon-モード)を使って長時間実行の作業をバックグラウンドで動かし、後から復帰できます。
+各ブロックをクリックすると、コアオブジェクト同士の関係を確認したり、該当ガイドへ直接移動したりできます。
 
-## 次のステップ
+<ConceptMapPreview locale="ja" />
 
-<Cards>
-  <Card href="/ja/docs/quickstart" title="Lody をインストールする" />
-  <Card href="/ja/docs/first-session" title="最初のセッションを実行する" />
-  <Card href="/ja/docs/concepts" title="コンセプトと用語集を読む" />
-</Cards>
+## Lody ですぐに使える機能
+
+- **干渉しない並列作業。** Git セッションごとに独立した [Worktree](/ja/docs/worktrees) が割り当てられるため、複数のエージェントが互いのファイルを上書きする心配がありません。
+- **信頼するあらゆるコーディングエージェントに対応。** 11 種類の組み込み [AI Providers](/ja/docs/ai-providers)（Claude Code、Codex、Antigravity、Kimi Code、Pi、DeepSeek Harness、Grok、Devin、MiniMax Code など）、38 以上の ACP Registry ランタイム、任意の Custom ACP コマンドを接続できます。
+- **組み込みレビューとライブプレビュー。** ラウンド単位の[差分と行コメント](/ja/docs/diff-viewer)を確認し、[Lody Preview](/ja/docs/preview) で Web アプリやモバイルシミュレーターに注釈を付け、[GitHub](/ja/docs/github) や [GitLab](/ja/docs/gitlab) とレビューを同期できます。
+- **高速な操作と自動化。** [`/` スラッシュコマンドハブ](/ja/docs/slash-commands)から設定を素早く操作し、[Today](/ja/docs/today) にアイデアを記録し、[Agent Roles](/ja/docs/agent-roles) で役割を委任、[オートメーション](/ja/docs/automations)や[スケジュールタスク](/ja/docs/scheduled-tasks)で CI 修復や定期チェックを自動化できます。
+- **常時稼働するマシン。** 自分のコンピューターやリモートサーバーで[デーモンモード](/ja/docs/cli#デーモンモード)によりエージェントをバックグラウンド稼働させ、[iOS や Android](/ja/docs/mobile) からそのまま作業を続けられます。

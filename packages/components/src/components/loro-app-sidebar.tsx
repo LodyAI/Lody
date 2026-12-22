@@ -74,7 +74,10 @@ import {
   type StatusViewLayoutInput,
   type StatusViewSession,
 } from '@lody/shared';
-import { resolveSessionRepoIdentity } from '@/lib/session-repo';
+import {
+  resolveSessionRepoIdentity,
+  type SessionRepoNavigationTarget,
+} from '@/lib/session-repo';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import {
@@ -542,7 +545,12 @@ import {
   type EffectiveSessionActivitySummary,
   type SessionListScope,
 } from './sessions/session-list-rows';
-import { getSelectedLocalProjectKey, parseChatLandingSearch } from './chat/chat-landing-derived';
+import {
+  getSelectedLocalProjectKey,
+  parseChatLandingSearch,
+  pickChatLandingSelectionParams,
+  type ChatLandingSearch,
+} from './chat/chat-landing-derived';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import {
   useLocalProjectRemovalResultNotifications,
@@ -2259,7 +2267,8 @@ export function LoroAppSidebar({
     const search = location.search as Record<string, unknown>;
     const context = search?.context;
     if (context === 'chat') return ONLY_CHATS_KEY;
-    if (context === 'github' && typeof search?.repo === 'string') return search.repo;
+    if ((context === 'github' || context === 'gitlab') && typeof search?.repo === 'string')
+      return search.repo;
     // Local project selection is handled by selectedLocalProjectKey, but we still need
     // to suppress the "home" nav highlight when a local project is selected via search params.
     if (context === 'local') return '__local_project__';
@@ -3027,15 +3036,23 @@ export function LoroAppSidebar({
   );
 
   const handleNavigateToNewSession = useCallback(
-    (repoFullName?: string) => {
+    (target?: SessionRepoNavigationTarget) => {
       if (!workspaceSlug) return;
       closeMobileDrawer();
+      const search: ChatLandingSearch = !target
+        ? { context: 'chat' }
+        : target.provider === 'gitlab'
+          ? {
+              context: 'gitlab',
+              repo: target.remoteRepo.repoPath,
+              baseUrl: target.remoteRepo.baseUrl,
+              ...(target.machineId ? { machine: target.machineId } : {}),
+            }
+          : { context: 'github', repo: target.repoFullName };
       void router.navigate({
         to: '/$workspaceName/chat',
         params: { workspaceName: workspaceSlug },
-        search: repoFullName
-          ? { context: 'github' as const, repo: repoFullName }
-          : { context: 'chat' as const },
+        search,
       });
     },
     [closeMobileDrawer, router, workspaceSlug]
@@ -3755,12 +3772,14 @@ export function LoroAppSidebar({
       onNewChat: (sectionId) => {
         if (!workspaceSlug) return;
         const { pathname, search } = router.state.location;
-        const { context, machine, project, repo, group } =
-          pathname === `/${workspaceSlug}/chat` ? parseChatLandingSearch(search) : {};
+        const selection =
+          pathname === `/${workspaceSlug}/chat`
+            ? pickChatLandingSelectionParams(parseChatLandingSearch(search))
+            : {};
         void router.navigate({
           to: '/$workspaceName/chat',
           params: { workspaceName: workspaceSlug },
-          search: { context, machine, project, repo, group, pinSection: sectionId },
+          search: { ...selection, pinSection: sectionId },
         });
       },
     };

@@ -1807,3 +1807,47 @@ async fn open_namespace_reuses_handle_and_preserves_degraded_remote_state() {
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn desktop_e2ee_lifecycle_actions_are_exempt_from_workspace_content_write_pregate() {
+    let desktop_actions = [
+        "desktop_prepare_creation",
+        "desktop_record_created",
+        "desktop_open",
+        "desktop_close",
+        "desktop_status",
+        "desktop_refresh",
+        "desktop_read_identity",
+        "desktop_upgrade_halt",
+        "desktop_ingest_ledger_records",
+        "desktop_ledger_view",
+        "desktop_reset_identity",
+    ];
+    for action in desktop_actions {
+        assert!(
+            is_e2ee_control_or_read_action(action),
+            "desktop E2EE lifecycle action '{action}' must not be blocked by workspace write pre-gate"
+        );
+        let cmd = ClientCommand::E2ee {
+            action: action.to_string(),
+            workspace_id: WorkspaceId("ws-unpinned-fresh".to_string()),
+            payload: serde_json::json!({}),
+        };
+        assert!(
+            !is_read_only_blocked_command(&cmd),
+            "desktop E2EE lifecycle action '{action}' must stay callable in read-only/unpinned state"
+        );
+    }
+    // Mutating workspace content / remote RPC actions MUST stay gated.
+    for gated in [
+        "write_device_note",
+        "rpc_secret_send",
+        "agent_config",
+        "unknown_e2ee_op",
+    ] {
+        assert!(
+            !is_e2ee_control_or_read_action(gated),
+            "mutating/unknown action '{gated}' must stay write-gated"
+        );
+    }
+}

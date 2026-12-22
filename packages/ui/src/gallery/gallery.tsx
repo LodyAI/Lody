@@ -1757,10 +1757,11 @@ function PopupReplica() {
         </div>
       </div>
       {/*
-        A popup starts and ends 4px below at opacity 0. StyleX cannot express
-        `[data-starting-style]`, so the primitives read Base UI's transition
-        status in JS and apply this class; the board applies the same class here
-        and reports what it resolves to as `popup.rise`.
+        A popup starts and ends 4px closer to its anchor at scale(0.97) and
+        opacity 0. StyleX cannot express `[data-starting-style]`, so the
+        primitives read Base UI's transition status in JS and apply this class;
+        the board applies the same class here and reports what it resolves to as
+        `popup.rise`.
       */}
       <div
         ref={rise.ref}
@@ -2013,12 +2014,13 @@ function CompactMenu({ bounded = false }: { bounded?: boolean }) {
           <Menu.CheckboxItem indicatorSide="end" indicator="checkbox" defaultChecked>
             Online
           </Menu.CheckboxItem>
-          <Menu.CheckboxItem indicatorSide="end" indicator="checkbox">My machines</Menu.CheckboxItem>
+          <Menu.CheckboxItem indicatorSide="end" indicator="checkbox">
+            My machines
+          </Menu.CheckboxItem>
         </Menu.Content>
       </Menu.Root>
       {bounded ? <span {...stylex.props(styles.readout)}>{readout}</span> : null}
     </div>
-
   );
 }
 
@@ -4457,15 +4459,15 @@ export function UiGallery({ palettes = 'both' }: UiGalleryProps) {
 
       <Section
         title="Motion"
-        rule="The distance a thing travels picks its step. Press translates 1px and drops the ink edge at duration.fast. A popup rises 4px at duration.regular. A drawer crosses the window at duration.slow, because 180ms over 600px reads as a snap rather than a slide. One easing throughout. Hover a chip to see its duration."
+        rule="The distance a thing travels picks its step. Press translates 1px and drops the ink edge at duration.fast, and floating popups emerge 4px from their trigger at duration.fast (closing in half that time). Dialogs rise 4px at duration.regular. A drawer crosses the window at duration.slow, because 180ms over 600px reads as a snap rather than a slide. One easing throughout. Hover a chip to see its duration."
       >
         <PaletteSplit palettes={palettes}>
           <Cluster>
             <div {...stylex.props(styles.motionChip, dyn.transition(duration.fast))}>
-              duration.fast · press, cross-fade
+              duration.fast · press, cross-fade, popups
             </div>
             <div {...stylex.props(styles.motionChip, dyn.transition(duration.regular))}>
-              duration.regular · rise
+              duration.regular · dialog rise
             </div>
             <div {...stylex.props(styles.motionChip, dyn.transition(duration.slow))}>
               duration.slow · a drawer crossing the window

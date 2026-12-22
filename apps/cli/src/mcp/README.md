@@ -301,6 +301,7 @@ behavior, code bases, file visibility and context transfer before dispatch.
 | `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory.                           |
 | `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                                                    |
 | `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its base defaults to the repo default; an explicit non-`main`/`master` `branch` must exist on `origin` (otherwise `BRANCH_NOT_FOUND`). |
+| `false`, `workContext.kind=gitlab`                          | Creates a separate GitLab repository worktree on a target machine with `gitHostControl >= 2` and the host configured (`baseUrl` defaults to `https://gitlab.com`).                                   |
 | `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                                                    |
 
 Omitting `workContext` starts a plain chat for non-Role independent creation.

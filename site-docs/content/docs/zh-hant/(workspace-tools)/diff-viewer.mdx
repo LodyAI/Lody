@@ -1,0 +1,87 @@
+---
+title: 程式碼差異與行級評論
+description: 透過單輪差異與整工作階段「變更」面板審查程式碼，支援 Unified 與 Split 檢視、Markdown 行級評論、傳送到聊天，以及與 GitHub PR / GitLab MR 同步。
+---
+
+# 程式碼差異與行級評論
+
+Lody 會即時追蹤 Coding Agent 對檔案的每一次改動：既可以在每輪回覆下方檢視當輪差異，也能在右側 **變更** 面板審查整個工作階段的全部改動，並直接在程式碼行上寫評論、發回聊天或同步到 GitHub 與 GitLab。
+
+## 單輪差異
+
+每當 Agent 在一輪對話中修改了程式碼，Lody 會對比該輪前後的檔案狀態，並在回覆氣泡下方列出所有變動檔案及增刪行數。
+
+<ConversationDiffPreview locale="zh-hant" />
+
+點擊任意檔案即可開啟 Diff 分頁並直達改動片段；點擊面板中的展開按鈕，可以隨時展開檢視未改動的上下文程式碼。
+
+## 整工作階段「變更」面板
+
+如果想檢視整個工作階段累計的所有檔案改動，按 `Cmd/Ctrl+Alt+B`（或點擊介面右上角側欄展開按鈕）開啟右側欄，切換到 **變更** 分頁。
+
+在 Diff 檢視器工具列中，可以自由切換 **Unified（合併檢視）** 與 **Split（分欄對比檢視）**，按需審查長改動或逐行對照。
+
+<DiffViewerPreview locale="zh-hant" />
+
+## 行級評論
+
+行級評論讓你把審查意見直接錨定到具體程式碼行——既適合團隊協作審查，也方便把某段改動直接發回對話讓 Agent 解釋或修復。
+
+<Steps>
+<Step>
+
+### 1. 開啟評論框
+
+將游標懸停在可評論的程式碼行號上，點擊行號旁的 `+`（行動端直接輕點對應程式碼行）。
+
+</Step>
+<Step>
+
+### 2. 編寫並發表
+
+輸入審查意見（支援 Markdown），點擊 **評論** 或按 `Cmd/Ctrl+Enter` 提交。
+
+</Step>
+<Step>
+
+### 3. 回覆、解決或傳送到聊天
+
+每條行級評論都以折疊式討論串呈現，支援：
+
+- 在同一討論串內繼續回覆，以及編輯或刪除自己發表的評論
+- 處理完成後點擊 **解決**，需要重新討論時點擊 **取消解決**
+- 點擊 **傳送到聊天**，將該討論串（含檔案路徑、行號上下文與意見）直接引用到輸入框，交給 Agent 修改或解答
+
+</Step>
+</Steps>
+
+### 「已過期」評論
+
+當後續輪次重寫或移動了被評論的程式碼行時，Lody 不會靜默刪除原討論，而是將對應討論串標記為 **已過期**。你仍然可以回看原始上下文、確認是否已改妥並標記解決。
+
+## 同步 GitHub PR 與 GitLab MR 審查
+
+- **GitHub Pull Request**：在關聯了 GitHub PR 的工作階段中開啟 **同步到 GitHub**，新建的行級評論會直接作為 GitHub PR Review 行評論發布；PR 上原有的審查討論也會同步顯示在 Lody Diff 中，可直接原地回覆。詳見 [GitHub 整合](/zh-hant/docs/github)。
+- **GitLab Merge Request**：關聯了 GitLab MR 的工作階段同樣具備完整的行級評論與 MR 討論同步能力。詳見 [GitLab 整合](/zh-hant/docs/gitlab)。
+- **離線獨立審查報告**：如需在不登入 Lody 的情況下產生可分享的本機 HTML 程式碼審查報告，參見 [Lody Review](/zh-hant/docs/lody-review)。
+
+## 遠端審查
+
+只要工作階段所屬機器在線，桌面端、Web 端與行動端都可按需載入最新檔案與差異。若差異仍在同步或宿主機離線，Lody 會明確顯示載入或不可用狀態，而不會展示過舊快照。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/file-list" title="檔案瀏覽與即時編輯">
+    瀏覽完整工作樹檔案、預覽 Markdown/SVG/PDF/Office 檔案並即時協作編輯。
+  </Card>
+  <Card href="/zh-hant/docs/lody-review" title="Lody Review">
+    把 .review.md 算繪成可獨立開啟的本機 HTML 審查報告。
+  </Card>
+  <Card href="/zh-hant/docs/github" title="GitHub 整合">
+    連接 GitHub 儲存庫，自動使用工作樹並同步 PR 與 CI 狀態。
+  </Card>
+  <Card href="/zh-hant/docs/gitlab" title="GitLab 整合">
+    接入 GitLab.com 或自託管 GitLab，完整同步 MR 行級審查。
+  </Card>
+</Cards>

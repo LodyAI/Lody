@@ -1,0 +1,96 @@
+---
+title: スラッシュコマンドハブ (/)
+description: デスクトップのスラッシュコマンドハブ（/）を使い、文の途中で実行設定を切り替えたり、英語・中国語・ピンインで会話アクションを検索したり、Saved Prompts の挿入やエージェント ACP コマンドの呼び出しを行えます。
+---
+
+# スラッシュコマンドハブ (/)
+
+コンポーザーで `/`（または全角の `、`）を入力すると、Lody の統合 **スラッシュコマンドハブ（Slash Command Hub）** が開きます。キーボード中心の単一メニューから、文章の途中でモデルや Agent Role を切り替えたり、`⋯` メニューのあらゆる会話アクションを実行したり、ワークスペースの Saved Prompts を挿入したり、エージェント提供の ACP コマンドを呼び出したりできます。
+
+<SlashCommandsPreview locale="ja" />
+
+## 開き方
+
+- **コンポーザー内：** 行頭または空白の直後で `/` もしくは `、` を入力します。
+- **セッション画面のどこからでも：** テキスト入力欄にフォーカスがない状態で `/` を押すと、コンポーザーにフォーカスしてハブが即座に開きます。
+- **移動と確定：** `↑` / `↓` で項目を選び、`Enter` で適用またはスコープ展開、`Escape` で閉じます。
+
+## 4 つの柱
+
+ハブには 21 個の組み込みスコープ、アクティブなランタイムが公開する動的な ACP `config:<id>` コントロール、ルート直下のワンステップ切替（**Attach**、**Plan**、**Fast**、**Schedule**）、そしてルート `/` からのライブ検索が集約されています。
+
+### 1. 実行設定（Run-config）コントロール
+
+マウスに手を伸ばさず、次のターンの実行方法を調整できます。
+
+| スコープ | 操作できる内容 |
+| --- | --- |
+| `/model` | アクティブなモデルを切り替え（例：`/model:opus`） |
+| `/role` | [Agent Role](/ja/docs/agent-roles) プリセットを適用、または `@mention` |
+| `/agent` | セッションの AI Provider / Agent Config を切り替え |
+| `/reasoning` | 推論・思考レベルを変更 |
+| `/permission` | セッションの権限モードを変更 |
+| `/mcp` | セッションで利用する [MCP サーバー](/ja/docs/mcp)を有効 / 無効化 |
+| `/usage` | 現在のサブスクリプションクォータと使用状況を確認 |
+| `/machine` | 対象[マシン](/ja/docs/machines)を切り替え |
+| `/project` | 紐づくプロジェクトやリポジトリを選択・変更 |
+| `/branch` | セッションのブランチを選択・切り替え |
+| `config:<id>` | アクティブなランタイムが広告する動的 ACP 設定オプション |
+
+ルート `/` では、**Attach**（ファイルや画像の添付）、**Plan**（Plan モードの切替）、**Fast**（対応時の Fast モード切替）、**Schedule**（[スケジュールタスク](/ja/docs/scheduled-tasks)の作成）にも 1 ステップでアクセスできます。
+
+<Callout type="idea" title="キーボードのパワー操作">
+- **文中のコロン記法：** 空白の後ろで `/model:opus` や `/role:reviewer` と入力すると、設定が即座に適用され、そのトークンはプロンプト本文からきれいに取り除かれます。
+- **連続して複数変更（`⇧Enter`）：** 選択時に `Shift+Enter` を押すと、その設定を適用した直後にルート `/` へ戻って次の調整を続けられます。
+- **切り替えの代わりにメンション（`⌥Enter`）：** `/role` で Agent Role をハイライトして `Alt/Option+Enter` を押すと、セッションのアクティブなロールを変えずに `@mention` として挿入します。
+- **MCP サーバーの複数選択（`⌘Enter`）：** `/mcp` 内でサーバーを複数トグルし、`Cmd/Ctrl+Enter` で確定します。
+- **直前の設定変更を元に戻す（`⌘Z`）：** ハブで設定を変更した直後に `Cmd/Ctrl+Z` を押すと、1 つ前の実行設定へ戻せます。
+</Callout>
+
+### 2. すべての `⋯` 会話アクション
+
+セッションの `⋯` メニューにある全アクションをルート `/` から直接検索できるほか、`/session-actions`、`/status`、`/snooze`、`/fork`、`/automation`、`/share`、`/copy`、`/open` の各スコープからも呼び出せます。
+
+検索は**英語・中国語・ピンイン**に対応しています。
+
+| アクション | 検索クエリ例 |
+| --- | --- |
+| 完了（Settled）にする | `settle`、`wancheng`、`完成` |
+| 後で（Later）へスヌーズ | `snooze`、`shaohou`、`稍后` |
+| セッションをフォーク | `fork`、`fencha`、`分叉` |
+| Auto Delivery を切り替え | `auto-delivery`、`zidongjiaofu`、`自动交付` |
+| 共有・コピー・開く・アーカイブ・ピン留め | `share`、`copy`、`open`、`archive`、`pin` |
+
+### 3. プロンプトショートカット（Prompt Shortcuts）
+
+<SettingsSpotlightPreview locale="ja" target="prompts" />
+
+[プロンプトショートカット](/ja/docs/prompt-shortcuts)（`/prompts`）は **Settings → Prompts** で管理するワークスペース共通のプロンプトテンプレートです。選択すると編集可能な本文と埋め込まれた [`@mention`・`$skill`・`#issue`](/ja/docs/mention) がコンポーザーへ展開され、プロジェクト・マシン・エージェントのスコープで自動フィルタされます。
+
+### 4. エージェントの ACP コマンド
+
+コンポーザーが空のとき、`/commands`（およびルート `/` 検索）にはアクティブな AI Provider が ACP 経由で広告するスラッシュコマンド（ランタイムやバージョンに応じて `/review`、`/compact`、`/undo` など）が含まれます。
+
+エージェントコマンドはマシンごとの AI Provider 単位でキャッシュされるため、CLI の更新や環境変更の後は一覧を再取得してください。
+
+- **Lody 内から：** **Settings → AI Providers** を開き、対象プロバイダーの更新ボタンをクリックします。
+- **CLI から：** 所有マシン上で `lody agent-config refresh-capabilities <idOrName>` を実行します。
+
+詳しくは [AI Providers](/ja/docs/ai-providers) および [CLI：エージェント・MCP・Today・オートメーション](/ja/docs/cli-automation)を参照してください。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/prompt-shortcuts" title="プロンプトショートカット">
+    プロジェクト/マシン/エージェントスコープと埋め込みメンション付きの `/コマンド` テンプレートを作成します。
+  </Card>
+  <Card href="/ja/docs/mention" title="メンション (@ & $)">
+    ファイル、セッション、Agent Roles、Issue、PR、スキルをインライン参照します。
+  </Card>
+  <Card href="/ja/docs/keyboard-shortcuts" title="キーボードショートカット">
+    コマンドパレット、セッション移動、グローバルショートカットの一覧を確認します。
+  </Card>
+  <Card href="/ja/docs/agent-roles" title="Agent Roles">
+    /role での適用や @role での委任に使える再利用プリセットを作成します。
+  </Card>
+</Cards>

@@ -1,9 +1,8 @@
 {
-  "title": "기능 목록",
+  "title": "레퍼런스",
   "pages": [
-    "(conversation)",
-    "(agents-and-runtimes)",
-    "(team-and-usage)",
-    "(settings-and-cli)"
+    "(agents-and-extensions)",
+    "(usage-and-ops)",
+    "(cli)"
   ]
 }

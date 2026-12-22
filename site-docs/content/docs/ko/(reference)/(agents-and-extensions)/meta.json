@@ -1,0 +1,12 @@
+{
+  "title": "에이전트 및 확장",
+  "pages": [
+    "ai-providers",
+    "claude-codex-capabilities",
+    "acp-feature-support",
+    "mcp",
+    "skills",
+    "lody-skills",
+    "magpie"
+  ]
+}

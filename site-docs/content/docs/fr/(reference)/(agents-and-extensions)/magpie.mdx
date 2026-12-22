@@ -1,0 +1,125 @@
+---
+title: Connecter Magpie
+description: Importez des points de terminaison locaux de passerelle de modèles Magpie dans les Fournisseurs d'IA Lody via des liens d'import bureau ou une commande CLI serveur unique.
+---
+
+# Connecter Magpie
+
+<Callout type="info" title="Qu'est-ce que Magpie ?">
+**Magpie** est un compagnon local de passerelle de modèles qui regroupe les clés et catalogues des fournisseurs amont derrière un unique point de terminaison loopback sur votre machine. Lody importe ces points de terminaison dans vos **Fournisseurs d'IA** afin que les clés API amont restent dans Magpie plutôt que d'être dupliquées entre les agents.
+
+L'import Magpie nécessite un **espace de travail Lody connecté au cloud** et n'est pas disponible en mode open-source strictement local.
+</Callout>
+
+## Choisir votre mode de configuration
+
+<Tabs items={['Application de bureau (Lien)', 'Serveur sans interface (CLI)']}>
+<Tab value="Application de bureau (Lien)">
+
+Sur un ordinateur exécutant simultanément Lody Desktop et Magpie :
+
+<Steps>
+<Step>
+
+Assurez-vous que Magpie tourne localement avec au moins un modèle activé et que Lody Desktop est connecté à votre espace de travail cloud.
+
+</Step>
+<Step>
+
+Ouvrez le lien d'import Magpie (`lody://provider/import?v=1&data=…`) généré par Magpie.
+
+</Step>
+<Step>
+
+Vérifiez les cibles dans la boîte de dialogue de confirmation de Lody puis confirmez. Lody enregistre les entrées de fournisseurs importées dans **Paramètres → Fournisseurs d'IA** pour cette machine de bureau.
+
+</Step>
+</Steps>
+
+</Tab>
+<Tab value="Serveur sans interface (CLI)">
+
+Exécutez la commande d'import directement **sur le serveur** où tournent à la fois Magpie et le daemon Lody (il n'existe pas d'option `--machine` ; `127.0.0.1` désigne toujours ce serveur) :
+
+```bash
+# 1. Vérifier la prise en charge CLI, démarrer le daemon si nécessaire et consulter le slug d'espace de travail
+lody agent-config import-magpie --help
+lody daemon start
+lody workspace list
+
+# 2. Importer les 7 fournisseurs pris en charge depuis le port loopback par défaut (3425)
+lody agent-config import-magpie --workspace my-team --json
+```
+
+Remplacez `my-team` par l'ID, le nom ou le slug de votre espace de travail.
+
+</Tab>
+</Tabs>
+
+## Valeurs `--targets` prises en charge (7 fournisseurs)
+
+Par défaut, l'import depuis `http://127.0.0.1:3425` crée des configurations pour sept fournisseurs :
+
+| Valeur `--targets` | Nom du fournisseur créé | Remarques |
+| --- | --- | --- |
+| `claude` | `Claude-magpie` | Runtime géré Claude Code |
+| `codex` | `Codex-magpie` | Runtime géré Codex |
+| `kimi` | `Kimi Code-magpie` | Runtime géré Kimi Code |
+| `dsh` | `DSH-magpie` | Runtime DeepSeek Harness |
+| `pi` | `Pi-magpie` | Runtime géré Pi |
+| `grok` | `Grok-magpie` | Runtime géré Grok |
+| `bub` | `Bub-magpie` | Nécessite la commande `bub acp` et le plugin ACP préinstallés |
+
+### Options CLI courantes
+
+```bash
+# Importer uniquement certains fournisseurs (séparés par des virgules)
+lody agent-config import-magpie --workspace my-team --targets pi,codex --json
+
+# Utiliser un port Magpie local personnalisé (URL racine de la passerelle sans /v1)
+lody agent-config import-magpie --workspace my-team --gateway http://127.0.0.1:4000 --json
+
+# Importer depuis un lien Magpie explicite au lieu d'une URL de passerelle
+lody agent-config import-magpie --workspace my-team --link 'lody://provider/import?v=1&data=…' --json
+```
+
+- Passez soit `--link`, soit `--gateway`, jamais les deux.
+- Avec `--link`, toutes les cibles proposées par le lien sont importées par défaut, et `--targets` ne peut que filtrer parmi elles.
+- Par sécurité, `--gateway` doit être une adresse HTTP loopback locale : `127.0.0.1`, `localhost` ou `[::1]`.
+
+## Comprendre les statuts d'import
+
+Suivez la progression dans **Paramètres → Fournisseurs d'IA** (ou dans le tableau `providers` renvoyé par `--json`) :
+
+| Statut | Signification |
+| --- | --- |
+| `queued` | La configuration est enregistrée ; le daemon local va installer ou vérifier le runtime |
+| `preparing-runtime` / `verifying` | Une configuration existante prépare son runtime ou vérifie ses capacités |
+| `ready` | Vérifiée et prête à être sélectionnée au démarrage d'une session |
+| `awaiting-auth` | La configuration nécessite une authentification supplémentaire du fournisseur |
+| `created` | La configuration est enregistrée ; les requêtes vers les modèles amont n'ont pas encore été testées |
+| `existing` | Une configuration correspondante pour cette passerelle et ce type d'agent existe déjà et a été préservée |
+
+<Callout type="idea" title="Vérifiez avec un vrai prompt">
+La fin d'un import confirme que la configuration locale est enregistrée, pas que les clés d'inférence amont dans Magpie sont valides. Démarrez une session avec le fournisseur importé et envoyez un message de test pour vérifier l'inférence de bout en bout.
+</Callout>
+
+## Mettre à jour les modèles et relancer les imports
+
+- Gérez les modèles activés dans Magpie ; Lody lit le catalogue mis à jour lors des lancements suivants (les sessions déjà en cours ne rechargent pas automatiquement).
+- Lody gère les fichiers de configuration natifs générés pour les fournisseurs Magpie importés ; toute édition manuelle de ces fichiers générés risque d'être écrasée au lancement suivant.
+- Relancer `import-magpie` préserve les configurations existantes et réessaie celles qui avaient échoué. Le daemon Lody local doit être actif pendant l'import.
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/ai-providers" title="Fournisseurs d'IA">
+    Passez en revue les 11 fournisseurs intégrés, les préréglages et la gestion des fournisseurs par machine.
+  </Card>
+  <Card href="/fr/docs/cli-automation" title="CLI : Agents, MCP, Today et Automatisations">
+    Consultez la référence complète des commandes `lody agent-config`.
+  </Card>
+  <Card href="/fr/docs/machines" title="Machines et connexions">
+    Connectez des serveurs Linux sans interface et gérez le cycle de vie des daemons.
+  </Card>
+</Cards>

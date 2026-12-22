@@ -1,0 +1,120 @@
+---
+title: "Servidores MCP"
+description: "Conecta las 15 integraciones oficiales de MCP en un clic o servidores personalizados stdio y Streamable HTTP, autoriza OAuth de forma local o remota y activa o desactiva herramientas MCP por turno."
+---
+
+# Servidores MCP
+
+Gestiona servidores Model Context Protocol (MCP) para tu espacio de trabajo en **Configuración → MCP**. Añadir un servidor una sola vez deja su definición disponible en todo tu espacio de trabajo manteniendo los tokens de autenticación y sesiones OAuth estrictamente locales en cada máquina.
+
+## Integraciones oficiales en un clic (15)
+
+<SettingsSpotlightPreview locale="es" target="mcp" />
+
+Abre **Configuración → MCP → Añadir servidor → Integraciones** (o ejecuta `lody mcp catalog` y `lody mcp add --official <id>`) para añadir cualquiera de los 15 servidores MCP curados por Lody con endpoints y descripciones ya completados:
+
+| Integración | ID CLI | Categoría | Transporte | Autenticación |
+| --- | --- | --- | --- | --- |
+| **Context7** | `context7` | Documentación | Streamable HTTP | Ninguna |
+| **DeepWiki** | `deepwiki` | Documentación | Streamable HTTP | Ninguna |
+| **Microsoft Learn** | `microsoft-learn` | Documentación | Streamable HTTP | Ninguna |
+| **Cloudflare Docs** | `cloudflare-docs` | Documentación | Streamable HTTP | Ninguna |
+| **Exa** | `exa` | Búsqueda | Streamable HTTP | Ninguna |
+| **Linear** | `linear` | Productividad | Streamable HTTP | OAuth local |
+| **Notion** | `notion` | Productividad | Streamable HTTP | OAuth local |
+| **Sentry** | `sentry` | Desarrollo | Streamable HTTP | OAuth local |
+| **Supabase** | `supabase` | Desarrollo | Streamable HTTP | OAuth local |
+| **GitHub** | `github` | Desarrollo | Streamable HTTP | Token (`GITHUB_PERSONAL_ACCESS_TOKEN`) |
+| **Stripe** | `stripe` | Desarrollo | Streamable HTTP | OAuth local |
+| **PostHog** | `posthog` | Desarrollo | Streamable HTTP | OAuth local |
+| **Playwright** | `playwright` | Navegador | `stdio` (`npx -y @playwright/mcp@latest`) | Ninguna |
+| **Chrome DevTools** | `chrome-devtools` | Navegador | `stdio` (`npx -y chrome-devtools-mcp@latest`) | Ninguna |
+| **Figma** | `figma-desktop` | Diseño | Streamable HTTP (`http://127.0.0.1:3845/mcp`, app de escritorio local) | Ninguna |
+
+Añadir una integración oficial crea una entrada MCP habitual del espacio de trabajo: puedes renombrarla, elegir si las sesiones nuevas la habilitan por defecto y comprobar qué máquinas la tienen lista desde la lista unificada de **Configuración → MCP**.
+
+## Servidores MCP personalizados (`stdio` y Streamable HTTP)
+
+Cambia a **Configuración → MCP → Añadir servidor → Personalizado** (o ejecuta `lody mcp add`) para conectar tu propio servidor MCP:
+
+- **`stdio`:** inicia un ejecutable local y su lista de argumentos en la máquina que ejecuta la sesión (`--command`, `--arg` repetible, `--env CLAVE=VALOR` y `--env-passthrough CLAVE`).
+- **Streamable HTTP (`http`):** conecta a una URL de endpoint MCP remota o local (`--url`, opcional `--bearer-token` o `--header Nombre:valor` repetible, u OAuth local).
+
+<Callout type="warn" title="Solo Streamable HTTP y stdio — SSE heredado no es compatible">
+Los servidores MCP personalizados en Lody solo admiten **`stdio`** y **Streamable HTTP (`http`)**. El transporte heredado HTTP+SSE está excluido intencionadamente.
+</Callout>
+
+## Definiciones del espacio de trabajo vs. frontera de secretos por máquina
+
+Lody separa la configuración compartida de las credenciales privadas para que los equipos compartan definiciones de servidores MCP con seguridad:
+
+- **Compartido en el espacio de trabajo:** nombre del servidor, descripción, transporte (`stdio` o `http`), URL del endpoint o comando/argumentos de inicio y encabezados no secretos o marcadores `${VAR}`.
+- **Privado en cada máquina:** los tokens OAuth y tokens personales de acceso se guardan exclusivamente en el almacén local de credenciales del sistema operativo de esa máquina (nunca se sincronizan al espacio de trabajo ni a otros dispositivos).
+- **Referencias compartidas seguras:** referencia variables de entorno del host con `${VAR}` (por ejemplo `${GITHUB_PERSONAL_ACCESS_TOKEN}` en un token bearer HTTP) o `envPassthrough` en comandos `stdio` para que cada compañero use las credenciales de su propia máquina.
+- **Estado por máquina:** cada fila en **Configuración → MCP** muestra un resumen sin credenciales del estado de la máquina seleccionada (número de herramientas detectadas o aviso de inicio de sesión / token requerido) e indica cuáles de tus máquinas están listas.
+
+## OAuth local e inicio de sesión en servidores remotos
+
+Los servidores autenticados con OAuth o token deben autorizarse en cada máquina que los ejecute:
+
+<Tabs items={['Aplicación de escritorio', 'Servidor remoto / Navegador distinto']}>
+<Tab value="Aplicación de escritorio">
+
+1. Abre **Configuración → MCP**, selecciona la máquina y haz clic en **Iniciar sesión** (o **Añadir token**) en la fila del servidor.
+2. Completa OAuth en tu navegador; Lody recibe automáticamente la devolución de llamada local y actualiza la fila con el conteo de herramientas detectadas.
+
+</Tab>
+<Tab value="Servidor remoto / Navegador distinto">
+
+Al autenticar un servidor sin entorno gráfico —o cuando el navegador con el que quieres iniciar sesión está en otro ordenador:
+
+- **En la app:** haz clic en **¿Navegador en otro ordenador?** en el diálogo de inicio de sesión, abre el enlace de autorización copiado en tu navegador y, cuando la redirección llegue a una página `http://127.0.0.1/...` que no puede cargar allí, copia esa URL de retorno completa desde la barra de direcciones del navegador y pégala de vuelta en Lody.
+- **Por SSH / CLI:** ejecuta `lody mcp auth login <servidor>`, abre la URL impresa en cualquier navegador y pega la URL final `http://127.0.0.1/...` de vuelta en la terminal. Para servidores basados en token (como GitHub), ejecuta `lody mcp auth token <servidor>` para guardar un token desde stdin sin exponerlo en los argumentos.
+
+</Tab>
+</Tabs>
+
+## Selección predeterminada y alternancia por turno
+
+### Precedencia predeterminada: `proyecto > máquina > espacio de trabajo`
+
+Lody determina qué servidores MCP arrancan habilitados en una sesión nueva usando tres capas predeterminadas, donde ganan las más específicas:
+
+1. **Predeterminado del proyecto** (máxima prioridad): sobrescrituras para un repositorio o proyecto local concreto.
+2. **Predeterminado de la máquina:** sobrescrituras con alcance a una máquina específica.
+3. **Predeterminado del espacio de trabajo:** el interruptor base `enabledByDefault` en cada servidor MCP del espacio de trabajo.
+
+### Activar o desactivar servidores MCP por turno
+
+Puedes activar o desactivar servidores MCP en una conversación activa sin modificar los valores predeterminados del espacio de trabajo:
+
+- **Escritorio:** escribe `/` en el compositor, elige **MCP**, marca o desmarca los servidores que quieras y pulsa **`⌘Enter`** (`Ctrl+Enter` en Windows/Linux) al terminar.
+- **Móvil:** toca **`+`** junto al compositor y elige **MCP**.
+
+## Gestionar MCP desde la CLI
+
+Usa `lody mcp` para explorar el catálogo oficial, añadir o actualizar servidores y gestionar credenciales en hosts sin interfaz gráfica; consulta la referencia completa de comandos en [CLI: Agentes, MCP, Today y Automatizaciones](/es/docs/cli-automation#lody-mcp).
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth status
+```
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/cli-automation" title="CLI: Agentes, MCP, Today y Automatizaciones">
+    Referencia completa de flags para `lody mcp`, `lody mcp auth` y comandos relacionados de automatización.
+  </Card>
+  <Card href="/es/docs/slash-commands" title="Centro de comandos /">
+    Activa servidores MCP, modelos y roles en línea con `/` durante cualquier sesión.
+  </Card>
+  <Card href="/es/docs/session-orchestration" title="Control de sesiones de agente">
+    Descubre cómo las herramientas MCP integradas de Lody permiten a los agentes coordinar otras sesiones.
+  </Card>
+  <Card href="/es/docs/ai-providers" title="Proveedores de IA">
+    Revisa entornos de proveedores y configuraciones por máquina.
+  </Card>
+</Cards>

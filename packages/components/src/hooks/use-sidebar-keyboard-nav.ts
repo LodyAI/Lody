@@ -33,7 +33,7 @@ export function useSidebarKeyboardNav(opts: {
   useEffect(() => {
     const stableCallbacks: SidebarNavCallbacks = {
       onNavigateToSession: (id) => callbacksRef.current.onNavigateToSession(id),
-      onNavigateToNewSession: (repo) => callbacksRef.current.onNavigateToNewSession(repo),
+      onNavigateToNewSession: (target) => callbacksRef.current.onNavigateToNewSession(target),
       onToggleRepoCollapsed: (repo) => callbacksRef.current.onToggleRepoCollapsed(repo),
       onToggleChatsCollapsed: () => callbacksRef.current.onToggleChatsCollapsed(),
       onToggleLocalProjectCollapsed: (m, p) =>

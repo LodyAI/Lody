@@ -1,4 +1,8 @@
 {
-  "title": "功能列表",
-  "pages": ["(conversation)", "(agents-and-runtimes)", "(team-and-usage)", "(settings-and-cli)"]
+  "title": "参考与配置",
+  "pages": [
+    "(agents-and-extensions)",
+    "(usage-and-ops)",
+    "(cli)"
+  ]
 }

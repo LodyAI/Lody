@@ -1,42 +1,169 @@
 ---
-title: "推薦工作流程"
-description: "推薦的 Lody 工作流程，涵蓋任務拆分、平行執行 Agent、審查 diff、建立 PR，以及封存已完成的工作階段。"
+title: 推薦工作流
+description: 打造高槓桿的 Lody 研發工作流：結合隔離 Worktree 平行處理、@Agent 角色組建 Agent Team、Prompt 快捷指令沉澱常用範本、Today 筆記、即時預覽、Automations 與原生行動端無縫協作。
 ---
 
-# 推薦工作流程
+# 推薦工作流
 
-Lody 目前將 [GitHub 整合](/zh-hant/docs/github)與 [Worktrees](/zh-hant/docs/worktrees) 視為核心功能，因此我們建議將它們作為預設的工作流程。
+Lody 圍繞**平行、可審閱且可沉澱複用的 Agent 協作**設計：與其把複雜需求硬塞進一條長對話，不如將工作拆成聚焦任務，在隔離 [Worktree](/zh-hant/docs/worktrees) 中平行推進，用 `@角色` 驅動一支分工明確的 Agent Team，並把高頻好用的指令沉澱成全團隊共用的 [Prompt 快捷指令](/zh-hant/docs/prompt-shortcuts)。
 
-開始之前，請先完成[快速開始設定](/zh-hant/docs/quickstart)。
+開始之前，建議先完成[快速開始](/zh-hant/docs/quickstart)並跑通[第一次工作階段](/zh-hant/docs/first-session)。
 
-## 將工作拆分為小型任務
+## 日常開發 5 步閉環
 
-由於 Agent 具有上下文限制，平行執行多個小型任務的效果，通常會優於在單一對話中推進一個龐大且複雜的任務。開始之前，請先將工作拆分為獨立的原子功能或修正項目。這樣你就能利用 worktree 層級的檔案隔離進行平行開發，進而減少等待時間。
+<Steps>
+<Step>
 
-## 平行開發
+### 1. 拆解需求，用 Today 或 Prompt 快捷指令快速起手
 
-拆分需求之後，請在首頁的對話輸入框中，為每個對話描述單一項功能或修正。在此工作流程中，一個對話對應一項功能或修正，通常也就對應一個 PR。你可以依照本機效能與自身切換上下文的承受能力，同時執行任意數量的平行對話。關於背後的產品模型——包含隔離的 worktree、混用不同 Agent 以及團隊可見性——請參閱[平行編碼 Agent](/zh-hant/docs/parallel-agents)。
+堅持**一個工作階段 = 一個聚焦改動**（單個 Bug 修復、一次重構或一個 PR/MR）。範圍清晰時，Agent 上下文更乾淨，你審閱 Diff 也更快。
 
-當 Lody 完成一輪執行後，會發送[通知](/zh-hant/docs/notification)。點擊通知即可前往對應的工作階段。如果你熟悉閱讀程式碼，可以直接在 Lody 中檢視變更的檔案；若不熟悉，則可複製左側邊欄中該工作階段下方的分支名稱，並在你習慣的開發環境中切換至該分支進行端對端測試。
+- **在 Today 中隨手捕捉：** 平時把想法、待辦與草稿記在 [Today 每日筆記](/zh-hant/docs/today)裡，準備執行時選取項目點擊**轉換為任務**——Lody 會將該節點及子節點預填進輸入框，傳送後替換為帶即時狀態的工作階段引用。
+- **用 Prompt 快捷指令一鍵起手：** 面對除錯、PR 梳理、發佈核查等高頻任務，直接在輸入框輸入 `/<slug>` 展開已儲存的 [Prompt 快捷指令](/zh-hant/docs/prompt-shortcuts)，內建的 `@角色`、`$技能` 與 `@檔案` 引用一步到位。
 
-當結果大致就緒後，點擊對話上方的 **Create PR**。Lody 會建立一個包含完整需求與實作摘要的 PR，並將其關聯至該對話。接著你可以點擊已關聯的 PR 按鈕，直接跳轉至 GitHub 上的 PR 頁面。
+</Step>
+<Step>
 
-## AI Review 循環
+### 2. 用 Worktree 平行推進，或 `@角色` 調度 Agent Team
 
-如果你將 Claude Code、Codex、Devin 或類似工具連接至儲存庫，它們便能對每個 PR 進行詳細的 Review。收到 Review 評論後，你可以向 Lody 下達類似這樣的指令：
-`擷取 PR 評論，評估每項意見是否合理；若合理則修正並標記為 resolved，否則回覆說明理由。`
-Lody 會擷取 PR 評論、逐一評估、套用修正並推送新的 commit。這會觸發下一輪 AI Review（自動觸發，或透過 `@` 手動觸發），持續循環直到沒有明顯問題為止。
+從首頁輸入框或桌面端快速工作階段（`Cmd/Ctrl+Shift+N`）同時發起多個獨立任務。每個 Git 工作階段都會擁有獨立的 [Worktree](/zh-hant/docs/worktrees) 和分支，平行改程式碼互不覆蓋。
 
-## 封存已完成的工作階段
+- **全面支援主流程式碼託管與本機儲存庫：** 同時支援 [GitHub](/zh-hant/docs/github)、[GitLab](/zh-hant/docs/gitlab) 與[本機專案](/zh-hant/docs/local-project)。
+- **自由混用不同 Agent：** 同一個工作區裡可以一邊用 Claude Code 做核心重構，一邊讓 Codex 補單元測試、Antigravity 調介面、Kimi Code 寫文件。
+- **用 `@角色` 組織 Agent Team 協作：** 當任務橫跨多個儲存庫或需要「實作 + 獨立審查 + 更新文件」協作時，只需在一個主對話中 `@fixer`、`@reviewer`、`@docs` 委派對應的 [Agent 角色](/zh-hant/docs/agent-roles)。子對話自動折疊在父對話下方、不刷未讀紅點，完成後自動向主對話投遞回執並喚醒推進（詳見[多 Agent 協作指南](/zh-hant/docs/agent-collaboration)）。
 
-當 PR 合併後，該工作階段便已完成其任務。除非出現相關的錯誤，否則我們不建議在同一個工作階段中繼續進行無關的工作。請使用側邊欄中的[封存操作](/zh-hant/docs/session#封存工作階段)，將已完成的工作階段從使用中列表移除。
+<SessionListPreview locale="zh-hant" />
 
-封存可以在保留對話與本機分支的同時，回收託管的 worktree 目錄。請先將需要的 ignored 檔案另存至 worktree 之外；詳見 [Worktree 保留與還原](/zh-hant/docs/worktrees#自動清理)。
+</Step>
+<Step>
 
-## 定期刪除已封存的工作階段
+### 3. 逐輪審閱 Diff、預覽與 GenUI，執行中隨時排隊糾偏
 
-當你不再需要某個對話時，請[刪除已封存的工作階段](/zh-hant/docs/session#刪除工作階段)以永久移除其歷史紀錄。此操作不會刪除保留的本機 Git 分支或其備份 commit，也無法用來回收全部的儲存庫空間。
+每輪執行完成後，Lody 會傳送[通知](/zh-hant/docs/notification)，並在回覆下方列出當輪改動檔案與增刪行數。
 
-## 非 GitHub 專案
+- **精準程式碼回饋：** 審閱逐輪修補並新增[行評論](/zh-hant/docs/diff-viewer)，點擊**傳送到聊天**讓 Agent 依精確檔案與行號修正。
+- **視覺與互動驗收：** 在右側開啟 [Lody 預覽](/zh-hant/docs/preview)測試 Web 頁面或行動模擬器並圈選標註；需要權衡架構方案或看發佈指標時，直接讓 Agent 用 [GenUI](/zh-hant/docs/genui) 產生互動面板。
+- **不必乾等空閒：** Agent 執行中可提前排隊傳送後續指令、就地編輯排隊草稿，或用 [Slash 指令中心（`/`）](/zh-hant/docs/slash-commands)在句中切換 `/model`、`/role` 與 `/mcp`。
 
-此工作流程最適合託管在 GitHub 上的專案。對於非 GitHub 託管的工作，請將該目錄新增為[本機專案](/zh-hant/docs/local-project)。本機專案仍支援對話、檔案列表、diff 審查、行動裝置存取以及 Lody Preview，但無法使用 GitHub 專屬的 PR 與 CI 自動化功能。
+<ConversationDiffPreview locale="zh-hant" />
+
+</Step>
+<Step>
+
+### 4. 交叉評審、自動化交付，離桌用手機無縫跟進
+
+改動成型後，把重複的驗證與交付交給 Lody：
+
+- **跑一輪獨立 `@reviewer` 評審：** 在對話中 `@reviewer` 讓獨立上下文審查目前分支，或用 [Lody Review](/zh-hant/docs/lody-review) 產生可離線分享的獨立 HTML 審查報告。
+- **自動化等待與交付：** 建立 PR / MR 後開啟[自動交付](/zh-hant/docs/automations)（`/auto-delivery`），自動將草稿標記為可評審、等待 CI、修復失敗檢查（含 GitHub Merge Queue 檢查）與合併衝突並在通過後合入；也能註冊自訂 [Automations](/zh-hant/docs/automations) 監聽建置、部署或外部介面狀態。
+- **離桌不中斷：** 在電腦或遠端伺服器上透過 [Daemon 模式](/zh-hant/docs/cli#daemon-模式)保持在線，外出時直接用[原生 iOS 與 Android 應用程式](/zh-hant/docs/mobile)核准權限、審 Diff 並繼續對話。
+
+</Step>
+<Step>
+
+### 5. 標記完成並封存，回收 Worktree
+
+PR / MR 合入（或任務完成）後，在側邊欄將工作階段標記為已完成或直接**封存**，也可以在[自動化設定](/zh-hant/docs/automations)中開啟**合併後自動封存**。
+
+封存會清空活躍清單並回收託管 [Worktree](/zh-hant/docs/worktrees) 目錄佔用的磁碟空間，同時保留完整對話歷史與本機 Git 分支。如有未追蹤或被忽略的建置產物需要留存，請先移出 Worktree 目錄。
+
+</Step>
+</Steps>
+
+## 四個越用越省力的進階習慣
+
+跑通日常閉環後，下面四個習慣能把 Lody 從「多分頁聊天工具」升級為可複用的團隊工程體系：
+
+### 1. 用 `@Agent 角色` 組建你的專屬 Agent Team
+
+與其每次開對話都重複交代機器、Provider、模型、權限與審查標準，不如先在 **設定 → 角色** 建立 3–4 個分工明確的 [Agent 角色](/zh-hant/docs/agent-roles)（如 `@architect`、`@fixer`、`@reviewer`、`@docs`），填好簡潔的**描述**與可選的角色記憶。
+
+之後在一條主對話裡即可像帶團隊一樣直接統籌派活：
+
+```text
+檢視 PR #218 及關聯 Issue。
+
+1. 讓 @fixer 在新 Worktree 中重現邊界問題，提交最小修復並補齊單元測試。
+2. 讓 @reviewer 對 @fixer 的提交做一輪唯讀審查，並把 P0/P1 意見直接發回給 @fixer 修正。
+3. 待 @reviewer 確認通過後，如涉及行為變更，讓 @docs 同步更新對應使用者文件。
+4. 彙整最終提交、測試結果，以及需要我拍板的事項。
+```
+
+每個角色都依各自凍結的機器、模型與權限邊界平行執行，子對話安靜折疊在主對話之下，只有在產出就緒或需要人工決策時才提醒你。
+
+### 2. 把高頻多步提示詞沉澱為 Prompt 快捷指令（`/slug`）
+
+只要發現自己把一段好用的多步提示詞敲了第二遍，就立刻前往 **設定 → Prompt** 將它存成 [Prompt 快捷指令](/zh-hant/docs/prompt-shortcuts)。
+
+- **直接固化動態引用：** 在範本中直接內嵌 `@角色`（一條指令拉起 Agent Team）、`$技能`（固化團隊規範）、`@檔案` 與 `#Issue` / `#PR`。
+- **按需限定作用域：** 通用範本不限作用域全工作區可用；儲存庫專屬範本可限定**專案 / 機器 / Agent**，讓 `/` 選單始終清爽精準。
+- **一人沉澱，全員受益：** Prompt 快捷指令自動同步到工作區每位成員的桌面端、Web 與原生 iOS / Android 用戶端。
+
+| 推薦範本指令 | 適用範圍 | 範本內容範例 |
+| --- | --- | --- |
+| **`/review-loop`** | 全工作區 | 固化 `@reviewer` 與實作工作階段的審查修復閉環（含最多兩輪上限） |
+| **`/triage`** | 指定 GitHub 儲存庫 | 梳理未關閉 PR/Issue、去重排相依、複用活躍工作階段並分派 `@fixer` |
+| **`/release-check`** | 指定儲存庫 + Agent | 組合 `$release-checklist` 技能、關鍵設定 `@檔案` 與 [GenUI](/zh-hant/docs/genui) 發佈就緒看板 |
+
+### 3. 將 Prompt 快捷指令與 Skills、排程任務連動
+
+把程式碼規範、審查標準與發佈清單用 [`SKILL.md`](/zh-hant/docs/skills) 隨儲存庫做版本管理，再在 Prompt 快捷指令與 Agent 角色中引用 `$skill`，避免規範在多份範本間漂移。
+
+對於每週相依檢查、不穩定單元測試排查、專案日報等週期性工作，直接交給綁定了 Agent 角色的[排程任務](/zh-hant/docs/scheduled-tasks)，或用 [Automations](/zh-hant/docs/automations) 掛接條件監聽自動喚醒。
+
+### 4. 打通鍵盤、CLI 與外部 Agent 入口
+
+- **鍵盤流加速：** 在對話內用 [`/` Slash 指令中心](/zh-hant/docs/slash-commands)句中調整 `/model`、`/role`、`/mcp` 並觸發各類 `⋯` 操作，搭配[快捷鍵](/zh-hant/docs/keyboard-shortcuts)全鍵盤切換。
+- **外部 Bot / Agent 連動：** 如果你平時也在 Grok Bot、Muse 或獨立終端機 Agent 中發指令，安裝官方 [`lody-cli` 技能](/zh-hant/docs/lody-skills)，即可直接透過 `lody session create --agent-role` 把任務派發給你在 Lody 中設定的 Agent 角色。
+
+## 如何選擇平行與分叉方式
+
+Lody 提供六種拆分、平行與交接方式，依場景選最輕量的一種即可：
+
+| 方式 | 工作目錄與檔案 | 繼承的上下文 | 適用場景 |
+| --- | --- | --- | --- |
+| **新建工作階段** | 獨立 [Worktree](/zh-hant/docs/worktrees)（或所選專案目錄） | 無，全新上下文 | 相互獨立的功能、修 Bug 與平行 PR/MR |
+| **Fork 到新 Worktree** | 從已提交 `HEAD` 切出新隔離 Worktree | 截至分叉回覆的對話歷史 | 保留目前改動的同時，另開方案對比實作 |
+| **Fork 到目前工作區** | 與原工作階段共用目錄及未提交修改（新分頁） | 截至分叉回覆的對話歷史 | 在同一改動現場平行補測試、寫文件或做排查 |
+| **Side Chat（側欄對話）** | 右側欄共用目前目錄 | 最近一輪有效回覆 | 臨時追問、局部複核，不打亂主對話節奏 |
+| **多 Agent 協作編排** | 子分頁或跨機器獨立 Worktree | 明確任務指令 + 自動完成回執 | 讓主 Agent 用 `@角色` 委派子任務並循環評審（[指南](/zh-hant/docs/agent-collaboration)） |
+| **現場交接給同事** | 完全同一個 Worktree、分支與 Diff | 完整即時對話 | 邀請隊友直接進入目前工作階段接著推進（[指南](/zh-hant/docs/session-handoff)） |
+
+## 常見問題
+
+### 同時開幾個平行工作階段比較合適？
+
+建議先從 2–3 個獨立任務開始。大多數人的瓶頸在於審閱 Diff 的精力，而不是機器能跑多少個 Agent。平行跑重型編譯或測試時，可在[裝置資源監控](/zh-hant/docs/device-resource-monitoring)中檢視 CPU 與記憶體佔用。
+
+### 什麼時候該用 Prompt 快捷指令、Agent 角色，還是 Skills？
+
+需要用 `/slug` 一鍵展開的可複用**提示詞範本**（包括多 Agent `@角色` 協作流程）存成 **[Prompt 快捷指令](/zh-hant/docs/prompt-shortcuts)**；需要固定**執行設定**（機器 + Provider + 模型 + 權限 + 身份）與委派目標時用 **[Agent 角色](/zh-hant/docs/agent-roles)**；需要隨儲存庫 Git 版本化維護的 `SKILL.md` 規範手冊時用 **[Skills 技能](/zh-hant/docs/skills)**。
+
+### GitLab 和純本機 Git 儲存庫也能用這套工作流嗎？
+
+可以。[GitLab](/zh-hant/docs/gitlab) 同樣支援 Worktree、MR、CI 追蹤與自動交付；[本機專案](/zh-hant/docs/local-project)也支援隔離 Git Worktree、逐輪 Diff、行評論、內嵌終端機與 Lody 預覽，只有託管平台的 PR/MR 自動化需要綁定 GitHub 或 GitLab 遠端。
+
+### PR 合入後，還要在同一個工作階段裡繼續做新需求嗎？
+
+不建議。任務完成後順手封存可以釋放託管 Worktree，並避免新需求背負舊上下文。歷史對話和本機分支都會保留，隨時可在封存清單中查閱或還原。
+
+### 中途遇到模型額度上限怎麼辦？
+
+在[自動化設定](/zh-hant/docs/automations)中開啟**容量恢復後繼續**，Lody 會在額度恢復後自動續跑；也可以直接在輸入框執行設定裡中途切換同一台機器上的其他 Agent 繼續目前對話（詳見[工作階段](/zh-hant/docs/session)）。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/agent-collaboration" title="多 Agent 協作指南">
+    取得跨儲存庫、跨機器調度 `@角色` 團隊的實戰協作範本。
+  </Card>
+  <Card href="/zh-hant/docs/prompt-shortcuts" title="Prompt 快捷指令">
+    把常用 `/指令` 範本連同作用域與 `@角色`、`$技能`、`@檔案` 引用儲存到工作區。
+  </Card>
+  <Card href="/zh-hant/docs/agent-roles" title="Agent 角色">
+    設定專屬的 `@fixer`、`@reviewer` 與 `@docs` 角色預設與角色記憶。
+  </Card>
+  <Card href="/zh-hant/docs/automations" title="Automations 與自動交付">
+    自動監聽長任務、修復 CI 與 Merge Queue 失敗並在合入後自動封存。
+  </Card>
+</Cards>

@@ -1,0 +1,82 @@
+---
+title: Skills
+description: Discover project and machine-global SKILL.md instructions across standard skill directories, inspect read-only skills-lock.json entries, and invoke skills via @ or $.
+---
+
+# Skills
+
+Lody automatically discovers reusable Agent Skills—directories containing a `SKILL.md` file—from your project and from the machine running the agent. Skills are **read-only** in Lody: Lody scans, renders, and expands them when referenced, while your repository or CLI tools own installing and editing the files.
+
+<Callout type="idea" title="Looking for Lody's official installable skills?">
+To teach an external agent or bot (such as Grok Bot, Muse, Claude Code, or Codex) how to use Lody and dispatch tasks with the `lody` CLI, see [Lody Skills (`LodyAI/skills`)](/docs/lody-skills).
+</Callout>
+
+## Where Lody scans for Skills
+
+| Scope | Standard scanned directories | Notes |
+| --- | --- | --- |
+| **Project** | `.agents/skills`, `.claude/skills`, `.codex/skills` | Scanned from a local project directory or a GitHub repository's default branch. Provider-specific directories (such as `.agent/skills`, `.dsh/skills`, `.minimax/skills`) are also discovered for matching runtimes. |
+| **Global** | `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills` | Scanned on the target machine for the OS user running the daemon; machine-specific and filtered to directories supported by the active ACP provider (Codex also surfaces built-in system skills under `~/.codex/skills/.system`). |
+| **`skills-lock.json`** | Repository root `skills-lock.json` | For GitHub repos that gitignore installed skill directories and commit `skills-lock.json`, Lody displays declared lockfile entries as read-only metadata (source, ref/commit, and in-repo `SKILL.md` for local entries). |
+
+<Callout type="info" title="Gitignored skill directories & Worktree setup">
+Local projects scan gitignored skill directories present on disk automatically. For GitHub repositories using `skills-lock.json`, locked external skills are not materialized in the git tree, so they stay excluded from `$` mentions until installed during [Worktree setup](/docs/worktrees):
+
+```bash
+# Example Worktree setup script (Settings → Projects → [repo] → Setup script)
+npx -y skills install --frozen-lockfile
+```
+</Callout>
+
+## Minimal `SKILL.md` template
+
+Create a folder inside any scanned skill directory (for example `.agents/skills/code-review/SKILL.md`) with YAML frontmatter:
+
+```markdown
+---
+name: code-review
+display_name: Code Review
+description: Audit a pull request for correctness, security, and regressions.
+---
+
+1. Read the full diff and linked issue before commenting.
+2. Report P0/P1 findings with file paths and concrete reproduction steps.
+```
+
+- `name` is the canonical trigger used with `$code-review`.
+- `display_name` (optional) sets a friendlier label shown in the Skills list while keeping `$name` as the mention token.
+
+## Invoke a Skill with `@` or `$`
+
+You can attach a Skill to any prompt in two ways:
+
+- Type **`$`** (or **`￥`** / **`¥`** in CJK input methods) to jump straight to the Skills picker and filter by name or display name.
+- Type **`@`** and select **Skills** (or search directly across all 6 mention categories).
+
+<MentionPreview locale="en" kind="skill" />
+
+The composer inserts a compact `$skill-name` chip; when you send the message, Lody resolves the matching `SKILL.md` path so the selected agent can load and follow it. The picker filters results to directories compatible with the active ACP provider.
+
+## Browse, refresh, and symlink rules
+
+- **Desktop & Web:** open **Settings → Projects**, pick a project, and switch to the **Skills** tab to browse skills grouped by source path and read each rendered `SKILL.md`.
+- **Mobile (iOS & Android):** invoke project and machine-global skills directly in the composer with `$` or `@`.
+- **Caching & offline view:** Lody caches skill metadata locally and refreshes in the background; if a machine is offline, cached entries stay visible with a stale indicator.
+- **Symlinks:** symlinks are followed only when they stay within the project root or user-home boundary; unsafe or dangling symlinks are skipped automatically.
+
+## Next
+
+<Cards>
+  <Card href="/docs/lody-skills" title="Lody Skills">
+    Install official `lody` and `lody-cli` skills from `LodyAI/skills` into external agents and bots.
+  </Card>
+  <Card href="/docs/mention" title="Mentions (@ & $)">
+    Explore all 6 mention categories: files, sessions, Agent Roles, Issues, PRs, and Skills.
+  </Card>
+  <Card href="/docs/worktrees" title="Worktrees & Setup Scripts">
+    Install locked skills and project dependencies automatically when a new worktree starts.
+  </Card>
+  <Card href="/docs/mcp" title="MCP Servers">
+    Pair reusable `SKILL.md` instructions with external MCP tools.
+  </Card>
+</Cards>

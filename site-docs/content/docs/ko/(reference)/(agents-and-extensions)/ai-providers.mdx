@@ -1,0 +1,135 @@
+---
+title: AI 프로바이더
+description: 머신별로 11개 내장 AI 프로바이더, 3개 Claude 호환 프리셋, 격리된 다중 계정 프로필, ACP Registry 런타임, 커스텀 ACP 실행 명령어를 구성하세요.
+---
+
+# AI 프로바이더
+
+**Settings → AI Providers**에서 머신을 선택해 해당 머신에서 실행할 수 있는 코딩 에이전트를 구성합니다. 모든 프로바이더 설정은 로그인 자격 증명 및 환경 변수와 함께 실제로 실행되는 머신에 저장됩니다.
+
+<CliRuntimePreview locale="ko" />
+
+## 내장 프로바이더 (11종)
+
+Lody는 두 가지 런타임 모델에 걸쳐 11개의 내장 프로바이더를 공식 지원합니다.
+
+| 프로바이더 | 런타임 관리 방식 | 참고 |
+| --- | --- | --- |
+| **Codex** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트; 격리된 다중 계정 프로필 지원 |
+| **Claude** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트; 격리된 다중 계정 프로필 지원 |
+| **Antigravity** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트; 머신 기본 로그인만 지원 |
+| **Grok** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트; 격리된 다중 계정 프로필 지원 |
+| **Pi** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트 |
+| **Kimi Code** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트; 머신 기본 로그인만 지원 |
+| **Devin** | Lody 관리형 | Lody가 자동 다운로드 및 업데이트 |
+| **DeepSeek Harness** | 번들 / 로컬 (`lody dsh`) | `lody dsh`로 실행; [`lody dsh plugin`](/ko/docs/cli-automation#lody-dsh)으로 플러그인 관리 |
+| **Bub** | 로컬 CLI (`bub acp`) | 호스트 머신에 설치된 `bub` CLI 및 ACP 플러그인 사용 |
+| **Dimcode** | 로컬 CLI (`dimcode acp`) | 호스트 머신에 설치된 `dimcode` 바이너리 사용 |
+| **MiniMax Code** | 로컬 CLI (`mcode`) | Lody 호환성 프록시 뒤에서 사용자가 설치한 `mcode` CLI 사용; 격리된 프로필 지원 |
+
+### Lody 관리형 런타임 업데이트
+
+7개의 Lody 관리형 프로바이더는 **Settings → AI Providers**에서 각 항목 옆에 설치된 버전이 표시됩니다.
+
+- 첫 설치 시 **Download**, 더 새로운 지원 버전이 있을 때 **Update to**, 네트워크 오류 후에는 **Retry download**를 클릭합니다.
+- 같은 머신에서 동일한 관리형 런타임을 사용하는 여러 설정은 검증된 다운로드 하나를 공유합니다.
+- 이미 실행 중인 세션은 현재 런타임 버전을 유지하며, 다음 시작부터 업데이트된 버전으로 자동 전환됩니다.
+- 사용자 지정 실행 파일 경로를 입력한 경우 해당 바이너리의 업데이트는 사용자가 직접 관리해야 합니다.
+
+## Claude Code 기반 내장 프리셋
+
+환경 변수를 일일이 작성하지 않고도 관리형 Claude Code 런타임에서 서드파티 Anthropic 호환 엔드포인트를 바로 실행할 수 있는 원클릭 프리셋 3종이 포함되어 있습니다.
+
+| 프리셋 | 엔드포인트 / 키 형식 |
+| --- | --- |
+| **GLM over Claude Code** | Zhipu / Z.AI API 키를 사용해 `bigmodel.cn` 또는 `z.ai`에 연결 |
+| **MiMo over Claude Code** | Pay-as-you-go(`sk-…`) 및 Token Plan(`tp-…`) 키 모두 지원 |
+| **MiniMax over Claude Code** | MiniMax의 Anthropic 호환 엔드포인트에 직접 연결 |
+
+**Settings → AI Providers**에서 프로바이더를 추가할 때 프리셋을 고르고 API 키를 붙여 넣은 뒤 **Test**를 클릭해 모델 검색을 확인하세요.
+
+## 다중 계정 격리 프로필
+
+업무용과 개인용 계정을 따로 운영하거나 OAuth 구독과 API 키를 병행할 때, 같은 머신 안에 격리된 프로필을 만들어 자격 증명과 런타임 상태가 충돌하지 않도록 분리할 수 있습니다.
+
+- **Codex:** **Machine default**, 격리된 **ChatGPT** OAuth 프로필 또는 격리된 **Custom API** 프로필 중 선택합니다.
+- **Claude**, **Grok**, **MiniMax Code:** 같은 머신에서 여러 개의 격리된 자격 증명 프로필을 지원합니다.
+- **호스트 자산 공유(Shared host assets, 선택 사항):** 로그인 자격 증명은 격리된 상태로 유지하면서 호스트 수준의 지침이나 스킬을 재사용하도록 선택할 수 있습니다.
+- **링크 복사 로그인(Copy-link sign-in):** 기본 브라우저를 여는 대신 OAuth URL을 복사해 별도의 브라우저 프로필이나 컨테이너 탭에서 로그인을 마칠 수 있습니다.
+
+<Callout type="info" title="Antigravity와 Kimi Code가 머신 기본 로그인만 사용하는 이유">
+Antigravity와 Kimi Code는 공급사 이용약관상 다중 계정 자격 증명 격리를 제한합니다. Lody는 두 프로바이더 모두 의도적으로 머신의 단일 기본 로그인만 사용합니다.
+</Callout>
+
+## 환경 변수, 테스트 및 새로고침
+
+<SettingsSpotlightPreview locale="ko" target="ai-providers" />
+
+- **사용자 지정 환경 변수(Custom Environment Variables):** 모든 프로바이더 설정 안에서 키-값 쌍(예: 사용자 지정 Base URL, API 키, `CODEX_ACP_PROMPT_SUGGESTIONS=false` 같은 어댑터 플래그)을 추가할 수 있습니다. 저장된 값은 **쓰기 전용(write-only)**으로 소유 머신에만 남으며 Lody가 저장된 시크릿 값을 다시 화면에 표시하지 않습니다(언제든 덮어쓰거나 삭제 가능).
+- **Test:** 대상 머신에서 프로바이더를 실행해 저장 전에 기능, 모드, 모델 협상이 정상적으로 이루어지는지 검증합니다.
+- **Refresh:** CLI를 업그레이드하거나 자격 증명을 변경한 뒤 사용 가능한 모델, 런타임 모드, 관리형 런타임 메타데이터를 다시 조회합니다. 터미널에서는 소유 머신에서 `lody agent-config refresh-capabilities <idOrName>`을 실행하세요.
+
+## ACP Registry
+
+Lody는 업스트림 [ACP Registry](https://agentclientprotocol.com/get-started/registry)(현재 **39개의 공개 에이전트**)를 읽어 오므로 **Settings → AI Providers → Add**에서 커뮤니티 및 벤더 ACP 에이전트를 바로 추가할 수 있습니다.
+
+레지스트리 에이전트를 실행할 때 Lody는 다음의 결정적 순서로 실행 파일을 찾습니다.
+
+```text
+local > npx > uvx > binary
+```
+
+대상 머신에 해당 에이전트가 요구하는 로그인 자격 증명과 런타임 사전 조건(`npx`용 Node.js, `uvx`용 `uv` 등)이 준비되어 있는지 확인하세요.
+
+## 커스텀 ACP 에이전트
+
+사용하려는 코딩 에이전트가 `stdio` 기반 ACP를 지원하지만 레지스트리에 등록되어 있지 않다면 직접 추가할 수 있습니다.
+
+<Steps>
+<Step>
+
+**Settings → AI Providers**를 열고 머신을 선택한 뒤 **Add → Custom ACP**를 클릭합니다.
+
+</Step>
+<Step>
+
+이름을 입력하고 **Launch command**에 실행 파일과 인자를 직접 입력합니다. 예:
+
+```bash
+npx -y my-acp-agent --stdio
+```
+
+</Step>
+<Step>
+
+필요한 토큰이나 플래그를 **Environment Variables**에 추가하고 **Test**를 클릭해 기능 탐색을 확인한 뒤 저장합니다.
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="실행 명령어에서는 셸 문법이 해석되지 않습니다">
+Lody는 **Launch command**를 바이너리와 인자 목록으로 파싱해 직접 실행합니다. 공백이 포함된 따옴표 인자는 지원되지만 파이프(`|`), 리디렉션(`>`), 글롭 와일드카드(`*`), `$VAR` 확장 같은 셸 문법은 평가되지 **않습니다**. 시크릿과 변수는 반드시 프로바이더의 **Environment Variables** 섹션을 통해 전달하세요.
+</Callout>
+
+## 팀 공유 및 시크릿 경계
+
+- **머신 소유자 전용 설정:** 해당 머신의 소유자만 프로바이더를 추가·편집·로그인·삭제할 수 있으며, 머신이 온라인 상태이고 최신 Lody 버전을 실행 중이어야 합니다.
+- **팀원과 공유:** 머신을 워크스페이스에 공유하면 팀원이 해당 머신에 설정된 프로바이더를 선택해 세션을 시작할 수 있습니다. 팀원에게는 프로바이더 이름, 유형, 사용 가능한 모델, 기본 설정만 표시됩니다.
+- **시크릿은 로컬 유지:** API 키, OAuth 토큰, 사용자 지정 환경 변수는 에이전트를 실행하는 머신 밖으로 절대 나가지 않습니다.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/acp-feature-support" title="ACP 기능 지원 매트릭스">
+    내장 프로바이더별 표준 ACP 및 Lody 확장 기능을 한눈에 비교합니다.
+  </Card>
+  <Card href="/ko/docs/agent-roles" title="에이전트 역할">
+    `@role` 멘션용으로 재사용 가능한 머신 + 프로바이더 + 모델 + 권한 프리셋을 저장합니다.
+  </Card>
+  <Card href="/ko/docs/magpie" title="Magpie 연결">
+    로컬 Magpie 모델 게이트웨이 엔드포인트를 여러 프로바이더에 한꺼번에 가져옵니다.
+  </Card>
+  <Card href="/ko/docs/mcp" title="MCP 서버">
+    공식 원클릭 MCP 연동이나 커스텀 stdio / Streamable HTTP 서버를 연결합니다.
+  </Card>
+</Cards>

@@ -154,5 +154,7 @@ Pipeline background: [ui-mentions.md](../../../../../.agents/docs/ui-mentions.md
 - Keep mid-sentence triggers safe (`hasBodyText` hides ACP commands; colon-only mid-sentence scopes;
   `⌘Z` config undo clears on any prompt edit), never let local scopes or actions hijack committed
   command mentions or exact-match ACP commands (e.g. `/status`, `/fork`, `/sleep`), and gate Cloud Machine power via `lib/cloud-machines.ts`.
+- Pick frequency (`lib/slash-hub-usage.ts`) reorders typed results only within one match
+  tier, and an exact ACP command stays first among exact matches.
 - Option labels keep `fontWeight: 400` and semantic `@lody/ui` tokens; readable
   descriptions meet WCAG 2.1 AA (`colors.secondaryLabel` or higher, never `tertiaryLabel`).

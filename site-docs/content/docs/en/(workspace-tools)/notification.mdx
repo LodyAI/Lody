@@ -1,0 +1,87 @@
+---
+title: Notifications
+description: Configure Lody desktop, browser, and mobile push notifications for completed turns, approvals, questions, and errors — plus automatic phone notification pausing while you work at your computer.
+---
+
+# Notifications
+
+Lody notifies you across desktop, browser, and mobile when a coding agent finishes a turn, asks for permission or input, or hits an error — so you can run long tasks in the background without babysitting the window.
+
+## Configure notifications in Lody
+
+<SettingsSpotlightPreview locale="en" target="notifications" />
+
+On both the **Desktop App** and **Desktop Browser**, open **Settings → Preferences → Conversations**:
+
+- **Enable notifications:** Turn on desktop or browser alerts for session updates.
+- **Pause phone notifications while using this computer:** When enabled on desktop, Lody suppresses finished-task push notifications on your phone while the Lody desktop app is focused — while **still alerting your phone for approval requests and questions** that block the agent.
+
+On the **Mobile App**, [install Lody on iOS or Android](/docs/mobile) and enable push notifications in **Settings → Preferences**.
+
+## Notification trigger matrix
+
+| Event | Desktop focused | Desktop unfocused | Mobile push |
+| --- | --- | --- | --- |
+| **Turn finished** | Quiet (visible in window) | Desktop / browser notification | Push alert (paused if **Pause phone notifications while using this computer** is on and desktop is focused) |
+| **Approval needed** | In-app approval prompt | Desktop / browser notification | Push alert (not suppressed by desktop focus) |
+| **Agent question** | In-app question prompt | Desktop / browser notification | Push alert (not suppressed by desktop focus) |
+| **Failure / error** | In-app error notice | Desktop / browser notification | Push alert |
+
+## Platform permission setup
+
+If notifications do not appear after enabling them in Lody, verify OS or browser permissions for your platform:
+
+<Tabs items={['macOS', 'Windows / Linux', 'Browser', 'iOS / Android']}>
+<Tab value="macOS">
+
+1. In Lody, open **Settings → Preferences → Conversations** and enable desktop notifications.
+2. If you previously declined the system prompt, macOS will not ask again automatically. Open **System Settings → Notifications**, select **Lody** or **Lody Nightly**, and turn on **Allow Notifications**.
+3. **Lody** and **Lody Nightly** maintain separate macOS notification permissions — enable the one you use.
+
+</Tab>
+<Tab value="Windows / Linux">
+
+1. In Lody, open **Settings → Preferences → Conversations** and enable desktop notifications.
+2. On **Windows**, open **Settings → System → Notifications**, ensure notifications are turned on, and allow **Lody** (and check that **Do not disturb** / Focus Assist is not hiding banners).
+3. On **Linux**, ensure your desktop environment's notification service is active and not muted in Do Not Disturb mode.
+
+</Tab>
+<Tab value="Browser">
+
+1. Open **Settings → Preferences → Conversations** and enable notifications.
+2. When your browser displays the permission prompt, click **Allow**.
+3. If notifications were previously blocked for the site, click the site settings icon in your browser's address bar and change **Notifications** to **Allow**.
+
+</Tab>
+<Tab value="iOS / Android">
+
+1. Install the [Lody Mobile App](/docs/mobile) and sign in to your workspace.
+2. Open **Settings → Preferences** inside the app and turn on push notifications.
+3. Confirm notifications are allowed for **Lody** in iOS **Settings → Notifications** or Android **App info → Notifications**.
+
+</Tab>
+</Tabs>
+
+## What notifications look like
+
+### Desktop browser prompt
+
+<NotificationPreview locale="en" variant="browser" />
+
+### Mobile push banner
+
+<NotificationPreview locale="en" variant="mobile" />
+
+## Next
+
+<Cards>
+  <Card href="/docs/mobile" title="Mobile App">
+    Approve actions, review diffs, and answer agent questions from iOS and Android.
+  </Card>
+  <Card href="/docs/automations" title="Automations">
+    Let Auto Delivery handle draft PRs and CI fixes while you step away.
+  </Card>
+  <Card href="/docs/scheduled-tasks" title="Scheduled Tasks">
+    Run recurring agent jobs on a schedule and get notified when results land.
+  </Card>
+</Cards>
