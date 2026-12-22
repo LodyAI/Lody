@@ -2,7 +2,7 @@ import { parseSessionLink } from '@lody/shared/session-link';
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
 import {
   DEFAULT_GITLAB_BASE_URL,
-  GIT_HOST_CONTROL_PROTOCOL_VERSION,
+  GIT_HOST_CONTROL_MR_PROTOCOL_VERSION,
   isDefaultGitHubRemoteRepo,
   isManagedRemoteProject,
   machineSupportsGitHostControl,
@@ -4411,7 +4411,7 @@ async function resolveCreateContext(args: {
 
   if (
     project?.kind === 'gitlab' &&
-    !machineSupportsGitHostControl(targetMachine, GIT_HOST_CONTROL_PROTOCOL_VERSION)
+    !machineSupportsGitHostControl(targetMachine, GIT_HOST_CONTROL_MR_PROTOCOL_VERSION)
   ) {
     throw new Error(
       `Target machine ${targetMachine.id} does not support managed GitLab worktrees (update Lody on that machine).`

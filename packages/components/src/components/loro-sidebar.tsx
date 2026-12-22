@@ -70,6 +70,7 @@ import {
   ClipboardList,
   ListTodo,
   Github,
+  GitPullRequest,
   Link2,
   ListFilter,
   MessageSquareMore,
@@ -568,7 +569,7 @@ const shellStyles = stylex.create({
   pinnedBottom: { paddingBottom: themeSpace[1] },
 });
 
-export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today';
+export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today' | 'prs';
 
 export type LoroSidebarChatScope = 'my' | 'team';
 export type LoroSidebarOrganizeMode = SidebarOrganizeMode;
@@ -831,6 +832,10 @@ export interface LoroSidebarProps {
   onSchedulesClicked?: () => void;
   /** Shows the Today entry (specs/today-outline.md). */
   onTodayClicked?: () => void;
+  /** Shows the Pull Requests overview entry. */
+  onPullRequestsClicked?: () => void;
+  /** Optional attention count badge on the Pull Requests nav entry (omitted when 0). */
+  pullRequestsAttentionCount?: number;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
   settingsIcon?: ReactNode;
@@ -1407,6 +1412,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   onArchiveClicked,
   onSchedulesClicked,
   onTodayClicked,
+  onPullRequestsClicked,
+  pullRequestsAttentionCount,
   onSettingsClicked,
   onSettingsIntent,
   settingsIcon,
@@ -1444,6 +1451,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   const newChatBinding = useCommandBinding('session.new');
   const searchBinding = useCommandBinding('palette.toggle');
   const todayBinding = useCommandBinding('today.open');
+  const prsBinding = useCommandBinding('prs.open');
   const { canGoBack } = useNavigationAvailability();
   const mergedFilterLabels = useMemo(
     () => ({ ...defaultLabels.filter, ...(labels?.filter ?? {}) }),
@@ -2156,6 +2164,21 @@ export const LoroSidebar = memo(function LoroSidebar({
               icon={<CalendarDays {...stylex.props(themeStyles.glyph2)} strokeWidth={1.5} />}
               onClick={onTodayClicked}
               shortcut={todayBinding}
+            />
+          ) : null}
+          {onPullRequestsClicked ? (
+            <NavButton
+              active={activeNav === 'prs'}
+              isMobile={isMobile}
+              label={t('prs.nav', 'Pull Requests')}
+              icon={<GitPullRequest {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+              onClick={onPullRequestsClicked}
+              badge={
+                pullRequestsAttentionCount && pullRequestsAttentionCount > 0
+                  ? pullRequestsAttentionCount
+                  : undefined
+              }
+              shortcut={prsBinding}
             />
           ) : null}
           {onSchedulesClicked && schedulesAllowed ? (
