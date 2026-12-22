@@ -1851,3 +1851,142 @@ fn desktop_e2ee_lifecycle_actions_are_exempt_from_workspace_content_write_pregat
         );
     }
 }
+
+#[tokio::test]
+async fn workspace_status_reports_multiple_attached_workspaces_independently_of_active_workspace() {
+    let dir = std::env::temp_dir().join(format!(
+        "lody-client-multi-ws-status-{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            if let Ok(encoded) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&encoded).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ReentrancyCheckedE2eeEngine::new());
+    let ws_a = WorkspaceId("ws-a".to_string());
+    let ws_b = WorkspaceId("ws-b".to_string());
+    let ws_c = WorkspaceId("ws-c".to_string());
+    for ws in [&ws_a, &ws_b, &ws_c] {
+        e2ee.modes
+            .write()
+            .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+    }
+
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: Some(ws_a.clone()),
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    // Attach ws-b without replacing active_workspace (which remains ws-a).
+    let attach_reply = runtime
+        .execute(ClientCommand::Workspace {
+            action: "attach".to_string(),
+            workspace_id: Some(ws_b.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("attach ws-b");
+    assert!(matches!(attach_reply, ClientReply::Json { .. }));
+    assert_eq!(runtime.active_workspace(), Some(ws_a.clone()));
+    assert_eq!(
+        runtime.attached_workspaces(),
+        vec![ws_a.clone(), ws_b.clone()]
+    );
+
+    // Status for ws-b reports attached=true even though activeWorkspace is ws-a.
+    let status_b = runtime
+        .execute(ClientCommand::Workspace {
+            action: "status".to_string(),
+            workspace_id: Some(ws_b.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("status ws-b");
+    let ClientReply::Json { data: data_b, .. } = status_b else {
+        panic!("expected json reply for ws-b status");
+    };
+    assert_eq!(data_b["workspaceId"], "ws-b");
+    assert_eq!(data_b["attached"], true);
+    assert_eq!(data_b["activeWorkspace"], "ws-a");
+    assert_eq!(data_b["attachedWorkspaces"], json!(["ws-a", "ws-b"]));
+
+    // Unattached ws-c reports attached=false while attachedWorkspaces keeps [ws-a, ws-b].
+    let status_c = runtime
+        .execute(ClientCommand::Workspace {
+            action: "status".to_string(),
+            workspace_id: Some(ws_c.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect("status ws-c");
+    let ClientReply::Json { data: data_c, .. } = status_c else {
+        panic!("expected json reply for ws-c status");
+    };
+    assert_eq!(data_c["workspaceId"], "ws-c");
+    assert_eq!(data_c["attached"], false);
+    assert_eq!(data_c["attachedWorkspaces"], json!(["ws-a", "ws-b"]));
+
+    // Detaching ws-a removes ws-a while preserving ws-b as attached.
+    drop(
+        runtime
+            .execute(ClientCommand::Workspace {
+                action: "detach".to_string(),
+                workspace_id: Some(ws_a.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect("detach ws-a"),
+    );
+    assert!(!runtime.is_workspace_attached(&ws_a));
+    assert!(runtime.is_workspace_attached(&ws_b));
+    assert_eq!(runtime.attached_workspaces(), vec![ws_b]);
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

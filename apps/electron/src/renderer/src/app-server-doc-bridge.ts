@@ -336,6 +336,12 @@ export class AppServerDocBridgeAdapter {
     }
   }
 
+  onFenceUpdated(listener: () => void): () => void {
+    return this.client.onFenceUpdated(() => {
+      listener()
+    })
+  }
+
   createExternalDocBridgePort(
     workspaceId: string,
     owns: (docId: string) => boolean
@@ -544,17 +550,48 @@ function defaultDesktopDeviceLabel(): string | undefined {
   })
 }
 
+export interface AppServerWorkspaceStatusData {
+  readonly workspaceId: string
+  readonly attached?: boolean
+  readonly attachedWorkspaces?: readonly string[]
+  readonly activeWorkspace?: string | null
+}
+
+/**
+ * Resolves whether `workspaceId` is attached in `lody-app-server`, preferring
+ * per-workspace attachment fields (`attached` / `attachedWorkspaces`) so
+ * concurrent windows on different workspaces never contend over a single global
+ * `activeWorkspace`, while keeping fallback compatibility with legacy replies.
+ */
+export function isAppServerWorkspaceAttached(
+  data: AppServerWorkspaceStatusData,
+  workspaceId: string
+): boolean {
+  if (typeof data.attached === 'boolean') {
+    return data.attached
+  }
+  if (Array.isArray(data.attachedWorkspaces)) {
+    return data.attachedWorkspaces.includes(workspaceId)
+  }
+  return data.activeWorkspace === workspaceId
+}
+
 export function createAppServerIpcRouter(options: {
   readonly docBridge: AppServerDocBridgeAdapter
   readonly fallbackIpc: RendererIpcFallback
   readonly getCutoverState: () => AppServerCutoverRoutingState
 }): RendererIpcFallback {
-  const activeAppServerWorkspaces = new Set<string>()
+  const attachedAppServerWorkspaces = new Set<string>()
   const activeDocSessions = new Map<string, () => Promise<void>>()
   const docChannelListeners = new Set<(payload: unknown) => void>()
   const e2eeAccessLostListeners = new Set<(payload: unknown) => void>()
   const e2eeSealingHeldListeners = new Set<(payload: unknown) => void>()
   let stopE2eeEventSubscription: (() => void) | null = null
+
+  options.docBridge.onFenceUpdated?.(() => {
+    attachedAppServerWorkspaces.clear()
+    activeDocSessions.clear()
+  })
 
   const ensureE2eeEventBridge = (): void => {
     if (stopE2eeEventSubscription) return
@@ -624,16 +661,16 @@ export function createAppServerIpcRouter(options: {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
         const { reply } = await options.docBridge.executeCommand<{
-          reply: { data: { workspaceId: string; activeWorkspace: string | null } }
+          reply: { data: AppServerWorkspaceStatusData }
         }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
         if (reply.data.workspaceId !== workspaceId) {
           throw new Error('app_server_workspace_mismatch')
         }
         const available = await options.fallbackIpc.invoke(channel, ...args)
-        if (available === true && reply.data.activeWorkspace === workspaceId) {
-          activeAppServerWorkspaces.add(workspaceId)
+        if (available === true && isAppServerWorkspaceAttached(reply.data, workspaceId)) {
+          attachedAppServerWorkspaces.add(workspaceId)
         } else {
-          activeAppServerWorkspaces.delete(workspaceId)
+          attachedAppServerWorkspaces.delete(workspaceId)
         }
         return available
       }
@@ -647,7 +684,7 @@ export function createAppServerIpcRouter(options: {
         }
         const workspaceId = extractWorkspaceIdArg(input)
         const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
-        if (!workspaceId || !docId || !activeAppServerWorkspaces.has(workspaceId)) {
+        if (!workspaceId || !docId || !attachedAppServerWorkspaces.has(workspaceId)) {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
         const queuedUpdates: Uint8Array[] = []
@@ -706,7 +743,7 @@ export function createAppServerIpcRouter(options: {
           !workspaceId ||
           !docId ||
           !input.updates ||
-          !activeAppServerWorkspaces.has(workspaceId)
+          !attachedAppServerWorkspaces.has(workspaceId)
         ) {
           return await options.fallbackIpc.invoke(channel, ...args)
         }

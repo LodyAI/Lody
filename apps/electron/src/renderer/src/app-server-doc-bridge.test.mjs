@@ -13,6 +13,7 @@ import {
   AppServerDocBridgeAdapter,
   createAppServerIpcRouter,
   initRendererAppServerBridge,
+  isAppServerWorkspaceAttached,
   NATIVE_DOC_IPC_CHANNEL,
   resolveCutoverModuleForIpcChannel
 } from './app-server-doc-bridge.ts'
@@ -2309,6 +2310,207 @@ void test('e2eeRuntime routes account pairing and device management channels to 
     } else {
       globalThis.window = prevWindow
     }
+    client.close('test_done')
+  }
+})
+
+void test('createAppServerIpcRouter admits multiple attached workspaces concurrently regardless of activeWorkspace and resets on fence update', async () => {
+  assert.equal(
+    isAppServerWorkspaceAttached(
+      {
+        workspaceId: 'ws-b',
+        attached: true,
+        attachedWorkspaces: ['ws-a', 'ws-b'],
+        activeWorkspace: 'ws-a'
+      },
+      'ws-b'
+    ),
+    true
+  )
+  assert.equal(
+    isAppServerWorkspaceAttached(
+      {
+        workspaceId: 'ws-b',
+        attached: false,
+        attachedWorkspaces: ['ws-a'],
+        activeWorkspace: 'ws-b'
+      },
+      'ws-b'
+    ),
+    false
+  )
+  assert.equal(
+    isAppServerWorkspaceAttached(
+      { workspaceId: 'ws-b', attachedWorkspaces: ['ws-a', 'ws-b'], activeWorkspace: 'ws-a' },
+      'ws-b'
+    ),
+    true
+  )
+  assert.equal(
+    isAppServerWorkspaceAttached({ workspaceId: 'ws-a', activeWorkspace: 'ws-a' }, 'ws-a'),
+    true
+  )
+
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+
+  const attachedSet = new Set(['ws-a', 'ws-b'])
+  const bridgeOpenedDocs = []
+  const bridgeCommittedDocs = []
+
+  port2.on('message', ({ data }) => {
+    if (data.type === 'binary' && data.kind === 'doc_local_update' && data.header?.correlationId) {
+      bridgeCommittedDocs.push({
+        workspaceId: data.header.workspaceId,
+        docId: data.header.streamKey,
+        bytes: data.payload.byteLength
+      })
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.header.correlationId,
+        result: {
+          workspaceId: data.header.workspaceId,
+          docId: data.header.streamKey,
+          appliedBytes: data.payload.byteLength
+        }
+      })
+      return
+    }
+    if (data.type !== 'rpc-request') return
+    if (data.method === METHOD_CLIENT_EXECUTE && data.params.command.domain === 'workspace') {
+      const wsId = data.params.command.workspace_id
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          reply: {
+            kind: 'json',
+            schema_version: 1,
+            data: {
+              workspaceId: wsId,
+              attached: attachedSet.has(wsId),
+              attachedWorkspaces: [...attachedSet],
+              activeWorkspace: 'ws-a'
+            }
+          }
+        }
+      })
+      return
+    }
+    if (data.method === METHOD_DOC_BRIDGE_OPEN) {
+      bridgeOpenedDocs.push({
+        workspaceId: data.params.workspaceId,
+        docId: data.params.docId
+      })
+      port2.postMessage({
+        type: 'binary',
+        kind: 'doc_open_snapshot',
+        header: { streamKey: data.params.docId, workspaceId: data.params.workspaceId },
+        payload: new Uint8Array([1, 2]),
+        streamId: 1,
+        seqId: 1
+      })
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { ok: true } })
+      return
+    }
+    if (
+      data.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES ||
+      data.method === METHOD_DOC_BRIDGE_CLOSE
+    ) {
+      port2.postMessage({ type: 'rpc-response', id: data.id, result: { ok: true } })
+    }
+  })
+
+  const fallbackCalls = []
+  const router = createAppServerIpcRouter({
+    docBridge: new AppServerDocBridgeAdapter({ client }),
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: false }
+    }),
+    fallbackIpc: {
+      nativeWorkspaceMeta: true,
+      async invoke(channel, input) {
+        fallbackCalls.push({ channel, workspaceId: input?.workspaceId })
+        if (channel === 'nativeWorkspaceMeta.available') return true
+        return { via: 'fallback', channel, workspaceId: input?.workspaceId }
+      },
+      on: () => () => {},
+      send: () => {}
+    }
+  })
+
+  try {
+    // Probe ws-a (activeWorkspace), ws-b (attached but NOT activeWorkspace), and ws-c (unattached).
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-a' }),
+      true
+    )
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-b' }),
+      true
+    )
+    assert.equal(
+      await router.invoke('nativeWorkspaceMeta.available', { workspaceId: 'ws-c' }),
+      true
+    )
+
+    // Both ws-a and ws-b must route openDoc and commitDoc through Rust docBridge.
+    await router.invoke('nativeWorkspaceMeta.openDoc', {
+      workspaceId: 'ws-a',
+      docId: 'today-1',
+      observationId: 'obs-a'
+    })
+    await router.invoke('nativeWorkspaceMeta.openDoc', {
+      workspaceId: 'ws-b',
+      docId: 'today-1',
+      observationId: 'obs-b'
+    })
+    await router.invoke('nativeWorkspaceMeta.commitDoc', {
+      workspaceId: 'ws-b',
+      docId: 'today-1',
+      updates: [new Uint8Array([7, 8, 9])]
+    })
+
+    assert.deepEqual(bridgeOpenedDocs, [
+      { workspaceId: 'ws-a', docId: 'today-1' },
+      { workspaceId: 'ws-b', docId: 'today-1' }
+    ])
+    assert.deepEqual(bridgeCommittedDocs, [{ workspaceId: 'ws-b', docId: 'today-1', bytes: 3 }])
+
+    // Unattached ws-c must stay on Main IPC fallback.
+    const unattachedOpen = await router.invoke('nativeWorkspaceMeta.openDoc', {
+      workspaceId: 'ws-c',
+      docId: 'today-1',
+      observationId: 'obs-c'
+    })
+    assert.deepEqual(unattachedOpen, {
+      via: 'fallback',
+      channel: 'nativeWorkspaceMeta.openDoc',
+      workspaceId: 'ws-c'
+    })
+
+    // Access fence bump clears cached attached workspace ownership until re-probed.
+    port2.postMessage({
+      type: 'fence-updated',
+      accountEpoch: 2,
+      workspaceEpoch: 1,
+      reason: 'account_switched'
+    })
+    await new Promise((r) => setImmediate(r))
+
+    const postFenceOpen = await router.invoke('nativeWorkspaceMeta.openDoc', {
+      workspaceId: 'ws-b',
+      docId: 'today-2',
+      observationId: 'obs-b-post-fence'
+    })
+    assert.deepEqual(postFenceOpen, {
+      via: 'fallback',
+      channel: 'nativeWorkspaceMeta.openDoc',
+      workspaceId: 'ws-b'
+    })
+  } finally {
     client.close('test_done')
   }
 })

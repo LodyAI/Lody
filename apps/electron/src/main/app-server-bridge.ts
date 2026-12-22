@@ -340,6 +340,27 @@ export function authorizeUiClientRpc(
   return { ok: true, workspaceId, docId }
 }
 
+const SCOPED_DOC_SUB_PREFIX = 'ws::'
+
+function toDocSubscriptionKey(workspaceId: string | undefined, docId: string): string {
+  const ws = typeof workspaceId === 'string' ? workspaceId.trim() : ''
+  return ws.length > 0 ? `${SCOPED_DOC_SUB_PREFIX}${ws}::${docId}` : docId
+}
+
+function parseDocSubscriptionKey(key: string): { workspaceId?: string; docId: string } {
+  if (key.startsWith(SCOPED_DOC_SUB_PREFIX)) {
+    const rest = key.slice(SCOPED_DOC_SUB_PREFIX.length)
+    const sep = rest.indexOf('::')
+    if (sep > 0) {
+      return {
+        workspaceId: rest.slice(0, sep),
+        docId: rest.slice(sep + 2)
+      }
+    }
+  }
+  return { docId: key }
+}
+
 interface AttachedWindowEntry {
   windowId: number
   portLeaseId: string
@@ -362,6 +383,7 @@ interface PendingBridgeRpc {
   portLeaseId: string
   method: string
   docId?: string
+  docSubKey?: string
   accountEpoch: number
   workspaceEpoch: number
 }
@@ -487,35 +509,39 @@ export function startAppServerBridgeRuntime(
     writeWireFramesToSocket(frames)
   }
 
-  const addDocSubscriber = (docId: string, entry: AttachedWindowEntry): number => {
-    entry.subscribedDocs.add(docId)
-    let set = docSubscribers.get(docId)
+  const addDocSubscriber = (docSubKey: string, entry: AttachedWindowEntry): number => {
+    entry.subscribedDocs.add(docSubKey)
+    let set = docSubscribers.get(docSubKey)
     if (!set) {
       set = new Set<string>()
-      docSubscribers.set(docId, set)
+      docSubscribers.set(docSubKey, set)
     }
     set.add(entry.portLeaseId)
     return set.size
   }
 
   const removeDocSubscriber = (
-    docId: string,
+    docSubKey: string,
     entry: AttachedWindowEntry,
     notifyServer: boolean
   ): number => {
-    entry.subscribedDocs.delete(docId)
-    const set = docSubscribers.get(docId)
+    entry.subscribedDocs.delete(docSubKey)
+    const set = docSubscribers.get(docSubKey)
     if (!set) return 0
     set.delete(entry.portLeaseId)
     const remaining = set.size
     if (remaining === 0) {
-      docSubscribers.delete(docId)
+      docSubscribers.delete(docSubKey)
       if (notifyServer && handshakePhase === 'ready' && socket && !shuttingDown) {
+        const { workspaceId, docId } = parseDocSubscriptionKey(docSubKey)
         sendJsonRpcWire({
           jsonrpc: JSONRPC_VERSION,
           id: `cleanup:${entry.windowId}:${nextRpcSeq++}`,
           method: METHOD_DOC_BRIDGE_CLOSE,
-          params: { docId }
+          params: {
+            ...(workspaceId ? { workspaceId } : {}),
+            docId
+          }
         })
       }
     }
@@ -820,11 +846,11 @@ export function startAppServerBridgeRuntime(
           return
         }
 
-        if (pending.method === METHOD_DOC_BRIDGE_OPEN && pending.docId) {
+        if (pending.method === METHOD_DOC_BRIDGE_OPEN && pending.docSubKey) {
           if (parsed.error) {
-            removeDocSubscriber(pending.docId, entry, false)
+            removeDocSubscriber(pending.docSubKey, entry, false)
           } else {
-            addDocSubscriber(pending.docId, entry)
+            addDocSubscriber(pending.docSubKey, entry)
           }
         }
 
@@ -910,6 +936,7 @@ export function startAppServerBridgeRuntime(
 
       const streamKey = header?.streamKey
       const wsId = header?.workspaceId
+      const scopedDocSubKey = streamKey ? toDocSubscriptionKey(wsId, streamKey) : undefined
       for (const entry of windows.values()) {
         if (entry.closed) continue
         if (
@@ -921,7 +948,11 @@ export function startAppServerBridgeRuntime(
         if (!isWorkspaceAuthorizedForScope(entry.scope, wsId)) {
           continue
         }
-        if (streamKey && !entry.subscribedDocs.has(streamKey)) {
+        if (
+          streamKey &&
+          !entry.subscribedDocs.has(scopedDocSubKey!) &&
+          !(wsId !== undefined && entry.subscribedDocs.has(streamKey))
+        ) {
           continue
         }
         sendBinaryToWindow(
@@ -1120,6 +1151,10 @@ export function startAppServerBridgeRuntime(
           return
         }
 
+        const docSubKey = authz.docId
+          ? toDocSubscriptionKey(authz.workspaceId, authz.docId)
+          : undefined
+
         if (msg.method === METHOD_CLIENT_SUBSCRIBE_EVENTS) {
           entry.resubscribeRequired = false
           addEventSubscriber(entry)
@@ -1133,16 +1168,21 @@ export function startAppServerBridgeRuntime(
             })
             return
           }
-        } else if (msg.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES && authz.docId) {
+        } else if (msg.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES && docSubKey) {
           entry.resubscribeRequired = false
-          addDocSubscriber(authz.docId, entry)
-        } else if (msg.method === METHOD_DOC_BRIDGE_CLOSE && authz.docId) {
-          const remaining = removeDocSubscriber(authz.docId, entry, false)
+          addDocSubscriber(docSubKey, entry)
+        } else if (msg.method === METHOD_DOC_BRIDGE_CLOSE && docSubKey) {
+          const remaining = removeDocSubscriber(docSubKey, entry, false)
           if (remaining > 0) {
             postToWindowWithBackpressure(entry, {
               type: 'rpc-response',
               id: msg.id,
-              result: { ok: true, docId: authz.docId, remainingSubscribers: remaining }
+              result: {
+                ok: true,
+                ...(authz.workspaceId ? { workspaceId: authz.workspaceId } : {}),
+                docId: authz.docId,
+                remainingSubscribers: remaining
+              }
             })
             return
           }
@@ -1151,8 +1191,8 @@ export function startAppServerBridgeRuntime(
         const bridgeId = `w${entry.windowId}:${nextRpcSeq++}`
         if (msg.method === METHOD_DOC_BRIDGE_OPEN) {
           entry.resubscribeRequired = false
-          if (authz.docId) {
-            addDocSubscriber(authz.docId, entry)
+          if (docSubKey) {
+            addDocSubscriber(docSubKey, entry)
           }
           correlationWindowMap.set(bridgeId, {
             windowId: entry.windowId,
@@ -1169,6 +1209,7 @@ export function startAppServerBridgeRuntime(
           portLeaseId: entry.portLeaseId,
           method: msg.method,
           docId: authz.docId,
+          docSubKey,
           accountEpoch: currentAccountEpoch,
           workspaceEpoch: currentWorkspaceEpoch
         })
@@ -1206,7 +1247,8 @@ export function startAppServerBridgeRuntime(
         if (msg.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS) {
           if (removeEventSubscriber(entry, false) > 0) return
         } else if (msg.method === METHOD_DOC_BRIDGE_CLOSE && authz.docId) {
-          if (removeDocSubscriber(authz.docId, entry, false) > 0) return
+          const docSubKey = toDocSubscriptionKey(authz.workspaceId, authz.docId)
+          if (removeDocSubscriber(docSubKey, entry, false) > 0) return
         }
         const note: JsonRpcNotification = {
           jsonrpc: JSONRPC_VERSION,

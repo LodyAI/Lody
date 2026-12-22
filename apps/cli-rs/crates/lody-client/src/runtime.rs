@@ -540,6 +540,22 @@ impl LodyClientRuntime {
         self.state.lock().active_workspace()
     }
 
+    /// Returns whether `workspace_id` is currently attached in this running runtime.
+    pub fn is_workspace_attached(&self, workspace_id: &WorkspaceId) -> bool {
+        matches!(
+            &*self.state.lock(),
+            RuntimePhase::Running { workspaces, .. } if workspaces.contains_key(workspace_id)
+        )
+    }
+
+    /// Returns all currently attached workspace IDs in deterministic sorted order.
+    pub fn attached_workspaces(&self) -> Vec<WorkspaceId> {
+        match &*self.state.lock() {
+            RuntimePhase::Stopped => Vec::new(),
+            RuntimePhase::Running { workspaces, .. } => workspaces.keys().cloned().collect(),
+        }
+    }
+
     /// Returns whether the runtime has been started.
     pub fn is_started(&self) -> bool {
         self.state.lock().is_running()
