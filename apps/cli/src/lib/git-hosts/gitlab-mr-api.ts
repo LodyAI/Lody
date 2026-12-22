@@ -1,6 +1,8 @@
 import {
   sniffLooksLikeText,
   type GitHostBranchListResult,
+  type GitHostDeploymentStatus,
+  type GitHostEnvironmentDeployment,
   GitHostMrActionInput,
   GitHostMrActionResult,
   GitHostMrChangesPayload,
@@ -40,8 +42,19 @@ const DEFAULT_MR_DIFFS_PER_PAGE = 100;
 const FALLBACK_MR_DIFFS_PER_PAGE = 20;
 const MAX_MR_DIFF_PAGES = 20;
 const MAX_MR_COMMIT_PAGES = 5;
+const MAX_MR_DEPLOYMENT_PAGES = 2;
+const MAX_MR_ENVIRONMENTS = 5;
 const DRAFT_PREFIX_RE = /^(?:draft:\s*|wip:\s*|\[draft\]\s*|\(draft\)\s*|\[wip\]\s*)+/i;
 const GITLAB_INTERNAL_JOB_URL_RE = /\/-\/jobs\/\d+(?:[/?#]|$)/i;
+const DEPLOYMENT_STATUSES: ReadonlySet<GitHostDeploymentStatus> = new Set([
+  'created',
+  'running',
+  'success',
+  'failed',
+  'canceled',
+  'skipped',
+  'blocked',
+]);
 
 type ApiAuth = {
   instance: GitLabInstanceConfig;
@@ -418,6 +431,144 @@ function parseDiscussions(
   return { issueComments, reviewThreads };
 }
 
+function normalizeHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeDeploymentStatus(raw: unknown): GitHostDeploymentStatus | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase() as GitHostDeploymentStatus;
+  return DEPLOYMENT_STATUSES.has(normalized) ? normalized : null;
+}
+
+type MrDeploymentCandidate = {
+  envId: number;
+  name: string;
+  url: string | null;
+  status: GitHostDeploymentStatus | null;
+  updatedAt: string | null;
+};
+
+type MrDeploymentMatcher = {
+  headPipelineId: string | null;
+  headPipelineJobIds: ReadonlySet<number>;
+  matchingShas: ReadonlySet<string>;
+  matchingRefs: ReadonlySet<string>;
+};
+
+function extractMrDeploymentCandidates(
+  deployments: readonly unknown[],
+  matcher: MrDeploymentMatcher
+): MrDeploymentCandidate[] {
+  const candidates: MrDeploymentCandidate[] = [];
+  const seenEnvIds = new Set<number>();
+
+  for (const raw of deployments) {
+    if (candidates.length >= MAX_MR_ENVIRONMENTS) break;
+    if (!raw || typeof raw !== 'object') continue;
+    const d = raw as Record<string, unknown>;
+    const env =
+      d.environment && typeof d.environment === 'object'
+        ? (d.environment as Record<string, unknown>)
+        : null;
+    if (!env) continue;
+    const envId = resolvePositiveProjectId(env.id);
+    const name = typeof env.name === 'string' ? env.name.trim() : '';
+    if (envId === null || !name || seenEnvIds.has(envId)) continue;
+
+    const status = normalizeDeploymentStatus(d.status);
+    if (status === 'canceled' || status === 'skipped') continue;
+
+    const deployable =
+      d.deployable && typeof d.deployable === 'object'
+        ? (d.deployable as Record<string, unknown>)
+        : null;
+    const deployableId =
+      typeof deployable?.id === 'number' ? deployable.id : Number(deployable?.id);
+    const deployablePipeline =
+      deployable?.pipeline && typeof deployable.pipeline === 'object'
+        ? (deployable.pipeline as Record<string, unknown>)
+        : null;
+    const deployablePipelineId =
+      typeof deployablePipeline?.id === 'number' || typeof deployablePipeline?.id === 'string'
+        ? String(deployablePipeline.id)
+        : null;
+
+    const sha = typeof d.sha === 'string' ? d.sha : '';
+    const ref = typeof d.ref === 'string' ? d.ref : '';
+
+    const matches =
+      (matcher.headPipelineId !== null && deployablePipelineId === matcher.headPipelineId) ||
+      (Number.isFinite(deployableId) && matcher.headPipelineJobIds.has(deployableId)) ||
+      (sha !== '' && matcher.matchingShas.has(sha)) ||
+      (ref !== '' && matcher.matchingRefs.has(ref));
+    if (!matches) continue;
+
+    seenEnvIds.add(envId);
+    candidates.push({
+      envId,
+      name,
+      url: normalizeHttpUrl(env.external_url),
+      status,
+      updatedAt:
+        (typeof d.updated_at === 'string' && d.updated_at) ||
+        (typeof d.created_at === 'string' && d.created_at) ||
+        null,
+    });
+  }
+
+  return candidates;
+}
+
+async function resolveGitLabMrEnvironments(
+  transport: GitLabTransport,
+  auth: ApiAuth,
+  deploymentsBase: string,
+  candidates: readonly MrDeploymentCandidate[]
+): Promise<GitHostEnvironmentDeployment[]> {
+  if (candidates.length === 0) return [];
+  const resolved = await Promise.all(
+    candidates.map(async (candidate): Promise<GitHostEnvironmentDeployment | null> => {
+      const envRes = await optionalRestJson<Record<string, unknown> | null>(
+        transport,
+        auth,
+        `${deploymentsBase}/environments/${candidate.envId}`,
+        null
+      );
+      const envDetail =
+        envRes.data && !Array.isArray(envRes.data) && typeof envRes.data === 'object'
+          ? envRes.data
+          : null;
+      if (typeof envDetail?.state === 'string' && envDetail.state.toLowerCase() === 'stopped') {
+        return null;
+      }
+      const url = normalizeHttpUrl(envDetail?.external_url) ?? candidate.url;
+      if (!url) return null;
+      const name =
+        typeof envDetail?.name === 'string' && envDetail.name.trim()
+          ? envDetail.name.trim()
+          : candidate.name;
+      return {
+        id: candidate.envId,
+        name,
+        url,
+        status: candidate.status,
+        updatedAt: candidate.updatedAt,
+      };
+    })
+  );
+  return resolved.filter((item): item is GitHostEnvironmentDeployment => item !== null);
+}
+
 export async function fetchGitLabMrDetails(
   transport: GitLabTransport,
   args: ApiAuth & { repoPath: string; mrNumber: number }
@@ -454,12 +605,48 @@ export async function fetchGitLabMrDetails(
       : null;
 
   const headRef = typeof mr.source_branch === 'string' ? mr.source_branch : '';
+  const targetRef = typeof mr.target_branch === 'string' ? mr.target_branch : '';
   const commitSha =
     (typeof diffRefs?.head_sha === 'string' && diffRefs.head_sha) ||
     (typeof mr.sha === 'string' && mr.sha) ||
     '';
-  const [checkRuns, branchExists] = await Promise.all([
-    (async (): Promise<GitHubCheckRunsSummary> => {
+  const headPipelineProjectId = resolvePositiveProjectId(headPipeline?.project_id);
+  const targetProjectId = resolvePositiveProjectId(mr.target_project_id);
+  const deploymentsBase =
+    headPipelineProjectId !== null &&
+    targetProjectId !== null &&
+    headPipelineProjectId !== targetProjectId
+      ? `${args.instance.baseUrl}/api/v4/projects/${headPipelineProjectId}`
+      : base;
+
+  const matchingShas = new Set<string>();
+  if (commitSha) matchingShas.add(commitSha);
+  if (typeof headPipeline?.sha === 'string' && headPipeline.sha) {
+    matchingShas.add(headPipeline.sha);
+  }
+  if (merged) {
+    if (typeof mr.merge_commit_sha === 'string' && mr.merge_commit_sha) {
+      matchingShas.add(mr.merge_commit_sha);
+    }
+    if (typeof mr.squash_commit_sha === 'string' && mr.squash_commit_sha) {
+      matchingShas.add(mr.squash_commit_sha);
+    }
+  }
+  const mrIid = typeof mr.iid === 'number' ? mr.iid : args.mrNumber;
+  const matchingRefs = new Set<string>([
+    `refs/merge-requests/${mrIid}/head`,
+    `refs/merge-requests/${mrIid}/merge`,
+    `refs/merge-requests/${mrIid}/train`,
+  ]);
+  if (!merged && headRef && headRef !== targetRef) {
+    matchingRefs.add(headRef);
+  }
+
+  const [{ checkRuns, headPipelineJobIds }, branchExists, deploymentsPage1Res] = await Promise.all([
+    (async (): Promise<{
+      checkRuns: GitHubCheckRunsSummary;
+      headPipelineJobIds: ReadonlySet<number>;
+    }> => {
       const fallbackStatus = typeof headPipeline?.status === 'string' ? headPipeline.status : null;
       const [jobsAndBridges, externalStatusesRes] = await Promise.all([
         (async (): Promise<GitHubCheckRun[]> => {
@@ -495,7 +682,8 @@ export async function fetchGitLabMrDetails(
             )
           : Promise.resolve({ data: [] as unknown[], headers: new Headers(), status: 200 }),
       ]);
-      const seenIds = new Set(jobsAndBridges.map((r) => r.id));
+      const headPipelineJobIds = new Set(jobsAndBridges.map((r) => r.id));
+      const seenIds = new Set(headPipelineJobIds);
       const seenNames = new Set(jobsAndBridges.map((r) => r.name.toLowerCase()));
       const externalRuns = (Array.isArray(externalStatusesRes.data) ? externalStatusesRes.data : [])
         .map(mapCommitStatusToCheckRun)
@@ -506,7 +694,10 @@ export async function fetchGitLabMrDetails(
           seenNames.add(r.name.toLowerCase());
           return true;
         });
-      return summarizeCheckRuns([...jobsAndBridges, ...externalRuns], fallbackStatus);
+      return {
+        checkRuns: summarizeCheckRuns([...jobsAndBridges, ...externalRuns], fallbackStatus),
+        headPipelineJobIds,
+      };
     })(),
     (async (): Promise<boolean | null> => {
       if (!merged || !headRef) return null;
@@ -529,7 +720,49 @@ export async function fetchGitLabMrDetails(
         return null;
       }
     })(),
+    optionalRestJson<unknown[]>(
+      transport,
+      args,
+      `${deploymentsBase}/deployments?order_by=id&sort=desc&per_page=${DEFAULT_MR_DIFFS_PER_PAGE}`,
+      []
+    ),
   ]);
+
+  const deploymentMatcher: MrDeploymentMatcher = {
+    headPipelineId,
+    headPipelineJobIds,
+    matchingShas,
+    matchingRefs,
+  };
+  let deploymentCandidates = extractMrDeploymentCandidates(
+    Array.isArray(deploymentsPage1Res.data) ? deploymentsPage1Res.data : [],
+    deploymentMatcher
+  );
+  if (deploymentCandidates.length === 0 && MAX_MR_DEPLOYMENT_PAGES > 1) {
+    let nextPage = parseNextPageHeader(deploymentsPage1Res.headers, 1);
+    for (
+      let fetched = 1;
+      nextPage !== undefined && fetched < MAX_MR_DEPLOYMENT_PAGES;
+      fetched += 1
+    ) {
+      const nextRes = await optionalRestJson<unknown[]>(
+        transport,
+        args,
+        `${deploymentsBase}/deployments?order_by=id&sort=desc&per_page=${DEFAULT_MR_DIFFS_PER_PAGE}&page=${nextPage}`,
+        []
+      );
+      if (!Array.isArray(nextRes.data) || nextRes.data.length === 0) break;
+      deploymentCandidates = extractMrDeploymentCandidates(nextRes.data, deploymentMatcher);
+      if (deploymentCandidates.length > 0) break;
+      nextPage = parseNextPageHeader(nextRes.headers, nextPage);
+    }
+  }
+  const environments = await resolveGitLabMrEnvironments(
+    transport,
+    args,
+    deploymentsBase,
+    deploymentCandidates
+  );
 
   const { mergeable, mergeableState } =
     rawState === 'merged' || rawState === 'closed'
@@ -621,6 +854,7 @@ export async function fetchGitLabMrDetails(
     reviews,
     issueComments,
     checkRuns,
+    ...(environments.length > 0 ? { environments } : {}),
     approvedByViewer,
     approvalsCount: reviews.length,
     mergeMethods: ['merge', 'squash', 'rebase'],

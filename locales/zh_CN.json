@@ -6638,6 +6638,8 @@
   "sessions.prTab.verdictCheckRunningOne": "1 项检查运行中",
   "sessions.prTab.verdictChecksRunning": "{{count}} 项检查运行中",
   "sessions.prTab.checksFailedOf": "{{total}} 项检查中 {{failed}} 项失败",
+  "sessions.prTab.viewEnvironment": "查看应用",
+  "sessions.prTab.viewEnvironments": "环境 ({{count}})",
   "sessions.detailTabs.iosSimulator": "iOS 模拟器",
   "sessions.iosSimulator.action.cancel": "取消",
   "sessions.iosSimulator.action.preview": "预览",

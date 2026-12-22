@@ -6354,6 +6354,8 @@
   "sessions.prTab.verdictCheckRunningOne": "검사 1개 실행 중",
   "sessions.prTab.verdictChecksRunning": "검사 {{count}}개 실행 중",
   "sessions.prTab.checksFailedOf": "전체 {{total}}개 검사 중 {{failed}}개 실패",
+  "sessions.prTab.viewEnvironment": "앱 보기",
+  "sessions.prTab.viewEnvironments": "환경 ({{count}})",
   "sessions.detailTabs.iosSimulator": "iOS 시뮬레이터",
   "sessions.iosSimulator.action.cancel": "취소",
   "sessions.iosSimulator.action.preview": "미리보기",

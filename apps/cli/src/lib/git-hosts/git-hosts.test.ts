@@ -1730,4 +1730,222 @@ Host corp-gl
     expect(byUrl.get('https://git.corp.internal')?.probeStatus).toBe('gitlab-auth-required');
     expect(byUrl.get('https://misconfigured-env.internal')?.probeStatus).toBe('unreachable');
   });
+
+  it('extracts active GitLab environment URLs for an MR, filters stopped/unsafe URLs, degrades on 403, and rethrows 401', async () => {
+    let deploymentsStatus = 200;
+    let userCalls = 0;
+
+    const fetchImpl = (async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.endsWith('/api/v4/user')) {
+        userCalls += 1;
+        return new Response(JSON.stringify({ id: 42, username: 'alice' }), { status: 200 });
+      }
+      if (href.endsWith('/merge_requests/14')) {
+        return new Response(
+          JSON.stringify({
+            id: 1400,
+            iid: 14,
+            title: 'Preview app MR',
+            state: 'opened',
+            draft: false,
+            source_branch: 'feat/preview',
+            target_branch: 'main',
+            source_project_id: 10,
+            target_project_id: 10,
+            diff_refs: { base_sha: 'base14', head_sha: 'head14' },
+            head_pipeline: { id: 800, sha: 'head14', status: 'success', project_id: 10 },
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/pipelines/800/jobs')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 801,
+              name: 'deploy_review',
+              status: 'success',
+              stage: 'deploy',
+              web_url: 'https://git.corp.internal/org/app/-/jobs/801',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.includes('/deployments?')) {
+        if (deploymentsStatus !== 200) {
+          return new Response(JSON.stringify({ message: 'error' }), { status: deploymentsStatus });
+        }
+        return new Response(
+          JSON.stringify([
+            // Unrelated MR deployment — must not match.
+            {
+              id: 99,
+              sha: 'other-sha',
+              ref: 'feat/other',
+              status: 'success',
+              environment: {
+                id: 90,
+                name: 'review/other',
+                external_url: 'https://other.preview.example.com',
+              },
+              deployable: { id: 999, pipeline: { id: 999 } },
+            },
+            // Newer canceled deployment for env 11 — must be skipped in favor of the earlier success below.
+            {
+              id: 98,
+              sha: 'head14',
+              ref: 'feat/preview',
+              status: 'canceled',
+              environment: {
+                id: 11,
+                name: 'review/feat-preview',
+                external_url: 'https://stale.preview.example.com',
+              },
+              deployable: { id: 801, pipeline: { id: 800 } },
+            },
+            // Active deployment matched by head pipeline; /environments/11 refreshes its external_url.
+            {
+              id: 97,
+              sha: 'head14',
+              ref: 'feat/preview',
+              status: 'success',
+              updated_at: '2026-12-01T10:00:00Z',
+              environment: {
+                id: 11,
+                name: 'review/feat-preview',
+                external_url: 'https://old.preview.example.com',
+              },
+              deployable: { id: 801, pipeline: { id: 800 } },
+            },
+            // Stopped environment — must be excluded after /environments/12 check.
+            {
+              id: 96,
+              sha: 'head14',
+              ref: 'feat/preview',
+              status: 'success',
+              environment: {
+                id: 12,
+                name: 'review/stopped',
+                external_url: 'https://stopped.preview.example.com',
+              },
+              deployable: { id: 802, pipeline: { id: 800 } },
+            },
+            // Malicious non-http(s) URL — must be rejected.
+            {
+              id: 95,
+              sha: 'head14',
+              ref: 'feat/preview',
+              status: 'success',
+              environment: {
+                id: 13,
+                name: 'review/xss',
+                external_url: 'javascript:alert(1)',
+              },
+              deployable: { id: 803, pipeline: { id: 800 } },
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (href.endsWith('/environments/11')) {
+        return new Response(
+          JSON.stringify({
+            id: 11,
+            name: 'review/feat-preview',
+            state: 'available',
+            external_url: 'https://feat-preview.example.com/app',
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.endsWith('/environments/12')) {
+        return new Response(
+          JSON.stringify({
+            id: 12,
+            name: 'review/stopped',
+            state: 'stopped',
+            external_url: 'https://stopped.preview.example.com',
+          }),
+          { status: 200 }
+        );
+      }
+      if (href.endsWith('/environments/13')) {
+        return new Response(
+          JSON.stringify({
+            id: 13,
+            name: 'review/xss',
+            state: 'available',
+            external_url: 'javascript:alert(1)',
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }) as typeof fetch;
+
+    const service = track(
+      new GitHostService({
+        dataDir: createTempDir(),
+        store: { readGlabConfigText: () => null, env: {} },
+        transport: { fetchImpl },
+      })
+    );
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'https://git.corp.internal',
+      token: 'glpat-ok',
+    });
+
+    const remoteRepo = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://git.corp.internal',
+      repoPath: 'org/app',
+    };
+
+    const details = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 14 },
+      service
+    );
+    expect(details.ok).toBe(true);
+    if (details.ok) {
+      expect(details.mrDetails?.environments).toEqual([
+        {
+          id: 11,
+          name: 'review/feat-preview',
+          url: 'https://feat-preview.example.com/app',
+          status: 'success',
+          updatedAt: '2026-12-01T10:00:00Z',
+        },
+      ]);
+    }
+
+    // Forbidden deployments endpoint degrades gracefully without failing MR details.
+    deploymentsStatus = 403;
+    const forbidden = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 14 },
+      service
+    );
+    expect(forbidden.ok).toBe(true);
+    if (forbidden.ok) {
+      expect(forbidden.mrDetails?.environments).toBeUndefined();
+    }
+
+    // 401 on /deployments propagates so expired credentials are invalidated.
+    const callsBefore401 = userCalls;
+    deploymentsStatus = 401;
+    const unauthorized = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 14 },
+      service
+    );
+    expect(unauthorized.ok).toBe(false);
+    deploymentsStatus = 200;
+    const recovered = await handleMachineGitHostControl(
+      { action: 'mr-get-details', remoteRepo, mrNumber: 14 },
+      service
+    );
+    expect(recovered.ok).toBe(true);
+    expect(userCalls).toBeGreaterThan(callsBefore401);
+  });
 });

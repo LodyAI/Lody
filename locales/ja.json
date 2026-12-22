@@ -6354,6 +6354,8 @@
   "sessions.prTab.verdictCheckRunningOne": "1件のチェックが実行中",
   "sessions.prTab.verdictChecksRunning": "{{count}}件のチェックが実行中",
   "sessions.prTab.checksFailedOf": "{{total}}件中{{failed}}件のチェックが失敗",
+  "sessions.prTab.viewEnvironment": "アプリを表示",
+  "sessions.prTab.viewEnvironments": "環境 ({{count}})",
   "sessions.detailTabs.iosSimulator": "iOS シミュレーター",
   "sessions.iosSimulator.action.cancel": "キャンセル",
   "sessions.iosSimulator.action.preview": "プレビュー",
