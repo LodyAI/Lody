@@ -64,6 +64,12 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     category: 'Navigation',
   },
   {
+    id: 'prs.open',
+    titleKey: 'commands.prs.open',
+    title: 'Open Pull Requests',
+    category: 'Navigation',
+  },
+  {
     id: 'session.archiveCurrent',
     titleKey: 'commands.session.archiveCurrent',
     title: 'Archive Current Chat',
