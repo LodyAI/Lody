@@ -664,6 +664,8 @@ async fn execute_workspace(
             json_reply(json!({
                 "workspaceId": ws_id.0,
                 "securityMode": mode,
+                "attached": runtime.is_workspace_attached(&ws_id),
+                "attachedWorkspaces": runtime.attached_workspaces(),
                 "activeWorkspace": runtime.active_workspace(),
                 "readOnlyOffline": runtime.read_only_offline(),
                 "stale": stale,
@@ -2534,6 +2536,7 @@ async fn execute_client_meta(
             "readOnlyOffline": runtime.read_only_offline(),
             "active": runtime.is_foreground_active(),
             "activeWorkspace": runtime.active_workspace(),
+            "attachedWorkspaces": runtime.attached_workspaces(),
             "ready": runtime.is_started(),
             "e2eeMode": runtime.e2ee_engine().engine_mode_name(),
         })),
