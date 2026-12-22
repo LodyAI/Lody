@@ -19,9 +19,17 @@ implemented.
 - The composer owns the pre-send draft: one secondary action beside Send reads
   "Scheduled · <time>"; clicking it edits the time or removes the schedule, and
   removing the time preserves the message. The info bar has no scheduled-message
-  item. The editor uses typed date/time with 30-minute, 1-hour and 5-hour presets.
-  An info-bar icon was rejected in UI review.
-- The selected machine owns the clock. Presets and typed input use its IANA zone
+  item. An info-bar icon was rejected in UI review.
+- The time editor is a slider beside an exact date/time field: ten-minute stops from
+  10 minutes to an hour, hourly stops to a day, daily stops to a week, anything else
+  from the field or its calendar (2026-12-22, replacing the 30-minute, 1-hour and
+  5-hour presets). Day stops keep wall time across DST.
+- Repeat (2026-12-22) sends the same text at a fixed interval, first at the chosen
+  time. It is a prompt-only `interval` Schedule bound to the chat, not a complete
+  message, whose payload is consumed by its one dispatch. Attachments and references
+  are therefore refused with the draft kept (owner-approved), and an existing
+  reservation cannot be turned into a repeating one.
+- The selected machine owns the clock. The slider and typed input use its IANA zone
   (device zone for legacy metadata). A sleeping/offline machine sends one catch-up;
   existing retry limits apply. A busy conversation waits without interruption.
 - The composer persists its time and reservation identity per account/workspace/chat.

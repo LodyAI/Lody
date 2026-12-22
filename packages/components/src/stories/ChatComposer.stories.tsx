@@ -2,7 +2,8 @@ import * as stylex from '@stylexjs/stylex';
 import { SessionInfoBar } from '../components/sessions/session-info-bar';
 import { ConversationColumn } from '../components/shared/conversation-column';
 import { ScheduledMessageTimeDialog } from '../components/schedules/scheduled-message-time';
-import { formatUpcoming } from '../components/schedules/schedule-format';
+import { describeScheduledSend } from '../components/schedules/schedule-format';
+import type { ScheduledSendTime } from '../components/schedules/scheduled-message-repeat';
 import type { Meta, StoryObj } from '@storybook/react';
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -845,13 +846,23 @@ export const LandingWithPastedText: Story = {
   ),
 };
 
-function ScheduledSendPreview({ pickerInitiallyOpen = false }: { pickerInitiallyOpen?: boolean }) {
+const SCHEDULED_SEND_NOW = Date.parse('2026-10-27T08:00:00Z');
+
+function ScheduledSendPreview({
+  pickerInitiallyOpen = false,
+  initial = { at: '2026-10-28T01:00:00.000Z' },
+  timeZone = 'Asia/Shanghai',
+}: {
+  pickerInitiallyOpen?: boolean;
+  initial?: ScheduledSendTime | null;
+  timeZone?: string;
+}) {
   const { t, i18n } = useTranslation();
   const promptRef = useRef<ComposerInputElement>(null);
   const [text, setText] = useState(
     'Review these files tomorrow morning and summarize the remaining issues.'
   );
-  const [at, setAt] = useState<string | null>('2026-10-28T01:00:00.000Z');
+  const [time, setTime] = useState<ScheduledSendTime | null>(initial);
   const [picker, setPicker] = useState(pickerInitiallyOpen);
   return (
     <div {...stylex.props(storyLayout.row5)}>
@@ -874,16 +885,15 @@ function ScheduledSendPreview({ pickerInitiallyOpen = false }: { pickerInitially
             onAttachmentAddClick={() => {}}
             onScheduleSend={() => setPicker(true)}
             secondaryAction={
-              at
+              time
                 ? {
-                    label: t('scheduledMessage.composerAction', {
-                      time: formatUpcoming(
-                        Date.parse(at),
-                        'Asia/Shanghai',
-                        Date.parse('2026-10-27T08:00:00Z'),
-                        i18n.language
-                      ),
-                    }),
+                    label: describeScheduledSend(
+                      time,
+                      timeZone,
+                      SCHEDULED_SEND_NOW,
+                      t,
+                      i18n.language
+                    ),
                     onClick: () => setPicker(true),
                   }
                 : undefined
@@ -901,19 +911,21 @@ function ScheduledSendPreview({ pickerInitiallyOpen = false }: { pickerInitially
         <ScheduledMessageTimeDialog
           finalFocus={promptRef}
           onRemoveTime={
-            at
+            time
               ? () => {
-                  setAt(null);
+                  setTime(null);
                   setPicker(false);
                 }
               : undefined
           }
-          at={at}
-          timeZone="Asia/Shanghai"
-          now={Date.parse('2026-10-27T08:00:00Z')}
+          at={time?.at ?? null}
+          repeat={time?.repeat}
+          allowRepeat
+          timeZone={timeZone}
+          now={SCHEDULED_SEND_NOW}
           onClose={() => setPicker(false)}
           onApply={(value) => {
-            setAt(value);
+            setTime(value);
             setPicker(false);
           }}
         />
@@ -924,6 +936,35 @@ function ScheduledSendPreview({ pickerInitiallyOpen = false }: { pickerInitially
 export const ScheduledSend: Story = { render: () => <ScheduledSendPreview /> };
 export const ScheduledSendTimePicker: Story = {
   render: () => <ScheduledSendPreview pickerInitiallyOpen />,
+};
+/** Dropped on a day stop: the readout, the thumb and the field agree. */
+export const ScheduledSendThreeDays: Story = {
+  render: () => (
+    <ScheduledSendPreview pickerInitiallyOpen initial={{ at: '2026-10-30T08:00:00.000Z' }} />
+  ),
+};
+/** Past the scale: the thumb rests at the end and the field holds the date. */
+export const ScheduledSendBeyondAWeek: Story = {
+  render: () => (
+    <ScheduledSendPreview pickerInitiallyOpen initial={{ at: '2026-11-12T01:30:00.000Z' }} />
+  ),
+};
+export const ScheduledSendRepeating: Story = {
+  render: () => (
+    <ScheduledSendPreview
+      pickerInitiallyOpen
+      initial={{ at: '2026-10-28T08:00:00.000Z', repeat: { every: 3, unit: 'days' } }}
+    />
+  ),
+};
+export const ScheduledSendRepeatingDark: Story = {
+  globals: { theme: 'dark' },
+  render: () => (
+    <ScheduledSendPreview
+      pickerInitiallyOpen
+      initial={{ at: '2026-10-28T08:00:00.000Z', repeat: { every: 3, unit: 'days' } }}
+    />
+  ),
 };
 export const ScheduledSendDark: Story = {
   globals: { theme: 'dark' },
