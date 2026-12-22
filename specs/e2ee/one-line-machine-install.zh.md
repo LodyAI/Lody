@@ -7,7 +7,7 @@ Translation: current
 
 ## 场景
 
-成员要把一台服务器加入加密工作区。目前要分三步：
+成员要把一台服务器加入加密工作区。没有本流程时要分三步：
 
 1. 安装 Lody。
 2. 在 10 分钟内运行 `lody machine pair --offer …`。
@@ -30,7 +30,7 @@ token 会安装受管服务，"连接机器"对话框实时跟踪进度。本 Sp
 自己立即执行的密钥轮。所以下面的协议时序图和现在一样；变化在于服务器如何安装和运行，
 以及用户看到什么。
 
-| #   | 现在                                                                   | 本 Spec 之后                                                                     |
+| #   | 此前                                                                   | 本 Spec 之后                                                                     |
 | --- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
 | 1   | 两条命令：先安装 Lody，再运行 `lody machine pair --offer …`            | 一条带 `--e2ee-offer` 的安装器命令                                               |
 | 2   | 配对后 CLI 在同一终端前台运行 `lody start --paired-workspace`          | 受管后台服务，登录/开机自启（[#4191](https://github.com/LodyAI/Lody/pull/4191)） |
@@ -101,7 +101,7 @@ sequenceDiagram
   `account/workspace` 引用。
 - 沿用现有安装器契约：校验过的 capsule、固定入口、只有经同意或 `--replace` 才停止
   已占用的 Host、命令 shim。跳过账号登录，因为加密配对使用自己的设备级凭据（见
-  [远端配对笔记](../../.agents/notes/proposed/feature/2026-10-27-e2ee-remote-machine-pairing.zh.md#服务访问与运行)）。
+  [远端配对笔记](../../.agents/notes/implemented/feature/2026-10-27-e2ee-remote-machine-pairing.zh.md#服务访问与运行)）。
 - 终端输出保留现有配对步骤（摘要、估计位置、等待状态）。结尾是"已在后台运行，等待
   密钥""已在后台运行"，或给出准确的重试命令且不启动服务。
 
@@ -144,7 +144,7 @@ claim 并批准。访客或非个人设备不能生成命令。批准会追加�
 提供的元数据（城市、地区、国家），签名后转发给配对后端，不使用任何第三方查询服务。
 原始 IP 从不保存、不写入配对记录、不返回给客户端，也不显示。只保留这几个粗粒度字段，
 存在配对会话上；完成、取消、冲突或过期时清除，这与
-[远端配对笔记](../../.agents/notes/proposed/feature/2026-10-27-e2ee-remote-machine-pairing.zh.md#位置)
+[远端配对笔记](../../.agents/notes/implemented/feature/2026-10-27-e2ee-remote-machine-pairing.zh.md#位置)
 已有的要求一致。目前字段是城市和国家，地区是新增字段。位置标为大致值，任何字段都
 可能未知。它描述的是 claim 来自的网络：VPN、代理、Tor、公司出口或运营商级 NAT 可能
 让它离服务器很远，云服务器常显示为云厂商的区域或总部所在地。
@@ -200,7 +200,7 @@ daemon 的租约规定每个系统用户只有一个 Host，这一点不变。�
 | 命令泄露（shell 历史、截图、CI 日志）                                          | 一次性、签名的 30 分钟有效期、显式批准，以及位置、主机名和操作系统显示；攻击者若抢先 claim，真正的服务器会明确失败："已被另一台机器使用"。     | 不看就批准的人会接纳这台机器。MAC 在这里帮不上忙，因为泄露的命令也把机密给了攻击者。有效期变长，这个窗口也随之变大。       |
 | 同机其他用户在安装期间读取进程参数                                             | 安装时间短，载荷只能用一次。                                                                                                                   | `sh -s -- --e2ee-offer` 参数在运行期间对进程列表可见，与现在的 `--auth` 暴露面相同。                                       |
 | 针对批准者的钓鱼（"把命令发我，我帮你配服务器"）                               | 批准需要生成会话和一次点击；提示文案；位置、主机名和操作系统显示。                                                                             | 对愿意配合的批准者进行的社会工程。主机名可以伪造，所以标为未验证。                                                         |
-| 针对服务器所有者的钓鱼（攻击者的一行命令把受害者的服务器配对进攻击者的工作区） | 必须做到：claim 之前，终端写明服务器将加入的账号和工作区（目前只打印工作区 ID）。服务以执行命令的系统用户身份运行。                            | 运行陌生人的 `curl \| sh` 本身就交出了代码执行权；配对还会让攻击者持久地在这台机器上执行 agent，所以终端输出必须毫无歧义。 |
+| 针对服务器所有者的钓鱼（攻击者的一行命令把受害者的服务器配对进攻击者的工作区） | 必须做到：claim 之前，终端写明服务器将加入的账号和工作区。服务以执行命令的系统用户身份运行。                                                   | 运行陌生人的 `curl \| sh` 本身就交出了代码执行权；配对还会让攻击者持久地在这台机器上执行 agent，所以终端输出必须毫无歧义。 |
 | 恶意或被攻破的服务端替换机器                                                   | offer 有设备签名；claim 用服务端从不可见的机密做 MAC 校验；双方各自计算摘要；接纳是签名的账本记录。                                            | 可用性，以及未验证的显示字段：服务端可以拒绝、拖延，或篡改主机名、操作系统和位置。                                         |
 | 重放旧命令或旧 claim                                                           | `pairingSessionId` 只能占用一次；`expiresAt` 有签名并被强制执行；终态回执使会话失效；接纳是幂等的；重复使用的密钥会被拒绝（formats-v1 §3.3）。 | 除泄露窗口外暂无已知风险。                                                                                                 |
 | 克隆的虚拟机镜像                                                               | 写进镜像或 cloud-init 的命令最多配对一个实例，其他实例会明确失败。                                                                             | 克隆已配对的磁盘会复制其身份和凭据。检测这种情况不在目标内；每个克隆需重新配对，并撤销共享身份。                           |
@@ -276,8 +276,7 @@ daemon 的租约规定每个系统用户只有一个 Host，这一点不变。�
 
 1. 受管服务和列表形式的模式记录（#4191）。
 2. 安装器参数和 30 分钟有效期。
-3. 在接纳时启动服务，由 daemon 在后台完成激活。目前机器只在密钥安装后才写入引导
-   记录，并且只有配对命令会完成激活。
+3. 在接纳时启动服务，由 daemon 在后台完成激活。
 4. claim 和批准界面中的主机名、操作系统和地区。
 5. 每个 daemon 服务多个已配对工作区。
 
@@ -285,14 +284,14 @@ daemon 的租约规定每个系统用户只有一个 Host，这一点不变。�
 
 - **预期行为。** 本草案。
 - **已检查的实现：**
-  - offer 签名、仅存内存的 `claimSecret`、当前 10 分钟的 `expiresAt` 与 MAC 门禁，
+  - offer 签名、仅存内存的 `claimSecret`、30 分钟的 `expiresAt` 与 MAC 门禁，
     以及接纳后批准设备自己立即执行的密钥轮：`packages/e2ee-client/src/remote-machine.ts`；
   - 载荷与 claim MAC v1（`lody-e2ee/remote-machine-claim-mac/v1\0`）：
     `packages/shared/src/e2ee-remote-pairing.ts`，由 #3986 引入，包括状态中的
     `location` 字段（国家和城市）；
-  - CLI 的 claim、10 分钟密钥等待（`KEY_WAIT_MS`），以及激活后才保留引导记录：
-    `apps/cli/src/lib/e2ee/remote-pairing.ts`；claim 前只打印工作区 ID，以及 `main` 上
-    配对后前台运行 `lody start --paired-workspace`：`apps/cli/src/commands/machine-pair.ts`；
+  - CLI 的 claim、30 秒前台密钥等待（`FOREGROUND_KEY_WAIT_MS`），以及 claim 前显示的账号和工作区：
+    `apps/cli/src/lib/e2ee/remote-pairing.ts`；配对后启动受管服务：
+    `apps/cli/src/commands/machine-pair.ts`；
   - 单工作区机器端口和 Fleet 范围：`apps/cli/src/lib/cloud-cli-port.ts` 中的
     `createCloudE2eeMachinePort`，`apps/cli/src/lib/lody-fleet.ts` 和
     `apps/cli/src/lib/remote-bridge.ts` 中的 `e2eeMachineScope`；

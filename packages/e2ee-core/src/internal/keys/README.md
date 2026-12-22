@@ -38,7 +38,7 @@ or structural objects cannot export or substitute key material.
 
 ## Envelopes
 
-Canonical `AAD || enc32 || ct48 || signature64` under `lody-e2ee/epoch-env/v1\0`.
+Canonical `AAD || enc1120 || ct48 || signature96` under `lody-e2ee/epoch-env/v3\0`.
 The expected genesis, epoch, sender and recipient come from the caller; the
 frame cannot choose them.
 
@@ -64,13 +64,13 @@ same epoch is the only cleanup condition. Backend rules and wire schemas:
 
 ## Reports
 
-`reports.ts` keeps the canonical `key-installed/v1` report bytes: a
+`reports.ts` keeps the canonical `key-installed/v2` report bytes: a
 recipient-signed claim bound to workspace, epoch commitment, source and repair
 revision. It proves neither key persistence nor honest server storage.
 
 ## Tests and vectors
 
-`test/keys/*` exercise these pieces through the workflows with real Ed25519,
+`test/keys/*` exercise these pieces through the workflows with real P-384,
 HPKE and SQLite, child processes and explicit signals. Regenerate the synthetic
 history vectors only in an isolated Python environment:
 

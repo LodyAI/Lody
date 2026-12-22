@@ -31,8 +31,7 @@ _Requires `WorkspaceScope`, `LedgerFeedStore`. Options: origin, expected
 checkpoint, budget._
 
 The local verified copy of the ledger. The origin is the genesis record, a
-checkpoint join (see below), or an endorsed snapshot whose `trust` is supplied
-again on every open. Opening
+checkpoint join (see below), or a [retained state](#retained-feed-origin). Opening
 re-verifies every stored byte up to the independently supplied `expected`
 checkpoint. `accept(page, checkpoint)` verifies a `LedgerFeedSource` page,
 rejecting duplicate, older or rewound pages, and appends it atomically. The
@@ -406,14 +405,14 @@ failures propagate.
 
 ### Retained feed origin
 
-A retained origin contains this caller's local v6 export and source `offset`.
+A retained origin contains this caller's local v7 export and source `offset`.
 It preserves provenance, every verified hash already held by that view, and original
 epoch publications as a length-delimited binary table, without the CBOR array count limit.
 The retained codec and feed adapters share a 64 MiB ceiling; each feed still enforces
 its configured byte budget. Rebase therefore cannot discard anchors used by pending submissions,
 candidates or installations. These retained facts remain bounded by the feed byte budget;
 capacity failure preserves the existing cache and journals. Remote snapshots, comparison
-digests and local retained envelopes use v6. Snapshot imports invent no older hashes or
+digests and local retained envelopes use v7. Snapshot imports invent no older hashes or
 publications: current keys can arrive through the ordinary authenticated mailbox, and
 later ledger publications enable staging discovery normally.
 

@@ -1,6 +1,6 @@
 ---
 title: Notifications
-description: Configurez les notifications bureau, navigateur et push mobile de Lody pour les tours terminés, approbations, questions et erreurs — ainsi que la mise en pause automatique sur téléphone lorsque vous travaillez sur ordinateur.
+description: Configurez les notifications bureau, navigateur et push mobile de Lody pour les tours terminés, approbations, questions et erreurs — ainsi que la mise en pause automatique sur téléphone tant que Lody est ouvert sur votre ordinateur.
 ---
 
 # Notifications
@@ -14,7 +14,7 @@ Lody vous alerte sur ordinateur, navigateur et mobile lorsqu'un agent de code te
 Dans l'**application de bureau** comme dans le **navigateur sur ordinateur**, ouvrez **Paramètres → Préférences → Conversations** :
 
 - **Activer les notifications :** Active les alertes bureau ou navigateur pour les mises à jour de session.
-- **Mettre en pause les notifications téléphone pendant l'utilisation de cet ordinateur :** Lorsqu'elle est activée sur ordinateur, cette option masque sur votre téléphone les notifications push de fin de tâche tant que Lody Desktop est au premier plan — tout en **continuant d'alerter votre téléphone pour les demandes d'approbation et questions** qui bloquent l'agent.
+- **Mettre en pause les notifications sur téléphone tant que Lody est ouvert sur cet ordinateur :** Lorsqu'elle est activée sur ordinateur, votre téléphone ne reçoit aucune notification push tant que l'application de bureau Lody est ouverte, y compris les demandes d'approbation et les questions. Elles reprennent lorsque l'ordinateur se met en veille, se verrouille ou que vous quittez Lody.
 
 Sur l'**application mobile**, [installez Lody sur iOS ou Android](/fr/docs/mobile) et activez les notifications push dans **Paramètres → Préférences**.
 
@@ -22,9 +22,9 @@ Sur l'**application mobile**, [installez Lody sur iOS ou Android](/fr/docs/mobil
 
 | Événement | Bureau au premier plan | Bureau en arrière-plan | Push mobile |
 | --- | --- | --- | --- |
-| **Tour terminé** | Discret (visible dans la fenêtre) | Notification bureau / navigateur | Alerte push (mise en pause si **Mettre en pause les notifications téléphone pendant l'utilisation de cet ordinateur** est activé et que le bureau est actif) |
-| **Approbation requise** | Invite d'approbation intégrée | Notification bureau / navigateur | Alerte push (jamais masquée par le focus bureau) |
-| **Question de l'agent** | Invite de question intégrée | Notification bureau / navigateur | Alerte push (jamais masquée par le focus bureau) |
+| **Tour terminé** | Discret (visible dans la fenêtre) | Notification bureau / navigateur | Alerte push |
+| **Approbation requise** | Invite d'approbation intégrée | Notification bureau / navigateur | Alerte push |
+| **Question de l'agent** | Invite de question intégrée | Notification bureau / navigateur | Alerte push |
 | **Échec / erreur** | Avis d'erreur intégré | Notification bureau / navigateur | Alerte push |
 
 ## Configuration des permissions par plateforme

@@ -70,8 +70,6 @@ tag 5 then tag 7 would be; tag 13 checkpoints occupy positions 129·k only. The 
 domains above become permanent at the first production creation; see the
 [independent vector](../../../test/ledger-v2-vector.json) and
 [format compatibility](../../../../../specs/e2ee-foundations.md#format-compatibility).
-The [post-quantum signature proposal](../../../../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
-would change the arrays, domains and signatures above before then.
 
 Join `expiresAt` remains a signed nullable field; pure historical replay does not
 consult a current wall clock. Online request expiry/admission belongs to a future
@@ -95,8 +93,7 @@ view, not an inspection object. Snapshot endorsement/import uses the separate en
 
 [Extraction and reproduced defects](../../../../../.agents/notes/implemented/architecture/2026-10-11-e2ee-ledger-records.md)
 and [source fingerprints](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/packages/e2ee-core/src/ledger/provenance.json). Run package `typecheck` and `test`;
-`test/ledger/replay.test.ts` signs fixed synthetic seeds with native Node Ed25519,
-independent of the production verifier, and exercises the public ledger subentry.
+`test/ledger/replay.test.ts` signs fixed synthetic seeds and exercises the public ledger subentry.
 
 [Historical-author trust decisions](../../../../../.agents/notes/implemented/architecture/2026-10-15-e2ee-current-decisions.md#trust-and-authority).
 
@@ -163,7 +160,7 @@ database tampering is outside the whitepaper's threat model. Behavior:
 Current tag8 is `[8, membershipId, nextEpoch, commitment, previousEpochKey]`.
 It removes a non-Owner member and all its current devices while installing the
 next commitment/history packet in one transition. Only the pre-state Owner's
-personal device may sign it. Current snapshot v6 contains the resulting
+personal device may sign it. Current snapshot v7 contains the resulting
 members/devices, epoch, history packets and used identities; the same-point state
 digest is identical after full replay or independently qualified snapshot replay.
 Historical authors are retained when their history is available. No second snapshot

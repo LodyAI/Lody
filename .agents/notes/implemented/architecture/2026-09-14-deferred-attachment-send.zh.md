@@ -129,9 +129,9 @@ Layer 3 validation: full `TMPDIR=/private/tmp NODE_ENV=test pnpm check` passes, 
 
 - 消息级只保留一个短状态：`sessions.pendingMessageUploadFailed` 只显示“未发送”，并使用 `text-muted-foreground`。图标与文字已经表达含义；再把这行染红会在同一条消息里堆出三个红色信号。
 - 失败原因属于失败附件。只有没有附件携带原因时才显示 record 级原因，因此所有附件已就绪但 journal 失败时仍有解释，同时不会重复。
-- `FAILED_FRAME_CLASS`（`border-destructive/30 bg-destructive/[0.04]`）是失败的全部红色预算，且只由失败卡片使用。图标块、文件名和消息状态保持中性；整行只有卡片边框、一个 `AlertCircle` 和一条原因文字为红色。图片卡片用中性的 `bg-background/55` 遮罩保证任意照片上图标可读，不使用红色蒙层。
+- `failedFrame` 样式（30% 破坏色边框加 4% 破坏色填充）是失败的全部红色预算，且只由失败卡片使用。图标块、文件名和消息状态保持中性；整行只有卡片边框、一个 `AlertCircle` 和一条原因文字为红色。图片卡片用中性的 `bg-background/55` 遮罩保证任意照片上图标可读，不使用红色蒙层。
 - 没有卡片承载的原因使用 `PendingFailureNotice`，即 notice 尺寸的同一容器，而不是气泡下方零散的红字；重试或取消动作失败也复用它。
-- 已完成附件保持普通 Ready 卡片，因此部分成功仍清楚可见。文件卡与已投递的 `SessionFileCard` 共用 `getSessionFileIcon`，draft 与最终形态读作同一对象。
+- 已完成附件保持普通 Ready 卡片，因此部分成功仍清楚可见。
 - 上传、就绪、失败共享同一骨架：图标槽、名称加一行状态、尾部状态图标。进度条是贴在卡片底部的满宽流式条，始终占相同高度，非传输状态为空，保证三种状态高度不变。此前把它绝对定位在 padding 内会覆盖 40px 内容行并留下无关间隙，已移除。图片卡片把同一条放在缩略图和说明之间。量得图片卡始终为 198px、文件卡始终为 66px。三个尾部图标始终挂载，以 opacity/scale/blur（0→1、0.25→1、4px→0）在 300ms 内交叉淡入；只用 CSS 明确声明这些属性，不把 framer-motion 引入对话模块图。
 - 图片预览使用 1px `outline-black/10 dark:outline-white/10` 边缘；带色中性边会吸收下层表面颜色，看起来像污渍。
 - 两个动作不加按压缩放：共享 `Button` 与周边编辑、置顶、复制控件都没有这种反馈。

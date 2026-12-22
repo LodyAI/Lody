@@ -100,7 +100,7 @@ readiness are separate. Credentials and private keys never cross this port.
 
 ## Encrypted machine sharing
 
-`E2eeMachineSharingTransport` is an unconnected host transport interface using the
+`E2eeMachineSharingTransport` is a host transport interface using the
 canonical `@lody/cloud-api` DTOs. It supplies no provider or renderer capability.
 The host retains exact original frames, reconciles uncertain writes, verifies
 only the latest v4 policy with monotonic local pins and owns execution freshness before using the core

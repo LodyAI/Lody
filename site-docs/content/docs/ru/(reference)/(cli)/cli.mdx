@@ -119,7 +119,7 @@ lody logout                        # очистить локальные учё�
 | --- | --- |
 | `lody daemon start` | Запустить фоновый демон (`--auth`, `--machine-name`, `--skip-auth-check`) |
 | `lody daemon stop` | Корректно завершить текущие операции и остановить демон |
-| `lody daemon status` | Показать PID демона, идентификатор машины, версию и статус соединения |
+| `lody daemon status` | Показать PID демона, идентификатор машины и статус соединения |
 | `lody daemon logs` | Вывести свежие логи демона из `~/.lody/logs` (`-n, --lines <count>`, по умолчанию `50`) |
 | `lody daemon restart` | Остановить и перезапустить демон с сохранёнными параметрами запуска |
 | `lody daemon install` | Установить автономный бинарник как управляемую службу (`--auth`, `--start`, `--autostart`, `--replace`, `--no-modify-path`) |
@@ -183,7 +183,6 @@ lody app reset-cache --cancel # отменить запланированный 
 | `lody workspace members` | Список участников рабочего пространства (удобно для `lody today --member`) |
 | `lody workspace export --out <file>` | Экспортировать пакет рабочего пространства для повторного импорта (Owner и Admin; поддерживается `--offline`) |
 | `lody workspace import <file>` | Объединить пакет экспорта в рабочее пространство (`--dry-run`, `--yes`) |
-| `lody workspace reset-identity` | Сбросить локальный идентификатор рабочего пространства (`--reset-id <uuid>` для безопасных повторов) |
 
 ```bash
 lody workspace list

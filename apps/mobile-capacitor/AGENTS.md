@@ -35,8 +35,7 @@ Root `AGENTS.md` also applies.
 
 Shared `workspace-layout-utils.ts` applies the root offset. Child surfaces use
 only `var(--safe-area-bottom)`; never offset twice. Portal sheets/session drawers
-must lift themselves. Follow [keyboard ownership](AGENTS.md#keyboard-handling-the-core-invariant)
-for safe-area collapse, focus scrolling and platform-scoped vaul positioning.
+must lift themselves.
 
 ## Layout composition
 
@@ -69,9 +68,7 @@ See [composition and adoption](../../packages/platform/AGENTS.md#telemetry-priva
 - Register `lody` in iOS `CFBundleURLTypes` for OAuth and encrypted-device pairing;
   forward cold-launch and warm-open URLs and `NSUserActivity` through `ApplicationDelegateProxy`.
 - Keep OAuth's `lody://` custom scheme and native push `data.route` navigation
-  separate from browser links. See
-  [context/mobile-app-launch.md](AGENTS.md#app-launch-policy) for ownership
-  and rollout invariants.
+  separate from browser links.
 
 ## Startup appearance
 
@@ -151,8 +148,7 @@ before disposal. Reset clears caches; expiry stays 15m (usage: source end).
   Retired prefixed registrations require the updated client to reopen; existing prefixed
   activities must end and be recreated before remote updates resume. Account deletion
   cleans only original user IDs; retired version-prefixed cleanup is removed.
-- Direct APNs/FCM/Web Push configuration and test commands:
-  [PUSH_NOTIFICATIONS.md](BUILDING.md).
+- Push client configuration: [BUILDING.md](BUILDING.md#selectable-push-provider).
 - iOS registration reports the actual Bundle ID through `App.getInfo()`; the
   backend selects an allowlisted app configuration.
 - ActivityKit token uploads must wait for authenticated installation registration;

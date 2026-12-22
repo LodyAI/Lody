@@ -16,7 +16,7 @@ resource and callback protocols; see the [deep-link contract](../../specs/deep-l
 
 ## Recommended IDE Setup
 
-- [VSCode](https://code.visualstudio.com/) + [ESLint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint) + [Oxc](https://marketplace.visualstudio.com/items?itemName=oxc.oxc-vscode)
+- [VSCode](https://code.visualstudio.com/) + [Oxc](https://marketplace.visualstudio.com/items?itemName=oxc.oxc-vscode)
 
 ## Project Setup
 
@@ -125,9 +125,7 @@ build values use `LODY_SOURCE_SHA`, `LODY_NIGHTLY_BUILD_NUMBER`,
 `LODY_BUILD_RUN_ID`, `LODY_BUILD_TIMESTAMP`, and the reserved
 `LODY_NIGHTLY_VERSION`. A retry must restore its original candidate. Publication
 keeps immutable artifacts and a recoverable metadata journal. Historical two-repository
-records remain readable for recovery and version floors. At cutover, pass a
-`LODY_NIGHTLY_BUILD_NUMBER` above the old repository counter to preserve native
-version ordering; otherwise the new workflow run number is used. Mobile publication
+records remain readable for recovery and version floors. Mobile publication
 also uses the shared `.github/scripts/android-version-code.mjs` helper.
 
 ### Cloud browser login

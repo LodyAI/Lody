@@ -55,9 +55,6 @@ and refuses the append when building or storing it fails. Snapshot routes serve 
 the committed checkpoint carries, refuse recovery devices, and give a revoked bound device only
 checkpoints strictly before its invalidating record.
 
-Snapshot cache rows contain bytes, never independent qualification. Every read
-reverifies v1 with caller-pinned peer/role/position; no SQL-selected endorser or latest.
-
 Synthetic protection is a Lab-only known-key boundary, never native custody or
 production wrapping. Restricted A local restore reads installed protected originals;
 it must not silently reopen a historical envelope or relax new sender eligibility.

@@ -9,15 +9,14 @@ On the desktop and the daemon, local workspaces can already use the native
 loro-repo-rs engine for Workspace Meta, the `wf`/`mf`/`sr` Flock tables and the
 Session, `schedule-*` and Preview comment Loro documents. Section 9 adds Prompt
 Shortcuts, the Code Collab file index and Today pages. That path is behind a
-default-off switch. Cloud and encrypted (E2EE) workspaces still use the legacy
-JS loro-repo path.
+default-off switch. With the switch off, cloud and encrypted (E2EE) workspaces use
+the legacy JS loro-repo path.
 
 A user who signs in on that desktop expects their cloud and encrypted
 workspaces to behave as they do today. Their phone, the Web app and older
 desktops keep working in the same workspace. The server never sees plaintext.
 
-This Spec decides how the native engine joins those workspaces. It is a design
-only and changes no product code.
+This Spec decides how the native engine joins those workspaces.
 
 ## Owner decisions
 
@@ -463,7 +462,7 @@ of Lody domain concepts.
 
 | ID | Blocks | Primitive (draft) |
 | -- | ------ | ----------------- |
-| K0 | E2EE | **Host-resident keyring.** Today `ContentKeyring` runs in the napi client process, and the host protocol has no install request. Add install requests in binary frames: `keyringConfigure(ns, genesis)`, `keyringInstallEpoch`, `keyringSetSigner(ns, writer, signingKey)`, `keyringAdmit` and `keyringClear`. The host zeroizes on clear, drop, handoff and exit, and no request returns key material. |
+| K0 | E2EE | **Host-resident keyring.** Install requests in binary frames: `keyringConfigure(ns, genesis)`, `keyringInstallEpoch`, `keyringSetSigner(ns, writer, signingKey)`, `keyringAdmit` and `keyringClear`. The host zeroizes on clear, drop, handoff and exit, and no request returns key material. |
 | K1 | E2EE | **Writer-bound connections.** Only the connection that installed writer W's signing key may write or seal as W. |
 | K2 | E2EE | **Seal policy separate from admission:** `keyringSetSealEpoch(ns, epoch)` and `keyringHoldSealing(ns, writer)` / `release`. A hold keeps admission and older epochs, unlike `revokeWriterPubkey`. |
 | S1 | cloud | Per-room live interest and pull: `setRoomInterest(ns, rooms, {live})` and `syncRooms(ns, rooms)`. Fix the binary Loro-update subscription so that it counts as interest. |
@@ -489,8 +488,6 @@ Encrypted workspaces ship first (owner decision 2).
 | 1     | **Encrypted** workspaces on desktop and daemon, behind their own switch: the sync core (remotes after admission, token provider, live interest, legacy adoption, terminal drain), the install and notification table, pending-wipe cleanup, and renderer read gating. | Private E2E with a native device: persistence, snapshots, recovery, collaboration, the canary egress audit; layer-B `skew-convex-slow` (live rotation) and `transient-503`. A mixed native desktop and JS Web device. Host kill and handoff with reinstall. Removal while the host is down.                                              | Switch off (environment variables, or the remote switch on cloud builds): the legacy store re-syncs from the cloud and unuploaded rows are written back. | ~1700        |
 | 2     | Plaintext cloud workspaces on the same core.                                                                                                                                                                                                                          | CLOUDSYNC-001 and the cloud journeys with native on; layer-B WAN profiles; W6 clock skew; switch off and on again.                                                                                                                                                                                                                       | Same as phase 1.                                                                                                                                         | ~500         |
 | 3     | Default on after soak, then remove the legacy desktop and daemon path. Web and mobile are unchanged. `streams-crdt` stays: presence, machine-monitor and prompt-suggestions use it as ephemeral channels.                                                                                                                                                                  | Full `verify:release`.                                                                                                                                                                                                                                                                                                                   | Release revert.                                                                                                                                          | net negative |
-
-The private harness has no native device actor yet; phase 1 adds one.
 
 ## Open questions for the owner
 
@@ -525,8 +522,8 @@ None.
     [key rules](../packages/e2ee-core/src/internal/keys/AGENTS.md),
     [client rules](../packages/e2ee-client/AGENTS.md) and the
     [bootstrap guide](../.agents/docs/e2ee-workspace-bootstrap.md).
-- **Not executed.** Nothing has been run. The keyring's equality with core is
-  tested inside the SDK only against its own content-v0 reimplementation. Phase
-  0 replaces that with the real core package.
+- **Keyring equality with core:**
+  [`engine-keyring.test.ts`](../packages/e2ee-core/test/keys/engine-keyring.test.ts)
+  runs the SDK keyring against the real core package.
 - **Backend.** Backend-specific details are in the private repository's design
   document.

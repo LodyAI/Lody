@@ -1,6 +1,6 @@
 # E2EE 基础模块边界
 
-Status: approved · 后量子签名与带检查点的账本，白皮书 0.21（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)、[v1 字节格式](e2ee/formats-v1.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
+Status: approved · 后量子签名与带检查点的账本，白皮书 0.21（[提案](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)、[v1 字节格式](e2ee/formats-v1.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)
 Translation: current
 
@@ -24,8 +24,8 @@ Translation: current
 每台设备在每个工作区各持有一套密钥：X-Wing 加密密钥、ECDSA-P384 设备签名密钥、
 控制密钥（ML-DSA-65 加另一把不同的 ECDSA-P384 密钥），以及只用作 iroh EndpointId 的
 Ed25519 传输密钥。设备的 32 字节 deviceId 是这四把公钥的 SHA-256 指纹，所以换任何一把
-密钥都会变成一台新设备。记录签名者、帧头、执行意图和快照行，在当前实现放 Ed25519 公钥
-的地方改放 deviceId（[提案 §2–§3](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#2-设备密钥)）。
+密钥都会变成一台新设备。记录签名者、帧头、执行意图和快照行都携带
+deviceId（[提案 §2–§3](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#2-设备密钥)）。
 
 调用方提供独立可信的组织创世哈希、文档资源、密钥代次和用途，并按帧中的 deviceId
 从自己已验证的账本状态取得签名者的设备 P-384 公钥。不能因为字段出现在数据包或 URL
@@ -33,7 +33,7 @@ Ed25519 传输密钥。设备的 32 字节 deviceId 是这四把公钥的 SHA-25
 版本字节 1、u32be 组织代次、u16be 文档代次、32 字节签名者 deviceId、24 字节 nonce、
 密文及标签、96 字节 ECDSA-P384 签名（开销 175 字节），所有内容域都在 `/v1`。快照用途
 在签名者字段之后插入 u16be 长度和精确 ASCII continuationOffset，开销为 175 + 2 + offset
-字节。v1 的精确字节随第 1 阶段测试向量确定；已实现的 v0 格式（32 字节 Ed25519 公钥、
+字节。v1 的精确字节由独立测试向量固定；此前的 v0 格式（32 字节 Ed25519 公钥、
 64 字节签名、开销 143 字节）记录在[附录](#内容帧与-api-细节)。整个头同时绑定进签名与 AAD。
 文档上下文绑定创世哈希和资源；用途及可选外部绑定参与认证。
 四种文档更新／快照用途共享密钥派生上下文，但不共享认证字节。
@@ -41,16 +41,16 @@ Ed25519 传输密钥。设备的 32 字节 deviceId 是这四把公钥的 SHA-25
 公有字节值复制输入输出。规范 CBOR 拒绝非规范编码、尾随数据和不支持的类型，
 并限制总大小、嵌套深度和数组长度。
 
-E2EE 签名不使用 Ed25519 或其他 256 位曲线（[提案 §4–§5](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#4-控制面复合签名)）。
+E2EE 签名不使用 Ed25519 或其他 256 位曲线（[提案 §4–§5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#4-控制面复合签名)）。
 控制签名是 RFC 10073 的 ML-DSA-65 与 ECDSA-P384 复合签名，覆盖账本记录（含检查点）、
 持有证据、机器共享策略和成员邀请 offer；只有两个组件都验证通过、且 ECDSA 组件是 low-S，
 才算有效。其余设备签名（内容帧和 RPC 帧、执行意图、信封外层签名以及其他由设备签名的
 对象）使用另一把独立的设备密钥：ECDSA-P384 配 SHA-384，编码为固定 96 字节的 `r||s`，
 并规范成 low-S。验证方在调用任何库之前先检查输入：公钥必须是 97 字节、以 `0x04` 开头、
 两个坐标都小于 p 并且落在曲线上，签名必须满足 1 ≤ r < n 且 1 ≤ s ≤ (n − 1)/2，这样
-WebCrypto 和托管侧 JavaScript 接受的集合完全相同。已实现的严格 Ed25519 前置检查（拒绝
+WebCrypto 和托管侧 JavaScript 接受的集合完全相同。此前的严格 Ed25519 前置检查（拒绝
 坏签名、非规范或带额外扭转分量的点、单位元 A 和 R 以及 S ≥ L，纯实现和原生实现都执行）
-在不再有代码验证 Ed25519 E2EE 签名之后退出 E2EE 路径。
+已退出 E2EE 路径，因为不再有代码验证 Ed25519 E2EE 签名。
 
 签名有效只是一项前提。基础原语（`@lody/e2ee-core/protocol`）不验证当前成员身份、新鲜度、写权限、
 快照历史或服务端接纳条件。独立 AEAD 原语使用 HKDF-SHA-256 派生绑定上下文的内容钥，
@@ -63,8 +63,8 @@ info `lody-e2ee/hpke-epoch/v2\0` 与账本规范四字段 AAD `[genesis, epoch, 
 仅把 32 字节代次钥按 1,216 字节 X-Wing 公钥封成 `enc1120/ct48`（信封帧上限 2,048 字节），
 接收外部持有的不透明设备密钥句柄，不提供投递或安装工作流。信封外层签名是
 `lody-e2ee/epoch-env/v3\0` 域下的 96 字节 ECDSA-P384 设备签名，账本规范 CBOR 允许
-`MAX_BSTR_BYTES = 4096`，创世记录携带创建者的完整密钥组，其精确元组随第 1 阶段测试向量确定。
-已实现的 X-Wing 格式则使用 `epoch-env/v2` 下的 Ed25519 外层签名、`MAX_BSTR_BYTES = 2048`
+`MAX_BSTR_BYTES = 4096`，创世记录携带创建者的完整密钥组，其精确元组由独立测试向量固定。
+此前的 X-Wing 格式则使用 `epoch-env/v2` 下的 Ed25519 外层签名、`MAX_BSTR_BYTES = 2048`
 和创世七元组 `[1, suiteId=1, signer, userId, membershipId, encryptionPublicKey(1216B),
 epochCommitment]`。
 封装必须取得宿主安全随机数；异步原生操作完成后清理临时副本，取消等待清理。
@@ -76,7 +76,7 @@ WebCrypto（用不可导出的密钥做 P-384 签名）里执行，没有纯 Jav
 原生代码只有两处例外：iroh 持有传输密钥；桌面和机器上的[原生引擎](native-engine-cloud-e2ee.zh.md)
 用核心为它派生的设备 P-384 私钥签内容帧。引擎拿不到签名种子，所以推不出控制密钥，也产生不了
 控制签名。只用公开数据的验签，在没有 WebAssembly 的地方（例如托管后端的隔离环境）可以使用成熟库的
-JavaScript 实现（[提案 §13](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#13-运行时)）。
+JavaScript 实现（[提案 §13](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#13-运行时)）。
 
 ## 实时 RPC 与 presence（M5 评审草案）
 
@@ -167,7 +167,7 @@ MVP presence，它不携带链头。
 
 **RPC 上限选择——owner 已批准（2026-10-28）：** 正文上限是 1 MiB 帧上限减去内容帧开销，
 不是 1 MiB 另加该开销：0.21 修订下的内容 v1 最多 **1,048,401 字节**（`1,048,576 - 175`），
-已实现的内容 v0 为 1,048,433 字节（`1,048,576 - 143`）。请求正文大小是 `31 + methodBytes + paramsBytes`；响应
+此前的内容 v0 为 1,048,433 字节（`1,048,576 - 143`）。请求正文大小是 `31 + methodBytes + paramsBytes`；响应
 正文是 `58 + payloadBytes`。传输外层封装不计入上述 RPC 内容帧上限；通用文档
 内容上限不变。
 
@@ -207,7 +207,7 @@ E2EE 没有生产数据，因此该格式不做兼容。
 （98 → 170 字节）：签名是 `lody-e2ee/execution-intent/v2\0` 域下的 ECDSA-P384 设备签名，同时覆盖
 一份账本声明，即签名者已核验的账本位置和链头。定时任务声明携带的是它签名时的账本声明。只有在
 签名和签名者的执行权限都核验通过之后，机器才把声明和自己已核验的链比较
-（[提案 §9](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#9-分叉检测)）：
+（[提案 §9](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#9-分叉检测)）：
 一致时继续执行；该位置尚未知（机器落后，或是从更晚的检查点加入的）时也继续执行，等该位置
 可以核验时再查；在该位置有不同的已核验链头时，拒绝这条输入，并把签名意图作为证据记录下来给
 机器主人看。来自机器主人自己成员身份下设备的冲突声明，还会让机器停止为该工作区启动新输入，
@@ -246,10 +246,10 @@ requestDigest 是**完整原签名加密请求**的 SHA-256，只用于对应一
 session（0.21 修订下改为设备 P-384 签名，域版本号加一），不是 machineId 证明。
 
 同工作区同 machineId 最多一台有效设备。替换须指定同成员、同 machineId 当前有效
-设备，在同一签名记录撤销该设备。内嵌持有签名的当前冻结前机器 tag4／possession 格式已经
-实现，不新增操作或 capability 声明；0.21 修订下 tag4 改为携带新设备的密钥组及其持有证据的
-摘要（[提案 §6–§7](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#7-持有证据移出账本)）。见[权限账本契约](e2ee/permission-ledger.zh.md)和公开
-[机器绑定决定](../.agents/notes/proposed/architecture/2026-10-27-e2ee-machine-ledger-binding.zh.md)。
+设备，在同一签名记录撤销该设备。此前内嵌持有签名的冻结前机器 tag4／possession 格式
+不新增操作或 capability 声明；0.21 修订下 tag4 改为携带新设备的密钥组及其持有证据的
+摘要（[提案 §6–§7](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#7-持有证据移出账本)）。见[权限账本契约](e2ee/permission-ledger.zh.md)和公开
+[机器绑定决定](../.agents/notes/implemented/architecture/2026-10-27-e2ee-machine-ledger-binding.zh.md)。
 
 缺少所需 machineId 的旧开发账本不受支持：按当前格式重建。不保留旧机器文档同步
 兼容路径，不加旧解码器、迁移、元数据猜测或重签历史。生产没有需要兼容的加密工作区。
@@ -265,8 +265,7 @@ session（0.21 修订下改为设备 P-384 签名，域版本号加一），不�
 机器保留项目记录。工作区 Owner/Admin 无跨成员修改权；全团队包括未来合格成员，
 Guest/recovery 不执行。
 
-代次为当前连续原子替换链首次机器准入的设备标识（已实现格式中是其签名公钥，0.21 修订下是其
-deviceId），由真实账本包含关系与精确 replaces 链证明，服务端计数或资源元数据不能选定它。原子替换保留根和策略；撤销／移除后重新
+代次为当前连续原子替换链首次机器准入的设备标识（其 deviceId），由真实账本包含关系与精确 replaces 链证明，服务端计数或资源元数据不能选定它。原子替换保留根和策略；撤销／移除后重新
 准入即使成员／machineId 相同也有新根和资源，旧代永久关闭。恢复共享需要新明确所有者
 意图，从 1/null 父项开始，不导入旧授权、pin 或已删除策略历史。
 
@@ -274,7 +273,7 @@ current-only v3 签名策略绑定工作区 ID、genesis、machineId、所有者
 版本／前一原帧摘要、requestId、完整状态、personal 签名者与仅供描述的 issuedAt。
 独立业务签名／AAD 域和含代次资源复用既有 content-v0 加密、docEpoch 零，不改账本
 记录或状态格式。0.21 修订下策略属于信任根，改用控制签名而不是设备签名
-（[提案 §5](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#5-设备签名)）：
+（[提案 §5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#5-设备签名)）：
 密封的明文变成 `[policy, signerKeyBundle, compositeSignature]`，放在内容 v1 帧里；帧保留外层
 设备签名，托管后端不解密就能核对它；帧上限为密钥组和签名多出约 6.8 KB，策略本身的 CBOR 上限
 不变。同代内服务端 CAS 为原文定序，在同一事务核对当前账本代次及完整
@@ -299,7 +298,7 @@ pin 的版本；同版本必须同摘要，不要求中间策略历史。0.21 �
 owner 于 2026-10-28 已确认接受信任服务端不持续隐藏新 head 的前提；MVP 不新增签名
 新鲜度证明。重启或时钟不确定后需重新验证，不阻止无关内容／本地工作。
 机器共享宿主已为 CLI 执行这些读取、缓存与执行检查；产品启用另行决定，见
-[共享策略 proposed 决策](../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.zh.md)。
+[共享策略 proposed 决策](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.zh.md)。
 
 **派生工作（owner 于 2026-11-24 批准）。** 2026-10-31 owner 决定复用签名原件链，恢复共享成员轮次经机器派生的工作（子会话、
 chat、Role、续跑、agent 控制）。机器只在当前驱动轮次活跃、且目标为本机时写出这种输入，并在已签名的行内记录
@@ -331,7 +330,7 @@ claim 拒绝本机或已保存下限超前超过 600,000 ms 的情形；接受�
 `max(reference, retainedFloor)`。无参考时使用 `localNow` 并替换观测值，避免不可信的本机峰值在校时后锁死新请求。校时后，原期限内从未领取的帧可能重新获准；持久 ID 仍保证已开始的请求不会再次执行。
 不得信任帧时间。显式保留证据的 reset 可清除中毒下限，但保留已退役请求 ID；不延长
 原期限，不恢复新鲜度，也不授予重放权限。遵循公开
-[journal 恢复决定](../.agents/notes/proposed/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.zh.md)。
+[journal 恢复决定](../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.zh.md)。
 
 ### 路由与延迟验收
 
@@ -353,8 +352,7 @@ Owner 于 2026-10-28 将 iroh 移出 MVP，又于 **2026-11-10** 将其定为首
   账本签名密钥：设备的准入记录登记它，deviceId 覆盖它，拨号方从机器已验证的账本条目中查到它的
   EndpointId。传输密钥在 E2EE 里不签任何东西，传输身份也从不代表权限：接收方按每一帧的设备
   签名授权，所以监听方不需要 EndpointId 白名单
-  （[提案 §14](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#14-iroh)）。
-  当前实现仍把账本设备的 Ed25519 签名公钥用作 EndpointId。
+  （[提案 §14](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#14-iroh)）。
   只有可信宿主把传输种子交给原生传输层，后者从该种子算出 EndpointId，Endpoint 关闭时由其擦除自己的副本：Electron
   主进程和 CLI 在进程内交接；移动端由本来就持有种子的 WebView portable host 每个
   会话经一个用途受限的原生插件交出一次，插件只提供打开、连接状态、发送和接收。这次
@@ -402,13 +400,13 @@ journal 错误只阻断依赖它的工作；保留证据和原 cause，I/O 恢�
 
 ### 修订证据与限制
 
-[公开源码审计](../.agents/notes/proposed/architecture/2026-10-26-e2ee-realtime-contract.zh.md#源码审计与接线边界)
+[公开源码审计](../.agents/notes/implemented/architecture/2026-10-26-e2ee-realtime-contract.zh.md#源码审计与接线边界)
 将已合入原语、机器绑定和 schema-3 journal 钉在公开 main
 `76a4f28e8f22c0b405e57b731fb0a1e49c42d8a3`。已合入 #1990 的正文字节与独立向量钉在
 [PR-25 源码](https://github.com/LodyAI/Lody/blob/daee5751fde6698e50960ca6a5627191c887e297/packages/loro-streams-rpc/src/e2ee-wire.ts)
 和[向量](https://github.com/LodyAI/Lody/blob/daee5751fde6698e50960ca6a5627191c887e297/packages/loro-streams-rpc/tests/fixtures/e2ee-wire-v0.json)。
-这些固定点证明的是 content v0 字节；0.21 的格式（内容 v1、执行意图 v2、以传输公钥作
-EndpointId）既未实现，也还没有测试向量。
+这些固定点证明的是 content v0 字节；内容 v1 和执行意图 v2 已实现，
+独立测试向量在 `packages/e2ee-core/test/`。
 现有 presence 字段和 90 秒 TTL 见[共享 presence](../packages/shared/src/presence.ts)
 与[通道契约](loro-ephemeral-presence-channel.zh.md)。其通用 schema 仍允许自由文本
 status.detail；加密工作区发布白名单是接线要求，不是本次文档已经实现的行为。
@@ -419,7 +417,7 @@ status.detail；加密工作区发布白名单是接线要求，不是本次文�
 
 ## 格式兼容性
 
-**v1 向后兼容基线锁点。** 账本 v1（记录格式、签名与哈希域、检查点所承诺的授权状态摘要，以及[权限账本规范](e2ee/permission-ledger.zh.md)中的操作码）在生产部署第一次开放加密工作区创建时锁定其向后兼容基线，因为只有那时才会出现绝不能失效的历史账本。合入代码本身不会锁定它。在此之前格式仍可经所有者批准修改，并在同一改动中用独立生成器重新生成 `packages/e2ee-core/test/ledger-v1-vector.json`；此前在开发和测试环境创建的账本可能无法再通过验证。0.21 修订就是这样一次冻结前修改（[提案 §6](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#6-账本记录)）。记录 v2（`[body, controlSignature]`）取代记录版本号 1 及其 `sig/v1`、`rec/v1` 域：复合控制签名使用 `lody-e2ee/sig/v2\0`，记录哈希为只覆盖被签正文的 `SHA-256("lody-e2ee/rec/v2\0" || body)`，签名者是 deviceId。tag 12（`revokeDeviceAndPublishEpoch`）和 tag 13（`checkpoint`，恰好位于 129 的整数倍位置上）不经能力声明直接进入 v1 基础操作集；授权状态摘要独立于快照传输格式编版本号，随账本格式一起冻结。这次修订的测试向量由按第 1 阶段字节布局编写的独立生成器产生，开发和预发布环境的加密工作区需要重建。开放生产创建之前，必须先完成一次格式审查，确认记录结构、操作码、签名域、状态摘要编码，以及权限账本 §9 中的待定事项（恢复库编码、自撤设备后的换代衔接、恢复设备的登记顺序），都不需要改变现有记录的编码或验证方式。锁定生产 v1 向后兼容基线之后，样例永不重新生成，后续仅向前升级。
+**v1 向后兼容基线锁点。** 账本 v1（记录格式、签名与哈希域、检查点所承诺的授权状态摘要，以及[权限账本规范](e2ee/permission-ledger.zh.md)中的操作码）在生产部署第一次开放加密工作区创建时锁定其向后兼容基线，因为只有那时才会出现绝不能失效的历史账本。合入代码本身不会锁定它。在此之前格式仍可经所有者批准修改，并在同一改动中用独立生成器重新生成 `packages/e2ee-core/test/ledger-v2-vector.json`；此前在开发和测试环境创建的账本可能无法再通过验证。0.21 修订就是这样一次冻结前修改（[提案 §6](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#6-账本记录)）。记录 v2（`[body, controlSignature]`）取代记录版本号 1 及其 `sig/v1`、`rec/v1` 域：复合控制签名使用 `lody-e2ee/sig/v2\0`，记录哈希为只覆盖被签正文的 `SHA-256("lody-e2ee/rec/v2\0" || body)`，签名者是 deviceId。tag 12（`revokeDeviceAndPublishEpoch`）和 tag 13（`checkpoint`，恰好位于 129 的整数倍位置上）不经能力声明直接进入 v1 基础操作集；授权状态摘要独立于快照传输格式编版本号，随账本格式一起冻结。这次修订的测试向量由按第 1 阶段字节布局编写的独立生成器产生，开发和预发布环境的加密工作区需要重建。开放生产创建之前，必须先完成一次格式审查，确认记录结构、操作码、签名域、状态摘要编码，以及权限账本 §9 中的待定事项（恢复库编码、自撤设备后的换代衔接、恢复设备的登记顺序），都不需要改变现有记录的编码或验证方式。锁定生产 v1 向后兼容基线之后，样例永不重新生成，后续仅向前升级。
 
 **向后兼容的范围。** v1 在某个位置接受的每条记录，此后所有客户端都必须继续接受，字节、哈希和验证后的账本状态都不变。新增行为（包括放宽或扩展权限）只通过能力声明之后的记录或经 ReInit 链接至新账本向前演进，绝不破坏或改变既有 v1 记录的验证结果。
 
@@ -428,17 +426,17 @@ status.detail；加密工作区发布白名单是接线要求，不是本次文�
 - 新操作只有在同一账本更早的位置出现能力声明（操作标签 9）之后才合法。声明列出严格递增、非零的 u32 能力码，由 Owner 或 Admin 的个人设备签署，只增不减。不支持某项已声明能力的客户端，验证声明之前的记录，并在声明处以 `upgrade-required` 停止；不报告账本损坏，也不跳过这条记录。写入方和服务端拒绝自己不支持的声明，也拒绝使用此前未声明能力的操作。
 - 更换密码套件或其他创世级参数时，新建一个带新创世记录的账本。旧账本永不改写，只在末尾通过一项能力追加指向新账本的链接记录，与 MLS ReInit 关联替代组的方式相同。
 
-其余格式仍只支持当前格式。内容、日志、本地存储和快照格式都没有线上数据：每个入口仅支持当前格式；不增加旧格式解码、双读者、schema 升级、旧数据导入或兼容门面。快照总能从完整的 v1 历史重建，所以只要新的快照格式复现已冻结的状态摘要，快照格式变化就不会破坏账本兼容（0.21 修订下的第一种传输格式是快照 v7）；从检查点加入的客户端从这个加入锚点重放来重建本地状态，而不是从创世开始。不支持的格式直接失败，应用不得改写其 schema 或已提交证据。SQLite 在打开或关闭数据库时可以自行回滚未完成事务、执行 WAL checkpoint，包括应用尚未识别并拒绝不支持的版本之前；这些原生操作可以改变物理文件，但必须保留已提交的逻辑数据与格式。这不允许应用迁移或重建不支持的存储。宿主执行日志有一个窄范围的人工恢复例外：将不支持的库改名保留，报告证据路径，只有显式执行本机重置才新建日志。重置不导入或自动重执行归档请求；当前格式的请求 ID 在重置后仍禁止再次执行。可证明为空的首次创建中断可以继续初始化。详见 [MVP 恢复决定](../.agents/notes/proposed/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.zh.md)。当前存储的正常重开、同一当前格式内的账本历史验证与代次密钥历史恢复仍须保留。这项范围决定不选择待定的新格式，也不批准生产启用。
+其余格式仍只支持当前格式。内容、日志、本地存储和快照格式都没有线上数据：每个入口仅支持当前格式；不增加旧格式解码、双读者、schema 升级、旧数据导入或兼容门面。快照总能从完整的 v1 历史重建，所以只要新的快照格式复现已冻结的状态摘要，快照格式变化就不会破坏账本兼容（0.21 修订下的第一种传输格式是快照 v7）；从检查点加入的客户端从这个加入锚点重放来重建本地状态，而不是从创世开始。不支持的格式直接失败，应用不得改写其 schema 或已提交证据。SQLite 在打开或关闭数据库时可以自行回滚未完成事务、执行 WAL checkpoint，包括应用尚未识别并拒绝不支持的版本之前；这些原生操作可以改变物理文件，但必须保留已提交的逻辑数据与格式。这不允许应用迁移或重建不支持的存储。宿主执行日志有一个窄范围的人工恢复例外：将不支持的库改名保留，报告证据路径，只有显式执行本机重置才新建日志。重置不导入或自动重执行归档请求；当前格式的请求 ID 在重置后仍禁止再次执行。可证明为空的首次创建中断可以继续初始化。详见 [MVP 恢复决定](../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.zh.md)。当前存储的正常重开、同一当前格式内的账本历史验证与代次密钥历史恢复仍须保留。这项范围决定不选择待定的新格式，也不批准生产启用。
 
 ## 证据
 
 [模块入口](../packages/e2ee-core/README.md)、
 [固定向量与负例](../packages/e2ee-core/test/foundation.test.ts)、
 [来源指纹](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/packages/e2ee-core/provenance.json)。
-这些证据对应已实现的 Ed25519 和 content v0 格式。0.21 的意图来自
-[后量子签名提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)
-和[白皮书 0.21](e2ee/whitepaper.zh.md)，尚未实现，也未经验证；它的测试向量按
-[实施计划](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)第 1 阶段生成。
+这些证据对应此前的 Ed25519 和 content v0 格式。0.21 的意图来自
+[后量子签名提案](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)
+和[白皮书 0.21](e2ee/whitepaper.zh.md)；其格式已实现，独立测试向量在
+`packages/e2ee-core/test/`。
 
 ## 账本冻结前的机器身份
 
@@ -463,7 +461,7 @@ machineId（如有）和密钥组）：批准设备和托管后端都核验它�
 
 ## 账号级个人设备配对（owner 于 2026-11-01 批准）
 
-**增量状态：已批准。** owner Zixuan Chen（zxch3n）于 2026-11-01 批准本增量（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#账号级个人设备配对)）。批准不代表已实现、已部署或真机验收；实现之前，现有的显式配对交换仍是已发布的路径。字符串格式、安全论证和被否决的方案见[提案](../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md)。0.21 修订保留这一流程，改变的是它携带的内容和 N 的加入方式：请求行携带 N 的持有证据，批准把每个工作区的准入记录绑定为 N 的加入锚点，A 不再发布快照邀请（[提案 §7–§8](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)、[§11](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#11-配对)）。扫码或粘贴这个码也成为批准自动请求的唯一方式（[见下文](#当前工作区自动配对owner-于-2026-11-24-批准)）。
+**增量状态：已批准。** owner Zixuan Chen（zxch3n）于 2026-11-01 批准本增量（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#账号级个人设备配对)）。批准不代表已部署或真机验收。字符串格式、安全论证和被否决的方案见[提案](../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md)。0.21 修订保留这一流程，改变的是它携带的内容和 N 的加入方式：请求行携带 N 的持有证据，批准把每个工作区的准入记录绑定为 N 的加入锚点，A 不再发布快照邀请（[提案 §7–§8](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)、[§11](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#11-配对)）。扫码或粘贴这个码也成为批准自动请求的唯一方式（[见下文](#当前工作区自动配对owner-于-2026-11-24-批准)）。
 
 **场景。** 已登录用户在新设备 N 上打开一个加密工作区。桌面端和移动端自动开始；网页端只有在用户选择"请求访问"后才开始。N 为其账号列出的每个加密工作区各创建一个独立的受保护个人身份，然后生成一个新的 128 bit 秘密 S，并显示二维码和可复制的配对字符串，两者编码的都是 S。
 
@@ -512,7 +510,7 @@ S 从不发给服务端。服务端把请求转发给该用户已批准的个人
 
 **增量状态：已批准（owner 通过合入 [#2203](https://github.com/LodyAI/Lody/pull/2203) 批准，2026-11-02，`f2e3fbae`）。** 实现见 [#2240](https://github.com/LodyAI/Lody/pull/2240)。
 
-**0.21 修订取代本增量。** 检查点加入对所有批准方一视同仁：任何批准行都不带快照邀请，由 Member 批准的设备也像上文所述那样，从自己准入记录之前的最新检查点加入，不再从创世验证完整历史。本节其余内容记录的是基于背书的当前实现所对应的已批准增量。
+**0.21 修订取代本增量。** 检查点加入对所有批准方一视同仁：任何批准行都不带快照邀请，由 Member 批准的设备也像上文所述那样，从自己准入记录之前的最新检查点加入，不再从创世验证完整历史。本节其余内容记录的是此前基于背书的实现所对应的已批准增量。
 
 **问题。** 用户的任何一台活跃个人设备都可以批准，与用户的角色无关。Member 可以为自己的新设备追加个人 `AdmitDevice`，但不能为管理者快照背书，因此无法产生本节要求的签名快照邀请。没有这个增量，在某个工作区里只是 Member 的用户，就不能用账号级配对在那里添加第二台设备，只能退回按工作区的配对交换。
 
@@ -543,18 +541,18 @@ S 从不发给服务端。服务端把请求转发给该用户已批准的个人
 
 ## 保留的已验证状态（提议）
 
-在空闲的桌面级机器上，全量重放每条记录约 5.4 毫秒（4,096 条需 22 秒）；在已有 view 上追加一条约 5 毫秒。因此每次请求都从创世重放，对服务端和客户端都不可行。本节提议在 core 中增加一个入口，让一方从**自己**此前验证过的状态继续。它不改变账本 v1 的记录格式。详见[提议 note](../.agents/notes/proposed/architecture/2026-10-19-e2ee-retained-ledger-state.zh.md)。
+在空闲的桌面级机器上，全量重放每条记录约 5.4 毫秒（4,096 条需 22 秒）；在已有 view 上追加一条约 5 毫秒。因此每次请求都从创世重放，对服务端和客户端都不可行。本节提议在 core 中增加一个入口，让一方从**自己**此前验证过的状态继续。它不改变账本 v1 的记录格式。详见[提议 note](../.agents/notes/rejected/architecture/2026-10-19-e2ee-retained-ledger-state.zh.md)。
 
 - **导出。** `exportVerifiedState(view)` 返回规范的状态编码（与快照正文使用同一种确定性编码，因此同一状态只有一种字节表示），以及创世、长度、头哈希和 `stateDigest`。摘要只在导出时计算一次。
 - **恢复。** `restoreVerifiedState({ bytes, genesis, length, head, stateDigest? })` 按规范解码，对格式错误的输入返回带类型的错误。它不重新验证签名，也不重新校验密钥的曲线点：这些字节来自同一方自己的存储，该方本来就信任这份存储。调用方若传入与字节一起保存的 `stateDigest`，恢复会从字节重算摘要（一次 SHA-256，无需二次编码），不一致时以 `state-digest-mismatch` 失败。这能发现损坏或错配的行，但防不住能同时替换两者的写入方；不传摘要时行为不变。恢复出的 view 与导出时的 view 一样可以 `extendLedger`。
 - **权限范围。** 保留状态只对导出它的一方、只对该方自己的决定有效（服务端的写入准入、客户端的本地视图），绝不接受来自另一方的保留状态。接收别人的状态使用由加入路径的带外锚点担保的检查点快照；0.21 修订让背书快照和链头证明（`snapshot/v1`、`head-attest/v1`）退役（[白皮书 §5.2](e2ee/whitepaper.zh.md#52-可核对的顺序账本)）。
 - **衔接。** 新记录从保留的长度之后读取，第一条必须指向保留的头哈希。不一致说明外部存储被回滚或出现分叉，直接失败关闭。这项检查针对的是不受信任的存储，不是保留状态本身。
-- **完整性。** 保留状态必须包含验证下一条记录所需的全部重放事实，使结果与全量重放完全一致：所有曾登记的成员关系及其用户、所有曾登记的设备及其加密公钥和成员关系、当前角色与设备类型、已关闭的加入请求、epoch 状态、历史包，以及出现后的已声明能力。0.21 修订下，这就是授权状态摘要覆盖的事实集合（[提案 §10](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#10-授权状态摘要与快照格式-v7)）：以 deviceId 为键，新增每台设备各组件密钥的摘要和设备 P-384 公钥，以及机器代次事实。已用的密钥、成员 ID 和承诺就是这些表本身，每台曾登记的设备都保留历史作者。原始 epoch 发布记录不保留：恢复出的 view 报告其不可用，因此不能为恢复点之前发布的 epoch 暂存密钥。
-- **统一状态编码。** 保留状态、背书快照和比对摘要共用同一种授权状态编码，因此三种来源（完整重放、合格快照导入、保留状态恢复）在同一位置的状态、摘要和每台设备的作者都一致。0.21 修订下，检查点快照取代背书快照，共用的摘要变成检查点所承诺、安全码所绑定的规范授权状态摘要；它独立于快照和保留状态的编码单独编版本号，这些编码都必须复现它。提案没有确定恢复时的完整性检查是继续对保留字节做一次 SHA-256，还是重算这份摘要。保留状态外层只多一项验证来源，往返后保持不变，也绝不升级；恢复点之前的已验证哈希不保留。布局与验收见[紧凑状态记录](../.agents/notes/proposed/architecture/2026-10-20-e2ee-compact-ledger-state.zh.md)。
+- **完整性。** 保留状态必须包含验证下一条记录所需的全部重放事实，使结果与全量重放完全一致：所有曾登记的成员关系及其用户、所有曾登记的设备及其加密公钥和成员关系、当前角色与设备类型、已关闭的加入请求、epoch 状态、历史包，以及出现后的已声明能力。0.21 修订下，这就是授权状态摘要覆盖的事实集合（[提案 §10](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#10-授权状态摘要与快照格式-v7)）：以 deviceId 为键，新增每台设备各组件密钥的摘要和设备 P-384 公钥，以及机器代次事实。已用的密钥、成员 ID 和承诺就是这些表本身，每台曾登记的设备都保留历史作者。原始 epoch 发布记录不保留：恢复出的 view 报告其不可用，因此不能为恢复点之前发布的 epoch 暂存密钥。
+- **统一状态编码。** 保留状态、背书快照和比对摘要共用同一种授权状态编码，因此三种来源（完整重放、合格快照导入、保留状态恢复）在同一位置的状态、摘要和每台设备的作者都一致。0.21 修订下，检查点快照取代背书快照，共用的摘要变成检查点所承诺、安全码所绑定的规范授权状态摘要；它独立于快照和保留状态的编码单独编版本号，这些编码都必须复现它。提案没有确定恢复时的完整性检查是继续对保留字节做一次 SHA-256，还是重算这份摘要。保留状态外层只多一项验证来源，往返后保持不变，也绝不升级；恢复点之前的已验证哈希不保留。布局与验收见[紧凑状态记录](../.agents/notes/rejected/architecture/2026-10-20-e2ee-compact-ledger-state.zh.md)。
 - **摘要的用途。** `stateDigest` 用于跨方比对（comparison note）和后台审计。只有调用方提供时，恢复才校验它，代价是一次哈希，不做重新验证。
 - **后台审计（暂缓）。** 从创世全量重放并与保留的摘要比对，可以发现程序错误或存储损坏。它是可选项，不在本次范围内，也可以放在服务端请求运行时之外（例如读取已存账本和保留摘要的独立 worker）。若日后加入，不一致即视为事故，在解决前停止该账本的写入。
 - **格式。** 保留编码只支持当前格式，并带显式版本：保留状态外层版本 6、快照正文版本 6、摘要域 `snapshot-digest/v6`（版本 1 是紧凑布局之前的格式；版本 6 在 70 字节 `DEVICE_ROW` 中对所有历史设备保存加密公钥的 32 字节 SHA-256 摘要以保留 `usedEncKeys` 防重放，仅在 `activeEncryptionKeys` 中为活跃设备保存原始 1,216 字节 X-Wing 公钥）。其他版本以 `unknown-version` 失败；此时丢弃保留状态，并对 v1 历史做一次全量重放来重建。编码变化时提升这些版本。0.21 修订下，快照格式 v7 的 `DEVICE_ROW` 以 deviceId 为键，为每台曾被准入的设备保留各组件密钥的摘要和 97 字节的设备 P-384 公钥，只为在用设备另存加密公钥（1,216 B）、控制公钥（2,049 B）和传输公钥（32 B）；快照没有格式上的大小上限，分块传输，每块最多 2 MiB。保留状态的版本随之提升；从检查点加入的一方从自己的加入锚点重放重建，而不是从创世开始。
-- **读取。** 服务端返回历史分页时无需在读路径上验证，客户端会验证收到的内容。服务端的验证属于写入准入。0.21 修订下，写入准入覆盖每条追加的记录、每次准入的持有证据和每个检查点的状态摘要；服务端用自己核验过的状态生成检查点的快照，存好之后才接受检查点（[提案 §8](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)）。客户端按位置读取记录，同时覆盖冷归档和热段。
+- **读取。** 服务端返回历史分页时无需在读路径上验证，客户端会验证收到的内容。服务端的验证属于写入准入。0.21 修订下，写入准入覆盖每条追加的记录、每次准入的持有证据和每个检查点的状态摘要；服务端用自己核验过的状态生成检查点的快照，存好之后才接受检查点（[提案 §8](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)）。客户端按位置读取记录，同时覆盖冷归档和热段。
 - **本地存储。** 若采纳，客户端打开时可以恢复本地保留状态，而不必重新验证全部已存记录，这将取代下文所述的全量重新验证。
 
 ## 本地 epoch 保护边界
@@ -582,7 +580,7 @@ S 从不发给服务端。服务端把请求转发给该用户已批准的个人
 143 + 2 + offset 字节；整个头同时绑定进签名与 AAD。
 
 0.21 修订以同样方式用内容 v1 取代 content v0，不保留 v0 读端
-（[提案 §5](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#5-设备签名)）：
+（[提案 §5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#5-设备签名)）：
 帧头携带签名者的 deviceId，签名是 96 字节的 ECDSA-P384 设备签名，所有内容域从 `/v0` 升到
 `/v1`。docEpoch 仍为 0，四种文档用途仍共用一把叶密钥，快照帧仍在签名者字段之后保留长度和
 continuationOffset，并由签名和 AEAD 绑定。本节其余内容不变。
@@ -613,23 +611,23 @@ application/version 和固定 genesis/recipient 绑定，使用 WAL/FULL 与事�
 
 ## 当前工作区自动配对（owner 于 2026-11-24 批准）
 
-**0.21 修订：只用配对码批准。** [提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#11-配对)删除自动配对的 P-256 比对交换，6 位码也随之删除，因为比对码和配对秘密都只由这次交换得出：能在十分钟窗口内破解 P-256 的中继，可以替换设备公钥而不改变比对码；要让 6 位码路径抗量子，需要一个新的、基于 KEM 的协议。新设备仍会自动发起请求。批准时必须扫描或粘贴已有的 128 位配对码（二维码，或 28 个带校验位的字符），可走[账号级协议](#账号级个人设备配对owner-于-2026-11-01-批准)已批准的任一方向；扫码即加入保持下线。下文各段记录被这次修订取代的、已批准的 6 位码与扫码即加入修订。配对码批准沿用账号级确认步骤，每个工作区都可取消勾选。
+**0.21 修订：只用配对码批准。** [提案](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#11-配对)删除自动配对的 P-256 比对交换，6 位码也随之删除，因为比对码和配对秘密都只由这次交换得出：能在十分钟窗口内破解 P-256 的中继，可以替换设备公钥而不改变比对码；要让 6 位码路径抗量子，需要一个新的、基于 KEM 的协议。新设备仍会自动发起请求。批准时必须扫描或粘贴已有的 128 位配对码（二维码，或 28 个带校验位的字符），可走[账号级协议](#账号级个人设备配对owner-于-2026-11-01-批准)已批准的任一方向；扫码即加入保持下线。下文各段记录被这次修订取代的、已批准的 6 位码与扫码即加入修订。配对码批准沿用账号级确认步骤，每个工作区都可取消勾选。
 
-**从电脑添加手机（owner 于 2026-12-10 决定）。** 已批准的电脑把一次性配对码显示为二维码，手机在 Lody 内扫描，用户再在电脑上点“允许”。提供给 owner 的选项是：（A）扫码后在电脑上再点一次允许；（B）扫码本身就让手机加入。owner 回答“ok A”。因此扫码只提交请求：点击之前不签名，每个工作区都可取消勾选，关闭电脑上的对话框即作废该码。暂不支持系统相机。这使用已批准的 `approver-shows` 方向，不改协议。流程和限制见[所属笔记](../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md#从电脑添加手机2026-12-10)。
+**从电脑添加手机（owner 于 2026-12-10 决定）。** 已批准的电脑把一次性配对码显示为二维码，手机在 Lody 内扫描，用户再在电脑上点“允许”。提供给 owner 的选项是：（A）扫码后在电脑上再点一次允许；（B）扫码本身就让手机加入。owner 回答“ok A”。因此扫码只提交请求：点击之前不签名，每个工作区都可取消勾选，关闭电脑上的对话框即作废该码。暂不支持系统相机。这使用已批准的 `approver-shows` 方向，不改协议。流程和限制见[所属笔记](../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md#从电脑添加手机2026-12-10)。
 
-已批准的 UI 不再手动传递配对字符串：原生设备打开工作区即申请，用户在已有个人设备上输入新设备显示的六位码并一次批准；输入与本机派生的码一致才签名，连续输错三次即作废本次请求（owner 决定，2026-11-11），仅授予当前工作区。带承诺的临时密钥交换为原认证配对协议导出秘密，relay 只接收公开消息。双方绑定账号、工作区、genesis 和原十分钟期限，重试保留原文。核验码比较无法跳过：六位数字约有 20 位替换检测强度，不继承手动带外认证的 128 位强度。本协议增量已由 owner Zixuan Chen（zxch3n）于 2026-11-24 批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)），尚未经过独立外部密码学审计；原有已批准手动协议保持不变。[决策说明](../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md#当前工作区自动核验2026-11-10)记录顺序、生命周期及验证限制。
+已批准的 UI 不再手动传递配对字符串：原生设备打开工作区即申请，用户在已有个人设备上输入新设备显示的六位码并一次批准；输入与本机派生的码一致才签名，连续输错三次即作废本次请求（owner 决定，2026-11-11），仅授予当前工作区。带承诺的临时密钥交换为原认证配对协议导出秘密，relay 只接收公开消息。双方绑定账号、工作区、genesis 和原十分钟期限，重试保留原文。核验码比较无法跳过：六位数字约有 20 位替换检测强度，不继承手动带外认证的 128 位强度。本协议增量已由 owner Zixuan Chen（zxch3n）于 2026-11-24 批准（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)），尚未经过独立外部密码学审计；原有已批准手动协议保持不变。[决策说明](../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md#当前工作区自动核验2026-11-10)记录顺序、生命周期及验证限制。
 
-**扫码即加入（owner 于 2026-11-24 批准）。** 反向配对时，已有个人设备显示一个新的一次性配对码二维码。电脑在新设备请求到达时直接在批准窗口中显示，无需点击；手机在用户要求时显示；控制台的“添加设备”操作会立即显示。扫码本身即是批准：在该码下提交的请求验证通过后，显示二维码的设备立即为其可批准的全部工作区签名，不再经过手动确认中的警告与工作区勾选，并列出它无法批准的工作区。二维码可见期间暂停会话录制。新电脑还会把自动配对的六位核验码显示为二维码供手机扫描；扫描只代替手动输入，批准方仍比较该码并计算输错次数。剩余风险（owner 在“点击后才显示”的方案之外选择接受）：在十分钟有效期内看到该二维码的任何人（例如通过屏幕共享或摄像头）都能让自己的设备加入所列全部工作区及其历史；掌握账号密码者还可以发起请求让二维码出现。补救仍依靠新设备通知与撤销。owner Zixuan Chen（zxch3n）已于 2026-11-24 批准本修订（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)）。[决策说明](../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md#扫码即加入2026-11-12)记录决定及其局限。
+**扫码即加入（owner 于 2026-11-24 批准）。** 反向配对时，已有个人设备显示一个新的一次性配对码二维码。电脑在新设备请求到达时直接在批准窗口中显示，无需点击；手机在用户要求时显示；控制台的“添加设备”操作会立即显示。扫码本身即是批准：在该码下提交的请求验证通过后，显示二维码的设备立即为其可批准的全部工作区签名，不再经过手动确认中的警告与工作区勾选，并列出它无法批准的工作区。二维码可见期间暂停会话录制。新电脑还会把自动配对的六位核验码显示为二维码供手机扫描；扫描只代替手动输入，批准方仍比较该码并计算输错次数。剩余风险（owner 在“点击后才显示”的方案之外选择接受）：在十分钟有效期内看到该二维码的任何人（例如通过屏幕共享或摄像头）都能让自己的设备加入所列全部工作区及其历史；掌握账号密码者还可以发起请求让二维码出现。补救仍依靠新设备通知与撤销。owner Zixuan Chen（zxch3n）已于 2026-11-24 批准本修订（[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)）。[决策说明](../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md#扫码即加入2026-11-12)记录决定及其局限。
 
-**自动配对统一为 6 位码（owner 于 2026-11-27 批准）。** 自动配对在所有平台上只有一种模式。新设备始终显示自己的 6 位码，电脑还可以把同一个码显示为二维码，供已登录的手机扫码代替输入。已登录设备输入这个码（手机也可以扫码）后批准。自动配对不再显示任何持有即可用的码：批准窗口去掉扫码即加入的二维码（取代上文所述它在批准窗口中的呈现方式），新设备页也不再扫描或打开其他设备的加入码。窗口列出已验证请求中、本机可以批准的全部工作区，请求所属的工作区排在最前，全部默认勾选，请求所属的工作区不可取消。签名仍要等本地比对一致，输错第三次仍会结束请求。新设备会请求账号下所有可请求的加密工作区（包括它打开的那个），一次批准即可准入用户保留勾选的全部工作区；owner 已接受一次约 20 位比对因此可准入这整组工作区。取消勾选的工作区不会进入本次批准，也不会让任何设备一直等待。「设置 → 工作区 → 添加设备」也不再显示扫码即加入二维码：它说明 6 位码流程，并为没有自动配对的设备保留离线配对码入口。owner Zixuan Chen（zxch3n）于 2026-11-27 批准本修订，经会话 `911f5684` 转达。[决策说明](../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md#自动配对统一为-6-位码2026-11-27)记录这次修改。
+**自动配对统一为 6 位码（owner 于 2026-11-27 批准）。** 自动配对在所有平台上只有一种模式。新设备始终显示自己的 6 位码，电脑还可以把同一个码显示为二维码，供已登录的手机扫码代替输入。已登录设备输入这个码（手机也可以扫码）后批准。自动配对不再显示任何持有即可用的码：批准窗口去掉扫码即加入的二维码（取代上文所述它在批准窗口中的呈现方式），新设备页也不再扫描或打开其他设备的加入码。窗口列出已验证请求中、本机可以批准的全部工作区，请求所属的工作区排在最前，全部默认勾选，请求所属的工作区不可取消。签名仍要等本地比对一致，输错第三次仍会结束请求。新设备会请求账号下所有可请求的加密工作区（包括它打开的那个），一次批准即可准入用户保留勾选的全部工作区；owner 已接受一次约 20 位比对因此可准入这整组工作区。取消勾选的工作区不会进入本次批准，也不会让任何设备一直等待。「设置 → 工作区 → 添加设备」也不再显示扫码即加入二维码：它说明 6 位码流程，并为没有自动配对的设备保留离线配对码入口。owner Zixuan Chen（zxch3n）于 2026-11-27 批准本修订，经会话 `911f5684` 转达。[决策说明](../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.zh.md#自动配对统一为-6-位码2026-11-27)记录这次修改。
 
 ## 白皮书技术附录
 
-以下两节于 2026-11-11 从[安全白皮书](e2ee/whitepaper.zh.md)原样移入，白皮书正文只保留性质陈述。批准状态沿用白皮书原批准记录，不随移动改变。白皮书 0.21 说明它们描述和实测的是此前的 v0 格式：内容帧 v1、以传输公钥作 EndpointId 及其他 0.21 影响见上文各节，v1 的布局和尺寸估算见[后量子签名提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)。
+以下两节于 2026-11-11 从[安全白皮书](e2ee/whitepaper.zh.md)原样移入，白皮书正文只保留性质陈述。批准状态沿用白皮书原批准记录，不随移动改变。白皮书 0.21 说明它们描述和实测的是此前的 v0 格式：内容帧 v1、以传输公钥作 EndpointId 及其他 0.21 影响见上文各节，v1 的布局和尺寸估算见[后量子签名提案](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)。
 
 ### 内容帧与 API 细节
 
-本记录描述和实测的是此前的 v0 格式。0.21 修订下由内容帧 v1 取代（[提案 §5](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#5-设备签名)），其中的实测未针对 v1 重做。
+本记录描述和实测的是此前的 v0 格式。0.21 修订下由内容帧 v1 取代（[提案 §5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#5-设备签名)），其中的实测未针对 v1 重做。
 
 原白皮书 §4.2：
 

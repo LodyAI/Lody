@@ -1,6 +1,6 @@
 # E2EE v1 线缆与持久化字节格式（后量子修订）
 
-Status: draft · 白皮书 0.21 第 1 阶段字节级格式规范（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)、[白皮书](whitepaper.zh.md)）
+Status: draft · 白皮书 0.21 第 1 阶段字节级格式规范（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)、[白皮书](whitepaper.zh.md)）
 Translation: current
 
 [English](formats-v1.md)
@@ -928,7 +928,7 @@ ExecutionIntentRecordV2 (170 B) =
 
 ### 15.1 分叉声明的解决
 
-按[提案 §9](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#9-分叉检测)，来自机主自身成员实例设备的冲突账本声明会暂停该机器在该工作区启动新输入，直到机主解决冲突。
+按[提案 §9](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#9-分叉检测)，来自机主自身成员实例设备的冲突账本声明会暂停该机器在该工作区启动新输入，直到机主解决冲突。
 
 - **认证与投递：** 机主确认机器链路无误（例如比对安全码）后，由机主成员实例的一台活跃 `personal`（`kind = 0`）设备使用 **ECDSA-P384 设备签名**（`96 B`，§2.4）签署 `ForkClaimResolutionV1`（`lody-e2ee/fork-resolution/v1\0`，见 §15 表），并通过机器的 RPC / `MachineFlock` 控制通道投递。*理由：* 分叉声明解决属于叶子级运行期设备消息，与“控制面用复合签名、叶子用 P-384”的既定决定一致；解除本机停机是实时动作，不存在先收集、以后再伪造的风险，同时支持远程/无头机器与本机，且托管后端无法伪造。
 - **机器验签、冲突匹配与持久化（防重放）：** 机器在暂停普通输入期间仍允许接收这一类经机主认证的控制消息，校验账本新鲜度、核对 `workspaceId`、`genesis` 与 `targetMachineDeviceId` 匹配本机工作区与设备、对照已验证账本确认 `resolverDeviceId` 为自身 `ownerMembershipId` 的活跃 `kind = 0` 个人设备并验证 ECDSA-P384 签名。机器必须用本机的 `workspaceId`、`genesis` 与完整冲突元组 `(conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` 去匹配**当前待处理**的机主成员冲突，且**只清除精确匹配上的那一条冲突**：
@@ -1182,7 +1182,7 @@ PairingApprovalRowV2 = [
 
 ### 19.3 会话分享投递 v2
 
-- **公钥**：`2,432` 位小写 hex（`1,216 B` X-Wing 公钥），是分享请求携带的唯一投递公钥。v1（RSA-2048 OAEP）已退役：请求缺少 X-Wing 公钥或审批端没有 WebAssembly 时直接拒绝，不回退；CLI 也不再打开 v1 信封，因此服务器无法降级投递。托管端签发的自动化和预览请求中的 v2 `responseKey` 仍由 `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2` 控制。
+- **公钥**：`2,432` 位小写 hex（`1,216 B` X-Wing 公钥），是分享请求携带的唯一投递公钥。v1（RSA-2048 OAEP）已退役：请求缺少 X-Wing 公钥或审批端没有 WebAssembly 时直接拒绝，不回退；CLI 也不再打开 v1 信封，因此服务器无法降级投递。托管端签发的自动化和预览请求中的 `responseKey` 是 X-Wing 公钥。
 - **信封**（JSON）：
   ```json
   {
@@ -1272,8 +1272,8 @@ PairingApprovalRowV2 = [
 
 ## 证据
 
-- 提案：[E2EE 后量子签名与检查点账本](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)
-- 云机器登记表（§4.8，PR #3807 中受限云机器提案的 Track 1）：`.agents/notes/proposed/architecture/2026-12-04-e2ee-scoped-cloud-machines.zh.md`
+- 提案：[E2EE 后量子签名与检查点账本](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)
+- 云机器登记表（§4.8，受限云机器提案的 Track 1）：PR #3807
 - 白皮书与配套 Spec：[白皮书 0.21](whitepaper.zh.md)、[基础边界](../e2ee-foundations.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端托管](client-custody.zh.md)、[检查点加入](snapshot-join.zh.md)、[机器共享](machine-sharing.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)
 - 已检查的 v0 / 0.21 前实现：`packages/e2ee-core/src/internal/foundation/{cbor,bytes,content-format,execution-intent,device-credential-binding}.ts`、`packages/e2ee-core/src/internal/ledger/{records,policy,replay,snapshot-codec,machine-id}.ts`、`packages/e2ee-core/src/internal/keys/{envelope,staging,reports}.ts`、`packages/e2ee-core/src/internal/crypto/hpke.ts`、`packages/e2ee-core/src/internal/pairing/index.ts`、`packages/e2ee-core/src/internal/machine-sharing.ts`、`packages/e2ee-core/src/internal/recovery/{identity,vault,crypto}.ts`、`packages/e2ee-core/src/host/staging.ts`、`packages/e2ee-core/src/services/client-custody.ts`、`packages/e2ee-core/src/adapters/node-custody/index.ts`、`packages/e2ee-client/src/member.ts`、`packages/loro-streams-rpc/src/e2ee-wire.ts`、`packages/shared/src/{e2ee-execution-intent,e2ee-remote-pairing,e2ee-local-pairing}.ts`、`apps/cli/src/lib/e2ee/workspace-legacy.ts`
-- 验证状态：草案规范，尚未实现，尚未对照独立测试向量验证。
+- 验证状态：草案规范；已在 `packages/e2ee-core` 实现，并对照 `packages/e2ee-core/test/` 中的独立测试向量验证。

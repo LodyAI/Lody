@@ -288,7 +288,7 @@ create 前必须持久化准备。候选创建还要求 `ClientPairingOriginalSt
 请求原件，保护候选不会切换当前身份。网络/审批前，宿主将完整的包装候选包保留在该
 请求的本地完成回执；权限来自另外验真的审批原件，回执本身不是授权。
 `ClientIdentityOriginals.read` 返回拥有所有权的首次身份包装原件，包含中断准备。
-宿主必须齐备三份，实际解包并验证密钥对/credential 后才能 ready，另行核对当前账本准入。
+宿主必须齐备四份，实际解包并验证密钥对/credential 后才能 ready，另行核对当前账本准入。
 返回明文通过 `Effect.acquireRelease`/`acquireUseRelease` 接管，原生完成到登记清零责任
 之间不能被取消拆开。
 

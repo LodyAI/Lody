@@ -1,6 +1,6 @@
 # Checkpoint joins (formerly snapshot-first workspace invitations)
 
-Status: draft · checkpoint joins replace endorser-signed snapshots ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)); this revision adds the `cloud-api` snapshot read interface and authorization rules
+Status: draft · checkpoint joins replace endorser-signed snapshots ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)); this revision adds the `cloud-api` snapshot read interface and authorization rules
 Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Translation: current
 
@@ -42,7 +42,7 @@ The device that wrote or vouched for an anchor verified the checkpoint before
 extending past it, so the anchor also vouches for the checkpoint. The same paths
 serve devices that Members approve, which previously replayed the full history.
 How each path uses its anchor is in the
-[proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up).
+[proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up).
 
 This is an explicit anchor trust model. Accepting a checkpoint trusts the
 anchoring device for that state and for historical attribution. It does not
@@ -330,11 +330,8 @@ Unknown or unbound devices do not gain this exception.
 
 ## Implementation boundary
 
-Checkpoint joins are proposed, not implemented (phase 5 of the
-[implementation plan](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#implementation-plan)).
-The exact bytes of checkpoints, the state digest, snapshot chunks and pairing
-commands are fixed with the phase 1 vectors. The code implements the previously
-approved endorser-signed entry with Ed25519 signatures: the public workspace
-facade owns orchestration through explicitly supplied Effect Layers, with the Lab
-as its first native consumer and Lab adapters for invitation transport and local
-SQLite persistence. This revision does not enable product E2EE.
+Checkpoint joins are implemented in
+[`checkpoint-join.ts`](../../packages/e2ee-client/src/checkpoint-join.ts) over core's
+[ledger verifier](../../packages/e2ee-core/src/internal/ledger/README.md). The exact
+bytes of checkpoints, the state digest, snapshot chunks and pairing commands are in
+[formats-v1](formats-v1.md). This revision does not enable product E2EE.

@@ -1,6 +1,6 @@
 # Desktop E2EE key custody
 
-Status: approved · whitepaper 0.21 post-quantum signature revision: stored signature seed and deviceId binding ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Status: approved · whitepaper 0.21 post-quantum signature revision: stored signature seed and deviceId binding ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md)
 Translation: current
 
@@ -10,7 +10,7 @@ Translation: current
 
 Electron main explicitly creates the core protection capabilities during composition. A random 256-bit KEK is encrypted by real asynchronous safeStorage and stored as a private file. Existing authentication cookie string storage is not reused. No startup hook, IPC route or product E2EE switch is enabled by this module. Web/mobile/CLI custody remains unavailable.
 
-Reject when safeStorage encryption is unavailable. On Linux reject basic_text and unknown/unavailable keyring backends. Never fall back to a plaintext key file. The owner encrypts each device's private key material, installed epoch payloads and local rotation-candidate payloads with XChaCha20-Poly1305 and fresh secure 24-byte nonces. A device's private key material is its 32-byte signature seed, from which its control key (ML-DSA-65 plus ECDSA-P384) and its ECDSA-P384 device signing key are derived, its X-Wing seed and its Ed25519 transport key; the protected device body grows from 80 to 112 bytes ([proposal §2](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)). As on every client, key derivation and ML-DSA-65 run in core's WebAssembly module, and JavaScript never performs arithmetic on secret scalars. P-384 signing uses non-extractable WebCrypto keys, except that the [native engine](../native-engine-cloud-e2ee.md) signs content frames with the device P-384 key core derives for it; the engine never receives the signature seed, so it cannot derive the control key. AAD authenticates each purpose and complete existing Org/recipient/epoch/commitment context; candidate protection additionally binds the original signed candidate. Device protection binds its Org, its public keys through their deviceId fingerprint, and its personal/machine kind. R secrets never use the persistent device path.
+Reject when safeStorage encryption is unavailable. On Linux reject basic_text and unknown/unavailable keyring backends. Never fall back to a plaintext key file. The owner encrypts each device's private key material, installed epoch payloads and local rotation-candidate payloads with XChaCha20-Poly1305 and fresh secure 24-byte nonces. A device's private key material is its 32-byte signature seed, from which its control key (ML-DSA-65 plus ECDSA-P384) and its ECDSA-P384 device signing key are derived, its X-Wing seed and its Ed25519 transport key; the protected device body grows from 80 to 112 bytes ([proposal §2](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)). As on every client, key derivation and ML-DSA-65 run in core's WebAssembly module, and JavaScript never performs arithmetic on secret scalars. P-384 signing uses non-extractable WebCrypto keys, except that the [native engine](../native-engine-cloud-e2ee.md) signs content frames with the device P-384 key core derives for it; the engine never receives the signature seed, so it cannot derive the control key. AAD authenticates each purpose and complete existing Org/recipient/epoch/commitment context; candidate protection additionally binds the original signed candidate. Device protection binds its Org, its public keys through their deviceId fingerprint, and its personal/machine kind. R secrets never use the persistent device path.
 
 ## Persistence and cleanup
 
@@ -28,8 +28,7 @@ A credential-confirmed revocation of this device is the same exception, scoped t
 
 ## Account-wide personal pairing (owner approved 2026-11-01)
 
-**Increment status: approved** on 2026-11-01 ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#account-wide-personal-device-pairing)). Until implemented,
-explicit pairing remains the shipped path. The protocol is the
+**Increment status: approved** on 2026-11-01 ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#account-wide-personal-device-pairing)). The protocol is the
 [foundations increment](../e2ee-foundations.md#account-wide-personal-device-pairing-owner-approved-2026-11-01).
 
 **As the new device.** Opening an encrypted workspace that has no local identity starts

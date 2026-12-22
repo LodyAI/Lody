@@ -14,7 +14,7 @@ An unknown epoch CAS was forced through staging again when the verified ledger s
 
 The publisher persists its candidate, stages the complete group and verifies exact readback before creating the submission journal entry. Recovery first checks that the retained submission record equals the validated candidate record. A match resumes LedgerSubmission without repeating staging I/O; the journal is an ordering receipt, never ledger authority. Genuine ledger binding and installed-key verification still precede success/acknowledgement. Unknown CAS outcomes keep their original bytes and cannot authorize replacement signatures.
 
-A candidate with no matching submission still needs staging/readback before its first CAS. Independent revocation can bypass that local-only candidate under the existing [manual management decision](../../proposed/architecture/2026-10-27-e2ee-manual-key-management.md). The core publisher remains the recovery owner under the host's existing scoped admission/drain; no background owner or retry loop is added. Member-removal consumers can reuse the same recovery path without a second signer or journal.
+A candidate with no matching submission still needs staging/readback before its first CAS. Independent revocation can bypass that local-only candidate under the existing [manual management decision](../architecture/2026-10-27-e2ee-manual-key-management.md). The core publisher remains the recovery owner under the host's existing scoped admission/drain; no background owner or retry loop is added. Member-removal consumers can reuse the same recovery path without a second signer or journal.
 
 ## Evidence and limits
 

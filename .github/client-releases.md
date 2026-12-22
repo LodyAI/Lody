@@ -1,10 +1,7 @@
-# Public cloud client release migration
+# Public cloud client releases
 
-This is Track C of the client migration. These workflows are disabled until the
-Repository Variable `CLIENT_RELEASES_ENABLED` is exactly `true`. Keep this PR in
-draft until the dependencies below are integrated and the owner completes cutover.
-It does not change the local-only default build, private web deployment, or legacy
-cross-repository publishers.
+These workflows run only while the Repository Variable `CLIENT_RELEASES_ENABLED`
+is exactly `true`.
 
 `MOBILE_IOS_RELEASE_ENABLED=true` and `MOBILE_ANDROID_PLAY_RELEASE_ENABLED=true`
 belong in Repository Variables: the stable iOS and Google Play jobs check them
@@ -47,6 +44,8 @@ may try the same source again. When main changes workflow files during a run,
 Actions' token cannot create the tag; the published run then ends with a warning
 instead of a failure, because the changed main is a new candidate anyway. Candidate timestamps come from the original Actions
 run creation time. A retry requires its original immutable candidate artifact.
+Candidates keep schema 1 for reservation/feed compatibility: the legacy `privateSha`
+and `ossSha` fields both contain the single public commit.
 `_nightly-version.json`, immutable build artifacts, installer checks, and the feed
 transaction journal retain the existing recovery behavior.
 
@@ -230,59 +229,17 @@ R2 publishers use `.github/scripts/setup-aws-cli.sh`: reuse a runner's existing
 CLI, otherwise install AWS CLI v2 from its official HTTPS distribution for the
 runner's operating system/architecture, before injecting any upload credentials.
 
-The supplied duration savings are the migration owner's prior measurements;
-these workflow changes have not yet been benchmarked on public release runners.
-
-## Track A and Track B integration contract
-
-No `apps/`, `packages/`, workspace manifest, or Sparkle action files change here.
-Before enabling, verify these dependencies against the merged A/B heads:
-
-- Track A provides `apps/mobile-capacitor`, named `@lody/mobile-capacitor`, with the existing
-  `ci:sync:android:nightly`, Android stable sync, and iOS sync scripts. It keeps the
-  Android output filename, app identity, provisioning targets and iOS project
-  structure used by the former private client.
-- Track B provides `apps/cli/{sea-release,sea-publish,sea-retry,nightly-npm,
-check-installer,install-native-acceptance}.mjs`, `prepare:publish`, and
-  `apps/cli/.publish/lody`. Its package selector is `lody` and cloud mode is explicit
-  `LODY_PLATFORM=cloud`. Installer and SEA paths resolve this public root.
-- Track B provides `apps/electron/{nightly-candidate,nightly-release,nightly-mobile,
-nightly-artifacts,release-profile,sparkle-signing}.mjs`, plus the related imports.
-  All filesystem paths must resolve the public root, not `lody-oss/` or former
-  cloud directories. Electron has `build`, `build:mac:release`,
-  `build:mac:staging`, `build:win`, `build:linux`, `build:linux:arm64`, and
-  `package:nightly:{mac,mac:arm64,mac:x64,win,linux,linux-arm64}`. Builds honor `LODY_PLATFORM=cloud`
-  and `VITE_LODY_PLATFORM=cloud`; local defaults remain local.
-- The candidate format remains schema 1 for reservation/feed compatibility. The
-  legacy `privateSha` and `ossSha` fields both contain the single public commit.
-  Track B's candidate validation/export and publication ancestry checks must accept
-  `LodyAI/Lody` sources without querying private history. The transition from an
-  existing private candidate must compare its recorded OSS ancestry and preserve
-  build/version monotonicity; comparing an old private SHA with a new public SHA
-  cannot work. This is a required Track B integration change, not established by
-  copying the old helper unchanged.
-- Track B migrates `.github/actions/generate-sparkle-appcast` and updates its
-  internal package/script paths. Nightly supplies both generated display and native
-  versions. Both signed ZIPs are verified before generating separate arm64/x64 feeds.
-- `.github/scripts/resolve-ios-app-store-build-number.mjs` is copied here as an
-  additional workflow dependency; it previously lived under private `scripts/`.
-
-Stable manifest versions are seeded from the private client packages (`0.113.1`),
-which are ahead of its stable manifest (`0.112.0`). The prerelease manifest uses
-the same `0.113.1` baseline, so Next cannot restart from an older release cycle.
-Reconcile both manifests and all three
-packages against the final private shipped state immediately before cutover.
-
-## Owner configuration and cutover
+## Owner configuration
 
 Configure `CLIENT_RELEASES_ENABLED` and `NIGHTLY_ENABLED` under **Settings →
 Secrets and variables → Actions → Variables** as **Repository Variables**. Their
 admission checks run in job-level `if:` expressions before an environment is
-available; Environment Variables cannot supply these switches. Set both to the
-literal string `true` only at the corresponding cutover step below.
+available; Environment Variables cannot supply these switches. Each enables its
+workflows only as the literal string `true`.
 
 All client workflows pin Node `22.23.4` for desktop/mobile native extension
-compatibility. Only `publish-daemon-sea.yml` pins Node `26.13.0` for SEA packaging.
+compatibility. Only `publish-daemon-sea.yml` (SEA packaging) and
+`publish-daemon-rs.yml` pin Node `26.13.0`.
 
 `publish-daemon-rs.yml` is the experimental Rust daemon publisher, nightly only. Nightly calls
 it with the same admitted SHA and version and uses the `cloud-nightly` environment and R2
@@ -305,18 +262,9 @@ Configure npm trusted publishers for `LodyAI/Lody` and the calling workflow file
 stable/staging environments. Allow OIDC publish and Nightly dist-tag recovery.
 There is no `NPM_TOKEN` fallback.
 
-Set an explicit nonnegative `NIGHTLY_BUILD_NUMBER_OFFSET` so the new workflow's
-`run_number + offset` exceeds the latest private reservation's build number and
-still fits 99,989,999. Preserve the R2 reservation and journal; do not reset either.
-Confirm all requested hosted runner labels, including `xcode-27` with Xcode 27.1,
-are available to this repository before enabling.
-
-Disable private Nightly publishing and the public notification dispatch before
-setting public `NIGHTLY_ENABLED=true`. Disable private stable publishing before
-enabling public stable publication. Never run private and public publishers against
-the same bucket/prefix/npm tag together. Finally set `CLIENT_RELEASES_ENABLED=true`.
-Rollback disables public publishers before restoring private triggers. Legacy
-workflow deletion and private-source cleanup happen after successful real cycles.
+Set an explicit nonnegative `NIGHTLY_BUILD_NUMBER_OFFSET` so `run_number + offset`
+exceeds the latest reserved build number and still fits 99,989,999. Preserve the R2
+reservation and journal; do not reset either.
 
 ## Validation limits
 

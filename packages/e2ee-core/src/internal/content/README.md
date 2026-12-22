@@ -53,7 +53,7 @@ composition remain separate migration owners. Canonical epoch history and ordina
 ledger signing now have their own public subentries. Presence/RPC machine-operation scope requires its
 own decision. This module does not enable product E2EE or publish a package.
 
-`realtime.ts` composes the v1 content cryptography with fixed purpose 7/8/9
+`realtime.ts` composes the v1 content cryptography with fixed purpose 7/8/9/11
 entrypoints. It is a primitive beside the ledger-bound document workflow, not a
 machine-operation authorization workflow. It accepts an independently supplied
 resource and expected signer (deviceId and its registered P-384 key), with opaque application bytes; it selects no RPC
@@ -62,6 +62,8 @@ captured at Effect execution before signing, derived leaves and plaintext scratc
 are released on every exit, and borrowed epoch/signer capabilities stay with their
 owner. Open verifies the exact expected signer and context before deriving a key
 or decrypting. A successful open returns caller-owned plaintext, not permission.
+The [primitive decision](../../../../../.agents/notes/implemented/architecture/2026-10-26-e2ee-realtime-content-primitives.md)
+records why it stays separate from the document workflow.
 The caller must still check body semantics, target binding, request correlation,
 TTL/freshness, membership, epoch selection and journal requirements.
 

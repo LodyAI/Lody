@@ -1,6 +1,6 @@
 # E2EE v1 Wire and Persisted Formats (Post-Quantum Revision)
 
-Status: draft · Phase 1 byte-level format specification for whitepaper 0.21 ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md), [whitepaper](whitepaper.md))
+Status: draft · Phase 1 byte-level format specification for whitepaper 0.21 ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md), [whitepaper](whitepaper.md))
 Translation: current
 
 [中文](formats-v1.zh.md)
@@ -933,7 +933,7 @@ All objects below use ECDSA-P384/SHA-384 low-S (`96 B`, `192` lowercase hex char
 
 ### 15.1 Fork-Claim Resolution
 
-Per [proposal §9](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#9-fork-detection), a conflicting ledger claim from a device of the machine owner's own membership halts the machine from starting new inputs for that workspace until the owner resolves the conflict.
+Per [proposal §9](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#9-fork-detection), a conflicting ledger claim from a device of the machine owner's own membership halts the machine from starting new inputs for that workspace until the owner resolves the conflict.
 
 - **Authentication and delivery:** After confirming the machine's chain (e.g., via safety codes), an active `personal` (`kind = 0`) device of the machine owner's membership signs a `ForkClaimResolutionV1` (`lody-e2ee/fork-resolution/v1\0`, §15 table) with its **ECDSA-P384 device signature** (`96 B`, §2.4) and delivers it over the machine's RPC / `MachineFlock` control channel. *Rationale:* fork-claim resolution is a leaf-level operational device message, consistent with the settled rule "composite signatures for control-plane authority, P-384 for leaf messages"; lifting a local machine halt is a live real-time action with no harvest-now-forge-later risk, works for both remote/headless and local machines, and cannot be forged by the hosted backend.
 - **Machine verification, conflict matching, and persistence (anti-replay):** While halted for normal inputs, the machine still accepts this single owner-authenticated control message, verifying ledger freshness, checking that `workspaceId`, `genesis`, and `targetMachineDeviceId` match its own workspace/device, checking that `resolverDeviceId` is an active `kind = 0` personal device of its own `ownerMembershipId` on its verified ledger, and verifying the ECDSA-P384 signature. The machine MUST match `(workspaceId, genesis, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` against its **currently pending** owner-membership conflicts and clear **only** that exact matching conflict:
@@ -1277,8 +1277,8 @@ All 14 layout choices below are settled under owner delegation for the v1 pre-fr
 
 ## Evidence
 
-- Proposal: [post-quantum signatures and checkpointed ledger](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
-- Cloud-machine registry (§4.8, Track 1 of the scoped cloud-machines proposal in PR #3807): `.agents/notes/proposed/architecture/2026-12-04-e2ee-scoped-cloud-machines.md`
+- Proposal: [post-quantum signatures and checkpointed ledger](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+- Cloud-machine registry (§4.8, Track 1 of the scoped cloud-machines proposal): PR #3807
 - Whitepaper and companion Specs: [whitepaper 0.21](whitepaper.md), [foundations](../e2ee-foundations.md), [control-plane availability](control-plane-availability.md), [recovery vault](recovery-vault.md), [client custody](client-custody.md), [checkpoint joins](snapshot-join.md), [machine sharing](machine-sharing.md), [Roost stream format](../roost-streams-format.md)
 - Inspected v0/pre-0.21 implementation: `packages/e2ee-core/src/internal/foundation/{cbor,bytes,content-format,execution-intent,device-credential-binding}.ts`, `packages/e2ee-core/src/internal/ledger/{records,policy,replay,snapshot-codec,machine-id}.ts`, `packages/e2ee-core/src/internal/keys/{envelope,staging,reports}.ts`, `packages/e2ee-core/src/internal/crypto/hpke.ts`, `packages/e2ee-core/src/internal/pairing/index.ts`, `packages/e2ee-core/src/internal/machine-sharing.ts`, `packages/e2ee-core/src/internal/recovery/{identity,vault,crypto}.ts`, `packages/e2ee-core/src/host/staging.ts`, `packages/e2ee-core/src/services/client-custody.ts`, `packages/e2ee-core/src/adapters/node-custody/index.ts`, `packages/e2ee-client/src/member.ts`, `packages/loro-streams-rpc/src/e2ee-wire.ts`, `packages/shared/src/{e2ee-execution-intent,e2ee-remote-pairing,e2ee-local-pairing}.ts`, `apps/cli/src/lib/e2ee/workspace-legacy.ts`
-- Validation status: draft specification only; not yet implemented or checked against independent vectors.
+- Validation status: draft specification; implemented in `packages/e2ee-core` and checked against the independent vectors in `packages/e2ee-core/test/`.

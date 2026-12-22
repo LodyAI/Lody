@@ -61,17 +61,17 @@ SIGINT/TERM 先停止接收新工作，再等待真实子进程终止。
 
 ## 入口与资源归属
 
-| 入口                                                                     | 职责                                                                                                     |
-| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| `./workspace-session`、`./full-session`                                  | 已获准的现有 control/[P09](../e2ee-core/README.md#terms)、身份、密钥和逐文档资源；重新认证先关闭旧 owner |
-| `./workspace-creation`、`./workspace-creation-request`、`./host-session` | 原 genesis 先落盘、创建重试及完整 HTTP／Riverrun／SQLite 宿主关闭重开                                    |
-| `./repro`、`./repro-runner`、`./attacks`、`./attack-transport`           | 原密文读取、原输入 replay／缩减、真实响应拦截和有界攻击测量                                              |
-| `./join-session`                                                         | 持久化原签名加入申请，丢回执后重试；真实获准后再普通启动                                                 |
-| `./key-round`                                                            | 一轮有限修复/接收/报告/分发；明确保留阻塞任务和各页游标                                                  |
-| `./content-session`、`src/platform/flock-session.ts`                     | Loro/Flock 适配，共用文档生命周期及原生状态/游标原子存储                                                 |
-| `./host`、`./http-identity`                                              | 合成 challenge/bearer HTTP、签名 genesis 发现、加入、mailbox 及有界控制/内容传输                         |
-| `./driver`、`./actions`、`./scenarios`                                   | 原生 Effect 放行、有限动作、真实进程崩溃及测量证据                                                       |
-| `./reference-model`、`./replay`                                          | 独立预期及静态材料比较                                                                                   |
+| 入口                                                                     | 职责                                                                             |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
+| `./workspace-session`、`./full-session`                                  | 已获准的现有 control/P09、身份、密钥和逐文档资源；重新认证先关闭旧 owner         |
+| `./workspace-creation`、`./workspace-creation-request`、`./host-session` | 原 genesis 先落盘、创建重试及完整 HTTP／Riverrun／SQLite 宿主关闭重开            |
+| `./repro`、`./repro-runner`、`./attacks`、`./attack-transport`           | 原密文读取、原输入 replay／缩减、真实响应拦截和有界攻击测量                      |
+| `./join-session`                                                         | 持久化原签名加入申请，丢回执后重试；真实获准后再普通启动                         |
+| `./key-round`                                                            | 一轮有限修复/接收/报告/分发；明确保留阻塞任务和各页游标                          |
+| `./content-session`、`src/platform/flock-session.ts`                     | Loro/Flock 适配，共用文档生命周期及原生状态/游标原子存储                         |
+| `./host`、`./http-identity`                                              | 合成 challenge/bearer HTTP、签名 genesis 发现、加入、mailbox 及有界控制/内容传输 |
+| `./driver`、`./actions`、`./scenarios`                                   | 原生 Effect 放行、有限动作、真实进程崩溃及测量证据                               |
+| `./reference-model`、`./replay`                                          | 独立预期及静态材料比较                                                           |
 
 receiver 拥有唯一的受保护已安装密钥存储；distributor 和完整会话借用它的
 `installedEpochKeys`，不重复打开存储 owner。原生阶段直接组合 Effect。
@@ -109,8 +109,8 @@ Promise-phase API 已删除。父事件身份使用 JSON tuple；replay 精确�
 
 ## 权限、持久化与关闭
 
-现有会话独立提供本地与网络 checkpoint；读取启动可用显式合资格的快照起点，
-P09 写入仍要求已发布完整签名控制前缀（含原 genesis）。
+现有会话独立提供本地与网络 checkpoint；
+P09 写入要求已发布完整签名控制前缀（含原 genesis）。
 发现元数据、SQL 行、offset 和 IPC 观察不能选择信任依据；
 私有 IPC 返回的位置必须与独立见证的原签名记录核对。
 账本读取或 SQLite 写入失败时，已验证历史和游标一起保留；P09 重试原签名字节，
@@ -119,7 +119,6 @@ P09 写入仍要求已发布完整签名控制前缀（含原 genesis）。
 已存凭据绑定真实设备和 Org，JSON 不能选择发送者。Recovery 设备可以接收、
 修复、授权自己的新个人设备，但不能发送 epoch 信封或写内容。
 当前发送资格与合法历史内容认证分别检查。加入回执没有授权效力。
-快照缓存每次按调用方固定的资格重验；具备资格本身不代表快照已获准或当前权限成立。
 
 每个文档把原生状态与精确 SDK 游标原子提交。远端认证、解密、格式错误或本地存储损坏才停止该文档。
 网络、超时、5xx、409 和权限拒绝保留 active 及原持久状态，可以直接重试。
@@ -145,7 +144,7 @@ Control 复用具体 SDK adapter 同次验证的 genuine view，不再重放同�
 
 - 生产 checkpoint 资格的取得；当前合成宿主已持久保存验证原件／checkpoint，并能续做创建与丢 ACK 间隙。
 - 内容快照的生产资格来源及历史保留政策；当前 content v1 字段认证精确续读位置。
-- 恢复库及生产／原生候选保护。
+- 生产／原生候选保护。
 - 完整对抗／持续协作探索。原输入 replay／缩减、原密文读取及后端／旧钥攻击测量各有明确覆盖；不承诺重新加密得到相同密文。
 - 比较 note 的权威、严格 freshness B、原生存钥和产品接线。
 
@@ -157,16 +156,12 @@ Control 复用具体 SDK adapter 同次验证的 genuine view，不再重放同�
 及[来源记录](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/packages/e2ee-lab/migration-provenance.json)。完整旧 checkpoint 流水保留于
 [Git 5ab9394](https://github.com/LodyAI/Lody/blob/5ab9394392a3577a76b14ab0552c33f755b3ce48/packages/e2ee-lab/README.zh.md)。
 
-## 本地换代与显式快照启动
+## 本地换代
 
 完整会话可选 `epochRotation: { path, mode, protector }`，初始化独立的本地候选 owner。
 `rotateEpoch`、`resumeEpochRotation`、`acknowledgeEpochRotation` 共用 control actor 的
 P09 日志及接收器唯一 installed 存储；文档每次从真实账本选择当前代再固定本次加密。
 本地候选恢复与下文完整暂存发布共同工作；恢复库及生产／原生保护仍单独保留。
-
-现有工作区启动可选账本／授权快照起点 `snapshot: { bytes, trust, offset }`。认证前先捕获并验证独立资格；
-metadata 不能选择权限。重开仍需相同显式起点和独立预期终点。读取启动无需重放旧前缀；
-P09 写入仍独立验证全历史。生产资格取得和 snapshot-only P09 写入尚未完成。
 
 ## 检查点快照与加入
 
@@ -250,7 +245,7 @@ exact tuple 才可用于比较确认。三成员真实换代／排除、离线�
 声明当作账本证明；诚实发布者另行验证清理条件。其他管理设备即使提供真实的
 occupied 元组，也不能删除别人的组。
 
-## 暂存换代与术语
+## 暂存换代
 
 换代先持久保存候选、原签名和全部换代后设备信封，再整组暂存并逐字节读回，
 最后提交 P09 CAS。冲突候选废弃；未知结果和崩溃沿同原件重试。会话 keyRound
@@ -258,11 +253,9 @@ occupied 元组，也不能删除别人的组。
 可在发布者永久丢失后收钥，不依赖其磁盘。这替代旧发布者独立备份选项，不代表 vault 或
 原生保管获批。无暂存直接 CAS 仍是可测量的管理者扣钥／可用性限制。
 
-[P07–P14、D12、strict B、RestrictedA 术语](../e2ee-core/README.md#terms)。
-
 ## 本轮组合
 
-`full-session` 消费公开 `E2eeWorkspace`。邀请人钉住的权限快照经认证加入信箱下发，保存后按快照与已验后缀重开。历史设备只能读取控制账本以看见自身撤销，不因此获得正文、钥匙、信箱或写入权限。SQLite vault 使用不透明不可变条目／索引 CAS 端口；合成保护器不算桌面保管验收。
+`full-session` 消费公开 `E2eeWorkspace`。历史设备只能读取控制账本以看见自身撤销，不因此获得正文、钥匙、信箱或写入权限。SQLite vault 使用不透明不可变条目／索引 CAS 端口；合成保护器不算桌面保管验收。
 
 每个动作执行前记录独立预测，执行后比较真实结果；网络或存储失败不能证明权限拒绝，缺测保持 unavailable。`explore <目录> <目标和actors.json>` 为手动工具，使用 `OPENAI_API_KEY`、`E2EE_LAB_MODEL`，仅发送显式合成目标、角色配置和动作 schema，不进 CI。模型自报期望被丢弃；真实性质违规须经新进程确定性重放才计入发现。测试使用录制回复，不调用模型网络，接口见 [Responses JSON mode](https://developers.openai.com/api/docs/guides/structured-outputs)。
 
@@ -283,4 +276,4 @@ canary 检查，不能证明压缩、任意编码或未捕获路由的安全性�
 使用真实的加密 Loro/Flock 对端和本地 HTTP，扫描请求体、Riverrun 条目和独立存放的快照文件，并验证
 主动注入明文会失败。完整产品验收仍须在真实应用操作中捕获全部 Convex、Worker、Streams 请求。
 
-控制账本网关在 `quotaPath` 的独立 SQLite 文件中预留每成员实例的自助配额（滚动 10/小时、30/天）。未知 CAS 结果保留预留，同一原件重试不重复计数；管理记录不计入。HTTP 超额返回 429、`self-service-rate-limited` 和 `retryAt`。这不是私有 Cloud 部署证据。
+控制账本网关在 `quotaPath` 的独立 SQLite 文件中预留每成员实例的自助配额（滚动 96 KiB/小时、256 KiB/天）。未知 CAS 结果保留预留，同一原件重试不重复计数；管理记录不计入。HTTP 超额返回 429、`self-service-rate-limited` 和 `retryAt`。这不是私有 Cloud 部署证据。

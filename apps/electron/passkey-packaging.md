@@ -1,8 +1,8 @@
 # Optional vault passkey package
 
-Default builds remain unchanged. This does not deploy `lody.ai`, enable a
-runtime/UI entry. It prepares the cloud Mac packaging
-contract from public draft [#2395](https://github.com/LodyAI/Lody/pull/2395).
+Default builds do not package the passkey bridge. This is the packaging contract for
+Mac builds that do ([#2395](https://github.com/LodyAI/Lody/pull/2395)); it does not
+deploy `lody.ai`.
 
 The owner can opt in on a Mac with `LODY_ENABLE_PASSKEY=1`. Supply both:
 

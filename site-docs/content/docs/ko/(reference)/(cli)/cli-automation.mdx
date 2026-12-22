@@ -103,12 +103,12 @@ lody mcp auth status
 | 하위 명령어 | 용도 |
 | --- | --- |
 | `lody today [date]` | Today 페이지 읽기 (`today`, `yesterday` 또는 `YYYY-MM-DD`) |
-| `lody today list` | 날짜 범위 내 비어 있지 않은 Today 페이지 목록 |
+| `lody today list` | 날짜 범위 내 Today 페이지 목록 |
 | `lody today search` | 텍스트, 할 일 상태 또는 멘션으로 노드 검색 |
 | `lody today add` | 노드 추가 또는 삽입 (`--todo`, `--outline`, `--kind code --lang <lang>`, `--markdown`) |
 | `lody today edit <ref>` | 노드 텍스트, 코드 또는 전체 GFM 표 교체 (`--expect-text`, `--kind text\|code`) |
 | `lody today cell <ref> <row> <col> <text>` | 표 셀 하나 수정 (`row 0`은 헤더; 동시 편집은 셀 단위로 병합) |
-| `lody today todo <ref> <done\|open\|clear>` | 할 일 체크박스 상태 설정 또는 해제 |
+| `lody today todo <ref> [--done\|--open\|--clear]` | 할 일 체크박스 상태 설정 또는 해제 |
 | `lody today move` | 같은 페이지 내에서 노드 순서 변경 또는 상위 이동 |
 | `lody today rm` | 노드 삭제 (하위 트리 포함 시 `--recursive`) |
 | `lody today image <upload\|edit\|remove\|get>` | 노드 이미지 첨부(로컬 파일 또는 공개 `http(s)` URL, 최대 10 MB), `--alt` / `--display-width` 수정, 제거 또는 다운로드 |
@@ -122,7 +122,7 @@ lody today add --kind code --lang ts "const ok = true;"
 lody today image upload <ref> ./screenshot.png --alt "Latency chart"
 lody today cell <ref> 1 2 "Shipped"
 lody today search --todo open --json
-lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
 ```
 
 ## lody schedule

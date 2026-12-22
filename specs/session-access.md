@@ -130,7 +130,7 @@ invitation semantics require separate review.
 Owners: [platform port](../packages/platform/src/session-access.ts),
 [policy](../packages/e2ee-core/src/internal/machine-sharing.ts),
 [visibility](../packages/components/src/lib/session-visibility.ts),
-[decision note](../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
+[decision note](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
 
 **History-backend scope:** ordinary and encrypted workspaces both sync Roost
 history over workspace Loro Streams (`lody` for plaintext; `lody-ec` with
@@ -140,7 +140,6 @@ session-read authorization semantics with no separate sharing rules. Encrypted
 removed; remaining `session-read` feature methods (`session/live-status`,
 Code Collab diffs) continue to use this same authority and revocable permit.
 
-Rollout: merge backend #4253 (automatically deploys staging), run a two-account
-product check, merge #2487, then the owner deploys production. Local-only composition
+Local-only composition
 makes no product-cloud calls. Automated suites do not establish deployed,
 two-account or native-device acceptance; this Spec remains draft.

@@ -15,7 +15,7 @@
 后端需要实现什么，并不负责部署服务器。
 
 protocol 入口还提供机器所有者签名的完整共享策略 codec、资源绑定、版本验证与纯执行
-判断。策略使用 current-only v3，包含独立的会话只读授权。客户端只验证最新原文和当前有效的
+判断。策略使用 current-only v4，包含独立的会话只读授权。客户端只验证最新原文和当前有效的
 所有者个人设备签名；本地最高版本 pin 拒绝回滚及同版本不同摘要。缺少旧策略版本不阻塞
 读取，父摘要仅用于服务端 CAS 写冲突检测。
 
@@ -42,12 +42,11 @@ Web/移动端保管已有 [已批准合同](../../specs/e2ee/client-custody.zh.m
 调用方提供可信资源上下文、已安装 epoch 钥与预期签名者；辅助函数拥有并释放派生叶钥。
 它们不验证 RPC 正文、请求／结果关联、presence TTL、机器绑定、账本权限或新鲜度。
 开放通道前须在可信宿主落实这些门槛。重试保留返回的原帧；再次运行 seal 会重新加密。
-本改动不启用产品传输。
 
 共享策略只验证最新的服务端已接受原文及曾准入的所有者个人设备签名；签发设备撤销不清除
 授权，只提示检查及保留完整清单重签。新签署／提交仍要求有效设备，依赖服务端 commit
-准入可信。共享签名格式为 current-only v3；每份 scope 包含 generation，即连续原子替换链的
-首次机器签名公钥。`verifyMachineSharingGeneration` 通过真实账本位置验证准入原文链，
+准入可信。共享签名格式为 current-only v4；每份 scope 包含 generation，即连续原子替换链的
+首次机器准入的 deviceId。`verifyMachineSharingGeneration` 通过真实账本位置验证准入原文链，
 其不透明 `machineGeneration` 证据必须传给签发、打开、宿主准入和执行判断。
 移除后重新准入使用新资源，从私有默认值和第 1 版开始；原子替换保留原代次。压缩视图
 若缺少这些账本检查点，需用完整已验证终点核验，不能相信服务端提示或旧策略高水位。
@@ -61,7 +60,7 @@ Web/移动端保管已有 [已批准合同](../../specs/e2ee/client-custody.zh.m
 | `@lody/e2ee-core/adapters/indexeddb` | 绑定账号/工作区/genesis 的账本与原件存储；不负责密钥保管 | 公开 |
 | `@lody/e2ee-core/adapters/node-sqlite` | 每个本地存储的 SQLite 实现、参考邮箱后端 | 公开 |
 | `@lody/e2ee-core/adapters/loro-streams` | 基于 Loro / Durable Streams 控制流的 `LedgerLog` / `LedgerFeedSource` | 公开 |
-| `@lody/e2ee-core/cloudflare` | 在 Cloudflare Worker 中导入一次，使严格 Ed25519 与 X-Wing HPKE 在 WebAssembly 中运行（workerd 禁止运行时编译；X-Wing 无纯 JS 回退）；其他运行时无需导入（[X-Wing 决定](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)） | 公开 |
+| `@lody/e2ee-core/cloudflare` | 在 Cloudflare Worker 中导入一次，使 X-Wing HPKE 与后量子签名密钥模块在 WebAssembly 中运行（workerd 禁止运行时编译；两者都没有纯 JS 回退）；其他运行时无需导入（[X-Wing 决定](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)） | 公开 |
 | `@lody/e2ee-core/internal` | 供本仓库测试和 Lab 使用的内部实现 | **不稳定** |
 
 ## 一屏看懂组合方式
@@ -90,7 +89,7 @@ const app = E2eeWorkflows.pipe(
   Layer.provideMerge(
     Layer.mergeAll(
       Layer.succeed(WorkspaceScope, { genesis }),
-      Layer.succeed(DeviceIdentity, { signer, encryptionKeyPair }),
+      Layer.succeed(DeviceIdentity, { signer, ledgerSigner, encryptionKeyPair }),
     )
   )
 );
@@ -166,12 +165,10 @@ pnpm --filter @lody/e2ee-core check:docs  # 公开导出、命名空间与 servi
 
 测试使用固定的合成向量、真实 SQLite、真实 Ed25519/HPKE 和子进程；`test/generate-*.py` 用于（可选地）重新生成向量。
 
-[非门禁基准测试](bench/README.md)输出带环境信息的 JSON。
 
 Streams 适配器与 Lab 使用当前 workspace catalog 版本。Node 宿主可共用
 [node-custody](docs/surface.zh.md) 保管实现，并分别提供经过核对的系统包装器。
 
-[冻结前格式审查](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-format-freeze-review.zh.md)记录账本格式的未决事项和仅支持当前版本的格式盘点。[后量子签名提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟在冻结前重新定义签名套件，并修改账本、帧、执行意图、信封、快照、策略、保管与恢复格式。
 
 浏览器曲线能力由 `@lody/e2ee-core/adapters/browser-crypto` 提供：
 `importBrowserDevice` 导入独立的原始 32 字节 Ed25519 与 X-Wing 种子，返回由 Scope 持有的

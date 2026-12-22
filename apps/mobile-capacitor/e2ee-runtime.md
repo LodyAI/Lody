@@ -30,8 +30,7 @@ the full public recovery owner; a UI timeout never releases a native buffer or l
 Logout and ordinary local-cache cleanup retain identity. Lost protection requires
 fresh desktop approval; the replacement-offer recovery UI is not implemented here.
 
-Account-level requester assembly for a new portable device is separate; the phone
-uses the approver side. Machine-sharing administration and other capabilities
+Machine-sharing administration and other capabilities
 without a real portable port stay explicitly unsupported; they do not prevent
 content and dispatch to an admitted machine owned by this account. Discovery of
 another member's shared machine also needs a real portable policy-read port and is

@@ -34,9 +34,9 @@ after the user previews it (`app.collectNativeDiagnostics`). Main hands the resu
 every CLI process it launches, so the daemon never disagrees with main until the
 next start. Switch-off recovery depends on the platform as described below. A standalone CLI reads only the
 environment variables. The mode applies to the local platform's unencrypted workspaces, and, in
-the cloud composition, to encrypted workspaces as phase 1 of the
-[native engine cloud/E2EE Spec](../../specs/native-engine-cloud-e2ee.md) wires
-them in (see [Encrypted workspaces](#encrypted-workspaces)). The settings page does
+the cloud composition, to [encrypted](#encrypted-workspaces) and
+[plaintext](#plaintext-cloud-workspaces) workspaces under the
+[native engine cloud/E2EE Spec](../../specs/native-engine-cloud-e2ee.md). The settings page does
 not enable the mode. Main registers the native service only when enabled and tells
 the product window's preload whether that service is present. With it off, the
 renderer uses its legacy Repo without calling native IPC.
@@ -87,8 +87,8 @@ flowchart LR
   build's host to take it over. Its reconnect factory never gives up: after a host
   crash, whichever process reconnects first relaunches the host. Neither side ever stops the
   host, so one side quitting does not affect the other.
-- **Renderer.** A window never sees the engine. Main admits only the local
-  platform's single workspace and exposes `available/open/release/commit/importLegacy`
+- **Renderer.** A window never sees the engine. Main admits each workspace
+  per request and exposes `available/open/release/commit/importLegacy`
   ([`native-workspace-meta-ipc.ts`](../../apps/electron/src/main/ipc/services/native-workspace-meta-ipc.ts)).
   Views are owned per window and dropped only when the window is destroyed or its document is replaced. In-page routing retains views.
 
@@ -534,7 +534,7 @@ _source_: the CLI SQLite store (`cli-sqlite`) and each renderer IndexedDB store
 
 This is the room-level step a workspace import also needs (merge an exported room
 into an existing workspace), so the general export/import feature can call
-`importLegacyMeta` per room rather than adding another framework.
+`importLegacyRoom` per room rather than adding another framework.
 
 On the local-only platform, turning the flag off writes native state back. Native mode leaves a
 `native-meta-published` file beside the CLI SQLite store. A legacy-mode daemon that
@@ -702,8 +702,9 @@ wipe; only a completed drop clears the marker.
 
 The daemon attaches through `CliE2eeWorkspaceLegacy.attachNativeEngine`. It runs
 only in the cloud composition, with `LODY_NATIVE_WORKSPACE_META=1` and
-`LODY_NATIVE_E2EE=1`. Its writer is `machine:<signing public key>`, and the seed
-reaches the engine only through custody's purpose-limited `withEngineSeed`.
+`LODY_NATIVE_E2EE=1`. Its writer is `machine:<signing public key>`, and the
+device key reaches the engine only through custody's purpose-limited
+`withEngineDeviceKey`.
 Content-token refusals go to the same credential-failure handler as Streams
 tokens, and the install reruns after every verified background refresh.
 
@@ -711,7 +712,7 @@ On the desktop, main attaches on the first native request a window makes while i
 holds the workspace's E2EE reader lease
 ([`native-encrypted-access.ts`](../../apps/electron/src/main/services/native-encrypted-access.ts)).
 Its writer is `personal:<signing public key>`, and the desktop host's
-`syncEngineKeyring` installs the seed through the same `withEngineSeed`. The host
+`syncEngineKeyring` installs the key through the same `withEngineDeviceKey`. The host
 reports every successful key round and ledger ingest, and main then reinstalls.
 When the last reader leaves, main stops reinstalling. Each Session document request
 is checked with the shared
@@ -894,7 +895,6 @@ rather than maintaining a browser IndexedDB Roost replica.
 | 1 (this) | Host, shared connection, observation, Meta adapter, migration, daemon/main/renderer wiring, packaging | 1,500 (actual ≈1,300) |
 | 2        | Write-back on flag-off                                                                                | 400 (actual ≈60)      |
 | 3        | Workspace catalog (`wf`) on the same lifecycle                                                        | 600 (actual ≈390 net) |
-| —        | Switch to the released SDK packages when loro-repo #290/#308 ship                                     | manifests only        |
 | 4        | Machine Flock (`mf`) and schedule registry (`sr`)                                                     | 800 (actual ≈40)      |
 | 5        | Session Loro documents through the external document owner                                            | 700 (actual ≈490)     |
 | 6        | Paged Session directory; reopen from retained bytes plus ops since its version                        | 400 (actual ≈140)     |
@@ -904,7 +904,6 @@ rather than maintaining a browser IndexedDB Roost replica.
 | 12       | Schedule documents (`schedule-*`) on the same owner                                                   | small (actual ≈20)    |
 | 13       | Preview comment documents (`preview-comment-*`) on the same owner                                     | small (actual ≈30)    |
 | —        | Legacy agent/machine rooms: Meta records only, covered by slice 1; no document owner needed           | none                  |
-| —        | Cloud replication of native rooms (needs remote Meta design)                                          | separate proposal     |
 
 ## Performance
 
@@ -1043,14 +1042,6 @@ for a loaded room; RSS deltas below 20 MB are within measurement noise.
 
 ## Limits
 
-- Session documents require unreleased SDK branches: binary Loro update
-  subscriptions (`lody/loro-doc-updates`), the external Loro document owner
-  (`lody/external-docs`), the client framer fix (`lody/framer-chunks`), exports
-  since a version (`lody/loro-export-since`), retained reopen
-  (`lody/external-docs-reuse`), list-field reads and changed paths
-  (`lody/doc-list-read`), size-triggered compaction (`lody/compact-by-bytes`) and
-  declared-root reads (`lody/declared-root-reads`). Local builds are used only through an uncommitted
-  override.
 - The remote store's measurements use one engine connection; the renderer adds a
   main-process IPC hop per read, which the benchmark does not measure, and no
   packaged desktop run exists yet. The daemon reads idle Sessions from the engine
@@ -1165,9 +1156,6 @@ These checks wait for the real desktop acceptance run:
   repeatedly, so the byte budget unloads rooms) and record the host RSS per
   cycle. The trim fix applies only to glibc; macOS uses its own allocator.
 - A packaged desktop with its main-process IPC hop, on each shipped platform.
-- Packaging: the bundled `@loro-dev/loro-repo-engine-linux-x64-gnu` platform
-  package carries an older addon. Local runs load the main package's own binary
-  first, so they are unaffected; switching to the released packages replaces both.
 
 ## Appendix: loro-crdt reads after `fromSnapshot`
 

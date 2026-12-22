@@ -40,7 +40,7 @@ A separate client database retains installation and key/snapshot journals; brows
 | implement key custody on a platform | [`DeviceIdentity`, `KeyProtector`, `CandidateProtector`](docs/services.md#platform-ports) |
 | store state somewhere other than SQLite | [local storage ports](docs/services.md#local-storage-ports) |
 | review or change this package | [architecture](docs/architecture.md), then [AGENTS.md](AGENTS.md) |
-| see everything working with real faults | the E2EE Lab, `packages/e2ee-lab` (later in this PR stack) |
+| see everything working with real faults | the E2EE Lab, [`packages/e2ee-lab`](../e2ee-lab/README.md) |
 
 ## Entries
 
@@ -52,23 +52,21 @@ installed epoch key and expected signer; the helpers own and dispose their deriv
 leaf. They do not validate an RPC body, request/result correlation, presence TTL,
 machine binding, ledger permissions or freshness. Keep those gates in the trusted
 host before enabling a channel. Retain the returned original frame for retries;
-running a seal again creates a new encryption. No product transport is enabled.
+running a seal again creates a new encryption.
 
 The protocol entry also provides an owner-signed complete machine-sharing codec,
 resource binding, version verification and pure execution gate.
-Policies use current-only v3, with independent read-only session grants. Clients verify
+Policies use current-only v4, with independent read-only session grants. Clients verify
 only the latest service-accepted original and its historically admitted owner-personal signer.
 Revoking that signer leaves grants effective and prompts nonblocking review/re-sign;
 new seals/commits still require an active device. This trusts commit-time service admission. Local high-water
 pins reject lower revisions and differing digests at the same revision; missing older
 policy revisions do not block reads. Parent digests remain server CAS metadata. The backend
 entry admits opaque owner frames; platform/cloud-api define the matching CAS
-DTOs. These are inert primitives, with no network, UI or execution integration.
-The [sharing proposal](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md)
-records the pending Spec increment and remaining host responsibilities.
+DTOs. See the [sharing note](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
 
-The signed sharing format is current-only v3. Every scope includes a generation:
-the initial machine signing key of its uninterrupted atomic-replacement chain.
+The signed sharing format is current-only v4. Every scope includes a generation:
+the initial machine admission's deviceId of its uninterrupted atomic-replacement chain.
 `verifyMachineSharingGeneration` qualifies that chain's original admission records
 at their genuine ledger positions. Supply its opaque `machineGeneration` evidence
 to seal/open/admission/execution calls. Removal/readmission starts a new
@@ -82,12 +80,12 @@ full verified endpoint; server hints or removed-policy high waters are insuffici
 | `@lody/e2ee-core/services` | ports to implement or provide, port errors | public |
 | `@lody/e2ee-core/protocol` | the pure protocol: bytes, CBOR, ledger verification, envelopes, content format | public |
 | `@lody/e2ee-core/host` | what a backend must enforce, staging wire schemas (no Node APIs) | public |
-| `@lody/e2ee-core/adapters/browser-crypto` | Scope-owned JS Ed25519 signer and opaque X-Wing handles; no storage or host enablement | public |
+| `@lody/e2ee-core/adapters/browser-crypto` | Scope-owned Ed25519 transport public key and opaque X-Wing handles; no signing, storage or host enablement | public |
 | `@lody/e2ee-core/adapters/indexeddb` | scoped ledger/original stores, installation and key/snapshot journals | public |
 | `@lody/e2ee-core/adapters/browser-custody` | single-writer, nonextractable AES-GCM KEK and wrapped originals; no host approval | public |
 | `@lody/e2ee-core/adapters/node-sqlite` | SQLite implementation of every local store, reference mailbox backend | public |
 | `@lody/e2ee-core/adapters/loro-streams` | `LedgerLog` / `LedgerFeedSource` over a Loro / Durable Streams control stream | public |
-| `@lody/e2ee-core/cloudflare` | Imported once in a Cloudflare Worker so strict Ed25519 and X-Wing HPKE run in WebAssembly (workerd forbids runtime compilation; X-Wing has no JS fallback); other runtimes need nothing ([X-Wing decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) | public |
+| `@lody/e2ee-core/cloudflare` | Imported once in a Cloudflare Worker so X-Wing HPKE and the post-quantum signature-key module run in WebAssembly (workerd forbids runtime compilation; neither has a JS fallback); other runtimes need nothing ([X-Wing decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) | public |
 | `@lody/e2ee-core/internal` | internals for this repository's tests and the Lab | **unstable** |
 
 ## A composition in one screen
@@ -116,7 +114,7 @@ const app = E2eeWorkflows.pipe(
   Layer.provideMerge(
     Layer.mergeAll(
       Layer.succeed(WorkspaceScope, { genesis }),
-      Layer.succeed(DeviceIdentity, { signer, encryptionKeyPair }),
+      Layer.succeed(DeviceIdentity, { signer, ledgerSigner, encryptionKeyPair }),
     )
   )
 );
@@ -230,12 +228,10 @@ pnpm --filter @lody/e2ee-core check:docs  # exports, namespaces and service memb
 Tests use fixed synthetic vectors, real SQLite, real Ed25519/HPKE and child
 processes; the `test/generate-*.py` scripts regenerate vectors (optional).
 
-[Non-gating benchmarks](bench/README.md) emit environment-qualified JSON.
 
 Streams adapters and the Lab use the workspace catalog version. Node hosts can share
 [KEK custody](docs/surface.md#lodye2ee-coreadaptersnode-custody) while supplying their own OS wrapper.
 
-The [pre-freeze format review](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-format-freeze-review.md) records unresolved ledger format decisions and the current-only format inventory. The [post-quantum signature proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would redefine the signature suite and change the ledger, frame, intent, envelope, snapshot, policy, custody and recovery formats before that freeze.
 
 ```sh
 pnpm --filter @lody/e2ee-core test:browser-custody

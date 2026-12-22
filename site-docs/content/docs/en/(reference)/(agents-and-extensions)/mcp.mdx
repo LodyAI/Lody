@@ -49,7 +49,7 @@ Custom MCP servers in Lody support **`stdio`** and **Streamable HTTP (`http`)** 
 Lody separates shared configuration from private credentials so teams can share MCP server definitions safely:
 
 - **Shared in workspace:** server name, description, transport (`stdio` or `http`), endpoint URL or launch command/args, and non-secret headers or `${VAR}` placeholders.
-- **Private on each machine:** OAuth tokens and personal access tokens are stored exclusively in that machine's local OS credential store (never synced to the workspace or other devices).
+- **Private on each machine:** OAuth tokens and personal access tokens are stored unencrypted in local files on that machine that only your user account can read (never synced to the workspace or other devices).
 - **Safe shared references:** reference host environment variables with `${VAR}` (for example `${GITHUB_PERSONAL_ACCESS_TOKEN}` in an HTTP bearer token) or `envPassthrough` for `stdio` commands so every teammate uses their own machine's credentials.
 - **Per-machine status:** each row in **Settings → MCP** reports the selected machine's credential-free readiness summary (discovered tool count, or sign-in / token required) and shows which of your machines are ready.
 

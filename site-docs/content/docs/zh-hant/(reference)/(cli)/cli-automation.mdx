@@ -103,12 +103,12 @@ lody mcp auth status
 | 子指令 | 用途 |
 | --- | --- |
 | `lody today [date]` | 讀取指定日期頁面（`today`、`yesterday` 或 `YYYY-MM-DD`） |
-| `lody today list` | 列出日期範圍內的非空 Today 頁面 |
+| `lody today list` | 列出日期範圍內的 Today 頁面 |
 | `lody today search` | 依文字、待辦狀態或提及搜尋節點 |
 | `lody today add` | 追加或插入節點（`--todo`、`--outline`、`--kind code --lang <語言>`、`--markdown`） |
 | `lody today edit <ref>` | 替換文字、程式碼區塊或整張 GFM 表格（`--expect-text`、`--kind text\|code`） |
 | `lody today cell <ref> <row> <col> <text>` | 修改單個表格儲存格（第 0 列為表頭；並行編輯不同儲存格自動合併） |
-| `lody today todo <ref> <done\|open\|clear>` | 設定或清除待辦狀態 |
+| `lody today todo <ref> [--done\|--open\|--clear]` | 設定或清除待辦狀態 |
 | `lody today move` | 在同頁內調整順序或父子層級 |
 | `lody today rm` | 刪除節點（`--recursive` 連同子樹一起刪除） |
 | `lody today image <upload\|edit\|remove\|get>` | 為節點上傳圖片（本機檔案或公開 `http(s)` 位址，上限 10 MB）、修改 `--alt` / `--display-width`、移除或下載原圖 |
@@ -122,7 +122,7 @@ lody today add --kind code --lang ts "const ok = true;"
 lody today image upload <ref> ./screenshot.png --alt "延遲曲線"
 lody today cell <ref> 1 2 "已上線"
 lody today search --todo open --json
-lody today export --from 2026-12-01 --to 2026-12-07 ./notes
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
 ```
 
 ## lody schedule

@@ -13,9 +13,9 @@ description: 查閱 lody session、project、machine（含 restore-id）、githu
 
 | 子指令 | 用途 | 需要本機 Daemon |
 | --- | --- | --- |
-| `lody session create` | 在 GitHub 儲存庫或本機專案上新建工作階段 | 是 |
-| `lody session chat` | 向既有工作階段傳送下一輪訊息（`queue` 或 `--steer`） | 是 |
-| `lody session cancel` | 取消目前執行中的輪次 | 是 |
+| `lody session create` | 在 GitHub 儲存庫或本機專案上新建工作階段 | 僅在本機執行時 |
+| `lody session chat` | 向既有工作階段傳送下一輪訊息（`queue` 或 `--steer`） | 僅在本機執行時 |
+| `lody session cancel` | 取消目前執行中的輪次 | 僅在本機執行時 |
 | `lody session list` | 列出並篩選工作區工作階段 | 否 |
 | `lody session observe` | 印出狀態快照或持續串流訂閱 JSONL 生命週期事件 | 否*（需雲端登入）* |
 | `lody session history` | 讀取使用者可見對話歷史 | 否 |
@@ -51,7 +51,7 @@ lody session cancel <sessionId>
 - `--mode <id>`、`--model <id>`、`--mcp-server-ids <json>`（傳 `[]` 停用全部）、可重複 `--env KEY=VALUE`。
 - 提示詞支援位置參數、`--prompt`、`--prompt-file <path|->` 或標準輸入。
 - 可重複 `--attach <path>`：在傳送前從本機讀取附件（最多 **8 個非空檔案**，單個上限 **100 MiB**；未超圖片大小限制的支援格式依視覺圖片輸入）。
-- `chat` 專屬：`--delivery-mode <queue|steer>`（`--steer` 為簡寫，不能與 `--wait` 同時使用）。
+- `chat` 專屬：`--delivery-mode <queue|steer|interrupt>`（`--steer` 為簡寫，不能與 `--wait` 同時使用）。
 - `--wait` 與 `--timeout <秒>`：阻塞等待本輪回覆完成後退出。
 
 ### 檢索、即時觀察與生命週期管理

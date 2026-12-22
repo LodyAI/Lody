@@ -1,6 +1,6 @@
 # E2EE foundation boundary
 
-Status: approved · post-quantum signatures and checkpointed ledger, whitepaper 0.21 ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md), [v1 byte layouts](e2ee/formats-v1.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Status: approved · post-quantum signatures and checkpointed ledger, whitepaper 0.21 ([proposal](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md), [v1 byte layouts](e2ee/formats-v1.md)) · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)
 Translation: current
 
@@ -33,8 +33,8 @@ signing key, a control key (ML-DSA-65 plus a second, distinct ECDSA-P384 key) an
 an Ed25519 transport key used only as its iroh EndpointId. Its 32-byte deviceId is
 the SHA-256 fingerprint of those four public keys, so replacing any key creates a
 new device. Record signers, frame headers, execution intents and snapshot rows carry
-the deviceId where the current implementation carries an Ed25519 public key
-([proposal §2–§3](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)).
+the deviceId
+([proposal §2–§3](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)).
 
 The caller supplies the independently trusted organization genesis, document
 resource, epoch and purpose, and takes the signer's device P-384 key from its own
@@ -45,7 +45,7 @@ epoch, u16be document epoch, 32-byte signer deviceId, 24-byte nonce, ciphertext/
 96-byte ECDSA-P384 signature (175 bytes overhead), with every content domain at `/v1`.
 Snapshot purposes insert a u16be length and the exact ASCII continuationOffset
 immediately after the signer field; their overhead is 175 + 2 + offset bytes. Exact v1
-bytes are fixed with the phase 1 vectors; the implemented v0 format (32-byte Ed25519
+bytes are fixed by the independent vectors; the earlier v0 format (32-byte Ed25519
 key, 64-byte signature, 143 bytes overhead) is recorded in the
 [appendix](#content-frame-and-api-details). The complete header binds signature and AAD. Document context binds genesis and resource; purpose and
 optional external binding participate in authentication. The four document
@@ -55,7 +55,7 @@ Byte wrappers copy public material. Canonical CBOR rejects alternate encodings,
 trailing input and unsupported types, with size/depth/array limits.
 
 No E2EE signature uses Ed25519 or another 256-bit curve
-([proposal §4–§5](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#4-composite-control-signature)).
+([proposal §4–§5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#4-composite-control-signature)).
 A control signature, the RFC 10073 composite of ML-DSA-65 and ECDSA-P384, covers
 ledger records including checkpoints, possession evidence, machine-sharing policies
 and member-invitation offers; it verifies only when both components verify and the
@@ -65,9 +65,9 @@ uses the separate device key: ECDSA-P384 with SHA-384, a fixed 96-byte `r||s`,
 normalized to low-S. Before calling any library, verifiers require a 97-byte public
 key that starts with `0x04`, has both coordinates below p and lies on the curve, and
 a signature with 1 ≤ r < n and 1 ≤ s ≤ (n − 1)/2, so WebCrypto and hosted JavaScript
-accept exactly the same set. The implemented strict Ed25519 preflight (rejecting
+accept exactly the same set. The earlier strict Ed25519 preflight (rejecting
 invalid signatures, noncanonical or mixed-torsion points, identity A and R and
-S >= L, in both pure and native verification) leaves E2EE paths once nothing
+S >= L, in both pure and native verification) has left E2EE paths, because nothing
 verifies Ed25519 E2EE signatures.
 
 Signature validity is only one prerequisite. The foundation primitives (`@lody/e2ee-core/protocol`) do not verify current
@@ -86,8 +86,8 @@ key to `enc1120/ct48` under a 1,216-byte X-Wing public key (max envelope frame 2
 accepts externally owned opaque device key handles, and exposes no delivery or installation
 workflow. The envelope's outer signature is a 96-byte ECDSA-P384 device signature under
 `lody-e2ee/epoch-env/v3\0`, ledger CBOR allows `MAX_BSTR_BYTES = 4096`, and genesis carries the
-creator's full key bundle, its exact tuple fixed with the phase 1 vectors. The implemented
-X-Wing format instead uses an Ed25519 outer signature under `epoch-env/v2`, `MAX_BSTR_BYTES = 2048`
+creator's full key bundle, its exact tuple fixed by the independent vectors. The earlier
+X-Wing format instead used an Ed25519 outer signature under `epoch-env/v2`, `MAX_BSTR_BYTES = 2048`
 and the genesis 7-tuple `[1, suiteId=1, signer, userId, membershipId, encryptionPublicKey(1216B),
 epochCommitment]`. Host secure randomness is
 required; async native completion precedes temporary-buffer cleanup and cancellation
@@ -104,7 +104,7 @@ frames with the device P-384 key that core derives for it. The engine never rece
 the signature seed, so it cannot derive the control key or produce a control signature.
 Verification with public data alone may use an established JavaScript library where
 WebAssembly is unavailable, for example in hosted backend isolates
-([proposal §13](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#13-runtime)).
+([proposal §13](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#13-runtime)).
 
 ## Realtime RPC and presence (M5 review draft)
 
@@ -217,7 +217,7 @@ own their storage, including for offset Buffer inputs.
 **RPC limit choice — owner approved (2026-10-28):** body size is the 1 MiB frame limit
 minus the content-frame overhead, not 1 MiB plus that overhead: at most **1,048,401 bytes**
 (`1,048,576 - 175`) with content v1 under the 0.21 revision, and 1,048,433 bytes
-(`1,048,576 - 143`) with the implemented content v0. Request body size is
+(`1,048,576 - 143`) with the earlier content v0. Request body size is
 `31 + methodBytes + paramsBytes`; response body size is `58 + payloadBytes`.
 Transport envelopes are outside these RPC content-frame bounds. Generic document
 content limits do not change.
@@ -276,7 +276,7 @@ that also covers a ledger claim, the signer's verified ledger position and head.
 schedule declaration carries the claim made when it was signed. Only after the
 signature and the signer's execution authority verify does the machine classify the
 claim against its own verified chain
-([proposal §9](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#9-fork-detection)):
+([proposal §9](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#9-fork-detection)):
 a match proceeds; an unknown position (the machine is behind, or joined from a later
 checkpoint) proceeds and is rechecked once that position is verifiable; a different
 verified head at that position refuses that input and records the signed intent as
@@ -335,13 +335,13 @@ exchange to its session (a device P-384 signature under a bumped domain version 
 
 At most one active device binds a machineId in a workspace. Replacement names the
 same member's currently active device with that machineId and revokes that device in
-the same signed record. The pre-freeze machine tag4/possession format with inline
-possession signatures is implemented and adds no new operation or capability
+the same signed record. The earlier pre-freeze machine tag4/possession format with inline
+possession signatures added no new operation or capability
 declaration; under the 0.21 revision tag4 instead carries the new device's key bundle
 and the digest of its possession evidence
-([proposal §6–§7](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#7-possession-evidence-off-the-ledger)). See the
+([proposal §6–§7](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#7-possession-evidence-off-the-ledger)). See the
 [permission-ledger contract](e2ee/permission-ledger.zh.md) and the public
-[machine binding decision](../.agents/notes/proposed/architecture/2026-10-27-e2ee-machine-ledger-binding.md).
+[machine binding decision](../.agents/notes/implemented/architecture/2026-10-27-e2ee-machine-ledger-binding.md).
 
 Old development ledgers without the required machineId are unsupported: recreate
 them with the current format. They do not retain a document-sync compatibility
@@ -361,8 +361,7 @@ are private. Enabling a project also enables its machine atomically; disabling
 the machine retains project records. Workspace Owner/Admin has no cross-member
 override. All-team includes future qualified members; Guest/recovery never execute.
 
-Generation is the initial machine admission's device identifier (its signing key in
-the implemented format, its deviceId under the 0.21 revision) of the current
+Generation is the initial machine admission's device identifier (its deviceId) of the current
 uninterrupted atomic-replacement chain. Genuine ledger inclusion and exact replaces
 links prove it; server counters or resource metadata cannot choose it. Atomic replacement
 preserves this root and policy. Revocation/removal followed by readmission starts
@@ -377,7 +376,7 @@ business signature/AAD domain and generation-qualified resource use existing
 content-v0 encryption, docEpoch zero; no ledger record or state format changes.
 Under the 0.21 revision the policy, as a trust root, carries a composite control
 signature instead of a device signature
-([proposal §5](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)):
+([proposal §5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)):
 the sealed plaintext becomes `[policy, signerKeyBundle, compositeSignature]` in a
 content v1 frame, the frame keeps its outer device signature, which the hosted backend
 checks without decrypting, and the frame limit grows by about 6.8 KB for the bundle
@@ -417,7 +416,7 @@ On 2026-10-28, the owner confirmed acceptance of trusting the server not to
 continuously withhold newer heads; the MVP adds no signed freshness proof. Restart or
 clock uncertainty requires revalidation; unrelated content/local work stays usable.
 The machine-sharing host performs these reads, caches and execution checks for the CLI;
-product enablement remains separate. See the [proposed sharing decision](../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
+product enablement remains separate. See the [proposed sharing decision](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
 
 **Derived work (owner approved 2026-11-24).** On 2026-10-31 the owner chose to restore
 work that a shared member's turn derives through the machine (child Sessions, chat,
@@ -476,7 +475,7 @@ any already-started request from executing twice. Never use frame timestamps
 as trusted time. Explicit evidence-preserving reset can clear a poisoned floor
 while retaining retired request IDs; it neither renews original deadlines nor
 restores freshness or replay authority. Follow the public
-[journal recovery decision](../.agents/notes/proposed/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.md).
+[journal recovery decision](../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.md).
 
 ### Routes and latency acceptance
 
@@ -512,9 +511,8 @@ keep their own freshness checks. Transport authentication is never authority.
   in its verified ledger entry. The transport key signs nothing in E2EE, and transport
   identity is never authority: the receiver authorizes each frame by its device
   signature, so listeners need no EndpointId allowlist
-  ([proposal §14](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#14-iroh)).
-  The current implementation still reuses the ledger device's Ed25519 signing key as
-  the EndpointId. Only the trusted host hands the transport seed to
+  ([proposal §14](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#14-iroh)).
+  Only the trusted host hands the transport seed to
   the native transport, which derives its EndpointId from that seed and wipes its copy when the endpoint closes: the Electron
   main process and the CLI in-process, and on mobile the WebView portable host, which
   already holds the seed, once per session over one purpose-limited native plugin
@@ -582,13 +580,13 @@ minimal-plaintext allowlist and 90-second ephemeral channel contract above.
 
 ### Revision evidence and limits
 
-The [public source audit](../.agents/notes/proposed/architecture/2026-10-26-e2ee-realtime-contract.md#source-audit-and-integration-boundary)
+The [public source audit](../.agents/notes/implemented/architecture/2026-10-26-e2ee-realtime-contract.md#source-audit-and-integration-boundary)
 pins merged primitives, machine binding and schema-3 journal to public main
 `76a4f28e8f22c0b405e57b731fb0a1e49c42d8a3`. Candidate body bytes and independent
 vectors from merged #1990 are pinned to [PR-25 source](https://github.com/LodyAI/Lody/blob/daee5751fde6698e50960ca6a5627191c887e297/packages/loro-streams-rpc/src/e2ee-wire.ts)
 and its [vectors](https://github.com/LodyAI/Lody/blob/daee5751fde6698e50960ca6a5627191c887e297/packages/loro-streams-rpc/tests/fixtures/e2ee-wire-v0.json).
-Those pins evidence content v0 bytes; the 0.21 formats (content v1, execution intent
-v2, transport-key EndpointIds) are neither implemented nor covered by vectors yet.
+Those pins evidence content v0 bytes; content v1 and execution intent v2 are implemented
+and covered by independent vectors in `packages/e2ee-core/test/`.
 Existing presence fields and 90-second TTL are defined in
 [shared presence](../packages/shared/src/presence.ts) and the
 [channel contract](loro-ephemeral-presence-channel.md). Its general schema still
@@ -603,7 +601,7 @@ product channels or establish runtime acceptance.
 
 ## Format compatibility
 
-**v1 backward-compatibility baseline.** Ledger v1 (its record format, signing and hash domains, the authorization-state digest that checkpoints commit to, and the operation codes in the [permission-ledger Spec](e2ee/permission-ledger.zh.md)) locks its backward-compatibility baseline when a production deployment first enables encrypted workspace creation, because only then can a ledger exist whose existing records must never break. Merging code does not lock it. Until that point the format may still change with owner approval, and the same change regenerates `packages/e2ee-core/test/ledger-v1-vector.json` with its independent generator; development and staging ledgers created earlier may stop verifying. The 0.21 revision is such a pre-freeze change ([proposal §6](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#6-ledger-records)). Record v2, `[body, controlSignature]`, replaces record version 1 and its `sig/v1` and `rec/v1` domains: composite control signatures use `lody-e2ee/sig/v2\0`, the record hash is `SHA-256("lody-e2ee/rec/v2\0" || body)` over the signed body only, and signers are deviceIds. Tags 12 (`revokeDeviceAndPublishEpoch`) and 13 (`checkpoint`, at exactly the positions that are multiples of 129) join the v1 base operation set without a capability declaration, and the authorization-state digest, versioned independently of snapshot transports, freezes with the ledger format. Its vectors come from an independent generator written from the phase 1 layouts, and development and staging encrypted workspaces are recreated. Production creation must not be enabled before a format review confirms that the record shapes, operation codes, signing domains, the state-digest encoding and the open items in permission-ledger §9 (recovery vault encoding, rotation after self-revocation, recovery-device enrollment order) need no change to how existing records encode or verify. Once the production v1 backward-compatibility baseline is locked, `ledger-v1-vector.json` is never regenerated and future evolution proceeds strictly forward.
+**v1 backward-compatibility baseline.** Ledger v1 (its record format, signing and hash domains, the authorization-state digest that checkpoints commit to, and the operation codes in the [permission-ledger Spec](e2ee/permission-ledger.zh.md)) locks its backward-compatibility baseline when a production deployment first enables encrypted workspace creation, because only then can a ledger exist whose existing records must never break. Merging code does not lock it. Until that point the format may still change with owner approval, and the same change regenerates `packages/e2ee-core/test/ledger-v2-vector.json` with its independent generator; development and staging ledgers created earlier may stop verifying. The 0.21 revision is such a pre-freeze change ([proposal §6](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#6-ledger-records)). Record v2, `[body, controlSignature]`, replaces record version 1 and its `sig/v1` and `rec/v1` domains: composite control signatures use `lody-e2ee/sig/v2\0`, the record hash is `SHA-256("lody-e2ee/rec/v2\0" || body)` over the signed body only, and signers are deviceIds. Tags 12 (`revokeDeviceAndPublishEpoch`) and 13 (`checkpoint`, at exactly the positions that are multiples of 129) join the v1 base operation set without a capability declaration, and the authorization-state digest, versioned independently of snapshot transports, freezes with the ledger format. Its vectors come from an independent generator written from the phase 1 layouts, and development and staging encrypted workspaces are recreated. Production creation must not be enabled before a format review confirms that the record shapes, operation codes, signing domains, the state-digest encoding and the open items in permission-ledger §9 (recovery vault encoding, rotation after self-revocation, recovery-device enrollment order) need no change to how existing records encode or verify. Once the production v1 backward-compatibility baseline is locked, `ledger-v2-vector.json` is never regenerated and future evolution proceeds strictly forward.
 
 **What stays backward-compatible.** Every record that v1 accepts at a position must stay accepted by every later client, with the same bytes, hashes and resulting ledger state. New behavior, including relaxed or extended permissions, evolves strictly forward and takes effect only through records after a capability declaration or across a ReInit link to a new ledger; it never breaks or changes how an existing v1 record verifies.
 
@@ -612,7 +610,7 @@ Ledger evolution is append-only:
 - A new operation becomes valid only after a capability declaration (operation tag 9) earlier in the same ledger. The declaration lists strictly ascending nonzero u32 capability codes, is signed by an Owner or Admin personal device and is monotonic. A client that does not implement a declared capability verifies the preceding records and stops at the declaration with `upgrade-required`; it never reports corruption or skips the record. Writers and hosts refuse a declaration they do not implement and any operation whose capability was not declared earlier.
 - Changing the cipher suite or another genesis-level parameter creates a new ledger with a new genesis. The old ledger is never rewritten; it ends with a link record introduced through a capability, as MLS ReInit links a replacement group.
 
-Every other format remains current-only. Content, journal, local-store and snapshot formats have no deployed data: support only the current format for each entrypoint, with no old-format decoders, dual readers, schema upgrades, legacy imports or compatibility facades. Snapshots can always be rebuilt from full v1 history, so a snapshot format change does not break ledger compatibility as long as it reproduces the frozen state digest (snapshot v7 is the first transport under the 0.21 revision); a client that joined from a checkpoint rebuilds local state by replaying from that join anchor instead of from genesis. Unsupported formats fail without application-level rewriting of their schema or committed evidence. SQLite may perform its own transaction rollback recovery and WAL checkpoint while opening or closing a database, including before the application can identify and reject an unsupported version; these native operations may change physical files but must preserve committed logical data and format. This does not permit application migrations or rebuilding an unsupported store. The host execution journal has a narrow operator-recovery exception: rename and retain an unsupported store, report its evidence path, and require explicit local reset before provisioning a fresh journal. Reset never imports or automatically re-executes archived work; current-format request IDs remain fenced across reset. A provably empty interrupted first creation may finish initialization. See the [MVP recovery decision](../.agents/notes/proposed/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.md). Normal reopening of current stores, verified history within the current ledger and epoch-key history recovery remain required. This scope choice does not select any pending replacement format or approve production activation.
+Every other format remains current-only. Content, journal, local-store and snapshot formats have no deployed data: support only the current format for each entrypoint, with no old-format decoders, dual readers, schema upgrades, legacy imports or compatibility facades. Snapshots can always be rebuilt from full v1 history, so a snapshot format change does not break ledger compatibility as long as it reproduces the frozen state digest (snapshot v7 is the first transport under the 0.21 revision); a client that joined from a checkpoint rebuilds local state by replaying from that join anchor instead of from genesis. Unsupported formats fail without application-level rewriting of their schema or committed evidence. SQLite may perform its own transaction rollback recovery and WAL checkpoint while opening or closing a database, including before the application can identify and reject an unsupported version; these native operations may change physical files but must preserve committed logical data and format. This does not permit application migrations or rebuilding an unsupported store. The host execution journal has a narrow operator-recovery exception: rename and retain an unsupported store, report its evidence path, and require explicit local reset before provisioning a fresh journal. Reset never imports or automatically re-executes archived work; current-format request IDs remain fenced across reset. A provably empty interrupted first creation may finish initialization. See the [MVP recovery decision](../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.md). Normal reopening of current stores, verified history within the current ledger and epoch-key history recovery remain required. This scope choice does not select any pending replacement format or approve production activation.
 
 ## Machine identity before the ledger freeze
 
@@ -646,15 +644,14 @@ change adds no send guard.
 ## Account-wide personal device pairing (owner approved 2026-11-01)
 
 **Increment status: approved.** Owner Zixuan Chen (zxch3n) approved this increment on
-2026-11-01 ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#account-wide-personal-device-pairing)). Approval is not implementation, deployment or
-real-device acceptance; until implemented, the existing explicit pairing exchange
-remains the shipped path. The string format, the security argument and the rejected
-alternatives are in the [proposal](../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md).
+2026-11-01 ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#account-wide-personal-device-pairing)). Approval is not deployment or
+real-device acceptance. The string format, the security argument and the rejected
+alternatives are in the [proposal](../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md).
 The 0.21 revision keeps this flow and changes what it carries and how N joins: rows
 carry N's possession evidence, the approval binds each workspace's admission record as
 N's join anchor, and A publishes no snapshot invitation
-([proposal §7–§8](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up),
-[§11](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#11-pairing)).
+([proposal §7–§8](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up),
+[§11](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#11-pairing)).
 Scanning or pasting this code also becomes the only way to approve an automatic request
 ([below](#automatic-current-workspace-pairing-owner-approved-2026-11-24)).
 
@@ -764,7 +761,7 @@ cannot sign for stay pending for another approver.
 alike: no row carries a snapshot invitation, and a device approved by a Member joins
 from the latest checkpoint before its admission record, as described above, instead of
 verifying the full history from genesis. The rest of this section records the approved
-increment for the current endorsement-based implementation.
+increment for the earlier endorsement-based implementation.
 
 **Problem.** Any active personal device of the user may approve, whatever the user's
 role. A Member can append the personal `AdmitDevice` for its own new device, but it
@@ -818,18 +815,18 @@ fall back to the per-workspace pairing exchange.
 
 ## Retained verified state (proposed)
 
-Full replay costs about 5.4 ms per record on an idle desktop-class host (4,096 records: 22 s); extending a held view by one record costs about 5 ms. Replaying from genesis on every request is therefore not viable for a host or a client. This section proposes a core entry that lets a party resume from **its own** previously verified state. It does not change the ledger v1 record format. See the [proposal note](../.agents/notes/proposed/architecture/2026-10-19-e2ee-retained-ledger-state.md).
+Full replay costs about 5.4 ms per record on an idle desktop-class host (4,096 records: 22 s); extending a held view by one record costs about 5 ms. Replaying from genesis on every request is therefore not viable for a host or a client. This section proposes a core entry that lets a party resume from **its own** previously verified state. It does not change the ledger v1 record format. See the [proposal note](../.agents/notes/rejected/architecture/2026-10-19-e2ee-retained-ledger-state.md).
 
 - **Export.** `exportVerifiedState(view)` returns the canonical state encoding (the same deterministic encoding that snapshot bodies use, so one state has exactly one byte representation), its genesis, length, head and `stateDigest`. The digest is computed once, at export.
 - **Restore.** `restoreVerifiedState({ bytes, genesis, length, head, stateDigest? })` decodes canonically and rejects malformed input with typed errors. It does not re-verify signatures or re-validate key curve points: the bytes come from the same party's own storage, which that party already trusts. When the caller passes the `stateDigest` it stored with the bytes, restore recomputes it from the bytes (one SHA-256, no second encoding) and fails with `state-digest-mismatch` on a difference. This detects corrupted or mismatched rows, not a writer who can replace both values; without the digest, restore behaves as before. A restored view supports `extendLedger` exactly like the view that was exported.
 - **Scope of authority.** Retained state is authority only for the party that exported it, for its own decisions (a host's write admission, a client's local view). It is never accepted from another party. Joining another party's state uses a checkpoint snapshot that the entry path's out-of-band anchor vouches for; the 0.21 revision retires endorsed snapshots and head attestations (`snapshot/v1`, `head-attest/v1`) ([whitepaper §5.2](e2ee/whitepaper.md#52-a-verifiable-sequential-ledger)).
 - **Continuation.** New records are read from the retained length onward; the first must reference the retained head. A mismatch means the external store rolled back or forked and fails closed. This check is about untrusted storage, not about the retained state.
-- **Completeness.** Retained state must contain every replay fact needed to verify the next record identically to a full replay: every membership ever admitted with its user, every device ever admitted with its encryption key and membership, current roles and device kinds, closed joins, epoch state, history packets, and declared capabilities once any exist. Under the 0.21 revision this is the fact set the authorization-state digest covers ([proposal §10](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#10-authorization-state-digest-and-snapshot-format-v7)): keyed by deviceId, it adds every device's component-key digests and device P-384 key and the machine generation facts. Used keys, membership IDs and commitments are these tables, and every device ever admitted keeps its historical author. Original epoch publication records are not retained: a restored view reports them unavailable, so it cannot stage keys for epochs published before its restore point.
-- **One state encoding.** Retained state, endorsed snapshots and the comparison digest share one authorization-state encoding, so all three sources (full replay, qualified snapshot import, retained restore) agree on the state, its digest and every author at the same position. Under the 0.21 revision checkpoint snapshots replace endorsed snapshots, and the shared digest becomes the canonical authorization-state digest that checkpoints commit to and safety codes bind; it is versioned independently of the snapshot and retained encodings, which must reproduce it. The proposal does not settle whether restore's integrity check stays one SHA-256 over the retained bytes or recomputes that digest. The retained envelope adds only the verification source, which survives a round trip and is never upgraded; verified hashes before the restore point are not kept. Layout and acceptance: [compact state note](../.agents/notes/proposed/architecture/2026-10-20-e2ee-compact-ledger-state.md).
+- **Completeness.** Retained state must contain every replay fact needed to verify the next record identically to a full replay: every membership ever admitted with its user, every device ever admitted with its encryption key and membership, current roles and device kinds, closed joins, epoch state, history packets, and declared capabilities once any exist. Under the 0.21 revision this is the fact set the authorization-state digest covers ([proposal §10](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#10-authorization-state-digest-and-snapshot-format-v7)): keyed by deviceId, it adds every device's component-key digests and device P-384 key and the machine generation facts. Used keys, membership IDs and commitments are these tables, and every device ever admitted keeps its historical author. Original epoch publication records are not retained: a restored view reports them unavailable, so it cannot stage keys for epochs published before its restore point.
+- **One state encoding.** Retained state, endorsed snapshots and the comparison digest share one authorization-state encoding, so all three sources (full replay, qualified snapshot import, retained restore) agree on the state, its digest and every author at the same position. Under the 0.21 revision checkpoint snapshots replace endorsed snapshots, and the shared digest becomes the canonical authorization-state digest that checkpoints commit to and safety codes bind; it is versioned independently of the snapshot and retained encodings, which must reproduce it. The proposal does not settle whether restore's integrity check stays one SHA-256 over the retained bytes or recomputes that digest. The retained envelope adds only the verification source, which survives a round trip and is never upgraded; verified hashes before the restore point are not kept. Layout and acceptance: [compact state note](../.agents/notes/rejected/architecture/2026-10-20-e2ee-compact-ledger-state.md).
 - **Digest use.** `stateDigest` identifies a state for cross-party comparison (comparison notes) and for background audits. Restore checks it only when the caller supplies it, which costs one hash and no re-verification.
 - **Background audit (deferred).** A full replay from genesis compared with the retained digest can catch bugs or storage corruption. It is optional, not part of this change, and may run outside the host's request runtime (for example a separate worker that reads the stored ledger and the retained digest). If added, a mismatch is an incident that stops writes for that ledger until resolved.
 - **Format.** The retained encoding is current-format only and versioned: retained envelope version 6, snapshot body version 6 and the `snapshot-digest/v6` digest domain (version 1 was the pre-compact layout; version 6 retains 32-byte SHA-256 digests of encryption public keys in the 70-byte `DEVICE_ROW` for all historical devices to preserve `usedEncKeys` replay protection, while storing raw 1,216-byte X-Wing public keys only for active devices in `activeEncryptionKeys`). Any other version fails with `unknown-version`; the party then discards its retained state and rebuilds it by one full replay of v1 history. Changing the encoding bumps these versions. Under the 0.21 revision snapshot format v7 keys `DEVICE_ROW` by deviceId, keeps every admitted device's component-key digests and 97-byte device P-384 key, and stores the encryption (1,216 B), control (2,049 B) and transport (32 B) keys only for active devices; snapshots have no format size limit and travel in chunks of at most 2 MiB. The retained versions bump with it, and a party that joined from a checkpoint rebuilds by replaying from its join anchor instead of from genesis.
-- **Reads.** A host serving history pages needs no verification on the read path; clients verify what they receive. Host verification belongs to write admission. Under the 0.21 revision that covers each appended record, each admission's possession evidence and each checkpoint's state digest, and the host builds and stores a checkpoint's snapshot from its own verified state before accepting the checkpoint ([proposal §8](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)). Clients read records by position across the cold archive and the hot segment.
+- **Reads.** A host serving history pages needs no verification on the read path; clients verify what they receive. Host verification belongs to write admission. Under the 0.21 revision that covers each appended record, each admission's possession evidence and each checkpoint's state digest, and the host builds and stores a checkpoint's snapshot from its own verified state before accepting the checkpoint ([proposal §8](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)). Clients read records by position across the cold archive and the hot segment.
 - **Local stores.** If adopted, clients may restore their local retained state on open instead of revalidating all stored records, which supersedes the full revalidation described below.
 
 ## Local epoch protection boundary
@@ -856,11 +853,10 @@ and executed synthetic tests do not establish native custody acceptance.
 [Module and entrypoints](../packages/e2ee-core/README.md),
 [fixed vectors and negative cases](../packages/e2ee-core/test/foundation.test.ts),
 [source fingerprints](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/packages/e2ee-core/provenance.json).
-These evidence the implemented Ed25519 and content v0 formats. The 0.21 intent comes from
-the [post-quantum proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
-and [whitepaper 0.21](e2ee/whitepaper.md); it is neither implemented nor verified, and its
-vectors follow phase 1 of the
-[implementation plan](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#implementation-plan).
+These evidence the earlier Ed25519 and content v0 formats. The 0.21 intent comes from
+the [post-quantum proposal](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+and [whitepaper 0.21](e2ee/whitepaper.md); its formats are implemented, with
+independent vectors in `packages/e2ee-core/test/`.
 
 ## Settled content v0 and snapshot continuation
 
@@ -870,7 +866,7 @@ support future per-document grants; distinct purpose-bound AAD/signatures stop
 cross-purpose substitution. Update wire bytes are unchanged.
 
 Under the 0.21 revision content v1 replaces content v0 the same way, with no v0 reader
-([proposal §5](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)):
+([proposal §5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)):
 the header carries the signer's deviceId, the signature is a 96-byte ECDSA-P384 device
 signature, and every content domain moves from `/v0` to `/v1`. docEpoch stays 0, the
 four document purposes still share one leaf, and snapshot frames keep the length and
@@ -911,7 +907,7 @@ bodies rather than archived identities.
 ## Automatic current-workspace pairing (owner approved 2026-11-24)
 
 **0.21 revision: approval by code only.** The
-[proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#11-pairing)
+[proposal](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#11-pairing)
 removes the automatic P-256 comparison exchange and with it the six-digit code, because
 the comparison code and the pairing secret both derive from that exchange alone: a relay
 able to solve P-256 within the ten-minute window could substitute device keys without
@@ -930,22 +926,22 @@ the computer. The owner was offered (A) one more click on the computer after the
 request: nothing is signed before that click, every workspace is deselectable, and closing the
 computer's dialog drops the code. The system camera is not supported for now. This uses the
 approved `approver-shows` direction without a protocol change. The
-[owning note](../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#adding-a-phone-from-a-computer-2026-12-10)
+[owning note](../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#adding-a-phone-from-a-computer-2026-12-10)
 records the flow and its limits.
 
-The approved UI removes manual code transfer: a native device opening a workspace automatically requests access; on an existing personal device the person enters the six-digit code the new device shows and approves once; that device signs only when the entered code equals its own, and three wrong entries end the request (owner decision, 2026-11-11). Approval grants only that workspace. A committed ephemeral key exchange derives the secret for the existing authenticated pairing protocol; the relay receives public messages only. Both clients bind account, workspace, genesis and the original ten-minute expiry, and retain exact originals on retry. The comparison cannot be skipped: six decimal digits provide approximately 20 bits of substitution detection, rather than the manual protocol’s 128-bit out-of-band authentication. This protocol increment was approved by owner Zixuan Chen (zxch3n) on 2026-11-24 ([approval record](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)) without an independent external cryptographic audit. The existing approved manual protocol remains unchanged. The [owning note](../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#automatic-current-workspace-verification-2026-11-10) records ordering, lifetime and validation limits.
+The approved UI removes manual code transfer: a native device opening a workspace automatically requests access; on an existing personal device the person enters the six-digit code the new device shows and approves once; that device signs only when the entered code equals its own, and three wrong entries end the request (owner decision, 2026-11-11). Approval grants only that workspace. A committed ephemeral key exchange derives the secret for the existing authenticated pairing protocol; the relay receives public messages only. Both clients bind account, workspace, genesis and the original ten-minute expiry, and retain exact originals on retry. The comparison cannot be skipped: six decimal digits provide approximately 20 bits of substitution detection, rather than the manual protocol’s 128-bit out-of-band authentication. This protocol increment was approved by owner Zixuan Chen (zxch3n) on 2026-11-24 ([approval record](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)) without an independent external cryptographic audit. The existing approved manual protocol remains unchanged. The [owning note](../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#automatic-current-workspace-verification-2026-11-10) records ordering, lifetime and validation limits.
 
-**Instant QR join (owner approved 2026-11-24).** In the reverse direction an existing personal device shows a fresh one-time pairing code as a QR code. A computer shows it in the approval window as soon as a new device's request arrives, with no click; a phone shows it when the person asks, and the console's Add device action shows it at once. Scanning it is the approval: once a request submitted under that code verifies, the device that showed it signs every workspace it can approve, without the warning and workspace selection of the manual confirmation, and names the requested workspaces it cannot approve. Session recording stays paused while the code is visible. A new computer also shows its automatic comparison code as a QR code for a phone to scan; scanning only replaces typing, and the approver still compares the code and counts wrong entries. Residual risk, accepted by the owner over a click-to-reveal alternative: anyone who sees the shown code within its ten-minute lifetime, for example through screen sharing or a camera, can admit their own device to every listed workspace and its history, and with the account password they can make the code appear by sending a request. The new-device notice and revocation remain the remedy. Owner Zixuan Chen (zxch3n) approved this revision on 2026-11-24 ([approval record](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)). The [owning note](../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#instant-qr-join-2026-11-12) records the decision and its limits.
+**Instant QR join (owner approved 2026-11-24).** In the reverse direction an existing personal device shows a fresh one-time pairing code as a QR code. A computer shows it in the approval window as soon as a new device's request arrives, with no click; a phone shows it when the person asks, and the console's Add device action shows it at once. Scanning it is the approval: once a request submitted under that code verifies, the device that showed it signs every workspace it can approve, without the warning and workspace selection of the manual confirmation, and names the requested workspaces it cannot approve. Session recording stays paused while the code is visible. A new computer also shows its automatic comparison code as a QR code for a phone to scan; scanning only replaces typing, and the approver still compares the code and counts wrong entries. Residual risk, accepted by the owner over a click-to-reveal alternative: anyone who sees the shown code within its ten-minute lifetime, for example through screen sharing or a camera, can admit their own device to every listed workspace and its history, and with the account password they can make the code appear by sending a request. The new-device notice and revocation remain the remedy. Owner Zixuan Chen (zxch3n) approved this revision on 2026-11-24 ([approval record](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)). The [owning note](../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#instant-qr-join-2026-11-12) records the decision and its limits.
 
-**One six-digit path for automatic pairing (owner approved 2026-11-27).** Automatic pairing has one model on every platform. The new device always shows its six-digit code, and a computer may also show the same code as a QR code that a signed-in phone scans instead of typing. A signed-in device types the code (a phone may scan it) and approves. Automatic pairing no longer shows a bearer code: the approval window drops Instant QR, which supersedes its presentation there described above, and the new-device page no longer scans or opens another device's join code. The window lists every workspace the verified request names that this device can approve, the request's own workspace first. All are ticked, and the request's own workspace cannot be unticked. Signing still waits for the local code match, and the third wrong entry still ends the request. A new device requests every encrypted workspace the account can request, the one it opened included, so one approval admits all the workspaces the person leaves ticked; the owner accepted that one ~20-bit comparison now admits that whole set. Unticked workspaces are left out of the request's approval and keep no device waiting. Settings → Workspace → Add device no longer shows Instant QR either: it explains the six-digit flow and keeps the offline pairing-code entry for a device without automatic pairing. Owner Zixuan Chen (zxch3n) approved this revision on 2026-11-27, relayed from session `911f5684`. The [owning note](../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#one-six-digit-path-2026-11-27) records the change.
+**One six-digit path for automatic pairing (owner approved 2026-11-27).** Automatic pairing has one model on every platform. The new device always shows its six-digit code, and a computer may also show the same code as a QR code that a signed-in phone scans instead of typing. A signed-in device types the code (a phone may scan it) and approves. Automatic pairing no longer shows a bearer code: the approval window drops Instant QR, which supersedes its presentation there described above, and the new-device page no longer scans or opens another device's join code. The window lists every workspace the verified request names that this device can approve, the request's own workspace first. All are ticked, and the request's own workspace cannot be unticked. Signing still waits for the local code match, and the third wrong entry still ends the request. A new device requests every encrypted workspace the account can request, the one it opened included, so one approval admits all the workspaces the person leaves ticked; the owner accepted that one ~20-bit comparison now admits that whole set. Unticked workspaces are left out of the request's approval and keep no device waiting. Settings → Workspace → Add device no longer shows Instant QR either: it explains the six-digit flow and keeps the offline pairing-code entry for a device without automatic pairing. Owner Zixuan Chen (zxch3n) approved this revision on 2026-11-27, relayed from session `911f5684`. The [owning note](../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#one-six-digit-path-2026-11-27) records the change.
 
 ## Whitepaper technical appendix
 
-The two sections below were moved verbatim from the [Security Whitepaper](e2ee/whitepaper.md) on 2026-11-11; the whitepaper body keeps only the properties. Their approval status follows the whitepaper's original approval records and does not change with the move. Whitepaper 0.21 cites them as describing and measuring the earlier v0 format: content frame v1, the transport-key EndpointId and their other 0.21 consequences are stated in the sections above, and the v1 layout and size estimates are in the [post-quantum proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md).
+The two sections below were moved verbatim from the [Security Whitepaper](e2ee/whitepaper.md) on 2026-11-11; the whitepaper body keeps only the properties. Their approval status follows the whitepaper's original approval records and does not change with the move. Whitepaper 0.21 cites them as describing and measuring the earlier v0 format: content frame v1, the transport-key EndpointId and their other 0.21 consequences are stated in the sections above, and the v1 layout and size estimates are in the [post-quantum proposal](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md).
 
 ### Content frame and API details
 
-This record describes and measures the earlier v0 format. Under the 0.21 revision content frame v1 supersedes it ([proposal §5](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)), and its measurements have not been re-run for v1.
+This record describes and measures the earlier v0 format. Under the 0.21 revision content frame v1 supersedes it ([proposal §5](../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)), and its measurements have not been re-run for v1.
 
 Former whitepaper §4.2:
 

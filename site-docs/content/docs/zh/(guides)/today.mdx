@@ -92,7 +92,7 @@ Agent 与本地脚本可以通过相同的 `lody://today/...` 或网页链接读
 ```bash
 lody today                          # 读取今天的笔记大纲
 lody today add "排查重试幂等逻辑"    # 追加一条节点（加 --outline 支持缩进 Markdown）
-lody today todo <ref> done          # 切换或设置 open | done | clear
+lody today todo <ref> --done        # 切换或设置 open | done | clear
 lody today search "webhook"         # 跨日期搜索（可结合 --todo 筛选）
 lody today export today             # 导出完整树为 Markdown 或 JSON
 lody today image upload <ref> ./ui.png

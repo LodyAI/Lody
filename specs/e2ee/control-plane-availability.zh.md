@@ -1,6 +1,6 @@
 # 控制面可用性：废弃不可用代次与账本写入配额
 
-Status: approved · 白皮书 0.21 后量子修订：按字节计的自助配额、检查点与在用设备上限（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
+Status: approved · 白皮书 0.21 后量子修订：按字节计的自助配额、检查点与在用设备上限（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)
 Translation: current
 
@@ -38,7 +38,7 @@ Translation: current
 
 账本在 capability 2 生效后采用方案 A（[S-04] / [A-05]）：每个成员实例最多 32 台活跃设备、128 台累计历史设备，包含创始／入会设备和全部设备种类。新工作区在创建时同时声明 capability 1 和 2，让这些上限从一开始就生效，单个成员占不满下文的全工作区上限。机器原子替换不增加活跃数量，但消耗一个历史名额。拒绝超额登记时返回 `device-quota-exceeded`；撤销、移除、角色调整与密钥操作仍可执行。Guest 可以登记个人设备和自己的恢复设备 R，但不能登记机器，因此 Guest 和[权限账本](permission-ledger.zh.md)设想的一样可以使用恢复；恢复设备恢复其个人设备的既有路径保留，恢复出的设备仍是只读的 Guest。能力声明之前的记录按原规则回放；声明不会删除已有设备，已超额实例只能减少活跃数，不能继续登记。退出后重新接纳属于新成员实例，需要新的身份与设备密钥。
 
-不裁剪已撤销历史设备。单成员配额限制一个成员实例能增加的设备状态；它不构成全工作区的永久容量保证。全工作区最多 4,096 台在用设备，按操作完成后的数量计算：机器原子替换密钥在满员时仍可进行，其他准入（包括恢复设备 R 签署的准入）都要等到有空位（[提案 §10](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#10-授权状态摘要与快照格式-v7)）。多次重新入会、多个成员、换代与历史记录仍可能耗尽总容量，宿主仍须管理全局容量。快照保留每台曾被准入的设备，所以这个上限不限制快照的设备表；快照没有格式上的大小上限，分块存储和传输，每块最多 2 MiB，16 MiB 作为规划预算。
+不裁剪已撤销历史设备。单成员配额限制一个成员实例能增加的设备状态；它不构成全工作区的永久容量保证。全工作区最多 4,096 台在用设备，按操作完成后的数量计算：机器原子替换密钥在满员时仍可进行，其他准入（包括恢复设备 R 签署的准入）都要等到有空位（[提案 §10](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#10-授权状态摘要与快照格式-v7)）。多次重新入会、多个成员、换代与历史记录仍可能耗尽总容量，宿主仍须管理全局容量。快照保留每台曾被准入的设备，所以这个上限不限制快照的设备表；快照没有格式上的大小上限，分块存储和传输，每块最多 2 MiB，16 MiB 作为规划预算。
 
 每条记录按其字节数扣额。限速预留在候选记录完成权限、签名与父节点校验后、首次 CAS 派发前持久化；未知提交结果继续占用预留，完全相同的原始记录重试不重复扣额。设备之间共享成员实例配额；宿主重启不重置窗口。参考宿主返回 HTTP 429、`self-service-rate-limited` 和绝对毫秒时间 `retryAt`。
 
@@ -82,17 +82,17 @@ Owner 持有 baseEpoch 密钥
   → 新代历史链回到 baseEpoch，跳过废弃区间
 ```
 
-`EpochPublisher.publishAbandoning(baseEpoch)`、workspace 和 personal-device session 的 `abandonEpoch` 共用既有候选日志、暂存和原始记录重试。调用方负责前述证据展示与明确确认；此修订不增加产品操作按钮。快照、保留状态与授权状态摘要都带有每个被放弃代次的基准代次，均为 current-only；快照格式 v7 与摘要的定义见[提案 §10](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#10-授权状态摘要与快照格式-v7)。旧的本地缓存从客户端的加入锚点（创世，或它加入时所用的检查点）重放重建。tag 11 的字段不变。
+`EpochPublisher.publishAbandoning(baseEpoch)`、workspace 和 personal-device session 的 `abandonEpoch` 共用既有候选日志、暂存和原始记录重试。调用方负责前述证据展示与明确确认；此修订不增加产品操作按钮。快照、保留状态与授权状态摘要都带有每个被放弃代次的基准代次，均为 current-only；快照格式 v7 与摘要的定义见[提案 §10](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#10-授权状态摘要与快照格式-v7)。旧的本地缓存从客户端的加入锚点（创世，或它加入时所用的检查点）重放重建。tag 11 的字段不变。
 
-公开参考宿主包含持久化限速。当前仓库不包含私有 Cloud ledger API，因此本修订不能证明 Cloud 已接入限速或已部署；客户端的限速提示接入也依赖该后端错误契约。现有代码中，参考宿主仍按每小时 10 条、每天 30 条计数，personal-device 客户端仍保留 16384 条后缀预算；按字节计的配额、准入时的在用设备上限、检查点与不设硬性上限的分页追赶都是提案内容，尚未实现（[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)第 3、5 阶段）。
+公开参考宿主包含持久化限速。当前仓库不包含私有 Cloud ledger API，因此本修订不能证明 Cloud 已接入限速或已部署；客户端的限速提示接入也依赖该后端错误契约。参考宿主按字节计配额，准入时执行在用设备上限。
 
 ## 证据
 
 - 操作、权限与设备配额：`packages/e2ee-core/src/internal/ledger/{records,policy,replay}.ts`。
 - 发布暂存与历史包：`packages/e2ee-core/src/internal/keys/{publisher,history,staging}.ts`。
 - X25519 规范编码与低阶点校验：`packages/e2ee-core/src/internal/foundation/bytes.ts`。
-- 后缀预算：`packages/e2ee-core/src/internal/ledger/ledger-feed.ts`；personal-device 客户端继续使用 16384 条后缀预算。
-- 持久限速与 HTTP 错误：`packages/e2ee-lab/src/platform/{control-gateway,host}.ts`。
+- 后缀预算：`packages/e2ee-core/src/internal/ledger/ledger-feed.ts`。
+- 按字节计的配额：`packages/e2ee-core/src/host/quota.ts`。持久限速与 HTTP 错误：`packages/e2ee-lab/src/platform/{control-gateway,host}.ts`。
 - 可执行证据：core 的 `test/ledger/{replay,retained-feed}.test.ts`、`test/keys/epoch-rotation.test.ts` 与 Lab 的 `test/gateway.test.ts`。
 
 自助限流的明确 CAS 前拒绝不得占据治理提交槽。仅本次新建且无先前／并发派发可能的原件可以释放；结果未知的原件继续保留并核实，不能以新的拒绝推翻旧的不确定结果。报告可写代次时也必须排除已废弃代次，包括缓存的代次提示；历史钥仍可保留用于读取。宿主墙上时钟回拨以最新持久时间夹紧，不将微调当作存储或权限错误。

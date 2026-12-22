@@ -59,7 +59,7 @@ Roost 结构编辑使用 SDK 成员 manifest 引用已有物理段，重新插�
 
 重放和诊断使用同一查询／owner 接口；新 Fork metadata 发布期间，worktree 记录沿用已绑定后端。
 
-相关决策见 [dispatch 标量投影](../../proposed/architecture/2026-10-22-roost-dispatch-scalar-projection.md)、[增量变更](../../proposed/architecture/2026-10-22-roost-end-to-end-incremental-mutations.md)和 [GC 目标查询](../../implemented/architecture/2026-10-30-application-memory-attribution.md)。
+相关决策见 [dispatch 标量投影](2026-10-22-roost-dispatch-scalar-projection.md)、[增量变更](2026-10-22-roost-end-to-end-incremental-mutations.md)和 [GC 目标查询](../../implemented/architecture/2026-10-30-application-memory-attribution.md)。
 
 ## 内存测量
 

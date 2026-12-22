@@ -1,6 +1,6 @@
 # Encrypted machine sharing
 
-Status: approved · whitepaper 0.21 post-quantum policy signature revision ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Status: approved · whitepaper 0.21 post-quantum policy signature revision ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2228) (merge `9b24c65ee`) · [record](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#machine-sharing)
 Translation: current
 
@@ -74,8 +74,8 @@ From the E2EE usability scenarios (not in this repository):
 
 No two-member, two-machine product run is claimed.
 
-- Notes: [machine sharing](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md)
-  (details, limits and threat model), [ledger binding](../../.agents/notes/proposed/architecture/2026-10-27-e2ee-machine-ledger-binding.md),
+- Notes: [machine sharing](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md)
+  (details, limits and threat model), [ledger binding](../../.agents/notes/implemented/architecture/2026-10-27-e2ee-machine-ledger-binding.md),
   [derived work](../../.agents/notes/implemented/architecture/2026-10-31-e2ee-shared-member-derivation.md).
 - PRs: [#2014](https://github.com/LodyAI/Lody/pull/2014), [#2018](https://github.com/LodyAI/Lody/pull/2018),
   [#2033](https://github.com/LodyAI/Lody/pull/2033), [#2144](https://github.com/LodyAI/Lody/pull/2144),
@@ -85,6 +85,3 @@ No two-member, two-machine product run is claimed.
   [host](../../packages/e2ee-machine-sharing/test/host.test.ts),
   [visibility](../../packages/components/tests/encrypted-shared-machines.test.ts),
   [CLI execution](../../apps/cli/tests/session-execution-service.test.ts).
-- Gap: the control signature and signer keys are proposed, not implemented;
-  current code authenticates a policy only by its encrypted frame's Ed25519
-  device signature ([proposal §5](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)).

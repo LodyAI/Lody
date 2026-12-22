@@ -115,7 +115,8 @@ request does not stop the workspace. Originals and execution evidence are not
 automatically collected. See the [implementation decision and validation limits](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-streams-dispatch.md).
 
 The pure codecs in `src/e2ee-wire.ts` also define nested error and presence
-bodies; those codecs do not enable additional RPC methods or presence transport.
+bodies; those codecs do not enable additional RPC methods or presence transport
+([body codec decision](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-realtime-body-codecs.md)).
 
 Feature RPC signs an 11-minute read deadline or a 25-minute write deadline: the
 usual 1/15-minute TTL plus 10 minutes for a slow sender. Admission allows another

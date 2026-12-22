@@ -16,7 +16,7 @@ Démarrez une nouvelle session depuis le compositeur d'accueil en choisissant qu
 - **Modèle :** modèle actif pour le fournisseur sélectionné
 - **Portée des permissions :** degré d'autonomie de l'agent (`Ask`, `Plan` ou `Agent (accès complet)`)
 
-Chaque nouvelle session mémorise automatiquement le modèle et le niveau de permission utilisés en dernier avec ce fournisseur — y compris les changements effectués dans une autre conversation. Si vous préférez figer un niveau de permission de départ identique pour chaque nouvelle session, ouvrez le menu des permissions et choisissez **Définir par défaut pour les nouvelles discussions** (ou configurez **Permission par défaut** dans **Paramètres → Fournisseurs d'IA**). Cette préférence se synchronise entre vos appareils.
+Chaque nouvelle session mémorise automatiquement le modèle et le niveau de permission utilisés en dernier avec ce fournisseur — y compris les changements effectués dans une autre conversation. Si vous préférez figer un niveau de permission de départ identique pour chaque nouvelle session, ouvrez le menu des permissions et choisissez **Utiliser pour les nouvelles conversations** (ou configurez **Permission par défaut** dans **Paramètres → Fournisseurs d'IA**). Cette préférence se synchronise entre vos appareils.
 
 ## Choisir le bon mode de branchement ou de multi-surfaces
 
@@ -24,8 +24,8 @@ Lody propose plusieurs façons de créer une branche de travail, d'ajouter des v
 
 | Mode | Conserve l'historique ? | Partage les fichiers / worktree ? | Idéal pour |
 | --- | --- | --- | --- |
-| **Fork → Espace de travail actuel** | Oui (jusqu'à cette réponse) | Oui (mêmes modifications non commitées) | Tester un autre prompt ou suivi sur les modifications en cours |
-| **Fork → Nouveau worktree** | Oui (jusqu'à cette réponse) | Non (nouveau worktree depuis `HEAD`) | Explorer une implémentation divergente sans toucher aux fichiers actuels |
+| **Forker dans un nouvel onglet** | Oui (jusqu'à cette réponse) | Oui (mêmes modifications non commitées) | Tester un autre prompt ou suivi sur les modifications en cours |
+| **Forker dans un nouveau worktree** | Oui (jusqu'à cette réponse) | Non (nouveau worktree depuis `HEAD`) | Explorer une implémentation divergente sans toucher aux fichiers actuels |
 | **Modifier dans un nouvel onglet** | Oui (jusqu'à la réponse précédente) | Oui (mêmes fichiers actuels) | Réécrire un prompt antérieur en gardant le fil d'origine intact |
 | **Side Chat** | Oui (dernière réponse éligible) | Oui (même répertoire) | Poser rapidement une question de revue ou d'explication à côté du chat principal |
 | **Onglet de discussion enfant (`+`)** | Nouvelle conversation | Oui (même worktree et mêmes fichiers) | Exécuter un second Rôle d'agent (par exemple un relecteur) sur les mêmes modifications en direct |
@@ -38,9 +38,9 @@ Lorsque l'agent actif prend en charge le fork natif de session, la dernière ré
 
 - **Forker depuis un tour antérieur :** **Claude Code** et **Codex** permettent aussi de forker à partir de n'importe quelle réponse terminée antérieure, pas uniquement la dernière.
 - **Espace de travail actuel vs Nouveau worktree :** Sur les sessions adossées à Git qui prennent en charge le fork de worktree, **Forker la session** propose deux destinations :
-  - **Espace de travail actuel :** ouvre un nouvel onglet partageant le même répertoire et les modifications non commitées que la session source.
-  - **Nouveau worktree :** crée une session indépendante dans un nouveau worktree extrait du dernier `HEAD` commité (les fichiers non commitées et non suivis restent sur la source).
-  - Si **Nouveau worktree** n'est pas proposé, le fork reste sur l'espace de travail actuel. Side Chat utilise toujours l'espace de travail partagé.
+  - **Forker dans un nouvel onglet :** ouvre un nouvel onglet partageant le même répertoire et les modifications non commitées que la session source.
+  - **Forker dans un nouveau worktree :** crée une session indépendante dans un nouveau worktree extrait du dernier `HEAD` commité (les fichiers non commitées et non suivis restent sur la source).
+  - Si **Forker dans un nouveau worktree** n'est pas proposé, le fork reste sur l'espace de travail actuel. Side Chat utilise toujours l'espace de travail partagé.
 - **Modifier dans un nouvel onglet :** Sur l'un de vos anciens prompts en texte brut, ouvrez le menu de fork et choisissez **Modifier dans un nouvel onglet** lorsque cette option est disponible. Le nouvel onglet conserve l'historique jusqu'à la réponse précédente et précharge votre prompt en brouillon modifiable ; son envoi laisse le fil d'origine intact tandis que les deux onglets partagent les fichiers actuels.
 
 ## Onglets de session, panneaux latéraux et fenêtres détachées
@@ -100,7 +100,7 @@ Alternez entre trois organisations de barre latérale :
 - **Par mise à jour :** flux chronologique plat trié selon la dernière activité.
 - **Par statut :** triage orienté action découpé en quatre sections :
   - **Épinglées et sections épinglées personnalisées :** épinglez vos fils prioritaires en haut et créez des groupes nommés personnalisés (**Nouvelle section…**) pour organiser vos chantiers (par exemple `Release`, `Revues` ou `En attente CI`). Faites glisser des sessions d'une section à l'autre ou masquez les sections dont vous n'avez pas besoin pour l'instant.
-  - **Focus :** conversations actives en cours d'exécution, en attente de votre réponse ou récemment mises à jour.
+  - **Focus :** toutes les conversations que vous n'avez ni épinglées, ni mises en attente, ni marquées comme terminées, ni archivées. L'inactivité seule n'en retire jamais une.
   - **Plus tard :** sessions mises en attente et masquées de **Focus** jusqu'à leur échéance. Faites un clic droit sur une session → **Plus tard** et choisissez un délai — **1h**, **3h**, **Demain matin**, **La semaine prochaine** ou **Personnalisé** — la session revient automatiquement dans **Focus** à l'expiration du délai.
   - **Terminées :** conversations clôturées. Survolez l'en-tête de section et ouvrez **…** pour **Tout marquer comme lu** (en respectant les filtres courants, y compris les éléments repliés) ou **Archiver** en lot les sessions terminées depuis plus de 30 jours, plus de 7 jours, ou toute la section.
 
@@ -131,7 +131,7 @@ Pour rechercher des fichiers ou du code source dans le dépôt lui-même, utilis
 - **Copier le contexte en Markdown :** ouvrez le menu fork/contexte d'une réponse terminée et choisissez **Copier le contexte en Markdown** pour copier l'historique de conversation jusqu'à ce point.
 - **Copier en Markdown (session complète) :** ouvrez le menu `…` de la session → **Copier** → **Copier en Markdown** (ou exécutez `/copy-markdown`). Sur les longs fils, Lody élague automatiquement les détails verbeux d'appels d'outils, blocs de réflexion, sorties de terminal ou longs résultats d'outils afin de respecter un budget de tokens raisonnable et affiche une notification précisant exactement ce qui a été réduit.
 - **Copier l'URL / Copier la branche / Copier le chemin de l'espace de travail :** accessible depuis le menu `…` de la session ou le menu contextuel de la barre latérale pour un partage rapide ou une reprise en terminal.
-- **Partager en image :** choisissez **Partager en image…** dans le menu de la session, sélectionnez les messages à inclure, choisissez la mise en page **Conversation** ou **Post**, sélectionnez un arrière-plan et définissez éventuellement une **largeur PNG** entière (ajuste la résolution d'export/copie sans modifier les retours à la ligne ; laissez vide pour le mode automatique).
+- **Partager en image :** choisissez **Partager en image…** dans le menu de la session, sélectionnez les messages à inclure, choisissez la mise en page **Discussion** ou **Publication**, sélectionnez un arrière-plan et définissez éventuellement une **largeur PNG** entière (ajuste la résolution d'export/copie sans modifier les retours à la ligne ; laissez vide pour le mode automatique).
 
 <Callout type="info" title="Instantané statique vs collaboration en direct">
   Copier du Markdown, exporter un PNG ou coller l'URL d'une session partage un instantané ou un lien — cela n'accorde **pas** d'accès à l'espace de travail et n'invite personne dans le tour actif de l'agent. Pour collaborer dans le même fil et le même worktree, consultez [Partager et passer le relais sur une session](/fr/docs/session-handoff) et [Lien de partage vs passage de relais en direct](/fr/docs/compare/share-link-vs-live-handoff).

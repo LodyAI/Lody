@@ -57,7 +57,7 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 
 ## 3. 纪元暂存
 
-一次换代完整信封组的不可变存储，键为 `(genesis, epoch, commitment, recordHash)`。使用 DTO `EpochStagedGroupDto` / `EpochStagedGroupKeyDto` 及其 `decode…`/`encode…` 辅助函数。
+一次换代完整信封组的不可变存储，键为 `(genesis, epoch, commitment, recordHash)`。使用 DTO `EpochStagedGroupDto` / `EpochStagedGroupKeyDto` 及其 `decode…`/`encode…` 辅助函数。为什么在追加账本记录之前先存完整信封组，见[暂存适配器决定](../../../.agents/notes/implemented/architecture/2026-10-26-e2ee-epoch-staging-adapter.zh.md)。
 
 - **暂存**：主体必须是该组声明的记录签名设备。可选层：用 `verifyEpochStagingRequest({ principal, request: { operation: 'stage', workspaceId, group }, proof })` 检查主体的 v2 设备签名（对 `epochStagingRequestSigningBytes` 的 P-384 签名，签名者以 deviceId 指代；`workspaceId` 为你自己的工作区标识），并执行 `checkEpochStageRequest({ genesis, principal, group })`。组不存在时保存；重试必须每个字节一致，否则拒绝。客户端使用暂存组之前，用 `authenticateEpochStagedGroup` 验证。
 - **读取**：返回已存组或空。工作区内任何人都可以读取（组是密文）。
@@ -94,10 +94,10 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 
 让库自己的流程跑在你的后端上：用你的适配器构建客户端 Layer（`E2eeWorkflows` 加你的端口），执行接收、分发、修复和发布。`test/keys/` 中的核心测试展示了值得复现的故障场景：确认丢失、重启后重试、被拒帧、请求过程中的吊销。
 
-## 机器共享策略存储（未接入契约）
+## 机器共享策略存储
 
 所有 Scope 包含工作区／genesis、机器、所有者成员实例及 `generation`，后者为当前连续
-替换链首次机器准入签名公钥的小写 hex32。用 `verifyMachineSharingGeneration` 在真实
+替换链首次机器准入的 deviceId（小写 hex32）。用 `verifyMachineSharingGeneration` 在真实
 账本中核验首次准入及精确原子替换链，其不透明 `machineGeneration` 必须传给所有 core
 策略操作。账本记录及快照／retained 格式不变；缺失检查点需要真实账本历史核验，不能
 相信服务端选择的根或计数。
@@ -106,7 +106,7 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 `admitMachineSharingFrame`。在同一个 internal mutation 中复查当前代次／资格，
 比较完整 scope／status／版本／摘要，去重意图并插入原文／head；仅 Action 验证无法
 阻止验签到提交之间发生移除。每个新代次从 1/null 父项开始，同代后续加一并引用完整
-原始密文帧的 SHA-256 摘要，帧上限为 262319 字节。
+原始密文帧的 SHA-256 摘要，帧上限为 269487 字节。
 
 移除永久关闭旧代次并保存清理 cutoff；即使成员／machineId 相同，重新准入也有新初始
 公钥和资源，需要新所有者意图、私有默认值及新的首版链，不读取旧策略正文或 pin。旧
@@ -119,8 +119,8 @@ pending 请求必须因当前账本代次不符而冲突，不能重新激活旧
 共享密文没有账号认证的读取入口。机器和客户端都调用 credential 认证的最新 head action。
 
 本地缓存年龄严格小于 15 分钟，从最新读取的网络请求前计时，与账本／请求期限取交集。
-服务端持续隐瞒新版本仍可无限隐藏未知撤回；签名和本地链没有全局最新证明，是否信任
-完整最新投递仍待 owner 确认。这里不启用网络或执行接入，见
+服务端持续隐瞒新版本仍可无限隐藏未知撤回；签名和本地链没有全局最新证明，信任
+完整最新投递是 owner 已接受的前提，见
 [Spec 增量](../../../specs/e2ee-foundations.zh.md#机器共享策略owner-于-2026-11-24-批准)。
 
 限流宿主的 `self-service-rate-limited` 必须表示该尝试尚未进入 CAS，不能把上游结果未知的错误转为此码。客户端只在新建日志槽的首次尝试上使用此承诺释放槽位，旧 pending 仍按原件核实。参考宿主对时钟回拨以该成员最新持久时间夹紧；存储、关闭与传输失败分别返回 500、503、502。

@@ -10,9 +10,9 @@ Translation: current
 On Windows, every h-11 window-top row centered its controls at y=22 while the
 OS-drawn caption buttons occupy a 36px `titleBarOverlay` strip centered at
 y=18, leaving header icons visibly 4px below the — ▢ ✕ cluster. macOS already
-had `useMacTrafficLightRowPadClass` lifting rows onto the traffic-light
+had `useMacTrafficLightRowPadStyle` lifting rows onto the traffic-light
 centerline; Windows had only the horizontal `pr-[144px]` clearance. The new
-`useWindowsCaptionRowPadClass` (`pb-2`, or `pb-[7px]` on bordered rows) shrinks
+`useWindowsCaptionRowPadStyle` (8px of bottom padding, or 7px on bordered rows) shrinks
 each row's content box to 36px so controls center on y=18, applied wherever the
 macOS pad already runs. Playwright-measured geometry confirms the buttons'
 center moved from 4px below to exactly on the caption centerline. Verification
@@ -26,14 +26,14 @@ The Windows caption buttons are not web content: `window.ts` sets
 `window-theme.ts` pins `MAIN_WINDOW_TITLE_BAR_OVERLAY_HEIGHT = 36`. Electron
 fills that strip with three ~46px buttons (hence `pr-[144px]`), glyph
 centerline at y=18. The drag-inset model treated Windows as "reserve
-horizontal space only": `useWindowsCaptionPadClass` kept controls clear of the
+horizontal space only": `useWindowsCaptionPadStyle` kept controls clear of the
 buttons but nothing matched their vertical centerline, unlike macOS where
-`useMacTrafficLightRowPadClass` (`pt-[2px]`/`pt-[3px]`) centers every h-11 row
+`useMacTrafficLightRowPadStyle` (2px/3px of top padding) centers every h-11 row
 on the lights at y=23.
 
 `ui/window-drag-region.tsx` now exports the Windows analog:
-`useWindowsCaptionRowPadClass({ bottomBorder })` returns `pb-2`
-(`pb-[7px]` when a 1px bottom border is in the border-box), gated on
+`useWindowsCaptionRowPadStyle({ bottomBorder })` returns 8px of bottom padding
+(7px when a 1px bottom border is in the border-box), gated on
 `isWindowsElectronRenderer() && !useElectronFullscreen()` like the other
 insets. It is applied at every existing traffic-light row-pad call site:
 session tab bar and side-panel tab bar (`session-detail.tsx`), the sidebar

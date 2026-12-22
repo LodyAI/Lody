@@ -13,7 +13,7 @@ validation, unexpected credential types, and PRF erasure at deallocation.
 On macOS, from this directory, against the app's Electron version:
 
 ```sh
-npx node-gyp rebuild --target=44.9.3 --arch=arm64 --dist-url=https://electronjs.org/headers
+npx node-gyp rebuild --target=44.12.1 --arch=arm64 --dist-url=https://electronjs.org/headers
 ```
 
 ## Synthetic checks
@@ -32,7 +32,7 @@ Use the Electron headers downloaded by node-gyp (adjust the cache path if needed
 
 ```sh
 xcrun clang++ -std=c++17 -fobjc-arc -O2 -mmacosx-version-min=12.0 \
-  -undefined dynamic_lookup -I "$HOME/Library/Caches/node-gyp/44.9.3/include/node" \
+  -undefined dynamic_lookup -I "$HOME/Library/Caches/node-gyp/44.12.1/include/node" \
   -framework AppKit -framework AuthenticationServices \
   apps/electron/native/passkey/test/passkey_bridge.test.mm -o /tmp/passkey-bridge-test
 /tmp/passkey-bridge-test
@@ -56,7 +56,7 @@ The cloud build owns these, because the public build has no vault:
 
 ## Unverified
 
-Run the ordered checks in the [desktop integration note](../../../../.agents/notes/proposed/feature/2026-10-30-e2ee-recovery-vault-desktop.md).
+Run the ordered checks in the [desktop integration note](../../../../.agents/notes/implemented/feature/2026-10-30-e2ee-recovery-vault-desktop.md).
 These points in the bridge need a real device:
 
 - whether `excludedCredentials` exists on macOS 15, which decides if a second passkey can enroll;

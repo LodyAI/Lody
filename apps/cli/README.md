@@ -72,7 +72,7 @@ For contribution ownership, MCP/ACP isolation and workflow authorization, see [W
 
 The encrypted workspace host exposes
 `authorizeExecution(workspaceId, requesterDevice, localProjectId?): Effect<ExecutionAuthorization>`.
-The requester is the lowercase hex signing public key from an independently verified
+The requester is the lowercase hex transport public key from an independently verified
 request. The result is `Authorized`, or `Denied` with `invalid-request`,
 `not-authorized`, `e2ee_machine_not_shared`, `unavailable`, or `closed`. Use it immediately before a new execution;
 request integrity, target binding and the durable journal claim remain separate checks.
@@ -159,15 +159,19 @@ Ordinary workspaces do not open this log.
 Transport frames keep their own original request/response receipts; execution evidence
 contains intent identities and a settlement marker, never prompt or response plaintext.
 See the
-[recovery decision](../../.agents/notes/proposed/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.md).
+[recovery decision](../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-realtime-journal-recovery.md).
+The journal keeps exact originals and claims each execution at most once
+([journal decision](../../.agents/notes/implemented/architecture/2026-10-26-e2ee-realtime-journal.md)), and agent
+turns pass the same claim before they start
+([execution claim decision](../../.agents/notes/implemented/architecture/2026-10-28-encrypted-agent-execution-claim.md)).
 
 ## Development type checking
 
 `tsconfig.json` includes source and tests so editor language servers resolve the
-CLI's `@/*` imports in both. `pnpm typecheck` uses `tsconfig.typecheck.json` to
-retain the production-only check. `tsconfig.tests.json` remains the explicit
-test-inclusive check; existing test typing errors are not part of the production
-check.
+CLI's `@/*` imports in both. `pnpm typecheck` uses `tsconfig.typecheck.json` for
+production sources and `tsconfig.code-collab-tests.json` for the Code Collab tests.
+`tsconfig.tests.json` remains the explicit test-inclusive check; existing test
+typing errors are not part of the production check.
 
 ## Roost history replication
 
@@ -433,7 +437,7 @@ save/clipboard bridges, without publishing a share.
 `LODY_PLATFORM=cloud` explicitly for cloud runtime support. Deployment values are
 read from the invoking process; the build never discovers deployment dotenv files.
 Both platforms use the same worker layout, native externals, bundled Loro WASM,
-and separate runtime/adapter build processes with a 2048 MiB heap.
+and separate runtime/adapter build processes with a 4096 MiB heap.
 
 `prepare:publish` stages npm artifacts under `.publish/`; use pnpm to resolve
 catalog versions when packing. Release-script tests run with `test:release`.

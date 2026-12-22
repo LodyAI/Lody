@@ -126,7 +126,7 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
 - Streams v3 reads require verified targets and device signatures covering
   requests and reply streams. Owner keys cannot prove identity. Only trusted
   sources can refresh capabilities. Keep v3-context local.
-  [Read identities](README.md#code-collab-v3-reads) stay workspace-scoped. Sign each request separately.
+  [Read identities](README.md#code-collab-v3-reads-and-saves) stay workspace-scoped. Sign each request separately.
 - Keep `file/preview` outside `code-collab/` to avoid activating Code Collab.
   Reuse its envelope and owner checks. Route encryption, decryption and error
   decoding through `isOwnerScopedEncryptedRpcMethod`.

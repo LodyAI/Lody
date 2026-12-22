@@ -25,7 +25,7 @@
   Machine sharing is the shared `@lody/e2ee-machine-sharing` host, never a fabricated
   capability: core verifies policy signatures, pins and generations as on desktop. Its
   IndexedDB store is named per installation under the fixed namespace, its transport is
-  the device-authenticated relay, and generations come only from local ledger originals.
+  the device-authenticated relay, and generations come only from the verified local ledger state.
 - Tests use synthetic identities and intercepted I/O.
 
 - `personalEntry` is the sole application registry. Keep its Scope, executor

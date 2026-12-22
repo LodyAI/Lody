@@ -51,7 +51,7 @@ Las instancias conectadas aparecen primero bajo **Instancias de GitLab**. Haz cl
 Haz clic en **Añadir instancia** (o **Configurar** en una fila existente) para definir:
 
 - **URL base:** p. ej. `https://gitlab.com`, `https://git.corp.internal:8443` o `https://corp.example.com/gitlab`
-- **Hosts / alias SSH:** nombres de host SSH adicionales o alias `Host` de `~/.ssh/config` que apuntan al mismo servidor
+- **SSH host aliases:** nombres de host SSH adicionales o alias `Host` de `~/.ssh/config` que apuntan al mismo servidor
 - **Modo de autenticación:** `auto` (predeterminado), `pat`, `env` o `cli`
 - **Variable de entorno personalizada:** nombre de variable opcional al usar `env` o `auto`
 - **Opciones TLS:** ruta al paquete PEM de CA corporativa u omisión de verificación TLS por instancia para servidores internos de desarrollo
@@ -136,11 +136,11 @@ Los tokens residen exclusivamente en la máquina donde se configura el host, den
 
 ### Mi remoto Git usa un alias SSH de `~/.ssh/config`. ¿Lo reconocerá Lody?
 
-Sí. La detección automática lee las asignaciones `Host` y `HostName` de `~/.ssh/config`, y puedes añadir alias extra en **Hosts SSH** (o `--ssh-host` en la CLI) para que remotos como `git@corp-gitlab:platform/team/app.git` correspondan limpiamente a tu URL base de GitLab.
+Sí. La detección automática lee las asignaciones `Host` y `HostName` de `~/.ssh/config`, y puedes añadir alias extra en **SSH host aliases** (o `--ssh-host` en la CLI) para que remotos como `git@corp-gitlab:platform/team/app.git` correspondan limpiamente a tu URL base de GitLab.
 
 ### ¿Qué pasa si nuestro GitLab interno usa un certificado CA corporativo privado?
 
-Indica la ruta a tu paquete de certificados PEM en **Archivo de certificado CA** (o `--ca-file /ruta/a/ca.pem` en `lody git-host add`). Lody confía en ese paquete CA estrictamente para esa instancia de GitLab sin deshabilitar la verificación TLS a nivel global.
+Indica la ruta a tu paquete de certificados PEM en **Custom CA certificate file (PEM)** (o `--ca-file /ruta/a/ca.pem` en `lody git-host add`). Lody confía en ese paquete CA estrictamente para esa instancia de GitLab sin deshabilitar la verificación TLS a nivel global.
 
 ## Siguiente paso
 

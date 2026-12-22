@@ -3,9 +3,9 @@
 Status: approved · 版本 0.21（冻结前后量子签名与带检查点账本修订，接续 0.20 的 X-Wing HPKE 修订；此前已批准修订至 2026-11-24：[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)） · [修订记录](#修订记录) · [English](whitepaper.md) · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Translation: current
 
-端到端加密、设备信任与团队协作。本文描述拟采用的安全架构，不是现有产品保证或独立安全审计；批准不代表已实现、已部署或真机验收，生产 E2EE 入口未开放。文档范围见[文末](#参考与文档范围)。
+端到端加密、设备信任与团队协作。本文描述安全架构，不是产品保证或独立安全审计；批准不代表已部署或已通过真机验收。客户端默认不能创建加密工作区，须先打开开发者模式和对应的 Beta 开关。文档范围见[文末](#参考与文档范围)。
 
-协议规范与客户端 E2EE 代码已在 [LodyAI/Lody](https://github.com/LodyAI/Lody) 开源，其中已实现的格式经过内部安全审查和自动化验证；本次 0.21 修订中的新格式尚未实现，也未经验证。目前尚未接受付费的第三方外部密码学审计，计划在后续里程碑开展。内部审查和自动化验证不能替代该审计。
+协议规范与客户端 E2EE 代码已在 [LodyAI/Lody](https://github.com/LodyAI/Lody) 开源，其中 0.21 之前的格式经过内部安全审查和自动化验证；0.21 的格式已实现并有自动化测试覆盖，本文不声称它们经过内部安全审查。以上格式都尚未接受付费的第三方外部密码学审计，计划在后续里程碑开展。内部审查和自动化验证不能替代该审计。
 
 ## 摘要
 
@@ -80,7 +80,7 @@ Beta MUST 同时支持 macOS、Windows、Linux 桌面、Web、手机（iOS、And
 
 拟采用的固定套件（`suiteId = 1`，写入创世记录，在格式冻结前重新定义）包括两种签名、后量子混合 [HPKE](https://www.rfc-editor.org/rfc/rfc9180) 密钥信封，以及 [XChaCha20-Poly1305](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction) 内容和备份加密。HPKE 使用 X-Wing（`0x647A`，ML-KEM-768 + X25519）/HKDF-SHA-256/ChaCha20-Poly1305 的 Base 模式（`info = lody-e2ee/hpke-epoch/v2\0`），拒绝非贡献型 X25519 分量与越界 ML-KEM-768 编码；发送者身份由外层设备签名认证。内容和备份的每次新加密使用安全随机的 24 字节 nonce；随机源不可用时停止加密。版本、编码和用途分离避免把一种上下文中的合法密文当作另一种内容接受。
 
-**签名。** 凡是准入或撤销设备与成员、修改角色、密钥、能力或执行授权、或为状态背书的对象，都带**控制签名**：按 [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html) `id-MLDSA65-ECDSA-P384-SHA512` 构造的 ML-DSA-65 与 ECDSA-P384 复合签名，只有两个组件都验证通过才算有效。它覆盖账本记录（含检查点）、持有证据、机器共享策略和成员邀请 offer。其余设备签名（内容帧和 RPC 帧、执行意图、信封外层签名、安装回执等）使用另一把独立的 ECDSA-P384 密钥，编码为固定 96 字节、low-S 形式。E2EE 签名都不再使用 256 位曲线：2026 年 12 月的公开信号之后，owner 对新格式不再信任 256 位曲线。P-384 为实时伪造类风险争取迁移时间；后量子混合签名保护信任根，因为后加入的设备会在签名很久之后才核验它们。内容帧和执行意图保持小体积，以后可以在不改信任根的前提下换成紧凑的后量子方案。客户端只在 WebAssembly 或 WebCrypto 里做涉及私钥的运算（X-Wing 解封、签名和签名密钥派生），没有 JavaScript 回退；对称的内容加密不变。原生代码只有两处例外：iroh 持有传输密钥；桌面和机器上的[原生引擎](../native-engine-cloud-e2ee.zh.md)用核心为它派生的设备 P-384 私钥签内容帧。引擎拿不到签名种子，所以推不出控制密钥。理由、编码和尺寸见[后量子签名提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)。
+**签名。** 凡是准入或撤销设备与成员、修改角色、密钥、能力或执行授权、或为状态背书的对象，都带**控制签名**：按 [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html) `id-MLDSA65-ECDSA-P384-SHA512` 构造的 ML-DSA-65 与 ECDSA-P384 复合签名，只有两个组件都验证通过才算有效。它覆盖账本记录（含检查点）、持有证据、机器共享策略和成员邀请 offer。其余设备签名（内容帧和 RPC 帧、执行意图、信封外层签名、安装回执等）使用另一把独立的 ECDSA-P384 密钥，编码为固定 96 字节、low-S 形式。E2EE 签名都不再使用 256 位曲线：2026 年 12 月的公开信号之后，owner 对新格式不再信任 256 位曲线。P-384 为实时伪造类风险争取迁移时间；后量子混合签名保护信任根，因为后加入的设备会在签名很久之后才核验它们。内容帧和执行意图保持小体积，以后可以在不改信任根的前提下换成紧凑的后量子方案。客户端只在 WebAssembly 或 WebCrypto 里做涉及私钥的运算（X-Wing 解封、签名和签名密钥派生），没有 JavaScript 回退；对称的内容加密不变。原生代码只有两处例外：iroh 持有传输密钥；桌面和机器上的[原生引擎](../native-engine-cloud-e2ee.zh.md)用核心为它派生的设备 P-384 私钥签内容帧。引擎拿不到签名种子，所以推不出控制密钥。理由、编码和尺寸见[后量子签名提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)。
 
 **密钥承诺。** 账本为每一代登记代次钥的承诺。epoch ≥ 1 时为 SHA-256(`lody-e2ee/epoch-key/v1\0` ‖ genesis(32B) ‖ epoch(u32be) ‖ 代次钥)；epoch 0 沿用既有格式，为 SHA-256(`lody-e2ee/epoch-key/v1\0` ‖ 代次钥)，不含 genesis 与代次号。接收端解开信封或历史包后按此核对密钥；签名本身不证明所含密钥正确。
 
@@ -128,7 +128,7 @@ flowchart LR
   S -->|"同一密文"| B["Bob 设备<br/>验签、验权 → 解密、合并"]
 ```
 
-更新以整个 batch 为单位封装，不逐条包装 CRDT operation。每帧明文携带格式版本、组织代次、文档代次和签名设备的 deviceId，正文用 XChaCha20-Poly1305 加密并由设备的 ECDSA-P384 密钥签名。组织 genesis、稳定文档 ID 与用途由双方独立提供：genesis、代次和文档 ID 绑定进文档钥的派生，用途绑定进 AAD 和签名，都不随帧传输；URL 只负责路由。用途、文档或代次不符的帧验签失败。读端只接受当前 v1 格式，不提供旧格式 reader、后备或迁移。帧字节布局、上下文编码、文档钥 API 与实测开销见[基础规范技术附录](../e2ee-foundations.zh.md#内容帧与-api-细节)，那里描述和实测的是此前的 v0 格式；v1 的布局和尺寸估算见[后量子签名提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)。
+更新以整个 batch 为单位封装，不逐条包装 CRDT operation。每帧明文携带格式版本、组织代次、文档代次和签名设备的 deviceId，正文用 XChaCha20-Poly1305 加密并由设备的 ECDSA-P384 密钥签名。组织 genesis、稳定文档 ID 与用途由双方独立提供：genesis、代次和文档 ID 绑定进文档钥的派生，用途绑定进 AAD 和签名，都不随帧传输；URL 只负责路由。用途、文档或代次不符的帧验签失败。读端只接受当前 v1 格式，不提供旧格式 reader、后备或迁移。帧字节布局、上下文编码、文档钥 API 与实测开销见[基础规范技术附录](../e2ee-foundations.zh.md#内容帧与-api-细节)，那里描述和实测的是此前的 v0 格式；v1 的布局和尺寸估算见[后量子签名提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)。
 
 接收端用帧中的 deviceId，在指定组织已验证的账本状态里查出登记的设备 P-384 公钥、设备、原成员实例与用户；从检查点加入的设备，这一状态包括该检查点的快照。不接受其他来源的签名公钥。完整已验证回放维护原始作者索引；撤权或重新加入不能把旧签名归给新成员实例。检查点快照携带所有曾登记设备及其原成员实例、用户与设备签名公钥，因此从检查点起步的读者对历史内容的归属与完整回放一致。这把对担保该检查点的设备（§5.2）的信任延伸到历史归属；该设备伪造归属不在威胁模型内。它不把从检查点起步的视图当作完整历史视图。历史验签和当前新写准入分开；异步密码操作后仍复核 authority，Guest/R 持钥不授予写权。SDK 打开后返回原始 batch/快照字节，仍认证 SDK AAD 和快照 continuationOffset，文档保存先于持久游标推进。此前实验数据不在支持范围内；不提供兼容 reader、迁移或重签。算法套件变化时，开发和预发布环境的加密工作区需要重建。本格式不提供命令防重放或逐条 operation 作者证明。
 
@@ -231,9 +231,9 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 
 ## 8. 安全属性与取舍
 
-正常首次加入改为验证由带外锚点担保的检查点快照与后续增量，因此撤销“一万条原始日志从零验签与权限回放须在 100ms 内完成”的验收门槛，不再为该门槛要求 SIMD/Wasm/多线程优化；撤销不等于测量通过。全量审计仍保留，执行时不能省略验签。此前由背书设备签名的快照入口已在独立包实现并完成阶段性测试；检查点入口尚未实现（[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)第 5 阶段）。两者都不代表产品接入或生产服务已验收。
+正常首次加入改为验证由带外锚点担保的检查点快照与后续增量，因此撤销“一万条原始日志从零验签与权限回放须在 100ms 内完成”的验收门槛，不再为该门槛要求 SIMD/Wasm/多线程优化；撤销不等于测量通过。全量审计仍保留，执行时不能省略验签。检查点入口已实现，取代此前由背书设备签名的快照入口。这不代表产品接入或生产服务已验收。
 
-权限快照不替代文档快照的作者和权限证据。历史密钥包及旧代承诺仍须能够认证到已接受的状态；恢复设备需要保存足够的认证材料，不能因不再全量回放而新增“必须有管理员在线”的要求。相关格式、持久化恢复和核对反例由剩余任务计划追踪；该计划未公开，公开的相近条目见[迁移指南的剩余事项](../../.agents/docs/e2ee-migration.zh.md#剩余事项)。现有从创世推演的形式化模型不自动证明新快照的真实性。
+权限快照不替代文档快照的作者和权限证据。历史密钥包及旧代承诺仍须能够认证到已接受的状态；恢复设备需要保存足够的认证材料，不能因不再全量回放而新增“必须有管理员在线”的要求。相关格式、持久化恢复和核对反例由剩余任务计划追踪，该计划未公开。现有从创世推演的形式化模型不自动证明新快照的真实性。
 
 混合签名让账本变大约五倍：普通记录约 3.5 KB，准入记录约 7 KB；一个 200 人、每人 5 台设备的工作区，三年后账本约 25 MB（按测试向量估算）。检查点让一次正常加入只需核验一份快照和最多 128 条记录。每个工作区最多 4,096 台在用设备，这是换代暂存现有的上限；上限按操作完成后的在用设备数计算，所以机器原子替换密钥在满员时仍然可以进行。新工作区在创建时就声明[控制面可用性](control-plane-availability.zh.md)规定的每个成员最多 32 台在用设备，所以单个成员占不满这个上限。快照没有格式上的大小上限：满员时约 14 MB，再加上随每次撤销和换代增长的历史部分；它分块传输，每块最多 2 MiB，16 MiB 作为规划预算。客户端在能够核验之前，就给每次下载设好上限。调研过的已部署群组 E2EE 产品，没有一家用后量子签名签成员变更，本设计没有可以照搬的先例。
 
@@ -246,7 +246,7 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 ## 9. 产品接入边界
 
 - **内容路径：**小内容整份加密，大文件分块并验证加密清单、顺序、长度和所属工作区；正文、附件、机器通信、预览与直连逐条检查。未完成内容保护的功能不开放，不回退明文。MVP presence 单独采用已批准的最小明文白名单，发布前过滤。
-- **其他加密通道：**机器 RPC 中传递的秘密（`rpc-secret`）和会话分享投递，从 P-256 和 RSA-2048 改为 X-Wing（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#12-其他加密路径)）。其中 `rpc-secret` 在加密工作区只接受 v2，普通工作区在过渡期内保留 v1；会话分享投递以双公钥过渡，客户端根据对方提供的公钥与 WebAssembly 是否可用选择 v2 或 v1。
+- **其他加密通道：**机器 RPC 中传递的秘密（`rpc-secret`）和会话分享投递，从 P-256 和 RSA-2048 改为 X-Wing（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#12-其他加密路径)）。其中 `rpc-secret` 在加密工作区只接受 v2，普通工作区在过渡期内保留 v1；会话分享投递以双公钥过渡，客户端根据对方提供的公钥与 WebAssembly 是否可用选择 v2 或 v1。
 - **云端与 AI：**云端转送密文，需要正文的任务由获准设备执行；用户交给机器或 AI 的明文处于这些接收端的信任范围。通知默认不含正文，公开分享须明确发布副本。
 - **界面：**首次使用先走必要步骤，剩余设置保留可继续的待办。登录、设备批准、拿钥、文档可用与机器执行各有独立状态，不统称“已就绪”。
 - **删除：**退出登录、清理本地、注销账号、删除工作区分别说明影响；主动永久删除须明确确认并提供事先导出的机会，不能静默丢弃唯一草稿；上述凭据确认的成员移除，以及仅限本设备身份的凭据确认本设备撤销，是自动清理本地工作区的明确例外。
@@ -258,9 +258,9 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 
 组织方式参考 [Skiff Security Whitepaper](https://skiff.com/security-model)；密钥保管与共享的叙述参考 [Termius Encryption Overview](https://docs.termius.com/security/encryption-overview)。不继承其密码方案或安全声明。恢复设备参考 [Messenger Labyrinth 的虚拟设备设计](https://engineering.fb.com/wp-content/uploads/2026/05/Minos-Updates-2026-Encrypted-Backups-White-Paper.pdf)，仅借鉴设备化的恢复入口，不采用其整套协议或继承安全证明。
 
-中英文描述同一设计。权限与交互的确认边界见[权限账本](permission-ledger.zh.md)，其中建议和待确认项不是已批准规则；实际迁移与未定协议见[迁移指南](../../.agents/docs/e2ee-migration.zh.md)（归档记录，不逐项更新状态）；逐项实施清单未公开。
+中英文描述同一设计。权限与交互的确认边界见[权限账本](permission-ledger.zh.md)，其中建议和待确认项不是已批准规则；逐项实施清单未公开。
 
-0.21 版是已批准的冻结前修订（2026-12-04 批准，[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)）。0.21 修订的精确字节布局、规范编码与域字符串见 [v1 线缆与持久化字节格式规范](formats-v1.zh.md)（草案）。同一变更也修订了受影响的配套 Spec：[基础边界](../e2ee-foundations.zh.md)、[检查点加入](snapshot-join.zh.md)、[邀请信任](invitation-trust.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端保管](client-custody.zh.md)、[桌面密钥保管](desktop-custody.zh.md)、[机器共享](machine-sharing.zh.md)、[原子移除](atomic-removal.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[权限账本](permission-ledger.zh.md)、[原生引擎](../native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)和[主机身份密钥](../host-identity-keys.zh.md)，上述配套 Spec 均已于 2026-12-04 与本文一起批准。在[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)各阶段落地之前，实现仍沿用旧格式。
+0.21 版是已批准的冻结前修订（2026-12-04 批准，[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)）。0.21 修订的精确字节布局、规范编码与域字符串见 [v1 线缆与持久化字节格式规范](formats-v1.zh.md)（草案）。同一变更也修订了受影响的配套 Spec：[基础边界](../e2ee-foundations.zh.md)、[检查点加入](snapshot-join.zh.md)、[邀请信任](invitation-trust.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端保管](client-custody.zh.md)、[桌面密钥保管](desktop-custody.zh.md)、[机器共享](machine-sharing.zh.md)、[原子移除](atomic-removal.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[权限账本](permission-ledger.zh.md)、[原生引擎](../native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)和[主机身份密钥](../host-identity-keys.zh.md)，上述配套 Spec 均已于 2026-12-04 与本文一起批准。
 
 本公开 Spec 保留固定来源的设计意图。文中的独立包实现指来源原型，不表示本公共仓已完成。私有设计线的 22 项决策记录未公开，本文已同步其方案方向。[恢复保险库](recovery-vault.zh.md)（2026-10-31 整体批准，2026-11-06 修订）与[桌面密钥保管](desktop-custody.zh.md) Spec 有已批准基线；批准不代表已实现、已部署或真机验收，恢复保险库仍不在 MVP 内。
 

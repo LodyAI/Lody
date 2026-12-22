@@ -66,7 +66,7 @@ src/
   - **关闭守卫**（`KeyReceiver`、`KeyRepair`、`KeyDistributor`）：关闭时不等待；进行中的工作在下一个守卫处失败，因此关闭永远不会等待远端调用。
 - 每个流程在构造时一次性捕获其端口（`own()`），之后修改所提供的对象也无法替换进行中工作所用的能力。
 - 原生调用不可中断：中断调用方会等到该调用结束、其明文被擦除。
-- 库从不调用 `Effect.run*`，程序由应用在入口处执行。
+- 流程从不调用 `Effect.run*`，程序由应用在入口处执行。只有两个 Promise 形态的模块（node custody 适配器和恢复身份）会自行运行设备密钥签名器的 Effect。
 
 ## 信任与持久性
 
@@ -89,14 +89,12 @@ src/
 
 ## 浏览器曲线与所有权
 
-可选浏览器适配提供独立的 Ed25519 签名与 X-Wing（`0x647A`）加密能力，匹配账本 v1
-及固定 epoch HPKE 套件、域与 AAD。Ed25519 复用已固定的 noble 后端；epoch HPKE
-主路径仅使用 Rust→WASM X-Wing 模块（`wasm/xwing-hpke`，`hpke 0.15` + `XWingRejectNonContrib`），
-不再提供纯 JS 回退（缺少 WebAssembly 时，如 iOS 锁定模式，客户端失败即停并给出指引；
+可选浏览器适配导入 Ed25519 传输种子与 X-Wing（`0x647A`）种子，提供传输公钥、仅限原生传输
+使用的种子交接，以及匹配固定 epoch HPKE 套件、域与 AAD 的加密能力；它不签名也不验签。传输公钥由
+`wasm/pq-signature` 模块派生；epoch HPKE 仅使用 Rust→WASM X-Wing 模块
+（`wasm/xwing-hpke`，`hpke 0.15` + `XWingRejectNonContrib`）。两者都没有纯 JS 回退
+（缺少 WebAssembly 时，如 iOS 锁定模式，客户端失败即停并给出指引；
 `isWebAssemblyCryptoAvailable()` 用于能力检测）。
-WASM 不可用时，仅明确的原生 Ed25519 不支持或缺少 SubtleCrypto 才转入固定的严格 JS 公开数据验签；签名
-不匹配或其他后端故障不会选择另一套接受规则。WASM 验签器及其差分证据记录在
-[WASM Ed25519 决定](../../../.agents/notes/implemented/architecture/2026-10-20-e2ee-wasm-ed25519.zh.md)。
 
 原始私钥材料不能通过 `CryptoKeyPair` 形状暴露。core 用私有 WeakMap
 保留每个 X-Wing 种子，只返回冻结的元数据句柄。HPKE 借用保留私钥到实际加密工作结束，即使调用
@@ -107,7 +105,7 @@ WASM 不可用时，仅明确的原生 Ed25519 不支持或缺少 SubtleCrypto �
 支持的 Node 版本均提供全局 WebCrypto；浏览器缺少它时失败，不导入 Node。
 `test:browser-crypto` 面向 Safari 16.4 打包，要求无外部导入，并在 Chromium/WebKit
 中分别在“禁用原生曲线但保留 WASM”（验证 X-Wing HPKE 端到端可用）与“禁用 WASM”（验证
-私钥运算失败即停，且公开数据 Ed25519 验签不受影响）下执行。独立 CI 任务安装两个引擎，普通单测无需浏览器。
+私钥运算失败即停，且公钥解析不受影响）下执行。独立 CI 任务安装两个引擎，普通单测无需浏览器。
 这是桌面浏览器引擎兼容证据，不是最低 OS 真机或持久保管验收。
 
 ## IndexedDB 所有权

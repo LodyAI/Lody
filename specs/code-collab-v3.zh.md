@@ -1,9 +1,9 @@
-# Code Collab v3 协议提案
+# Code Collab v3 协议
 
 Status: draft
 Translation: current
 
-[English](code-collab-v3.md) · [五个设计问题、42 条一手资料与大小推导](../.agents/notes/proposed/architecture/2026-12-14-code-collab-v3.zh.md)
+[English](code-collab-v3.md) · [五个设计问题、42 条一手资料与大小推导](../.agents/notes/implemented/architecture/2026-12-14-code-collab-v3.zh.md)
 
 用户展开含十万项的目录，只取第一屏。打开其中一个文件，只取可见字节。浏览 Turn 时只取路径。已知路径时可直接打开该文件的小补丁。保存遇到冲突，编辑器保留草稿，用户选择比较时才拉取磁盘版本。以上操作每次请求和每次响应都各自不超过 **262,144 字节**。
 
@@ -191,7 +191,7 @@ v3 的 Files 和 Diff 必须在不打开、不初始化、不发布 `:fi:` 和 `
 
 **迁移顺序**
 
-1. 只在 apps/cli-rs 实现 v3 Host。apps/cli 冻结在旧协议，保留兼容与必要修复，不发布 v3 能力。共享 TS 类型、传输适配器和客户端仍要识别 v3，按目标机器和平面协商。
+1. apps/cli-rs 实现 v3 Host。apps/cli 保留旧协议，并通过 `CodeCollabV3Reader` 提供只读 v3，在本地访问和普通 Streams 上发布该能力。共享 TS 类型、传输适配器和客户端仍要识别 v3，按目标机器和平面协商。
 2. [#4430](https://github.com/LodyAI/Lody/pull/4430) 已将 Rust 本地 Code Collab IPC 从四个入口扩至十个，即上表前四组，含 save-text、check-paths、open-diff-manifest 和 read-blob。保留这些入口及 v1 能力。最新核对的 [#4454](https://github.com/LodyAI/Lody/pull/4454) 也有 E2EE 分发分支。路由存在不能代替逐平面的能力发布、授权、实际封装大小及端到端验收。
 3. wire 定义契约，entry 校验路由，ports 定义接口，runtime 管理授权、比较和并发，worktree 读取 LTD1。v1 与 v3 复用底层能力，保留各自的封装与权限。首版先做只读描述符和按范围重建，列表不得调用逐文件双侧正文读取。存储分块与传输分块独立，保持 schema、快照格式、保留及 GC 语义。
 4. 以 1.0 Rust daemon 切换为发布目标，提前在 Nightly 或 Beta 逐平面验证 Files、Diff、Save，独立开启和回滚。未达标的组合在兼容模式下保留已验证旧路径，不阻塞其他组合。需要旧全量 Diff 的客户端留在兼容 TS Host，或在切换前补齐必要适配。每台机器只运行一个写入方，回滚不能将未决保存重发给 TS。

@@ -1,6 +1,6 @@
 # Where invitation trust comes from: server-delivered versus self-delivered
 
-Status: approved · Deferred Post-GA ([2026-11-24 decision](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)) · aligned with checkpoint joins and control-signed invitation offers ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Status: approved · Deferred Post-GA ([2026-11-24 decision](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)) · aligned with checkpoint joins and control-signed invitation offers ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Translation: current
 
 > **GA scope note (2026-11-24):** Unattended automatic email admission is disabled for GA (both email and link invitations enter the pending approval list and require explicit Owner/Admin approval). Persistent "unverified" email badges and 128-bit fragment-secret self-delivered link auto-admission are deferred Post-GA and do not change ledger v1 format.
@@ -66,7 +66,7 @@ A member who joined by email, or who was approved by a device without the link s
 
 ## Trade-offs considered
 
-The owner agreed to the following directions in the review conversation on 2026-11-11; this Spec remains a draft until this revision's PR is approved.
+The owner agreed to the following directions in the review conversation on 2026-11-11.
 
 1. **Unverified members are not restricted.** Barring them from remote machines, or making them read-only, until verified would turn an email invitation into "join, then do one more step before you can work". Only the state is shown.
 2. **The default in the invitation interface is unchanged.** Email and the copied link sit side by side, and the copied link is labelled "no need to trust the server".
@@ -77,8 +77,8 @@ The owner agreed to the following directions in the review conversation on 2026-
 
 - The server sends the email and assembles the genesis: the private backend's invitation email logic (not citable from this repository); on the public side `packages/components/src/lib/e2ee-member-offer.ts` reads those fields from the link fragment.
 - Links are generated on the administrator device: `memberInvitationUrl(offer)` in `packages/components/src/components/settings/e2ee-team-settings.tsx`.
-- Links today carry the genesis record and the endorsing device's Ed25519 key (`publicMemberOffer` in `packages/components/src/lib/e2ee-member-offer.ts`); under the [proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up) they carry the genesis hash instead of the record, plus the checkpoint pin that anchors the join.
-- Invitation signature check before automatic admission: `verifyAutomaticMemberAdmission` in `packages/e2ee-client/src/member.ts` ([#2549](https://github.com/LodyAI/Lody/pull/2549)); it checks today's Ed25519 offer signature, which the proposal replaces with a control signature.
+- Links carry the genesis hash and the checkpoint pin that anchors the join, not the genesis record (`publicMemberOffer` in `packages/components/src/lib/e2ee-member-offer.ts`; [proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)).
+- Invitation signature check before automatic admission: `verifyAutomaticMemberAdmission` in `packages/e2ee-client/src/member.ts` ([#2549](https://github.com/LodyAI/Lody/pull/2549)); it checks the endorsing device's control signature.
 - Account-wide pairing already uses the same "secret never sent to the server" approach: [whitepaper §3](whitepaper.md).
 - The security code interface exists; recording verification by position is not yet wired in: [whitepaper §5.2](whitepaper.md).
 

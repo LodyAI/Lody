@@ -1,6 +1,6 @@
 # 检查点加入（原“优先使用快照的工作区邀请”）
 
-Status: draft · 检查点加入取代背书设备签名的快照（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)）；本修订补充 `cloud-api` 快照读取接口与读权限规则
+Status: draft · 检查点加入取代背书设备签名的快照（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)）；本修订补充 `cloud-api` 快照读取接口与读权限规则
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Translation: current
 
@@ -17,7 +17,7 @@ Translation: current
 - **链接邀请成员：** 链接由邀请设备生成、由管理员在服务端之外发送，固定创世哈希及该设备核验过的最新检查点。
 - **邮件邀请：** 除服务端外没有锚点。设备首次使用时信任服务端给出的状态，直到比对安全码（[邀请信任](invitation-trust.zh.md)）。
 
-写出锚点或为锚点担保的设备，在越过检查点继续追加之前已经核验过它，所以锚点同时也为检查点担保。由 Member 批准的设备也走这些路径；它们此前需要重放完整历史。每条路径如何使用锚点见[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)。
+写出锚点或为锚点担保的设备，在越过检查点继续追加之前已经核验过它，所以锚点同时也为检查点担保。由 Member 批准的设备也走这些路径；它们此前需要重放完整历史。每条路径如何使用锚点见[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)。
 
 这是明确的锚点信任方式。接受检查点意味着就该状态和历史归属信任担保锚点的设备；它不等于独立验证了全部历史，不能证明恶意的担保设备没有撒谎，也不能证明恶意服务端返回了最新状态。它取代了经加入邮箱投递、由背书设备签名的快照和链头证明（`snapshot/v1`、`head-attest/v1`），以及账号配对经配对中继发送的邀请快照。
 
@@ -113,4 +113,4 @@ Translation: current
 
 ## 实现边界
 
-检查点加入是提案，尚未实现（[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)第 5 阶段）。检查点、状态摘要、快照分块和配对命令的精确字节布局随第 1 阶段测试向量确定。现有代码实现的是此前批准、使用 Ed25519 签名的背书快照入口：公开工作区门面通过显式注入的 Effect Layer 管理编排，Lab 是首个真实使用方，邀请传输与本地 SQLite 保存属于 Lab 适配器。本修订不启用产品 E2EE。
+检查点加入已在 [`checkpoint-join.ts`](../../packages/e2ee-client/src/checkpoint-join.ts) 中实现，使用 core 的[账本核验器](../../packages/e2ee-core/src/internal/ledger/README.md)。检查点、状态摘要、快照分块和配对命令的精确字节见 [formats-v1](formats-v1.zh.md)。本修订不启用产品 E2EE。

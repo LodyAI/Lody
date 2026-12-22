@@ -3,8 +3,7 @@
 The phone uses the shared recovery section in **Settings → Encryption**, over the port
 that `src/recovery/recovery-host.tsx` supplies. **Settings → Account** links to it. The
 recovery engine and its crypto load only on first use, when admitted.
-The current public pin supplies `@lody/platform/e2ee-passkey` and the public core
-vault/passkey workflows; private code never copies the Electron service tree.
+It uses `@lody/platform/e2ee-passkey` and the public core vault/passkey workflows.
 
 ## Opening gates and entry
 
@@ -113,8 +112,6 @@ keyboard-sized screenshots are simulated, not native keyboard acceptance.
 The native plugin is compiled/linked with the actual Capacitor framework and
 Xcode iOS simulator SDK at minimum 16.4. These are distinct evidence boundaries.
 
-The current public pin supplies vault creation with passkey/password, offline-file
-wrap creation and passkey-removal retry. This change does not modify that gitlink.
 File export tests use synthetic native ports; native Save to Files, iOS 16.4
 WKWebView and full device restore remain separate acceptance requirements.
 

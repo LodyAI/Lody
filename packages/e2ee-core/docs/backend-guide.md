@@ -134,7 +134,9 @@ failures map to `unavailable`.
 
 Immutable storage for a rotation's complete envelope group, keyed by
 `(genesis, epoch, commitment, recordHash)`. Use the DTOs `EpochStagedGroupDto` /
-`EpochStagedGroupKeyDto` and their `decode…`/`encode…` helpers.
+`EpochStagedGroupKeyDto` and their `decode…`/`encode…` helpers. The
+[staging adapter decision](../../../.agents/notes/implemented/architecture/2026-10-26-e2ee-epoch-staging-adapter.md)
+explains why the complete group is stored before the ledger record is appended.
 
 - **Stage**: the principal must be the record's signing device named by the
   group. Optional tier: check the principal's v2 device signature with
@@ -207,10 +209,10 @@ repair and publish. The core test suites in `test/keys/` show the
 fault cases worth reproducing: lost acknowledgements, retries after restart,
 rejected frames and revocation during a request.
 
-## Machine sharing policy storage (unconnected contract)
+## Machine sharing policy storage
 
 Every Scope includes workspace/genesis, machine, owner membership instance and
-`generation` (hex32 initial machine-admission signing key of the uninterrupted
+`generation` (hex32 deviceId of the initial machine admission of the uninterrupted
 replacement chain). A verified initial admission plus exact atomic replacements
 qualifies generation through `verifyMachineSharingGeneration`. Pass its opaque
 `machineGeneration` to all core policy operations. The original ledger records and
@@ -224,7 +226,7 @@ same internal mutation as full scope/status/revision/digest CAS, request-intent
 deduplication and original/head insertion. Action-level verification alone cannot
 fence a removal between verification and commit. Every new generation starts at
 revision 1/null parent. Within it, increment by one and reference the complete
-original ciphertext's SHA-256 digest; the frame limit is 262319 bytes.
+original ciphertext's SHA-256 digest; the frame limit is 269487 bytes.
 
 Removal permanently closes the old generation and captures its cleanup cutoff.
 Readmission, even for the same member and machineId, has a new initial key and
@@ -245,7 +247,6 @@ Local cache age is strictly less than 15 minutes from before latest-read I/O,
 intersected with ledger/request deadlines. A server withholding newer versions
 can hide unknown withdrawal indefinitely despite those reads. Signatures and
 local chains provide no globally-latest proof; trusting complete latest delivery
-remains pending owner confirmation. No network or execution integration is enabled
-by this contract. See the [Spec increment](../../../specs/e2ee-foundations.md#machine-sharing-policy-owner-approved-2026-11-24).
+is an owner-accepted premise. See the [Spec increment](../../../specs/e2ee-foundations.md#machine-sharing-policy-owner-approved-2026-11-24).
 
 A host `self-service-rate-limited` response must mean this attempt never entered CAS; never relabel an unknown upstream outcome with it. Clients use this guarantee only for a fresh first attempt; old pending originals still reconcile. The reference host clamps clock rollback to the member’s latest persisted issue time and maps storage/closed/transport failures to 500/503/502.

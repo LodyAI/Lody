@@ -1,6 +1,6 @@
 # 邀请的信任来源：服务端投递与自己发送
 
-Status: approved · 延后至 Post-GA（[2026-11-24 决定](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)）· 按检查点加入与带控制签名的邀请 offer 对齐（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
+Status: approved · 延后至 Post-GA（[2026-11-24 决定](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)）· 按检查点加入与带控制签名的邀请 offer 对齐（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Translation: current
 
 > **GA 范围说明（2026-11-24）：** GA 阶段已关闭邮件邀请的无人值守自动接纳（邮件与链接邀请一律进入待审列表，须由 Owner/Admin 显式批准）。持续显示“未核对”状态标牌及自投递链接 128 位 fragment 秘密自动放行均延后至 Post-GA，且不改变账本 v1 格式。
@@ -66,7 +66,7 @@ Translation: current
 
 ## 已考虑的取舍
 
-Owner 于 2026-11-11 在评审对话中同意以下方向；本 Spec 仍为 draft，以本修订的 PR 批准为准。
+Owner 于 2026-11-11 在评审对话中同意以下方向。
 
 1. **未核对成员不受限。** 让未核对成员在核对前不能使用远程机器或只读，会把邮件邀请变成“加入后还要再做一步才能用”。只显示状态。
 2. **邀请界面的默认项不变。** 邮件和复制链接并列，在复制链接旁标注“无需信任服务器”。
@@ -77,8 +77,8 @@ Owner 于 2026-11-11 在评审对话中同意以下方向；本 Spec 仍为 draf
 
 - 邮件由服务端发送并拼接 genesis：私有后端的邀请邮件发送逻辑（本仓库无法引用）；公开侧 `packages/components/src/lib/e2ee-member-offer.ts` 从链接 fragment 读取这些字段。
 - 链接在管理员设备上生成：`packages/components/src/components/settings/e2ee-team-settings.tsx` 的 `memberInvitationUrl(offer)`。
-- 现有链接携带 genesis 记录和背书设备的 Ed25519 公钥（`packages/components/src/lib/e2ee-member-offer.ts` 的 `publicMemberOffer`）；按[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)，链接改为携带 genesis 哈希而不是记录本身，并携带为加入担保的检查点固定值。
-- 自动接纳前的邀请签名核验：`packages/e2ee-client/src/member.ts` 的 `verifyAutomaticMemberAdmission`（[#2549](https://github.com/LodyAI/Lody/pull/2549)）；它核验的是现有的 Ed25519 offer 签名，提案改为控制签名。
+- 链接携带 genesis 哈希和为加入担保的检查点固定值，不携带 genesis 记录本身（`packages/components/src/lib/e2ee-member-offer.ts` 的 `publicMemberOffer`；[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)）。
+- 自动接纳前的邀请签名核验：`packages/e2ee-client/src/member.ts` 的 `verifyAutomaticMemberAdmission`（[#2549](https://github.com/LodyAI/Lody/pull/2549)）；它核验背书设备的控制签名。
 - 账号级配对已采用“秘密不发给服务端”的同类做法：[白皮书 §3](whitepaper.zh.md)。
 - 安全码界面已存在，按位置记录核对结果尚未接入：[白皮书 §5.2](whitepaper.zh.md)。
 

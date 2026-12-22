@@ -7,7 +7,7 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
 
 ## Build and packaging
 
-- Node 22 native TLA only; fixed 2048 MiB. Build CLI/workers then ACP in separate
+- Node 22 native TLA only; fixed 4096 MiB. Build CLI/workers then ACP in separate
   Vite processes; ACP preserves dist. Keep maps, flat entries, transitive package
   and CJS chunks; no app in vendor chunks.
 - The production bundle inlines `@loro-dev/streams-crdt` into `chunks/`. Its zstd
@@ -143,5 +143,6 @@ execution/consent rules. These rules also bind CLI callers outside that director
 - Pi extension scanning runs only the pinned runtime's read-only listing entry under a frozen
   default or saved-profile environment — never caller-supplied launch fields. Selections
   require the pinned extension-aware runtime (`piExtensionsProtocolVersion`), not a fallback.
-- `src/lib/pr-poller/` owns PR associations and lifecycle reconciliation. Spec:
-  `specs/pr-status-reconciler.md`; invariants: [pr-poller](src/lib/pr-poller/AGENTS.md).
+- `src/lib/pr-poller/` owns PR associations and lifecycle reconciliation.
+  Authorization: [local PR observation](../../specs/local-github-pr-observation.md);
+  invariants: [pr-poller](src/lib/pr-poller/AGENTS.md).

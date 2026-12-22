@@ -22,7 +22,7 @@
   admission and drains HPKE and transport handoffs before wiping private bytes;
   shape-compatible objects never become valid handles.
   Epoch HPKE uses fixed Base X-Wing (`0x647A`, ML-KEM-768 + X25519) / HKDF-SHA256 /
-  ChaCha20Poly1305 (`lody-e2ee/hpke-epoch/v2\0`, outer signature `lody-e2ee/epoch-env/v2\0`)
+  ChaCha20Poly1305 (`lody-e2ee/hpke-epoch/v2\0`, outer signature `lody-e2ee/epoch-env/v3\0`)
   exclusively via `wasm/xwing-hpke` (rebuilt only by its `build.mjs`, using
   `XWingRejectNonContrib`). There is no pure-JS fallback for X-Wing private-key
   operations; without WebAssembly, X-Wing operations fail closed (`isWebAssemblyCryptoAvailable()`
@@ -69,7 +69,7 @@
   genuine current writer, submitting signer, resource/model/epoch and the complete
   original before forwarding. Snapshot publication keeps exact signer/offset/digest
   identities; uncertain native outcomes stay Pending; one owner serializes writes.
-- Realtime content primitives compose only existing v0 purposes 7/8/9. Their
+- Realtime content primitives compose only content purposes 7/8/9/11. Their
   resource and expected signer come from independently trusted caller context;
   opaque payload authentication grants no membership, freshness or execution
   authority. Keep application body codecs, target binding and send/rotation gates
@@ -83,7 +83,7 @@
   starts a new signed resource, while atomic replacement preserves its root.
   Hosts own latest-head freshness,
   resource-bound durable pins and actual local-project resolution. See the
-  [sharing proposal](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
+  [sharing proposal](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
 - An epoch key leaves a device only as an epoch envelope from `prepareEpochEnvelope`:
   rotation staging (tags 7, 8, 11, 12, 16), redistribution, join and account-pairing
   deliveries all reach it, and its recipient must be a current device of a genuine

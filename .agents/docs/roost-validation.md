@@ -12,10 +12,10 @@ Run expensive measurements manually; timing is never a CI assertion.
 
 The [append CPU report](../notes/proposed/architecture/2026-10-23-roost-append-cpu-structure.md#completed-local-optimization-acceptance--2026-10-23)
 records request reduction, paired resource results and retained read-time outliers.
-The [Native publication report](../notes/proposed/architecture/2026-10-23-roost-native-publication-boundary.md#final-local-resource-measurements)
+The [Native publication report](../notes/implemented/architecture/2026-10-23-roost-native-publication-boundary.md#final-local-resource-measurements)
 records the coordinated command/head/observer unit, complete resource tables and
 retained RSS-limit failures. These local results do not imply release acceptance.
-The [position paging experiment](../notes/proposed/architecture/2026-10-24-roost-position-paging.md)
+The [position paging experiment](../notes/implemented/architecture/2026-10-24-roost-position-paging.md)
 tracks cold positional reads, derived-index maintenance and the index-only
 generation-race regression.
 The [control storage study](../notes/rejected/architecture/2026-10-23-roost-control-storage.md)
@@ -23,7 +23,7 @@ records the minimal notification change and rejected storage experiments. Ordina
 Roost KV values already have independent compression; check the current source
 and retained-byte/page breakdown before proposing the same optimization again.
 
-The [producer text rewrite fix](../notes/proposed/bug-fix/2026-10-25-roost-producer-text-rewrites.md)
+The [producer text rewrite fix](../notes/implemented/bug-fix/2026-10-25-roost-producer-text-rewrites.md)
 records the isolated published-0.3.0 comparison for tag splits and state-patch
 movement. Keep these measurements separate from Native format experiments.
 
@@ -46,7 +46,7 @@ record the CI source tree and selected binary hash as well as the SDK revision.
 Install Lody from its root with `corepack pnpm install --frozen-lockfile`, following
 the root runtime floor. Run `corepack pnpm run docs status` once at task start.
 In a new clone, first initialize the pinned ACP submodules included in the root
-workspace (core, DSH, Claude, Codex, Devin and Grok). Empty submodule directories
+workspace (core, DSH, Claude, Codex, Devin, Grok and MiniMax Code). Empty submodule directories
 can let installation succeed while benchmark imports fail. Build core and DSH's
 imported entry points with `corepack pnpm --filter acp-extension-core --filter
 acp-extension-dsh build`; record their gitlinks and generated JS hashes. Kimi/Pi
@@ -273,7 +273,7 @@ PY_CHECK
 
 This is a local-open and post-open selection benchmark. For the measured
 100/1,000/10,000-prefix results, use the
-[stage-separated result tables](../notes/proposed/architecture/2026-10-22-roost-dispatch-scalar-projection.md#selection-and-reads).
+[stage-separated result tables](../notes/implemented/architecture/2026-10-22-roost-dispatch-scalar-projection.md#selection-and-reads).
 Complete long-session recovery is not measured by this workload.
 
 Use the same opt-in config with `LONG_BENCH_DISPATCH=1`. For each backend and
@@ -320,7 +320,7 @@ sequences: matching final content does not match CRDT operation history.
 
 Do not describe this as full session recovery, full agent-response latency, a
 network test, a growing 1 MiB reply test, or the cost of a cold OS page cache. The
-[dispatch report](../notes/proposed/architecture/2026-10-22-roost-dispatch-scalar-projection.md#validation-and-limits)
+[dispatch report](../notes/implemented/architecture/2026-10-22-roost-dispatch-scalar-projection.md#validation-and-limits)
 records results and missing categories.
 
 ## Report contract
@@ -334,7 +334,7 @@ The user-facing chat summary includes the main latency, CPU, RSS/growth and stor
 tables directly. A linked report supplements those numbers; it must not be the
 only place showing memory or regressions. Label prior-run references separately
 from contemporaneous paired measurements.
-The [completed incremental-mutation report](../notes/proposed/architecture/2026-10-22-roost-end-to-end-incremental-mutations.md#complete-resource-report)
+The [completed incremental-mutation report](../notes/implemented/architecture/2026-10-22-roost-end-to-end-incremental-mutations.md#complete-resource-report)
 is the current example, including its measurement gaps and read-path interpretation.
 
 | Dimension                | Required report                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |

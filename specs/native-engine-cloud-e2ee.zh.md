@@ -13,11 +13,11 @@ Translation: current
 
 第 9 节再加入 Prompt Shortcuts、Code Collab 文件索引和 Today 每日页。
 
-这条路径由默认关闭的开关控制。云工作区和加密（E2EE）工作区仍然走旧的 JS loro-repo 路径。
+这条路径由默认关闭的开关控制。开关关闭时，云工作区和加密（E2EE）工作区走旧的 JS loro-repo 路径。
 
 用户在这台桌面上登录后，期望云工作区和加密工作区的行为和现在一样。手机、Web 和旧版桌面在同一个工作区里照常工作。服务端始终看不到明文。
 
-本 Spec 决定 native 引擎如何接入这些工作区。它只是设计，不改产品代码。
+本 Spec 决定 native 引擎如何接入这些工作区。
 
 ## Owner 决定
 
@@ -270,7 +270,7 @@ owner 于 2026-12-05 在协调会话中决定：这三类数据在同一个开�
 
 | 编号 | 阻塞 | 原语（草案） |
 | ---- | ---- | ------------ |
-| K0 | E2EE | **宿主内的 keyring**：现在 `ContentKeyring` 跑在 napi 客户端进程里，宿主协议也没有安装请求。需要新增走二进制帧的安装请求：`keyringConfigure(ns, genesis)`、`keyringInstallEpoch`、`keyringSetSigner(ns, writer, signingKey)`、`keyringAdmit`、`keyringClear`。宿主在清除、删除命名空间、交接和退出时清零；没有任何请求返回密钥材料。 |
+| K0 | E2EE | **宿主内的 keyring**：走二进制帧的安装请求：`keyringConfigure(ns, genesis)`、`keyringInstallEpoch`、`keyringSetSigner(ns, writer, signingKey)`、`keyringAdmit`、`keyringClear`。宿主在清除、删除命名空间、交接和退出时清零；没有任何请求返回密钥材料。 |
 | K1 | E2EE | **写入者绑定连接**：只有安装了写入者 W 签名私钥的那条连接，才能以 W 的身份写入和封装。 |
 | K2 | E2EE | **封装策略与准入分离**：`keyringSetSealEpoch(ns, epoch)`，以及 `keyringHoldSealing(ns, writer)` / `release`。暂停封装时保留准入和旧 epoch，这一点与 `revokeWriterPubkey` 不同。 |
 | S1 | 云同步 | 按房间的实时订阅与拉取：`setRoomInterest(ns, rooms, {live})`、`syncRooms(ns, rooms)`。同时修正二进制 Loro-update 订阅，使它也计入订阅。 |
@@ -295,8 +295,6 @@ npm 发布版必须包含发布构建用到的全部原语。0.1.0 早于其中�
 | 2    | 普通云工作区复用同一核心。                                                                                                                                                                   | 打开 native 跑 CLOUDSYNC-001 和 cloud journey；layer-B 的 WAN 配置；W6 时钟偏差；关闭后再打开开关。                                                                                                                                                         | 同阶段 1。                                                                              | 约 500         |
 | 3    | 观察期后默认打开，再删除桌面和 daemon 的旧路径。Web 和手机不变。`streams-crdt` 保留：presence、machine-monitor 和 prompt-suggestions 把它当临时通道使用。                                                                                                                             | 完整的 `verify:release`。                                                                                                                                                                                                                                   | 回退发布。                                                                              | 净减少         |
 
-私有仓库的测试工具目前还没有 native 设备角色，阶段 1 需要补上。
-
 ## 待 owner 决定的问题
 
 没有。
@@ -317,5 +315,5 @@ npm 发布版必须包含发布构建用到的全部原语。0.1.0 早于其中�
     - `rust/crates/loro-repo-types`：没有 keyring 请求；
     - `rust/docs/architecture.md` 和 `lody-routes` 路由表。
   - Lody：[Workspace Streams 内容边界](workspace-streams-content.zh.md)、[E2EE 基础](e2ee-foundations.zh.md)、[白皮书](e2ee/whitepaper.zh.md)、[平台 E2EE 规则](../packages/platform/AGENTS.md#e2ee-workspace-control)、[core 不变量](../packages/e2ee-core/INVARIANTS.md)、[密钥规则](../packages/e2ee-core/src/internal/keys/AGENTS.md)、[客户端规则](../packages/e2ee-client/AGENTS.md)、[bootstrap 指南](../.agents/docs/e2ee-workspace-bootstrap.zh.md)。
-- **未执行**：尚未运行任何验证。SDK 内部只用它自己重新实现的 content-v0 测过 keyring 与 core 一致；阶段 0 改用真实的 core 包测试。
+- **keyring 与 core 一致**：[`engine-keyring.test.ts`](../packages/e2ee-core/test/keys/engine-keyring.test.ts) 用真实的 core 包测试 SDK keyring。
 - **后端**：只属于后端的细节放在私有仓库的设计文档里。

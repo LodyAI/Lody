@@ -119,7 +119,7 @@ lody logout                        # effacer les identifiants locaux sur cette m
 | --- | --- |
 | `lody daemon start` | Démarrer le daemon en arrière-plan (`--auth`, `--machine-name`, `--skip-auth-check`) |
 | `lody daemon stop` | Drainer proprement puis arrêter le daemon en cours d'exécution |
-| `lody daemon status` | Afficher le PID du daemon, l'identité de la machine, la version et l'état de connexion |
+| `lody daemon status` | Afficher le PID du daemon, l'identité de la machine et l'état de connexion |
 | `lody daemon logs` | Afficher les journaux récents du daemon depuis `~/.lody/logs` (`-n, --lines <count>`, par défaut `50`) |
 | `lody daemon restart` | Arrêter puis redémarrer le daemon en réutilisant ses options de démarrage enregistrées |
 | `lody daemon install` | Installer le binaire autonome comme service géré (`--auth`, `--start`, `--autostart`, `--replace`, `--no-modify-path`) |
@@ -183,7 +183,6 @@ lody app reset-cache --cancel # annuler une réinitialisation en attente avant d
 | `lody workspace members` | Lister les membres de l'espace de travail (utile pour `lody today --member`) |
 | `lody workspace export --out <file>` | Exporter une archive d'espace de travail réimportable (propriétaires et admins ; `--offline` pris en charge) |
 | `lody workspace import <file>` | Fusionner une archive dans un espace de travail (`--dry-run`, `--yes`) |
-| `lody workspace reset-identity` | Réinitialiser l'identité locale de l'espace de travail (`--reset-id <uuid>` pour des relances sûres) |
 
 ```bash
 lody workspace list

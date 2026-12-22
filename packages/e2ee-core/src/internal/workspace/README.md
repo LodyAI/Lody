@@ -2,7 +2,6 @@
 
 `E2eeWorkspace` (exported from `@lody/e2ee-core`) is the platform-neutral
 composition facade over the workflows; see [workflows](../../../docs/workflows.md#e2eeworkspace).
-Product E2EE remains disabled.
 
 Provide an explicit `WorkspacePlatform` Effect Layer. Its scoped acquisition returns
 the workspace's ports (`WorkspacePorts`: Streams log and feed sync, staging/mailbox,
@@ -45,8 +44,6 @@ closes owners. It publishes no Streams EOF and deletes no journal or installed k
 Failed acquisition also closes its child scope. One cached close completion is
 shared by explicit callers and parent release.
 
-Snapshot-first invitations implement the earlier endorsed join; the [Spec](../../../../../specs/e2ee/snapshot-join.md) now describes the checkpoint joins that replace it in phase 5 of the post-quantum proposal.
-The imported inviter key is independent of mailbox/SQL. The snapshot is endorsed
-state, not a proof of an honest endorser or current server freshness. Retained
+Joins use tag 13 checkpoints ([Spec](../../../../../specs/e2ee/snapshot-join.md)). Retained
 suffixes are still verified one by one; a historical known device may read only
 control bytes to learn its revocation.

@@ -23,7 +23,7 @@ Pour apprendre à un agent ou bot externe (comme Grok Bot, Muse, Claude Code ou 
 Les projets locaux analysent automatiquement les dossiers de skills ignorés par Git présents sur le disque. Pour les dépôts GitHub utilisant `skills-lock.json`, les skills externes verrouillés ne sont pas matérialisés dans l'arbre Git et restent donc exclus des mentions `$` tant qu'ils ne sont pas installés lors de la [préparation du worktree](/fr/docs/worktrees) :
 
 ```bash
-# Exemple de script de préparation de worktree (Paramètres → Projets → [dépôt] → Script de préparation)
+# Exemple de script de préparation de worktree (Paramètres → Projets → [dépôt] → Configuration du worktree)
 npx -y skills install --frozen-lockfile
 ```
 </Callout>

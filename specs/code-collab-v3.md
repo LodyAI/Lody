@@ -1,9 +1,9 @@
-# Code Collab v3 protocol proposal
+# Code Collab v3 protocol
 
 Status: draft
 Translation: current
 
-[中文](code-collab-v3.zh.md) · [Five design questions, 42 primary references and sizing](../.agents/notes/proposed/architecture/2026-12-14-code-collab-v3.md)
+[中文](code-collab-v3.zh.md) · [Five design questions, 42 primary references and sizing](../.agents/notes/implemented/architecture/2026-12-14-code-collab-v3.md)
 
 Expanding a directory with 100,000 entries fetches the first screen. Opening a file fetches the visible bytes. Browse a Turn by paths or open a known file directly with its small patch. On a save conflict the editor keeps the draft and fetches the disk version only when the user asks to compare. Each request and each response independently fits **262,144 bytes**.
 
@@ -191,7 +191,7 @@ Both daemons stop writing FI and FIS. Existing rooms retain their TTL. TS retain
 
 **Rollout**
 
-1. Implement the v3 Host only in apps/cli-rs. Freeze apps/cli at legacy protocols with compatibility and necessary fixes only. It never advertises v3. Shared TS types, transport adapters and clients still support v3 negotiation per target and plane.
+1. apps/cli-rs implements the v3 Host. apps/cli keeps its legacy protocols and serves read-only v3 through `CodeCollabV3Reader`, advertising it for local access and ordinary Streams. Shared TS types, transport adapters and clients still support v3 negotiation per target and plane.
 2. [#4430](https://github.com/LodyAI/Lody/pull/4430) expanded Rust local Code Collab IPC from four to ten entries, the first four groups above, including save-text, check-paths, open-diff-manifest and read-blob. Keep these and v1 support. The inspected [#4454](https://github.com/LodyAI/Lody/pull/4454) also includes E2EE dispatch branches. Check actual advertisement, authorization, final encoding size and end-to-end behavior separately per plane.
 3. Put contracts in wire, validation and routing in entry, interfaces in ports, authorization, comparisons and concurrency in runtime and LTD1 reads in worktree. Share underlying services with v1 while preserving distinct envelopes and policies. Start with read-only descriptors and range reconstruction. Lists must avoid per-file two-sided reads. Keep storage chunking independent of transport and preserve schema, snapshots, retention and GC.
 4. Target the 1.0 Rust daemon rollout. Verify Files, Diff and Save per plane in Nightly or Beta with independent enablement and rollback. In compatibility mode retain verified legacy paths for unready combinations without blocking others. Clients requiring legacy whole diffs stay on compatible TS Hosts or need adapters before cutover. Use one writer per machine. Never resubmit uncertain saves to TS on rollback.

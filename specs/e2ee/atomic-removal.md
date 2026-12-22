@@ -1,6 +1,6 @@
 # Member removal and staged epoch publication
 
-Status: approved · whitepaper 0.21 post-quantum ledger revision: control-signed records, checkpoints and tag 12 ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Status: approved · whitepaper 0.21 post-quantum ledger revision: control-signed records, checkpoints and tag 12 ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md)
 Translation: current
 
@@ -26,7 +26,7 @@ key is used; server access revocation is therefore essential.
 
 Snapshots, retained state and the authorization-state digest that checkpoints
 commit to are current-only and preserve the monotonic declared capability set;
-snapshots use format v7 ([proposal §10](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#10-authorization-state-digest-and-snapshot-format-v7)).
+snapshots use format v7 ([proposal §10](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#10-authorization-state-digest-and-snapshot-format-v7)).
 Unknown supported-shape declarations
 require an upgrade; older state formats are rejected, not migrated. Ledger v1 is
 not yet production-frozen; its independent vector is updated with capability 1,
@@ -62,7 +62,7 @@ device keys; retired credentials never revive.
 ## Stage first, commit once
 
 1. If the next ledger position is a checkpoint position, first append that
-   checkpoint or adopt the one another writer appended ([proposal §8](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)).
+   checkpoint or adopt the one another writer appended ([proposal §8](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)).
    Then generate the candidate key, original signed record R and its hash h, and signed
    HPKE envelopes for **every** post-transition active device, including Recovery
    and Guest; for tag 12 these are the devices still active after its revocation.
@@ -123,9 +123,9 @@ force a malicious publisher to make usable ciphertext or preserve it forever.
 
 ## Approval and evidence
 
-The user approved the 2026-10-28 revision of this Spec. The post-quantum changes
-above (control-signed records, checkpoints before signing and tag 12) await
-approval and are not implemented. Neither revision enables production or selects vault/native custody,
+The user approved the 2026-10-28 revision of this Spec, and on 2026-12-04 the
+post-quantum changes above (control-signed records, checkpoints before signing and
+tag 12). Neither revision enables production or selects vault/native custody,
 strict B, account recovery or an MLS replacement. See [producer and replay](../../packages/e2ee-core/src/internal/ledger/ADMISSION.md),
 [staging port](../../packages/e2ee-core/src/internal/keys/staging.ts),
 [rotation workflow](../../packages/e2ee-core/src/internal/keys/publisher.ts) and

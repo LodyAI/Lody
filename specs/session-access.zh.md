@@ -99,9 +99,8 @@ Roost 会话历史直接通过工作区 Loro Streams 同步（普通工作区走
 实现归属：[平台端口](../packages/platform/src/session-access.ts)、
 [策略](../packages/e2ee-core/src/internal/machine-sharing.ts)、
 [可见性](../packages/components/src/lib/session-visibility.ts)、
-[决策 note](../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.zh.md)。
+[决策 note](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.zh.md)。
 
-上线顺序：后端 #4253 合入（自动部署 staging）→ 双账号实测 → 合入 #2487 → owner 部署生产。
 本地组合不请求产品云。自动化测试不代表已部署、双账号或原生设备验收；Spec 保持 draft。
 
 历史后端范围：普通和加密工作区均通过工作区 Loro Streams 同步 Roost 历史（明文走

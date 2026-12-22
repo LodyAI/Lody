@@ -2,11 +2,6 @@
 
 [English](README.md)
 
-审批连续性：提供 `PersonalHostRemote.history` 的装配会在 claim 成功返回前，使用完整签名
-原件补齐审批快照之前的证明。公开账本页存入现有按身份和配对 session 绑定的审批证据库；
-每次重开都重新验签，并核对原快照的 head、数量和同位状态。审批原件、快照字节和 offset、
-feed 与回滚 pin 均不改变。旧快照安装首次接入该能力时需要联网补证一次，之后可用保存的
-证明离线重开。坏证明不保存，也不触发重置。未提供此可选能力的 host 保留既有快照合同。
 runtime 导出合并已保存的审批原件和本地后缀，每个绝对位置都对照 host 的真实 view 核验。
 保留状态序列化不含旧哈希，因此原件齐全时，页面在相同导出 head 和 state digest 下重放
 原件以恢复前缀证明；稀疏导出不虚构前缀。Reset history position 只清页面观察位置，既不
@@ -108,7 +103,7 @@ readerLeases: preallocated-v1 接受 open 第四个参数中的唯一调用标�
 
 ## 审批、替换与失败
 
-快照审批使用独立传入的 endorser 和固定 core 验证器；完整历史从独立 genesis
+检查点审批从固定的锚点加入（[Spec](../../specs/e2ee/snapshot-join.zh.md)）；完整历史从独立 genesis
 重放每个签名。二者都必须准入完全相同的个人签名/加密公钥及成员。受保护的 credential
 包还认证不可变 offer pin。原始审批分页及其校验和只是待重放证据，不是权限。
 
@@ -121,9 +116,7 @@ readerLeases: preallocated-v1 接受 open 第四个参数中的唯一调用标�
 
 显式 `prepare(offer, true)` 准备受保护替换候选，旧指针保持 current。第二个未决候选
 会被拒绝。替换打开要求桌面重新批准的完整历史，以及成功的 pin/origin 验证；之后才
-实际 `drainOld` 并按批准合同原子保留 retired 归档、切换 current。host 在新审批原件中
-保留首次快照 origin；冷重开从新签名完整历史重新限定其历史管理员、签名和状态。
-旧缓存标签或丢失的 KEK 不能授予信任。缺失、未知原件要求重新审批，不重建 KEK。
+实际 `drainOld` 并按批准合同原子保留 retired 归档、切换 current。旧缓存标签或丢失的 KEK 不能授予信任。缺失、未知原件要求重新审批，不重建 KEK。
 
 密钥流程延迟创建，与账本所有权独立。临时密钥/repair 失败可重试，不封住账本。
 当前钥缺失时，状态与文档发送仍可选择现有规则允许的保留 epoch；rotation 提示不
@@ -149,7 +142,7 @@ deviceId，包装 AAD 绑定 deviceId。打开身份时把种子解包成作用�
 （`openLedgerSigner`），用于签账本记录和持有证据，会话 Scope 关闭时擦除。
 
 账本记录按 deviceId 指代设备。凭证绑定已是 v2（formats-v1 §15）：设备用 P-384 设备密钥签名，
-并写明 deviceId。第 4 阶段之前，内容、信封、安装报告和机器共享仍使用传输公钥，两者只通过已验证视图换算（`deviceTransportKey` 或当前设备条目的
+并写明 deviceId。传输公钥与 deviceId 只通过已验证视图换算（`deviceTransportKey` 或当前设备条目的
 `deviceId`）。
 
 成员邀请已是 `version: 2`（formats-v1 §18.1）：`endorser` 为邀请设备的 deviceId，复合控制签名
@@ -177,8 +170,7 @@ deviceId，包装 AAD 绑定 deviceId。打开身份时把种子解包成作用�
 - 成员 key package 为 `version: 2`，是一个不带外层 hex 的 JSON 对象，携带
   `join-evidence/v1` 证据（formats-v1 §18.1）。
 
-准入追加会收到该行的原始证据字节。目前还没有提交端口把它送到服务端，这一契约随账本 v2
-的提交变更一起落地。
+准入追加会收到该行的原始证据字节。
 
 ## 账号级配对流程
 
@@ -198,7 +190,7 @@ KeyReceiver 仍验证每个预览信封并实际安装密钥。能力缺失、�
 - 按工作区的端口；
 - 可选的 `diagnostics`。
 
-配对密钥只保存在内存里。桌面端使用 SQLite 存储，浏览器端的存储另行实现。身份保护方式由按工作区的端口决定，不在这个流程里决定。
+配对密钥只保存在内存里。桌面端使用 SQLite 存储，浏览器端的存储见下文。身份保护方式由按工作区的端口决定，不在这个流程里决定。
 
 `@lody/e2ee-client/account-pairing/browser` 提供浏览器端的组件：
 
@@ -210,8 +202,8 @@ KeyReceiver 仍验证每个预览信封并实际安装密钥。能力缺失、�
 - **`AccountPairingIdentityHost`** 是按工作区的宿主端口。它负责以下几件事：
   - 根据已验证的 genesis 记录和成员身份，生成或复用该工作区的身份；
   - 报告未完成的按工作区配对；
-  - 按给定的背书者安装快照邀请；
-  - 可选地从已验证的完整历史安装（`acceptAccountHistory`，用于 Member 批准、不带邀请的行）；
+  - 从已验证的完整历史安装（`acceptAccountHistory`）；
+  - 可选地从检查点加入安装（`acceptAccountCheckpoint`）；
   - 可选地激活工作区。
 - **`makePortableAccountPairingRequester`** 把这类宿主转换成共享流程需要的新设备端口：
   - 它校验完整历史，并找出本账号唯一的成员身份。
@@ -220,7 +212,6 @@ KeyReceiver 仍验证每个预览信封并实际安装密钥。能力缺失、�
 - **`makePortableAccountPairingApprover`** 是批准方一侧。在某个工作区有已打开、已接纳会话（`session.accountApproval`）的设备，可以在该工作区批准：
   - 在本地签名个人 `AdmitDevice`，不走网络；
   - 通过注入的账号认证 `appendRecord` 追加已记录的原件，并绑定新设备的凭据哈希，然后从已验证账本判定结果（已提交、已失效或尚未确定）；
-  - Owner 或 Admin 交付签名的快照邀请；Member 返回 `null`，批准行因此不带邀请，新设备改为验证完整历史；
   - 给中继用的设备访问凭据只留在这个组装内部。
 - **`makeAccountE2eeRuntime`** 把账号级 `E2eeWorkspaceRuntime` 的调用分发到各工作区的运行时。它只暴露列出的方法，因此“按方法是否存在判断能力”的做法依然准确。
 
@@ -261,7 +252,7 @@ offer，为仍有受保护设备身份、但工作区密钥丢失的设备补回
 仍须匹配，不替换设备身份。
 
 `personalRuntimeAccountRequester` 使用 runtime 原有 host 处理账号级配对，
-不会新建另一个所有者。平台可以通过可选的 `openBrowserUnlock` 提供隔离页面
+不会新建另一个所有者。平台可以通过可选的 `openBrowserRecovery` 提供应用内
 入口；此时共用配对页要求用户先确认这是自己的电脑，再创建请求。原有的其他
 设备批准入口仍保留，此回调不传递秘密。
 

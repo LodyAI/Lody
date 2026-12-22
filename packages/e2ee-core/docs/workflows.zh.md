@@ -23,7 +23,7 @@ _需要 `WorkspaceScope`、`LedgerViewSource`、`LedgerPinStore`。_
 
 _需要 `WorkspaceScope`、`LedgerFeedStore`。选项：起点、期望检查点、预算。_
 
-本地已验证的账本副本。起点是创世记录、检查点加入（见下文），或经过背书的快照（每次打开都要重新提供 `trust`）。打开时重新验证所有已存字节，直到独立提供的 `expected` 检查点。`accept(page, checkpoint)` 验证一页 `LedgerFeedSource` 数据（拒绝重复、过旧或回退的页面）并原子追加；内存中的视图只在写入提交后才改变。预算超限时失败关闭，从不删除已提交历史。`LedgerFeed.viewSource` 把 feed 转为 `LedgerViewSource`。
+本地已验证的账本副本。起点是创世记录、检查点加入（见下文），或[保留状态](#保留状态起点)。打开时重新验证所有已存字节，直到独立提供的 `expected` 检查点。`accept(page, checkpoint)` 验证一页 `LedgerFeedSource` 数据（拒绝重复、过旧或回退的页面）并原子追加；内存中的视图只在写入提交后才改变。预算超限时失败关闭，从不删除已提交历史。`LedgerFeed.viewSource` 把 feed 转为 `LedgerViewSource`。
 
 ## 检查点加入
 
@@ -201,12 +201,12 @@ parent 未变化时不能因此发 CAS。正常 receiver 可独立安装已提�
 
 ### 保留状态起点
 
-retained 起点包含本调用方导出的本地 v6 状态与数据源 `offset`，保留来源、
+retained 起点包含本调用方导出的本地 v7 状态与数据源 `offset`，保留来源、
 该视图已有的全部已验证哈希，以及用定长头部标明长度的二进制表保存的代次发布原件，不受 CBOR 数组项数上限限制。
 保留状态编解码器和 feed 适配器共用 64 MiB 上限，每个 feed 仍遵守其配置的字节预算。
 因此压缩不会删除未决提交、
 候选代次或安装日志依赖的锚点。这些证据仍受 feed 字节预算限制；容量不足时
-保留原缓存和日志。远端快照、比较摘要与本地保留状态均使用 v6。快照导入不会
+保留原缓存和日志。远端快照、比较摘要与本地保留状态均使用 v7。快照导入不会
 虚构旧哈希或发布原件：当前密钥可通过已认证的普通邮箱安装，后续发布记录
 则恢复正常的 staging 发现路径。
 

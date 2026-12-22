@@ -37,7 +37,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   synthetic. Surfaces without a preview keep the `<img>` rule above.
 - MDX links are resolved by the site's client router, so a link to a path this
   site does not own renders the 404 page. Web-app paths such as `/login` work only
-  because `components/site-root-provider.tsx` lists them in `APP_OWNED_PATHS`; add
+  because `lib/site-url.mjs` lists them in `APP_OWNED_PATHS`; add
   a path there before linking it from content.
 - `scripts/generate-llms.mjs` validates docs title/description frontmatter, so every
   docs page needs both.

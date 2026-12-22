@@ -26,7 +26,8 @@ whitepaper, Specs, decisions and this package's docs. Contract:
   add a workflow input that bypasses one (callbacks, paths, SDK objects).
 - Workflows capture ports once with `own()`, declare complete failure unions,
   use `Effect.fn('@lody/e2ee-core/<Service>.<method>')` for public ledger/key workflow methods and
-  `Effect.fnUntraced` internally, and never call `Effect.run*`.
+  `Effect.fnUntraced` internally, and never call `Effect.run*`. Only the
+  Promise-shaped node custody adapter and recovery identity code run one.
 - Close behavior is part of the contract: the admission gate (waits) only where
   native protection is borrowed; the close guard elsewhere.
 - `KeyProtector` and `CandidateProtector` stay distinct ports: an unpublished

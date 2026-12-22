@@ -24,11 +24,10 @@ Atomic SQLite comparisons fence concurrent results without holding a lock over
 network or cryptographic work. Failed opens can retry.
 
 Every binding, policy original, request lookup, rollback pin and RAM cache includes
-`generation`, qualified by core from local ledger admission originals. Atomic key
-replacement preserves the initial admission key; removal/readmission creates a
+`generation`, qualified by core from the verified ledger state. Atomic key
+replacement preserves the initial admission's deviceId; removal/readmission creates a
 new resource with no inherited grants or pending intent and starts at revision one.
-A compact ledger uses a full local replay at its authenticated endpoint when
-checkpoints are missing. Missing originals deny sharing only; same-member execution
+Same-member execution
 continues without opening policy storage. No remote generation hint is trusted.
 
 The store retains immutable request originals and resource-bound accepted heads.
@@ -76,7 +75,7 @@ may retry. No lock or new wait spans ledger, network or crypto work. A malformed
 input grants no authority; rejected history retains the existing workspace-close
 fence. This does not change withdrawal semantics, TTL or UI polling frequency.
 
-Policies are current-only v3; no v2 reader, writer or migration exists. Encrypted
+Policies are current-only v4; no older reader, writer or migration exists. Encrypted
 workspaces have no production data requiring an upgrade path. Read only the latest
 original, including on cold open and before writes. Verify its historically admitted owner-personal
 signature, binding and generation; reject revisions below the local pin and differing
@@ -103,7 +102,7 @@ can advance accepted pins. No signing or private-key IPC is introduced. Proxy
 dispatch retains the existing two-actor access intersection;
 entries without authenticated actor evidence remain closed.
 
-Decision: [owner-signed policy](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
+Decision: [owner-signed policy](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
 Synthetic crypto/SQLite tests and production assembly regressions establish host
 behavior, not a deployed backend or two-device product acceptance.
 

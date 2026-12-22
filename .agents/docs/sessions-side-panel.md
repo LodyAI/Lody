@@ -139,7 +139,7 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   Show the launcher only when the active conversation's provider has authoritative native-fork
   support; keep it visible but disabled when that conversation's machine is explicitly offline. That
   offline rule lives ONLY in `getSideChatLauncherState` — the shared fork entry point stays
-  offline-clickable per `docs/acp-session-fork.md` §3.2.
+  offline-clickable.
   Right-panel selection, collapse, route changes, and component cleanup must never delete it. Only explicit
   tab close (× or the native close action) terminates the ACP runtime and then permanently deletes the Session doc; if either
   step fails, keep the tab so the user can retry. This doc cleanup supplies the exact side Session id
@@ -175,7 +175,7 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   per session, serialized per origin with session/global close generations) and device previews per
   `(ownerSessionId, deviceKey)` (releasing local proxy endpoints by `(sessionId, endpointId)`),
   while active remote connections live in the session doc until revoke/expiry. The renderer
-  retains logical Browser address/history for up to 80 `browserKey` entries and keeps at most ten
+  retains logical Browser address/history for up to 80 `browserKey` entries and keeps at most five
   Managed Preview iframes alive (`managed-preview-frame-cache.ts`: one LRU frame per `browserKey`,
   destroyed after 10min parked) so route/session switches preserve the page's browsing context.
   Shared `state-preserving-iframe-host.ts` drives `moveBefore` parking for both Managed Preview and

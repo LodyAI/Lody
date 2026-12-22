@@ -6,18 +6,21 @@
 
 ## 阅读入口
 
-| 问题                     | 负责位置                                                                                     |
-| ------------------------ | -------------------------------------------------------------------------------------------- |
-| 库的服务、协议与白皮书   | [Core 导读](../../packages/e2ee-core/README.md)                                              |
-| 公开云端请求与响应       | [Cloud DTO](../../packages/cloud-api/src/e2ee-workspaces.ts)                                 |
-| 宿主与云端组合、调用归属 | [平台接口](../../packages/platform/src/e2ee-workspaces.ts)                                   |
-| 设备持久初始化           | [桌面初始化](../../apps/electron/src/main/services/e2ee-bootstrap.mts)                       |
-| 云端账号与创建回执校验   | [云端适配器](../../packages/components/src/providers/cloud-e2ee-workspaces.ts)               |
-| 待确认请求与本地固定身份 | [渲染进程存储](../../packages/components/src/lib/e2ee-workspace-storage.ts)                  |
-| 签名验证与可读历史       | [账本读取器](../../packages/components/src/lib/e2ee-ledger-history.ts)                       |
-| 控制页面                 | [工作区账本](../../packages/components/src/components/pages/e2ee-workspace-control-page.tsx) |
-| 运行时准入               | [Runtime provider](../../packages/components/src/providers/runtime-provider.tsx)             |
-| 决策与验证范围           | [实施记录](../notes/implemented/feature/2026-10-17-e2ee-workspace-bootstrap.zh.md)           |
+| 问题                        | 负责位置                                                                                          |
+| --------------------------- | ------------------------------------------------------------------------------------------------- |
+| 库的服务、协议与白皮书      | [Core 导读](../../packages/e2ee-core/README.md)                                                   |
+| 公开云端请求与响应          | [Cloud DTO](../../packages/cloud-api/src/e2ee-workspaces.ts)                                      |
+| 宿主与云端组合、调用归属    | [平台接口](../../packages/platform/src/e2ee-workspaces.ts)                                        |
+| 设备持久初始化              | [桌面初始化](../../apps/electron/src/main/services/e2ee-bootstrap.mts)                            |
+| Lody Rust Engine 的桌面保管 | [App-server 生命周期](../../apps/cli-rs/crates/lody-client/src/e2ee_runtime/desktop_lifecycle.rs) |
+| 云端账号与创建回执校验      | [云端适配器](../../packages/components/src/providers/cloud-e2ee-workspaces.ts)                    |
+| 待确认请求与本地固定身份    | [渲染进程存储](../../packages/components/src/lib/e2ee-workspace-storage.ts)                       |
+| 签名验证与可读历史          | [账本读取器](../../packages/components/src/lib/e2ee-ledger-history.ts)                            |
+| 控制页面                    | [工作区账本](../../packages/components/src/components/pages/e2ee-workspace-control-page.tsx)      |
+| 运行时准入                  | [Runtime provider](../../packages/components/src/providers/runtime-provider.tsx)                  |
+| 决策与验证范围              | [实施记录](../notes/implemented/feature/2026-10-17-e2ee-workspace-bootstrap.zh.md)                |
+
+Lody Rust Engine 的 `e2eeRuntime` 模块启用时，桌面保管由 `lody-app-server` 负责，Electron 主进程拒绝自己的保管调用。app-server 使用独立的 `e2ee.sqlite3`，既不导入也不修改主进程的 `e2ee/` 目录；因此仅通过主进程配对过的设备会返回 `missing-binding`，需要重新配对或恢复。本页对主进程保管文件和账号 owner 的描述，均指该模块关闭时的路径。
 
 ## 创建过程的责任
 
@@ -36,7 +39,7 @@ sequenceDiagram
   UI->>UI: 校验回执、固定创世哈希、完成请求
 ```
 
-开发者选项控制新建入口，不控制已有工作区访问或未确认请求的重试。只有具备持久准备能力的宿主才提供创建。桌面主进程独立验证当前登录账号；IPC 不提供任意签名或私钥导出。Ed25519 签名私钥、X-Wing 加密私钥以及 epoch zero 留在桌面保管中，云端创建只接收公开的规范签名字节。这个预览中的工作区名称和 slug 仍属于普通云端元数据。
+开发者选项控制新建入口，不控制已有工作区访问或未确认请求的重试。只有具备持久准备能力的宿主才提供创建。桌面主进程独立验证当前登录账号；IPC 不提供任意签名或私钥导出。签名私钥（ML-DSA-65 与 P-384）、X-Wing 加密私钥、Ed25519 传输私钥以及 epoch zero 留在桌面保管中，云端创建只接收公开的规范签名字节。这个预览中的工作区名称和 slug 仍属于普通云端元数据。
 
 每个请求 ID 固定账号、名称、slug 与创世记录。云端结果未知时重试相同字节，不改变模式或替换身份。不同窗口分别保留未确认请求；完成其中一个不能删除另一个。请求按规范的账号/请求 key 逐条解析，坏 JSON 和 key 不匹配的条目原样保留供对账，不阻塞健康请求或新请求。归档已保存的请求只写入一条按请求区分的显示标记（`lody-e2ee-pending-creation-archived:<account>:<request>`）：请求记录、slug 占用证据和宿主准备的身份都不变，服务器上不取消任何东西，恢复后继续同一请求。已归档的请求不会被自动续接；正在提交的请求即使被另一窗口归档也保留到结果返回，迟到的未知结果仍留在归档中。请求完成或被移除时一并删除其标记。彻底删除已保存的请求需要先确认：先用同一请求向服务器核对，若它已创建工作区，就调用 `e2eeWorkspaces:deleteWorkspace` 删除该工作区，使其不再占用额度，然后才移除请求。能证明没有预留的拒绝（包括只在查不到已有预留后才检查的 `free_workspace_limit_reached`）直接移除请求，不会新建任何东西；结果未知或工作区删除失败时保留请求，包括其归档状态。宿主保存的密钥不删除。宿主存储负责处理中断的密钥准备；中断后缺少受保护材料时明确失败，不静默生成替代密钥。
 
@@ -54,7 +57,7 @@ sequenceDiagram
 即使尚未登记分发 slot，匹配工作区或整个账号的重置也会使本次操作凭据失效；登记时在
 账号锁内同时核对凭据和原 owner。同账号退出重登也不能复用旧 generation。凭据随调用
 结束释放，不阻断无关工作区。仅打开控制页的发送端若缺少当前密钥，会先接收再分发。
-现有主进程重试不撤销已批准结果，以 10 秒起翻倍、最高 5 分钟、最多 8 次自动重试；
+现有主进程重试不撤销已批准结果，以 0.5 秒起逐步退避、最高 5 分钟、最多 8 次自动重试；
 撤销或移除是终态。分发 slot 同样保留创建时的登录 generation，已登记的重试也不能借用同账号的新登录。
 手动重试接受原始 `personal-device-<UUID>` 请求 ID。
 
@@ -99,9 +102,11 @@ sequenceDiagram
 迟到的读取结果会丢弃。订阅失败保留已验证历史和手动刷新。有实时已验证版本时，成员管理组件
 不再轮询账本；申请和密钥发送状态的轮询继续承担各自职责。云端账本头查询需先于订阅客户端部署。
 
+邮箱邀请和链接的加入申请都须由 Owner 或 Admin 显式批准，见[加入界面 Note](../notes/implemented/feature/2026-10-28-e2ee-team-joining-ui.zh.md)。
+
 ## 账本兼容性
 
-账本 v1 在生产部署第一次开放创建时锁定其向后兼容基线，而不是在这些代码合入时；此前经所有者批准的格式修改可以重新生成样例，开放生产创建前须先对权限账本中的待定事项做格式审查。锁定基线之后，既有 v1 记录保持永久向后兼容，协议仍可向前演进：契约见[基础规范](../../specs/e2ee-foundations.zh.md#格式兼容性)，由独立 Python 编码器生成的 `packages/e2ee-core/test/ledger-v1-vector.json` 必须原样通过验证。新操作需要此前出现过由 Owner 或 Admin 个人设备签署的能力声明（标签 9）。当前客户端支持能力 1（独立移除）和 2（废弃代次与设备配额）；遇到不支持的真实声明时在该位置停止验证：控制页展示已验证的部分、停止翻页，并提示用户升级 Lody。更新的模式版本或未知的 `activation` 同样失败关闭，提示升级，而不是报告损坏。快照和其他格式仍只支持当前格式，因为它们可以从 v1 历史重建。
+账本 v1 在生产部署第一次开放创建时锁定其向后兼容基线，而不是在这些代码合入时；此前经所有者批准的格式修改可以重新生成样例，开放生产创建前须先对权限账本中的待定事项做格式审查。锁定基线之后，既有 v1 记录保持永久向后兼容，协议仍可向前演进：契约见[基础规范](../../specs/e2ee-foundations.zh.md#格式兼容性)，由独立 Python 编码器生成的 `packages/e2ee-core/test/ledger-v2-vector.json` 必须原样通过验证。新操作需要此前出现过由 Owner 或 Admin 个人设备签署的能力声明（标签 9）。当前客户端支持能力 1（独立移除）和 2（废弃代次与设备配额）；遇到不支持的真实声明时在该位置停止验证：控制页展示已验证的部分、停止翻页，并提示用户升级 Lody。更新的模式版本或未知的 `activation` 同样失败关闭，提示升级，而不是报告损坏。快照和其他格式仍只支持当前格式，因为它们可以从 v1 历史重建。
 
 ## 加密标识与本机救援
 
@@ -135,7 +140,7 @@ genesis 固定值、历史检查点和模式证据保留。不导入旧共享开
 
 ## 成员管理与本地终结清理
 
-原生成员管理通过既有 `host.manage` 和持久提交日志签署普通 SetRole 和 capability 1 的 RemoveMember。只有 `rotate` 恢复未提交的 candidate；独立命令先按原件核实结果未知的 CAS，再完整比较操作意图后报告成功。角色调整仅 Owner 可用；Owner/Admin 移除保持 epoch，复用设置里的密钥更新入口，rotationRequired 不阻塞发送。仅设备凭据确认的整成员移除触发自动清理：核对原生账号/设备/凭据，保留终结标记，停止并等待该工作区运行结束，再由账号协调器取得独占身份租约后删除原生数据。Renderer 的打开与清理共用原账号/工作区/创世/签名公钥实例定位：副本、游标和高水位另加窗口范围，待发送输入、锁与广播跨窗口按实例隔离。保留的公开定位记录供冷启动移除使用，不删除另一账号或重新加入设备的数据。CLI 正文位于 `e2ee/<account-hash>/<workspace>/content/<genesis>/<signing-key>`，共用拥有者的身份租约；close 在释放 custody 前等待身份核对和终结标记落盘，完整删除不加入父级 close 等待。CLI 先停止执行并等待结束，保留用户项目目录。租约繁忙或清理中断在下次打开相关工作区时重试；普通网络错误和单设备撤销保留数据。见[决定与限制](../notes/proposed/architecture/2026-10-28-e2ee-member-controls-and-local-removal.zh.md)。
+原生成员管理通过既有 `host.manage` 和持久提交日志签署普通 SetRole 和 capability 1 的 RemoveMember。只有 `rotate` 恢复未提交的 candidate；独立命令先按原件核实结果未知的 CAS，再完整比较操作意图后报告成功。角色调整仅 Owner 可用；Owner/Admin 移除保持 epoch，复用设置里的密钥更新入口，rotationRequired 不阻塞发送。仅设备凭据确认的整成员移除触发自动清理：核对原生账号/设备/凭据，保留终结标记，停止并等待该工作区运行结束，再由账号协调器取得独占身份租约后删除原生数据。Renderer 的打开与清理共用原账号/工作区/创世/签名公钥实例定位：副本、游标和高水位另加窗口范围，待发送输入、锁与广播跨窗口按实例隔离。保留的公开定位记录供冷启动移除使用，不删除另一账号或重新加入设备的数据。CLI 正文位于 `e2ee/<account-hash>/<workspace>/content/<genesis>/<signing-key>`，共用拥有者的身份租约；close 在释放 custody 前等待身份核对和终结标记落盘，完整删除不加入父级 close 等待。CLI 先停止执行并等待结束，保留用户项目目录。租约繁忙或清理中断在下次打开相关工作区时重试；普通网络错误和单设备撤销保留数据。见[决定与限制](../notes/implemented/architecture/2026-10-28-e2ee-member-controls-and-local-removal.zh.md)。移除与换代是两条独立的账本命令（[独立移除](../notes/implemented/architecture/2026-10-27-e2ee-independent-member-removal.zh.md)），换代只在用户要求时执行（[手动换代](../notes/implemented/architecture/2026-10-27-e2ee-mvp-manual-rotation.zh.md)）。
 
 ## 已授权设备的展示资料
 

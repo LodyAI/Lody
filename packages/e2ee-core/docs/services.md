@@ -409,7 +409,7 @@ creating/protecting it does not change the current identity. Before network or
 approval, the host retains the complete wrapped candidate bundle in the request's
 local completion receipt; a separately verified approval original supplies authority.
 `ClientIdentityOriginals.read` returns owned first identity wrappers, including
-interrupted preparation. The host requires all three and verifies real unwrap,
+interrupted preparation. The host requires all four and verifies real unwrap,
 key pairs and credential before ready, then rechecks current ledger admission.
 Acquire returned plaintext through `Effect.acquireRelease`/`acquireUseRelease`:
 native completion and wipe registration must share one cancellation boundary.

@@ -35,7 +35,7 @@ cmdk 面板的 512px 是重构后的有意设计,保持不变。
 ## 改动
 
 - `packages/ui`:`ModalContentProps` 增加 `width`;`dialog/parts.tsx` 的
-  `mergePanelWidth` 把它合进 popup 的 `style`,调用方传对象或状态回调两种
+  `mergePanelLayout` 把它合进 popup 的 `style`,调用方传对象或状态回调两种
   形式都兼容(Base UI 两种都允许)。`components/src/ui/dialog.tsx` 的产品
   adapter 原样透传;`Drawer` 保留自己的 props 类型 —— drawer 的横向尺寸是
   `drawerSize`,是另一个旋钮。`test/dialog.test.tsx` 钉住了 inline-style

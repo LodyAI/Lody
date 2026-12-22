@@ -80,7 +80,6 @@ explains why the build is not reproduced from public configuration.
 - Client release entry points run only on trusted `main` or `release`, never on PR
   events or `pull_request_target`. Every remote Action is pinned to a full commit SHA.
 - `CLIENT_RELEASES_ENABLED` must equal `true` before any release admission proceeds.
-  Keep it disabled until Track A/B integration and owner cutover are complete.
 - Cloud Nightly uses `cloud-nightly` on `main`; Next uses `cloud-staging` on `main`;
   stable uses `cloud-production` on `release`, with owner-configured required reviewers.
   Manual production recovery also dispatches from `release` and pins its full SHA.
@@ -93,7 +92,6 @@ explains why the build is not reproduced from public configuration.
 - `release-runner-retry.yml` checks out only the default branch, holds `actions: write`
   and no release secret, and reruns only runs whose failed jobs never reached a runner.
 - Private and public publishers must never write the same channel concurrently.
-  Cutover disables the private writer first; rollback disables the public writer first.
 
-The [migration guide](client-releases.md) records entry points, A/B script contracts,
-configuration and validation limits.
+The [release guide](client-releases.md) records entry points, configuration and
+validation limits.

@@ -93,7 +93,7 @@ and file responsibilities: [../README.md](../README.md).
   the durable value survives instead of becoming a stale `false`.
 - Because these flags are now the ONLY unpublished-work signal, BOTH cancellation routes must
   refresh them via `syncWorkspaceGitState`: the one in `finalizeTurn` (Stop raced finalization)
-  and `finalizeCancelledTurn` (Stop during the prompt — the common one). That helper owns
+  and `finalizeCancelledTurnEffect` (Stop during the prompt — the common one). That helper owns
   the GitHub-capability gate itself because those callers carry no `ProjectRef`; do not
   re-test it per call site. Single-project flags need a GitHub
   repository; Project groups publish the OR across members.

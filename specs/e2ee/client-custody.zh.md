@@ -1,6 +1,6 @@
 # Web 与移动端个人设备保管
 
-Status: approved · 冻结前 X-Wing 保管对齐（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订：`signature-seed` 用途、私钥运算不再有 JavaScript 回退（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
+Status: approved · 冻结前 X-Wing 保管对齐（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订：`signature-seed` 用途、私钥运算不再有 JavaScript 回退（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复) · [更早版本](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#网页自助解锁)
 
 此前批准的基线： [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#client-custody-修订批准)
@@ -11,9 +11,9 @@ Translation: current
 既有加密工作区通过现有桌面审批流程接纳浏览器 profile 或手机安装作为个人设备。
 登录不等于设备获准。每个安装持有一套独立的设备密钥：32 字节签名种子（控制密钥 ML-DSA-65 加
 ECDSA-P384，以及 ECDSA-P384 设备签名密钥，都从它派生）、X-Wing（32 字节种子）加密密钥和 Ed25519
-传输密钥；deviceId 是这四把公钥的指纹（[提案 §2–§3](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#2-设备密钥)）。
+传输密钥；deviceId 是这四把公钥的指纹（[提案 §2–§3](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#2-设备密钥)）。
 同 profile 的标签与 worker 共用一个受控安装。本 Spec 沿用 core 的账本、签名、X-Wing HPKE 和内容格式
-扩展平台边界，这些格式按该提案修订，修订尚未实现；本 Spec 也不启用产品组合。[Owner 批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#client-custody-修订批准)
+扩展平台边界，这些格式按该提案修订；本 Spec 也不启用产品组合。[Owner 批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#client-custody-修订批准)
 列明此前获批基线的确切修订及范围。恢复库另行批准，不属于本次工作。
 
 ## 信任与保护
@@ -30,7 +30,7 @@ X-Wing、ML-DSA-65、P-384 密钥派生和传输公钥派生只在 core 的 WebA
 派生每个 P-384 标量及其公钥点，并输出包含公钥的 PKCS#8；客户端把它导入为不可导出的 WebCrypto 签名
 密钥，然后清零临时缓冲区。这让私钥标量运算不进入 JavaScript，但不能对同源代码隐藏已解包的种子。没有
 WebAssembly 的客户端（例如处于锁定模式的 iOS 设备）直接拒绝并给出指引，不打开加密工作区；同时覆盖
-X-Wing 和签名模块的 iOS 原生模块是计划中的后续项（[提案 §13](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#13-运行时)）。
+X-Wing 和签名模块的 iOS 原生模块是计划中的后续项（[提案 §13](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#13-运行时)）。
 只用公开数据的验签，在没有 WebAssembly 的地方可以使用成熟的 JavaScript 库。仍支持 iOS/iPadOS 16.4；
 WebCrypto P-384 签名及导入这类 PKCS#8 密钥在该版本上仍需真机确认。禁止全局替换 WebCrypto 或注入
 可改变信任的验签器。数学验签不授予当前设备权限或执行权；host 仍以真正验证的账本、

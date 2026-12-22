@@ -85,8 +85,9 @@ Workflows are **finite** and **scoped**:
   a provided object later cannot swap a capability under in-flight work.
 - Native calls are uninterruptible. Interrupting a caller waits until the call
   settles and its plaintext is wiped.
-- The library never calls `Effect.run*`. Applications run programs at their
-  entry points.
+- Workflows never call `Effect.run*`; applications run programs at their entry
+  points. Two Promise-shaped owners, the node custody adapter and recovery
+  identity, run the device-key signer's Effect themselves.
 
 ## Trust and durability
 
@@ -142,17 +143,14 @@ Earlier protocol and durability decisions:
 
 ## Browser curves and ownership
 
-The opt-in browser adapter supplies independent Ed25519 signing and X-Wing (`0x647A`)
-encryption capabilities matching ledger v1 and the fixed epoch HPKE suite/domain/AAD.
-Ed25519 uses the pinned noble backend; epoch HPKE uses the Rust→WASM X-Wing module
-(`wasm/xwing-hpke`, `hpke 0.15` + `XWingRejectNonContrib`) exclusively, with no
+The opt-in browser adapter imports the Ed25519 transport seed and the X-Wing (`0x647A`)
+seed. It supplies the transport public key, a purpose-limited seed handoff to the native
+transport, and an encryption capability matching the fixed epoch HPKE suite/domain/AAD;
+it does not sign or verify. The transport public key comes from the `wasm/pq-signature`
+module; epoch HPKE uses the Rust→WASM X-Wing module
+(`wasm/xwing-hpke`, `hpke 0.15` + `XWingRejectNonContrib`) exclusively. Neither has a
 pure-JS fallback (clients without WebAssembly, such as iOS Lockdown Mode, fail
 closed with guidance; `isWebAssemblyCryptoAvailable()` reports availability).
-Without WASM, only explicit native Ed25519 non-support (or absent
-SubtleCrypto) selects the fixed strict JS verifier for public-data signature
-verification; a false signature or other backend failure never selects another
-acceptance rule. The WASM verifier and its differential evidence are recorded in the
-[WASM Ed25519 decision](../../../.agents/notes/implemented/architecture/2026-10-20-e2ee-wasm-ed25519.md).
 
 Raw private key material must not escape behind the `CryptoKeyPair` type.
 Core keeps each X-Wing seed in a private WeakMap and exposes frozen metadata handles.
@@ -168,7 +166,7 @@ missing browser WebCrypto fails instead of importing Node.
 `test:browser-crypto` builds for Safari 16.4 with no external imports and executes
 in Chromium/WebKit both with native curves disabled (WASM enabled, verifying
 end-to-end X-Wing HPKE) and with WebAssembly disabled (verifying fail-closed
-rejection while public-data Ed25519 verification still succeeds). Its separate CI job
+rejection while public-key parsing still works). Its separate CI job
 installs both engines; normal unit tests need no browser. This is desktop engine
 compatibility evidence, not minimum-OS real-device or custody acceptance.
 

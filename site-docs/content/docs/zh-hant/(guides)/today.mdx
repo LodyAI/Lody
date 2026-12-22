@@ -92,7 +92,7 @@ Agent 與本機腳本可以透過相同的 `lody://today/...` 或網頁連結讀
 ```bash
 lody today                          # 讀取今天的筆記大綱
 lody today add "排查重試冪等邏輯"    # 追加一條節點（加 --outline 支援縮排 Markdown）
-lody today todo <ref> done          # 切換或設定 open | done | clear
+lody today todo <ref> --done        # 切換或設定 open | done | clear
 lody today search "webhook"         # 跨日期搜尋（可結合 --todo 篩選）
 lody today export today             # 匯出完整樹為 Markdown 或 JSON
 lody today image upload <ref> ./ui.png

@@ -132,21 +132,11 @@ tracks the owned close and bridge adoption together.
 
 ## Approval, replacement and failures
 
-Snapshot approval uses the independently transferred endorser and the fixed core
-verifier. Full history replays every signature from the independently pinned
+Checkpoint approval joins from the pinned anchor
+([Spec](../../specs/e2ee/snapshot-join.md)). Full history replays every signature from the independently pinned
 genesis. Both must admit the exact personal signing/encryption keys and member.
 The protected credential packet also authenticates immutable offer pins. Raw
 approval pages and their checksums remain evidence to replay, never authority.
-
-Compositions that supply `PersonalHostRemote.history` qualify a snapshot's earlier
-prefix from complete signed originals before claim reports success. The host retains
-those public pages in the existing identity/session-bound approval-evidence store;
-it replays signatures and checks the original snapshot's head, count and state on
-every reopen. Approval originals, snapshot bytes/offset, feed and rollback pins stay
-unchanged. An older snapshot installation needs one online qualification when this
-capability is first added; subsequent reopens use the saved proof offline. A failed
-proof is never saved or treated as permission to reset. Hosts without this optional
-capability retain their existing snapshot-only contract.
 
 Control-page continuity checks use the genuine ledger view, including its verified
 prefix hashes. Runtime exports merge retained approval originals with the local suffix;
@@ -171,9 +161,7 @@ Explicit `prepare(offer, true)` prepares a wrapped replacement candidate while t
 old pointer remains current. A second unresolved candidate is refused. Replacement
 opening requires new full-history desktop approval and successful pin/origin
 qualification, then actual `drainOld` and the approved atomic retired archive/current
-switch. The host retains the first snapshot origin in the new approval original.
-On cold reopen its historical manager/signature/state are requalified from the
-new signed full history; a cached old label or lost KEK cannot confer trust.
+switch. A cached old label or lost KEK cannot confer trust.
 Missing or indeterminate originals require fresh approval, never KEK recreation.
 
 Key acquisition is lazy and independent of ledger ownership. Temporary key/repair
@@ -211,9 +199,8 @@ identity unwraps the seed into a scoped `ledgerSigner` (`openLedgerSigner`) that
 ledger records and possession evidence; it is wiped when the session Scope closes.
 
 Ledger records name devices by deviceId. Credential bindings are v2 (formats-v1 §15): the
-device signs them with its P-384 device key and they name its deviceId. Until phase 4,
-content, envelopes, installation reports and machine sharing still name the transport key, so hosts
-map between the two only through the verified view (`deviceTransportKey`, or a current
+device signs them with its P-384 device key and they name its deviceId. Hosts
+map between transport keys and deviceIds only through the verified view (`deviceTransportKey`, or a current
 device entry's `deviceId`).
 
 Member invitations are already `version: 2` (formats-v1 §18.1): `endorser` is the inviting
@@ -250,8 +237,7 @@ of an inline proof:
 - A member key package is `version: 2`, one JSON object without an outer hex layer,
   carrying `join-evidence/v1` evidence (formats-v1 §18.1).
 
-The admission append receives the row's exact evidence. No submission port carries it
-to the service yet; that contract lands with the ledger v2 submission change.
+The admission append receives the row's exact evidence.
 
 ## Account-wide pairing workflow
 
@@ -279,8 +265,8 @@ terminal states. Hosts supply four things:
 - the per-workspace ports;
 - optional `diagnostics`.
 
-The pairing secret stays in memory. The desktop uses a SQLite store; a browser store is
-separate work. Identity protection is a per-workspace port decision, never this
+The pairing secret stays in memory. The desktop uses a SQLite store; the browser store
+is below. Identity protection is a per-workspace port decision, never this
 workflow's.
 
 `@lody/e2ee-client/account-pairing/browser` adds the browser pieces:
@@ -296,9 +282,9 @@ workflow's.
 
 - **`AccountPairingIdentityHost`** is the per-workspace host port. It prepares or reuses
   this workspace's identity for a verified genesis record and membership, reports an
-  unfinished per-workspace join, installs a snapshot invitation for a given endorser,
-  optionally installs from verified full history (`acceptAccountHistory`, for rows a
-  Member approved without an invitation), and can optionally activate the workspace.
+  unfinished per-workspace join, installs from verified full history
+  (`acceptAccountHistory`) or optionally from a checkpoint join
+  (`acceptAccountCheckpoint`), and can optionally activate the workspace.
 - **`makePortableAccountPairingRequester`** turns such hosts into the shared workflow's
   requester ports:
   - It verifies the full history and finds this account's single membership.
@@ -312,11 +298,9 @@ workflow's.
   - it appends the journaled original with the new device's credential hash through
     the injected account-authenticated `appendRecord`, then settles the outcome from
     the verified ledger (committed, lost, or not yet decided);
-  - it delivers a signed snapshot invitation as Owner or Admin. A Member gets `null`,
-    so its row carries no invitation and the new device verifies the full history;
   - after the admission commits, it starts the session's existing key round in the
-    background (`deliverKeys`) so the new device receives the current epoch key, which
-    the invitation does not carry. Approval does not wait for it. Each attempt ends
+    background (`deliverKeys`) so the new device receives the current epoch key.
+    Approval does not wait for it. Each attempt ends
     with mailbox evidence (`keyDeliveryEvidence`); anything short of `delivered` is
     retried on a bounded backoff, and a retry first refreshes the ledger, for at most
     30 seconds, because the mailbox refuses a sender behind it. Each attempt acquires the session, releases it when
@@ -387,15 +371,14 @@ never calls unscoped cancellation. Retired advisory discovery rows expire natura
 the server's indexed cleanup owns erasure, so an unavailable cleanup write cannot
 undo native cancellation or prevent a fresh safe request.
 
-See the [code-only pairing decision](../../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#code-only-approval-2026-12-04).
+See the [code-only pairing decision](../../.agents/notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#code-only-approval-2026-12-04).
 
 ## Restore from a vault
 
 `prepareVaultRestore` builds a restore plan from an unlocked vault on a device that knows
 nothing about the workspace. The genesis comes only from the authenticated package, and
 the platform's ports open after that. Core then verifies the ledger, the package checkpoint
-and a committed epoch commitment before R admits the new device. No product flow calls it
-yet. [Spec](../../specs/e2ee/recovery-vault.md).
+and a committed epoch commitment before R admits the new device. [Spec](../../specs/e2ee/recovery-vault.md).
 
 ## Replace a whole vault
 

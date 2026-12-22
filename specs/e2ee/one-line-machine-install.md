@@ -7,7 +7,7 @@ Translation: current
 
 ## Scenario
 
-A member adds a server to an encrypted workspace. Today this takes three separate
+A member adds a server to an encrypted workspace. Without this flow it takes three separate
 steps:
 
 1. Install Lody.
@@ -35,7 +35,7 @@ signature, the out-of-band `claimSecret` and claim MAC v1, the tag 4 admission o
 right after approval. The protocol diagram below therefore matches today's; what
 changes is how the server is installed and run, and what people see.
 
-| #   | Today                                                                                                             | With this Spec                                                                                           |
+| #   | Before                                                                                                            | With this Spec                                                                                           |
 | --- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | 1   | Two commands: install Lody, then `lody machine pair --offer …`                                                    | One installer command with `--e2ee-offer`                                                                |
 | 2   | After pairing, the CLI runs `lody start --paired-workspace` in the foreground of the same terminal                | Managed background service with login/boot autostart ([#4191](https://github.com/LodyAI/Lody/pull/4191)) |
@@ -115,7 +115,7 @@ never leave its custody.
 - It reuses the existing installer contract: verified capsule, fixed entry, an
   occupied Host stopped only with consent or `--replace`, and command shim.
   Account sign-in is skipped because encrypted pairing uses its own device-scoped
-  credential (see the [remote pairing note](../../.agents/notes/proposed/feature/2026-10-27-e2ee-remote-machine-pairing.md#service-access-and-running)).
+  credential (see the [remote pairing note](../../.agents/notes/implemented/feature/2026-10-27-e2ee-remote-machine-pairing.md#service-access-and-running)).
 - Terminal output keeps today's pairing steps (summary, approximate location, waiting
   states). It ends with "running in the background, waiting for the key",
   "running in the background", or the exact retry command with no service started.
@@ -173,7 +173,7 @@ country) and forwards those fields, signed, to the pairing backend. No third-par
 lookup service is used. The raw IP is never stored, written to pairing records,
 returned to clients or shown. Only the coarse fields are retained, on the pairing
 session, and completion, cancellation, conflict or expiry clears them, as the
-[remote pairing note](../../.agents/notes/proposed/feature/2026-10-27-e2ee-remote-machine-pairing.md#location)
+[remote pairing note](../../.agents/notes/implemented/feature/2026-10-27-e2ee-remote-machine-pairing.md#location)
 already requires. Today's fields are city and country; region is new. The location is
 labelled approximate, and any field may be unknown. It describes the network the
 claim came from. A VPN, proxy, Tor, corporate egress or carrier-grade NAT can place it
@@ -242,7 +242,7 @@ credential and activation marker, so the crypto side is per workspace.
 | Leaked command (shell history, screenshot, CI log)                                                                 | Single use, a signed 30-minute lifetime, explicit approval, and location, hostname and OS display. If the attacker claims first, the real server fails visibly with "claimed by another machine". | A person who approves a machine without looking admits it. The MAC cannot help here, because a leak gives the attacker the secret too. The longer lifetime widens this window. |
 | Same-host users reading process arguments during installation                                                      | Installation is short-lived and the payload is single use.                                                                                                                                        | `sh -s -- --e2ee-offer` arguments are visible in the process list while it runs. This is the same exposure `--auth` has today.                                                 |
 | Phishing toward the approver ("send me the command and I'll set the server up")                                    | Approval needs the generating session and a click; the warning text; location, hostname and OS display.                                                                                           | Social engineering of a willing approver. Spoofed hostnames are possible, which is why they are labelled unverified.                                                           |
-| Phishing toward the server owner (an attacker's one-liner pairs the victim's server into the attacker's workspace) | Required: before claiming, the terminal names the account and workspace the server will join. Today it prints only the workspace ID. The service runs as the invoking OS user.                    | Running a stranger's `curl \| sh` already grants code execution. Pairing adds persistent agent execution for the attacker, so the terminal output must be unambiguous.         |
+| Phishing toward the server owner (an attacker's one-liner pairs the victim's server into the attacker's workspace) | Required: before claiming, the terminal names the account and workspace the server will join. The service runs as the invoking OS user.                                                           | Running a stranger's `curl \| sh` already grants code execution. Pairing adds persistent agent execution for the attacker, so the terminal output must be unambiguous.         |
 | Malicious or compromised service substituting a machine                                                            | The offer is device-signed, the claim is MAC-verified with a secret the service never sees, both sides compute the summary independently, and admission is a signed ledger record.                | Availability, and the unverified display fields: the service can refuse, delay, or alter the hostname, OS or location.                                                         |
 | Replay of an old command or claim                                                                                  | `pairingSessionId` is reserved once, `expiresAt` is signed and enforced, terminal receipts retire sessions, admission is idempotent, and reused keys are rejected (formats-v1 §3.3).              | None known beyond the leak window.                                                                                                                                             |
 | Cloned VM images                                                                                                   | A command baked into an image or cloud-init pairs at most one instance; the others fail visibly.                                                                                                  | Cloning an already paired disk duplicates its identity and credential. Detecting that is a non-goal; re-pair each clone and revoke the shared identity.                        |
@@ -335,8 +335,7 @@ Non-normative order:
 1. The managed service and the list-shaped mode record (#4191).
 2. The installer flag and the 30-minute lifetime.
 3. Starting the service at admission, with the daemon finishing activation in the
-   background. Today the machine writes its bootstrap record only after the key is
-   installed, and only the pairing command finishes activation.
+   background.
 4. Hostname, OS and region in the claim and approval UI.
 5. Several paired workspaces per daemon.
 
@@ -344,16 +343,15 @@ Non-normative order:
 
 - **Intended behaviour.** This draft.
 - **Inspected implementation:**
-  - offer signing, in-memory `claimSecret`, the current 10-minute `expiresAt` and MAC
+  - offer signing, in-memory `claimSecret`, the 30-minute `expiresAt` and MAC
     gating, and the approving device's own key round right after admission:
     `packages/e2ee-client/src/remote-machine.ts`;
   - payload and claim MAC v1 (`lody-e2ee/remote-machine-claim-mac/v1\0`):
     `packages/shared/src/e2ee-remote-pairing.ts`, introduced in #3986, including the
     status `location` fields (country and city);
-  - CLI claim, the 10-minute key wait (`KEY_WAIT_MS`) and bootstrap retention after
-    activation: `apps/cli/src/lib/e2ee/remote-pairing.ts`; the workspace-ID-only
-    output before claiming and, on `main`, the foreground `lody start --paired-workspace`
-    after pairing: `apps/cli/src/commands/machine-pair.ts`;
+  - CLI claim, the 30-second foreground key wait (`FOREGROUND_KEY_WAIT_MS`) and the
+    account and workspace shown before claiming: `apps/cli/src/lib/e2ee/remote-pairing.ts`;
+    the managed service start after pairing: `apps/cli/src/commands/machine-pair.ts`;
   - single-workspace machine port and Fleet scope: `createCloudE2eeMachinePort` in
     `apps/cli/src/lib/cloud-cli-port.ts`, `e2eeMachineScope` in
     `apps/cli/src/lib/lody-fleet.ts` and `apps/cli/src/lib/remote-bridge.ts`;

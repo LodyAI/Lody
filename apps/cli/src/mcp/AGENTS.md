@@ -121,8 +121,8 @@ Parent instructions apply. Background: [README.md](README.md).
   Machine RPC snapshot. Other Machines' Sessions use [transient reads](../lib/loro/AGENTS.md#opening-a-doc-pulls-its-stream);
   an unreadable Session degrades only its own item.
   Operation rules: [orchestration/AGENTS.md](../orchestration/AGENTS.md).
-- `session_history` pages through `SessionData.history.readVisiblePage`, never `getHistory()`:
-  `limit` counts displayable turns, the cursor is the raw position from the previous page, and
+- `session_history` pages through `pageVisibleTranscript`, never `getHistory()`:
+  `limit` counts displayable turns, the cursor is the raw position or opaque directory cursor from the previous page, and
   hidden/empty rows never shift it. A page reports `hasMore` from the underlying raw rows, so a
   scan budget never claims the history ended. Session mentions expand to
   `[@Title](lody://session/<id>?workspace=<id>)`; accept bare ids and legacy

@@ -1,6 +1,6 @@
 # Web and mobile personal-device custody
 
-Status: approved · pre-freeze X-Wing custody alignment ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) and whitepaper 0.21 post-quantum signature revision: `signature-seed` purpose, no JavaScript fallback for private-key operations ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Status: approved · pre-freeze X-Wing custody alignment ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) and whitepaper 0.21 post-quantum signature revision: `signature-seed` purpose, no JavaScript fallback for private-key operations ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery) · [earlier](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#browser-self-unlock)
 
 Previously approved baseline: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
@@ -14,10 +14,10 @@ not admit it. Each installation owns an independent device key set: a 32-byte
 signature seed, from which its control key (ML-DSA-65 plus ECDSA-P384) and its
 ECDSA-P384 device signing key are derived, an X-Wing (32-byte seed) encryption key
 and an Ed25519 transport key; its deviceId fingerprints the four public keys
-([proposal §2–§3](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)).
+([proposal §2–§3](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)).
 Tabs and workers in one profile share one controlled installation. This Spec extends
 the platform boundary using core's ledger, signature, X-Wing HPKE and content formats
-as that proposal revises them; the revision is not implemented yet. It does not
+as that proposal revises them. It does not
 enable a product composition. The [owner approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
 identifies the earlier approved baseline and its scope. The recovery vault has
 its own approval and is outside this work.
@@ -43,7 +43,7 @@ temporary buffers. This keeps arithmetic on secret scalars out of JavaScript; it
 not hide unwrapped seeds from same-origin code. A client without WebAssembly, such as
 an iOS device in Lockdown Mode, fails closed with guidance and opens no encrypted
 workspace; a native iOS module covering X-Wing and the signature module is a planned
-follow-up ([proposal §13](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#13-runtime)).
+follow-up ([proposal §13](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#13-runtime)).
 Verification with public data alone may use an established JavaScript library where
 WebAssembly is unavailable. iOS/iPadOS 16.4 remains supported; WebCrypto P-384 signing
 and import of these PKCS#8 keys there still need on-device confirmation. No global WebCrypto replacement or injectable

@@ -1,6 +1,6 @@
 # 恢复 vault
 
-Status: approved · 冻结前 X-Wing 与 credentialSecret 修订（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订、恢复包格式版本 2（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
+Status: approved · 冻结前 X-Wing 与 credentialSecret 修订（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订、恢复包格式版本 2（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#恢复文件服务定位符) · [更早版本](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复)
 Translation: current
 
@@ -8,7 +8,7 @@ Translation: current
 
 ## 已批准的格式边界
 
-2026-10-28，owner Zixuan Chen（zxch3n）仅批准以下边界，见[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md)（[批准记录更新 #2032](https://github.com/LodyAI/Lody/pull/2032)）：恢复设备登记使用现有账本 tag 4，本身不需要改动 genesis。加密恢复包保存恢复 generation 和可信账本材料；可信锚来自通过认证的恢复包，见[下文提议](#可信锚)。来源定位符或服务端响应本身都不能确立可信锚，任何恢复包也不能证明账本已是最新 head。该批准保留了 `lody-e2ee/possess/v2\0` 字节和 `formatVersion: 1`；拟议的[后量子签名修订](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#7-持有证据移出账本)把两者都替换掉。和所有准入记录一样，R 的 tag 4 准入记录携带 R 的密钥组和 R 持有证据的摘要；证据以 `lody-e2ee/possess/v3\0` 签名，原始字节随追加请求一起提交，但不进入账本。恢复包升级为 `formatVersion: 2`。
+2026-10-28，owner Zixuan Chen（zxch3n）仅批准以下边界，见[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md)（[批准记录更新 #2032](https://github.com/LodyAI/Lody/pull/2032)）：恢复设备登记使用现有账本 tag 4，本身不需要改动 genesis。加密恢复包保存恢复 generation 和可信账本材料；可信锚来自通过认证的恢复包，见[下文提议](#可信锚)。来源定位符或服务端响应本身都不能确立可信锚，任何恢复包也不能证明账本已是最新 head。该批准保留了 `lody-e2ee/possess/v2\0` 字节和 `formatVersion: 1`；拟议的[后量子签名修订](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#7-持有证据移出账本)把两者都替换掉。和所有准入记录一样，R 的 tag 4 准入记录携带 R 的密钥组和 R 持有证据的摘要；证据以 `lody-e2ee/possess/v3\0` 签名，原始字节随追加请求一起提交，但不进入账本。恢复包升级为 `formatVersion: 2`。
 
 恢复验收前须导入 R 的密钥、从恢复包的 genesis 重放账本并核对账本链在包内固定的长度处命中包内固定的链头、实际解密发给 R 的当前代信封，并根据账本承诺核对恢复出的代钥。R 也可以凭能打开的最新已提交代次的钥匙接纳新设备：信封缺失、无效或仍在投递时，退到更早的代次；此时客户端报告部分恢复（见[新设备恢复与保留](#新设备恢复与保留)）。R 的持有证据绑定其加密公钥，但只证明持有它的两把签名密钥；只有实际解开信封才证明 R 持有加密私钥。包格式版本 1 和上述边界于 2026-10-28 获批；2026-10-31 owner 批准了本 Spec 整体（[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#恢复保险库桌面接入)）。恢复保险库仍不在 MVP 内。按本次修订，恢复包改为 `formatVersion: 2`，core 只接受这一版本；版本 1 的恢复包不做迁移，因为还没有生产 E2EE 工作区。当前代码仍读写版本 1。版本 2 新增 R 的 32 字节签名种子；版本 1 作为签名私钥保存的 48 字节 RFC 8410 PKCS#8 Ed25519 密钥继续保留，改作 R 的传输密钥。其余密钥材料见[恢复包私钥](#桌面产品接入)。批准不代表已部署或真机行为已通过验收。
 
@@ -107,8 +107,8 @@ R 不可导出的 P-384 密钥），也不得把 R 导出到持久的普通设�
 ## 桌面产品接入
 
 2026-10-31，owner 经 E2EE 总调度对六个接入问题作出决定，并随本 Spec 其余部分一并批准本节。调研、被否决选项与依据见
-[桌面接入 note](../../.agents/notes/proposed/feature/2026-10-30-e2ee-recovery-vault-desktop.zh.md)。
-本节不改变 MVP 行为：所有能力都在默认关闭的开关之后，现有加密工作区、配对和账本行为不变。
+[桌面接入 note](../../.agents/notes/implemented/feature/2026-10-30-e2ee-recovery-vault-desktop.zh.md)。
+保险库默认开启。设置 `LODY_E2EE_RECOVERY_VAULT=off` 可分别在桌面主进程和服务端关闭。现有加密工作区、配对和账本行为不变。
 
 **场景。** 用户丢失全部已配对设备后，在新桌面登录，用离线恢复文件找回加密工作区。
 与幸存设备配对仍是首选路径；保险库只覆盖没有设备幸存的情况。既无保险库也无幸存设备时，内容丢失。
@@ -122,7 +122,7 @@ R 不可导出的 P-384 密钥），也不得把 R 导出到持久的普通设�
 OS 密钥之下：macOS 用带用户在场访问控制的钥匙串项（Touch ID 或账户密码），Windows 用
 Windows Hello 或凭据提示。这是对"个人设备密钥无需每次批准"规则的有意例外，仅适用于 V。
 平台无法强制用户在场时不保存 V，需要 V 时由用户选择恢复文件。不允许无感保存 V。保存 V
-后，新工作区的设置和每代测试无需再提供文件。
+后，新工作区的设置和每代测试无需再提供文件。桌面客户端目前不保存 V，每次使用都要提供恢复文件、passkey 或恢复密码。
 
 **恢复设备认证。** R 的服务访问凭据用 HKDF-SHA256 从加密恢复包中独立随机的 32 字节 `credentialSecret` 派生，
 salt 为 genesis 哈希，info 为 `lody-e2ee/recovery-credential/v2\0` 后接 `membershipId`（与 R 的签名种子和签名密钥无关）。
@@ -140,18 +140,16 @@ salt 为 genesis 哈希，info 为 `lody-e2ee/recovery-credential/v2\0` 后接 `
 [passkey 解锁](#passkey-解锁)的一部分。Windows 和 Linux 桌面使用恢复文件或恢复密码。
 
 **恢复包私钥。** 格式版本 2 新增 R 的 32 字节签名种子；和所有设备一样，R 的控制密钥
-（ML-DSA-65 加 ECDSA-P384）和 ECDSA-P384 设备签名密钥都从它派生（[提案 §2](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#2-设备密钥)）。
+（ML-DSA-65 加 ECDSA-P384）和 ECDSA-P384 设备签名密钥都从它派生（[提案 §2](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#2-设备密钥)）。
 版本 1 的 `signingPrivate` 保存的 48 字节 RFC 8410 PKCS#8 Ed25519 精确编码密钥继续保留，改作 R 的传输密钥，R 的角色用不到它。
 `encryptionPublic` 为 1,216 字节 X-Wing 公钥，`encryptionPrivate` 为 32 字节 X-Wing 种子，
 `credentialSecret` 为独立随机的 32 字节秘密（冻结前 X-Wing 修订，取代 [#2124](https://github.com/LodyAI/Lody/pull/2124) 中的 48 字节 X25519 PKCS#8）。
-版本 2 的精确布局在[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)第 1 阶段随独立测试向量确定，第 2 阶段实现；
-当前代码仍使用版本 1。
+版本 2 的精确布局由独立测试向量固定，已实现。
 
 **服务端与当前缺口。** 服务端只保存 `packages/cloud-api` 已声明的不透明不可变条目与索引 CAS，
-按账号隔离；CAS 在同一事务内检查所有被引用条目都存在。按 2026-11-05 的核查，私有后端已在
-默认关闭的开关后实现这套存储、以 R 身份认证的邮箱读取和 R 的接纳追加；还没有 R 读取已提交暂存
-信封的能力，也没有恢复通知。没有已发布的客户端调用这套存储，本仓库也无法确认实际部署情况。
-这些缺口补齐前，闭环无法对接真实服务端。
+按账号隔离；CAS 在同一事务内检查所有被引用条目都存在。私有后端已实现这套存储、
+以 R 身份认证的邮箱和已提交暂存信封读取、R 的接纳追加以及恢复通知，均默认开启。桌面客户端会
+调用这套存储。本仓库无法确认实际部署情况。
 
 **威胁模型。** 账号访问控制读取，文件控制解密。同时持有两者的人可读取所有已恢复工作区，并在 R
 被撤销前接纳设备；服务运营者加文件等同于此。单独的文件在没有账号密文时不授予任何能力。丢失文件
@@ -167,7 +165,7 @@ Passkey 解锁新增的风险见[下文](#passkey-解锁)。
 但它不能代替账本检查。范围是通过额外账号设备 R 做备份和恢复，保险库不增加别的能力。
 
 **依赖顺序。** passkey 只包装 V，所以平台跑通基于文件的恢复之前，它没有东西可解锁。passkey 不能在
-该平台的恢复跑通之前上线；两者并行开发，都放在默认关闭的开关之后。每个保险库仍然都会创建恢复文件。passkey
+该平台的恢复跑通之前上线；两者都默认开启。每个保险库仍然都会创建恢复文件。passkey
 丢失、iCloud 账号丢失或平台没有 PRF 时，文件仍是退路。
 
 **一个 RP，直接在网页客户端里——2026-11-10 已批准修订。** 获批的 RP ID 为
@@ -190,7 +188,7 @@ Mac/iOS 恢复关联仅依赖 `webcredentials:lody.ai`；官网关联文件中�
 
 按 owner 提供的上线前状态，E2EE 尚未上生产且没有已登记的恢复 passkey。只认最新
 RP/格式，不做迁移、旧 RP 重试或兼容包装；若已有凭据，换 RP 会使它们失效，这不是
-生产数据审计结论。功能保持默认关闭，上线与实测另行批准。恢复设置失败不阻塞
+生产数据审计结论。上线与实测另行批准。恢复设置失败不阻塞
 已获准内容；第一台设备就是浏览器的工作区创建仍不支持。
 
 **Ceremony 约定。** 以下规则在所有平台上相同：
@@ -241,12 +239,12 @@ macOS 和 iPhone 上的 iCloud 钥匙串。其他密码管理器和硬件密钥�
 提供方账号进入了信任基础，它被接管后再加上 Lody 账号访问，就能打开 V。
 
 **不变的部分。** passkey 既不改变账本记录，也不改变恢复包格式。passkey 只授予 R 已有的权限，不多给。恢复通知照常适用，
-不强制更换、不审批、无冷却期，并写明走的是 passkey 路径。恢复和 passkey 与 MVP 并行开发，但不属于 MVP 验收，都放在默认关闭的开关之后，不改变创建、加入、配对和换钥。
+不强制更换、不审批、无冷却期，并写明走的是 passkey 路径。恢复和 passkey 与 MVP 并行开发，但不属于 MVP 验收，不改变创建、加入、配对和换钥。
 
 ### Owner 决定
 
 2026-11-06 的专用 RP 主机和隔离 Web 方向由上文 **2026-11-10 已批准修订**取代，
-依据为 owner 的新方向及上述明确批准记录。这不据此授权上线。iOS 18.4 的 passkey 能力要求、恢复与 passkey 默认关闭并行推进等决定不变。
+依据为 owner 的新方向及上述明确批准记录。这不据此授权上线。iOS 18.4 的 passkey 能力要求、恢复与 passkey 并行推进等决定不变。
 
 同日 owner 又决定了两项。认证器使用标准 WebAuthn 加 PRF，不设白名单，见[上文](#passkey-解锁)。
 可信锚是通过认证的恢复包里的 genesis，见[下文](#可信锚)。
@@ -259,7 +257,7 @@ macOS 和 iPhone 上的 iCloud 钥匙串。其他密码管理器和硬件密钥�
 **恢复流程。** 客户端认证保险库，从恢复包取出 genesis，校验账本，再由 R 接纳新设备。校验账本时从这个
 genesis 重放完整的签名历史，途中重算每个检查点的状态摘要。恢复不像新设备加入那样从检查点开始：恢复包只存了
 genesis 和固定的链头与长度，没有那个位置的授权状态。重放按位置读取归档记录和热段记录，分页、可续跑、不设
-总量上限，也不需要管理员在线（[提案 §8](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)）。
+总量上限，也不需要管理员在线（[提案 §8](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)）。
 历史必须在包内固定的 `length` 处命中包内固定的 `head`，并显示 R 仍然有效；更短或分叉的历史一律停止。
 报告当前内容可用之前，客户端还必须解密 R 的当前代信封，并根据账本承诺核对恢复出的代钥；在此之前只报告部分恢复。从其他设备导出的 retained 状态仍然不能
 当作信任来源。
@@ -297,7 +295,7 @@ genesis 和固定的链头与长度，没有那个位置的授权状态。重放
 5. 请服务端退役旧保险库，并把新保险库设为当前。
 
 新保险库不需要旧保险库的 V。设备从已验证的账本里找旧 R：这个成员资格下有效、且不是新恢复包里 R 的恢复设备。
-接纳和撤销都用现有账本记录，所以整库换新既不改变账本格式，也不改变恢复包格式。流程默认关闭，用同样的开关。
+接纳和撤销都用现有账本记录，所以整库换新既不改变账本格式，也不改变恢复包格式。流程沿用同样的开关。
 
 **失败。** 第 4 步开始之前，旧保险库和旧文件完全照常可用，失败时未完成的保险库停在 `replacing` 状态。各步按持久
 的本地意图执行，不重新签名，继续时需要新文件。从第 4 步起，每个工作区都已有通过测试的新 R，第 5 步之前崩溃，
@@ -371,9 +369,8 @@ Lab 合成保护不代表生产钥匙串。登录控制读取，恢复文件控�
   注册看 `enabled`（`verifiedPasskeyRegistration`），解锁看 `results.first`（`verifiedPasskeyPrf`），见 [`crypto.ts`](../../packages/e2ee-core/src/internal/recovery/crypto.ts)。
 - [`vault.ts`](../../packages/e2ee-core/src/internal/recovery/vault.ts) 已经为每个凭据建一个 `prf-wrap` 条目，
   但 vaultId 和定位符要由调用方提供，这些条目也不在索引引用之内。
-- core 和 Lab 之外没有包使用保险库。[#2125](https://github.com/LodyAI/Lody/pull/2125) 是未合入的 draft PR，且有冲突。
 
-已运行：[`recovery-vault-vector.json`](../../packages/e2ee-core/test/recovery-vault-vector.json) 由独立生成器写出，固定恢复文件，file-wrap、prf-wrap、workspace-entry 和索引密文，`formatVersion: 1` 私钥包和 passkey 索引，并包含必须拒绝的输入。`recovery-package.test.ts` 分别用恢复文件和 passkey PRF 打开它。向量里的 nonce 固定只是为了可复现。这些代码和向量早于后量子签名修订：它们固定的是带 Ed25519 签名私钥的 `formatVersion: 1`，版本 2、持有证据和 R 追加检查点都还没有实现。版本 2 的测试向量由提案[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)中的独立生成器产生。
+已运行：[`recovery-vault-vector.json`](../../packages/e2ee-core/test/recovery-vault-vector.json) 由独立生成器写出，固定恢复文件，file-wrap、prf-wrap、workspace-entry 和索引密文，`formatVersion: 2` 私钥包和 passkey 索引，并包含必须拒绝的输入。`recovery-package.test.ts` 分别用恢复文件和 passkey PRF 打开它。向量里的 nonce 固定只是为了可复现。
 
 2026-11-23 仅针对合成服务核查并运行：`openRecoveryVault` 接收调用方的定位符，文件定位符不同时在
 读取任何存储之前以 `locator-mismatch` 拒绝（`recovery-package.test.ts`）。各宿主用
