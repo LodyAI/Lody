@@ -33,7 +33,11 @@ import {
   encodeWireText,
   splitIntoWireChunks
 } from '../shared/app-server-wire.ts'
-import { PortBackpressureController, startAppServerBridgeRuntime } from './app-server-bridge.ts'
+import {
+  PortBackpressureController,
+  authorizeUiClientRpc,
+  startAppServerBridgeRuntime
+} from './app-server-bridge.ts'
 import { AppServerHostControl } from './services/app-server-host-control.ts'
 import { acquireBridgePortWithIpc } from '../preload/app-server-bridge.ts'
 import {
@@ -343,6 +347,21 @@ function makeFakeUdsServer(options = {}) {
     },
     deferAllMatching(predicate) {
       deferResponseIds = predicate
+    },
+    broadcastBinary(kind, payload, header, streamId = 0) {
+      const frames = splitIntoWireChunks({
+        kind,
+        streamId: payload.byteLength > 64 * 1024 ? streamId || 1 : streamId,
+        ackId: 0,
+        header,
+        payload,
+        nextSeq: () => nextServerSeq++
+      })
+      for (const s of connections) {
+        for (const frame of frames) {
+          s.write(encodeWireFrame(frame))
+        }
+      }
     },
     start: () =>
       new Promise((resolve) => {
@@ -1373,4 +1392,247 @@ void test('real UDS app-server-bridge routes correlated doc_local_update binary 
       }),
     /forbids workspace/i
   )
+})
+
+void test('app-server-bridge isolates doc subscriptions and close refcounts per (workspaceId, docId) across concurrent windows', async (t) => {
+  const server = makeFakeUdsServer()
+  await server.start()
+  t.after(() => server.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: server.sockPath,
+    uiToken: 'tok-multi-ws',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready', 2000)
+
+  const pairA = new MockPortPair()
+  const pairB = new MockPortPair()
+  const clientA = new AppServerBridgeClient()
+  const clientB = new AppServerBridgeClient()
+  t.after(() => {
+    clientA.close('test_done')
+    clientB.close('test_done')
+  })
+  clientA.attachPort(pairA.port1)
+  clientB.attachPort(pairB.port1)
+
+  const readyA = new Promise((resolve) => clientA.onReady(() => resolve()))
+  const readyB = new Promise((resolve) => clientB.onReady(() => resolve()))
+
+  // Both windows have cloud wildcard scope `['*']` (real desktop cloud multi-window setup).
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 401,
+      scope: { accountId: 'acc-1', accountEpoch: 1, workspaceEpoch: 1, workspaceIds: ['*'] }
+    },
+    [pairA.port2]
+  )
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 402,
+      scope: { accountId: 'acc-1', accountEpoch: 1, workspaceEpoch: 1, workspaceIds: ['*'] }
+    },
+    [pairB.port2]
+  )
+  await Promise.all([readyA, readyB])
+
+  const updatesA = []
+  const updatesB = []
+  clientA.onBinary((ev) => {
+    if (ev.kind === 'doc_remote_update') updatesA.push(ev)
+  })
+  clientB.onBinary((ev) => {
+    if (ev.kind === 'doc_remote_update') updatesB.push(ev)
+  })
+
+  // Both windows open and subscribe to the same docId (`today-2026-12-22`) in different workspaces.
+  await clientA.request(METHOD_DOC_BRIDGE_OPEN, { workspaceId: 'ws-a', docId: 'today-2026-12-22' })
+  await clientA.request(METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, {
+    workspaceId: 'ws-a',
+    docId: 'today-2026-12-22'
+  })
+  await clientB.request(METHOD_DOC_BRIDGE_OPEN, { workspaceId: 'ws-b', docId: 'today-2026-12-22' })
+  await clientB.request(METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, {
+    workspaceId: 'ws-b',
+    docId: 'today-2026-12-22'
+  })
+
+  // Remote update for ws-a must reach ONLY Window A, never Window B.
+  server.broadcastBinary(
+    'doc_remote_update',
+    new Uint8Array([1, 2, 3]),
+    { workspaceId: 'ws-a', streamKey: 'today-2026-12-22' },
+    0
+  )
+  const waitForUpdates = async (list, expectedCount) => {
+    const deadline = Date.now() + 2000
+    while (list.length < expectedCount && Date.now() < deadline) {
+      await new Promise((r) => setImmediate(r))
+    }
+  }
+  await waitForUpdates(updatesA, 1)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(updatesA.length, 1)
+  assert.equal(updatesA[0].header?.workspaceId, 'ws-a')
+  assert.equal(updatesB.length, 0)
+
+  // Closing ws-a's doc in Window A must immediately forward docBridge/close for ws-a
+  // (not be suppressed by Window B's subscription on ws-b).
+  await clientA.request(METHOD_DOC_BRIDGE_CLOSE, {
+    workspaceId: 'ws-a',
+    docId: 'today-2026-12-22'
+  })
+  const closeWsA = server.receivedRpcs.find(
+    (rpc) =>
+      rpc.method === METHOD_DOC_BRIDGE_CLOSE &&
+      rpc.params?.workspaceId === 'ws-a' &&
+      rpc.params?.docId === 'today-2026-12-22'
+  )
+  assert.ok(closeWsA, 'expected docBridge/close forwarded for ws-a')
+
+  // Window B's subscription on ws-b remains intact and receives ws-b updates.
+  server.broadcastBinary(
+    'doc_remote_update',
+    new Uint8Array([4, 5, 6]),
+    { workspaceId: 'ws-b', streamKey: 'today-2026-12-22' },
+    0
+  )
+  await waitForUpdates(updatesB, 1)
+  assert.equal(updatesB.length, 1)
+  assert.equal(updatesB[0].header?.workspaceId, 'ws-b')
+  assert.equal(updatesA.length, 1)
+
+  // Disconnecting Window B sends a cleanup docBridge/close carrying ws-b's workspaceId.
+  clientB.close('window_b_closed')
+  const cleanupDeadline = Date.now() + 2000
+  while (
+    !server.receivedRpcs.some(
+      (rpc) =>
+        rpc.method === METHOD_DOC_BRIDGE_CLOSE &&
+        rpc.params?.workspaceId === 'ws-b' &&
+        rpc.params?.docId === 'today-2026-12-22'
+    ) &&
+    Date.now() < cleanupDeadline
+  ) {
+    await new Promise((r) => setImmediate(r))
+  }
+  assert.ok(
+    server.receivedRpcs.some(
+      (rpc) =>
+        rpc.method === METHOD_DOC_BRIDGE_CLOSE &&
+        rpc.params?.workspaceId === 'ws-b' &&
+        rpc.params?.docId === 'today-2026-12-22'
+    ),
+    'expected cleanup docBridge/close to include workspaceId=ws-b'
+  )
+})
+
+void test('app-server-bridge rejects session-scoped and preview-comment docs on RPC and binary doc_local_update', async (t) => {
+  const scope = { accountId: 'acct-1', workspaceIds: ['ws-a'], accountEpoch: 1, workspaceEpoch: 1 }
+  assert.equal(
+    authorizeUiClientRpc(METHOD_DOC_BRIDGE_OPEN, { workspaceId: 'ws-a', docId: 'session-1' }, scope)
+      .ok,
+    false
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_DOC_BRIDGE_OPEN,
+      { workspaceId: 'ws-a', docId: 'preview-comment-1' },
+      scope
+    ).ok,
+    false
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
+      { workspaceId: 'ws-a', docId: 'preview-comment-1' },
+      scope
+    ).ok,
+    false
+  )
+  assert.equal(
+    authorizeUiClientRpc(
+      METHOD_DOC_BRIDGE_OPEN,
+      { workspaceId: 'ws-a', docId: 'session-comment-legacy' },
+      scope
+    ).ok,
+    true
+  )
+  assert.equal(
+    authorizeUiClientRpc(METHOD_DOC_BRIDGE_OPEN, { workspaceId: 'ws-a', docId: 'today-1' }, scope)
+      .ok,
+    true
+  )
+
+  const receivedBinaryDocs = []
+  const server = makeFakeUdsServer({
+    onBinary(frame, sendRpcResponse) {
+      receivedBinaryDocs.push(frame.header?.streamKey)
+      if (frame.header?.correlationId) {
+        sendRpcResponse(frame.header.correlationId, {
+          workspaceId: frame.header.workspaceId,
+          docId: frame.header.streamKey,
+          appliedBytes: frame.payload.byteLength
+        })
+      }
+    }
+  })
+  await server.start()
+  t.after(() => server.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: server.sockPath,
+    uiToken: 'tok-session-guard',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready', 2000)
+
+  const pair = new MockPortPair()
+  const client = new AppServerBridgeClient()
+  t.after(() => client.close('test_done'))
+  client.attachPort(pair.port1)
+  parentPort.deliver({ type: 'attach-window', windowId: 50, scope }, [pair.port2])
+  await new Promise((resolve) => {
+    const off = client.onReady(() => {
+      off()
+      resolve()
+    })
+  })
+
+  await assert.rejects(
+    client.request(METHOD_DOC_BRIDGE_OPEN, { workspaceId: 'ws-a', docId: 'preview-comment-9' }),
+    /Session-scoped document/
+  )
+  await assert.rejects(
+    client.sendBinaryWithAck('doc_local_update', new Uint8Array([1, 2]), {
+      workspaceId: 'ws-a',
+      streamKey: 'preview-comment-9'
+    }),
+    /Session-scoped document/
+  )
+  await assert.rejects(
+    client.sendBinaryWithAck('doc_local_update', new Uint8Array([1, 2]), {
+      workspaceId: 'ws-a',
+      streamKey: 'session-9'
+    }),
+    /Session-scoped document/
+  )
+  assert.deepEqual(receivedBinaryDocs, [])
 })
