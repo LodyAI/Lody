@@ -102,6 +102,9 @@ mod ts_schedule_sync_gate;
 mod ts_schedule_targets;
 mod turn_diff_stats;
 mod turn_execution_content;
+mod wake_resume;
+#[cfg(test)]
+mod wake_resume_tests;
 mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
@@ -273,6 +276,7 @@ pub struct DaemonRuntime {
     launch_mode: String,
     schedules_disabled_override: Arc<std::sync::atomic::AtomicBool>,
     tonbo_hold: Arc<TonboHoldManager>,
+    wake_monitor_started: Arc<std::sync::atomic::AtomicBool>,
     code_collab_v3_host_instance: String,
     code_collab_v3_diff_slots: Arc<Semaphore>,
     code_collab_v3_diff: Arc<parking_lot::Mutex<code_collab_rpc::DiffV3Registry>>,
@@ -413,6 +417,7 @@ impl DaemonRuntime {
             launch_mode: "unknown".to_string(),
             schedules_disabled_override: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tonbo_hold,
+            wake_monitor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             code_collab_v3_host_instance: uuid::Uuid::new_v4().simple().to_string(),
             code_collab_v3_diff_slots: Arc::new(Semaphore::new(8)),
             code_collab_v3_diff: Arc::default(),
@@ -723,6 +728,7 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         explicit_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<AttachedWorkspaceView> {
+        self.maybe_start_wake_resume_monitor();
         let mode = match explicit_mode {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
