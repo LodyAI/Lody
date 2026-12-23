@@ -402,7 +402,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpProtocolAuthentication": 2,
         "acpAuthenticationMethodSelection": 1,
         "machineAgentConfig": 1,
-        "gitHostControl": 1,
+        "gitHostControl": 3,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
         "bugReportClientLog": 1,

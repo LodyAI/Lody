@@ -4,6 +4,7 @@ use super::code_collab_v3_streams::{
     CodeCollabV3StreamsAuthCache, is_code_collab_v3_remote_method,
     parse_rpc_request_batch_with_raw_sizes,
 };
+use super::git_host_rpc::{GIT_HOST_CONTROL_METHOD, GitHostExchanges, expire_git_host_exchanges};
 use super::{
     CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink, WorkspaceId,
     code_collab_envelope::OwnerEnvelopeCipher,
@@ -22,6 +23,7 @@ const METHOD: &str = "machine/agent-config";
 struct Receiver {
     offset: Option<String>,
     open: Exchanges,
+    git_host_open: GitHostExchanges,
     seen: BTreeMap<String, u64>,
     wake: Arc<tokio::sync::Notify>,
     preview_slots: Arc<tokio::sync::Semaphore>,
@@ -36,6 +38,7 @@ impl Default for Receiver {
         Self {
             offset: None,
             open: BTreeMap::new(),
+            git_host_open: BTreeMap::new(),
             seen: BTreeMap::new(),
             wake: Arc::new(tokio::sync::Notify::new()),
             preview_slots: Arc::new(tokio::sync::Semaphore::new(6)),
@@ -90,6 +93,7 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
     let supported = matches!(
         method,
         METHOD
+            | GIT_HOST_CONTROL_METHOD
             | "machine/preview-control"
             | "session/preview-create"
             | "session/preview-status"
@@ -465,6 +469,7 @@ impl CloudCoordinator {
         let Receiver {
             offset,
             open,
+            git_host_open,
             seen,
             wake,
             preview_slots,
@@ -627,6 +632,7 @@ impl CloudCoordinator {
         }
         seen.retain(|_, exp| *exp > self.ctx.clock.now_epoch_ms().as_u64());
         open.retain(|_, (exp, _)| *exp > self.ctx.clock.now_epoch_ms().as_u64());
+        expire_git_host_exchanges(git_host_open, self.ctx.clock.now_epoch_ms().as_u64());
         for (req, raw_request_bytes) in requests {
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
                 code_collab_v3_auth_cache.purge_workspace(ws);
@@ -679,6 +685,21 @@ impl CloudCoordinator {
                         wake.notify_one();
                     }
                     result
+                }
+                GIT_HOST_CONTROL_METHOD => {
+                    match self
+                        .git_host_exchange(link, git_host_open, &req["params"])
+                        .await
+                    {
+                        Ok(val) => Some(val),
+                        Err(msg) => {
+                            response["error"] = json!({
+                                "code": "request_failed",
+                                "message": msg,
+                            });
+                            None
+                        }
+                    }
                 }
                 "machine/preview-control"
                 | "session/preview-create"
