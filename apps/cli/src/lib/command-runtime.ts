@@ -1051,7 +1051,7 @@ export async function withWorkspaceManager<T>(
     const rustDaemon = await detectRunningRustDaemon();
     if (rustDaemon) {
       throw new Error(
-        `Local workspace '${workspace.id}' is owned by a running Rust daemon, which stores local data separately from the legacy TypeScript CLI. Use the desktop app or a supported command (session list/create/chat/status/history/cancel/archive, project add/list) instead.`
+        `Local workspace '${workspace.id}' is owned by a running Rust daemon, which stores local data separately from the legacy TypeScript CLI. Use the Rust \`lody\` binary, the desktop app, or a supported command (session list/create/chat/status/history/cancel/archive, project add/list) instead.`
       );
     }
   }

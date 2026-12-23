@@ -253,11 +253,28 @@ describe('rust-local-session-ipc', () => {
           'test',
           async () => 'should-not-run'
         )
-      ).rejects.toThrow(/owned by a running Rust daemon/i);
+      ).rejects.toThrow(/Rust `lody` binary/i);
     } finally {
       if (prevDataDir === undefined) delete process.env.LODY_DATA_DIR;
       else process.env.LODY_DATA_DIR = prevDataDir;
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('leaves the no-Rust-daemon path unchanged when run/daemon.json is absent or stale', async () => {
+    const dir = makeTempDir();
+    expect(await resolveRustLocalControlTarget('local', { dataDir: dir })).toBeNull();
+
+    const runDir = path.join(dir, 'run');
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, 'daemon.json'),
+      JSON.stringify({
+        pid: 999999,
+        controlSocketPath: path.join(runDir, 'stale-c.sock'),
+        socketPath: path.join(runDir, 'stale-p.sock'),
+      })
+    );
+    expect(await resolveRustLocalControlTarget('local', { dataDir: dir })).toBeNull();
   });
 });
