@@ -373,7 +373,6 @@ fn default_machine_protocol_capabilities() -> Value {
     let mut caps = json!({
         "codeCollabAllChangesScope": 1,
         "codeCollabDiffBlobs": 1,
-        "codeCollabOnDemandQueries": 1,
         "sessionLiveActivity": 1,
         "machineDiskStatus": 1,
         "sessionInputWithdraw": 1,
@@ -414,6 +413,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "bugReportClientLog": 1,
         "machineIdentityRestore": 1,
     });
+    caps["codeCollabOnDemandQueries"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
