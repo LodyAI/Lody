@@ -53,6 +53,9 @@ export const loadKeyboardShortcutsSetting = settingsCodeLoader(() =>
 export const loadPluginsSettings = settingsCodeLoader(() =>
   import('./plugin-inspector').then((module) => ({ default: module.PluginsSettings }))
 );
+export const loadFeedbackSettingsComponent = settingsCodeLoader(() =>
+  import('./feedback-setting').then((module) => ({ default: module.FeedbackSettingsComponent }))
+);
 export const loadAboutSettingsComponent = settingsCodeLoader(() =>
   import('./about-setting').then((module) => ({ default: module.AboutSettingsComponent }))
 );
@@ -82,6 +85,7 @@ const panels = {
   preferences: loadGeneralSettingsComponent,
   account: loadAccountSettingsComponent,
   people: loadWorkspaceSettings,
+  encryption: loadWorkspaceSettings,
   workspace: loadWorkspaceSettings,
   billing: loadBillingSettingsComponent,
   'ai-usage': loadStatsSettingsComponent,
@@ -98,6 +102,7 @@ const panels = {
   'keyboard-shortcuts': loadKeyboardShortcutsSetting,
   data: loadWorkspaceDataSetting,
   plugins: loadPluginsSettings,
+  feedback: loadFeedbackSettingsComponent,
   about: loadAboutSettingsComponent,
 } satisfies Record<SettingsTabId, () => Promise<unknown>>;
 export const loadSettingsModal = settingsCodeLoader(() =>

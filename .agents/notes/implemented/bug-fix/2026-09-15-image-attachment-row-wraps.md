@@ -17,7 +17,7 @@ tiles per line now follows the container.
 
 ## Decision
 
-- `IMAGE_ATTACHMENT_ROW_CLASS` (`flex w-full flex-wrap gap-2`) is the single layout for a group of
+- The `imageRow` style in `view.tsx` (full-width wrapping flex, 8px gap) is the single layout for a group of
   image attachments, used by `ImageGroupBubble` (agent and user) and by the user row's grouped
   `image` items. Never reintroduce a fixed column count: the tile is fixed, the container is not.
 - Alignment stays with the speaker — `justify-start` for the agent's left rail, `justify-end` for

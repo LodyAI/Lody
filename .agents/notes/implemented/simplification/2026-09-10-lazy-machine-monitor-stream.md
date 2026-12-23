@@ -18,6 +18,5 @@ An observer immediately receives its local empty snapshot, then starts the remot
 ## Evidence and validation
 
 - `packages/components/src/providers/workspace-machine-monitor-transport.ts`
-- `packages/components/tests/workspace-machine-monitor-transport.test.ts`
 
-The regression test proves that workspace attachment alone creates no machine-monitor transport, the first observer creates one, the final observer closes it, and a later observer creates a fresh transport.
+No checked-in test pins the observer-driven transport lifecycle.

@@ -7,9 +7,8 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 
 ## Composition and capabilities
 
-- Settings must represent real platform support: local hides cloud usage and
-  the legacy PR-driven auto-archive setting, and omits machine selection when `remoteMachines` is
-  absent. Gate entries and their background work through capabilities rather
+- Settings must represent real platform support: local hides cloud usage
+  and omits machine selection when `remoteMachines` is absent. Gate entries and their background work through capabilities rather
   than build-kind or environment checks. Explicitly granted local Automations may
   request ordinary Session archive through the local Host authority; this requires
   no product-cloud port. [Contract](../../apps/cli/src/automations/README.md).
@@ -56,7 +55,7 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - `./host-keys` is host-only and remains unconnected until the crypto and host
   adapters are reviewed. CLI assembly receives machine identity only; never grant
   it personal management operations. No generic private export or arbitrary signing.
-- Credential-confirmed member removal, and credential-confirmed revocation of this device, are the explicit retention exceptions: match the originating identity, drain only that workspace and erase that identity's local content/keys. Device revocation keeps membership and allows re-pairing. Ordinary failures never authorize deletion.
+- Credential-confirmed member removal, and credential-confirmed revocation of this device, are the explicit retention exceptions: match the originating identity, drain only that workspace and erase that identity's local content/keys. Device revocation keeps membership and allows re-pairing; on a CLI machine it erases Roost history and plugin custody, wipes the native engine store when no other local identity is current, and archives the revoked identity when the machine is paired again. Ordinary failures never authorize deletion.
 - Failure, scope close, logout and ordinary cache cleanup must not delete identity
   keys. Preserve uncertain failure reasons and writes. Personal devices never use file protection; machine-only custody may select file protection at first creation under the owner-approved M1 policy, never on reopen.
 - Native fixtures use random UUIDs and isolated test keychains only. Verify exact
@@ -83,10 +82,10 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
 - Optional `memberProfiles` is a display directory scoped to the live account and
   workspace. Resolve its crypto user IDs through verified ledger members; it cannot
   grant permissions, pin keys, identify the creator, or block ledger availability.
-- Device display profiles are optional, untrusted labels keyed by the original
-  device signing public key. Attach owner names only through that device's verified
-  ledger member. Report only the current host's metadata; missing fields never borrow
-  another device's values. Labels cannot alter admission, keys or revocation targets.
+- Never show server-stored device display profiles as device names; names come from
+  [device notes](../../specs/e2ee/device-notes.md). Attach owner names only through a
+  device's verified ledger member. Report only the current host's metadata. Labels
+  cannot alter admission, keys or revocation targets.
 - Optional `subscribeLedgerHead` belongs to an open control reader. Its values are
   refresh hints, never verified checkpoints or permission grants; callers fetch
   and verify original suffixes and unsubscribe when their scope closes. Absence or

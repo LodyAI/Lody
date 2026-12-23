@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
   Archive,
@@ -11,11 +12,13 @@ import {
   Ellipsis,
   Focus,
   FolderInput,
+  GitBranchPlus,
   Pencil,
   Pin,
   PinOff,
   Plus,
   Trash2,
+  Unlink,
 } from 'lucide-react';
 import {
   buildStatusViewLayout,
@@ -39,6 +42,14 @@ import {
   statusViewPlacementSignature,
 } from './mobile-status-view';
 import { useStatusListDrag } from './use-status-list-drag';
+import {
+  detachSessionParentWithToast,
+  useOpenParentConversationPicker,
+} from '@/components/sessions/parent-conversation-picker-dialog';
+import { resolveSidebarRowParentId } from '@/lib/session-opened-by-tree';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { registerActiveStatusViewStateSource } from '@/atoms/status-view-state';
+import type { SessionId } from '@lody/shared';
 
 type MoveCommand = Extract<StatusViewCommand, { type: 'move' }>;
 
@@ -76,6 +87,7 @@ export function useMobileStatusList({
   preferable = true,
   scopeHiddenCounts,
   statusMode,
+  rowMenus = statusMode,
   commands,
   rowActions,
   touchSurfaces,
@@ -91,15 +103,23 @@ export function useMobileStatusList({
   preferable?: boolean;
   /** Pinned rows the list's scope hid, by pin section id (`""` = default). */
   scopeHiddenCounts?: Record<string, number>;
-  /** The Status grouping is showing (drag and the row menu live there). */
+  /** The Status grouping is showing (drag lives there). */
   statusMode: boolean;
+  /**
+   * Rows rendered with status attributes open the long-press menu (the Settled
+   * section of every grouping); only the Status grouping drags.
+   */
+  rowMenus?: boolean;
   commands?: MobileStatusCommands;
   rowActions?: {
     onTogglePin?: (chatId: string, nextPinned: boolean) => void;
     onArchive?: (chatId: string) => void;
     onAddToToday?: (chatId: string) => void;
+    /** Attach, reparent or detach (`null`) a root conversation's logical parent. */
+    onSetParentConversation?: (chatId: string, parentId: string | null) => void | Promise<void>;
   };
 }) {
+  const openParentPicker = useOpenParentConversationPicker();
   const { t } = useTranslation();
   const [clock, setClock] = useState(() => getServerNow());
   const input = useMemo(
@@ -114,6 +134,17 @@ export function useMobileStatusList({
       }),
     [chats, clock, preferable, scopeHiddenCounts, sections, sectionsLoaded, writable]
   );
+  const store = useStore();
+  const activeWorkspaceId = useAtomValue(activeWorkspaceRuntimeAtom)?.workspaceId ?? null;
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  useEffect(() => {
+    if (!activeWorkspaceId) return undefined;
+    return registerActiveStatusViewStateSource(store, {
+      workspaceId: activeWorkspaceId,
+      getState: () => inputRef.current,
+    });
+  }, [activeWorkspaceId, store]);
   const liveLayout = useMemo(() => buildStatusViewLayout(input), [input]);
 
   useEffect(() => {
@@ -183,10 +214,12 @@ export function useMobileStatusList({
 
   const frozen = useRef<StatusViewLayout | null>(null);
   const drag = useStatusListDrag({
-    enabled: statusMode && Boolean(commands) && (writable || preferable),
-    canDrag: (rootId) => {
-      const entry = findStatusViewEntry(frozen.current ?? heldLayout, rootId);
-      if (!entry || entry.nested) return false;
+    enabled: (statusMode || rowMenus) && Boolean(commands) && (writable || preferable),
+    // A nested row drags on its own, like the desktop sidebar's child rows.
+    canDrag: (sessionId) => {
+      if (!statusMode) return false;
+      const entry = findStatusViewEntry(frozen.current ?? heldLayout, sessionId);
+      if (!entry) return false;
       return entry.place.area.area === 'pinned' ? entry.row.canPrefer : entry.row.canManage;
     },
     layout: frozen.current ?? heldLayout,
@@ -209,7 +242,8 @@ export function useMobileStatusList({
     const { place, row, nested } = entry;
     const actions: MobileSessionMenuAction[] = [];
     const area = place.area.area;
-    if (row.canManage && area !== 'pinned') {
+    const defaultPin = place.area.area === 'pinned' && place.area.sectionId === null;
+    if (row.canManage && !defaultPin) {
       if (area !== 'focus')
         actions.push({
           id: 'move-to-focus',
@@ -223,16 +257,17 @@ export function useMobileStatusList({
         label: t('sessions.contextMenu.snooze', 'Later'),
         onClick: () => setLaterFor(sessionId),
       });
-      if (area !== 'settled')
-        actions.push({
-          id: 'settle',
-          icon: icon(CircleCheck),
-          label: t('sessions.contextMenu.settle', 'Settle'),
-          onClick: () => commands?.settle(sessionId),
-        });
+    }
+    if (row.canManage && area !== 'settled') {
+      actions.push({
+        id: 'settle',
+        icon: icon(CircleCheck),
+        label: t('sessions.contextMenu.settle', 'Settle'),
+        onClick: () => commands?.settle(sessionId),
+      });
     }
     if (row.canPrefer && rowActions?.onTogglePin) {
-      const pinned = chat.isPinned === true;
+      const pinned = defaultPin;
       actions.push({
         id: 'pin',
         icon: icon(pinned ? PinOff : Pin),
@@ -242,7 +277,7 @@ export function useMobileStatusList({
         onClick: () => rowActions.onTogglePin!(sessionId, !pinned),
         separatorBefore: actions.length > 0,
       });
-      if ((namedSections.length > 0 || layout.canManageSections) && (pinned || area !== 'pinned'))
+      if (namedSections.length > 0 || layout.canManageSections)
         actions.push({
           id: 'move-to-section',
           icon: icon(FolderInput),
@@ -277,6 +312,27 @@ export function useMobileStatusList({
       );
       move('up', 'move-up', t('chat.mobileHome.status.moveUp', 'Move up'), ArrowUp);
       move('down', 'move-down', t('chat.mobileHome.status.moveDown', 'Move down'), ArrowDown);
+    }
+    const setParent = rowActions?.onSetParentConversation;
+    if (setParent && !chat.readOnly) {
+      const hasParent = resolveSidebarRowParentId(chat) !== null;
+      actions.push({
+        id: 'set-parent',
+        icon: icon(GitBranchPlus),
+        label: hasParent
+          ? t('sessions.contextMenu.changeParentConversation', 'Change parent conversation…')
+          : t('sessions.contextMenu.setParentConversation', 'Set parent conversation…'),
+        onClick: () =>
+          openParentPicker({ sessionId: sessionId as SessionId, sessionTitle: chat.title }),
+        separatorBefore: actions.length > 0,
+      });
+      if (hasParent)
+        actions.push({
+          id: 'detach-parent',
+          icon: icon(Unlink),
+          label: t('sessions.contextMenu.detachFromParent', 'Detach as standalone'),
+          onClick: () => detachSessionParentWithToast(() => setParent(sessionId, null)),
+        });
     }
     if (rowActions?.onAddToToday) {
       actions.push({
@@ -440,7 +496,7 @@ export function useMobileStatusList({
             <AlertDialog.Description>
               {t(
                 'chat.mobileHome.status.deleteSectionDescription',
-                'Delete “{{name}}”? Its conversations stay pinned and move to Pinned.',
+                'Delete “{{name}}”? Its conversations return to Focus.',
                 { name: deleteSection?.name ?? '' }
               )}
             </AlertDialog.Description>

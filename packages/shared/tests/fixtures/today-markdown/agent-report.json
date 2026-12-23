@@ -1,0 +1,77 @@
+[
+  {
+    "text": "Fix summary",
+    "children": [
+      {
+        "text": "The daemon crashed on empty configs. See PR 12 (https://github.com/x/y/pull/12).",
+        "children": []
+      },
+      {
+        "text": "Changes",
+        "children": [
+          {
+            "text": "Guard loadConfig against empty files",
+            "children": []
+          },
+          {
+            "text": "Add regression test",
+            "todo": "done",
+            "children": []
+          },
+          {
+            "text": "Update docs",
+            "todo": "todo",
+            "children": [
+              {
+                "text": "zh page",
+                "children": []
+              },
+              {
+                "text": "en page",
+                "children": []
+              }
+            ]
+          },
+          {
+            "text": "export function loadConfig(path: string) {\n  return parse(read(path) || '{}');\n}",
+            "block": {
+              "kind": "code",
+              "lang": "ts"
+            },
+            "children": []
+          }
+        ]
+      },
+      {
+        "text": "Results",
+        "children": [
+          {
+            "text": "| Case | Before | After |\n| :-- | :-: | --: |\n| empty file | crash | ok |\n| a \\| b | ok | ok |",
+            "block": {
+              "kind": "table"
+            },
+            "children": []
+          },
+          {
+            "text": "Notes",
+            "children": [
+              {
+                "text": "Plain line one\nplain line two",
+                "children": []
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "text": "Next",
+        "children": [
+          {
+            "text": "Ship it.",
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+]

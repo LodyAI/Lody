@@ -20,6 +20,7 @@ import {
 import {
   createConversationViewFromReader,
   collectConversationConfigSources,
+  resolveActiveAssistantTurnIdFromIndex,
   type ConversationView,
 } from '../src/lib/conversation-view';
 import {
@@ -31,7 +32,35 @@ import {
   type ManualIdle,
 } from './conversation-view-fixtures';
 
+import { resolveUnstartedTrailingDispatchAtMs } from '../src/lib/session-dispatch-state';
+
 /** Exercise the shipped reader against real Loro storage. */
+
+it('keeps the Stop target available before any transcript bodies load', async () => {
+  const history = buildFixtureHistory(2);
+  const assistant = history[3]!;
+  assistant.finished = false;
+  delete assistant.endedAt;
+  const pending = { ...history[0]!, id: 'next-prompt', status: 'pending' as const };
+  const doc = buildSessionDoc([...history, pending]);
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 0,
+    scheduleIdle: () => () => {},
+  });
+  try {
+    await flushReaderChanges();
+    expect(view.turn(3)).toBeUndefined();
+    expect(view.turn(4)).toBeUndefined();
+    expect(resolveUnstartedTrailingDispatchAtMs([view.index(4)!])).toBe(
+      Date.parse(pending.timestamp)
+    );
+    expect(resolveActiveAssistantTurnIdFromIndex(view)).toBe('a-1');
+  } finally {
+    view.dispose();
+  }
+});
 
 it('yields to input within a large catch-up hydration batch and cancels the unread remainder', async () => {
   const doc = buildSessionDoc(buildFixtureHistory(10));
@@ -1882,7 +1911,8 @@ function createCursorTestReader(config: {
       return config.getAllTurns().length;
     },
     readAt: async (pos) => {
-      if (config.forbidDenseReads) throw new Error('ID-addressed Roost view must not call readAt()');
+      if (config.forbidDenseReads)
+        throw new Error('ID-addressed Roost view must not call readAt()');
       const found = config.getAllTurns()[pos];
       return found ? { state: 'ready', turn: found as SessionTurn } : { state: 'missing' };
     },
@@ -2024,12 +2054,7 @@ it('runs ID/cursor-addressed Roost paging without startPosition, totalCount, sen
       fileDiff: [],
     };
     const removedId = tailTurns[2]!.id;
-    tailTurns = [
-      tailTurns[0]!,
-      lateOffline,
-      tailTurns[1]!,
-      ...tailTurns.slice(3),
-    ];
+    tailTurns = [tailTurns[0]!, lateOffline, tailTurns[1]!, ...tailTurns.slice(3)];
     harness.notify({ kind: 'structure' });
     await flushReaderChanges();
     expect(view.indexOf('late-offline-u')).toBeGreaterThanOrEqual(0);

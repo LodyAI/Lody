@@ -1,15 +1,12 @@
 {
-  "title": "基本概念",
+  "title": "コアコンセプト",
   "pages": [
     "concepts",
+    "machines",
     "session",
-    "session-tabs",
     "local-project",
-    "cloud-machine",
     "github",
-    "worktrees",
-    "encrypted-workspaces",
-    "encrypted-workspaces-ledger",
-    "encrypted-workspaces-security-code"
+    "gitlab",
+    "worktrees"
   ]
 }

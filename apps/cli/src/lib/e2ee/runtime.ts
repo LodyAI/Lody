@@ -72,6 +72,7 @@ export class CliE2eeRuntimeError extends Data.TaggedError('CliE2eeRuntimeError')
     | 'closed'
     | 'local-history-recovery-required'
     | 'trusted-pin-unavailable'
+    | 'local-data-incompatible'
     /** The durable formats-v1 §4.5 authorization halt: update Lody. */
     | 'upgrade-required';
 }> {}
@@ -79,6 +80,12 @@ const failure = (code: CliE2eeRuntimeError['code']) => new CliE2eeRuntimeError({
 const pinFailure = (error: LocalStoreError) =>
   error.store === 'LedgerPinStore' && error.reason === 'corrupt'
     ? failure('trusted-pin-unavailable')
+    : error.reason === 'incompatible'
+      ? failure('local-data-incompatible')
+      : error;
+const journalFailure = <E>(error: E) =>
+  error instanceof LocalStoreError && error.reason === 'incompatible'
+    ? failure('local-data-incompatible')
     : error;
 const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
 const unhex = (value: string) => {
@@ -784,7 +791,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               )
             ),
             owner
-          ),
+          ).pipe(Effect.mapError(journalFailure)),
           KeyReceiver
         );
         return receiver;
@@ -805,7 +812,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               )
             ),
             owner
-          ),
+          ).pipe(Effect.mapError(journalFailure)),
           KeyRepair
         );
         return repair;

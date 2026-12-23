@@ -9,13 +9,17 @@ Index and rationale: [README.md](README.md).
   selection (`ChatComposer mcp` → `AttachmentAddMenuMcp`) and Schedule send.
   MCP uses a desktop hover submenu or a touch panel on the same surface with a
   back row. Toggling keeps it open; an empty catalog hides the entry.
-- Desktop project pickers use DropdownMenu with local/GitHub projects by recency.
-  Pin no-project/add-local/connect-GitHub actions; mount at most 20 rows (most
+- Desktop project pickers use DropdownMenu with local/GitHub/GitLab projects by recency.
+  Pin no-project/add-local/connect-GitHub/add-GitLab actions; mount at most 20 rows (most
   recent if empty, first matches from all options if searching). Scope order:
   machine → project → worktree/branch. Direct local sessions neither render nor
-  pass a branch; local worktrees and GitHub sessions keep theirs. GitHub projects
-  are machine-independent. Machine changes filter local projects/configs and clear
-  incompatible local projects without replacement. Keep mobile pickers independent.
+  pass a branch; local worktrees and GitHub/GitLab sessions keep theirs. GitHub projects
+  are machine-independent. Machine changes filter local projects/configs and GitLab projects and clear
+  incompatible local or GitLab selections without replacement. Keep mobile pickers independent.
+- Selected GitLab projects pin machine and agent resolution (including startup
+  fallback) and mirror `context=gitlab` with `baseUrl` and `machine` when the URL
+  names a selection. Settings removal clears a selected GitLab repo only after it
+  was observed in that device cache scope, never wiping a URL/sidebar-selected repo.
 - Single-member workspaces pass no project-sharing state. Otherwise local project
   options and the selected desktop trigger show only effective `Private`; hide Team
   and unresolved states. Effective access is `machine.sharedWithTeam &&
@@ -43,7 +47,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
   reads the selected agent's Machine Flock subscription limits; hide it for
   custom or environment-overridden providers.
 - Desktop "Recently used" (`lib/recent-run-configs.ts`) is device-local localStorage
-  history per workspace, recorded only on chat START, never on setting changes.
+  history per workspace, recorded on accepted manual sends, never on setting changes.
   Rows offer the entire agent/model/config combination, filter by selected machine,
   and exclude the current combination. Apply the agent first; wait for
   `appliedTargetKey` in `use-acp-session-config-selection.ts` to name it before
@@ -115,7 +119,7 @@ project.sharedWithTeam`. The selected Private segment opens `ProjectShareDialog`
 - The ACP provider cycle command uses the same single-machine scope as the visible
   provider menu. Never cycle all workspace configs while retaining the old machine id.
 - Home starts folded; Now/Week is local. Stage-fit Now priorities; keep Week
-  tiles hand-placed, empty-safe. Honor reduced motion; load Now-only Codex forecast.
+  tiles hand-placed, empty-safe. Honor reduced motion.
   [Contract](../../../../../.agents/notes/implemented/feature/2026-10-16-home-week-tiles.md).
 - Mobile composer pickers rely on `MobileInlinePicker` plus
   `MobileInlinePickerRowSlot` so dropdown panels project to a full-row slot,

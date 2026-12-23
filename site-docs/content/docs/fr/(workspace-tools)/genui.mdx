@@ -1,0 +1,80 @@
+---
+title: GenUI et réponses visuelles
+description: Transformez architectures complexes, estimations de coûts, tableaux de mise en production et checklists en panneaux interactifs dans le chat — sans aucune syntaxe à apprendre.
+---
+
+# GenUI et réponses visuelles
+
+Face à une architecture complexe, un comparatif technique, une estimation budgétaire ou un bilan de release, de longs paragraphes se lisent mal. Avec **GenUI**, l'agent répond directement par des panneaux interactifs, calculateurs en direct, graphiques, schémas et checklists cliquables — adaptés automatiquement au thème clair ou sombre.
+
+<GenUiPreview locale="fr" />
+
+## Comment utiliser GenUI
+
+Aucune syntaxe ni aucun nom de composant à connaître : l'agent génère GenUI automatiquement grâce à la skill intégrée **`genui`**.
+
+1. **Décrivez simplement ce que vous voulez voir :** Demandez un estimateur interactif, un comparatif visuel, une explication d'architecture ou un tableau de bord de release.
+2. **Invoquez `$genui` explicitement si besoin :** Si l'agent répond en texte brut et que vous préférez une présentation visuelle, tapez `$` et ajoutez **`$genui`** à votre demande.
+3. **Interagissez et poursuivez depuis la réponse :** Déplacez des curseurs, changez d'onglet, observez les chiffres en direct ; les boutons d'action peuvent aussi copier une commande, ouvrir un fichier source, ouvrir [Today](/fr/docs/today) ou pré-remplir le compositeur avec vos choix.
+
+<Callout type="info" title="Plateformes prises en charge et sécurité">
+GenUI s'exécute dans le bac à sable sécurisé de Lody (sans HTML brut ni script arbitraire) sur l'**application de bureau**, l'**application web** et les **applications natives iOS et Android** (affichées avec des composants natifs UIKit/SwiftUI et Jetpack Compose).
+</Callout>
+
+## Scénarios recommandés
+
+GenUI est particulièrement utile dès qu'une vue visuelle ou des réglages en direct remplacent avantageusement un long texte :
+
+| Scénario | Pourquoi GenUI aide | Exemple de demande |
+| --- | --- | --- |
+| **Estimateurs de capacité et de coûts** | Ajustez les hypothèses en direct au lieu de redemander chaque calcul | *« Crée un estimateur interactif de capacité et de coût mensuel pour notre cluster de cache avec shards et réplicas réglables. »* |
+| **Découverte d'architecture et de flux** | Comprenez rapidement les couches d'un module inconnu et les chemins de reprise | *« Trace le parcours d'une requête de l'API gateway aux workers et présente la logique de retry visuellement. »* |
+| **Tableaux de préparation de release** | Rassemblez résultats de tests, latences avant/après et étapes de déploiement en un clin d'œil | *« Résume l'état de préparation de cette branche dans un tableau de bord visuel. »* |
+| **Comparaison d'options techniques** | Comparez coût, latence et maintenance côte à côte puis cliquez pour valider votre choix | *« Compare visuellement Redis Streams et SQS avec un bouton pour poursuivre selon l'option retenue. »* |
+| **Checklists interactives et audits** | Passez en revue un audit ou une migration avec niveaux de priorité et accès directs aux fichiers | *« Transforme cet audit de sécurité en checklist interactive avec des boutons pour ouvrir les fichiers concernés. »* |
+
+## Exemples de prompts prêts à copier
+
+<Tabs items={['Estimateur interactif', 'Explication d’architecture', 'Tableau de release']}>
+<Tab value="Estimateur interactif">
+
+```text
+$genui Crée un estimateur interactif de capacité et de coût mensuel pour notre cluster de cache.
+Permets d'ajuster le nombre de shards, les réplicas et la gamme mémoire pour voir les nœuds,
+la RAM et le coût en direct, avec un bouton pour préparer le prompt de déploiement correspondant.
+```
+
+</Tab>
+<Tab value="Explication d’architecture">
+
+```text
+$genui Trace le trajet des webhooks entrants de l'API gateway jusqu'aux workers.
+Présente l'architecture et la logique retry/dead-letter visuellement,
+avec des boutons pour ouvrir le gestionnaire principal et le consommateur de file.
+```
+
+</Tab>
+<Tab value="Tableau de release">
+
+```text
+$genui Résume l'état de mise en production de cette branche sous forme de tableau visuel :
+taux de réussite des tests, paquets modifiés, comparaison des latences avant/après,
+phases de déploiement et points de vigilance restants.
+```
+
+</Tab>
+</Tabs>
+
+## Pour continuer
+
+<Cards>
+  <Card href="/fr/docs/skills" title="Skills ($)">
+    Découvrez comment utiliser `$genui` et vos propres skills sur tous les agents.
+  </Card>
+  <Card href="/fr/docs/preview" title="Aperçu navigateur et simulateur">
+    Prévisualisez serveurs web locaux et simulateurs iOS/Android à côté du chat.
+  </Card>
+  <Card href="/fr/docs/file-attachments" title="Fichiers et images joints">
+    Partagez des captures avec l'agent ou recevez ses images et fichiers générés.
+  </Card>
+</Cards>

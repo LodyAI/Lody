@@ -5,9 +5,17 @@ export function sessionFileProviderDiffResultToFileDiffData(
   result: SessionFileDiffResult
 ): FileDiffData {
   if (result.status === 'unavailable') {
+    if (result.message === undefined) {
+      return {
+        status: 'error',
+        messageCode: 'diff-unavailable',
+        message: `Diff is unavailable: ${result.reason}`,
+      };
+    }
     return {
       status: 'error',
-      message: result.message ?? `Diff is unavailable: ${result.reason}`,
+      ...(result.messageCode === undefined ? {} : { messageCode: result.messageCode }),
+      message: result.message,
     };
   }
   if (result.status === 'ready-parsed') {
@@ -15,6 +23,9 @@ export function sessionFileProviderDiffResultToFileDiffData(
       status: 'ready-parsed',
       contentKey: result.contentKey,
       loadDiffFiles: result.loadDiffFiles,
+      ...(result.patchContinuation === undefined
+        ? {}
+        : { patchContinuation: result.patchContinuation }),
       fileDiff: result.fileDiff,
       oldTextLength: result.oldTextLength,
       newTextLength: result.newTextLength,
@@ -66,6 +77,7 @@ function sessionFileProviderSnapshotToDiffSnapshot(
       }
       return {
         status: 'error',
+        ...(snapshot.message === undefined ? { messageCode: 'diff-unavailable' as const } : {}),
         message: snapshot.message ?? `Diff content is unavailable: ${snapshot.reason}`,
       };
   }

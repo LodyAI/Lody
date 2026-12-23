@@ -89,6 +89,28 @@ type Story = StoryObj<typeof meta>;
 /** Failing and passing CI, an in-place folder, and a repository without a PR. */
 export const Mixed: Story = {};
 
+const pullRequests: Record<string, SessionProjectMemberRow['pr']> = {
+  web: { url: 'https://github.com/acme/web/pull/412', number: 412, status: 'open', ciState: 'f' },
+  api: { url: 'https://github.com/acme/api/pull/328', number: 328, status: 'draft', ciState: 's' },
+};
+
+/** Four sibling repositories on the same feature branch. */
+export const Repositories: Story = {
+  args: {
+    groupName: 'Acme',
+    rows: ['web', 'api', 'proto', 'docs'].map((id): SessionProjectMemberRow => ({
+      id: id as ProjectMemberId,
+      path: id,
+      kind: 'github',
+      isSubmodule: false,
+      depth: 0,
+      repoFullName: `acme/${id}`,
+      branch: 'lody/export-report',
+      pr: pullRequests[id],
+    })),
+  },
+};
+
 /** Nothing pushed yet: rows without a PR stay quiet, the summary counts zero. */
 export const BeforeAnyPr: Story = {
   args: { rows: rows.map(({ pr: _pr, ...row }) => row) },

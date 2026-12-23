@@ -3,6 +3,8 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
+import { listChangedFiles, loadWorkspace, selectCiScope } from './select-ci-scope.mjs';
+
 /** Packages whose seeds or dependents run the E2EE browser suites. */
 export const E2EE_BROWSER_PACKAGES = Object.freeze(['@lody/e2ee-core', '@lody/e2ee-client']);
 
@@ -90,6 +92,31 @@ export function planE2eeBrowser(scope) {
   );
 }
 
+/**
+ * Plans E2EE browser suites for a push commit range (`before..HEAD`).
+ * Missing, zero, or unreadable ranges fail open so unrelated push errors never
+ * silently drop coverage.
+ */
+export function planE2eeBrowserFromPush(
+  before,
+  { cwd = process.cwd(), listFiles = listChangedFiles, loadWs = loadWorkspace } = {}
+) {
+  if (!/^[0-9a-f]{40}$/.test(before) || /^0+$/.test(before)) return true;
+  try {
+    const workspace = loadWs(cwd);
+    const files = listFiles({ baseSha: before, headSha: 'HEAD', cwd });
+    const scope = selectCiScope({
+      eventName: 'pull_request',
+      files,
+      workspace,
+      baseSha: before,
+    });
+    return planE2eeBrowser(scope);
+  } catch {
+    return true;
+  }
+}
+
 function loadScope(scopePath) {
   try {
     return JSON.parse(readFileSync(scopePath, 'utf8'));
@@ -100,6 +127,11 @@ function loadScope(scopePath) {
 
 /** Prints `run=true|false` for $GITHUB_OUTPUT. */
 export function main(argv = process.argv, log = console.log) {
+  const beforeIndex = argv.indexOf('--before');
+  if (beforeIndex >= 0) {
+    log(`run=${planE2eeBrowserFromPush(argv[beforeIndex + 1] ?? '')}`);
+    return;
+  }
   const index = argv.indexOf('--scope');
   const scopePath = index >= 0 ? argv[index + 1] : undefined;
   log(`run=${planE2eeBrowser(scopePath ? loadScope(scopePath) : null)}`);

@@ -128,6 +128,30 @@ describe('getAllowedSkillMentionDirs', () => {
 });
 
 describe('selectSkillMentionCandidates', () => {
+  it('finds a translated skill by title, description or slug and still invokes its original name', () => {
+    const catalog = buildSkillMentionItems([
+      {
+        dir: '.agents/skills',
+        scope: 'project',
+        skills: [
+          skill({
+            name: 'code-review',
+            displayName: '代码审查',
+            description: '发现逻辑错误',
+            relativePath: '.agents/skills/review/SKILL.md',
+          }),
+        ],
+      },
+    ]);
+    for (const term of ['审查', '逻辑', 'REVIEW']) {
+      const match = selectSkillMentionCandidates(catalog, term, null);
+      expect(match.map((row) => row.token)).toEqual(['code-review']);
+      expect(expandInText('$code-review', match, null)).toBe(
+        'use /code-review [Skill Path](.agents/skills/review/SKILL.md)'
+      );
+    }
+  });
+
   const items = buildSkillMentionItems(GROUPS);
 
   it('filters to the selected provider directories', () => {
@@ -282,6 +306,68 @@ describe('buildSkillMentionRewrites', () => {
     const text = 'run $deep-research [Skill Path](.agents/skills/deep-research/SKILL.md)';
 
     expect(expandInText(text, items, null)).toBe(text);
+  });
+
+  it('excludes read-only skills-lock.json entries from mention candidates and prompt expansion', () => {
+    const lockfileGroups: ProjectSkillGroup[] = [
+      ...GROUPS,
+      {
+        scope: 'project',
+        dir: 'skills-lock.json',
+        sourceKind: 'lockfile',
+        truncated: false,
+        skills: [
+          skill({
+            id: 'skills-lock.json/open-code-review',
+            name: 'open-code-review',
+            relativePath: 'skills/open-code-review/SKILL.md',
+            lockfile: {
+              source: 'example-org/open-code-review',
+              sourceType: 'github',
+              ref: 'v1.14.5',
+            },
+          }),
+          skill({
+            id: 'skills-lock.json/local-locked',
+            name: 'local-locked',
+            relativePath: 'skills/local-locked/SKILL.md',
+            lockfile: {
+              source: './skills',
+              sourceType: 'local',
+            },
+          }),
+        ],
+      },
+      {
+        scope: 'project',
+        dir: '.agents/skills',
+        truncated: false,
+        skills: [
+          skill({
+            id: '.agents/skills/tagged-locked',
+            name: 'tagged-locked',
+            relativePath: '.agents/skills/tagged-locked/SKILL.md',
+            lockfile: {
+              source: 'example-org/tagged-locked',
+              sourceType: 'github',
+            },
+          }),
+        ],
+      },
+    ];
+
+    const mentionItems = buildSkillMentionItems(lockfileGroups);
+    const allTokens = selectSkillMentionCandidates(mentionItems, '', null).map(
+      (item) => item.token
+    );
+    expect(allTokens).not.toContain('open-code-review');
+    expect(allTokens).not.toContain('local-locked');
+    expect(allTokens).not.toContain('tagged-locked');
+    expect(allTokens).toContain('code-review');
+
+    expect(expandInText('run $open-code-review and $local-locked', mentionItems, null)).toBe(
+      'run $open-code-review and $local-locked'
+    );
   });
 });
 

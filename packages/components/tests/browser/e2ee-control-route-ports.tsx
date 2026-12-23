@@ -1,4 +1,4 @@
-import { createElement, type ReactNode } from 'react';
+import { createContext, createElement, type ReactNode } from 'react';
 import type { PlatformE2eeWorkspaces } from '@lody/platform';
 
 /** Browser equivalent of the owning route suite's injected platform and display ports.
@@ -24,14 +24,15 @@ export const createFileRoute = () => (options: { component: () => ReactNode }) =
 });
 export const useNavigate = () => noop;
 export const useSetAtom = () => noop;
-// The recovery switch is off here, so the console offers no backup restore.
+// The recovery switch is off here, so the page offers no backup restore.
 export const useAtomValue = () => false;
 export const e2eeRecoveryVaultFeatureEnabledAtom = {};
 export const getIpcServices = () => undefined;
 // Matches the recovery switch above: no passkey recovery port.
 export const useRecoveryPort = () => null;
 export const useE2eeRecoverySection = () => undefined;
-export const useWorkspaceRecoveryReady = () => undefined;
+export const useE2eeDeviceNotes = () => new Map();
+export const useLocalDeviceLabel = () => undefined;
 export const isElectronRenderer = () => false;
 export const isNativeAppShell = () => false;
 export const setWorkspaceContextAtom = {};
@@ -61,6 +62,7 @@ export const usePlatformWorkspaces = () => ({ status: 'ready', workspaces: [] })
 export const getPreferredOrdinaryWorkspaceSlug = () => null;
 export const readPreferredWorkspaceSlug = () => null;
 export const isNavigableWorkspaceSlug = () => false;
+export const offerAddPhonePrompt = noop;
 export const useTranslation = () => ({ t: (key: string) => key });
 export const readWorkspaceModeEvidence = () => ({});
 export const readE2eeGenesisPin = () => fixture.genesisHash;
@@ -100,7 +102,11 @@ export const E2eeWorkspaceControlPage = ({
     failure ? 'failed' : (history?.view.length ?? 'loading')
   );
 export const E2eeRemoteMachinePairing = () => null;
-export const E2eeRemoteMachineDisclosure = ({ children }: { children?: ReactNode }) => children;
+export const E2eeRemoteMachineDisclosure = ({
+  children,
+}: {
+  children: (open: boolean) => ReactNode;
+}) => children(true);
 export const E2eeAddDeviceCard = () => null;
 export const E2eeIdentityRecovery = () => null;
 export const E2eeTeamSettingsHost = () => null;
@@ -116,11 +122,8 @@ export const useE2eeWorkspaceRemoval = () => undefined;
 export const E2eeDeviceApprovalGuide = () =>
   createElement('output', { 'data-approval-guide': true });
 export const E2eeLedgerAudit = () => null;
-export const getMachineMetaMapAtom = {};
 export const RouteMessage = ({ testId }: { testId?: string }) =>
   createElement('output', { 'data-testid': testId });
-export const E2eeDevicesPanel = () => null;
-export const useLocalDeviceProfile = () => undefined;
-export const RecoveryVaultSection = () => null;
-// Places console content on a tab; the stub page above ignores tabs.
+export const RecoverySectionPlacementContext = createContext({});
+// Places content in a section; the stub page above ignores sections.
 export const E2eeConsoleSection = ({ children }: { children?: ReactNode }) => children;

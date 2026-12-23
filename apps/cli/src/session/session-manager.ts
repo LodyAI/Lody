@@ -1,10 +1,13 @@
 import { Effect } from 'effect';
+import { applyMachineAgentLaunch } from '@/lib/machine-agent-rows';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { WorkspaceGitService } from './workspace-git-service';
 import {
   reconcileProjectMemberLink,
   resolveProjectFileRoots,
 } from './worktree/project-member-access';
 import {
+  containedProjectGroupWorkdir,
   materializeProjectGroup,
   projectGroupDirectory,
   resolveProjectGroupRepositories,
@@ -24,8 +27,10 @@ import {
 import { GitCredentialContextError } from '@/lib/git-credential-broker';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import path from 'node:path';
+import fs from 'node:fs';
 import {
   ensureCredentialHelperAtPath,
+  getCredentialHelperPath,
   buildCredentialHelperValueForPath,
 } from '@/lib/git-credential-helper-script';
 import { EventEmitter } from 'eventemitter3';
@@ -62,10 +67,17 @@ import {
   encodeProjectPreparationProgress,
   isMissingEmail,
   getServerNow,
+  type ExecutionApprovalItem,
+  type WorktreeSetupScriptConfig,
+  SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
 } from '@lody/shared';
 import { Logger } from '@/utils/logger';
 import { SessionConfig, SessionOutputEvent, SessionErrorEvent, SessionExitEvent } from './types';
-import { recordIncompleteStartCleanup, type SessionStartStage } from './session-start-stage';
+import {
+  isTransientSessionStartError,
+  recordIncompleteStartCleanup,
+  type SessionStartStage,
+} from './session-start-stage';
 import { LoroDocumentManager } from '../lib/loro/doc';
 import {
   AgentClient,
@@ -91,6 +103,8 @@ import {
   type ManagedRuntimeProgressEvent,
 } from '@/agent/managed-agent-runtime';
 import { buildGitHubCloneUrl, deriveRepoIdFromGitHubRepo, redactUrlAuth } from '@/utils/github';
+import { getDefaultGitHostService } from '@/lib/git-hosts';
+import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
 import { createSessionPullRequestLinks } from '@/lib/session-pr-links';
 import {
   GitCredentialBroker,
@@ -112,11 +126,8 @@ import type {
   RateLimitsSnapshot,
   SessionUsageUpdate,
 } from 'acp-extension-core';
-import {
-  clearWorktreeArtifactsCleaned,
-  hasWorktreeArtifactsCleaned,
-} from './worktree/worktree-artifact-cleaner';
-import { getWorktreeManager } from './worktree/worktree-manager';
+import { hasHeldFiles, needsSetupRerun, rerunWorktreeSetup } from './worktree/worktree-local-files';
+import { getWorktreeManager, type WorktreeGitAuth } from './worktree/worktree-manager';
 import type {
   GitCredentialBrokerAuth,
   WorktreeManager,
@@ -127,8 +138,18 @@ import { readLocalProjectWorktreeSetup } from './worktree/worktree-setup-config-
 import { resolveTerminalWorkdirFromMetadata } from '@/lib/terminal-workdir-resolver';
 import { createWorktreeScriptHistoryRecorder } from './worktree/worktree-script-history';
 import { createSessionBackend } from './session-backend';
+import { getMachineAgentStore } from '@/lib/machine-agent-rows';
+import {
+  mayRunShared,
+  needsOwnerApproval,
+  scriptApprovalItem,
+  stdioApprovalItem,
+} from '@/lib/execution-approval';
 import { runWorktreeSetup } from './worktree/worktree-setup-runner';
-import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
+import {
+  deriveRepoIdFromGitLabRepo,
+  deriveRepoIdFromLocalProjectPath,
+} from '@lody/shared/node/worktree-paths';
 import {
   localProjectsLegacy,
   type LocalProjectWorktreeBase,
@@ -347,10 +368,7 @@ export interface CreateAgentConfig {
   abortSignal?: AbortSignal;
   onStartupStage?: (event: AcpStartupStageEvent) => void;
   onUpdateMessage: (message: AcpSessionNotification) => void;
-  onRequestPermission: (
-    requestId: string,
-    request: RequestPermissionRequest
-  ) => Promise<RequestPermissionResponse>;
+  onRequestPermission: AgentClientOptions['onRequestPermission'];
   onUsageUpdate: (usage: SessionUsageUpdate, accountingId?: string) => void;
   onContextWindowUsageUpdate: (usage: SessionContextWindowUsage) => void;
   onRateLimitUpdate: (snapshot: RateLimitsSnapshot) => void;
@@ -501,6 +519,14 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     { done: Promise<void>; repeat: boolean }
   >();
   private readonly nativeArchiveJobs = new Map<SessionId, Promise<unknown>>();
+  private activeNativeArchiveSyncs = 0;
+  private readonly nativeArchiveSyncQueue: Array<{
+    sessionId: SessionId;
+    archived: boolean;
+    priority: number;
+    wake: () => void;
+    supersede: () => void;
+  }> = [];
   // Shutdown aborts archive transitions, whose ACP children do not belong to a Session.
   private readonly archiveTransitionLifetime = new AbortController();
   private readonly syncAgentSessionArchive: typeof setLocalAcpSessionArchived;
@@ -509,7 +535,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     sessionId: SessionId,
     requestId: string,
     request: RequestPermissionRequest,
-    agentClient: AgentClient
+    agentClient: AgentClient,
+    signal?: AbortSignal
   ) => Promise<RequestPermissionResponse>;
 
   constructor(
@@ -779,6 +806,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
               logger: this.logger,
             });
             let directories: string[] = [];
+            const unavailable: string[] = [];
             await owner.updateProjectRun(ownerId, async (snapshot) => {
               await config.authorizeExecutionInputs?.({ projectRun: snapshot });
               const roots = await resolveProjectFileRoots(
@@ -786,12 +814,16 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
                 snapshot,
                 this.machineId,
                 (id) => this.resolveLocalProjectRootPath(id),
-                undefined,
+                // A resume continues without a directory Member that is no longer available.
+                config.resume
+                  ? (id, error) => unavailable.push(`${id}: ${formatErrorMessage(error)}`)
+                  : undefined,
                 false
               );
               for (const [id, member] of Object.entries(snapshot.members)) {
                 if (member.access !== 'additional' && member.access !== 'link') continue;
-                const target = roots.find((root) => root.id === `member:${id}`)!;
+                const target = roots.find((root) => root.id === `member:${id}`);
+                if (!target) continue;
                 if (member.placement.kind !== 'root') throw new Error('Invalid directory member');
                 // A sibling tab's link stays; the snapshot says what exists.
                 const linked = await reconcileProjectMemberLink(
@@ -806,6 +838,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
               directories = supported ? roots.slice(1).map((root) => root.absolutePath) : [];
               return snapshot;
             });
+            if (unavailable.length)
+              this.emit('onAgentWarning', sessionId, {
+                source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
+                message: `Project group directories are unavailable: ${unavailable.join('; ')}`,
+              });
             return directories;
           }
         : undefined,
@@ -814,6 +851,19 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         : localProjectId
           ? async () => {
               const originProjectPath = await this.resolveLocalProjectRootPath(localProjectId);
+              if (
+                config.resume &&
+                !(
+                  originProjectPath &&
+                  fs.statSync(originProjectPath, { throwIfNoEntry: false })?.isDirectory()
+                )
+              ) {
+                // The optional identity is omitted; the native thread keeps the one it recorded.
+                this.logger.debug(
+                  `[${sessionId}] Resuming without worktree project identity: local project ${localProjectId} is unavailable`
+                );
+                return undefined;
+              }
               if (!originProjectPath) throw new Error(`Local project not found: ${localProjectId}`);
               return { version: 1, originProjectPath };
             }
@@ -821,7 +871,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       capabilitySourceVersion: launch.capabilitySourceVersion,
       revalidateManagedCodexProfile:
         config.managedProfile?.kind === 'codex-chatgpt'
-          ? async () => await this.freezeProfile(config)
+          ? async () => {
+              const current = { ...config };
+              await this.freezeProfile(current);
+              config.managedProfile = current.managedProfile;
+            }
           : undefined,
       resumeSessionId: options?.resumeSessionId,
       forkSessionId: options?.forkSessionId,
@@ -831,12 +885,18 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       onUpdateMessage: (update) => {
         this.emit('onACPUpdateMessage', sessionId, update);
       },
-      onRequestPermission: (requestId, request) => {
+      onRequestPermission: (requestId, request, signal) => {
         if (!this.requestPermissionHandler) {
           this.logger.debug(`[${sessionId}] Permission handler not configured`);
           return Promise.resolve({ outcome: { outcome: 'cancelled' } });
         }
-        return this.requestPermissionHandler(sessionId, requestId, request, session.agentClient!);
+        return this.requestPermissionHandler(
+          sessionId,
+          requestId,
+          request,
+          session.agentClient!,
+          signal
+        );
       },
       onUsageUpdate: (usage: SessionUsageUpdate, accountingId?: string) => {
         const currentAcpSessionId = session.acpSessionId;
@@ -895,6 +955,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           prepare: (entry, resolved) =>
             this.mcpAuthentication.prepare(entry, resolved, mcpOwner, mcpRequesterUserId),
           getAuthRevision: this.mcpAuthRevisionFor(mcpRequesterUserId),
+          mayRunStdio: (entry) => this.mayRunSharedExecution(stdioApprovalItem(entry)!),
         });
         const selected = new Set<string>(
           config.mcpServerIds.filter((id) => id.startsWith('plugin:'))
@@ -1030,7 +1091,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (requestedResumeSessionId && requestedForkSessionId) {
       throw new Error('ACP resume and fork startup hints are mutually exclusive');
     }
-    const credentials = await this.prepareGitHubRepoSessionConfig(config);
+    const credentials = await this.prepareGitHubRepoSessionConfig(config, signal);
     let session: Session | undefined;
     let usageState: 'starting' | 'active' | 'failed' = 'starting';
     const pendingUsage: Parameters<CreateAgentConfig['onUsageUpdate']>[] = [];
@@ -1375,6 +1436,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   private async freezeProfile(config: SessionConfig): Promise<void> {
+    applyMachineAgentLaunch(this.workspaceDocument.repo, this.machineId, config);
     await freezeSessionProfile(
       { workspaceId: this.workspaceId, machineId: this.machineId },
       config,
@@ -1485,18 +1547,22 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return cached?.profile;
   }
 
-  private async prepareGitHubRepoSessionConfig(config: SessionConfig): Promise<SessionCredentials> {
-    let parentProjectKind: ProjectRef['kind'] | undefined;
+  private async prepareGitHubRepoSessionConfig(
+    config: SessionConfig,
+    signal?: AbortSignal
+  ): Promise<SessionCredentials> {
+    let parentProject: ProjectRef | undefined;
     if (config.parentSessionId && !config.projectRun) {
       const ownerDoc = await this.workspaceDocument.getOrCreateSessionDoc(
         config.parentSessionId ?? config.sessionId
       );
       const ownerMeta = await ownerDoc.getMetaState();
       config.projectRun = ownerMeta?.projectRun;
-      parentProjectKind = ownerMeta?.project?.kind;
+      parentProject = ownerMeta?.project;
       if (config.projectRun)
         await config.authorizeExecutionInputs?.({ projectRun: config.projectRun });
     }
+    const parentProjectKind = parentProject?.kind;
     // Resolve each repository before enrolling a managed credential lease. The same
     // pinned receipt is used by materialization, refresh, PR observation and restore.
     if (config.projectRun) {
@@ -1508,19 +1574,32 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       });
       await owner.updateProjectRun(config.parentSessionId ?? config.sessionId!, async (run) => {
         await config.authorizeExecutionInputs?.({ projectRun: run });
-        const resolved = await resolveProjectGroupRepositories(run, {
-          machineId: this.machineId,
-          resolveLocalRoot: (id) => this.resolveLocalProjectRootPath(id),
-          listLocalProjects: async () =>
-            Object.values(
-              await readMachineLocalProjects(
-                this.workspaceDocument.repo,
-                this.workspaceId,
-                this.machineId
-              )
-            ),
-          allowManagedClone: this.cloudPort.githubTokens !== null,
-        });
+        let resolved: Awaited<ReturnType<typeof resolveProjectGroupRepositories>>;
+        try {
+          resolved = await resolveProjectGroupRepositories(run, {
+            machineId: this.machineId,
+            resolveLocalRoot: (id) => this.resolveLocalProjectRootPath(id),
+            listLocalProjects: async () =>
+              Object.values(
+                await readMachineLocalProjects(
+                  this.workspaceDocument.repo,
+                  this.workspaceId,
+                  this.machineId
+                )
+              ),
+            allowManagedClone: this.cloudPort.githubTokens !== null,
+          });
+        } catch (error) {
+          if (!config.resume || !this.isDegradableResumeFailure(error, signal)) throw error;
+          // A resume keeps the recorded receipts and still isolates credentials through the
+          // managed broker; workspace preparation reports the unavailable member and degrades.
+          this.logger.debug(
+            `[${config.sessionId}] Project group repositories unresolved for credentials: ${formatErrorMessage(error)}`
+          );
+          hasManagedMember = true;
+          config.projectRun = run;
+          return run;
+        }
         for (const [id, target] of resolved) {
           const member = run.members[id as keyof typeof run.members];
           if (!member) throw new Error('Missing resolved project member');
@@ -1533,7 +1612,33 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         return run;
       });
       if (!hasManagedMember) return nativeSessionCredentials;
-    } else if (config.project?.kind === 'local') return nativeSessionCredentials;
+    } else if (config.project?.kind === 'local') {
+      return nativeSessionCredentials;
+    } else {
+      const effectiveGitLabProject =
+        config.project?.kind === 'gitlab'
+          ? config.project
+          : !config.project && parentProject?.kind === 'gitlab'
+            ? parentProject
+            : undefined;
+      if (effectiveGitLabProject) {
+        config.repoId ??= deriveRepoIdFromGitLabRepo(effectiveGitLabProject.remoteRepo);
+        const transport = await getDefaultGitHostService().resolveGitLabGitTransport(
+          effectiveGitLabProject.remoteRepo
+        );
+        config.gitlabTransport = transport;
+        const overlay = appendGitConfigEnvOverlay(
+          { ...process.env, ...config.env },
+          transport.configEntries
+        );
+        config.env = {
+          ...config.env,
+          ...overlay,
+          GIT_TERMINAL_PROMPT: '0',
+        };
+        return nativeSessionCredentials;
+      }
+    }
 
     const githubRepo = config.githubRepo ?? tryDeriveGitHubRepoFromUrl(config.githubRepoUrl);
     if (githubRepo) {
@@ -1610,35 +1715,25 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/.test(key)) delete sessionEnv[key];
       }
       Object.assign(sessionEnv, localConfig);
-      let configCount = Number(localConfig.GIT_CONFIG_COUNT ?? 0);
-      for (const value of [
-        'git@github.com:',
-        'ssh://git@github.com/',
-        'ssh://git@github.com:22/',
-        'ssh://git@ssh.github.com:443/',
-      ]) {
-        sessionEnv[`GIT_CONFIG_KEY_${configCount}`] = value.includes(':443/')
-          ? 'url.https://github.com:443/.insteadOf'
-          : 'url.https://github.com/.insteadOf';
-        sessionEnv[`GIT_CONFIG_VALUE_${configCount++}`] = value;
-      }
       // Checkout filters and LFS ask Git for credentials directly, outside HTTP transport.
-      const helperPath = path.join(
-        getGhShimHostBinDir(brokerStateFilePath),
-        'git-credential-lody.cjs'
-      );
+      const helperPath = getCredentialHelperPath(brokerStateFilePath);
       ensureCredentialHelperAtPath(helperPath);
-      for (const host of ['https://github.com', 'https://www.github.com']) {
-        for (const [key, value] of [
-          [`credential.${host}.helper`, ''],
-          [`credential.${host}.helper`, buildCredentialHelperValueForPath(helperPath)],
-          [`credential.${host}.useHttpPath`, 'true'],
-        ] as const) {
-          sessionEnv[`GIT_CONFIG_KEY_${configCount}`] = key;
-          sessionEnv[`GIT_CONFIG_VALUE_${configCount++}`] = value;
-        }
-      }
-      sessionEnv.GIT_CONFIG_COUNT = String(configCount);
+      const helperValue = buildCredentialHelperValueForPath(helperPath);
+      Object.assign(
+        sessionEnv,
+        appendGitConfigEnvOverlay(sessionEnv, [
+          ['url.https://github.com/.insteadOf', 'git@github.com:'],
+          ['url.https://github.com/.insteadOf', 'ssh://git@github.com/'],
+          ['url.https://github.com/.insteadOf', 'ssh://git@github.com:22/'],
+          ['url.https://github.com:443/.insteadOf', 'ssh://git@ssh.github.com:443/'],
+          ['credential.https://github.com.helper', ''],
+          ['credential.https://github.com.helper', helperValue],
+          ['credential.https://github.com.useHttpPath', 'true'],
+          ['credential.https://www.github.com.helper', ''],
+          ['credential.https://www.github.com.helper', helperValue],
+          ['credential.https://www.github.com.useHttpPath', 'true'],
+        ])
+      );
       sessionEnv.GIT_EXEC_PATH = getGhShimHostBinDir(brokerStateFilePath);
       config.env = {
         ...sessionEnv,
@@ -1947,15 +2042,42 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       return parentWorkdir;
     }
 
-    if (!repoId || !config.githubRepoUrl) {
-      return undefined;
+    let targetRepoId: RepoId | undefined;
+    let worktreeManager: ReturnType<typeof getWorktreeManager>;
+    let resolveAuth: () => Promise<WorktreeGitAuth | undefined>;
+
+    if (parentProject.kind === 'gitlab') {
+      targetRepoId = repoId ?? deriveRepoIdFromGitLabRepo(parentProject.remoteRepo);
+      const transport =
+        config.gitlabTransport ??
+        (await getDefaultGitHostService().resolveGitLabGitTransport(parentProject.remoteRepo));
+      worktreeManager = getWorktreeManager({
+        repoId: targetRepoId,
+        source: { kind: 'gitlab', repoUrl: transport.cloneUrl },
+        logger: this.logger,
+      });
+      resolveAuth = async () => ({ kind: 'gitlab-config', configEntries: transport.configEntries });
+    } else {
+      if (!repoId || !config.githubRepoUrl) {
+        return undefined;
+      }
+      const githubRepoUrl = config.githubRepoUrl;
+      targetRepoId = repoId;
+      worktreeManager = getWorktreeManager({
+        repoId: targetRepoId,
+        repoUrl: githubRepoUrl,
+        logger: this.logger,
+      });
+      resolveAuth = async () => {
+        const brokerAuth = await this.resolveHostGitBrokerAuth(
+          { kind: 'github', repoUrl: githubRepoUrl },
+          config,
+          credentials
+        );
+        return brokerAuth ? { kind: 'github-broker', broker: brokerAuth } : undefined;
+      };
     }
 
-    const worktreeManager = getWorktreeManager({
-      repoId,
-      repoUrl: config.githubRepoUrl,
-      logger: this.logger,
-    });
     if (!worktreeManager.hasWorktree(config.parentSessionId)) {
       config.onPresencePhase?.('git-clone', 'Cloning repository');
       this.logger.debug(
@@ -1966,24 +2088,19 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         parentMeta?.baseBranch?.trim() || config.branch,
         parentMeta?.branchName?.trim() || undefined,
         undefined,
-        await this.resolveHostGitBrokerAuth(
-          { kind: 'github', repoUrl: config.githubRepoUrl },
-          config,
-          credentials
-        )
+        await resolveAuth()
       );
       await parentSessionDoc.setBranchName(sharedWorktree.branch);
       await parentSessionDoc.setIsWorktree(true);
       return sharedWorktree.hostPath;
     }
 
-    const parentWorktreePath = worktreeManager.getWorktreeHostPath(config.parentSessionId);
-    return parentWorktreePath;
+    return worktreeManager.getWorktreeHostPath(config.parentSessionId);
   }
 
   /** Records the conversation notice for a fresh local worktree whose base differs. */
   private reportLocalWorktreeBase(sessionId: SessionId, localBase: LocalProjectWorktreeBase): void {
-    const notice = describeLocalWorktreeBaseRefresh(localBase.refresh);
+    const notice = describeLocalWorktreeBaseRefresh(localBase);
     if (notice) this.emit('onAgentWarning', sessionId, notice);
   }
 
@@ -2004,17 +2121,27 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private resolveSessionWorktreeTarget(config: SessionConfig): SessionWorktreeTarget | null {
     if (config.parentSessionId || config.projectRun) return null;
     const localSource = this.resolveLocalWorktreeSource(config.project, config.workdir);
-    const repoId = localSource?.repoId ?? config.repoId;
+    const repoId =
+      localSource?.repoId ??
+      config.repoId ??
+      (config.project?.kind === 'gitlab'
+        ? deriveRepoIdFromGitLabRepo(config.project.remoteRepo)
+        : undefined);
     if (!repoId) return null;
-    const source = localSource
+    const source: WorktreeManagerSource = localSource
       ? {
-          kind: 'local-shared' as const,
+          kind: 'local-shared',
           originalRootPath: localSource.originalRootPath,
         }
-      : {
-          kind: 'github' as const,
-          repoUrl: config.githubRepoUrl,
-        };
+      : config.project?.kind === 'gitlab'
+        ? {
+            kind: 'gitlab',
+            repoUrl: config.gitlabTransport?.cloneUrl,
+          }
+        : {
+            kind: 'github',
+            repoUrl: config.githubRepoUrl,
+          };
     const managerConfig: Omit<WorktreeManagerConfig, 'logger'> = { repoId, source };
     return {
       managerConfig,
@@ -2075,32 +2202,223 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     ).refName;
   }
 
+  private mayRunSharedExecution(item: ExecutionApprovalItem): boolean {
+    return mayRunShared(getMachineAgentStore(this.workspaceDocument.repo, this.machineId), item);
+  }
+
+  private approvedSharedScript(config: SessionConfig, script: WorktreeSetupScriptConfig | null) {
+    if (!script) return script;
+    const item = scriptApprovalItem('setup', config.githubRepo ?? '', script);
+    if (this.mayRunSharedExecution(item)) return script;
+    if (config.sessionId)
+      this.emit('onAgentWarning', config.sessionId, {
+        source: 'executionNeedsApproval',
+        message: needsOwnerApproval(item),
+      });
+    return null;
+  }
+
+  /** Runs the project's setup script, sparing local files if the worktree had it before. */
+  private async setUpWorktree(
+    config: SessionConfig,
+    workdir: string,
+    branch: string,
+    signal: AbortSignal | undefined
+  ): Promise<void> {
+    const sessionId = config.sessionId!;
+    const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
+    const history = createWorktreeScriptHistoryRecorder({
+      sessionDoc,
+      sessionId,
+      phase: 'setup',
+      logger: this.logger,
+      backend: await createSessionBackend(sessionDoc),
+      insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
+    });
+    const setupConfig = await this.resolveWorktreeSetupConfig(config);
+    const runSetup = () =>
+      runWorktreeSetup({
+        config: setupConfig,
+        sessionId,
+        workspaceId: config.workspaceId,
+        workdir,
+        branch,
+        repoFullName: config.githubRepo,
+        localProjectId:
+          config.project?.kind === 'local' ? config.project.localProjectId : undefined,
+        logger: this.logger,
+        events: {
+          ...history,
+          // Only a script that actually starts makes this start unsafe to repeat.
+          onStart: async (event) => {
+            this.reportStartStage(config, 'worktree-setup');
+            config.onPresencePhase?.('git-clone', 'Running worktree setup');
+            await history.onStart?.(event);
+          },
+        },
+      });
+    if (!needsSetupRerun(workdir)) return await runSetup();
+    const replaced = await rerunWorktreeSetup(workdir, runSetup, signal);
+    if (replaced.length > 0) {
+      this.logger.info(
+        `[${sessionId}] Set aside another version of ${replaced.length} local file(s) while setting up ${workdir} again`
+      );
+    }
+  }
+
   private async resolveWorktreeSetupConfig(config: SessionConfig) {
     if (config.project?.kind === 'local' && config.project.useWorktree === true) {
       return await readLocalProjectWorktreeSetup(config.project.localProjectId);
     }
     if (config.project?.kind === 'github') {
-      return (
+      return this.approvedSharedScript(
+        config,
         config.worktreeSetup ??
-        (
-          await resolveGitHubRepoWorktreeConfig({
-            token: this.token,
-            workspaceId: this.workspaceId,
-            repoFullName: config.githubRepo,
-            logger: this.logger,
-          })
-        )?.worktreeSetup ??
-        null
+          (
+            await resolveGitHubRepoWorktreeConfig({
+              token: this.token,
+              workspaceId: this.workspaceId,
+              repoFullName: config.githubRepo,
+              logger: this.logger,
+            })
+          )?.worktreeSetup ??
+          null
       );
     }
     return null;
   }
 
+  /**
+   * Resuming an existing conversation never stops on its repositories: a failed checkout,
+   * branch restore, submodule or setup script, or a last directory that no longer exists,
+   * becomes a warning, and the agent continues in a directory this conversation verifiably
+   * owned (or its own default directory). Authorization, cancellation and temporary OS
+   * exhaustion still fail the start.
+   */
   private async prepareSessionWorkdir(
     config: SessionConfig,
     credentials: SessionCredentials = nativeSessionCredentials,
     signal?: AbortSignal
   ): Promise<{ workdir: string | undefined; branchName?: string }> {
+    if (!config.resume) return await this.prepareSessionWorkdirStrict(config, credentials, signal);
+    const authorize = config.authorizeExecutionInputs;
+    const authorizationFailures = new Set<unknown>();
+    if (authorize)
+      config.authorizeExecutionInputs = async (input) => {
+        try {
+          await authorize(input);
+        } catch (error) {
+          authorizationFailures.add(error);
+          throw error;
+        }
+      };
+    let failure: unknown;
+    try {
+      const prepared = await this.prepareSessionWorkdirStrict(config, credentials, signal);
+      if (!prepared.workdir && config.project?.kind === 'local' && !config.projectRun)
+        failure = new Error(
+          `Local project not found in workspace: ${config.project.localProjectId}`
+        );
+      else if (
+        !prepared.workdir ||
+        fs.statSync(prepared.workdir, { throwIfNoEntry: false })?.isDirectory()
+      )
+        return prepared;
+      else failure = new Error(`Working directory no longer exists: ${prepared.workdir}`);
+    } catch (error) {
+      if (authorizationFailures.has(error) || !this.isDegradableResumeFailure(error, signal))
+        throw error;
+      failure = error;
+    } finally {
+      if (authorize) config.authorizeExecutionInputs = authorize;
+    }
+    // Its files are still held aside: the agent would work without them, or elsewhere.
+    const owner = { ...config, sessionId: config.parentSessionId ?? config.sessionId };
+    const target = this.resolveSessionWorktreeTarget({ ...owner, parentSessionId: undefined });
+    if (target && hasHeldFiles(target.manager.getWorktreeHostPath(owner.sessionId!))) {
+      const reason = formatErrorMessage(failure);
+      // Not forced: two checkouts of one branch would undo each other's commits.
+      const hint = /already (?:checked out|used by worktree) at/.test(reason)
+        ? ' Switch that checkout to another branch, then send the message again.'
+        : '';
+      throw new Error(
+        `Could not restore this conversation's reclaimed workspace: ${reason}${hint}`,
+        { cause: failure }
+      );
+    }
+    const workdir = await this.findResumeFallbackWorkdir(config);
+    this.logger.warn(
+      `[${config.sessionId}] Resuming without completing workspace preparation (workdir=${workdir ?? 'default'}): ${formatErrorWithCauses(failure)}`
+    );
+    this.emit('onAgentWarning', config.sessionId!, {
+      source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
+      message: formatErrorMessage(failure),
+    });
+    return { workdir };
+  }
+
+  /** Temporary OS exhaustion keeps its own bounded start retry; cancellation stays fatal. */
+  private isDegradableResumeFailure(error: unknown, signal: AbortSignal | undefined): boolean {
+    return !signal?.aborted && !isTransientSessionStartError(error);
+  }
+
+  /**
+   * A directory this conversation verifiably worked in. Lody-managed directories must
+   * still resolve inside their storage root; the user's own project directory is used only
+   * by a conversation that worked there directly, never by a worktree conversation.
+   */
+  private async findResumeFallbackWorkdir(config: SessionConfig): Promise<string | undefined> {
+    const ownerId = config.parentSessionId ?? config.sessionId!;
+    const isDirectory = (directory: string | null | undefined) =>
+      Boolean(directory && fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory());
+    try {
+      if (config.projectRun) {
+        const root = await containedProjectGroupWorkdir(config.projectRun, ownerId);
+        return root && isDirectory(root) ? root : undefined;
+      }
+      const ownerMeta = await (
+        await this.workspaceDocument.getOrCreateSessionDoc(ownerId)
+      ).getMetaState();
+      const worktreeSession =
+        ownerMeta?.isWorktree === true ||
+        config.project?.kind !== 'local' ||
+        config.project.useWorktree === true;
+      if (!worktreeSession) return isDirectory(config.workdir) ? config.workdir : undefined;
+      const manager = this.resolveSessionWorktreeTarget({
+        ...config,
+        parentSessionId: undefined,
+      })?.manager;
+      if (!manager) return undefined;
+      // Like Project groups, the worktree must resolve to exactly its own managed path.
+      const expected = manager.getWorktreeHostPath(ownerId);
+      const worktree = await fs.promises.realpath(expected).catch(() => null);
+      const reposRoot = await fs.promises.realpath(path.join(getLodyDataDir(), 'repos'));
+      const relative = path.relative(reposRoot, expected);
+      return worktree &&
+        isDirectory(worktree) &&
+        !relative.startsWith('..') &&
+        path.relative(reposRoot, worktree) === relative
+        ? worktree
+        : undefined;
+    } catch (error) {
+      this.logger.debug(
+        `[${config.sessionId}] No verified directory to resume in: ${formatErrorMessage(error)}`
+      );
+      return undefined;
+    }
+  }
+
+  private async prepareSessionWorkdirStrict(
+    config: SessionConfig,
+    credentials: SessionCredentials = nativeSessionCredentials,
+    signal?: AbortSignal
+  ): Promise<{ workdir: string | undefined; branchName?: string }> {
+    const { project } = config;
+    if (project?.kind === 'local' && project.useWorktree === true && !config.workdir) {
+      // Without its project directory a worktree conversation would start somewhere else.
+      const rootPath = await this.resolveLocalProjectRootPath(project.localProjectId);
+      if (rootPath) config.workdir = rootPath;
+    }
     let workdir: string | undefined = config.workdir;
     let branchName: string | undefined;
     const repoId = config.repoId;
@@ -2197,21 +2515,32 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       if (!worktreeAlreadyExisted) {
         config.onPresencePhase?.(
           'git-clone',
-          worktreeTarget.managerConfig.source?.kind === 'github' || Boolean(config.githubRepo)
+          worktreeTarget.managerConfig.source?.kind === 'github' ||
+            worktreeTarget.managerConfig.source?.kind === 'gitlab' ||
+            Boolean(config.githubRepo)
             ? 'Cloning repository'
             : 'Preparing worktree'
         );
       }
+      const worktreeAuth =
+        worktreeTarget.managerConfig.source?.kind === 'gitlab'
+          ? config.gitlabTransport
+            ? ({
+                kind: 'gitlab-config',
+                configEntries: config.gitlabTransport.configEntries,
+              } as const)
+            : undefined
+          : await this.resolveHostGitBrokerAuth(
+              worktreeTarget.managerConfig.source,
+              config,
+              credentials
+            ).then((broker) => (broker ? ({ kind: 'github-broker', broker } as const) : undefined));
       const worktreeInfo = await worktreeManager.createWorktree(
         config.sessionId!,
         config.branch,
         config.restoreBranchName,
         config.worktreeStartPoint,
-        await this.resolveHostGitBrokerAuth(
-          worktreeTarget.managerConfig.source,
-          config,
-          credentials
-        )
+        worktreeAuth
       );
       branchName = worktreeInfo.branch;
       if (!config.deferWorktreeMetaPersistence) {
@@ -2227,46 +2556,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.logger.debug(
         `[${config.sessionId}] Worktree details (branch=${worktreeInfo.branch} head=${worktreeInfo.headSha ?? 'unknown'}): host=${worktreeInfo.hostPath}`
       );
-      const artifactsWereCleaned = hasWorktreeArtifactsCleaned(workdir);
-      if (config.resume && worktreeAlreadyExisted && !artifactsWereCleaned) {
+      if (config.resume && worktreeAlreadyExisted && !needsSetupRerun(workdir)) {
         this.logger.debug(
           `[${config.sessionId}] Skipping worktree setup for restored session because the worktree already exists`
         );
       } else {
-        const setupHistory = createWorktreeScriptHistoryRecorder({
-          sessionDoc,
-          sessionId: config.sessionId!,
-          phase: 'setup',
-          logger: this.logger,
-          backend: await createSessionBackend(sessionDoc),
-          insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
-        });
-        await runWorktreeSetup({
-          config: await this.resolveWorktreeSetupConfig(config),
-          sessionId: config.sessionId!,
-          workspaceId: config.workspaceId,
-          workdir,
-          branch: worktreeInfo.branch,
-          repoFullName: config.githubRepo,
-          localProjectId:
-            config.project?.kind === 'local' ? config.project.localProjectId : undefined,
-          logger: this.logger,
-          events: {
-            // Only a script that actually starts makes this start unsafe to repeat.
-            onStart: async (event) => {
-              this.reportStartStage(config, 'worktree-setup');
-              config.onPresencePhase?.('git-clone', 'Running worktree setup');
-              await setupHistory.onStart?.(event);
-            },
-            onStepStart: (event) => setupHistory.onStepStart?.(event),
-            onOutput: (event) => setupHistory.onOutput?.(event),
-            onStepEnd: (event) => setupHistory.onStepEnd?.(event),
-            onEnd: (event) => setupHistory.onEnd?.(event),
-          },
-        });
-        if (artifactsWereCleaned) {
-          await clearWorktreeArtifactsCleaned(workdir);
-        }
+        await this.setUpWorktree(config, workdir, worktreeInfo.branch, signal);
       }
     } else if (config.parentSessionId) {
       const parentSessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(
@@ -2275,37 +2570,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       const parentMeta = await parentSessionDoc.getMetaState();
       if (parentMeta?.isWorktree) {
         await sessionDoc.setIsWorktree(true);
-        if (workdir && hasWorktreeArtifactsCleaned(workdir)) {
-          const setupHistory = createWorktreeScriptHistoryRecorder({
-            sessionDoc,
-            sessionId: config.sessionId!,
-            phase: 'setup',
-            logger: this.logger,
-            backend: await createSessionBackend(sessionDoc),
-            insertBeforeEntryId: config.worktreeScriptHistoryInsertBeforeEntryId,
-          });
-          await runWorktreeSetup({
-            config: await this.resolveWorktreeSetupConfig(config),
-            sessionId: config.sessionId!,
-            workspaceId: config.workspaceId,
-            workdir,
-            branch: parentMeta.branchName?.trim() ?? config.branch ?? '',
-            repoFullName: config.githubRepo,
-            localProjectId:
-              config.project?.kind === 'local' ? config.project.localProjectId : undefined,
-            logger: this.logger,
-            events: {
-              onStart: async (event) => {
-                this.reportStartStage(config, 'worktree-setup');
-                await setupHistory.onStart?.(event);
-              },
-              onStepStart: (event) => setupHistory.onStepStart?.(event),
-              onOutput: (event) => setupHistory.onOutput?.(event),
-              onStepEnd: (event) => setupHistory.onStepEnd?.(event),
-              onEnd: (event) => setupHistory.onEnd?.(event),
-            },
-          });
-          await clearWorktreeArtifactsCleaned(workdir);
+        if (workdir && needsSetupRerun(workdir)) {
+          const branch = parentMeta.branchName?.trim() ?? config.branch ?? '';
+          await this.setUpWorktree(config, workdir, branch, signal);
         }
       }
       this.logger.debug(
@@ -2375,6 +2642,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       workspaceId: this.workspaceId,
       selectedIds,
       env: this.mcpEnvironmentFor(requesterUserId),
+      mayRunStdio: (entry) => this.mayRunSharedExecution(stdioApprovalItem(entry)!),
     });
   }
 
@@ -2576,6 +2844,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (resolved.project?.kind === 'github' && !resolved.repoId) {
       resolved.repoId = deriveRepoIdFromGitHubRepo(resolved.project.repoFullName);
       resolved.githubRepoUrl = buildGitHubCloneUrl(resolved.project.repoFullName);
+    } else if (resolved.project?.kind === 'gitlab' && !resolved.repoId) {
+      resolved.repoId = deriveRepoIdFromGitLabRepo(resolved.project.remoteRepo);
     }
     const target = this.resolveSessionWorktreeTarget(resolved as SessionConfig);
     if (!target || !resolved.sessionId) return;
@@ -2612,6 +2882,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     const existing = this.archiveObservations.get(sessionId);
     if (existing) {
       existing.repeat = true;
+      // If an earlier archive for this session is still waiting in the queue,
+      // release it immediately so a restore does not wait behind the backlog.
+      this.supersedeQueuedArchive(sessionId);
       return existing.done;
     }
 
@@ -2663,6 +2936,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     archived: boolean,
     signal?: AbortSignal
   ): Promise<AgentSessionWarning | undefined> {
+    if (!archived) this.supersedeQueuedArchive(sessionId);
     return await this.enqueueArchiveTransition(sessionId, signal, (transitionSignal) =>
       this.applyNativeSessionArchive(sessionId, archived, transitionSignal)
     );
@@ -2714,6 +2988,77 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     );
   }
 
+  /**
+   * Drops a not-yet-started queued archive for `sessionId` without consuming a
+   * concurrency slot, allowing an incoming restore to re-enter at high priority.
+   */
+  private supersedeQueuedArchive(sessionId: SessionId): void {
+    for (let i = this.nativeArchiveSyncQueue.length - 1; i >= 0; i -= 1) {
+      const entry = this.nativeArchiveSyncQueue[i]!;
+      if (entry.sessionId === sessionId && entry.archived) {
+        this.nativeArchiveSyncQueue.splice(i, 1);
+        entry.supersede();
+      }
+    }
+  }
+
+  /**
+   * Caps simultaneous standalone ACP archive/restore child processes during bulk
+   * archives while letting restores jump ahead of queued archives and aborting
+   * queued waiters immediately on shutdown.
+   */
+  private async runBoundedNativeArchiveSync<T>(
+    sessionId: SessionId,
+    archived: boolean,
+    signal: AbortSignal | undefined,
+    work: () => Promise<T>
+  ): Promise<T | undefined> {
+    const MAX_CONCURRENT_NATIVE_ARCHIVE_SYNCS = 4;
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+
+    if (this.activeNativeArchiveSyncs < MAX_CONCURRENT_NATIVE_ARCHIVE_SYNCS) {
+      this.activeNativeArchiveSyncs += 1;
+    } else {
+      const acquired = await new Promise<boolean>((resolve, reject) => {
+        const priority = archived ? 0 : 1;
+        const entry = {
+          sessionId,
+          archived,
+          priority,
+          wake: () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(true);
+          },
+          supersede: () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(false);
+          },
+        };
+        const onAbort = () => {
+          const index = this.nativeArchiveSyncQueue.indexOf(entry);
+          if (index >= 0) this.nativeArchiveSyncQueue.splice(index, 1);
+          reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+        };
+        const insertAt = this.nativeArchiveSyncQueue.findIndex(
+          (queued) => queued.priority < priority
+        );
+        if (insertAt === -1) this.nativeArchiveSyncQueue.push(entry);
+        else this.nativeArchiveSyncQueue.splice(insertAt, 0, entry);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      if (!acquired) return undefined;
+    }
+
+    try {
+      if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+      return await work();
+    } finally {
+      const next = this.nativeArchiveSyncQueue.shift();
+      if (next) next.wake();
+      else this.activeNativeArchiveSyncs -= 1;
+    }
+  }
+
   private async applyNativeSessionArchive(
     sessionId: SessionId,
     archived: boolean,
@@ -2731,34 +3076,53 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     );
     if (!provider || provider.id !== meta.agentConfigId || provider.machineId !== this.machineId)
       return;
-    const managedProfile = await resolveProfileForProvider(
-      { workspaceId: this.workspaceId, machineId: this.machineId },
-      provider
-    );
-    const result = await this.syncAgentSessionArchive({
-      cliType: provider.cliType,
-      agentType: provider.agentType,
-      customAcp: provider.customAcp,
-      runtimeOverrides: provider.runtimeOverrides,
-      agentConfigId: provider.id,
-      magpieGatewayUrl: provider.magpieGatewayUrl,
-      managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
-      env: withoutElectronBootstrapCredentials({ ...process.env, ...provider.env }),
-      nativeSessionId,
-      archived,
-      signal,
-      logger: this.logger,
-      shouldApply: async () => {
-        const current = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
-        const latest = current?.meta as SessionMeta | undefined;
-        return (
-          !isLoroRepoDocDeleted(current) &&
-          latest?.machineId === this.machineId &&
-          latest.agentConfigId === provider.id &&
-          (latest.isArchived === true) === archived &&
-          resolveSessionAcpTargetId(latest) === nativeSessionId
-        );
-      },
+    const result = await this.runBoundedNativeArchiveSync(sessionId, archived, signal, async () => {
+      // Re-check live metadata after waiting in the queue so a superseded
+      // archive never resolves profiles or spawns an ACP child process.
+      const currentSnapshot = await this.workspaceDocument.repo.getDocMeta(
+        getSessionRoomId(sessionId)
+      );
+      const currentMeta = currentSnapshot?.meta as SessionMeta | undefined;
+      if (
+        !currentMeta ||
+        isLoroRepoDocDeleted(currentSnapshot) ||
+        currentMeta.machineId !== this.machineId ||
+        currentMeta.agentConfigId !== provider.id ||
+        (currentMeta.isArchived === true) !== archived ||
+        resolveSessionAcpTargetId(currentMeta) !== nativeSessionId
+      ) {
+        return undefined;
+      }
+      const managedProfile = await resolveProfileForProvider(
+        { workspaceId: this.workspaceId, machineId: this.machineId },
+        provider
+      );
+      if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+      return await this.syncAgentSessionArchive({
+        cliType: provider.cliType,
+        agentType: provider.agentType,
+        customAcp: provider.customAcp,
+        runtimeOverrides: provider.runtimeOverrides,
+        agentConfigId: provider.id,
+        magpieGatewayUrl: provider.magpieGatewayUrl,
+        managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
+        env: withoutElectronBootstrapCredentials({ ...process.env, ...provider.env }),
+        nativeSessionId,
+        archived,
+        signal,
+        logger: this.logger,
+        shouldApply: async () => {
+          const current = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+          const latest = current?.meta as SessionMeta | undefined;
+          return (
+            !isLoroRepoDocDeleted(current) &&
+            latest?.machineId === this.machineId &&
+            latest.agentConfigId === provider.id &&
+            (latest.isArchived === true) === archived &&
+            resolveSessionAcpTargetId(latest) === nativeSessionId
+          );
+        },
+      });
     });
     if (archived && result === 'unsupported')
       return {
@@ -2817,7 +3181,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       sessionId: SessionId,
       requestId: string,
       request: RequestPermissionRequest,
-      agentClient: AgentClient
+      agentClient: AgentClient,
+      signal?: AbortSignal
     ) => Promise<RequestPermissionResponse>
   ) {
     this.requestPermissionHandler = handler;

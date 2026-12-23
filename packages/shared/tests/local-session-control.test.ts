@@ -20,6 +20,39 @@ const {
 };
 
 describe('local session control node validators', () => {
+  it('keeps the launchable version and a separate update across desktop control guards', () => {
+    const scope = { machineId: 'machine-1', agentType: 'codex' };
+    const request = { type: 'machine/acp-binary-status', ...scope, workspaceId: 'workspace-1' };
+    const response = {
+      type: 'machine/acp-binary-status_response',
+      ...scope,
+      success: true,
+      status: 'installed',
+      version: '1.0',
+    };
+    const runtimeUpdate = { targetVersion: '1.1', phase: 'downloading', percent: 42 };
+    for (const check of [
+      isLocalSessionControlRequest,
+      isLocalSessionControlRequestCjs,
+      (value: unknown) => LocalSessionControlRequestSchema.safeParse(value).success,
+    ]) {
+      expect(check(request)).toBe(true);
+      expect(check({ ...request, includeRuntimeUpdate: true })).toBe(true);
+      expect(check({ ...request, includeRuntimeUpdate: '1.1' })).toBe(false);
+    }
+    for (const check of [
+      isLocalSessionControlResponse,
+      isLocalSessionControlResponseCjs,
+      (value: unknown) => LocalSessionControlResponseSchema.safeParse(value).success,
+    ]) {
+      expect(check(response)).toBe(true);
+      expect(check({ ...response, runtimeUpdate })).toBe(true);
+      for (const invalid of [{ percent: 102 }, { targetVersion: '' }, { phase: 'installed' }]) {
+        expect(check({ ...response, runtimeUpdate: { ...runtimeUpdate, ...invalid } })).toBe(false);
+      }
+    }
+  });
+
   it('lets desktop prepare and resolve local images across both IPC guards', () => {
     const scope = { machineId: 'machine-1', workspaceId: 'workspace-1', sessionId: 'session-1' };
     const image = {
@@ -87,6 +120,40 @@ describe('local session control node validators', () => {
           })
         ).toBe(true);
       }
+    }
+  });
+
+  it('admits local Today asset store and resolve in both validators and the schema', () => {
+    const scope = {
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1',
+      assetId: 'ta_01JF0000000000000000000000',
+    };
+    const store = {
+      ...scope,
+      type: 'today/asset-store-local',
+      mime: 'image/png',
+      base64: 'iVBORw0KGgo=',
+    };
+    const resolve = { ...scope, type: 'today/asset-resolve-local' };
+    for (const validate of [isLocalSessionControlRequest, isLocalSessionControlRequestCjs]) {
+      expect(validate(store)).toBe(true);
+      expect(validate(resolve)).toBe(true);
+      expect(validate({ ...store, mime: 'image/svg+xml' })).toBe(false);
+      expect(validate({ ...store, base64: '' })).toBe(false);
+      expect(validate({ ...resolve, assetId: '../escape' })).toBe(false);
+      expect(validate({ ...resolve, workspaceId: '' })).toBe(false);
+    }
+    expect(LocalSessionControlRequestSchema.safeParse(store).success).toBe(true);
+    expect(
+      LocalSessionControlRequestSchema.safeParse({ ...resolve, assetId: 'ta_x' }).success
+    ).toBe(false);
+    for (const validate of [isLocalSessionControlResponse, isLocalSessionControlResponseCjs]) {
+      expect(validate({ type: 'today/asset-store-local_response', success: true })).toBe(true);
+      expect(
+        validate({ type: 'today/asset-resolve-local_response', success: true, path: '/x/ta' })
+      ).toBe(true);
+      expect(validate({ type: 'today/asset-resolve-local_response', success: true })).toBe(false);
     }
   });
 

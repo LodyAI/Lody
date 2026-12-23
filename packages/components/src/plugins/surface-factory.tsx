@@ -26,7 +26,7 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
 
   const bindings: ClientHostBindings = {
     ...hooks,
-    ...settingsFields(entry, signal, hooks.resolveMachine),
+    ...settingsFields(entry, signal, hooks.resolveMachineConfig ?? hooks.resolveMachine),
     SidebarRow: ({ icon, label, trailing, onClick, selected }) => (
       <NavButton
         isMobile={useIsMobile()}
@@ -247,6 +247,14 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
           if (s.trailing) add('trailing', s.id, s.trailing);
           if (s.hoverCard) add('hover', s.id, s.hoverCard);
         },
+      },
+    },
+    files: {
+      registerEditor({ extensions, Component, icon }) {
+        const iconUrl = icon ? assets.url(icon) : undefined;
+        for (const extension of extensions) {
+          add('fileEditor', extension.toLowerCase(), Component, undefined, undefined, iconUrl);
+        }
       },
     },
     screens: {

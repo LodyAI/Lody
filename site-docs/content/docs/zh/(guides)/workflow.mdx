@@ -1,40 +1,169 @@
 ---
-title: 工作流推荐
-description: 使用推荐 Lody 工作流划分任务、并行运行 Agent、审阅 diff、创建 PR 并归档已完成会话。
+title: 推荐工作流
+description: 打造高杠杆的 Lody 研发工作流：结合隔离 Worktree 并行、@Agent 角色组建 Agent Team、Prompt 快捷指令沉淀常用模板、Today 笔记、实时预览、Automations 与原生移动端无缝协作。
 ---
 
-# 工作流推荐
+# 推荐工作流
 
-Lody 当前是采用 [GitHub 集成](/zh/docs/github) 和 [worktree](/zh/docs/worktrees) 作为基本的核心功能，所以推荐用户以此作为基本的工作流。
+Lody 围绕**并行、可审阅且可沉淀复用的 Agent 协作**设计：与其把复杂需求硬塞进一条长对话，不如把工作拆成聚焦任务，在隔离 [Worktree](/zh/docs/worktrees) 中并行推进，用 `@角色` 驱动一支分工明确的 Agent Team，并把高频好用的指令沉淀成全团队共用的 [Prompt 快捷指令](/zh/docs/prompt-shortcuts)。
 
-进行实践之前，请先完成 Lody 的[配置](/zh/docs/quickstart)。
+开始之前，建议先完成[快速开始](/zh/docs/quickstart)并跑通[第一次会话](/zh/docs/first-session)。
 
-## 需求划分
+## 日常开发 5 步闭环
 
-由于 Agent 的最大上下文限制，一般来说 vibe coding 开发多个并行的小功能的效果将优于一个复杂的大功能。当你进行开发之前请思考清楚原子功能划分，这样我们就可以利用到 worktree 的天然文件隔离的好处，进行并行地功能开发，从而节省开发时间和减少等待时间。
+<Steps>
+<Step>
 
-## 并行开发
+### 1. 拆解需求，用 Today 或 Prompt 快捷指令快速起手
 
-划分好功能或修复需求之后，我们可以直接将一个功能或修复需求在主页对话框中描述给 Lody，当前的工作流的原则就是每个对话将对应一个功能或修复，也就是对应一个 PR。你可以启动任意数量的并行对话，这取决你的机器性能和你的上下文切换的疲惫程度。隔离 Worktree、混用 Agent、以及团队可见性，见[并行 Coding Agents](/zh/docs/parallel-agents)。
+坚持**一个会话 = 一个聚焦改动**（单个 Bug 修复、一次重构或一个 PR/MR）。范围清晰时，Agent 上下文更干净，你审阅 Diff 也更快。
 
-Lody 结束一轮对话之后会发送[推送](/zh/docs/notification)，点击推送将会跳转到对应会话，如果你对编码很熟悉，你可以直接点击下方的文件变更来确认结果。如果你不熟悉代码，你可以点击左侧 sidebar 对应会话下方的分支名进行复制。在你习惯的开发环境中切换到对应分支进行端到端的测试。
+- **在 Today 中随手捕捉：** 平时把想法、待办和草稿记在 [Today 每日笔记](/zh/docs/today)里，准备执行时选中条目点击**转换为任务**——Lody 会把该节点及子节点预填进输入框，发送后替换为带实时状态的会话引用。
+- **用 Prompt 快捷指令一键起手：** 面对排障、PR 梳理、发布核查等高频任务，直接在输入框输入 `/<slug>` 展开已保存的 [Prompt 快捷指令](/zh/docs/prompt-shortcuts)，内置的 `@角色`、`$技能` 和 `@文件` 引用一步到位。
 
-基本通过之后可以点击对话上方的创建 PR 按钮，Lody 将自动创建PR，描述完整的需求和实现方案。并且将对应的 PR 与当前的对话关联。你可以直接点击上方关联后的 PR 按钮跳转到 GitHub 的 PR 界面。
+</Step>
+<Step>
 
-## AI Review 循环
+### 2. 用 Worktree 并行推进，或 `@角色` 调度 Agent Team
 
-如果你使用 Claude Code、Codex 或是 Devin 等，并将其关联到仓库中，他们将会对每个 PR 进行详细的 Review。收到对应的 Review 结果之后你可以直接在 Lody 中对话例如 `拉取PR评论，分析其正确性，正确就修复并且设为 resolved，否则评论理由`。 Lody 将自动拉取 PR 的所有评论，进行判断和修复，然后 push 修复 commit。这将被动触发（或者你手动 @ 触发）下一轮的 AI Review，循环直到没有明显的错误。
+从主页输入框同时发起多个独立任务。每个 GitHub 和 GitLab 会话都有独立的 [Worktree](/zh/docs/worktrees) 和分支，并行改代码互不覆盖。本地项目默认直接使用原目录：并行跑任务前，请先在输入框勾选 **Worktree**。
 
-## 归档已完成的会话
+- **全面支持主流代码托管与本地仓库：** 同时支持 [GitHub](/zh/docs/github)、[GitLab](/zh/docs/gitlab) 和[本地项目](/zh/docs/local-project)。
+- **自由混用不同 Agent：** 同一个工作区里可以一边用 Claude Code 做核心重构，一边让 Codex 补单测、Antigravity 调界面、Kimi Code 写文档。
+- **用 `@角色` 组织 Agent Team 协作：** 当任务横跨多个仓库或需要「实现 + 独立审查 + 更新文档」协作时，只需在一个主会话中 `@fixer`、`@reviewer`、`@docs` 委派对应的 [Agent 角色](/zh/docs/agent-roles)。子会话自动折叠在父会话下方、不刷未读红点，完成后自动向主会话投递回执并唤醒推进（详见[多 Agent 协作指南](/zh/docs/agent-collaboration)）。
 
-当 PR 被合并，这意味着当前会话已经完成了它的职责，除非是又发现相关的 bug，否则我们不建议当前会话再继续进行其他功能的开发。你可以在 sidebar 中点击会话的[归档按钮](/zh/docs/session#归档会话)，将会话从列表中移除。
+<SessionListPreview locale="zh" />
 
-归档可能回收托管工作树目录，同时保留对话和本地分支。请先把需要的 ignored 文件另存到 worktree 之外；详见[工作树保留与恢复](/zh/docs/worktrees#automatic-cleanup)。
+</Step>
+<Step>
 
-## 定期彻底删除会话
+### 3. 逐轮审阅 Diff、预览与 GenUI，运行中随时排队纠偏
 
-不再需要对话时，可以在归档界面中[删除会话](/zh/docs/session#删除会话)以永久删除历史。此操作不会删除保留的本地 Git 分支及其备份提交，也不代表回收全部仓库存储空间。
+每轮执行完成后，Lody 会发送[通知](/zh/docs/notification)，并在回复下方列出当轮改动文件与增删行数。
 
-## 非 GitHub 项目
+- **精准代码反馈：** 审阅逐轮补丁并添加[行评论](/zh/docs/diff-viewer)，点击**发送到聊天**让 Agent 按精确文件与行号修正。
+- **视觉与交互验收：** 在右侧打开 [Lody 预览](/zh/docs/preview)测试 Web 页面或移动模拟器并圈选批注；需要权衡架构方案或看发布指标时，直接让 Agent 用 [GenUI](/zh/docs/genui) 生成交互面板。
+- **不必干等空闲：** Agent 运行中可提前排队发送后续指令、就地编辑排队草稿，或用 [Slash 命令中心（`/`）](/zh/docs/slash-commands)在句中切换 `/model`、`/role` 和 `/mcp`。
 
-以上工作流最适合托管在 GitHub 的项目。对于非 GitHub 项目，可以将目录添加为[本地工作目录](/zh/docs/local-project)。本地项目仍支持对话、文件列表、diff 审阅、移动端访问和 Lody Preview，但不包含 GitHub PR 与 CI 自动化能力。
+<ConversationDiffPreview locale="zh" />
+
+</Step>
+<Step>
+
+### 4. 交叉评审、自动化交付，离桌用手机无缝跟进
+
+改动成型后，把重复的验证和交付交给 Lody：
+
+- **跑一轮独立 `@reviewer` 评审：** 在对话中 `@reviewer` 让独立上下文审查当前分支，或用 [Lody Review](/zh/docs/lody-review) 生成可离线分享的独立 HTML 审查报告。
+- **自动化等待与交付：** 创建 PR / MR 后开启[自动交付](/zh/docs/automations)（`/auto-delivery`），自动将草稿标记为可评审、等待 CI、修复失败检查（含 GitHub Merge Queue 检查）和合并冲突并在通过后合入；也能注册自定义 [Automations](/zh/docs/automations) 监听构建、部署或外部接口状态。
+- **离桌不中断：** 在电脑或远程服务器上通过 [Daemon 模式](/zh/docs/cli#daemon-模式)保持在线，外出时直接用[原生 iOS 与 Android 应用](/zh/docs/mobile)批复权限、审 Diff 并继续对话。
+
+</Step>
+<Step>
+
+### 5. 标记完成并归档，回收 Worktree
+
+PR / MR 合入（或任务完成）后，在侧边栏将会话标记为已完成或直接**归档**，也可以在[自动化设置](/zh/docs/automations)中开启**合并后自动归档**。
+
+归档会清空活跃列表并回收托管 [Worktree](/zh/docs/worktrees) 目录占用的磁盘空间，同时保留完整对话历史与本地 Git 分支。如有未跟踪或被忽略的构建产物需要留存，请先移出 Worktree 目录。
+
+</Step>
+</Steps>
+
+## 四个越用越省力的进阶习惯
+
+跑通日常闭环后，下面四个习惯能把 Lody 从「多标签聊天工具」升级为可复用的团队工程体系：
+
+### 1. 用 `@Agent 角色` 组建你的专属 Agent Team
+
+与其每次开会话都重复交代机器、Provider、模型、权限和审查标准，不如先在 **设置 → 角色** 创建 3–4 个分工明确的 [Agent 角色](/zh/docs/agent-roles)（如 `@architect`、`@fixer`、`@reviewer`、`@docs`），填好简洁的**描述**与可选的角色记忆。
+
+之后在一条主会话里即可像带团队一样直接统筹派活：
+
+```text
+查看 PR #218 及关联 Issue。
+
+1. 让 @fixer 在新 Worktree 中复现边界问题，提交最小修复并补齐单测。
+2. 让 @reviewer 对 @fixer 的提交做一轮只读审查，并把 P0/P1 意见直接发回给 @fixer 修正。
+3. 待 @reviewer 确认通过后，如涉及行为变更，让 @docs 同步更新对应用户文档。
+4. 汇总最终提交、测试结果，以及需要我拍板的事项。
+```
+
+每个角色都按各自冻结的机器、模型和权限边界并行执行，子会话安静折叠在主会话之下，只有在产出就绪或需要人工决策时才提醒你。
+
+### 2. 把高频多步提示词沉淀为 Prompt 快捷指令（`/slug`）
+
+只要发现自己把一段好用的多步提示词敲了第二遍，就立刻前往 **设置 → Prompt** 将它存成 [Prompt 快捷指令](/zh/docs/prompt-shortcuts)。
+
+- **直接固化动态引用：** 在模板中直接内嵌 `@角色`（一条命令拉起 Agent Team）、`$技能`（固化团队规范）、`@文件` 和 `#Issue` / `#PR`。
+- **按需限定作用域：** 通用模板不限作用域全工作区可用；仓库专属模板可限定**项目 / 机器 / Agent**，让 `/` 菜单始终清爽精准。
+- **一人沉淀，全员受益：** Prompt 快捷指令自动同步到工作区每位成员的桌面端、Web 与原生 iOS / Android 客户端。
+
+| 推荐模板命令 | 适用范围 | 模板内容示例 |
+| --- | --- | --- |
+| **`/review-loop`** | 全工作区 | 固化 `@reviewer` 与实现会话的审查修复闭环（含最多两轮上限） |
+| **`/triage`** | 指定 GitHub 仓库 | 梳理未关闭 PR/Issue、去重排依赖、复用活跃会话并分派 `@fixer` |
+| **`/release-check`** | 指定仓库 + Agent | 组合 `$release-checklist` 技能、关键配置 `@文件` 与 [GenUI](/zh/docs/genui) 发布就绪看板 |
+
+### 3. 将 Prompt 快捷指令与 Skills、定时任务联动
+
+把代码规范、审查标准和发布清单用 [`SKILL.md`](/zh/docs/skills) 随仓库做版本管理，再在 Prompt 快捷指令和 Agent 角色中引用 `$skill`，避免规范在多份模板间漂移。
+
+对于每周依赖检查、不稳定单测排查、项目日报等周期性工作，直接交给绑定了 Agent 角色的[定时任务](/zh/docs/scheduled-tasks)，或用 [Automations](/zh/docs/automations) 挂接条件监听自动唤醒。
+
+### 4. 打通键盘、CLI 与外部 Agent 入口
+
+- **键盘流加速：** 在会话内用 [`/` Slash 命令中心](/zh/docs/slash-commands)句中调整 `/model`、`/role`、`/mcp` 和触发各类 `⋯` 操作，配合[快捷键](/zh/docs/keyboard-shortcuts)全键盘切换。
+- **外部 Bot / Agent 联动：** 如果你平时也在 Grok Bot、Muse 或独立终端 Agent 中发指令，安装官方 [`lody-cli` 技能](/zh/docs/lody-skills)，即可直接通过 `lody session create --agent-role` 把任务派发给你在 Lody 中配置的 Agent 角色。
+
+## 如何选择并行与分叉方式
+
+Lody 提供六种拆分、并行与交接方式，按场景选最轻量的一种即可：
+
+| 方式 | 工作目录与文件 | 继承的上下文 | 适用场景 |
+| --- | --- | --- | --- |
+| **新建会话** | 独立 [Worktree](/zh/docs/worktrees)（或所选项目目录） | 无，全新上下文 | 相互独立的功能、修 Bug 与并行 PR/MR |
+| **Fork 到新 Worktree** | 从已提交 `HEAD` 切出新隔离 Worktree | 截至分叉回复的对话历史 | 保留当前改动的同时，另开方案对比实现 |
+| **Fork 到当前工作区** | 与原会话共用目录及未提交修改（新标签页） | 截至分叉回复的对话历史 | 在同一改动现场并行补测试、写文档或做排查 |
+| **Side Chat（侧栏对话）** | 右侧栏共用当前目录 | 最近一轮有效回复 | 临时追问、局部复核，不打乱主对话节奏 |
+| **多 Agent 协作编排** | 子标签页或跨机器独立 Worktree | 明确任务指令 + 自动完成回执 | 让主 Agent 用 `@角色` 委派子任务并循环评审（[指南](/zh/docs/agent-collaboration)） |
+| **现场交接给同事** | 完全同一个 Worktree、分支与 Diff | 完整实时对话 | 邀请队友直接进入当前会话接着推进（[指南](/zh/docs/session-handoff)） |
+
+## 常见问题
+
+### 同时开几个并行会话比较合适？
+
+建议先从 2–3 个独立任务开始。大多数人的瓶颈在于审阅 Diff 的精力，而不是机器能跑多少个 Agent。并行跑重型编译或测试时，可在[设备资源监控](/zh/docs/device-resource-monitoring)中查看 CPU 与内存占用。
+
+### 什么时候该用 Prompt 快捷指令、Agent 角色，还是 Skills？
+
+需要用 `/slug` 一键展开的可复用**提示词模板**（包括多 Agent `@角色` 协作流程）存成 **[Prompt 快捷指令](/zh/docs/prompt-shortcuts)**；需要固定**执行配置**（机器 + Provider + 模型 + 权限 + 身份）和委派目标时用 **[Agent 角色](/zh/docs/agent-roles)**；需要随仓库 Git 版本化维护的 `SKILL.md` 规范手册时用 **[Skills 技能](/zh/docs/skills)**。
+
+### GitLab 和纯本地 Git 仓库也能用这套工作流吗？
+
+可以。[GitLab](/zh/docs/gitlab) 同样支持 Worktree、MR、CI 追踪和自动交付；[本地项目](/zh/docs/local-project)也支持隔离 Git Worktree、逐轮 Diff、行评论、内嵌终端与 Lody 预览，只有托管平台的 PR/MR 自动化需要绑定 GitHub 或 GitLab 远端。
+
+### PR 合入后，还要在同一个会话里继续做新需求吗？
+
+不建议。任务完成后顺手归档可以释放托管 Worktree，并避免新需求背负旧上下文。历史对话和本地分支都会保留，随时可在归档列表中查阅或恢复。
+
+### 中途遇到模型额度上限怎么办？
+
+在[自动化设置](/zh/docs/automations)中开启**容量恢复后继续**，Lody 会在额度恢复后自动续跑；也可以直接在输入框运行配置里中途切换同一台机器上的其他 Agent 继续当前对话（详见[会话](/zh/docs/session)）。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/agent-collaboration" title="多 Agent 协作指南">
+    获取跨仓库、跨机器调度 `@角色` 团队的实战协作模板。
+  </Card>
+  <Card href="/zh/docs/prompt-shortcuts" title="Prompt 快捷指令">
+    把常用 `/命令` 模板连同作用域与 `@角色`、`$技能`、`@文件` 引用保存到工作区。
+  </Card>
+  <Card href="/zh/docs/agent-roles" title="Agent 角色">
+    配置专属的 `@fixer`、`@reviewer` 与 `@docs` 角色预设与角色记忆。
+  </Card>
+  <Card href="/zh/docs/automations" title="Automations 与自动交付">
+    自动监听长任务、修复 CI 与 Merge Queue 失败并在合入后自动归档。
+  </Card>
+</Cards>

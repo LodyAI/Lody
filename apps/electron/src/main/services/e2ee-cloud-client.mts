@@ -95,6 +95,7 @@ const contentToken = z.object({
     .optional(),
   bucketId: z.string().min(1),
   gatewayBaseUrl: z.string().url(),
+  routeCandidates: z.array(z.string().max(32)).max(8).optional(),
   expiresIn: z.number().int().positive().max(900),
   expiresAt: nonnegative
 })
@@ -287,7 +288,7 @@ export class E2eeCloudDiagnosticError extends BackendError {
 /** Account pairing relay refusals the new device explains (see `PAIRING_REFUSALS`):
  * the deployment has account pairing switched off, or the account submitted too
  * many new requests this hour. Only the mapped code leaves; the server text does not. */
-type AccountPairingRelayRefusal = 'pairing-unavailable' | 'pairing-rate-limited'
+type AccountPairingRelayRefusal = 'pairing-unavailable' | 'pairing-rate-limited' | 'pairing-used'
 const accountPairingRefusals = new Map<string, AccountPairingRelayRefusal>([
   ['e2ee_account_pairing_disabled', 'pairing-unavailable'],
   ['e2ee_account_pairing_rate_limited', 'pairing-rate-limited']
@@ -298,8 +299,11 @@ export class E2eeAccountPairingRefusedError extends BackendError {
   }
 }
 
-/** Member-invitation refusals an administrator acts on; only the mapped code leaves. */
-const memberInvitationRefusals = new Set(['e2ee_member_invitation_request_pending'])
+/** Member-invitation refusals an administrator or applicant acts on; only mapped codes leave. */
+const memberInvitationRefusals = new Set([
+  'e2ee_member_invitation_request_pending',
+  'already_member'
+])
 export class E2eeMemberInvitationRefusedError extends BackendError {
   constructor(readonly code: string) {
     super({ service: 'E2eeCloud', reason: 'unavailable' })
@@ -310,6 +314,13 @@ export class E2eeSelfServiceRateLimitedError extends BackendError {
   readonly kind = 'self-service-rate-limited' as const
   constructor(readonly retryAt: number) {
     super({ service: 'E2eeCloud', reason: 'unavailable' })
+  }
+}
+
+/** The service refused a ledger record that does not extend the current tail. */
+export class E2eeTransitionRefusedError extends BackendError {
+  constructor() {
+    super({ service: 'E2eeCloud', reason: 'unauthorized' })
   }
 }
 
@@ -351,6 +362,7 @@ function requestFailure(error: unknown): BackendError {
   const result = z.object({ data: z.object({ code: z.string() }) }).safeParse(error)
   const code = result.success ? result.data.data.code : ''
   if (code === 'e2ee_recovery_vault_disabled') return new E2eeRecoveryDisabledError()
+  if (code === 'e2ee_unauthorized_transition') return new E2eeTransitionRefusedError()
   if (
     code === 'workspace_transfer_active_subscription' ||
     code === 'workspace_transfer_payment_required'
@@ -1061,6 +1073,14 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
       return request(
         (client) => client.mutation(api.e2eeAccountPairing.submit, original),
         pairingSummary
+      ).pipe(
+        Effect.mapError((error) =>
+          original.direction === 'approver-shows' &&
+          error instanceof BackendError &&
+          error.reason === 'conflict'
+            ? new E2eeAccountPairingRefusedError('pairing-used')
+            : error
+        )
       )
     },
     pairingRead: (requestInput: E2eeAccountPairingRequests['read']) => {

@@ -1,4 +1,5 @@
 import { GLOBAL_SHORTCUT_DEFAULTS, type GlobalShortcutId } from '@lody/shared';
+import { shouldTriggerGlobalSlashComposer } from '../slash-hub-trigger';
 import type { KeyBinding, Platform, Runtime } from './types';
 
 export type ShortcutCommandId =
@@ -10,11 +11,13 @@ export type ShortcutCommandId =
   | 'workspace.openSettings'
   | 'session.new'
   | 'today.open'
+  | 'prs.open'
   | 'session.archiveCurrent'
   | 'sidebar.toggle'
   | 'session.toggleCurrentPinned'
   | 'session.searchCurrent'
   | 'session.focusInput'
+  | 'session.openSlashHub'
   | 'session.toggleExplorerSidebar'
   | 'session.copyCurrentBranch'
   | 'session.copyUrl'
@@ -39,6 +42,7 @@ export type ShortcutCommandId =
   | 'session.cycleProvider'
   | 'session.cycleModel'
   | 'session.cycleThinkEffort'
+  | 'session.togglePlan'
   | 'mention.toggleSessionProjectScope';
 
 type CommandKeybindings = Array<string | KeyBinding>;
@@ -73,6 +77,7 @@ export const COMMAND_SHORTCUTS: Record<ShortcutCommandId, CommandKeybindings> = 
   // preventDefault), unlike ⌘D (bookmark; duplicate-line in editors) or ⌘⌥D (macOS
   // Dock toggle; AltGr+D on Windows layouts).
   'today.open': ['Mod+Shift+d'],
+  'prs.open': [],
   'session.archiveCurrent': ['Mod+Alt+a'],
   'sidebar.toggle': ['Mod+b'],
   'session.toggleCurrentPinned': ['Mod+Alt+p'],
@@ -80,6 +85,12 @@ export const COMMAND_SHORTCUTS: Record<ShortcutCommandId, CommandKeybindings> = 
   // Desktop ⌘L focuses the composer. On web the browser owns ⌘L (Open Location),
   // so leave it unbound — the hint chip follows the resolved binding.
   'session.focusInput': [electron('Mod+l')],
+  'session.openSlashHub': [
+    {
+      key: '/',
+      when: (event) => shouldTriggerGlobalSlashComposer(event),
+    },
+  ],
   'session.toggleExplorerSidebar': ['Mod+Alt+b'],
   'session.copyCurrentBranch': ['Alt+Shift+b'],
   'session.copyUrl': ['Alt+Shift+c'],
@@ -117,6 +128,11 @@ export const COMMAND_SHORTCUTS: Record<ShortcutCommandId, CommandKeybindings> = 
   'session.cycleProvider': [],
   'session.cycleModel': [],
   'session.cycleThinkEffort': [],
+  // ⌥⇧P toggles plan mode while the composer is focused: P for plan, and the
+  // plain Tab family is already spoken for (Tab accepts a suggestion or
+  // commits a mention, ⇧Tab cycles the agent mode, both mirrored in the
+  // mention menu contract). Not taken by any other binding.
+  'session.togglePlan': [whileComposerFocused('Alt+Shift+p')],
   'mention.toggleSessionProjectScope': [],
 };
 

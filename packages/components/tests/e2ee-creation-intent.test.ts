@@ -1,3 +1,4 @@
+import { addPhonePromptOffered } from '../src/lib/e2ee-add-phone-prompt';
 import { describe, expect, it } from 'vitest';
 import {
   createPreparedE2eeWorkspace,
@@ -219,6 +220,7 @@ describe('archiving saved creation requests', () => {
     const created = await createPreparedE2eeWorkspace(port, localStorage, first);
     expect(created.workspaceId).toBe('workspace-1');
     expect(readE2eeGenesisPin(localStorage, 'account-A', 'workspace-1')).toBe(hash);
+    expect(addPhonePromptOffered(localStorage, 'account-A', 'workspace-1')).toBe(true);
     // The completed request leaves both lists; the other archived request is untouched.
     expect(listPendingE2eeWorkspacesByArchive(localStorage, 'account-A')).toEqual({
       active: [],
@@ -488,6 +490,27 @@ describe('silent background reconciliation of leftover pending creations', () =>
     const result = await reconcilePendingE2eeWorkspaces(port, localStorage, 'account-A');
     expect(result?.workspaceId).toBe('ws-second');
     expect(listPendingE2eeWorkspaces(localStorage, 'account-A')).toEqual([]);
+  });
+
+  it('never automatically reconciles archived creation requests', async () => {
+    localStorage.clear();
+    savePendingE2eeWorkspace(localStorage, first);
+    setPendingE2eeWorkspaceArchived(localStorage, first, true);
+    let called = false;
+    const port = {
+      prepareCreation: async () => {
+        called = true;
+        throw new Error('should not run');
+      },
+      create: async () => {
+        called = true;
+        throw new Error('should not run');
+      },
+    } as unknown as PlatformE2eeWorkspaces;
+    const result = await reconcilePendingE2eeWorkspaces(port, localStorage, 'account-A');
+    expect(result).toBeNull();
+    expect(called).toBe(false);
+    expect(listPendingE2eeWorkspacesByArchive(localStorage, 'account-A').archived).toEqual([first]);
   });
 });
 

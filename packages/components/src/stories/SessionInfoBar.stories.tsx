@@ -19,8 +19,12 @@ import {
   linkedPullRequestsMeta,
   useStoryPullRequestLinks,
 } from './SessionPullRequestLinks.stories';
-import { resolveSessionInfoBarGitHubActionIds } from '@/components/sessions/session-info-action-state';
+import {
+  resolveSessionInfoBarGitHubActionIds,
+  type SessionInfoBarAutoDeliveryState,
+} from '@/components/sessions/session-info-action-state';
 import { SessionInfoBar, type SessionInfoBarProps } from '@/components/sessions/session-info-bar';
+import type { SessionAssociatedSchedule } from '@/components/sessions/session-associated-schedules';
 import type { SessionMachineInfo } from '@/components/sessions/session-machine-info';
 import type { ContextChipAction, PrCiRun } from '@/components/sessions/session-info-chips';
 import type { SessionStatusStripState } from '@/components/sessions/session-status-strip';
@@ -163,6 +167,7 @@ function StoryHarness({
   goal = null,
   goalPending = null,
   scheduledTasks,
+  associatedSchedules,
   prCiRuns,
   prCiState,
   projectName = 'loro-dev/lody',
@@ -178,6 +183,7 @@ function StoryHarness({
   simulatorPreview,
   actionLabels,
   mergeAction = false,
+  autoDelivery,
   syncing = false,
 }: {
   status?: SessionStatusStripState | null;
@@ -187,6 +193,7 @@ function StoryHarness({
   goal?: SessionGoalMessage | null;
   goalPending?: SessionGoalCommand | null;
   scheduledTasks?: PendingScheduledTask[];
+  associatedSchedules?: SessionAssociatedSchedule[];
   prCiRuns?: PrCiRun[];
   prCiState?: SessionPullRequestCiState | null;
   projectName?: string | null;
@@ -205,9 +212,12 @@ function StoryHarness({
   simulatorPreview?: 'ios' | 'android' | 'both';
   actionLabels?: string[];
   mergeAction?: boolean;
+  /** Auto delivery entry inside the right-side More menu. */
+  autoDelivery?: SessionInfoBarAutoDeliveryState;
   syncing?: boolean;
 }) {
   const [currentGoal, setCurrentGoal] = useState(goal);
+  const [autoDeliveryOn, setAutoDeliveryOn] = useState(autoDelivery?.active ?? false);
   const [mergeMethod, setMergeMethod] = useState<GitHubMergeMethod>('merge');
   // Priority order, highest first: `mergeAction` appends the merge control after
   // any labelled actions, so a story can show it BOTH as the leading split button
@@ -246,6 +256,7 @@ function StoryHarness({
         onGoalCommand={fn()}
         onGoalDismiss={() => setCurrentGoal(null)}
         scheduledTasks={scheduledTasks}
+        associatedSchedules={associatedSchedules}
         prCiRuns={prCiRuns}
         prCiState={prCiState}
         onOpenPrCiRun={fn()}
@@ -259,6 +270,19 @@ function StoryHarness({
         prLinks={prLinks}
         onOpenHistoryPr={fn()}
         contextActions={contextActions}
+        autoDeliveryAction={
+          autoDelivery
+            ? !autoDelivery.available
+              ? { active: autoDeliveryOn, disabledReason: autoDelivery.disabledReason }
+              : autoDeliveryOn
+                ? { active: true, onOpen: () => setAutoDeliveryOn(false) }
+                : {
+                    active: false,
+                    hasOpenPr: Boolean(pr && pr.status !== 'merged' && pr.status !== 'closed'),
+                    onOpen: () => setAutoDeliveryOn(true),
+                  }
+            : undefined
+        }
         onOpenAllChanges={fn()}
         onOpenBrowser={withPreview ? fn() : undefined}
         onOpenIosSimulator={
@@ -324,12 +348,44 @@ export const MachineOnly: Story = {
 export const MachineWithContext: Story = { args: { machine: LOCAL_MACHINE } };
 
 export const MachineDetails: Story = {
-  args: { machine: { ...LOCAL_MACHINE, isOwn: false, ownerName: 'Maya Chen' } },
+  args: {
+    machine: {
+      ...LOCAL_MACHINE,
+      isOwn: false,
+      ownerName: 'Maya Chen',
+      resources: { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 },
+    },
+  },
   globals: { locale: 'en' },
   play: async ({ canvasElement }) => {
     await userEvent.click(
       await within(canvasElement).findByRole('button', {
         name: 'Machine details: MacBook-Pro.local',
+      })
+    );
+  },
+};
+
+export const CloudMachineDetails: Story = {
+  args: {
+    machine: {
+      machineId: 'story-cloud-machine' as SessionMachineInfo['machineId'],
+      name: 'Lody Cloud Machine',
+      isOwn: true,
+      onlineStatus: 'online',
+      cloud: {
+        shape: 'b-16',
+        region: 'ap-southeast-1',
+        displayState: 'awake',
+        provisionStage: null,
+      },
+      resources: { cp: 340, cc: 16, mu: 184, mt: 320, df: 4120, dt: 10240 },
+    },
+  },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(
+      await within(canvasElement).findByRole('button', {
+        name: /Lody Cloud Machine/,
       })
     );
   },
@@ -639,6 +695,98 @@ export const ScheduleMultiple: Story = {
   },
 };
 
+export const AssociatedScheduleSingle: Story = {
+  args: {
+    projectName: null,
+    branch: null,
+    pr: null,
+    diffStat: null,
+    associatedSchedules: [
+      {
+        scheduleId: 'sched-standup',
+        title: 'Morning standup digest',
+        trigger: { kind: 'cron', expression: '0 9 * * 1-5', timeZone: 'Asia/Shanghai' },
+        timeZone: 'Asia/Shanghai',
+        nextRunAt: getServerNow() + 45 * 60_000,
+        recurring: true,
+        onOpen: fn(),
+      },
+    ],
+  },
+};
+
+export const AssociatedSchedulesMultiple: Story = {
+  args: {
+    projectName: null,
+    branch: null,
+    pr: null,
+    diffStat: null,
+    associatedSchedules: [
+      {
+        scheduleId: 'sched-deploy-check',
+        title: 'Check staging rollout',
+        trigger: {
+          kind: 'once',
+          at: new Date(getServerNow() + 18 * 60_000).toISOString(),
+        },
+        timeZone: 'UTC',
+        nextRunAt: getServerNow() + 18 * 60_000,
+        recurring: false,
+        onOpen: fn(),
+      },
+      {
+        scheduleId: 'sched-daily-summary',
+        title: 'Daily PR triage',
+        trigger: { kind: 'cron', expression: '0 9 * * *', timeZone: 'Asia/Shanghai' },
+        timeZone: 'Asia/Shanghai',
+        nextRunAt: getServerNow() + 6 * 3600_000,
+        recurring: true,
+        onOpen: fn(),
+      },
+      {
+        scheduleId: 'sched-blocked',
+        title: 'Nightly benchmark',
+        trigger: { kind: 'cron', expression: '0 2 * * *', timeZone: 'UTC' },
+        timeZone: 'UTC',
+        nextRunAt: undefined,
+        recurring: true,
+        queueState: 'blocked',
+        blockedCode: 'machine_offline',
+        onOpen: fn(),
+      },
+    ],
+  },
+};
+
+export const AssociatedSchedulesWithContext: Story = {
+  args: {
+    associatedSchedules: [
+      {
+        scheduleId: 'sched-standup',
+        title: 'Morning standup digest',
+        trigger: { kind: 'cron', expression: '0 9 * * 1-5', timeZone: 'Asia/Shanghai' },
+        timeZone: 'Asia/Shanghai',
+        nextRunAt: getServerNow() + 25 * 60_000,
+        recurring: true,
+        onOpen: fn(),
+      },
+      {
+        scheduleId: 'sched-followup',
+        title: 'Post-release check',
+        trigger: {
+          kind: 'interval',
+          everyMs: 3600_000,
+          anchorAt: new Date(getServerNow()).toISOString(),
+        },
+        timeZone: 'UTC',
+        nextRunAt: getServerNow() + 60 * 60_000,
+        recurring: true,
+        onOpen: fn(),
+      },
+    ],
+  },
+};
+
 /* ── PR CI chip ──────────────────────────────────────────────────────── */
 
 export const CiPassing: Story = { args: { prCiRuns: CI_PASSING } };
@@ -669,6 +817,64 @@ export const DirtyWorktreeOutranksMerge: Story = {
 };
 
 export const CiFailing: Story = { args: { prCiRuns: CI_FAILING } };
+
+/* ── Auto delivery in the right-side More menu ───────────────────────── */
+
+/** Available inside the Merge split button's dropdown menu. */
+export const AutoDeliveryAvailable: Story = {
+  args: {
+    prCiRuns: CI_RUNNING,
+    mergeAction: true,
+    autoDelivery: { available: true, active: false },
+  },
+};
+
+/** On: shows a subtle dot on the trigger and Active badge inside the menu. */
+export const AutoDeliveryOn: Story = {
+  args: {
+    prCiRuns: CI_RUNNING,
+    mergeAction: true,
+    autoDelivery: { available: true, active: true },
+  },
+};
+
+/** Before a PR exists and with no primary action: standalone More button stays reachable. */
+export const AutoDeliveryBeforePr: Story = {
+  args: {
+    pr: null,
+    diffStat: null,
+    autoDelivery: { available: true, active: false },
+  },
+};
+
+/** Encrypted workspaces run no PR poller: disabled inside the menu with its reason. */
+export const AutoDeliveryEncryptedWorkspace: Story = {
+  args: {
+    pr: null,
+    actionLabels: ['Create PR', 'Commit & Push'],
+    autoDelivery: { available: false, active: false, disabledReason: 'encrypted-workspace' },
+  },
+};
+
+/** The Session's machine cannot be reached, so its automation settings cannot change. */
+export const AutoDeliveryMachineUnreachable: Story = {
+  args: {
+    status: { kind: 'machine-offline', machineName: 'zx MacBook-Pro.local' },
+    prCiRuns: CI_PASSING,
+    mergeAction: true,
+    autoDelivery: { available: false, active: false, disabledReason: 'machine-unreachable' },
+  },
+};
+
+/** Narrow bars keep the right-side action and More menu compact. */
+export const AutoDeliveryNarrow: Story = {
+  args: {
+    width: 420,
+    prCiRuns: CI_PASSING,
+    mergeAction: true,
+    autoDelivery: { available: true, active: false },
+  },
+};
 
 export const CiFailingWithActions: Story = {
   args: {

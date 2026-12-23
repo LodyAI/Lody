@@ -253,8 +253,11 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
    v11: Sorbet is registered with its workspace and user skill dirs.
    v12: Antigravity adds `.agent/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`
    and its built-in `system` dir.
-   v13: Antigravity adds `~/.agents/skills` to its user global dirs. */
-export const KNOWN_SKILL_DIRS_VERSION = 13;
+   v13: Antigravity adds `~/.agents/skills`. v14: optional display names.
+   v15: GitHub scans include read-only `skills-lock.json` declarations. */
+export const KNOWN_SKILL_DIRS_VERSION = 15;
+
+export const SKILLS_LOCK_FILE = 'skills-lock.json';
 
 export const DEFAULT_PROJECT_SKILLS_CONTENT_BUDGET_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_PROJECT_SKILLS_RESULT_MAX_SKILLS = 5_000;
@@ -300,9 +303,29 @@ export function compareProjectSkillScope(
   return PROJECT_SKILL_SCOPE_ORDER[left] - PROJECT_SKILL_SCOPE_ORDER[right];
 }
 
+export type ProjectSkillSourceKind = 'directory' | 'lockfile';
+
+export type ProjectSkillLockfileMeta = {
+  /** Source declared in skills-lock.json (e.g. "alibaba/open-code-review" or "./skills"). */
+  source: string;
+  /** Source type declared in skills-lock.json (e.g. "github", "local"). */
+  sourceType: string;
+  /** Optional git ref / tag / branch declared in skills-lock.json (e.g. "v1.14.5"). */
+  ref?: string;
+  /** Optional pinned commit SHA declared in skills-lock.json. */
+  commit?: string;
+  /** Optional skillPath inside the declared source (e.g. "skills/open-code-review/SKILL.md"). */
+  skillPath?: string;
+};
+
+export type ParsedSkillsLockEntry = ProjectSkillLockfileMeta & {
+  key: string;
+};
+
 export type ProjectSkill = {
   id: string;
   name: string;
+  displayName?: string;
   description?: string;
   version?: string;
   author?: string;
@@ -319,11 +342,18 @@ export type ProjectSkill = {
      and surfaced in the skill detail view. Omitted when the body is empty or
      when the aggregate list response budget is exhausted. */
   content?: string;
+  /** Present only for read-only entries declared in root `skills-lock.json`.
+     Locked entries are surfaced for visibility in Settings and excluded from
+     `$` skill mentions until materialized in a worktree. */
+  lockfile?: ProjectSkillLockfileMeta;
 };
 
 export type ProjectSkillGroup = {
   scope: ProjectSkillScope;
   dir: string;
+  /** `'lockfile'` for read-only `skills-lock.json` declarations; omitted or
+     `'directory'` for materialized skill directories. */
+  sourceKind?: ProjectSkillSourceKind;
   skills: ProjectSkill[];
   truncated: boolean;
   skippedExternalSymlinks?: number;
@@ -399,6 +429,7 @@ export function applyProjectSkillsResultBudget(
 
 export type ProjectSkillFrontmatter = {
   name?: string;
+  display_name?: string;
   description?: string;
   version?: string;
   author?: string;
@@ -488,6 +519,10 @@ function setFrontmatterValue(target: ProjectSkillFrontmatter, key: string, value
     target.name = normalizedValue;
     return;
   }
+  if (key === 'display_name') {
+    target.display_name = normalizedValue;
+    return;
+  }
   if (key === 'description') {
     target.description = normalizedValue;
     return;
@@ -573,15 +608,17 @@ export function parseSkillFrontmatter(markdown: string): ProjectSkillFrontmatter
 export function extractProjectSkillMetadata(
   markdown: string,
   fallbackName: string
-): Pick<ProjectSkill, 'name' | 'description' | 'version' | 'author'> {
+): Pick<ProjectSkill, 'name' | 'displayName' | 'description' | 'version' | 'author'> {
   const frontmatter = parseSkillFrontmatter(markdown);
   const name = frontmatter.name?.trim() || fallbackName;
+  const displayName = frontmatter.display_name?.trim();
   const description = frontmatter.description?.trim();
   const version = frontmatter.version?.trim() || frontmatter.metadata?.version?.trim();
   const author = frontmatter.author?.trim() || frontmatter.metadata?.author?.trim();
 
   return {
     name,
+    ...(displayName ? { displayName } : {}),
     ...(description ? { description } : {}),
     ...(version ? { version } : {}),
     ...(author ? { author } : {}),
@@ -640,4 +677,68 @@ export function getSkillMarkdownBody(markdown: string): string {
   }
   const lineEnd = normalized.indexOf('\n', endIndex + newline.length + 3);
   return lineEnd === -1 ? '' : normalized.slice(lineEnd + 1).trim();
+}
+
+function asNonEmptyTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Parse a Vercel `skills` CLI `skills-lock.json` (v1 / v2) document into
+ * normalized lock entries. Malformed JSON, unsupported top-level shapes, and
+ * individual invalid entries are ignored gracefully so lockfile issues never
+ * break normal skill discovery.
+ */
+export function parseSkillsLockFile(rawJson: string): ParsedSkillsLockEntry[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson.replace(/^\uFEFF/, ''));
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return [];
+  }
+  const record = parsed as Record<string, unknown>;
+  if (
+    record.version !== undefined &&
+    (typeof record.version !== 'number' || !Number.isInteger(record.version) || record.version < 1)
+  ) {
+    return [];
+  }
+  const skills = record.skills;
+  if (!skills || typeof skills !== 'object' || Array.isArray(skills)) {
+    return [];
+  }
+
+  const entries: ParsedSkillsLockEntry[] = [];
+  for (const [rawKey, rawEntry] of Object.entries(skills as Record<string, unknown>)) {
+    const key = rawKey.trim();
+    if (!key || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+      continue;
+    }
+    const entry = rawEntry as Record<string, unknown>;
+    const source = asNonEmptyTrimmedString(entry.source);
+    const sourceType = asNonEmptyTrimmedString(entry.sourceType);
+    if (!source || !sourceType) {
+      continue;
+    }
+    const ref = asNonEmptyTrimmedString(entry.ref);
+    const commit = asNonEmptyTrimmedString(entry.commit);
+    const skillPath = asNonEmptyTrimmedString(entry.skillPath);
+    entries.push({
+      key,
+      source,
+      sourceType,
+      ...(ref ? { ref } : {}),
+      ...(commit ? { commit } : {}),
+      ...(skillPath ? { skillPath } : {}),
+    });
+  }
+
+  return entries.sort((left, right) => left.key.localeCompare(right.key));
 }

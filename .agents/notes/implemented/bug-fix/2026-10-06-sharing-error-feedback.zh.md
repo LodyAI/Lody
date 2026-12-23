@@ -21,7 +21,7 @@ Translation: current
 通用对象大小错误列出适用上限，因为编码器没有说明是哪种对象。
 没有结构化原因的 HTTP 错误按操作提示，不猜测是否鉴权失败。
 
-本改动延续[分享实现说明](../feature/2026-09-09-session-sharing.zh.md)和
+本改动延续[分享实现说明](../../archived/feature/2026-09-09-session-sharing.zh.md)和
 [分享规格](../../../../specs/session-sharing.zh.md)，不改变发布权限、重试状态或存储契约。
 
 ## 验证

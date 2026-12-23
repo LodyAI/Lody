@@ -4,6 +4,12 @@ import {
   ManagedDaemonUpgradeOptionsSchema,
 } from './daemon-update';
 import { EncryptedAttachmentSchema } from './encrypted-attachment';
+import {
+  TODAY_ASSET_ID_PATTERN,
+  TODAY_IMAGE_MAX_BYTES,
+  TODAY_IMAGE_MIME_TYPES,
+} from './today-rich-node';
+import { GitLabRepoRefSchema, RemoteRepoRefSchema } from './git-host';
 import { ProjectLocalMemberProbeSchema, SessionProjectRunSchema } from './workspace-project';
 import { automationOriginSchema } from './automations/contracts';
 import { AgentRoleProposalMetaSchema } from './agent-role-proposal';
@@ -36,7 +42,7 @@ import { SESSION_GOAL_ACTIONS } from './goal';
 import type { AgentConfigId, AgentRoleId, SessionId } from './ids';
 import type { ProjectRef } from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
-import { AnyRpcSecretPublicKeySchema } from './rpc-secret';
+import { RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import { LodyOperationIdSchema, LodyOperationCompletionSchema } from './session-orchestration';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
 import {
@@ -630,6 +636,8 @@ export const normalizeSessionTurnInputConfig = (
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 };
 
+export { RemoteRepoRefSchema };
+
 export const ProjectRefSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -640,10 +648,18 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
+      kind: z.literal('gitlab'),
+      remoteRepo: GitLabRepoRefSchema,
+      branch: SharedTrimmedNonEmptyStringSchema,
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('local'),
       localProjectId: LocalProjectIdSchema,
       branch: z.string().trim().min(1).optional(),
       githubRepoFullName: z.string().trim().min(1).optional(),
+      remoteRepo: RemoteRepoRefSchema.optional(),
       useWorktree: z.boolean().optional(),
     })
     .strict(),
@@ -1597,8 +1613,8 @@ export const MachineAcpAuthenticationProgressMessageSchema = z
       .optional(),
     userCode: z.string().trim().min(1).max(128).optional(),
     acceptsAuthorizationCode: z.boolean().optional(),
-    authorizationCodePublicKey: AnyRpcSecretPublicKeySchema.optional(),
-    authenticationInputPublicKey: AnyRpcSecretPublicKeySchema.optional(),
+    authorizationCodePublicKey: RpcSecretPublicKeyV2Schema.optional(),
+    authenticationInputPublicKey: RpcSecretPublicKeyV2Schema.optional(),
     requiresAuthorizationConsent: z.boolean().optional(),
     expiresInSeconds: z.number().int().positive().optional(),
     stream: z.enum(['stdout', 'stderr']).optional(),
@@ -1665,6 +1681,7 @@ export const MachineAcpBinaryStatusRequestSchema = z
     machineId: MachineIdSchema,
     workspaceId: WorkspaceIdSchema,
     agentType: SharedTrimmedNonEmptyStringSchema,
+    includeRuntimeUpdate: z.literal(true).optional(),
   })
   .strict();
 
@@ -1686,6 +1703,21 @@ export const MachineAcpBinaryStatusResponseSchema = z
     platformArch: SharedOptionalStringSchema,
     installPath: SharedOptionalStringSchema,
     version: SharedOptionalStringSchema,
+    runtimeUpdate: z
+      .object({
+        targetVersion: SharedTrimmedNonEmptyStringSchema,
+        phase: z.enum([
+          'available',
+          'downloading',
+          'verifying',
+          'extracting',
+          'publishing',
+          'failed',
+        ]),
+        percent: z.number().min(0).max(100).optional(),
+      })
+      .strict()
+      .optional(),
     current: SharedOptionalStringSchema,
     required: SharedOptionalStringSchema,
     error: SharedOptionalStringSchema,
@@ -1874,6 +1906,44 @@ export const SessionImageResolveLocalResponseSchema = z
   .object({
     type: z.literal('session/image-resolve-local_response'),
     sessionId: SessionIdSchema,
+    success: z.boolean(),
+    error: SharedOptionalStringSchema,
+    path: SharedOptionalStringSchema,
+  })
+  .strict();
+
+/** Local-only workspaces: the daemon keeps Today image bytes in its data dir. */
+export const TodayAssetStoreLocalRequestSchema = z
+  .object({
+    type: z.literal('today/asset-store-local'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
+    mime: z.enum(TODAY_IMAGE_MIME_TYPES),
+    base64: z
+      .string()
+      .min(1)
+      .max(Math.ceil(TODAY_IMAGE_MAX_BYTES / 3) * 4),
+  })
+  .strict();
+export const TodayAssetStoreLocalResponseSchema = z
+  .object({
+    type: z.literal('today/asset-store-local_response'),
+    success: z.boolean(),
+    error: SharedOptionalStringSchema,
+  })
+  .strict();
+export const TodayAssetResolveLocalRequestSchema = z
+  .object({
+    type: z.literal('today/asset-resolve-local'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
+  })
+  .strict();
+export const TodayAssetResolveLocalResponseSchema = z
+  .object({
+    type: z.literal('today/asset-resolve-local_response'),
     success: z.boolean(),
     error: SharedOptionalStringSchema,
     path: SharedOptionalStringSchema,
@@ -2566,6 +2636,8 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
   SessionFileSendLocalRequestSchema,
   SessionImagePrepareLocalRequestSchema,
   SessionImageResolveLocalRequestSchema,
+  TodayAssetStoreLocalRequestSchema,
+  TodayAssetResolveLocalRequestSchema,
   SessionAttachmentPrepareRequestSchema,
   SessionHistoryReadRequestSchema,
   SessionHistorySubscriptionRequestSchema,
@@ -2606,6 +2678,8 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
   SessionFileSendLocalResponseSchema,
   SessionImagePrepareLocalResponseSchema,
   SessionImageResolveLocalResponseSchema,
+  TodayAssetStoreLocalResponseSchema,
+  TodayAssetResolveLocalResponseSchema,
   SessionAttachmentPrepareResponseSchema,
   SessionHistoryReadResponseSchema,
   SessionHistorySubscriptionResponseSchema,
@@ -2757,6 +2831,7 @@ export const LocalProjectListSkillsRequestSchema = z
     localProjectId: LocalProjectIdSchema,
     skillDirs: z.array(SharedTrimmedNonEmptyStringSchema),
     knownFingerprint: SharedOptionalStringSchema,
+    includeDisplayNames: z.boolean().optional(),
     requestedByUserId: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -2768,6 +2843,7 @@ export const LocalProjectListGlobalSkillsRequestSchema = z
     machineId: MachineIdSchema,
     workspaceId: WorkspaceIdSchema,
     knownFingerprint: SharedOptionalStringSchema,
+    includeDisplayNames: z.boolean().optional(),
     requestedByUserId: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -2960,10 +3036,21 @@ const LocalProjectDirectoryListResultSchema = z
   })
   .strict();
 
+const ProjectSkillLockfileMetaSchema = z
+  .object({
+    source: SharedStringSchema,
+    sourceType: SharedStringSchema,
+    ref: SharedOptionalStringSchema,
+    commit: SharedOptionalStringSchema,
+    skillPath: SharedOptionalStringSchema,
+  })
+  .strict();
+
 const ProjectSkillSchema = z
   .object({
     id: SharedStringSchema,
     name: SharedStringSchema,
+    displayName: SharedOptionalStringSchema,
     description: SharedOptionalStringSchema,
     version: SharedOptionalStringSchema,
     author: SharedOptionalStringSchema,
@@ -2972,6 +3059,7 @@ const ProjectSkillSchema = z
     isSymlink: z.boolean(),
     symlinkTarget: SharedOptionalStringSchema,
     content: SharedOptionalStringSchema,
+    lockfile: ProjectSkillLockfileMetaSchema.optional(),
   })
   .strict();
 
@@ -2979,6 +3067,7 @@ const ProjectSkillGroupSchema = z
   .object({
     scope: z.enum(['project', 'global', 'system']),
     dir: SharedStringSchema,
+    sourceKind: z.enum(['directory', 'lockfile']).optional(),
     skills: z.array(ProjectSkillSchema),
     truncated: z.boolean(),
     skippedExternalSymlinks: z.number().int().nonnegative().optional(),
@@ -3038,6 +3127,8 @@ export const LocalProjectGitStateSchema = z.discriminatedUnion('git', [
       currentBranch: z.string().nullable(),
       defaultBranch: z.string().nullable(),
       githubRepoFullName: z.string().nullable(),
+      remoteRepo: RemoteRepoRefSchema.nullable().optional(),
+      unmatchedRemoteHost: z.string().nullable().optional(),
       workingTree: z
         .object({
           upstream: z
@@ -3177,6 +3268,7 @@ const LocalProjectControlErrorCodeSchema = z.enum([
   'workspace_required',
   'workspace_not_found',
   'daemon_unavailable',
+  'local_agent_disabled',
   'access_denied',
   'local_project_not_found',
   'path_invalid',
@@ -3787,6 +3879,7 @@ export const ResumeFromExternalChatHistoryMetaSchema = z.object({
 export const AgentWarningMetaSchema = z.object({
   message: SharedStringSchema,
   source: SharedOptionalStringSchema,
+  branch: SharedOptionalStringSchema,
 });
 
 export const MessageItemActorSchema = z.object({
@@ -3917,6 +4010,8 @@ export const ChatFailedReasonSchema = z.enum([
   'acp_internal_error',
   'acp_upstream_api_error',
   'acp_provider_overloaded',
+  'acp_quota_exhausted',
+  'acp_billing_exhausted',
   'acp_session_storage_incompatible',
   'acp_resource_not_found',
   'acp_request_cancelled',
@@ -3927,7 +4022,10 @@ export const ChatFailedReasonSchema = z.enum([
   'acp_unknown_error',
 ]);
 
-export const ChatFailedCodeSchema = z.enum(['git_executable_not_found']);
+export const ChatFailedCodeSchema = z.enum([
+  'git_executable_not_found',
+  'antigravity_verification_required',
+]);
 
 export const ChatFailedMetaSchema = z.object({
   reason: ChatFailedReasonSchema,
@@ -4144,6 +4242,31 @@ export const SessionForkOriginMetaSchema = z.object({
   sourceTitle: SharedStringSchema,
 });
 
+export const MAX_SESSION_SETTLED_TARGETS = 100;
+
+const SessionSettledTitleSchema = SharedStringSchema.trim()
+  .max(500)
+  .transform((value) => value || undefined)
+  .optional();
+
+export const SessionSettledTargetSchema = z.object({
+  sessionId: SessionIdSchema,
+  title: SessionSettledTitleSchema,
+  settledAt: z.number().finite().positive(),
+  deferred: z.boolean().optional(),
+});
+
+export const SessionSettledSourceSessionSchema = z.object({
+  sessionId: SessionIdSchema,
+  title: SessionSettledTitleSchema,
+});
+
+export const SessionSettledMetaSchema = z.object({
+  targets: z.array(SessionSettledTargetSchema).min(1).max(MAX_SESSION_SETTLED_TARGETS),
+  sourceSession: SessionSettledSourceSessionSchema.optional(),
+  sourceTurnId: SharedTrimmedNonEmptyStringSchema.optional(),
+});
+
 export const AgentSwitchedMetaSchema = z.object({
   fromAgentConfigId: TrimmedAgentConfigIdSchema.optional(),
   fromCliType: AgentConfigCliTypeSchema.optional(),
@@ -4216,6 +4339,11 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     type: z.literal('system_notice'),
     name: z.literal('agent_switched'),
     meta: AgentSwitchedMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('session_settled'),
+    meta: SessionSettledMetaSchema.optional(),
   }),
 ]);
 
@@ -4492,6 +4620,7 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
   const localGitHubRepoFullName = projectRecord
     ? getTrimmedString(projectRecord.githubRepoFullName)
     : undefined;
+  const localRemoteRepo = projectRecord?.remoteRepo;
   const localUseWorktree = projectRecord?.useWorktree;
   const branch = explicitBranch ?? (repoFullName ? LEGACY_DEFAULT_BRANCH : undefined);
 
@@ -4503,6 +4632,7 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
       localProjectId,
       ...(branch ? { branch } : {}),
       ...(localGitHubRepoFullName ? { githubRepoFullName: localGitHubRepoFullName } : {}),
+      ...(localRemoteRepo !== undefined ? { remoteRepo: localRemoteRepo } : {}),
       ...(typeof localUseWorktree === 'boolean' ? { useWorktree: localUseWorktree } : {}),
     };
   }

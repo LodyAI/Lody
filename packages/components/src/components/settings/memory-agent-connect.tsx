@@ -5,7 +5,14 @@ import { Button } from '@lody/ui/button';
 import { AlertDialog } from '@/ui/dialog';
 import { Spinner } from '@lody/ui/spinner';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import type { MachineId, MemoryAgent } from '@lody/shared';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import {
+  isMemoryAgentReminder,
+  providerConfirmsEveryChange,
+  type MachineId,
+  type MemoryAgent,
+} from '@lody/shared';
+import { AgentIcon } from '@/components/icons/agent-icon';
 import { buildMemoryAgentRows, type MemoryAgentConfigSummary } from '@/lib/memory-agent-rows';
 import type { useMemoryProvider } from '@/hooks/use-memory-provider';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
@@ -36,6 +43,29 @@ const styles = stylex.create({
   // section title; the facts drop a step so the gap is a size, not just a grey.
   rowName: { fontWeight: type.headingWeight },
   rowFacts: { fontSize: text.captionSize, lineHeight: text.captionLeading },
+  agentIconBox: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '24px',
+    height: '24px',
+    color: colors.label,
+  },
+  agentGlyph: { width: '16px', height: '16px' },
+  embeddedBar: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  embeddedBarActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    marginInlineStart: 'auto',
+  },
 });
 
 /** Each tick reads a flag on the machine, so it can be asked after often. */
@@ -62,6 +92,7 @@ export function MemoryAgentConnectList({
   disabled,
   notice,
   secondaryAction,
+  embedded = false,
 }: {
   /** Passed in rather than resolved here, so this file stays a leaf module. */
   logo?: ReactNode;
@@ -78,12 +109,17 @@ export function MemoryAgentConnectList({
   notice?: ReactNode;
   /** Sits beside the heading's own action, e.g. uninstalling the provider. */
   secondaryAction?: ReactNode;
+  /** Omits the standalone provider heading when hosted inside the provider dialog. */
+  embedded?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const { openSettings } = useOpenSettings();
   const [pending, setPending] = useState<readonly string[]>([]);
-  /** Targets waiting on the upload notice; `null` while it is closed. */
-  const [confirming, setConfirming] = useState<readonly string[] | null>(null);
+  /** A click waiting on its notice; `null` while the dialog is closed. */
+  const [confirming, setConfirming] = useState<{
+    action: 'connect' | 'disconnect';
+    targets: readonly string[];
+  } | null>(null);
   // A failed or timed-out probe answers without an inventory. Dropping to an
   // empty list there would read as "this machine has no agents", which is a
   // claim the reply never made, so the last inventory stays on screen instead.
@@ -136,47 +172,61 @@ export function MemoryAgentConnectList({
   const firstConnection = !adapted.some((row) => row.everme?.connected);
   const ask = (action: 'connect' | 'disconnect', targets: readonly string[]) => {
     if (busy || disabled || !targets.length) return;
-    if (action === 'connect' && firstConnection) setConfirming(targets);
+    if (providerConfirmsEveryChange(providerKey) || (action === 'connect' && firstConnection))
+      setConfirming({ action, targets });
     else void run(action, targets);
   };
-  const confirmingNames = confirming
+  const lastConfirming = useRef(confirming);
+  if (confirming) lastConfirming.current = confirming;
+  const shown = confirming ?? lastConfirming.current;
+  const confirmingNames = shown
     ? new Intl.ListFormat(toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language), {
         type: 'conjunction',
       }).format(
-        confirming.map(
+        shown.targets.map(
           (target) => rows.find((row) => row.agentType === target)?.displayName ?? target
         )
       )
     : '';
   const account = state.result?.account;
+  const connectAllAction = missing.length ? (
+    <Button
+      type="button"
+      size="small"
+      variant="secondary"
+      disabled={disabled || busy}
+      onClick={() =>
+        ask(
+          'connect',
+          missing.map((row) => row.agentType)
+        )
+      }
+    >
+      {t('settings.memory.everme.connectAll', { count: missing.length })}
+    </Button>
+  ) : null;
+  const connectedCount = adapted.filter((row) => row.everme?.connected).length;
   return (
     <div {...stylex.props(styles.stack)}>
-      <MemoryProviderHeading
-        logo={logo}
-        name={name}
-        providerKey={providerKey}
-        secondaryAction={secondaryAction}
-        action={
-          // Gone rather than disabled once everything is connected: a button
-          // with nothing left to do is furniture, and the dots already say so.
-          missing.length ? (
-            <Button
-              type="button"
-              size="small"
-              variant="secondary"
-              disabled={disabled || busy}
-              onClick={() =>
-                ask(
-                  'connect',
-                  missing.map((row) => row.agentType)
-                )
-              }
-            >
-              {t('settings.memory.everme.connectAll', { count: missing.length })}
-            </Button>
-          ) : null
-        }
-      />
+      {embedded ? (
+        connectAllAction || secondaryAction || account || connectedCount > 0 ? (
+          <div {...stylex.props(styles.embeddedBar)}>
+            {account ? <span {...stylex.props(catalog.meta)}>{account}</span> : null}
+            <div {...stylex.props(styles.embeddedBarActions)}>
+              {connectAllAction}
+              {secondaryAction}
+            </div>
+          </div>
+        ) : null
+      ) : (
+        <MemoryProviderHeading
+          logo={logo}
+          name={name}
+          providerKey={providerKey}
+          secondaryAction={secondaryAction}
+          action={connectAllAction}
+        />
+      )}
       {notice}
       {rows.length === 0 ? (
         // Only an answered, readable inventory can claim the machine is empty.
@@ -220,7 +270,12 @@ export function MemoryAgentConnectList({
                         ? t('settings.memory.everme.notConnected')
                         : t('settings.memory.everme.unavailable'),
                   ]
-                : [t('settings.memory.everme.notAdapted')];
+                : [
+                    t([
+                      `settings.memory.everme.notAdapted.${providerKey}`,
+                      'settings.memory.everme.notAdapted',
+                    ]),
+                  ];
             return (
               <div
                 key={row.agentType}
@@ -232,6 +287,15 @@ export function MemoryAgentConnectList({
                 )}
               >
                 <div {...stylex.props(styles.rowBody)}>
+                  <span {...stylex.props(styles.agentIconBox)} aria-hidden="true">
+                    <AgentIcon
+                      cliType={row.cliType}
+                      agentType={row.agentType}
+                      brandId={row.brandId}
+                      env={row.env}
+                      className={stylex.props(styles.agentGlyph).className}
+                    />
+                  </span>
                   <div {...stylex.props(catalog.body)}>
                     <div {...stylex.props(catalog.titleLine)}>
                       {/* The dot is the row's glanceable state, so it may not
@@ -254,11 +318,19 @@ export function MemoryAgentConnectList({
                         {facts.join(' · ')}
                         {row.everme?.notice ? (
                           <span
-                            {...stylex.props(catalog.metaWarning)}
+                            {...stylex.props(
+                              !isMemoryAgentReminder(row.everme.notice) && catalog.metaWarning
+                            )}
                             // The short form sits in the line; the whole
                             // sentence waits on hover rather than pushing the
                             // next six rows down the page.
-                            title={t(`settings.memory.everme.notice.${row.everme.notice}`)}
+                            title={t(
+                              [
+                                `settings.memory.everme.notice.${row.everme.notice}.${providerKey}`,
+                                `settings.memory.everme.notice.${row.everme.notice}`,
+                              ],
+                              { provider: name }
+                            )}
                           >
                             {` · ${t(`settings.memory.everme.noticeShort.${row.everme.notice}`)}`}
                           </span>
@@ -317,13 +389,26 @@ export function MemoryAgentConnectList({
         <AlertDialog.Content>
           <AlertDialog.Header>
             <AlertDialog.Title>
-              {t('settings.memory.everme.syncTitle', { provider: name })}
+              {t(
+                shown?.action === 'disconnect'
+                  ? 'settings.memory.everme.disconnectTitle'
+                  : 'settings.memory.everme.syncTitle',
+                { provider: name }
+              )}
             </AlertDialog.Title>
             <AlertDialog.Description>
               {t(
-                account
-                  ? 'settings.memory.everme.syncNoticeAccount'
-                  : 'settings.memory.everme.syncNotice',
+                shown?.action === 'disconnect'
+                  ? [
+                      `settings.memory.everme.disconnectNotice.${providerKey}`,
+                      'settings.memory.everme.disconnectNotice',
+                    ]
+                  : account
+                    ? 'settings.memory.everme.syncNoticeAccount'
+                    : [
+                        `settings.memory.everme.syncNotice.${providerKey}`,
+                        'settings.memory.everme.syncNotice',
+                      ],
                 { provider: name, agents: confirmingNames, account }
               )}
             </AlertDialog.Description>
@@ -333,12 +418,14 @@ export function MemoryAgentConnectList({
             <Button
               type="button"
               onClick={() => {
-                const targets = confirming;
+                const click = confirming;
                 setConfirming(null);
-                if (targets) void run('connect', targets);
+                if (click) void run(click.action, click.targets);
               }}
             >
-              {t('settings.memory.everme.syncConfirm')}
+              {shown?.action === 'disconnect'
+                ? t('settings.memory.everme.disconnect')
+                : t('settings.memory.everme.syncConfirm')}
             </Button>
           </AlertDialog.Footer>
         </AlertDialog.Content>

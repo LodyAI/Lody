@@ -2,6 +2,7 @@
 import { Clock, Deferred, Duration, Effect, Exit, Result, Scope } from 'effect';
 import { ledgerSignerFor } from './ledger-signer';
 import { ConvexHttpClient } from 'convex/browser';
+import { ConvexError } from 'convex/values';
 import { makeWorkspaceRecovery, memoryRecoveryEpochKeys } from '@lody/e2ee-core';
 import { importBrowserDevice, type BrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
 import { browserPasskeyPort } from '@lody/e2ee-client/passkey-browser';
@@ -80,6 +81,7 @@ let stage = 'new';
 let blocked = false;
 let historyMetadata = true;
 let loseAppendReply = false;
+let dropAppend = false;
 let lastBeginRequestHex: string | null = null;
 let emptyMailbox = false;
 let historyReads = 0;
@@ -132,7 +134,17 @@ async function server(path: string, args: Record<string, unknown>) {
     appends.push({ position: w!.records.length, type, credentialHash: 'credentialHash' in args });
     if ('credentialHash' in args && type !== 'admitMember' && type !== 'admitDevice')
       throw new Error('e2ee_invalid_credential');
+    if (dropAppend) {
+      dropAppend = false;
+      throw new Error('synthetic append never sent');
+    }
     const startIndex = w!.records.length;
+    // As the service does: a record that does not extend the tail is refused by code.
+    if (
+      !w!.records.some((old) => hex(old) === args.recordHex) &&
+      !(operation.type === 'ordinary' && operation.previousHash.equals(view(w!).head))
+    )
+      throw new ConvexError({ code: 'e2ee_unauthorized_transition' });
     append(w!, raw(String(args.recordHex)), args.credentialHash as string | undefined);
     if (loseAppendReply) {
       loseAppendReply = false;
@@ -322,10 +334,17 @@ export async function boot() {
         path,
         args: [args],
       } = JSON.parse(String(init?.body));
-      const value = await server(path, args);
-      return new Response(JSON.stringify({ status: 'success', value }), {
-        headers: { 'content-type': 'application/json' },
-      });
+      const headers = { 'content-type': 'application/json' };
+      try {
+        const value = await server(path, args);
+        return new Response(JSON.stringify({ status: 'success', value }), { headers });
+      } catch (error) {
+        if (!(error instanceof ConvexError)) throw error;
+        return new Response(
+          JSON.stringify({ status: 'error', errorMessage: 'refused', errorData: error.data }),
+          { headers }
+        );
+      }
     }) as typeof fetch,
   });
   for (let i = 0; i < 3; i++) {
@@ -428,6 +447,7 @@ export async function boot() {
       revokeOtherRecoveryDevices: (...args) =>
         personalEntryRecovery(runtime)!.revokeOtherRecoveryDevices(...args),
       abandonRecovery: (...args) => personalEntryRecovery(runtime)!.abandonRecovery(...args),
+      ledgerDevices: (...args) => personalEntryRecovery(runtime)!.ledgerDevices(...args),
     },
   });
   stage = 'create';
@@ -759,11 +779,15 @@ export const pinPhase = async (workspaceId: string) =>
   null;
 
 /** The owner revokes every personal device but its own; returns the revoked keys. */
-export async function revokePersonalDevices(workspaceId: string) {
+export const revokePersonalDevices = (workspaceId: string) =>
+  revokeDevices(workspaceId, 'personal');
+export const revokeRecoveryDevices = (workspaceId: string) =>
+  revokeDevices(workspaceId, 'recovery');
+async function revokeDevices(workspaceId: string, kind: 'personal' | 'recovery') {
   const w = workspaces.get(workspaceId)!;
   const owner = hex(w.owner.publicKey.toBytes());
   const targets = [...view(w).inspectState().devices.values()]
-    .filter((row) => row.kind === 'personal' && transportKeyHex(row) !== owner)
+    .filter((row) => row.kind === kind && transportKeyHex(row) !== owner)
     .map(transportKeyHex);
   for (const target of targets) {
     const proposal = Result.getOrThrow(
@@ -801,6 +825,11 @@ export async function portRestore() {
 /** The next ledger append commits, but its reply never reaches the client. */
 export function loseNextAppendReply() {
   loseAppendReply = true;
+}
+
+/** The next ledger append never reaches the service. */
+export function dropNextAppend() {
+  dropAppend = true;
 }
 
 /** Prepare a real ordinary personal pairing on a fresh workspace (leaving pin phase

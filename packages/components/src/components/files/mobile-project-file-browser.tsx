@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
@@ -38,7 +38,7 @@ import { conversationFontSizeAtom, extendedCodeLanguagesEnabledAtom } from '@/at
 import { FileIcon, FolderIcon } from '@/components/icons/file-icons';
 import { MobileEdgeBackSwipeZone } from '@/components/mobile/mobile-edge-back-swipe';
 import { SessionFileImagePreview } from '@/components/sessions/session-file-image-preview';
-import { SessionFileVideoPreview } from '@/components/sessions/session-file-video-preview';
+import { SessionFileMediaPreview } from '@/components/sessions/session-file-media-preview';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { MarkdownFileResources } from '@/components/ai-gui/markdown-file-image';
 import { LazySessionMonacoTextViewer } from '@/components/sessions/lazy-session-monaco-text-viewer';
@@ -48,7 +48,8 @@ import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
 import { isNativeAppShell } from '@/lib/native-platform';
 import type { FileWorkspaceProvider, FileWorkspaceSnapshot } from '@/lib/file-workspace-provider';
 import { getImageMimeTypeForPath, isSvgPath } from '@/lib/image-file-preview';
-import { getVideoMimeTypeForPath } from '@/lib/video-file-preview';
+import { getSessionFileErrorPresentation } from '@/components/sessions/session-file-error-state';
+import { getMediaMimeTypeForPath } from '@/lib/video-file-preview';
 import {
   getSessionFileLanguageId,
   getSessionFileMonacoLanguageId,
@@ -378,6 +379,7 @@ function FilesBreadcrumb({
   readonly onNavigateRoot: () => void;
   readonly onNavigateSegment: (index: number) => void;
 }) {
+  const { t } = useTranslation();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
   useEffect(() => {
@@ -394,7 +396,7 @@ function FilesBreadcrumb({
       <button
         type="button"
         onClick={onNavigateRoot}
-        aria-label="Root"
+        aria-label={t('sessions.codeSession.files.rootCrumb', 'Root')}
         {...stylex.props(styles.rootCrumb)}
       >
         <Home {...stylex.props(styles.smallIcon)} aria-hidden="true" />
@@ -572,6 +574,8 @@ function MobileDirectoryList({
     );
   }
 
+  const paging = provider.getDirectoryPagingState?.(path) ?? null;
+
   return (
     <div
       className={cn(stylex.props(styles.directoryScroller).className, bottomClearanceClassName)}
@@ -583,6 +587,26 @@ function MobileDirectoryList({
           <FileRow item={item} onOpenDir={onOpenDir} onOpenFile={onOpenFile} />
         </Fragment>
       ))}
+      {paging?.hasMore ? (
+        <div {...stylex.props(styles.pagingFooter)}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="small"
+            disabled={paging.loadingMore}
+            onClick={() => void provider.loadMoreDirectory?.(path)}
+          >
+            {paging.loadingMore
+              ? t('common.loading', 'Loading…')
+              : t('localProjects.add.loadMore', 'Load more')}
+          </Button>
+        </div>
+      ) : null}
+      {paging?.coverage === 'limited' ? (
+        <div {...stylex.props(styles.pagingNote)}>
+          {t('sessions.worktree.files.truncated', 'Session file list was truncated.')}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -654,7 +678,7 @@ function MobileFilePreview({
           setContent({
             status: 'error',
             path,
-            message: result.message ?? t('workspace.projects.fileUnavailable', 'File unavailable'),
+            message: getSessionFileErrorPresentation(result.message ?? '', result.reason, t).title,
           });
           return;
         }
@@ -694,10 +718,11 @@ function MobileFilePreview({
   // Raster/binary images (png/jpeg/gif/webp/…) arrive as raw bytes. A binary
   // snapshot without bytes is an image that was too large to transfer.
   if (snapshot.kind === 'binary') {
-    if (getVideoMimeTypeForPath(path) && snapshot.bytes !== undefined) {
+    const mimeType = getMediaMimeTypeForPath(path);
+    if (mimeType && snapshot.bytes !== undefined) {
       return (
         <div className={cn(stylex.props(videoStyles.frame).className, bottomClearanceClassName)}>
-          <SessionFileVideoPreview path={path} bytes={snapshot.bytes} />
+          <SessionFileMediaPreview mimeType={mimeType} path={path} source={snapshot.bytes} />
         </div>
       );
     }
@@ -1098,4 +1123,16 @@ const styles = stylex.create({
   statusIcon: { width: themeSpace[6], height: themeSpace[6] },
   statusTitle: { fontSize: '0.95rem' },
   statusDescription: { fontSize: '0.8125rem', color: themeColors.mutedForeground },
+  pagingFooter: {
+    display: 'flex',
+    justifyContent: 'center',
+    padding: themeSpace[3],
+  },
+  pagingNote: {
+    paddingInline: themeSpace[4],
+    paddingBottom: themeSpace[3],
+    textAlign: 'center',
+    fontSize: '0.75rem',
+    color: themeColors.mutedForeground,
+  },
 });

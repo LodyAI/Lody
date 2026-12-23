@@ -53,16 +53,16 @@ export type NativeThemeSource = 'dark' | 'light' | 'system';
 
 /**
  * The experimental native engine switch as desktop main runs it. `setting` is the
- * stored choice (null until the user chooses) and `remoteDisabled` the cached
- * remote switch (cloud builds; null until received). Changes apply after a
- * restart, when `nextSource` decides.
+ * stored choice (null until the user chooses), and `settingAvailable` is true on
+ * channels where the local setting is exposed and honored (Nightly). Changes apply
+ * after a restart, when `nextSource` decides.
  */
-export type NativeEngineSwitchSource = 'remote' | 'environment' | 'setting' | 'default';
+export type NativeEngineSwitchSource = 'environment' | 'setting' | 'default';
 export type NativeEngineSwitchView = {
   enabled: boolean;
   source: NativeEngineSwitchSource;
   setting: boolean | null;
-  remoteDisabled: boolean | null;
+  settingAvailable: boolean;
   nextSource: NativeEngineSwitchSource;
   restartRequired: boolean;
 };
@@ -118,6 +118,30 @@ export const ElectronPublicBrowserVisibilityInputSchema = ElectronPublicBrowserI
   { visible: z.boolean(), trackInteraction: z.boolean().optional() }
 ).strict();
 
+export const ElectronPublicBrowserExternalSourceKindSchema = z.enum([
+  'chrome',
+  'arc',
+  'edge',
+  'brave',
+  'firefox',
+]);
+
+export const ElectronPublicBrowserImportCookiesInputSchema = z
+  .object({
+    browserId: z.string().trim().min(1).max(200),
+    source: ElectronPublicBrowserExternalSourceKindSchema,
+    profileId: z.string().trim().min(1).max(240),
+    url: z.string().trim().min(1).max(16_384),
+  })
+  .strict();
+
+export const ElectronPublicBrowserClearSiteDataInputSchema = z
+  .object({
+    browserId: z.string().trim().min(1).max(200),
+    url: z.string().trim().min(1).max(16_384),
+  })
+  .strict();
+
 export type ElectronPublicBrowserCreateInput = z.infer<
   typeof ElectronPublicBrowserCreateInputSchema
 >;
@@ -131,6 +155,45 @@ export type ElectronPublicBrowserBoundsInput = z.infer<
 export type ElectronPublicBrowserVisibilityInput = z.infer<
   typeof ElectronPublicBrowserVisibilityInputSchema
 >;
+export type ElectronPublicBrowserExternalSourceKind = z.infer<
+  typeof ElectronPublicBrowserExternalSourceKindSchema
+>;
+export type ElectronPublicBrowserImportCookiesInput = z.infer<
+  typeof ElectronPublicBrowserImportCookiesInputSchema
+>;
+export type ElectronPublicBrowserClearSiteDataInput = z.infer<
+  typeof ElectronPublicBrowserClearSiteDataInputSchema
+>;
+
+export type ElectronPublicBrowserExternalProfile = {
+  source: ElectronPublicBrowserExternalSourceKind;
+  browserName: string;
+  profileId: string;
+  profileName: string;
+};
+
+export type ElectronPublicBrowserListProfilesResult =
+  | { ok: true; profiles: ElectronPublicBrowserExternalProfile[] }
+  | { ok: false; error: string };
+
+export type ElectronPublicBrowserImportCookiesResult =
+  | {
+      ok: true;
+      domain: string;
+      importedCount: number;
+      skippedCount: number;
+      browserName: string;
+      profileName: string;
+    }
+  | { ok: false; error: string };
+
+export type ElectronPublicBrowserClearSiteDataResult =
+  | { ok: true; domain: string; clearedCount: number }
+  | { ok: false; error: string };
+
+export type ElectronPublicBrowserSnapshotResult =
+  | { ok: true; dataUrl: string | null }
+  | { ok: false; error: string };
 
 export type ElectronPublicBrowserPhase = 'idle' | 'loading' | 'ready' | 'error' | 'crashed';
 
@@ -428,6 +491,8 @@ export type ElectronCliState = {
   connectivity?: CliRuntimeConnectivity;
   runtime?: CliRuntimeState;
   runtimeOwnership?: 'owned' | 'external';
+  /** True when the supervised process or lease is alive, but status probes are currently failing/timing out. */
+  probeUnavailable?: true;
   message?: string;
   /**
    * Fatal because a Host owns the runtime endpoint but refuses this desktop
@@ -600,6 +665,8 @@ export type GetNotificationPermissionStatusResult = {
   supported: boolean;
   permission: NotificationPermissionState;
   source?: 'system' | 'renderer';
+  /** The application to select in system settings, e.g. Lody Nightly. */
+  appName?: string;
   error?: string;
 };
 

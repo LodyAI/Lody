@@ -54,7 +54,8 @@ directories and is not the rule source. Archives are history, not current author
   keep implemented notes' cited facts current, and report deferred notes for read-only work.
 - Update affected docs and READMEs. When a substantial user-facing product or CLI
   capability changes, also update the public documentation in
-  [`site-docs/content/docs/`](site-docs/content/AGENTS.md) (`en` and `zh`) and the
+  [`site-docs/content/docs/`](site-docs/content/AGENTS.md) (`en` and `zh`) — never
+  documenting Developer mode or Beta features in public docs — and the
   affected agent skills — installable user skills in [`skills`](skills/README.md)
   (`LodyAI/skills`, via a companion PR and submodule bump) and built-in MCP skills
   under [`apps/cli/src/mcp/skills/`](apps/cli/src/mcp/skills/AGENTS.md). Run

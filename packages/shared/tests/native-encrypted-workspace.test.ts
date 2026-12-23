@@ -8,7 +8,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
-import { createLodyWorkspaceRoutes, META_ROOM, type RepoClient } from '@loro-dev/loro-repo-client';
+import {
+  createLodyWorkspaceRoutes,
+  META_ROOM,
+  RepoRpcError,
+  type RepoClient,
+} from '@loro-dev/loro-repo-client';
 import { connectEngine, EngineNotServingError } from '@loro-dev/loro-repo-client/node';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -16,6 +21,7 @@ import {
   connectNativeRepo,
   isNativeNamespaceCloudSynced,
   isNativeNamespaceReceiveHalted,
+  nativeNamespaceRemote,
   nativeSupportsRoost,
   observeFlock,
   readLegacyBacklogProgress,
@@ -23,6 +29,7 @@ import {
   nativeRemoteReady,
   pullNativeRooms,
   settleLegacyBacklogItem,
+  syncNativeColdRooms,
   type NativeRoostRepoClient,
 } from '../src/node/native-repo';
 import { LoroDoc, LoroMap } from 'loro-crdt';
@@ -32,7 +39,11 @@ import {
   createNativeRemoteHistoryPort,
   observeNativeDoc,
 } from '../src/node/native-docs';
-import { nativeRoomEncryption, nativeWriteOptions } from '../src/node/native-repo';
+import {
+  nativeRoomEncryption,
+  nativeWriteOptions,
+  nativeWriterState,
+} from '../src/node/native-repo';
 import { Flock } from '@loro-dev/flock-wasm';
 import { nativeFlockDocIds } from '../src/native-workspace-meta-ipc';
 import {
@@ -730,6 +741,76 @@ describe('native encrypted workspace', () => {
     });
     expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
     expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+  }, 60_000);
+
+  it('attach waits for initial live-room setup so a subsequent cross-connection wipe cannot be resurrected by in-flight createRoom', async () => {
+    const baseUrl = await streamsServer();
+    const daemon = await device('a', baseUrl, { kind: 'machine' });
+    const main = await device('b', baseUrl, { kind: 'personal', dataDir: daemon.dataDir });
+    const delayedLiveRoomId = nativeFlockDocIds(ws)[0]!;
+    let markReached!: () => void;
+    const delayedRoomReached = new Promise<void>((resolve) => {
+      markReached = resolve;
+    });
+    let releaseDelayedRoom!: () => void;
+    const delayedRoomGate = new Promise<void>((resolve) => {
+      releaseDelayedRoom = resolve;
+    });
+
+    const origCreateRoom = daemon.client.createRoom.bind(daemon.client);
+    let createRoomAfterAttach = 0;
+    let attachSettled = false;
+    (
+      daemon.client as unknown as {
+        createRoom: typeof daemon.client.createRoom;
+      }
+    ).createRoom = async (...args) => {
+      if (attachSettled && args[0] === ws && args[1].id !== room.id) {
+        createRoomAfterAttach += 1;
+      }
+      if (args[0] === ws && args[1].kind === 'flock' && args[1].id === delayedLiveRoomId) {
+        markReached();
+        await delayedRoomGate;
+      }
+      return origCreateRoom(...args);
+    };
+
+    try {
+      const attaching = daemon.attach(nativePendingWipeMarker(daemon.dataDir, ws));
+      void attaching.finally(() => {
+        attachSettled = true;
+      });
+
+      await delayedRoomReached;
+      expect(attachSettled).toBe(false);
+
+      releaseDelayedRoom();
+      const wd = await attaching;
+      cleanups.push(async () => wd.close());
+
+      await createDocRoom(daemon.client, ws, room.id);
+      await write(daemon.client, 'before-removal');
+      expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
+
+      await removeNativeLocalIdentity({
+        workspaceId: ws,
+        reason: 'member_removed',
+        dataDir: main.dataDir,
+        writer: main.writer,
+        stillCurrent: async () => false,
+        connect: async () => ({ client: main.client }),
+      });
+      expect(createRoomAfterAttach).toBe(0);
+      expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
+      expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+    } finally {
+      releaseDelayedRoom();
+      (
+        daemon.client as unknown as {
+          createRoom: typeof daemon.client.createRoom;
+        }
+      ).createRoom = origCreateRoom;
+    }
   }, 60_000);
 
   it('revoking the last identity while the host is down drops the namespace once it is back', async () => {
@@ -1971,4 +2052,724 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(created.updates.length).toBe(1);
     expect(tokenCalls).toBe(0);
   }, 30_000);
+
+  it('enqueueColdPull does not cache E2EE-blocked rooms in coldSynced and refresh clears coldSynced for re-pull', async () => {
+    const baseUrl = await streamsServer();
+    const a = await device('a', baseUrl);
+    const b = await device('b', baseUrl);
+    const wa = await a.attach();
+    cleanups.push(async () => wa.close());
+
+    const blockedRoom = { kind: 'loro_doc' as const, id: 'session-cold-blocked' };
+    const refreshedRoom = { kind: 'loro_doc' as const, id: 'session-cold-refreshed' };
+    await createDocRoom(a.client, ws, blockedRoom.id);
+    await createDocRoom(a.client, ws, refreshedRoom.id);
+    await write(a.client, 'sealed-before-admit', blockedRoom.id);
+    expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0);
+
+    b.ledger.admitted = [publicKey(seeds.b)];
+    const wb = await b.attach();
+    cleanups.push(async () => wb.close());
+    await createDocRoom(b.client, ws, blockedRoom.id);
+    await createDocRoom(b.client, ws, refreshedRoom.id);
+
+    await syncNativeColdRooms(b.client, ws, [blockedRoom], { once: true });
+    expect(JSON.stringify((await b.client.readDoc(ws, blockedRoom)).value)).not.toContain(
+      'sealed-before-admit'
+    );
+
+    await b.client.keyringAdmit(ws, admitted);
+    await syncNativeColdRooms(b.client, ws, [blockedRoom], { once: true });
+    expect(JSON.stringify((await b.client.readDoc(ws, blockedRoom)).value)).toContain(
+      'sealed-before-admit'
+    );
+
+    await syncNativeColdRooms(b.client, ws, [refreshedRoom], { once: true });
+    await write(a.client, 'written-after-first-cold-pull', refreshedRoom.id);
+    expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0);
+
+    await syncNativeColdRooms(b.client, ws, [refreshedRoom], { once: true });
+    expect(JSON.stringify((await b.client.readDoc(ws, refreshedRoom)).value)).not.toContain(
+      'written-after-first-cold-pull'
+    );
+
+    b.ledger.admitted = admitted;
+    await wb.refresh();
+    await syncNativeColdRooms(b.client, ws, [refreshedRoom], { once: true });
+    expect(JSON.stringify((await b.client.readDoc(ws, refreshedRoom)).value)).toContain(
+      'written-after-first-cold-pull'
+    );
+  }, 60_000);
+
+  it('removeNativeLocalIdentity detached (!handle) ignores RepoRpcError protection_blocked and propagates other failures', async () => {
+    const baseUrl = await streamsServer();
+    const daemon = await device('a', baseUrl, { kind: 'machine' });
+    const main = await device('b', baseUrl, { kind: 'personal', dataDir: daemon.dataDir });
+    const wd = await daemon.attach(nativePendingWipeMarker(daemon.dataDir, ws));
+    cleanups.push(async () => wd.close());
+    const docId = 'session-detached-retire';
+    await createDocRoom(daemon.client, ws, docId);
+    await write(daemon.client, 'daemon-live', docId);
+
+    const identities = nativeLocalIdentities(daemon.dataDir, ws);
+    await identities.record(main.writer);
+
+    await removeNativeLocalIdentity({
+      workspaceId: ws,
+      reason: 'device_revoked',
+      dataDir: main.dataDir,
+      writer: main.writer,
+      stillCurrent: async (writers) => writers.includes(daemon.writer),
+      connect: async () => ({ client: main.client }),
+    });
+    expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
+    expect(await identities.list()).toEqual([daemon.writer]);
+
+    await identities.record(main.writer);
+    const protectionBlockedClient = Object.assign(Object.create(main.client), {
+      keyringHoldSealing: async () => {
+        throw new RepoRpcError('protection_blocked', 'owned_by_other_connection');
+      },
+      keyringRemoveSigner: async () => {
+        throw new RepoRpcError('protection_blocked', 'owned_by_other_connection');
+      },
+    }) as RepoClient;
+
+    await removeNativeLocalIdentity({
+      workspaceId: ws,
+      reason: 'device_revoked',
+      dataDir: main.dataDir,
+      writer: main.writer,
+      stillCurrent: async (writers) => writers.includes(daemon.writer),
+      connect: async () => ({ client: protectionBlockedClient }),
+    });
+    expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
+    expect(await identities.list()).toEqual([daemon.writer]);
+
+    await identities.record(main.writer);
+    const storageErrorClient = Object.assign(Object.create(main.client), {
+      keyringHoldSealing: async () => {
+        throw new RepoRpcError('protection_blocked', 'owned_by_other_connection');
+      },
+      keyringRemoveSigner: async () => {
+        throw new RepoRpcError('storage', 'simulated_storage_failure');
+      },
+    }) as RepoClient;
+
+    await expect(
+      removeNativeLocalIdentity({
+        workspaceId: ws,
+        reason: 'device_revoked',
+        dataDir: main.dataDir,
+        writer: main.writer,
+        stillCurrent: async (writers) => writers.includes(daemon.writer),
+        connect: async () => ({ client: storageErrorClient }),
+      })
+    ).rejects.toThrow(/simulated_storage_failure/);
+
+    await identities.record(main.writer);
+    const closedClient = await connectEngine(daemon.dataDir, { queueWhileReconnecting: false });
+    await closedClient.close();
+    await expect(
+      removeNativeLocalIdentity({
+        workspaceId: ws,
+        reason: 'device_revoked',
+        dataDir: main.dataDir,
+        writer: main.writer,
+        stillCurrent: async (writers) => writers.includes(daemon.writer),
+        connect: async () => ({ client: closedClient }),
+      })
+    ).rejects.toThrow();
+  }, 60_000);
+
+  it('attachNativeEncryptedWorkspace honors AbortSignal before and during install without subscribing remote status, and fences offline owner', async () => {
+    const gateway = await streamsServer();
+    const d = await device('a', gateway);
+
+    let subscribeCalls = 0;
+    const origSubscribe = d.client.subscribeRemoteStatus.bind(d.client);
+    (
+      d.client as unknown as {
+        subscribeRemoteStatus: typeof d.client.subscribeRemoteStatus;
+      }
+    ).subscribeRemoteStatus = (...args) => {
+      subscribeCalls += 1;
+      return origSubscribe(...args);
+    };
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preWs = 'ws-e2ee-pre-aborted';
+    let wipeReads = 0;
+    const preHandle = await attachNativeEncryptedWorkspace({
+      client: d.client,
+      workspaceId: preWs,
+      genesisHash,
+      writer: 'member:alice',
+      contentToken: async () => ({
+        token: 'unused',
+        expiresIn: 300,
+        gatewayBaseUrl: gateway,
+        bucketId,
+      }),
+      syncKeyring: async () => ({ mayWrite: true }),
+      pendingWipe: {
+        read: async () => {
+          wipeReads += 1;
+          return false;
+        },
+        write: async () => {},
+        clear: async () => {},
+      },
+      identities: nativeLocalIdentities(d.dataDir, preWs),
+      onOpenPending: () => {},
+      signal: preAborted.signal,
+    });
+    expect(wipeReads).toBe(0);
+    expect(subscribeCalls).toBe(0);
+    expect(isNativeNamespaceCloudSynced(d.client, preWs)).toBe(false);
+    await expect(preHandle.haltSealing()).resolves.toBeUndefined();
+    await expect(preHandle.refresh()).resolves.toBeUndefined();
+    preHandle.close();
+
+    const midController = new AbortController();
+    const midWs = 'ws-e2ee-abort-during-install';
+    const midHandle = await attachNativeEncryptedWorkspace({
+      client: d.client,
+      workspaceId: midWs,
+      genesisHash,
+      writer: 'member:alice',
+      contentToken: async () => ({
+        token: 'tok-mid',
+        expiresIn: 300,
+        gatewayBaseUrl: gateway,
+        bucketId,
+      }),
+      syncKeyring: async () => {
+        await d.client.keyringConfigure(midWs, genesis);
+        await d.client.keyringAdmit(midWs, admitted);
+        await d.client.keyringInstallEpoch(midWs, 0, epochKey);
+        await d.client.keyringSetSigner(midWs, 'member:alice', seeds.a);
+        await d.client.keyringSetSealEpoch(midWs, 0);
+        midController.abort();
+        return { mayWrite: true };
+      },
+      pendingWipe: memoryWipe(),
+      identities: nativeLocalIdentities(d.dataDir, midWs),
+      onOpenPending: () => {},
+      signal: midController.signal,
+      webSocket: false,
+    });
+    expect(subscribeCalls).toBe(0);
+    expect(nativeNamespaceRemote(d.client, midWs)).toBeUndefined();
+    await expect(midHandle.haltSealing()).resolves.toBeUndefined();
+    midHandle.close();
+
+    const createAbortController = new AbortController();
+    const createAbortWs = 'ws-e2ee-abort-after-create-room';
+    let createAbortSyncCalls = 0;
+    const origCreateRoom = d.client.createRoom.bind(d.client);
+    (
+      d.client as unknown as {
+        createRoom: typeof d.client.createRoom;
+      }
+    ).createRoom = async (...args) => {
+      const res = await origCreateRoom(...args);
+      if (args[0] === createAbortWs) createAbortController.abort();
+      return res;
+    };
+    const createAbortedHandle = await attachNativeEncryptedWorkspace({
+      client: d.client,
+      workspaceId: createAbortWs,
+      genesisHash,
+      writer: 'member:alice',
+      contentToken: async () => ({
+        token: 'unused',
+        expiresIn: 300,
+        gatewayBaseUrl: gateway,
+        bucketId,
+      }),
+      syncKeyring: async () => {
+        createAbortSyncCalls += 1;
+        return { mayWrite: true };
+      },
+      pendingWipe: memoryWipe(),
+      identities: nativeLocalIdentities(d.dataDir, createAbortWs),
+      onOpenPending: () => {},
+      signal: createAbortController.signal,
+      webSocket: false,
+    });
+    expect(createAbortSyncCalls).toBe(0);
+    expect(subscribeCalls).toBe(0);
+    expect(nativeNamespaceRemote(d.client, createAbortWs)).toBeUndefined();
+    await expect(createAbortedHandle.haltSealing()).resolves.toBeUndefined();
+    createAbortedHandle.close();
+
+    const ownerWs = 'ws-e2ee-offline-owner-fence';
+    const syncOwnerKeyring = async () => {
+      await d.client.keyringConfigure(ownerWs, genesis);
+      await d.client.keyringAdmit(ownerWs, admitted);
+      await d.client.keyringInstallEpoch(ownerWs, 0, epochKey);
+      await d.client.keyringSetSigner(ownerWs, 'member:alice', seeds.a);
+      await d.client.keyringSetSealEpoch(ownerWs, 0);
+      return { mayWrite: true };
+    };
+    const offlineHandle = await attachNativeEncryptedWorkspace({
+      client: d.client,
+      workspaceId: ownerWs,
+      genesisHash,
+      writer: 'member:alice',
+      offline: true,
+      contentToken: async () => ({
+        token: 'unused',
+        expiresIn: 300,
+        gatewayBaseUrl: gateway,
+        bucketId,
+      }),
+      syncKeyring: syncOwnerKeyring,
+      pendingWipe: memoryWipe(),
+      identities: nativeLocalIdentities(d.dataDir, ownerWs),
+      webSocket: false,
+    });
+    const onlineHandle = await attachNativeEncryptedWorkspace({
+      client: d.client,
+      workspaceId: ownerWs,
+      genesisHash,
+      writer: 'member:alice',
+      contentToken: async () => ({
+        token: 'tok-online',
+        expiresIn: 300,
+        gatewayBaseUrl: gateway,
+        bucketId,
+      }),
+      syncKeyring: syncOwnerKeyring,
+      pendingWipe: memoryWipe(),
+      identities: nativeLocalIdentities(d.dataDir, ownerWs),
+      webSocket: false,
+    });
+    cleanups.push(async () => onlineHandle.close());
+    expect(nativeNamespaceRemote(d.client, ownerWs)).toBe(NATIVE_CONTENT_REMOTE_ID);
+    offlineHandle.close();
+    expect(nativeNamespaceRemote(d.client, ownerWs)).toBe(NATIVE_CONTENT_REMOTE_ID);
+    onlineHandle.close();
+    expect(nativeNamespaceRemote(d.client, ownerWs)).toBeUndefined();
+  }, 60_000);
+
+  it('readDocFresh returns authoritative SQLite metadata immediately after pullNativeRooms including tombstones and restores', async () => {
+    const baseUrl = await streamsServer();
+    const a = await device('a', baseUrl);
+    const b = await device('b', baseUrl);
+    const wa = await a.attach();
+    const wb = await b.attach();
+    cleanups.push(async () => wa.close());
+    cleanups.push(async () => wb.close());
+
+    const metaA = createNativeWorkspaceMeta(
+      a.client,
+      ws,
+      (reason) => new ExternalMetadataNotCommittedError(reason)
+    );
+    const metaB = createNativeWorkspaceMeta(
+      b.client,
+      ws,
+      (reason) => new ExternalMetadataNotCommittedError(reason)
+    );
+    cleanups.push(() => metaA.close());
+    cleanups.push(() => metaB.close());
+
+    const docId = 'session-fresh-read-1';
+    expect(await metaB.readDocFresh(docId)).toBeUndefined();
+
+    await metaA.commit({
+      kind: 'upsert-doc',
+      docId,
+      patch: { title: 'Fresh Alpha', historyBackend: 'roost' },
+    });
+    expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0);
+    expect(await pullNativeRooms(b.client, ws, [META_ROOM])).toBe(true);
+    expect(await metaB.readDocFresh(docId)).toEqual({
+      docId,
+      deleted: false,
+      meta: { title: 'Fresh Alpha', historyBackend: 'roost' },
+    });
+
+    await metaA.commit({ kind: 'delete-doc', docId });
+    expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0);
+    expect(await pullNativeRooms(b.client, ws, [META_ROOM])).toBe(true);
+    expect(await metaB.readDocFresh(docId)).toEqual({
+      docId,
+      deleted: true,
+      meta: { title: 'Fresh Alpha', historyBackend: 'roost' },
+    });
+
+    await metaA.commit({ kind: 'restore-doc', docId });
+    expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0);
+    expect(await pullNativeRooms(b.client, ws, [META_ROOM])).toBe(true);
+    expect(await metaB.readDocFresh(docId)).toEqual({
+      docId,
+      deleted: false,
+      meta: { title: 'Fresh Alpha', historyBackend: 'roost' },
+    });
+
+    await metaA.commit({ kind: 'purge-doc', docId });
+    expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0);
+    expect(await pullNativeRooms(b.client, ws, [META_ROOM])).toBe(true);
+    expect(await metaB.readDocFresh(docId)).toBeUndefined();
+  }, 60_000);
+
+  it('removeNativeLocalIdentity ignores real-host protection_blocked on abortedHandle and unconfigured handle when !wipe, while propagating non-protection_blocked errors', async () => {
+    const baseUrl = await streamsServer();
+    const a = await device('a', baseUrl, { kind: 'personal' });
+    const unconfiguredWs = 'ws-e2ee-unconfigured-retire';
+    const otherWriter = `machine:${Buffer.from(publicKey(seeds.b)).toString('hex')}`;
+    const identities = nativeLocalIdentities(a.dataDir, unconfiguredWs);
+    await identities.record(otherWriter);
+    await identities.record(a.writer);
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const aborted = await attachNativeEncryptedWorkspace({
+      client: a.client,
+      workspaceId: unconfiguredWs,
+      genesisHash,
+      writer: a.writer,
+      contentToken: async () => ({
+        token: 'unused',
+        bucketId,
+        gatewayBaseUrl: baseUrl,
+        expiresIn: 300,
+      }),
+      syncKeyring: async () => ({ mayWrite: true }),
+      pendingWipe: memoryWipe(),
+      identities,
+      signal: preAborted.signal,
+    });
+
+    await removeNativeLocalIdentity({
+      workspaceId: unconfiguredWs,
+      reason: 'device_revoked',
+      handle: aborted,
+      dataDir: a.dataDir,
+      writer: a.writer,
+      stillCurrent: async (writers) => writers.includes(otherWriter),
+      connect: async () => ({ client: a.client }),
+    });
+    expect(await identities.list()).toEqual([otherWriter]);
+
+    await identities.record(a.writer);
+    const failedAttachHandle = await attachNativeEncryptedWorkspace({
+      client: a.client,
+      workspaceId: unconfiguredWs,
+      genesisHash,
+      writer: a.writer,
+      contentToken: async () => ({
+        token: 'unused',
+        bucketId,
+        gatewayBaseUrl: baseUrl,
+        expiresIn: 300,
+      }),
+      syncKeyring: async () => {
+        throw new Error('account_locked');
+      },
+      pendingWipe: memoryWipe(),
+      identities,
+      onInstallFailure: () => {},
+      scheduleRetry: () => () => {},
+      webSocket: false,
+    });
+
+    await removeNativeLocalIdentity({
+      workspaceId: unconfiguredWs,
+      reason: 'device_revoked',
+      handle: failedAttachHandle,
+      dataDir: a.dataDir,
+      writer: a.writer,
+      stillCurrent: async (writers) => writers.includes(otherWriter),
+      connect: async () => ({ client: a.client }),
+    });
+    expect(await identities.list()).toEqual([otherWriter]);
+
+    await identities.record(a.writer);
+    const closedClient = await connectEngine(a.dataDir, { queueWhileReconnecting: false });
+    await closedClient.close();
+    const abortedOnClosed = await attachNativeEncryptedWorkspace({
+      client: closedClient,
+      workspaceId: unconfiguredWs,
+      genesisHash,
+      writer: a.writer,
+      contentToken: async () => ({
+        token: 'unused',
+        bucketId,
+        gatewayBaseUrl: baseUrl,
+        expiresIn: 300,
+      }),
+      syncKeyring: async () => ({ mayWrite: true }),
+      pendingWipe: memoryWipe(),
+      identities,
+      signal: preAborted.signal,
+    });
+    await expect(
+      removeNativeLocalIdentity({
+        workspaceId: unconfiguredWs,
+        reason: 'device_revoked',
+        handle: abortedOnClosed,
+        dataDir: a.dataDir,
+        writer: a.writer,
+        stillCurrent: async (writers) => writers.includes(otherWriter),
+        connect: async () => ({ client: closedClient }),
+      })
+    ).rejects.toThrow();
+
+    await identities.record(a.writer);
+    const storageFailClient = Object.assign(Object.create(a.client), {
+      keyringRemoveSigner: async () => {
+        throw new RepoRpcError('storage', 'retire_storage_error');
+      },
+    }) as RepoClient;
+    const handleWithStorageError = await attachNativeEncryptedWorkspace({
+      client: storageFailClient,
+      workspaceId: unconfiguredWs,
+      genesisHash,
+      writer: a.writer,
+      contentToken: async () => ({
+        token: 'unused',
+        bucketId,
+        gatewayBaseUrl: baseUrl,
+        expiresIn: 300,
+      }),
+      syncKeyring: async () => {
+        throw new Error('account_locked');
+      },
+      pendingWipe: memoryWipe(),
+      identities,
+      onInstallFailure: () => {},
+      scheduleRetry: () => () => {},
+      webSocket: false,
+    });
+    await expect(
+      removeNativeLocalIdentity({
+        workspaceId: unconfiguredWs,
+        reason: 'device_revoked',
+        handle: handleWithStorageError,
+        dataDir: a.dataDir,
+        writer: a.writer,
+        stillCurrent: async (writers) => writers.includes(otherWriter),
+        connect: async () => ({ client: storageFailClient }),
+      })
+    ).rejects.toThrow(/retire_storage_error/);
+  }, 60_000);
+
+  it('arms a single bounded timer for retained-epoch graceRemainingMs, emits sealingHeld transitions, and clears on close', async () => {
+    vi.useFakeTimers();
+    try {
+      const heldEvents: Array<{ held: boolean; missingEpochs?: readonly number[] }> = [];
+      let holdSealingCalls = 0;
+      const syncReports: Array<{
+        mayWrite: boolean;
+        graceRemainingMs?: number;
+        sealingHeld?: boolean;
+        missingEpochs?: readonly number[];
+      }> = [
+        { mayWrite: true, graceRemainingMs: 5_000, missingEpochs: [1] },
+        { mayWrite: false, sealingHeld: true, missingEpochs: [1] },
+        { mayWrite: true, missingEpochs: [] },
+      ];
+      let syncIndex = 0;
+      const fakeClient = {
+        getNamespaceEncryption: async () => ({ mode: 'encrypted' as const, genesisHash }),
+        setNamespaceEncryption: async () => {},
+        getRemoteStatus: async () => [],
+        keyringReleaseReceiving: async () => {},
+        keyringHoldSealing: async () => {
+          holdSealingCalls += 1;
+        },
+        keyringHoldReceiving: async () => {},
+        setSnapshotPolicy: async () => {},
+        setLiveTransport: async () => {},
+        setTokenProvider: async () => {},
+        getCapabilities: async () => ({}),
+        configureRemote: async () => {},
+        createRoom: async () => {},
+        flockBatch: async () => {},
+        beginFlockChangesSubscription: () => ({
+          ready: Promise.resolve(),
+          handle: { release: async () => ({ status: 'ok' }) },
+        }),
+        subscribeRemoteStatus: async () => ({ unsubscribe: async () => {} }),
+        onConnectionStateChange: () => () => {},
+      } as unknown as RepoClient;
+      const handle = await attachNativeEncryptedWorkspace({
+        client: fakeClient,
+        workspaceId: 'ws-grace-timer',
+        genesisHash,
+        writer: 'personal:abc',
+        contentToken: async () => ({
+          token: 'tok',
+          bucketId,
+          gatewayBaseUrl: baseUrl,
+          expiresIn: 300,
+        }),
+        syncKeyring: async () => syncReports[Math.min(syncIndex++, syncReports.length - 1)]!,
+        onSealingHeldChange: (held, report) => {
+          heldEvents.push({ held, missingEpochs: report.missingEpochs });
+        },
+        pendingWipe: memoryWipe(),
+        identities: {
+          record: async () => {},
+          list: async () => [],
+          decideRevocation: async () => true,
+          clear: async () => {},
+        },
+        offline: true,
+      });
+
+      expect(syncIndex).toBe(1);
+      expect(heldEvents).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(syncIndex).toBe(1);
+      expect(heldEvents).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(syncIndex).toBe(2);
+      expect(holdSealingCalls).toBe(1);
+      expect(nativeWriterState(fakeClient, 'ws-grace-timer')).toBe('read-only');
+      expect(heldEvents).toEqual([{ held: true, missingEpochs: [1] }]);
+
+      // Receiving the current key clears sealingHeld and emits held: false once.
+      await handle.refresh();
+      expect(syncIndex).toBe(3);
+      expect(nativeWriterState(fakeClient, 'ws-grace-timer')).toBe('bound');
+      expect(heldEvents).toEqual([
+        { held: true, missingEpochs: [1] },
+        { held: false, missingEpochs: [] },
+      ]);
+      // Close cancels any armed timer so no post-close syncKeyring or holdSealing fires.
+      syncIndex = 0;
+      syncReports.splice(0, syncReports.length, {
+        mayWrite: true,
+        graceRemainingMs: 10_000,
+        missingEpochs: [2],
+      });
+      await handle.refresh();
+      expect(syncIndex).toBe(1);
+      handle.close();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(syncIndex).toBe(1);
+      expect(holdSealingCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('immediately holds sealing and leaves bound state at the 15-min deadline even while a serial reinstall is stalled', async () => {
+    vi.useFakeTimers();
+    try {
+      const heldEvents: Array<{ held: boolean; missingEpochs?: readonly number[] }> = [];
+      let holdSealingCalls = 0;
+      let holdReceivingCalls = 0;
+      let resolveStalledSync!: (report: {
+        mayWrite: boolean;
+        graceRemainingMs?: number;
+        missingEpochs?: readonly number[];
+      }) => void;
+      let syncCall = 0;
+      const wsId = 'ws-grace-stalled-reinstall';
+      const fakeClient = {
+        getNamespaceEncryption: async () => ({ mode: 'encrypted' as const, genesisHash }),
+        setNamespaceEncryption: async () => {},
+        getRemoteStatus: async () => [],
+        keyringReleaseReceiving: async () => {},
+        keyringHoldSealing: async () => {
+          holdSealingCalls += 1;
+        },
+        keyringHoldReceiving: async () => {
+          holdReceivingCalls += 1;
+        },
+        setSnapshotPolicy: async () => {},
+        setLiveTransport: async () => {},
+        setTokenProvider: async () => {},
+        getCapabilities: async () => ({}),
+        configureRemote: async () => {},
+        createRoom: async () => {},
+        flockBatch: async () => {},
+        beginFlockChangesSubscription: () => ({
+          ready: Promise.resolve(),
+          handle: { release: async () => ({ status: 'ok' }) },
+        }),
+        subscribeRemoteStatus: async () => ({ unsubscribe: async () => {} }),
+        onConnectionStateChange: () => () => {},
+      } as unknown as RepoClient;
+
+      const handle = await attachNativeEncryptedWorkspace({
+        client: fakeClient,
+        workspaceId: wsId,
+        genesisHash,
+        writer: 'personal:stalled',
+        contentToken: async () => ({
+          token: 'tok',
+          bucketId,
+          gatewayBaseUrl: baseUrl,
+          expiresIn: 300,
+        }),
+        syncKeyring: async () => {
+          syncCall += 1;
+          if (syncCall === 1) {
+            return { mayWrite: true, graceRemainingMs: 15 * 60_000, missingEpochs: [1] };
+          }
+          if (syncCall === 2) {
+            return await new Promise((resolve) => {
+              resolveStalledSync = resolve;
+            });
+          }
+          return { mayWrite: false, sealingHeld: true, missingEpochs: [1] };
+        },
+        onSealingHeldChange: (held, report) => {
+          heldEvents.push({ held, missingEpochs: report.missingEpochs });
+        },
+        pendingWipe: memoryWipe(),
+        identities: {
+          record: async () => {},
+          list: async () => [],
+          decideRevocation: async () => true,
+          clear: async () => {},
+        },
+        offline: true,
+      });
+
+      expect(nativeWriterState(fakeClient, wsId)).toBe('bound');
+      expect(holdSealingCalls).toBe(0);
+      expect(heldEvents).toEqual([]);
+
+      // Start a refresh whose syncKeyring() stalls past the 15-minute budget.
+      const stalledRefresh = handle.refresh();
+      await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+      expect(syncCall).toBe(2);
+      expect(nativeWriterState(fakeClient, wsId)).toBe('bound');
+      expect(holdSealingCalls).toBe(0);
+      expect(heldEvents).toEqual([]);
+
+      // Crossing the deadline immediately transitions out of bound and holds sealing
+      // without waiting for the stalled serial reinstall and without halting receiving.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(nativeWriterState(fakeClient, wsId)).toBe('read-only');
+      expect(holdSealingCalls).toBe(1);
+      expect(holdReceivingCalls).toBe(0);
+      expect(isNativeNamespaceReceiveHalted(fakeClient, wsId)).toBe(false);
+      expect(heldEvents).toEqual([{ held: true, missingEpochs: [1] }]);
+
+      // Even if the stalled pre-expiry syncKeyring resolves with a stale mayWrite: true,
+      // the invalidated epoch cannot restore bound state; the queued reinstall settles read-only.
+      resolveStalledSync({ mayWrite: true, graceRemainingMs: 60_000, missingEpochs: [1] });
+      await stalledRefresh;
+      await vi.waitFor(() => expect(syncCall).toBe(3));
+      expect(nativeWriterState(fakeClient, wsId)).toBe('read-only');
+      expect(holdReceivingCalls).toBe(0);
+      expect(heldEvents).toEqual([{ held: true, missingEpochs: [1] }]);
+
+      handle.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

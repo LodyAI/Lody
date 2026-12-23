@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { useAtomValue, useStore } from 'jotai';
-import { useCloudAction, usePlatformCapability } from '@lody/platform/react';
+import { useAtomValue, useStore, type createStore } from 'jotai';
+import { useCloudAction, useCloudMutation, usePlatformCapability } from '@lody/platform/react';
 import type {
   CloudMachineLifecycleState,
   CloudMachinePowerState,
@@ -16,6 +16,11 @@ import {
 import { realOnlineMachineIdsAtom } from '@/atoms/presence';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { isCloudMachineWakeable } from '@/lib/cloud-machines';
+import {
+  observeCloudWake,
+  registerCloudWakeReporter,
+  type CloudWakeTurn,
+} from './use-cloud-wake-milestones';
 
 export const CLOUD_MACHINE_WAKE_COOLDOWN_MS = 5_000;
 export const CLOUD_MACHINE_WAKE_TIMEOUT_MS = 90_000;
@@ -286,6 +291,7 @@ export function createCloudMachineWakeCoordinator(options?: {
 const sharedWakeCoordinator = createCloudMachineWakeCoordinator();
 
 export type EnsureCloudMachineAwakeOptions = {
+  telemetryTurn?: CloudWakeTurn;
   reason?: CloudMachineWakeReason;
   force?: boolean;
   skipIfRealOnline?: boolean;
@@ -329,11 +335,33 @@ export function useEnsureCloudMachineAwake() {
         powerState: cloudMachine?.powerState,
         reason: options?.reason,
         force: options?.force,
-        requestEnsureAwake: () =>
-          ensureAwakeActionRef.current({
-            workspaceId,
-            lodyMachineId: typedMachineId,
-          }),
+        requestEnsureAwake: async () => {
+          let observation: ReturnType<typeof observeCloudWake>;
+          try {
+            observation = observeCloudWake({
+              store,
+              workspaceId,
+              machineId: typedMachineId,
+              turn: options?.telemetryTurn,
+            });
+          } catch {
+            // Telemetry must never prevent the actual wake request.
+          }
+          try {
+            const result = await ensureAwakeActionRef.current({
+              workspaceId,
+              lodyMachineId: typedMachineId,
+            });
+            try {
+              observation?.received(result?.wakeTelemetryReceipt);
+            } catch {
+              observation?.stop();
+            }
+          } catch (error) {
+            observation?.stop();
+            throw error;
+          }
+        },
         onMarkWaking: (id) => store.set(addWakingCloudMachineIdAtom, id),
         onClearWaking: (id) => store.set(removeWakingCloudMachineIdAtom, id),
       });
@@ -342,8 +370,103 @@ export function useEnsureCloudMachineAwake() {
   );
 }
 
+type JotaiStore = ReturnType<typeof createStore>;
+
+export type CloudMachineRequestReadiness =
+  | { ok: true }
+  | { ok: false; reason: 'wake_failed' | 'wake_timeout' };
+
+/** Resolves true once `machineId` has a fresh presence heartbeat, false at the deadline. */
+function waitForRealOnlineMachine(
+  store: JotaiStore,
+  machineId: MachineId,
+  timeoutMs: number
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (store.get(realOnlineMachineIdsAtom).has(machineId)) {
+      resolve(true);
+      return;
+    }
+    let unsubscribe = () => {};
+    const finish = (online: boolean) => {
+      clearTimeout(timer);
+      unsubscribe();
+      resolve(online);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    unsubscribe = store.sub(realOnlineMachineIdsAtom, () => {
+      if (store.get(realOnlineMachineIdsAtom).has(machineId)) finish(true);
+    });
+  });
+}
+
+/**
+ * Readies a machine for a request that needs its daemon now. A ready cloud machine
+ * still shows online while asleep, but its daemon serves no RPC and its request
+ * stream may have expired, so wake it and wait for a fresh heartbeat. Any other
+ * machine passes through and the request reports its own availability.
+ */
+export async function prepareCloudMachineForRequest(args: {
+  store: JotaiStore;
+  machineId: MachineId;
+  cloudAccountAvailable: boolean;
+  cloudMachine: Pick<CloudMachineSummary, 'lifecycleState'> | undefined;
+  wake: () => Promise<void>;
+  /** Called once, only when the machine has to be woken, so the caller can say so. */
+  onWaking?: () => void;
+  timeoutMs?: number;
+}): Promise<CloudMachineRequestReadiness> {
+  if (!args.cloudAccountAvailable || !isCloudMachineWakeable(args.cloudMachine)) {
+    return { ok: true };
+  }
+  if (args.store.get(realOnlineMachineIdsAtom).has(args.machineId)) return { ok: true };
+  args.onWaking?.();
+  try {
+    await args.wake();
+  } catch {
+    return { ok: false, reason: 'wake_failed' };
+  }
+  const online = await waitForRealOnlineMachine(
+    args.store,
+    args.machineId,
+    args.timeoutMs ?? CLOUD_MACHINE_WAKE_TIMEOUT_MS
+  );
+  return online ? { ok: true } : { ok: false, reason: 'wake_timeout' };
+}
+
+/** `prepareCloudMachineForRequest` bound to the current workspace's cloud machines. */
+export function usePrepareCloudMachineForRequest() {
+  const store = useStore();
+  const ensureAwake = useEnsureCloudMachineAwake();
+  const cloudAccountAvailable = usePlatformCapability('cloudAccount');
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const cloudAccountAvailableRef = useRef(cloudAccountAvailable);
+  cloudAccountAvailableRef.current = cloudAccountAvailable;
+  const cloudMachinesByIdRef = useRef(cloudMachinesById);
+  cloudMachinesByIdRef.current = cloudMachinesById;
+
+  return useCallback(
+    (machineId: MachineId, options?: { onWaking?: () => void }) =>
+      prepareCloudMachineForRequest({
+        store,
+        machineId,
+        cloudAccountAvailable: cloudAccountAvailableRef.current,
+        cloudMachine: cloudMachinesByIdRef.current.get(machineId),
+        // Manual: surface a refused wake rather than waiting out the deadline.
+        wake: () => ensureAwake(machineId, { reason: 'manual' }),
+        onWaking: options?.onWaking,
+      }),
+    [ensureAwake, store]
+  );
+}
+
 /** Workspace-level host hook that resets wake cooldowns on sleep transitions and flushes deferred send wakes once ready. */
 export function useFlushPendingCloudMachineSendWakes(): void {
+  const store = useStore();
+  const report = useCloudMutation(cloudOperations.cloudMachines.reportWakeClientMilestone);
+  const reportRef = useRef(report);
+  reportRef.current = report;
+  useEffect(() => registerCloudWakeReporter(store, (entry) => reportRef.current(entry)), [store]);
   const cloudAccountAvailable = usePlatformCapability('cloudAccount');
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);

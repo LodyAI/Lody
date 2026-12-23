@@ -1,48 +1,39 @@
 ---
 title: 简介
-description: Lody 文档地图——从安装、第一次会话，到从 Codex / Claude Code 迁移，以及实战指南和功能列表。
+description: 3 分钟上手 Lody——完成安装、跑通第一次会话、从 Codex 或 Claude Code 迁移，或直接探索实战工作流与功能参考。
 ---
 
 # Lody
 
-Lody.ai 让你在桌面端、移动端和浏览器里并行运行 coding agents，并与团队共享上下文。你可以使用
-Lody 内置的全部 Provider：Claude Code、Codex、Grok、Kimi Code、Devin、Pi、DeepSeek Harness、
-Bub、Dimcode；也可以使用自定义 ACP Agent 和
-[ACP Registry](https://agentclientprotocol.com/get-started/registry) 中的任意 CLI。
+Lody 是一个面向个人与团队的 local-first 工作区，让你在桌面端、浏览器、手机以及远程服务器上并行运行 Coding Agent，并随时审阅代码 Diff、实时预览页面、把活会话直接交接给同事。
 
-Lody 从第一天起就是面向团队的 local-first 架构：不仅让 coding agent 随时随地更好用，也让数据、
-context 和协作过程在团队里真正流动起来。
-
-## 从这里开始
+## 按你的身份从这里开始
 
 <Cards>
-  <Card href="/zh/docs/quickstart" title="安装并登录">
-    桌面端、移动端、浏览器，或在远程机器上使用 CLI。
+  <Card href="/zh/docs/quickstart" title="安装并起步（3 分钟）">
+    在 macOS、Windows、Linux 桌面端启动，或一键接入远程服务器。
   </Card>
   <Card href="/zh/docs/first-session" title="跑通第一次会话">
-    用一个小任务走完从提问到审阅结果的全过程——不需要 GitHub，也不需要并行。
-  </Card>
-  <Card href="/zh/docs/concepts" title="建立心智模型">
-    理解每个界面背后那几个对象，并附一份大白话术语表。
+    用一个本地小任务走完「提问 → 审 Diff → 追问 → 创建 PR / 归档」完整闭环。
   </Card>
   <Card href="/zh/docs/from-codex-claude-code" title="从 Codex 或 Claude Code 过来">
-    哪些习惯可以保留、Lody 多了什么，以及一份迁移清单。
+    保留原有订阅与习惯、一键导入本地历史，马上获得多任务隔离与可视化审阅。
+  </Card>
+  <Card href="/zh/docs/team" title="搭建团队工作区">
+    邀请同事、按需共享机器，直接把进行中的 Agent 会话交接给队友接着做。
   </Card>
 </Cards>
 
-## Lody 擅长什么
+## 一图看懂 Lody 核心结构
 
-- **并行推进工作。** 每个会话都有自己的 Git 工作树，Agent 之间不会互相覆盖文件。见[并行 Coding Agents](/zh/docs/parallel-agents)。
-- **使用你信任的 Agent。** Lody 内置多种 Provider，不止 Claude Code 和 Codex；ACP Registry 中的运行时和自定义 ACP 命令也都能用。见 [Agent Config](/zh/docs/quickstart) 和 [CLI 运行时类型](/zh/docs/cli-runtimes)。
-- **边跑边审阅。** 当轮 diff、行级评论，以及 GitHub PR review 同步。见[差异查看](/zh/docs/diff-viewer)和 [Diff 行评论](/zh/docs/diff-comments)。
-- **让一个 Agent 协调其他 Agent。** 用 [Agent 对话控制](/zh/docs/session-orchestration)和[多 Agent 协作](/zh/docs/agent-collaboration)拆分任务、委派工作并收集结果。
-- **让团队保持同步。** 用[会话交接](/zh/docs/session-handoff)把同事请进实时会话，而不是发一份聊天记录；团队能力见[团队功能](/zh/docs/team)。
-- **离开工位也能工作。** 在 iOS、Android 或任意浏览器里查看和指挥会话，见[移动端](/zh/docs/mobile)。
+点击下方任意模块，快速了解它在 Lody 中的职责并直达对应指南。
 
-## 下一步
+<ConceptMapPreview locale="zh" />
 
-<Cards>
-  <Card href="/zh/docs/quickstart" title="安装 Lody" />
-  <Card href="/zh/docs/first-session" title="跑通第一次会话" />
-  <Card href="/zh/docs/concepts" title="阅读概念与术语表" />
-</Cards>
+## Lody 开箱即用的核心能力
+
+- **真正隔离的并行开发。** GitHub 和 GitLab 会话各自使用独立的[工作树（Worktree）](/zh/docs/worktrees)，本地 Git 项目也可以开启，多个 Agent 同时改同一个仓库也互不覆盖。
+- **接入你信任的任意 Agent。** 支持 11 个内置 [AI Providers](/zh/docs/ai-providers)（Claude Code、Codex、Antigravity、Kimi Code、Pi、DeepSeek Harness、Grok、Devin、MiniMax Code 等）、38+ ACP Registry 运行时与自定义 ACP 命令。
+- **边跑边审，所见即所得。** 逐轮查看[代码差异与行评论](/zh/docs/diff-viewer)，在 [Lody Preview](/zh/docs/preview) 中实时批注网页或手机模拟器，并与 [GitHub](/zh/docs/github) / [GitLab](/zh/docs/gitlab) 双向同步。
+- **键盘效率与后台自动化。** 用 [`/` Slash Command Hub](/zh/docs/slash-commands) 一键控配置，用 [Today](/zh/docs/today) 记录每日大纲并一键转任务，配合 [Agent 角色](/zh/docs/agent-roles)、[Automations](/zh/docs/automations) 与[定时任务](/zh/docs/scheduled-tasks)实现持续交付。
+- **随时随地在线。** 在本机或远程服务器通过 [Daemon 模式](/zh/docs/cli#daemon-模式)保持后台常驻，出门在外用 [iOS / Android 移动端](/zh/docs/mobile)审阅和审批。

@@ -57,6 +57,17 @@ it.each([
   }
 );
 
+it('a code the approver shows is used up once the service holds it for anyone', async () => {
+  const relay = relayOver(async () => {
+    throw Object.assign(new Error('synthetic'), {
+      data: { code: 'e2ee_account_pairing_conflict' },
+    });
+  });
+  const shown = await failure(relay.submit({ ...submission, direction: 'approver-shows' }));
+  expect(accountPairingErrorCode(shown)).toBe('pairing-used');
+  expect(accountPairingErrorCode(await failure(relay.submit(submission)))).toBeNull();
+});
+
 it('an unknown service failure stays the generic retryable relay failure', async () => {
   const relay = relayOver(async () => {
     throw Object.assign(new Error('synthetic-private-cause'), {

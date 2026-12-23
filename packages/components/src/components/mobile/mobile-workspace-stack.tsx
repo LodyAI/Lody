@@ -1,3 +1,4 @@
+import { useWorkspaceLayoutReady } from '../startup-assets';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
@@ -5,6 +6,10 @@ import { useMatchRoute, useParams, useRouter, useSearch } from '@tanstack/react-
 import type { SessionId } from '@lody/shared';
 import { useMobileComposerPresentation } from '@/components/chat/submission/use-composer-navigation-focus';
 import { ChatLanding } from '@/components/chat/chat-landing';
+import {
+  pickChatLandingSelectionParams,
+  type ChatLandingSelectionParams,
+} from '@/components/chat/chat-landing-derived';
 import SessionDetail from '@/components/sessions/session-detail';
 import { AppThemeShell } from '@/components/app-theme-shell';
 import { Drawer, DrawerContent, DrawerTitle } from '@/ui/drawer';
@@ -52,32 +57,16 @@ const SESSION_ROUTE_ID = '/$workspaceName/_auth/sessions/$sessionId';
 const SESSION_DRAWER_BODY_TOP_INSET = 'calc(3.5rem + 2.25rem + var(--safe-area-top))';
 const TODAY_DRAWER_BODY_TOP_INSET = 'calc(3.5rem + var(--safe-area-top))';
 
-type MobileChatSearch = {
-  context?: MobileWorkspaceBaseContext['context'];
-  machine?: string;
-  project?: string;
-  repo?: string;
-};
-
-function getMobileBaseChatSearch(base: MobileWorkspaceBaseContext): MobileChatSearch {
+function getMobileBaseChatSearch(base: MobileWorkspaceBaseContext): ChatLandingSelectionParams {
   if (base.context === 'local') {
     return {
       context: 'local',
       ...(base.machine && base.project ? { machine: base.machine, project: base.project } : {}),
     };
   }
-
-  if (base.context === 'github') {
-    return {
-      context: 'github',
-      ...(base.repo ? { repo: base.repo } : {}),
-    };
+  if (base.context === 'github' || base.context === 'gitlab' || base.context === 'chat') {
+    return pickChatLandingSelectionParams(base);
   }
-
-  if (base.context === 'chat') {
-    return { context: 'chat' };
-  }
-
   return {};
 }
 
@@ -110,6 +99,7 @@ function getMobileBaseChatSearch(base: MobileWorkspaceBaseContext): MobileChatSe
  * the base keeps showing the page the session was opened from.
  */
 export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string }) {
+  useWorkspaceLayoutReady(true);
   const { t } = useTranslation();
   const router = useRouter();
   const matchRoute = useMatchRoute();
@@ -169,6 +159,7 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
     tab?: string;
     pr?: number;
     prRepo?: string;
+    prBaseUrl?: string;
     browser?: boolean;
     simulator?: boolean;
   } | null>(null);
@@ -178,6 +169,7 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
       tab: sessionSearch?.tab,
       pr: sessionSearch?.pr,
       prRepo: sessionSearch?.prRepo,
+      prBaseUrl: sessionSearch?.prBaseUrl,
       browser: sessionSearch?.browser,
       simulator: sessionSearch?.simulator,
     };
@@ -218,10 +210,7 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
       <ChatLanding
         workspaceSlug={workspaceName}
         mobilePresentedSessionId={open ? presentedSessionId : undefined}
-        preSelectedContext={base.context}
-        preSelectedMachine={base.machine}
-        preSelectedProject={base.project}
-        preSelectedRepo={base.repo}
+        preSelection={base}
       />
       <Drawer
         direction="right"
@@ -306,6 +295,7 @@ export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string 
                      exit animation and flashes a few frames. */
                   urlPrNumber={open ? rendered.pr : undefined}
                   urlPrRepo={open ? rendered.prRepo : undefined}
+                  urlPrBaseUrl={open ? rendered.prBaseUrl : undefined}
                   urlBrowser={open ? rendered.browser : false}
                   urlSimulator={open ? rendered.simulator : false}
                   onMobileBack={handleClose}

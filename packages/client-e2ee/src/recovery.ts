@@ -60,6 +60,20 @@ export type ClientRecoveryUnlock =
   | { readonly file: Uint8Array }
   | 'passkey'
   | { readonly password: string };
+/**
+ * Internal composition only: create the account's first vault with a passkey and use it
+ * in the same command, so the setup that follows needs no third passkey prompt. The
+ * creation keeps every check `createWithPasskey` makes; `onCreated` hears the public
+ * vault ID once the vault exists.
+ */
+export type ClientRecoveryCreatePasskey = {
+  readonly createPasskey: string;
+  readonly onCreated?: (vaultId: string) => void;
+};
+export type ClientRecoveryVaultSource = ClientRecoveryUnlock | ClientRecoveryCreatePasskey;
+export const createsPasskeyVault = (
+  unlock: ClientRecoveryVaultSource
+): unlock is ClientRecoveryCreatePasskey => typeof unlock === 'object' && 'createPasskey' in unlock;
 export type ClientRecoveryReplaceCreate =
   | { readonly method: 'password'; readonly password: string }
   | { readonly method: 'passkey'; readonly label: string }
@@ -111,6 +125,7 @@ const errorCodes = new Set([
   'missing',
   'rollback',
   'prf-unavailable',
+  'last-method',
   'replacing',
   'cancelled',
   'disabled',
@@ -214,7 +229,20 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
     const native = options.passkey;
     const guarded = async <A>(work: () => Promise<A>) => {
       check();
-      const result = await work();
+      let result: A;
+      try {
+        result = await work();
+      } catch (error) {
+        if (
+          error instanceof Error ||
+          (typeof DOMException !== 'undefined' && error instanceof DOMException)
+        ) {
+          if (error.name === 'InvalidStateError') throw new Error('e2ee_recovery_exists');
+          if (error.name === 'SecurityError' || error.name === 'NotSupportedError')
+            throw new Error('e2ee_recovery_prf-unavailable');
+        }
+        throw error;
+      }
       if (
         typeof result === 'object' &&
         result !== null &&
@@ -240,6 +268,7 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
       available: () => guarded(() => native.available()),
       register: (input) => guarded(() => native.register(input)),
       authenticate: (input) => guarded(() => native.authenticate(input)),
+      ...(native.signalUnknown ? { signalUnknown: (input) => native.signalUnknown!(input) } : {}),
     };
   };
   const ciphertext = (value: unknown) =>
@@ -404,8 +433,27 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
         },
         catch: (error) => error,
       });
+  const passkeyVault = (
+    vaults: RecoveryVaults['Service'],
+    passkey: () => E2eePasskeyPort,
+    label: string
+  ) =>
+    Effect.gen(function* () {
+      const normalized = label.trim().replace(/\s+/gu, ' ');
+      if (!normalized || normalized.length > 64)
+        return yield* Effect.fail({ code: 'invalid-input' });
+      const created = yield* createVaultWithPasskey({
+        port: passkey(),
+        label: normalized,
+        create: (input) => vaults.createWithPasskey({ ...input, locator: locator() }),
+      });
+      return {
+        vault: created.vault,
+        known: { revision: 0, hasPassword: false, hasPasskey: true },
+      };
+    });
   const use = <A>(
-    unlock: ClientRecoveryUnlock,
+    unlock: ClientRecoveryVaultSource,
     write: boolean,
     work: (
       vault: RecoveryVault,
@@ -427,27 +475,45 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
                     open: ({ vaultId, credential }) =>
                       vaults.openWithPasskey({ vaultId, locator: locator(), credential }),
                   })
-                : 'password' in unlock
+                : createsPasskeyVault(unlock)
                   ? yield* Effect.gen(function* () {
-                      const state = yield* rpc(() =>
-                        options.client.query(api.e2eeRecoveryVault.replacementState, {})
+                      if (
+                        (yield* rpc(() =>
+                          options.client.query(api.e2eeRecoveryVault.hasAccountVault, {})
+                        )).exists
+                      )
+                        return yield* Effect.fail({ code: 'exists' });
+                      const { vault, known } = yield* passkeyVault(
+                        vaults,
+                        passkey,
+                        unlock.createPasskey
                       );
-                      if (!state.current) return yield* Effect.fail({ code: 'missing' });
-                      return yield* vaults.openWithPassword({
-                        vaultId: state.current,
-                        locator: locator(),
-                        password: unlock.password,
-                      });
+                      yield* Effect.ignore(rememberMethods(vault, known));
+                      check();
+                      unlock.onCreated?.(vault.vaultId);
+                      return vault;
                     })
-                  : yield* Effect.acquireUseRelease(
-                      Effect.sync(() => {
-                        if (unlock.file.length < 1 || unlock.file.length > 4096)
-                          throw new Error('e2ee_recovery_invalid-input');
-                        return unlock.file.slice();
-                      }),
-                      (file) => vaults.open({ recoveryFile: file, locator: locator() }),
-                      (file) => Effect.sync(() => file.fill(0))
-                    );
+                  : 'password' in unlock
+                    ? yield* Effect.gen(function* () {
+                        const state = yield* rpc(() =>
+                          options.client.query(api.e2eeRecoveryVault.replacementState, {})
+                        );
+                        if (!state.current) return yield* Effect.fail({ code: 'missing' });
+                        return yield* vaults.openWithPassword({
+                          vaultId: state.current,
+                          locator: locator(),
+                          password: unlock.password,
+                        });
+                      })
+                    : yield* Effect.acquireUseRelease(
+                        Effect.sync(() => {
+                          if (unlock.file.length < 1 || unlock.file.length > 4096)
+                            throw new Error('e2ee_recovery_invalid-input');
+                          return unlock.file.slice();
+                        }),
+                        (file) => vaults.open({ recoveryFile: file, locator: locator() }),
+                        (file) => Effect.sync(() => file.fill(0))
+                      );
             if (write) {
               const state = yield* rpc(() =>
                 options.client.query(api.e2eeRecoveryVault.replacementState, {})
@@ -530,22 +596,7 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
         )
       ),
     createWithPasskey: (label: string) =>
-      createWith((vaults, passkey) =>
-        Effect.gen(function* () {
-          const normalized = label.trim().replace(/\s+/gu, ' ');
-          if (!normalized || normalized.length > 64)
-            return yield* Effect.fail({ code: 'invalid-input' });
-          const created = yield* createVaultWithPasskey({
-            port: passkey(),
-            label: normalized,
-            create: (input) => vaults.createWithPasskey({ ...input, locator: locator() }),
-          });
-          return {
-            vault: created.vault,
-            known: { revision: 0, hasPassword: false, hasPasskey: true },
-          };
-        })
-      ),
+      createWith((vaults, passkey) => passkeyVault(vaults, passkey, label)),
     createWithPassword: (password: string) =>
       createWith((vaults) =>
         Effect.gen(function* () {

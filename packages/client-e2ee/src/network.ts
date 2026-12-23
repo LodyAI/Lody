@@ -99,6 +99,7 @@ const grant = z.object({
   attachmentToken: hash.optional(),
   bucketId: z.string().min(1),
   gatewayBaseUrl: z.string().url(),
+  routeCandidates: z.array(z.string().max(32)).max(8).optional(),
   expiresIn: integer.min(1).max(900),
   expiresAt: integer,
 });
@@ -182,6 +183,7 @@ export const refusalCode = (cause: unknown) => {
   const code = (cause as { data?: { code?: unknown } } | null)?.data?.code;
   return typeof code === 'string' &&
     (/^e2ee_[a-z0-9_-]{1,64}$/.test(code) ||
+      code === 'already_member' ||
       code === 'workspace_transfer_active_subscription' ||
       code === 'workspace_transfer_payment_required')
     ? code
@@ -346,7 +348,13 @@ export function makePersonalCloudNetwork(
     return /Could not find public function|ArgumentValidationError/.test(message);
   };
   const guard = Effect.fnUntraced(function* () {
-    if ((yield* currentAccount()) !== scope.accountId) return yield* failure('unauthorized');
+    const account = yield* currentAccount().pipe(
+      Effect.timeoutOrElse({
+        duration: requestTimeout,
+        orElse: () => Effect.fail(failure('unavailable')),
+      })
+    );
+    if (account !== scope.accountId) return yield* failure('unauthorized');
     return undefined;
   });
   const guarded = <A>(effect: Effect.Effect<A, BackendError>): Effect.Effect<A, BackendError> =>
@@ -1392,12 +1400,13 @@ export function makePersonalCloudNetwork(
         : Effect.fail(failure('unauthorized')),
     /** Joining side, under the account login: retire this account's ended request before
      * joining from another invitation. Only `cancelled` lets the host settle the old one. */
-    retire: (input: { token: string; keyPackageHex: string }) =>
+    retire: (input: { token: string; keyPackageHex: string; cancelPending?: boolean }) =>
       request(
         () =>
           client.mutation(api.e2eeMembers.retire, {
             token: input.token,
             keyPackageHex: input.keyPackageHex,
+            ...(input.cancelPending ? { cancelPending: true } : {}),
           }),
         z.object({
           state: z.enum(['pending', 'admitting', 'committed', 'rejected', 'cancelled']),

@@ -131,4 +131,4 @@ Counted in `components/{sessions,ai-gui,chat}` before the pilot:
   [role tokens](../packages/ui/src/tokens/scales.stylex.ts),
   [sidebar precedent](../.agents/notes/implemented/feature/2026-10-16-interface-latin-font-first.md).
 - Executed: nothing. The environment had no Node, so no typecheck, test or visual check ran.
-- Decision: [workspace hierarchy note](../.agents/notes/proposed/architecture/2026-10-16-workspace-visual-hierarchy.md).
+- Decision: [workspace hierarchy note](../.agents/notes/implemented/architecture/2026-10-16-workspace-visual-hierarchy.md).

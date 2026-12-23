@@ -1,3 +1,5 @@
+import { McpSendAttentionDialog, type McpSendAttentionRequest } from './mcp-send-attention';
+import { v4 as uuidv4 } from 'uuid';
 import {
   useWorkspaceNotificationQuery,
   useWorkspaceNotificationMutation,
@@ -20,9 +22,12 @@ import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { E2eeLocalAgentApproval, localAgentRunsWorkspace } from '../e2ee-local-agent-approval';
 import { E2eeRecoveryNotice } from '../e2ee-recovery-notice';
+import { E2eeAddPhoneNotice } from '../e2ee-add-phone-notice';
+import { E2eeNewDeviceNotice } from '../e2ee-new-device-notice';
+import { useScanToJoinEntry } from '../e2ee-scan-to-join-entry';
 import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
-import { bindAgentRoleTarget, snapshotAgentRole } from '@lody/shared';
+import { bindAgentRoleTarget, isAcpPlanModeConfigOption, snapshotAgentRole } from '@lody/shared';
 import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
 import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
@@ -48,21 +53,17 @@ import {
   buildSessionTurnInputConfig,
   evaluateSessionCreateQuota,
   extractPromptPreviewFromInputBlocks,
-  findFreshSessionPresenceState,
   FREE_SESSION_LIMIT_PER_WORKSPACE,
   getServerNow,
   isLegacyPiProvider,
-  migratePiProvider,
+  machineOwnsAgentConfig,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
-  getMachineFlockDocId,
-  machineFlockKeys,
   hashAnalyticsId,
   type SessionStartFailureReason,
   InFlightDedupe,
   normalizeSessionInputBlocks,
   type AgentConfigMeta,
-  type AgentRole,
   type AgentRoleId,
   type LocalProjectId,
   type LocalProjectMeta,
@@ -73,14 +74,14 @@ import {
   type ProjectRef,
   type SessionId,
   type SessionProjectRun,
-  type SessionStatus,
   machineSupportsMultiRepoProject,
   machineSupportsProjectRepositoryMembers,
   buildSessionProjectRun,
   type WorkspaceId,
   deriveDraftSessionTitle,
+  type McpServerId,
 } from '@lody/shared';
-import { useCloudAction, useCloudMutation, useCloudQuery, usePlatform } from '@lody/platform/react';
+import { useCloudQuery, usePlatform } from '@lody/platform/react';
 import { usePostHog } from '@/lib/posthog-context';
 import {
   ArrowUp,
@@ -114,14 +115,15 @@ import { getIpcServices, onIpcEvent, sendIpc } from '@/lib/electron-ipc-client';
 import {
   bugReportDialogOpenAtom,
   chatLandingSessionStateAtomFamily,
-  getAllAgentConfigAtom,
+  cmdPatchAgentConfigAtom,
+  getRunnableAgentConfigsAtom,
   inboxFeatureEnabledAtom,
+  lodyAgentFeatureEnabledAtom,
   mobileKeyboardActionAtom,
   runtimeInitializingAtom,
   setMobileDrawerOpenAtom,
   mainPageAtWindowEdgeAtom,
   showNavigationSidebarAtom,
-  requestMachinePairingDialogAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
@@ -135,10 +137,10 @@ import {
   localProbeResultAtom,
 } from '@/atoms/local-probe';
 import {
-  lodyPresenceNowMsAtom,
-  lodyPresenceStatesAtom,
   lodyPresenceSyncStateAtom,
+  noLiveSessionStatusesAtom,
   onlineMachineResourcesAtom,
+  sessionLiveStatusesAtom,
 } from '@/atoms/presence';
 import { formatMachineResourceText } from '@/components/shared/machine-resource-summary';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
@@ -155,6 +157,7 @@ import {
 } from '@/hooks/use-chat-landing-keyboard-nav';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import {
+  isArchivedInputCleanupPendingError,
   isArchivedLocalProjectRestoreUnavailableError,
   SessionCreateBillingError,
   useSessionActions,
@@ -173,16 +176,17 @@ import {
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
+  buildSlashHubCloudMachinePower,
+  useCloudMachinePowerActions,
+} from '@/hooks/use-cloud-machine-power';
+import {
   buildDesktopMachineOptions,
   buildMobileProjectMachines,
   formatCloudMachineDisplayStateLabel,
   formatCloudMachineShapeCompactLabel,
   isPendingCloudMachineReadyForAutoSelect,
-  isReadyCloudMachineLifecycle,
   resolveCloudMachineDisplayState,
-  selectWorkspaceCloudMachines,
 } from '@/lib/cloud-machines';
-import { canManageAllMachines } from '@/lib/machine-deletion';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import {
   getChatLandingAgentSelectionsForMachine,
@@ -205,17 +209,11 @@ import {
 } from '@/lib/recent-run-configs';
 import {
   buildComposerAgentRoleItems,
-  doesAgentRolePinPermissionMode,
   isComposerAgentRoleApplied,
-  resolvePendingAgentRoleSelection,
+  isPermissionModePinnedByRole,
 } from '@/lib/composer-agent-roles';
-import { buildAgentRoleFormValueFromRunConfig } from '@/lib/agent-role-form';
-import {
-  AgentRoleEditorDialog,
-  openAgentRoleEditorForCreate,
-  openAgentRoleEditorForEdit,
-  type AgentRoleEditorState,
-} from '@/components/settings/agent-role-editor-dialog';
+import { AgentRoleEditorDialog } from '@/components/settings/agent-role-editor-dialog';
+import { useComposerAgentRoleEditor } from '@/hooks/use-composer-agent-role-editor';
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import {
   useAgentRoleAvailability,
@@ -291,6 +289,12 @@ import {
 } from '../../style/theme-scale.stylex';
 
 const landingStyles = stylex.create({
+  e2eeNotices: {
+    display: { default: 'flex', ':empty': 'none' },
+    flexDirection: 'column',
+    gap: themeSpace[3],
+    marginBottom: themeSpace[3],
+  },
   inlineValue: {
     display: 'flex',
     minWidth: 0,
@@ -386,6 +390,25 @@ const landingStyles = stylex.create({
   },
   topSelectorRowEmbedded: { display: 'contents' },
   footerSlot: { display: 'contents' },
+  footerDesktopRow: {
+    display: 'flex',
+    width: '100%',
+    minWidth: 0,
+    flex: '1 1 auto',
+    flexWrap: 'nowrap',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+    overflow: 'hidden',
+  },
+  footerDesktopControls: {
+    display: 'flex',
+    minWidth: 0,
+    flex: '1 1 0%',
+    flexWrap: 'nowrap',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+    overflow: 'hidden',
+  },
   glyph14: { width: themeSpace[3.5], height: themeSpace[3.5] },
   glyph14Muted: {
     width: themeSpace[3.5],
@@ -552,12 +575,11 @@ import {
 import { getChatComposerPromptPlaceholderKey } from '@/lib/chat-composer-placeholder';
 import { selectPastedClipboardFiles, splitImageAndFileAttachments } from '@/lib/file-drop';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import { buildHomeWeekUsage, type HomeWeekUsageOption } from '@/lib/home-week-usage';
-import { createMachinePairing } from '@/lib/cli-api-key';
 import type { SessionContextType } from './context-switch';
 import {
   UNIFIED_PROJECT_OPTION_RENDER_LIMIT,
+  getUnifiedProjectSelectionValue,
   UnifiedProjectSelectorView,
   GitHubOwnerAvatarIcon,
   buildUnifiedLocalProjectOptions,
@@ -568,6 +590,17 @@ import {
 import { ProjectGroupMemberList } from './project-group-member-list';
 import { MobileProjectEditSection } from '@/components/mobile/mobile-project-edit-section';
 import { useWorkspaceProjects } from '@/hooks/use-workspace-projects';
+import {
+  DEFAULT_GITLAB_BASE_URL,
+  machineSupportsGitHostControl,
+  remoteRepoKey,
+  remoteReposEqual,
+} from '@lody/shared';
+import {
+  useSelectedGitLabProjectsState,
+  useGitLabRepoBranches,
+} from '@/hooks/use-gitlab-machine-repos';
+import { GitLabIcon } from '@/lib/git-host-presentation';
 import {
   buildProjectGroupProjectRef,
   buildProjectRepositoryCopyIndex,
@@ -581,15 +614,27 @@ import {
   DesktopPermissionModeButton,
   DesktopRunConfigMenu,
 } from '@/components/sessions/desktop-run-config-menu';
-import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
-import { useArchiveSessionWithConfirmation } from '@/components/sessions/session-sub-conversation-confirmation';
-import { MachinePairingDialog, type PairingMethod } from './machine-pairing-dialog';
-import { useCloudMachineCreateEntry } from '@/components/settings/cloud-machine-create-dialog';
+import { useDesktopComposerFooterBudget } from '@/components/sessions/use-desktop-composer-footer-budget';
 import {
-  E2eeRemoteMachinePairingDialog,
-  hasE2eeRemoteMachinePairing,
-} from '@/components/pages/e2ee-remote-machine-pairing';
+  canOpenDesktopSlashHubForElement,
+  openDesktopSlashHubForElement,
+} from '@/components/mentions/desktop-slash-command-hub';
+import {
+  buildMachineAgentQuotaSummaryText,
+  buildSlashHubAgentOptions,
+  buildSlashHubRoleItems,
+  buildSlashHubRunConfigParts,
+} from '@/components/mentions/slash-hub-controller-helpers';
+import type {
+  SlashHubController,
+  SlashHubMachineOption,
+  SlashHubProjectOption,
+  SlashHubRoleItem,
+} from '@/components/mentions/slash-hub-types';
+import { resolveAgentQuotaSummary } from '@/lib/session-usage';
+import { useArchiveSessionWithConfirmation } from '@/components/sessions/session-sub-conversation-confirmation';
+import { useMachinePairingEntry, usePairedMachineAutoSelect } from './use-machine-pairing-flow';
 import {
   DATE_BUCKET_THIS_MONTH,
   DATE_BUCKET_THIS_WEEK,
@@ -667,15 +712,19 @@ import { AddLocalProjectDialogContainer } from '@/components/local-projects/add-
 import type { MobileNativeSelectOption } from '@/components/mobile/mobile-native-select';
 import {
   buildChildSessionsByParent,
-  buildSidebarOpenerRowResolver,
   getEffectiveSessionActivitySummary,
   getLatestPullRequestInfo,
   resolveSidebarLogicalParentRowId,
 } from '@/components/sessions/session-list-rows';
+import {
+  ALL_PARENT_RECORDS_ARE_ROWS,
+  buildSidebarParentLookup,
+} from '@/lib/session-opened-by-tree';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { getLocalProjectVisibilityKey as buildLocalProjectKey } from '@/lib/visible-local-project-index';
 import {
   isThoughtLevelSelector,
+  type AcpBooleanConfigOptionSelector,
   type AcpSelectConfigOptionSelector,
 } from '@/components/shared/acp-selector-options';
 import { useComposerCycleCommands } from '@/hooks/use-composer-cycle-commands';
@@ -700,7 +749,10 @@ import {
   compareChatLandingLocalProjectByRecency,
   getChatLandingSelectionSearch,
   getChatLandingSelectionSyncDecision,
+  hasChatLandingSelectionParams,
+  type ChatLandingEffectiveSelection,
   type ChatLandingSearch,
+  type ChatLandingSelectionParams,
   compareChatLandingRepositoryByRecency,
   getChatLandingBranchSelectorState,
   getChatLandingHasAnyOnlineMachine,
@@ -730,16 +782,24 @@ import {
   setComposerSelection,
 } from '@/ui/mention/composer-input';
 
+type GitLabRepoSelection = Omit<Extract<UnifiedProjectSelection, { kind: 'gitlab' }>, 'kind'>;
+type GitLabSelectionState = {
+  repo: GitLabRepoSelection | null;
+  branch: string | null;
+  branchQuery: string;
+};
+const EMPTY_GITLAB_SELECTION: GitLabSelectionState = {
+  repo: null,
+  branch: null,
+  branchQuery: '',
+};
+
 interface ChatLandingProps {
   /** Committed mobile session surface; route completion alone is not presentation. */
   mobilePresentedSessionId?: string;
   workspaceSlug: string;
-  preSelectedContext?: 'local' | 'github' | 'chat' | 'group';
-  preSelectedMachine?: string;
-  preSelectedProject?: string;
-  preSelectedRepo?: string;
-  /** Project group id, with `preSelectedContext: 'group'`. */
-  preSelectedGroup?: string;
+  /** URL-driven initial/pre-selected context and target parameters. */
+  preSelection?: ChatLandingSelectionParams;
   pinSectionId?: string;
   onClearPinSection?: () => void;
   /**
@@ -770,6 +830,10 @@ export type ChatLandingEmbedding = {
   title?: string;
   accessory?: ReactNode;
   onPresented?: () => void;
+  /** Told the machine the new conversation would run on, whenever it changes. */
+  onMachineChange?: (machineId: MachineId | null) => void;
+  /** Filled with the landing's own machine switch, so the host can offer "use that machine". */
+  machineControl?: { current: ((machineId: MachineId) => void) | null };
 };
 
 /** Everything an embedded landing does differently, derived in one place. */
@@ -939,34 +1003,51 @@ export function ChatLanding(props: ChatLandingProps) {
 function WorkspaceChatLanding({
   mobilePresentedSessionId,
   workspaceSlug,
-  preSelectedContext: preSelectedContextProp,
-  preSelectedMachine,
-  preSelectedProject,
-  preSelectedRepo,
-  preSelectedGroup,
+  preSelection,
   pinSectionId: pinSectionIdProp,
   onClearPinSection,
   onSelectionUrlSync,
   embedding,
 }: ChatLandingProps) {
+  const preSelectedContextProp = preSelection?.context;
+  const preSelectedMachine = preSelection?.machine;
+  const preSelectedProject = preSelection?.project;
+  const preSelectedRepo = preSelection?.repo;
+  const preSelectedBaseUrl = preSelection?.baseUrl;
+  const preSelectedGroup = preSelection?.group;
   const embeddedSurface = embedding ? CHAT_LANDING_EMBEDDED_SURFACES[embedding.surface] : null;
   const isEmbedded = embeddedSurface != null;
   const pinSectionId = isEmbedded ? undefined : pinSectionIdProp;
   const sessionEntrypoint = embeddedSurface?.entrypoint ?? 'chat_landing';
   const embeddingRef = useLatestRef(embedding);
-  // A Project group runs on top of the plain chat context: every existing
-  // local/GitHub branch below sees `chat`, and the group overrides only the
-  // picker value, the context pill, the machine and the submit payload.
-  const preSelectedContext = preSelectedContextProp === 'group' ? 'chat' : preSelectedContextProp;
+  // Project groups and GitLab repos run on top of the plain chat context:
+  // every existing local/GitHub branch below sees `chat`, and the active group
+  // or GitLab repo overrides the picker value, context pill, machine and submit payload.
+  const preSelectedContext =
+    preSelectedContextProp === 'group' || preSelectedContextProp === 'gitlab'
+      ? 'chat'
+      : preSelectedContextProp;
   const preSelectedProjectGroupId =
     preSelectedContextProp === 'group' ? (preSelectedGroup ?? null) : null;
+  const preSelectedGitLabTarget = useMemo(() => {
+    if (preSelectedContextProp !== 'gitlab') return null;
+    const repoPath = preSelectedRepo?.trim();
+    if (!repoPath) return null;
+    return {
+      repoPath,
+      baseUrl: preSelectedBaseUrl?.trim() || DEFAULT_GITLAB_BASE_URL,
+      machineId: (preSelectedMachine?.trim() as MachineId | undefined) || null,
+    };
+  }, [preSelectedBaseUrl, preSelectedContextProp, preSelectedMachine, preSelectedRepo]);
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const { openSettings } = useOpenSettings();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const isE2eeWorkspace = runtime?.contentMode === 'e2ee';
   const localAgentEnabled = useAtomValue(localAgentEnabledAtom);
-  const nativeE2ee = usePlatform().e2eeWorkspaces?.runtime;
+  const e2eeWorkspacesPort = usePlatform().e2eeWorkspaces;
+  const nativeE2ee = e2eeWorkspacesPort?.runtime;
+  const scanToJoin = useScanToJoinEntry();
   const { state: localCliState } = useElectronCliDaemon();
   const workspaceRuntime = useAtomValue(runtimeAtom);
   const postHog = usePostHog();
@@ -1006,46 +1087,14 @@ function WorkspaceChatLanding({
   );
   const numberFormatter = useMemo(() => new Intl.NumberFormat(intlLocale), [intlLocale]);
   const authToken = useAtomValue(authTokenAtom);
-  const [machinePairingDialogOpen, setMachinePairingDialogOpen] = useState(false);
-  const [machinePairingDefaultTab, setMachinePairingDefaultTab] = useState<
-    PairingMethod | undefined
-  >(undefined);
-  const [e2eeMachinePairingDialogOpen, setE2eeMachinePairingDialogOpen] = useState(false);
-  const [machinePairingCreating, setMachinePairingCreating] = useState(false);
-  const [machinePairingCreateError, setMachinePairingCreateError] = useState<string | null>(null);
-  const [machinePairing, setMachinePairing] = useState<{
-    requestId: string;
-    command: string;
-    windowsCommand: string;
-    expiresAt: number;
-  } | null>(null);
-  const machinePairingSuccessNotifiedRef = useRef<string | null>(null);
-  const machinePairingSelectedRef = useRef<string | null>(null);
   const pendingCloudMachineSelectRef = useRef<MachineId | null>(null);
   const {
     machines: cloudMachines,
     machinesById: cloudMachinesById,
     wakingMachineIds: wakingCloudMachineIds,
   } = useWorkspaceCloudMachines();
-  const [requestMachinePairingDialog, setRequestMachinePairingDialog] = useAtom(
-    requestMachinePairingDialogAtom
-  );
   const realOnlineMachineIds = useRealOnlineMachineIds();
   const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
-  const startProvisionCloudMachine = useCloudAction(cloudOperations.cloudMachines.startProvision);
-  const removeCloudMachine = useCloudAction(cloudOperations.cloudMachines.remove);
-  const observedMachinePairing = useCloudQuery(
-    cloudOperations.machinePairing.getRequest,
-    !isE2eeWorkspace && machinePairing ? { requestId: machinePairing.requestId } : 'skip'
-  );
-  const cancelMachinePairingRequest = useCloudMutation(
-    cloudOperations.machinePairing.cancelRequest
-  );
-  const machinePairingStatus =
-    observedMachinePairing === null
-      ? 'expired'
-      : (observedMachinePairing?.status ?? (machinePairing ? 'pending' : null));
-  const pairedMachineId = observedMachinePairing?.machineId as MachineId | undefined;
   const runtimeInitializing = useAtomValue(runtimeInitializingAtom);
   const controlConnectionState = useAtomValue(lodyControlConnectionStateAtom);
   // The durable meta-room first remote sync (which carries machine docs and
@@ -1057,13 +1106,8 @@ function WorkspaceChatLanding({
     controlConnectionState === 'idle' ||
     controlConnectionState === 'connecting' ||
     controlConnectionState === 'syncing';
-  const executorConfigs = useAtomValue(getAllAgentConfigAtom);
+  const executorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
-  const { access: cloudMachineWorkspaceAccess } = useCloudMachineCreateEntry({
-    enabled: machinePairingDialogOpen,
-  });
-  const e2eeRemoteMachinePairingRuntime =
-    isE2eeWorkspace && workspaceId && hasE2eeRemoteMachinePairing(nativeE2ee) ? nativeE2ee : null;
   const legacyQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId);
   const notificationQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId, true);
   const legacyQueriesEnabled = legacyQueryStatus === 'allowed';
@@ -1150,29 +1194,16 @@ function WorkspaceChatLanding({
     },
     [setLocalProjectSharedWithTeam, workspaceId]
   );
-  const presenceStates = useAtomValue(lodyPresenceStatesAtom);
-  const presenceNowMs = useAtomValue(lodyPresenceNowMsAtom);
   /* Default cross-feature `visibleSessions` reference stays mapped to
      the *active* list — that's what every existing consumer (desktop
      sidebar, project pickers, analytics, etc.) wants. The mobile
      archive toggle picks the archived list explicitly when needed
      (see `mobileHomeChats` / `mobileProjectConversations`). */
   const visibleSessions = visibleActiveSessions;
-  const liveSessionStatuses = useMemo(() => {
-    const next = new Map<string, SessionStatus>();
-    if (!isMobile) return next;
-    for (const session of visibleAllActiveSessions) {
-      const status = findFreshSessionPresenceState(
-        presenceStates,
-        session.id,
-        presenceNowMs
-      )?.status;
-      if (status) {
-        next.set(session.id, status);
-      }
-    }
-    return next;
-  }, [isMobile, presenceNowMs, presenceStates, visibleAllActiveSessions]);
+  // Only the mobile lists show live status; desktop must not re-render on presence changes.
+  const liveSessionStatuses = useAtomValue(
+    isMobile ? sessionLiveStatusesAtom : noLiveSessionStatusesAtom
+  );
   // Best-effort count of sessions this user has already created (active +
   // archived), used to derive `session_number`/`is_first_session_ever` for the
   // activation anchor (spec §3.1). Client-side CRDT visibility is not an
@@ -1379,6 +1410,7 @@ function WorkspaceChatLanding({
     restoreSession,
     deleteArchivedSession,
     runStatusViewCommand,
+    setSessionParentConversation,
   } = useSessionActions();
   const openMobileDrawer = useSetAtom(setMobileDrawerOpenAtom);
   const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
@@ -1548,6 +1580,11 @@ function WorkspaceChatLanding({
   const [draftChoice, setDraftChoice] = useAtom(draftAgentChoiceAtomFamily(chatLandingDraftKey));
   const draftAgent = draftChoice?.kind === 'setup' ? draftChoice.target : null;
   const selectedAgent = draftAgent ?? ordinaryAgent;
+  const selectedConfig = useMemo<AgentConfigMeta | undefined>(
+    () =>
+      selectedAgent ? executorConfigs.find((cfg) => cfg.id === selectedAgent.agentId) : undefined,
+    [executorConfigs, selectedAgent]
+  );
   const setSelectedAgent = useCallback(
     (value: AgentSelection | null) => {
       setDraftChoice({ kind: 'manual' });
@@ -1614,6 +1651,35 @@ function WorkspaceChatLanding({
   const [selectedLocalProject, setSelectedLocalProject] = useState<LocalProjectSelection | null>(
     null
   );
+  const [gitLabSelection, setGitLabSelection] =
+    useState<GitLabSelectionState>(EMPTY_GITLAB_SELECTION);
+  const selectedGitLabRepo = gitLabSelection.repo;
+  const selectedGitLabBranch = gitLabSelection.branch;
+  const gitlabBranchQuery = gitLabSelection.branchQuery;
+  const selectGitLabRepo = useCallback(
+    (repo: GitLabRepoSelection, branch: string | null = repo.defaultBranch ?? null) => {
+      setGitLabSelection({ repo, branch, branchQuery: '' });
+    },
+    []
+  );
+  const clearGitLabSelection = useCallback(() => {
+    setGitLabSelection(EMPTY_GITLAB_SELECTION);
+  }, []);
+  const setSelectedGitLabBranch = useCallback((branch: string | null) => {
+    setGitLabSelection((prev) => (prev.branch === branch ? prev : { ...prev, branch }));
+  }, []);
+  const setGitLabBranchQuery = useCallback((branchQuery: string) => {
+    setGitLabSelection((prev) =>
+      prev.branchQuery === branchQuery ? prev : { ...prev, branchQuery }
+    );
+  }, []);
+  const activeGitLabRepo =
+    contextType === 'chat' &&
+    !selectedProjectGroupId &&
+    selectedGitLabRepo &&
+    (!selectedMachineId || selectedGitLabRepo.machineId === selectedMachineId)
+      ? selectedGitLabRepo
+      : null;
   const [localGitState, setLocalGitState] = useState<LocalProjectGitStateEntry | null>(null);
   const [localGitStateError, setLocalGitStateError] = useState<string | null>(null);
   const [localGitStateRetryNonce, setLocalGitStateRetryNonce] = useState(0);
@@ -1659,6 +1725,19 @@ function WorkspaceChatLanding({
       el.focus();
     },
   });
+  useCommand(
+    {
+      id: 'session.openSlashHub',
+      title: t('commands.session.openSlashHub', 'Open Slash Command Hub'),
+      category: 'Editor',
+      keybindings: getCommandKeybindings('session.openSlashHub'),
+      when: () => canOpenDesktopSlashHubForElement(promptTextareaRef.current),
+      run: () => {
+        openDesktopSlashHubForElement(promptTextareaRef.current);
+      },
+    },
+    !isMobile && !isEmbedded
+  );
   const landingLoadStartMsRef = useRef(getPerformanceNowMs());
   const fireLandingViewedOnce = useFireOncePerKey();
   const firePaywallShownOnce = useFireOncePerKey();
@@ -1686,7 +1765,11 @@ function WorkspaceChatLanding({
       : (selectedMachineId ?? selectedAgent?.machineId ?? null);
   // A new conversation starts from its target project's or machine's defaults.
   // Branch and worktree are not part of the project's identity, so they are left out.
+  const [mcpAttentionRequest, setMcpAttentionRequest] = useState<
+    (McpSendAttentionRequest & { ids: McpServerId[] }) | null
+  >(null);
   const mcpSelection = useSessionMcpSelection(undefined, {
+    agent: selectedConfig,
     disabled: submitting,
     defaultsTarget:
       contextType === 'local' && activeLocalProjectId
@@ -1699,7 +1782,12 @@ function WorkspaceChatLanding({
               project: { kind: 'github', repoFullName: selectedRepo, branch: '' },
               machineId: defaultMcpMachineId,
             }
-          : { project: null, machineId: defaultMcpMachineId },
+          : activeGitLabRepo
+            ? {
+                project: { kind: 'gitlab', remoteRepo: activeGitLabRepo.remoteRepo, branch: '' },
+                machineId: activeGitLabRepo.machineId,
+              }
+            : { project: null, machineId: defaultMcpMachineId },
   });
   const hasWorkspaceRuntime = Boolean(runtime);
   const canUseSelectedLocalProjectDesktopControl = useMemo(
@@ -1746,6 +1834,8 @@ function WorkspaceChatLanding({
           activeFetchedLocalGitState.githubRepoFullName ??
           selectedLocalProjectMeta?.githubRepoFullName?.trim() ??
           null,
+        remoteRepo:
+          activeFetchedLocalGitState.remoteRepo ?? selectedLocalProjectMeta?.remoteRepo ?? null,
       };
     }
     return syncedLocalGitSummary;
@@ -1859,8 +1949,8 @@ function WorkspaceChatLanding({
     setLocalGitStateRetryNonce((value) => value + 1);
   }, []);
 
-  const shouldRestoreContextType =
-    !preSelectedContext && !preSelectedMachine && !preSelectedProject && !preSelectedRepo;
+  const urlNamesSelection = hasChatLandingSelectionParams(preSelection);
+  const shouldRestoreContextType = !urlNamesSelection;
   const {
     sessionId: draftSessionId,
     ensureSessionId: ensureDraftSessionId,
@@ -2003,16 +2093,54 @@ function WorkspaceChatLanding({
   }, []);
 
   const preSelectionKey = buildChatLandingPreSelectionKey({
-    context: preSelectedProjectGroupId ? 'group' : preSelectedContext,
+    context: preSelectedProjectGroupId
+      ? 'group'
+      : preSelectedGitLabTarget
+        ? 'gitlab'
+        : preSelectedContext,
     machine: preSelectedMachine,
     project: preSelectedProject,
     repo: preSelectedRepo,
+    baseUrl: preSelectedGitLabTarget ? preSelectedGitLabTarget.baseUrl : preSelectedBaseUrl,
     group: preSelectedProjectGroupId ?? undefined,
   });
   useEffect(() => {
     const previousPreSelectionKey = previousPreSelectionKeyRef.current;
-    previousPreSelectionKeyRef.current = preSelectionKey;
     if (preSelectionAppliedRef.current === preSelectionKey) return;
+
+    if (preSelectedGitLabTarget) {
+      const targetMachineId =
+        preSelectedGitLabTarget.machineId ??
+        selectedMachineId ??
+        selectedAgent?.machineId ??
+        visibleLocalMachineId ??
+        null;
+      // Wait for a machine identity if the URL omitted `machine=` so we never
+      // drop a GitLab pre-selection into plain chat.
+      if (!targetMachineId) return;
+      previousPreSelectionKeyRef.current = preSelectionKey;
+      preSelectionAppliedRef.current = preSelectionKey;
+      selectionSyncArmedRef.current = false;
+      selectProjectGroup(null);
+      setContextType('chat');
+      if (selectedMachineId !== targetMachineId) {
+        setSelectedMachineId(targetMachineId);
+      }
+      selectGitLabRepo(
+        {
+          machineId: targetMachineId,
+          remoteRepo: {
+            provider: 'gitlab',
+            baseUrl: preSelectedGitLabTarget.baseUrl,
+            repoPath: preSelectedGitLabTarget.repoPath,
+          },
+        },
+        null
+      );
+      return;
+    }
+
+    previousPreSelectionKeyRef.current = preSelectionKey;
     preSelectionAppliedRef.current = preSelectionKey;
     // The applied selection reaches state next render; disarm the mirror so it
     // cannot race this intent with the still-stale selection (see the mirror
@@ -2021,10 +2149,14 @@ function WorkspaceChatLanding({
 
     if (preSelectedProjectGroupId) {
       setContextType('chat');
+      clearGitLabSelection();
       selectProjectGroup(preSelectedProjectGroupId);
       return;
     }
-    if (preSelectedContext || preSelectedRepo) selectProjectGroup(null);
+    if (preSelectedContext || preSelectedRepo) {
+      selectProjectGroup(null);
+      clearGitLabSelection();
+    }
     if (preSelectedContext === 'chat') {
       setContextType('chat');
     } else if (preSelectedContext === 'local' && preSelectedMachine && preSelectedProject) {
@@ -2055,7 +2187,13 @@ function WorkspaceChatLanding({
     preSelectedProject,
     preSelectedRepo,
     preSelectedProjectGroupId,
+    preSelectedGitLabTarget,
+    selectedMachineId,
+    selectedAgent?.machineId,
+    visibleLocalMachineId,
     selectProjectGroup,
+    selectGitLabRepo,
+    clearGitLabSelection,
     handleSelectedLocalProjectChange,
   ]);
 
@@ -2065,23 +2203,28 @@ function WorkspaceChatLanding({
   // and re-activating that project's sidebar row would be an identical-URL
   // no-op. A plain /chat URL names nothing and stays plain, so restored
   // defaults and auto-selection never rewrite the home landing's address.
-  const selectionSearch = useMemo(
-    () =>
-      getChatLandingSelectionSearch({
-        contextType: selectedProjectGroupId ? 'group' : contextType,
-        machineId: selectedLocalProject?.machineId ?? null,
-        localProjectId: selectedLocalProject?.localProjectId ?? null,
-        repoFullName: selectedRepo ?? null,
-        projectGroupId: selectedProjectGroupId,
-      }),
-    [contextType, selectedLocalProject, selectedProjectGroupId, selectedRepo]
-  );
-  const urlNamesSelection =
-    preSelectedProjectGroupId !== null ||
-    preSelectedContext !== undefined ||
-    preSelectedMachine !== undefined ||
-    preSelectedProject !== undefined ||
-    preSelectedRepo !== undefined;
+  const selectionSearch = useMemo(() => {
+    const effective: ChatLandingEffectiveSelection = selectedProjectGroupId
+      ? { kind: 'group', projectId: selectedProjectGroupId }
+      : activeGitLabRepo
+        ? {
+            kind: 'gitlab',
+            machineId: activeGitLabRepo.machineId,
+            remoteRepo: activeGitLabRepo.remoteRepo,
+          }
+        : contextType === 'chat'
+          ? { kind: 'chat' }
+          : contextType === 'local' && selectedLocalProject
+            ? {
+                kind: 'local',
+                machineId: selectedLocalProject.machineId,
+                localProjectId: selectedLocalProject.localProjectId,
+              }
+            : contextType === 'github' && selectedRepo
+              ? { kind: 'github', repoFullName: selectedRepo }
+              : { kind: 'incomplete' };
+    return getChatLandingSelectionSearch(effective);
+  }, [activeGitLabRepo, contextType, selectedLocalProject, selectedProjectGroupId, selectedRepo]);
   useEffect(() => {
     if (!onSelectionUrlSync) return;
     const selectionKey = buildChatLandingPreSelectionKey({
@@ -2089,6 +2232,7 @@ function WorkspaceChatLanding({
       machine: selectionSearch.machine,
       project: selectionSearch.project,
       repo: selectionSearch.repo,
+      baseUrl: selectionSearch.baseUrl,
       group: selectionSearch.group,
     });
     const decision = getChatLandingSelectionSyncDecision({
@@ -2198,11 +2342,6 @@ function WorkspaceChatLanding({
     visibleLocalProjectsLoading,
   ]);
 
-  const selectedConfig = useMemo<AgentConfigMeta | undefined>(
-    () =>
-      selectedAgent ? executorConfigs.find((cfg) => cfg.id === selectedAgent.agentId) : undefined,
-    [executorConfigs, selectedAgent]
-  );
   const selectedMachine = useMemo(
     () => (selectedAgent ? machines.get(selectedAgent.machineId) : undefined),
     [machines, selectedAgent]
@@ -2222,10 +2361,6 @@ function WorkspaceChatLanding({
   /* Whether the stored Role has been resolved yet. Until it has, the composer
      has no opinion to persist — see `selectedAgentRoleId` on the defaults hook. */
   const [agentRoleRestored, setAgentRoleRestored] = useState(false);
-  /* The Role editor is a Dialog, so it is hosted OUT here rather than inside the
-     run-config dropdown: a Dialog rendered in menu content unmounts with the
-     menu the moment it opens. */
-  const [agentRoleEditor, setAgentRoleEditor] = useState<AgentRoleEditorState | null>(null);
   const { resolve: resolveAgentRoleAvailability } = useAgentRoleAvailability(workspaceAgentRoles);
   useEffect(() => {
     setAgentRoleRestored(false);
@@ -2332,15 +2467,6 @@ function WorkspaceChatLanding({
     })
       ? selectedMachine?.raceLimits
       : undefined;
-  // The landing knows the picked provider's full config, so eligibility is
-  // decided here rather than from `cliType`/`agentType` further down.
-  const showCodexResetForecast =
-    !!selectedConfig &&
-    canShowCodexResetForecast({
-      cliType: selectedConfig.cliType,
-      agentType: selectedConfig.agentType,
-      config: selectedConfig,
-    });
   // A row on the new-chat page's "now" board opens its session, as a sidebar row does.
   const handleOpenHomeSession = useCallback(
     (sessionId: string) => {
@@ -2384,11 +2510,6 @@ function WorkspaceChatLanding({
                 name: config.name,
               },
               usage,
-              codexForecast: canShowCodexResetForecast({
-                cliType: config.cliType,
-                agentType: config.agentType,
-                config,
-              }),
             },
           ]
         : [];
@@ -2545,6 +2666,15 @@ function WorkspaceChatLanding({
   const cycleThinkEffortCurrent = cycleThinkEffortSelector
     ? configOptionValues[cycleThinkEffortSelector.configId]
     : undefined;
+  const planModeSelector = useMemo(
+    () =>
+      configOptionSelectors.find(
+        (selector): selector is AcpBooleanConfigOptionSelector =>
+          selector.type === 'boolean' &&
+          isAcpPlanModeConfigOption({ id: selector.configId, category: selector.category })
+      ),
+    [configOptionSelectors]
+  );
   const cycleProviderSelections = useMemo(
     () =>
       getChatLandingAgentSelectionsForMachine(executorConfigs, selectedAgent?.machineId ?? null),
@@ -2569,6 +2699,15 @@ function WorkspaceChatLanding({
               ? cycleThinkEffortCurrent
               : cycleThinkEffortSelector.currentValue,
           onSelect: (value) => handleConfigOptionChange(cycleThinkEffortSelector.configId, value),
+        }
+      : null,
+    plan: planModeSelector
+      ? {
+          current:
+            typeof configOptionValues[planModeSelector.configId] === 'boolean'
+              ? (configOptionValues[planModeSelector.configId] as boolean)
+              : planModeSelector.currentValue,
+          onSelect: (value) => handleConfigOptionChange(planModeSelector.configId, value),
         }
       : null,
     provider: selectedAgent
@@ -2605,21 +2744,31 @@ function WorkspaceChatLanding({
 
   // Skip sync when the machine was explicitly changed by the user via handleMachineChange.
   const machineChangedByUserRef = useRef(false);
+  // Machine-bound selections (local projects and GitLab repos) pin both
+  // `selectedMachineId` and agent resolution so presence fallback or sidebar
+  // pre-selection never drifts onto another machine and downgrades to plain chat.
+  const pinnedProjectMachineId =
+    contextType === 'local' && selectedLocalProjectMachineId
+      ? selectedLocalProjectMachineId
+      : contextType === 'chat' && !selectedProjectGroupId && selectedGitLabRepo
+        ? selectedGitLabRepo.machineId
+        : null;
+
   useEffect(() => {
     if (machineChangedByUserRef.current) {
       machineChangedByUserRef.current = false;
       return;
     }
-    if (contextType === 'local' && selectedLocalProjectMachineId) {
-      if (selectedLocalProjectMachineId !== selectedMachineId) {
-        setSelectedMachineId(selectedLocalProjectMachineId);
+    if (pinnedProjectMachineId) {
+      if (pinnedProjectMachineId !== selectedMachineId) {
+        setSelectedMachineId(pinnedProjectMachineId);
       }
       return;
     }
     if (selectedAgent?.machineId && selectedAgent.machineId !== selectedMachineId) {
       setSelectedMachineId(selectedAgent.machineId);
     }
-  }, [contextType, selectedAgent?.machineId, selectedLocalProjectMachineId, selectedMachineId]);
+  }, [pinnedProjectMachineId, selectedAgent?.machineId, selectedMachineId]);
 
   const handleMachineChange = useCallback(
     (machineId: MachineId) => {
@@ -2629,6 +2778,9 @@ function WorkspaceChatLanding({
       // here; leaving that machine leaves the group.
       const pinnedMachineId = projectGroupPinnedMachineIdRef.current;
       if (pinnedMachineId && pinnedMachineId !== machineId) selectProjectGroup(null);
+      setGitLabSelection((prev) =>
+        !prev.repo || prev.repo.machineId === machineId ? prev : EMPTY_GITLAB_SELECTION
+      );
       if (contextType === 'local') {
         const currentProject = selectedLocalProjectRef.current;
         if (currentProject?.machineId !== machineId) {
@@ -2673,123 +2825,51 @@ function WorkspaceChatLanding({
     handleMachineChange(projectGroupPinnedMachineId as MachineId);
   }, [handleMachineChange, machines, projectGroupPinnedMachineId, selectedMachineId]);
 
-  useEffect(() => {
-    setE2eeMachinePairingDialogOpen(false);
-  }, [workspaceId, isE2eeWorkspace]);
-
-  const createNewMachinePairing = useCallback(async () => {
-    if (isE2eeWorkspace) return;
-    setMachinePairingDialogOpen(true);
-    setMachinePairingCreating(true);
-    setMachinePairingCreateError(null);
-    setMachinePairing(null);
-    machinePairingSuccessNotifiedRef.current = null;
-    machinePairingSelectedRef.current = null;
-    if (!authToken || !workspaceId) {
-      setMachinePairingCreating(false);
-      setMachinePairingCreateError('missing_context');
-      return;
-    }
-    const result = await createMachinePairing({ sessionToken: authToken, workspaceId });
-    setMachinePairingCreating(false);
-    if (!result.ok) {
-      setMachinePairingCreateError(result.error);
-      return;
-    }
-    setMachinePairing({
-      requestId: result.value.request.id,
-      ...buildDaemonInstallCommands({ auth: result.value.token }),
-      expiresAt: result.value.request.expiresAt,
-    });
-  }, [authToken, isE2eeWorkspace, workspaceId]);
-
-  const handleAddMachine = useCallback(() => {
-    if (isE2eeWorkspace) {
-      if (e2eeRemoteMachinePairingRuntime) {
-        setE2eeMachinePairingDialogOpen(true);
-      }
-      return;
-    }
-    if (
-      machinePairing &&
-      (machinePairingStatus === 'pending' ||
-        machinePairingStatus === 'claimed' ||
-        machinePairingStatus === 'registered')
-    ) {
-      setMachinePairingDialogOpen(true);
-      return;
-    }
-    void createNewMachinePairing();
-  }, [
-    createNewMachinePairing,
-    e2eeRemoteMachinePairingRuntime,
-    isE2eeWorkspace,
-    machinePairing,
-    machinePairingStatus,
-  ]);
-
-  useEffect(() => {
-    if (!requestMachinePairingDialog) return;
-    const requestedDefaultTab =
-      typeof requestMachinePairingDialog === 'object'
-        ? requestMachinePairingDialog.defaultTab
-        : undefined;
-    setRequestMachinePairingDialog(false);
-    setMachinePairingDefaultTab(requestedDefaultTab);
-    handleAddMachine();
-  }, [handleAddMachine, requestMachinePairingDialog, setRequestMachinePairingDialog]);
-
+  const machinePairing = useMachinePairingEntry();
+  const {
+    unavailableReason: machinePairingUnavailableReason,
+    open: openMachinePairing,
+    provisionedCloudMachine,
+  } = machinePairing;
+  const handleAddMachine = useCallback(() => openMachinePairing(), [openMachinePairing]);
+  const handledCloudProvisionSeqRef = useRef(provisionedCloudMachine?.seq ?? 0);
   useEffect(() => {
     if (
-      observedMachinePairing?.status !== 'registered' ||
-      machinePairingDialogOpen ||
-      machinePairingSuccessNotifiedRef.current === observedMachinePairing.id
-    ) {
+      !provisionedCloudMachine ||
+      provisionedCloudMachine.seq <= handledCloudProvisionSeqRef.current
+    )
       return;
-    }
-    machinePairingSuccessNotifiedRef.current = observedMachinePairing.id;
-    toast.success(
-      t('machinePairing.connectedToast', '{{machine}} connected successfully.', {
-        machine:
-          observedMachinePairing.machineName ?? t('chat.machineSelector.placeholder', 'Machine'),
-      }),
-      {
-        description: showProjectSharing
-          ? t(
-              'machinePairing.privateByDefault',
-              'This machine is private by default. Share it from device settings when teammates should be able to use it.'
-            )
-          : undefined,
-        action: showProjectSharing
-          ? {
-              label: t('machinePairing.openDeviceSettings', 'Open device settings'),
-              onClick: () => openSettings('machines', { machineId: pairedMachineId }),
-            }
-          : undefined,
-      }
-    );
-  }, [
-    machinePairingDialogOpen,
-    observedMachinePairing,
-    openSettings,
-    pairedMachineId,
-    showProjectSharing,
-    t,
-  ]);
-
-  useEffect(() => {
+    handledCloudProvisionSeqRef.current = provisionedCloudMachine.seq;
+    const newMachineId = provisionedCloudMachine.lodyMachineId as MachineId;
     if (
-      !machinePairing ||
-      !pairedMachineId ||
-      machinePairingStatus !== 'registered' ||
-      !machines.has(pairedMachineId) ||
-      machinePairingSelectedRef.current === machinePairing.requestId
+      isPendingCloudMachineReadyForAutoSelect({
+        pendingId: newMachineId,
+        machines,
+        cloudMachinesById,
+      })
     ) {
-      return;
+      handleMachineChange(newMachineId);
+    } else {
+      pendingCloudMachineSelectRef.current = newMachineId;
     }
-    machinePairingSelectedRef.current = machinePairing.requestId;
-    handleMachineChange(pairedMachineId);
-  }, [handleMachineChange, machinePairing, machinePairingStatus, machines, pairedMachineId]);
+  }, [cloudMachinesById, handleMachineChange, machines, provisionedCloudMachine]);
+
+  const isPairedMachineSelectable = useCallback(
+    (machineId: MachineId) => machines.has(machineId),
+    [machines]
+  );
+  usePairedMachineAutoSelect(machinePairing, isPairedMachineSelectable, handleMachineChange);
+  useEffect(() => {
+    embeddingRef.current?.onMachineChange?.(defaultMcpMachineId);
+  }, [defaultMcpMachineId, embeddingRef]);
+  const machineControl = embedding?.machineControl;
+  useEffect(() => {
+    if (!machineControl) return undefined;
+    machineControl.current = handleMachineChange;
+    return () => {
+      if (machineControl.current === handleMachineChange) machineControl.current = null;
+    };
+  }, [handleMachineChange, machineControl]);
 
   useEffect(() => {
     const pendingId = pendingCloudMachineSelectRef.current;
@@ -2805,25 +2885,6 @@ function WorkspaceChatLanding({
     pendingCloudMachineSelectRef.current = null;
     handleMachineChange(pendingId!);
   }, [cloudMachinesById, handleMachineChange, machines]);
-
-  const handleMachinePairingOpenChange = useCallback(
-    (open: boolean) => {
-      setMachinePairingDialogOpen(open);
-      if (!open) {
-        setMachinePairingDefaultTab(undefined);
-      }
-      if (
-        !open &&
-        machinePairing &&
-        (machinePairingStatus === 'registered' ||
-          machinePairingStatus === 'cancelled' ||
-          machinePairingStatus === 'expired')
-      ) {
-        setMachinePairing(null);
-      }
-    },
-    [machinePairing, machinePairingStatus]
-  );
 
   // Reachable machines (online machines and ready cloud machines) always appear
   // in the machine selector even before any agent configs are registered on them.
@@ -2890,6 +2951,7 @@ function WorkspaceChatLanding({
     selectedAgent: ordinaryAgent,
     setSelectedAgent: setOrdinaryAgent,
     selectedMachineId: draftAgent ? (ordinaryAgent?.machineId ?? null) : selectedMachineId,
+    pinnedMachineId: pinnedProjectMachineId,
     selectedRepo,
     setSelectedRepo,
     selectedBranch,
@@ -2966,12 +3028,12 @@ function WorkspaceChatLanding({
   ]);
 
   useEffect(() => {
-    if (contextType !== 'local' || !selectedLocalProject) return;
+    if (!pinnedProjectMachineId) return;
 
     const currentConfig = selectedAgent
       ? executorConfigs.find((cfg) => cfg.id === selectedAgent.agentId)
       : undefined;
-    if (selectedAgent?.machineId === selectedLocalProject.machineId && currentConfig) {
+    if (selectedAgent?.machineId === pinnedProjectMachineId && currentConfig) {
       return;
     }
 
@@ -2979,7 +3041,7 @@ function WorkspaceChatLanding({
     const nextSelection = resolvePreferredChatLandingAgentSelection({
       preferredAgentId: selectedAgent?.agentId ?? storedDefaults?.agentId ?? null,
       preferredMachineId: selectedAgent?.machineId ?? storedDefaults?.machineId ?? null,
-      requiredMachineId: selectedLocalProject.machineId,
+      requiredMachineId: pinnedProjectMachineId,
       executorConfigs,
       machines,
     });
@@ -2993,11 +3055,10 @@ function WorkspaceChatLanding({
     }
   }, [
     setDraftChoice,
-    contextType,
     executorConfigs,
     machines,
+    pinnedProjectMachineId,
     selectedAgent,
-    selectedLocalProject,
     workspaceId,
   ]);
 
@@ -3198,7 +3259,12 @@ function WorkspaceChatLanding({
         }
         if (!response.success) {
           throw new Error(
-            response.message?.trim() || response.error || fastPathError || fallbackMessage
+            response.error === 'unsupported_protocol'
+              ? t(
+                  'chat.localBranchesUnsupported',
+                  'Update Lody on this machine to load branches in an encrypted workspace.'
+                )
+              : response.message?.trim() || response.error || fastPathError || fallbackMessage
           );
         }
 
@@ -3760,7 +3826,10 @@ function WorkspaceChatLanding({
     ]
   );
 
-  const handleSubmit = async (withoutMcp = false) => {
+  const handleSubmit = async (
+    withoutMcp = false,
+    mcpChoice: { acknowledged?: boolean; ids?: readonly McpServerId[] } = {}
+  ) => {
     if (submitting || preparingPrompt.current) return;
     const submitStartedAtMs = getPerformanceNowMs();
     if (hasBlockingImages || hasBlockingFiles) {
@@ -3837,6 +3906,19 @@ function WorkspaceChatLanding({
       captureSessionInputBlocked('missing_machine');
       setComposerError(t('chat.validation.missingMachine'));
       return;
+    }
+    if (!withoutMcp && !mcpChoice.acknowledged && mcpSelection.attention) {
+      const ids = [...(mcpChoice.ids ?? mcpSelection.selectedIds)];
+      const issues = mcpSelection.attention.issuesFor(ids);
+      if (issues.length > 0) {
+        setMcpAttentionRequest({
+          machineName: mcpSelection.attention.machineName,
+          remote: mcpSelection.attention.remote,
+          issues,
+          ids,
+        });
+        return;
+      }
     }
     if (!machineSupportsInlineAttachments(machine)) {
       inputBlocks = stripInlineAttachmentSpansFromInputBlocks(inputBlocks);
@@ -3948,7 +4030,7 @@ function WorkspaceChatLanding({
         setComposerError(t('chat.validation.missingProject', 'Please select a project'));
         return;
       }
-      if (contextType === 'local' && selectedLocalProject?.machineId !== scopedMachineId) {
+      if (pinnedProjectMachineId && pinnedProjectMachineId !== scopedMachineId) {
         captureSessionInputBlocked('missing_project');
         setComposerError(t('chat.validation.missingProject', 'Please select a project'));
         return;
@@ -3956,17 +4038,33 @@ function WorkspaceChatLanding({
 
       if (contextType === 'local' && selectedLocalProject) {
         const githubRepoFullName = resolveSelectedLocalProjectGitHubRepo(activeLocalGitState);
+        const remoteRepo =
+          (activeLocalGitState?.git ? activeLocalGitState.remoteRepo : null) ??
+          selectedLocalProjectMeta?.remoteRepo ??
+          null;
         project = {
           kind: 'local',
           localProjectId: selectedLocalProject.localProjectId,
           ...(localWorktreeBranch ? { branch: localWorktreeBranch } : {}),
           ...(githubRepoFullName ? { githubRepoFullName } : {}),
+          ...(remoteRepo ? { remoteRepo } : {}),
           ...(effectiveWorkdirMode === 'worktree' ? { useWorktree: true } : {}),
         };
         repoFullNameForMentions = githubRepoFullName ?? undefined;
       } else if (contextType === 'github' && selectedRepo) {
         project = { kind: 'github', repoFullName: selectedRepo, branch: githubBranch };
         repoFullNameForMentions = selectedRepo;
+      } else if (activeGitLabRepo) {
+        const gitlabBranch =
+          selectedGitLabBranch?.trim() ||
+          gitlabRepoBranches.defaultBranch ||
+          activeGitLabRepo.defaultBranch ||
+          'main';
+        project = {
+          kind: 'gitlab',
+          remoteRepo: activeGitLabRepo.remoteRepo,
+          branch: gitlabBranch,
+        };
       }
 
       const draftTitle = deriveDraftSessionTitle(promptText);
@@ -4009,7 +4107,7 @@ function WorkspaceChatLanding({
         modelId: modelOptions.length > 0 ? (selectedModelId ?? undefined) : undefined,
         configOptionValues: dispatchConfigOptionValues,
         issuePRMentions,
-        mcpServerIds: withoutMcp ? [] : mcpSelection.selectedIds,
+        mcpServerIds: withoutMcp ? [] : [...(mcpChoice.ids ?? mcpSelection.selectedIds)],
         agentRoleId: activeAgentRole?.id ?? null,
         agentRoleRevision: activeAgentRole?.revision,
         memory: activeAgentRole?.runConfig.memory,
@@ -4029,7 +4127,11 @@ function WorkspaceChatLanding({
         throw new Error('Initial session history missing effective items');
       }
       startFailureReason = 'session_create_failed';
-      void ensureCloudMachineAwake(selectedAgent.machineId, { reason: 'send' });
+      const userTurnId = uuidv4();
+      void ensureCloudMachineAwake(selectedAgent.machineId, {
+        reason: 'send',
+        telemetryTurn: { sessionId: sessionIdForStart, userTurnId },
+      });
       const { sessionId, historyEntry } = await startSession(
         {
           sessionId: sessionIdForStart,
@@ -4066,7 +4168,7 @@ function WorkspaceChatLanding({
             : {}),
           ...(pinSectionId ? { isPinned: true, pinSectionId } : {}),
         },
-        pendingHistoryEntry,
+        { ...pendingHistoryEntry, id: userTurnId },
         attachments
       );
       messageSubmitted(workspaceId, { id: sessionId, machineId: selectedAgent.machineId, project });
@@ -4384,65 +4486,218 @@ function WorkspaceChatLanding({
     () => (selectedMachineId && isSelectedMachineValid ? selectedMachineId : localProjectMachineId),
     [localProjectMachineId, selectedMachineId, isSelectedMachineValid]
   );
+  const gitlabMachineMeta = scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null;
+  const scopedMachineOnlineStatus = useMachineOnlineStatus(scopedMachineId);
+  const gitlabSupported =
+    machineSupportsGitHostControl(gitlabMachineMeta, 2) && scopedMachineOnlineStatus !== 'offline';
+  const {
+    projects: gitlabProjects,
+    scopeKey: gitlabProjectsScopeKey,
+    scopeReady: gitlabProjectsScopeReady,
+  } = useSelectedGitLabProjectsState(scopedMachineId, isE2eeWorkspace);
+  const addGitLabProject = () =>
+    openSettings('github', { machineId: scopedMachineId ?? undefined, projectKey: 'gitlab:' });
+  // Only clear a selected GitLab repo when it was previously enabled in this
+  // exact `(user, workspace, machine)` scope and then removed in Settings.
+  // Never wipe a sidebar/URL-selected GitLab repo or a selection during
+  // user/workspace hydration just because device-local storage hasn't listed it.
+  const seenGitLabSelectionInProjectsRef = useRef<{ scopeKey: string; repoKey: string } | null>(
+    null
+  );
+  useEffect(() => {
+    if (
+      !selectedGitLabRepo ||
+      selectedGitLabRepo.machineId !== scopedMachineId ||
+      !gitlabProjectsScopeKey
+    ) {
+      seenGitLabSelectionInProjectsRef.current = null;
+      return;
+    }
+    if (!gitlabProjectsScopeReady) return;
+    const repoKey = remoteRepoKey(selectedGitLabRepo.remoteRepo);
+    const present = gitlabProjects.some((repo) =>
+      remoteReposEqual(repo.remoteRepo, selectedGitLabRepo.remoteRepo)
+    );
+    if (present) {
+      seenGitLabSelectionInProjectsRef.current = { scopeKey: gitlabProjectsScopeKey, repoKey };
+      return;
+    }
+    if (
+      seenGitLabSelectionInProjectsRef.current?.scopeKey === gitlabProjectsScopeKey &&
+      seenGitLabSelectionInProjectsRef.current?.repoKey === repoKey
+    ) {
+      seenGitLabSelectionInProjectsRef.current = null;
+      clearGitLabSelection();
+    }
+  }, [
+    clearGitLabSelection,
+    gitlabProjects,
+    gitlabProjectsScopeKey,
+    gitlabProjectsScopeReady,
+    scopedMachineId,
+    selectedGitLabRepo,
+  ]);
+  const gitlabRepoBranches = useGitLabRepoBranches({
+    machineId: activeGitLabRepo?.machineId ?? null,
+    remoteRepo: activeGitLabRepo?.remoteRepo ?? null,
+    query: gitlabBranchQuery,
+    enabled: Boolean(activeGitLabRepo),
+  });
+  const desktopGitLabRestoredWorkspaceRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (isMobile || !workspaceId || !defaultsReady || !gitlabProjectsScopeReady) return;
+    if (desktopGitLabRestoredWorkspaceRef.current === workspaceId) return;
+    if (!scopedMachineId) return;
+    // Wait for selectedMachineId to catch up with the restored agent's machine
+    // before latching restoration; otherwise the first frame compares against
+    // the fallback local machine and abandons a remote machine's GitLab repo.
+    if (selectedAgent?.machineId && selectedMachineId !== selectedAgent.machineId) return;
+    desktopGitLabRestoredWorkspaceRef.current = workspaceId;
+    if (
+      urlNamesSelection ||
+      contextType !== 'chat' ||
+      selectedProjectGroupId ||
+      selectedGitLabRepo
+    ) {
+      return;
+    }
+    const remembered = readChatLandingDefaults(workspaceId)?.lastUsedProject;
+    if (remembered?.kind !== 'gitlab') return;
+    if (
+      remembered.machineId !== scopedMachineId ||
+      !gitlabProjects.some((repo) => remoteReposEqual(repo.remoteRepo, remembered.remoteRepo))
+    )
+      return;
+    selectGitLabRepo({
+      machineId: remembered.machineId as MachineId,
+      remoteRepo: remembered.remoteRepo,
+      defaultBranch: remembered.defaultBranch,
+    });
+  }, [
+    contextType,
+    defaultsReady,
+    gitlabProjects,
+    gitlabProjectsScopeReady,
+    isMobile,
+    scopedMachineId,
+    selectGitLabRepo,
+    selectedAgent?.machineId,
+    selectedGitLabRepo,
+    selectedMachineId,
+    selectedProjectGroupId,
+    urlNamesSelection,
+    workspaceId,
+  ]);
+
   const isBlockingLocalGitLoading =
     contextType === 'local' && loadingLocalGitState && !worktreeAvailable;
-  const { showBranchSelector, isBranchDisabled, branchSelectorKey } =
-    getChatLandingBranchSelectorState({
-      contextType,
-      workdirMode: effectiveWorkdirMode,
-      selectedRepo,
-      repoBranchesCount: repoBranches.length,
-      hasRepoDefaultBranch: Boolean(repoDefaultBranch),
-      hasSelectedLocalProject: Boolean(selectedLocalProject),
-      selectedLocalProjectId: selectedLocalProject?.localProjectId ?? null,
-      isRuntimeInitializing: runtimeInitializing,
-      isLoadingLocalGitState: isBlockingLocalGitLoading,
-      hasLocalGit: activeLocalGitState?.git === true,
-      branchOptionsCount:
-        contextType === 'local' && activeLocalGitState?.git
-          ? Math.max(branchOptions.length, selectedLocalBranch ? 1 : 0)
-          : branchOptions.length,
-    });
+  const {
+    showBranchSelector: baseShowBranchSelector,
+    isBranchDisabled: baseIsBranchDisabled,
+    branchSelectorKey: baseBranchSelectorKey,
+  } = getChatLandingBranchSelectorState({
+    contextType,
+    workdirMode: effectiveWorkdirMode,
+    selectedRepo,
+    repoBranchesCount: repoBranches.length,
+    hasRepoDefaultBranch: Boolean(repoDefaultBranch),
+    hasSelectedLocalProject: Boolean(selectedLocalProject),
+    selectedLocalProjectId: selectedLocalProject?.localProjectId ?? null,
+    isRuntimeInitializing: runtimeInitializing,
+    isLoadingLocalGitState: isBlockingLocalGitLoading,
+    hasLocalGit: activeLocalGitState?.git === true,
+    branchOptionsCount:
+      contextType === 'local' && activeLocalGitState?.git
+        ? Math.max(branchOptions.length, selectedLocalBranch ? 1 : 0)
+        : branchOptions.length,
+  });
+
+  const isGitLabBranchMode = Boolean(activeGitLabRepo);
+  const showBranchSelector = isGitLabBranchMode || baseShowBranchSelector;
+  const isBranchDisabled = isGitLabBranchMode
+    ? gitlabRepoBranches.isLoading && gitlabRepoBranches.branches.length === 0
+    : baseIsBranchDisabled;
+  const branchSelectorKey = activeGitLabRepo
+    ? `gitlab:${activeGitLabRepo.remoteRepo.baseUrl}:${activeGitLabRepo.remoteRepo.repoPath}`
+    : baseBranchSelectorKey;
+  const effectiveBranchValue = isGitLabBranchMode
+    ? (selectedGitLabBranch ??
+      gitlabRepoBranches.defaultBranch ??
+      activeGitLabRepo?.defaultBranch ??
+      null)
+    : currentBranch;
+  const effectiveBranchOptions = useMemo(() => {
+    if (!activeGitLabRepo) return branchOptions;
+    const names =
+      gitlabRepoBranches.branches.length > 0
+        ? gitlabRepoBranches.branches
+        : effectiveBranchValue
+          ? [effectiveBranchValue]
+          : [];
+    return names.map((b) => ({ value: b, label: b }));
+  }, [activeGitLabRepo, branchOptions, effectiveBranchValue, gitlabRepoBranches.branches]);
 
   const isGitHubBranchList = contextType === 'github';
   const localBranchesHaveMore = Boolean(
     contextType === 'local' && activeLocalGitState?.git && activeLocalGitState.truncated
   );
-  const branchListHasMore = isGitHubBranchList ? repoBranchesHasMore : localBranchesHaveMore;
-  const onBranchSearchQueryChange = isGitHubBranchList
-    ? handleRepoBranchSearchQueryChange
-    : setBranchSearchInput;
-  const onBranchListEnd = isGitHubBranchList
-    ? handleRepoBranchListEnd
-    : () => void handleLoadMoreLocalBranches();
-  const branchListFooter =
-    contextType === 'local' && (loadingLocalGitState || loadingMoreLocalBranches)
+  const branchListHasMore = isGitLabBranchMode
+    ? false
+    : isGitHubBranchList
+      ? repoBranchesHasMore
+      : localBranchesHaveMore;
+  const onBranchSearchQueryChange = isGitLabBranchMode
+    ? setGitLabBranchQuery
+    : isGitHubBranchList
+      ? handleRepoBranchSearchQueryChange
+      : setBranchSearchInput;
+  const onBranchListEnd = isGitLabBranchMode
+    ? undefined
+    : isGitHubBranchList
+      ? handleRepoBranchListEnd
+      : () => void handleLoadMoreLocalBranches();
+  const branchListFooter = isGitLabBranchMode
+    ? gitlabRepoBranches.isLoading
+      ? t('chat.branchLoading', { defaultValue: 'Loading branches...' })
+      : null
+    : contextType === 'local' && (loadingLocalGitState || loadingMoreLocalBranches)
       ? t('chat.branchLoading', { defaultValue: 'Loading branches...' })
       : isGitHubBranchList && loadingMoreRepoBranches
         ? t('chat.branchLoadingMore', { defaultValue: 'Loading more branches...' })
         : null;
 
+  const handleEffectiveBranchChange = isGitLabBranchMode
+    ? setSelectedGitLabBranch
+    : setCurrentBranch;
+
   const branchSelectorNode = showBranchSelector ? (
     <span {...stylex.props(landingStyles.branchSlot)}>
       <BranchSelector
         key={branchSelectorKey}
-        value={currentBranch}
-        onChange={setCurrentBranch}
-        options={branchOptions}
+        value={effectiveBranchValue}
+        onChange={handleEffectiveBranchChange}
+        options={effectiveBranchOptions}
         placeholder={t('chat.branchPlaceholder')}
         searchPlaceholder={t('chat.branchSearchPlaceholder', { defaultValue: 'Search branches' })}
         emptyText={
-          isGitHubBranchList && searchingRepoBranches
+          (isGitHubBranchList && searchingRepoBranches) ||
+          (isGitLabBranchMode && gitlabRepoBranches.isLoading)
             ? t('chat.branchSearching', { defaultValue: 'Searching branches...' })
             : t('chat.branchEmpty', { defaultValue: 'No branches found' })
         }
-        loading={contextType === 'local' ? loadingLocalGitState || runtimeInitializing : undefined}
+        loading={
+          isGitLabBranchMode
+            ? gitlabRepoBranches.isLoading
+            : contextType === 'local'
+              ? loadingLocalGitState || runtimeInitializing
+              : undefined
+        }
         loadingText={t('chat.branchLoading', { defaultValue: 'Loading branches...' })}
         xstyle={landingStyles.branchTrigger}
         hasMore={branchListHasMore}
         onOpenChange={contextType === 'local' ? setBranchPickerOpen : undefined}
         onSearchQueryChange={onBranchSearchQueryChange}
-        remoteSearchable={contextType === 'local'}
+        remoteSearchable={contextType === 'local' || isGitLabBranchMode}
         disableClientFilter={contextType === 'local' && Boolean(activeBranchQuery)}
         onReachEnd={onBranchListEnd}
         footer={branchListFooter}
@@ -4492,15 +4747,22 @@ function WorkspaceChatLanding({
       : (localGitStateError ?? undefined);
 
   const topWorktreeNode =
-    contextType === 'github' && selectedRepo ? (
+    (contextType === 'github' && selectedRepo) || activeGitLabRepo ? (
       <WorktreeCheckboxPill
         checked
         disabled
         surface="context"
-        disabledReason={t(
-          'chat.workdir.githubRequired',
-          'GitHub projects always run in an isolated worktree.'
-        )}
+        disabledReason={
+          activeGitLabRepo
+            ? t(
+                'chat.workdir.gitlabRequired',
+                'GitLab projects always run in an isolated worktree.'
+              )
+            : t(
+                'chat.workdir.githubRequired',
+                'GitHub projects always run in an isolated worktree.'
+              )
+        }
       />
     ) : contextType === 'local' && selectedLocalProject ? (
       <WorktreeCheckboxPill
@@ -4550,6 +4812,9 @@ function WorkspaceChatLanding({
 
   const desktopProjectSelection = useMemo<UnifiedProjectSelection>(() => {
     if (selectedProjectGroupId) return { kind: 'group', projectId: selectedProjectGroupId };
+    if (activeGitLabRepo) {
+      return { kind: 'gitlab', ...activeGitLabRepo };
+    }
     if (contextType === 'local' && selectedLocalProject) {
       return { kind: 'local', ...selectedLocalProject };
     }
@@ -4557,9 +4822,23 @@ function WorkspaceChatLanding({
       return { kind: 'github', repoFullName: selectedRepo };
     }
     return { kind: 'none' };
-  }, [contextType, selectedLocalProject, selectedProjectGroupId, selectedRepo]);
+  }, [activeGitLabRepo, contextType, selectedLocalProject, selectedProjectGroupId, selectedRepo]);
   const handleDesktopProjectChange = useCallback(
     (selection: UnifiedProjectSelection) => {
+      if (selection.kind === 'gitlab') {
+        selectProjectGroup(null);
+        setContextType('chat');
+        if (selection.machineId) {
+          setSelectedMachineId(selection.machineId);
+        }
+        selectGitLabRepo({
+          machineId: selection.machineId,
+          remoteRepo: selection.remoteRepo,
+          defaultBranch: selection.defaultBranch,
+        });
+        return;
+      }
+      clearGitLabSelection();
       if (selection.kind === 'group') {
         setContextType('chat');
         selectProjectGroup(selection.projectId);
@@ -4581,7 +4860,7 @@ function WorkspaceChatLanding({
       });
       setContextType('local');
     },
-    [handleSelectedLocalProjectChange, selectProjectGroup]
+    [clearGitLabSelection, handleSelectedLocalProjectChange, selectGitLabRepo, selectProjectGroup]
   );
   // The project just created is what the user meant to work in.
   const handleCreateProject = useCallback(
@@ -4801,61 +5080,33 @@ function WorkspaceChatLanding({
     handleAgentRoleSelect,
     setPrompt,
   ]);
-  const handleAgentRoleCreate = useCallback(() => {
-    setAgentRoleEditor(
-      openAgentRoleEditorForCreate(
-        buildAgentRoleFormValueFromRunConfig({
-          machineId: selectedAgent?.machineId ?? scopedMachineId,
-          agentConfigId: selectedAgent?.agentId ?? null,
-          modeId: selectedModeId,
-          modelId: modelOptions.length > 0 ? selectedModelId : null,
-          configOptionValues: sanitizeConfigOptionValues(dispatchConfigOptionValues),
-        })
-      )
-    );
-  }, [
-    dispatchConfigOptionValues,
-    modelOptions.length,
-    scopedMachineId,
-    selectedAgent,
-    selectedModeId,
-    selectedModelId,
-  ]);
-  const handleAgentRoleEdit = useCallback(
-    (roleId: AgentRoleId) => {
-      // The item is bound to this machine; edit the catalog row, opened on it.
-      const bound = composerAgentRoleItems.find((entry) => entry.role.id === roleId)?.role;
-      const role = workspaceAgentRoles.find((entry) => entry.id === roleId);
-      if (bound && role) setAgentRoleEditor(openAgentRoleEditorForEdit(role, bound.machineId));
-    },
-    [composerAgentRoleItems, workspaceAgentRoles]
+  const getAgentRoleCreateSeed = useCallback(
+    () => ({
+      machineId: selectedAgent?.machineId ?? scopedMachineId,
+      agentConfigId: selectedAgent?.agentId ?? null,
+      modeId: selectedModeId,
+      modelId: modelOptions.length > 0 ? selectedModelId : null,
+      configOptionValues: sanitizeConfigOptionValues(dispatchConfigOptionValues),
+    }),
+    [
+      dispatchConfigOptionValues,
+      modelOptions.length,
+      scopedMachineId,
+      selectedAgent,
+      selectedModeId,
+      selectedModelId,
+    ]
   );
-  /* Creating a Role from the composer means "use this now", so the new Role is
-     selected as soon as the composer can offer it. Deferred rather than
-     immediate: the write resolves on durability while the catalog snapshot
-     arrives on its own tick, so the Role is not in the list yet at that moment. */
-  const [pendingAgentRoleSelection, setPendingAgentRoleSelection] = useState<AgentRoleId | null>(
-    null
-  );
-  const handleAgentRoleSaved = useCallback((role: AgentRole, { created }: { created: boolean }) => {
-    if (created) setPendingAgentRoleSelection(role.id);
-  }, []);
-  useEffect(() => {
-    if (!pendingAgentRoleSelection) return;
-    const outcome = resolvePendingAgentRoleSelection({
-      roleId: pendingAgentRoleSelection,
-      items: composerAgentRoleItems,
-      isInCatalog: workspaceAgentRoles.some((role) => role.id === pendingAgentRoleSelection),
-    });
-    if (outcome === 'wait') return;
-    setPendingAgentRoleSelection(null);
-    if (outcome === 'select') handleAgentRoleSelect(pendingAgentRoleSelection);
-  }, [
-    composerAgentRoleItems,
-    handleAgentRoleSelect,
-    pendingAgentRoleSelection,
-    workspaceAgentRoles,
-  ]);
+  const {
+    openCreate: handleAgentRoleCreate,
+    openEdit: handleAgentRoleEdit,
+    dialogProps: agentRoleEditorDialogProps,
+  } = useComposerAgentRoleEditor({
+    roles: workspaceAgentRoles,
+    items: composerAgentRoleItems,
+    getCreateSeed: getAgentRoleCreateSeed,
+    onSelect: handleAgentRoleSelect,
+  });
 
   /* Restore the last-used Role once, and only once the catalog can answer.
      Until the workspace document has synced, "not in the list" means "not
@@ -4898,16 +5149,16 @@ function WorkspaceChatLanding({
     storedAgentRoleDraft,
     workspaceId,
   ]);
-  const agentRolePinsPermissionMode = useMemo(() => {
-    if (!activeAgentRole) return false;
-    const { source } = resolvePermissionModeFace({
-      modeOptions,
-      selectedModeId,
-      configOptionSelectors,
-      configOptionValues,
-    });
-    return doesAgentRolePinPermissionMode(activeAgentRole, source);
-  }, [activeAgentRole, configOptionSelectors, configOptionValues, modeOptions, selectedModeId]);
+  const agentRolePinsPermissionMode = useMemo(
+    () =>
+      isPermissionModePinnedByRole(activeAgentRole, {
+        modeOptions,
+        selectedModeId,
+        configOptionSelectors,
+        configOptionValues,
+      }),
+    [activeAgentRole, configOptionSelectors, configOptionValues, modeOptions, selectedModeId]
+  );
 
   /* Recent entries are offered only for agents the menu itself can select: one
      recorded on another machine must not silently move the chat off the
@@ -5069,11 +5320,7 @@ function WorkspaceChatLanding({
               : undefined
           }
           onAddMachine={
-            isE2eeWorkspace
-              ? e2eeRemoteMachinePairingRuntime
-                ? handleAddMachine
-                : undefined
-              : handleAddMachine
+            machinePairingUnavailableReason === 'e2ee_unsupported' ? undefined : handleAddMachine
           }
         />
         {/* Embedded, the project label is the one that gives way first, but
@@ -5085,6 +5332,10 @@ function WorkspaceChatLanding({
             value={desktopProjectSelection}
             onChange={handleDesktopProjectChange}
             localProjects={desktopLocalProjectOptions}
+            gitlabRepositories={gitlabProjects}
+            gitlabMachineId={gitlabSupported ? scopedMachineId : null}
+            latestMessageAtByGitLabRepo={mobileSheetRecency.byGitLabRepo}
+            onAddGitLabProject={addGitLabProject}
             projectGroups={desktopProjectGroupOptions}
             repositories={repositories}
             latestMessageAtByRepo={mobileSheetRecency.byRepo}
@@ -5108,6 +5359,64 @@ function WorkspaceChatLanding({
     </ErrorBoundary>
   );
 
+  const desktopFooterBudget = useDesktopComposerFooterBudget(!isMobile && !isEmbedded);
+  const footerRunConfigControls = (
+    <>
+      <DesktopRunConfigMenu
+        agentSelection={selectedAgent}
+        allowedMachineIds={desktopAgentMachineIds}
+        disabledReason={
+          scopedMachineId
+            ? undefined
+            : selectedMachineState === 'offline'
+              ? t('chat.machineSelector.offline', 'Offline')
+              : t('chat.machineSelector.selectFirst', 'Select a machine first')
+        }
+        fallbackAgent={{
+          cliType: selectedConfig?.cliType,
+          agentType: selectedConfig?.agentType,
+        }}
+        onAgentConfigChange={setSelectedAgent}
+        offerAgentRefresh
+        modelOptions={modelOptions}
+        selectedModelId={selectedModelId}
+        onModelChange={setSelectedModelName}
+        configOptionSelectors={configOptionSelectors}
+        configOptionValues={configOptionValues}
+        onConfigOptionChange={handleConfigOptionChange}
+        recentRunConfigs={recentRunConfigItems}
+        onRecentRunConfigSelect={handleRecentRunConfigSelect}
+        modeOptions={modeOptions}
+        selectedModeId={selectedModeId}
+        agentRoles={{
+          items: composerAgentRoleItems,
+          selectedRoleId: activeAgentRole?.id ?? null,
+          onSelect: handleAgentRoleSelect,
+          onCreate: handleAgentRoleCreate,
+          onEdit: handleAgentRoleEdit,
+          machine: scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null,
+        }}
+        menuSide={isEmbedded ? 'top' : undefined}
+      />
+      {/* Permission is part of what a Role pins, so behind one it stops being
+          a separate control and is stated in the Role's own face instead. It
+          stays a button when the Role pins nothing there — an agent with no
+          permission control leaves a Role nothing to own, and hiding the knob
+          then would take away one the Role never had. */}
+      {agentRolePinsPermissionMode ? null : (
+        <DesktopPermissionModeButton
+          modeOptions={modeOptions}
+          selectedModeId={selectedModeId}
+          onModeChange={setSelectedModeId}
+          configOptionSelectors={configOptionSelectors}
+          configOptionValues={configOptionValues}
+          onConfigOptionChange={handleConfigOptionChange}
+          menuSide={isEmbedded ? 'top' : undefined}
+          permissionDefault={permissionDefault}
+        />
+      )}
+    </>
+  );
   const footerSelectorNode = (
     <ErrorBoundary
       name="ChatLandingFooterSelector"
@@ -5115,72 +5424,417 @@ function WorkspaceChatLanding({
       resetKeys={[workspaceId, selectedAgent?.agentId]}
       fallback={null}
     >
-      <div {...stylex.props(landingStyles.footerSlot)}>
-        <DesktopRunConfigMenu
-          agentSelection={selectedAgent}
-          allowedMachineIds={desktopAgentMachineIds}
-          disabledReason={
-            scopedMachineId
-              ? undefined
-              : selectedMachineState === 'offline'
-                ? t('chat.machineSelector.offline', 'Offline')
-                : t('chat.machineSelector.selectFirst', 'Select a machine first')
-          }
-          fallbackAgent={{
-            cliType: selectedConfig?.cliType,
-            agentType: selectedConfig?.agentType,
-          }}
-          onAgentConfigChange={setSelectedAgent}
-          modelOptions={modelOptions}
-          selectedModelId={selectedModelId}
-          onModelChange={setSelectedModelName}
-          configOptionSelectors={configOptionSelectors}
-          configOptionValues={configOptionValues}
-          onConfigOptionChange={handleConfigOptionChange}
-          recentRunConfigs={recentRunConfigItems}
-          onRecentRunConfigSelect={handleRecentRunConfigSelect}
-          modeOptions={modeOptions}
-          selectedModeId={selectedModeId}
-          agentRoles={{
-            items: composerAgentRoleItems,
-            selectedRoleId: activeAgentRole?.id ?? null,
-            onSelect: handleAgentRoleSelect,
-            onCreate: handleAgentRoleCreate,
-            onEdit: handleAgentRoleEdit,
-            machine: scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null,
-          }}
-          menuSide={isEmbedded ? 'top' : undefined}
-        />
-        {/* Permission is part of what a Role pins, so behind one it stops being
-            a separate control and is stated in the Role's own face instead. It
-            stays a button when the Role pins nothing there — an agent with no
-            permission control leaves a Role nothing to own, and hiding the knob
-            then would take away one the Role never had. */}
-        {agentRolePinsPermissionMode ? null : (
-          <DesktopPermissionModeButton
-            modeOptions={modeOptions}
-            selectedModeId={selectedModeId}
-            onModeChange={setSelectedModeId}
-            configOptionSelectors={configOptionSelectors}
-            configOptionValues={configOptionValues}
-            onConfigOptionChange={handleConfigOptionChange}
-            menuSide={isEmbedded ? 'top' : undefined}
-            permissionDefault={permissionDefault}
+      {isEmbedded ? (
+        <div {...stylex.props(landingStyles.footerSlot)}>
+          {footerRunConfigControls}
+          <SessionUsagePopover
+            onRefreshQuota={refreshQuota}
+            rateLimits={selectedRateLimits}
+            agentType={selectedConfig?.agentType ?? ''}
+            agentConfigId={selectedConfig?.id}
+            modelId={selectedModelId}
+            modelLabel={selectedModelLabel}
+            showRateLimitWithoutContext
+            displayMode="compact"
           />
-        )}
-        <SessionUsagePopover
-          onRefreshQuota={refreshQuota}
-          rateLimits={selectedRateLimits}
-          agentType={selectedConfig?.agentType ?? ''}
-          agentConfigId={selectedConfig?.id}
-          modelId={selectedModelId}
-          modelLabel={selectedModelLabel}
-          showCodexResetForecast={showCodexResetForecast}
-          showRateLimitWithoutContext
-        />
-      </div>
+        </div>
+      ) : (
+        <div ref={desktopFooterBudget.rowRef} {...stylex.props(landingStyles.footerDesktopRow)}>
+          <div
+            ref={desktopFooterBudget.controlsRef}
+            {...stylex.props(landingStyles.footerDesktopControls)}
+          >
+            {footerRunConfigControls}
+          </div>
+          <SessionUsagePopover
+            onRefreshQuota={refreshQuota}
+            rateLimits={selectedRateLimits}
+            agentType={selectedConfig?.agentType ?? ''}
+            agentConfigId={selectedConfig?.id}
+            modelId={selectedModelId}
+            modelLabel={selectedModelLabel}
+            showRateLimitWithoutContext
+            displayMode="desktop-strip"
+            stripLayoutBudget={desktopFooterBudget.budget}
+          />
+        </div>
+      )}
     </ErrorBoundary>
   );
+
+  const cloudMachinePowerActions = useCloudMachinePowerActions();
+  const slashHubCloudMachine = useMemo(
+    () =>
+      buildSlashHubCloudMachinePower({
+        machineId: desktopSelectedMachineId,
+        machineName: desktopSelectedMachineLabel,
+        cloudMachine: desktopSelectedCloudMachine,
+        isRealOnline: desktopSelectedMachineId
+          ? realOnlineMachineIds.has(desktopSelectedMachineId)
+          : false,
+        isWaking: desktopSelectedMachineId
+          ? wakingCloudMachineIds.has(desktopSelectedMachineId)
+          : false,
+        workspaceRole,
+        powerActions: cloudMachinePowerActions,
+      }),
+    [
+      cloudMachinePowerActions,
+      desktopSelectedCloudMachine,
+      desktopSelectedMachineId,
+      desktopSelectedMachineLabel,
+      realOnlineMachineIds,
+      wakingCloudMachineIds,
+      workspaceRole,
+    ]
+  );
+
+  const desktopSlashHubController = useMemo<SlashHubController | undefined>(() => {
+    if (isMobile) return undefined;
+
+    const runConfigParts = buildSlashHubRunConfigParts({
+      modelOptions,
+      selectedModelId,
+      onModelChange: setSelectedModelName,
+      modeOptions,
+      selectedModeId,
+      onModeChange: setSelectedModeId,
+      configOptionSelectors,
+      configOptionValues,
+      onConfigOptionChange: handleConfigOptionChange,
+      permissionLockedByRole: agentRolePinsPermissionMode,
+    });
+
+    const machineOptions: SlashHubMachineOption[] = desktopMachineOptions.map((opt) => {
+      const meta = machines.get(opt.value);
+      return {
+        id: opt.value,
+        name: opt.label,
+        selected: opt.value === desktopSelectedMachineId,
+        online: !opt.disabled,
+        isLocal: opt.value === visibleLocalMachineId,
+        resources: opt.resources ?? null,
+        cloud: opt.cloud ?? null,
+        agentQuotaSummaryText: buildMachineAgentQuotaSummaryText({
+          machine: meta,
+          configs: executorConfigs,
+        }),
+      };
+    });
+
+    const scopedConfigs = desktopAgentMachineIds
+      ? executorConfigs.filter((cfg) => desktopAgentMachineIds.includes(cfg.machineId))
+      : executorConfigs;
+    const agentOptions = buildSlashHubAgentOptions({
+      agentConfigs: scopedConfigs,
+      agentSelection: selectedAgent,
+      machineMetaMap: machines,
+      onlineMachineResources,
+      selectedModelId,
+    });
+
+    const roleItems = buildSlashHubRoleItems({
+      surface: 'new-chat',
+      roles: workspaceAgentRoles,
+      currentMachineId: desktopSelectedMachineId ?? null,
+      agentConfigs: executorConfigs,
+      machineMetaMap: machines,
+      onlineMachineResources,
+      resolveAvailability: resolveAgentRoleAvailability,
+      t,
+    });
+
+    // Project options for Slash Hub (No project + local projects + GitHub + GitLab + groups).
+    const projectOptions: SlashHubProjectOption[] = [
+      {
+        id: 'none',
+        label: t('slashHub.project.none', 'No project'),
+        kind: 'none',
+        selected: desktopProjectSelection.kind === 'none',
+      },
+      ...desktopLocalProjectOptions.map((local) => ({
+        id: `local:${local.machineId}:${local.localProjectId}`,
+        label: local.name,
+        detail: local.rootPath,
+        kind: 'local' as const,
+        selected:
+          desktopProjectSelection.kind === 'local' &&
+          desktopProjectSelection.machineId === local.machineId &&
+          desktopProjectSelection.localProjectId === local.localProjectId,
+      })),
+      ...(repositories ?? []).map((repo) => ({
+        id: `github:${repo.fullName}`,
+        label: repo.fullName,
+        detail: repo.description ?? undefined,
+        kind: 'github' as const,
+        selected:
+          desktopProjectSelection.kind === 'github' &&
+          desktopProjectSelection.repoFullName === repo.fullName,
+      })),
+      ...(desktopSelectedMachineId
+        ? (gitlabProjects ?? []).map((repo) => ({
+            id: `gitlab:${repo.remoteRepo.baseUrl}|${repo.remoteRepo.repoPath}`,
+            label: repo.name,
+            detail: repo.remoteRepo.repoPath,
+            kind: 'gitlab' as const,
+            selected:
+              desktopProjectSelection.kind === 'gitlab' &&
+              desktopProjectSelection.machineId === desktopSelectedMachineId &&
+              desktopProjectSelection.remoteRepo.baseUrl === repo.remoteRepo.baseUrl &&
+              desktopProjectSelection.remoteRepo.repoPath === repo.remoteRepo.repoPath,
+          }))
+        : []),
+    ];
+
+    const selectedProjectOption = projectOptions.find((p) => p.selected);
+    const currentUsageSummary = selectedConfig
+      ? resolveAgentQuotaSummary({
+          rateLimits: selectedRateLimits,
+          agentType: selectedConfig.agentType,
+          agentConfigId: selectedConfig.id,
+          modelId: selectedModelId,
+        })
+      : null;
+
+    const handleSlashRoleSelect = (roleItem: SlashHubRoleItem) => {
+      if (!roleItem.selectable) return undefined;
+      const { role, machineId } = roleItem;
+      const isCrossMachine = Boolean(
+        desktopSelectedMachineId && machineId !== desktopSelectedMachineId
+      );
+      if (isCrossMachine) {
+        const hadLocalProject =
+          (contextType === 'local' && selectedLocalProject != null) ||
+          selectedGitLabRepo != null ||
+          selectedProjectGroupId != null;
+        machineChangedByUserRef.current = true;
+        setSelectedMachineId(machineId);
+        if (selectedProjectGroupId) selectProjectGroup(null);
+        if (selectedGitLabRepo) clearGitLabSelection();
+        if (contextType === 'local' && selectedLocalProject) {
+          handleSelectedLocalProjectChange(null);
+          setContextType('chat');
+        }
+        setPendingRecentRunConfig(null);
+        setSelectedAgent({ agentId: role.agentConfigId, machineId });
+        updateLandingRunConfigDraft({
+          type: 'select-role',
+          draftKey: chatLandingDraftKey,
+          roleId: role.id,
+          targetKey: `${machineId}:${role.agentConfigId}`,
+        });
+        return {
+          clearedLocalProject: hadLocalProject,
+          machineName: roleItem.machineName,
+        };
+      }
+      handleAgentRoleSelect(role.id);
+      return undefined;
+    };
+
+    const captureUndoSnapshot = () => {
+      const prevMachineId = selectedMachineId;
+      const prevContextType = contextType;
+      const prevLocalProject = selectedLocalProject;
+      const prevProjectGroupId = selectedProjectGroupId;
+      const prevGitLabSelection = gitLabSelection;
+      const prevRepo = selectedRepo;
+      const prevBranch = selectedBranch;
+      const prevLocalBranch = selectedLocalBranch;
+      const prevAgent = selectedAgent;
+      const prevModelId = selectedModelId;
+      const prevModeId = selectedModeId;
+      const prevConfigValues = { ...configOptionValues };
+      const prevRoleId = activeAgentRole?.id ?? null;
+      const prevMcpIds = mcpSelection.menu ? [...mcpSelection.menu.selectedIds] : null;
+
+      return () => {
+        if (prevMachineId) setSelectedMachineId(prevMachineId);
+        setContextType(prevContextType);
+        handleSelectedLocalProjectChange(prevLocalProject);
+        selectProjectGroup(prevProjectGroupId);
+        setGitLabSelection(prevGitLabSelection);
+        setSelectedRepo(prevRepo);
+        setSelectedBranch(prevBranch);
+        if (prevLocalBranch) handleSelectedLocalBranchChange(prevLocalBranch);
+        setSelectedAgent(prevAgent);
+        if (prevRoleId) {
+          updateLandingRunConfigDraft({
+            type: 'select-role',
+            draftKey: chatLandingDraftKey,
+            roleId: prevRoleId,
+            targetKey: prevAgent ? `${prevAgent.machineId}:${prevAgent.agentId}` : '',
+          });
+        } else {
+          updateLandingRunConfigDraft({ type: 'clear-role', draftKey: chatLandingDraftKey });
+          if (prevModelId) setSelectedModelName(prevModelId);
+          if (prevModeId) setSelectedModeId(prevModeId);
+          for (const [cfgId, cfgVal] of Object.entries(prevConfigValues)) {
+            handleConfigOptionChange(cfgId, cfgVal);
+          }
+        }
+        if (prevMcpIds) {
+          mcpSelection.menu?.onSelectedIdsChange(prevMcpIds);
+        }
+      };
+    };
+
+    return {
+      surface: 'new-chat',
+      currentMachineId: desktopSelectedMachineId ?? null,
+      currentMachineName: desktopSelectedMachineLabel ?? null,
+      currentMachineResources: desktopSelectedMachineId
+        ? (onlineMachineResources.get(desktopSelectedMachineId) ?? null)
+        : null,
+      cloudMachine: slashHubCloudMachine,
+      machines: {
+        options: machineOptions,
+        onSelect: handleMachineChange,
+      },
+      project: {
+        currentLabel:
+          selectedProjectOption && selectedProjectOption.kind !== 'none'
+            ? selectedProjectOption.label
+            : null,
+        currentBranchLabel: currentBranch ?? null,
+        options: projectOptions,
+        onSelect: (optionId) => {
+          if (optionId === 'none') {
+            handleDesktopProjectChange({ kind: 'none' });
+          } else if (optionId.startsWith('local:')) {
+            const [, machineId, ...rest] = optionId.split(':');
+            const localProjectId = rest.join(':') as LocalProjectId;
+            if (machineId && localProjectId) {
+              handleDesktopProjectChange({
+                kind: 'local',
+                machineId: machineId as MachineId,
+                localProjectId,
+              });
+            }
+          } else if (optionId.startsWith('github:')) {
+            handleDesktopProjectChange({
+              kind: 'github',
+              repoFullName: optionId.slice('github:'.length),
+            });
+          } else if (optionId.startsWith('gitlab:') && desktopSelectedMachineId) {
+            const rest = optionId.slice('gitlab:'.length);
+            const sepIdx = rest.indexOf('|');
+            if (sepIdx !== -1) {
+              const baseUrl = rest.slice(0, sepIdx);
+              const repoPath = rest.slice(sepIdx + 1);
+              const matched = (gitlabProjects ?? []).find(
+                (repo) =>
+                  repo.remoteRepo.baseUrl === baseUrl && repo.remoteRepo.repoPath === repoPath
+              );
+              if (matched) {
+                handleDesktopProjectChange({
+                  kind: 'gitlab',
+                  machineId: desktopSelectedMachineId,
+                  remoteRepo: matched.remoteRepo,
+                  defaultBranch: matched.defaultBranch ?? undefined,
+                });
+              }
+            }
+          }
+        },
+      },
+      branch:
+        branchOptions.length > 0
+          ? {
+              currentLabel: currentBranch ?? null,
+              options: branchOptions.map((opt) => ({
+                name: opt.value,
+                selected: opt.value === currentBranch,
+                detail: opt.label !== opt.value ? opt.label : undefined,
+              })),
+              onSelect: (branchName) => setCurrentBranch(branchName),
+            }
+          : undefined,
+      agent: {
+        currentConfig: selectedConfig ?? null,
+        options: agentOptions,
+        onSelect: setSelectedAgent,
+      },
+      ...runConfigParts,
+      usage: {
+        summary: currentUsageSummary,
+        onRefresh: refreshQuota,
+      },
+      roles: {
+        activeRoleId: activeAgentRole?.id ?? null,
+        activeRoleName: activeAgentRole?.name ?? null,
+        items: roleItems,
+        onSelectRole: handleSlashRoleSelect,
+      },
+      mcp: mcpSelection.menu,
+      onAttach:
+        submitting || (!canAddMoreImages && !canAddMoreFiles)
+          ? undefined
+          : handleOpenAttachmentPicker,
+      captureUndoSnapshot,
+    };
+  }, [
+    activeAgentRole?.id,
+    activeAgentRole?.name,
+    agentRolePinsPermissionMode,
+    branchOptions,
+    canAddMoreFiles,
+    canAddMoreImages,
+    chatLandingDraftKey,
+    clearGitLabSelection,
+    configOptionSelectors,
+    configOptionValues,
+    contextType,
+    currentBranch,
+    desktopAgentMachineIds,
+    desktopLocalProjectOptions,
+    desktopMachineOptions,
+    desktopProjectSelection,
+    desktopSelectedMachineId,
+    desktopSelectedMachineLabel,
+    executorConfigs,
+    gitLabSelection,
+    gitlabProjects,
+    handleAgentRoleSelect,
+    handleConfigOptionChange,
+    handleDesktopProjectChange,
+    handleMachineChange,
+    handleOpenAttachmentPicker,
+    handleSelectedLocalBranchChange,
+    handleSelectedLocalProjectChange,
+    isMobile,
+    machines,
+    mcpSelection.menu,
+    modeOptions,
+    modelOptions,
+    onlineMachineResources,
+    refreshQuota,
+    repositories,
+    resolveAgentRoleAvailability,
+    selectProjectGroup,
+    selectedAgent,
+    selectedBranch,
+    selectedConfig,
+    selectedGitLabRepo,
+    selectedLocalBranch,
+    selectedLocalProject,
+    selectedMachineId,
+    selectedModeId,
+    selectedModelId,
+    selectedProjectGroupId,
+    selectedRateLimits,
+    selectedRepo,
+    setCurrentBranch,
+    setSelectedAgent,
+    setSelectedModeId,
+    setSelectedModelName,
+    slashHubCloudMachine,
+    submitting,
+    t,
+    updateLandingRunConfigDraft,
+    visibleLocalMachineId,
+    workspaceAgentRoles,
+  ]);
 
   const bottomBarNode = null;
 
@@ -5289,6 +5943,12 @@ function WorkspaceChatLanding({
       folders: mobileProjectFolders,
       repositories: mobileProjectRepos,
       groups: mobileProjectGroups,
+      gitlabRepositories: gitlabSupported ? gitlabProjects : [],
+      gitlabMachineId:
+        gitlabSupported && scopedMachineId === mobileProjectSelectedMachineId
+          ? scopedMachineId
+          : null,
+      latestMessageAtByGitLabRepo: mobileSheetRecency.byGitLabRepo,
       machineId:
         remembered?.kind === 'local'
           ? (remembered.machineId as MachineId)
@@ -5297,7 +5957,10 @@ function WorkspaceChatLanding({
     });
     setRestoreMobileProject(false);
     const selection = resolveMobileNewChatDefaultProject(remembered, options);
-    if (selection.kind === 'local' && selection.machineId !== mobileProjectSelectedMachineId) {
+    if (
+      (selection.kind === 'local' || selection.kind === 'gitlab') &&
+      selection.machineId !== mobileProjectSelectedMachineId
+    ) {
       if (activeAgentRole) handleAgentRoleSelect(null);
       handleMachineChange(selection.machineId);
     }
@@ -5316,6 +5979,10 @@ function WorkspaceChatLanding({
     mobileProjectFolders,
     mobileProjectRepos,
     mobileProjectGroups,
+    gitlabSupported,
+    scopedMachineId,
+    gitlabProjects,
+    mobileSheetRecency.byGitLabRepo,
     mobileProjectSelectedMachineId,
     handleDesktopProjectChange,
     activeAgentRole,
@@ -5353,24 +6020,26 @@ function WorkspaceChatLanding({
     desktopProjectSelection.kind === 'group'
       ? (mobileSheetSelectedProjectName ??
         String(t('chat.validation.missingProject', 'Select a project')))
-      : resolveMobileNewChatTargetLabel({
-          contextType,
-          repoFullName: selectedRepo,
-          projectName: mobileSheetSelectedProjectName,
-          labels: {
-            noProject: String(t('chat.mobileNewChat.noProject', 'No project selected')),
-            project: String(t('chat.validation.missingProject', 'Select a project')),
-            repository: String(t('chat.repoPlaceholder', 'Repository')),
-          },
-        });
+      : desktopProjectSelection.kind === 'gitlab'
+        ? desktopProjectSelection.remoteRepo.repoPath
+        : resolveMobileNewChatTargetLabel({
+            contextType,
+            repoFullName: selectedRepo,
+            projectName: mobileSheetSelectedProjectName,
+            labels: {
+              noProject: String(t('chat.mobileNewChat.noProject', 'No project selected')),
+              project: String(t('chat.validation.missingProject', 'Select a project')),
+              repository: String(t('chat.repoPlaceholder', 'Repository')),
+            },
+          });
   /* ── Branch ── */
   const mobileSheetBranchOptions = useMemo<MobileNativeSelectOption<string>[]>(
     () =>
-      branchOptions.map((opt) => ({
+      effectiveBranchOptions.map((opt) => ({
         value: opt.value,
         label: opt.label,
       })),
-    [branchOptions]
+    [effectiveBranchOptions]
   );
   const mobileSheetFooterSelectorNode = (
     <ErrorBoundary
@@ -5386,6 +6055,7 @@ function WorkspaceChatLanding({
           allowedMachineIds={scopedMachineId ? [scopedMachineId] : []}
           agentLockMode="unlocked"
           onAgentConfigChange={setSelectedAgent}
+          offerAgentRefresh
           modelOptions={modelOptions}
           selectedModelId={selectedModelId}
           onModelChange={setSelectedModelName}
@@ -5413,7 +6083,6 @@ function WorkspaceChatLanding({
           agentConfigId={selectedConfig?.id}
           modelId={selectedModelId}
           modelLabel={selectedModelLabel}
-          showCodexResetForecast={showCodexResetForecast}
           showRateLimitWithoutContext
           xstyle={landingStyles.usageTrigger}
         />
@@ -5441,8 +6110,15 @@ function WorkspaceChatLanding({
   };
 
   const handleGoToAgentSettings = () => {
-    openSettings('agents', { machineId: defaultMcpMachineId ?? undefined });
+    const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
+    openSettings('agents', { machineId: defaultMcpMachineId ?? ownMachineId });
   };
+
+  const handleSetupLodyAgent = () => {
+    const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
+    openSettings('lody-agent', { machineId: defaultMcpMachineId ?? ownMachineId });
+  };
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
 
   const linkedSelectedRepo = useMemo(
     () => resolveLinkedWorkspaceGitHubRepo(selectedRepo, freshRepositories),
@@ -5695,6 +6371,19 @@ function WorkspaceChatLanding({
      mobile home row: the freshest message timestamp across the project's
      sessions (semantic age label) and the count of sessions with
      unread messages (badge). */
+  const mobileChildSessionsByParent = useMemo(
+    () => (isMobile ? buildChildSessionsByParent(visibleAllActiveSessions) : new Map()),
+    [isMobile, visibleAllActiveSessions]
+  );
+  /** A conversation is unread when any of its tabs is. */
+  const mobileConversationHasUnread = useCallback(
+    (session: (typeof visibleSessions)[number]) =>
+      sessionHasUnreadMessages(session) ||
+      (mobileChildSessionsByParent.get(session.id) ?? []).some(
+        (child: (typeof visibleAllActiveSessions)[number]) => sessionHasUnreadMessages(child)
+      ),
+    [mobileChildSessionsByParent]
+  );
   const localProjectActivity = useMemo(() => {
     const latest = new Map<string, number>();
     const unread = new Map<string, number>();
@@ -5705,12 +6394,12 @@ function WorkspaceChatLanding({
       if (typeof session.lastMessageAt === 'number' && Number.isFinite(session.lastMessageAt)) {
         const prev = latest.get(key) ?? 0;
         if (session.lastMessageAt > prev) latest.set(key, session.lastMessageAt);
-        const isUnread = sessionHasUnreadMessages(session);
+        const isUnread = mobileConversationHasUnread(session);
         if (isUnread) unread.set(key, (unread.get(key) ?? 0) + 1);
       }
     }
     return { latest, unread };
-  }, [isMobile, visibleSessions]);
+  }, [isMobile, mobileConversationHasUnread, visibleSessions]);
   const mobileHomeLocalProjects = useMemo<MobileHomeLocalProject[]>(() => {
     if (!isMobile) return [];
     const availableProjects = Array.from(visibleLocalProjectMap.values()).map((entry) => {
@@ -5791,11 +6480,11 @@ function WorkspaceChatLanding({
     for (const session of visibleSessions) {
       const repoFullName = getSessionGitHubRepoFullName(session);
       if (!repoFullName) continue;
-      if (!sessionHasUnreadMessages(session)) continue;
+      if (!mobileConversationHasUnread(session)) continue;
       unread.set(repoFullName, (unread.get(repoFullName) ?? 0) + 1);
     }
     return unread;
-  }, [isMobile, visibleSessions]);
+  }, [isMobile, mobileConversationHasUnread, visibleSessions]);
   const mobileHomeGitHubRepositories = useMemo<MobileHomeGitHubRepository[]>(() => {
     if (!isMobile) return [];
     /* Flat list sorted newest-first by latest message; repos with no
@@ -5964,18 +6653,17 @@ function WorkspaceChatLanding({
     }
     return map;
   }, [activeOrganization?.members, chatScope]);
-  const mobileChildSessionsByParent = useMemo(
-    () => (isMobile ? buildChildSessionsByParent(visibleAllActiveSessions) : new Map()),
-    [isMobile, visibleAllActiveSessions]
-  );
-  /* Precise opener id -> the LIST ROW to nest under. Needs the full active list
-     (child Tabs included), because a Tab that called `lody_session_create` has
-     no row of its own and the created Session must nest under the Tab's root.
-     Same resolver the desktop sidebar lists use — see
-     `sessions/session-list-rows.ts`. */
-  const mobileOpenerRowResolver = useMemo(
-    () => (isMobile ? buildSidebarOpenerRowResolver(visibleAllActiveSessions) : () => null),
-    [isMobile, visibleAllActiveSessions]
+  /* Relation records for the LIST ROW a conversation nests under: the same
+     active list the desktop sidebar reads (child Tabs included, so a Session a
+     Tab opened nests under the Tab's owner) plus the archived records, so an
+     archived ancestor is passed over. Same parent rule as every desktop list —
+     see `lib/session-opened-by-tree.ts`. */
+  const mobileParentLookup = useMemo(
+    () =>
+      isMobile
+        ? buildSidebarParentLookup(visibleAllActiveSessions, visibleArchivedSessions)
+        : buildSidebarParentLookup(),
+    [isMobile, visibleAllActiveSessions, visibleArchivedSessions]
   );
 
   /* Mobile home Chat tab — every non-archived conversation across the
@@ -6088,6 +6776,7 @@ function WorkspaceChatLanding({
           ),
           isWorking: activity.isWorking,
           isWaitingPermission: activity.isWaitingPermission,
+          hasFailedTurn: activity.hasFailedTurn,
           isOffline: !isOnline,
           hasUnreadMessages: activity.hasUnreadMessages,
           isPinned: Boolean(session.isPinned),
@@ -6100,7 +6789,12 @@ function WorkspaceChatLanding({
              merged: the precise opener drives navigation, the row id drives
              nesting. See `lib/session-opened-by-tree.ts`. */
           openedBySessionId: session.openedBySessionId ?? null,
-          openedByRowSessionId: resolveSidebarLogicalParentRowId(session, mobileOpenerRowResolver),
+          openedByRowSessionId: resolveSidebarLogicalParentRowId(
+            session,
+            mobileParentLookup,
+            // The archived list's rows are archived; only the active list passes them over.
+            mobileHomeShowArchived ? ALL_PARENT_RECORDS_ARE_ROWS : undefined
+          ),
           projectKey,
           projectLabel,
           projectAvatarUrl,
@@ -6151,7 +6845,7 @@ function WorkspaceChatLanding({
     isMobile,
     myAccountId,
     mobileChildSessionsByParent,
-    mobileOpenerRowResolver,
+    mobileParentLookup,
     liveSessionStatuses,
     mobileHomeShowArchived,
     activeReadOnlyIds,
@@ -6186,7 +6880,7 @@ function WorkspaceChatLanding({
   const chatFilterPills = useMemo<FilterPill[]>(() => {
     if (!isMobile) return [];
     const allRunning = ['working', 'waiting', 'idle', 'offline'] as const;
-    const allPr = ['open', 'draft', 'merged', 'closed', 'no-pr'] as const;
+    const allPr = ['open', 'queued', 'draft', 'merged', 'closed', 'no-pr'] as const;
     const machineOptions = mobileHomeMachines.map((machine) => ({
       id: machine.id,
       label: machine.name,
@@ -6310,6 +7004,7 @@ function WorkspaceChatLanding({
         label: t('chat.mobileHome.filters.pr.label', 'PR'),
         options: [
           { id: 'open', label: t('chat.mobileHome.filters.pr.open', 'Open') },
+          { id: 'queued', label: t('chat.mobileHome.filters.pr.queued', 'Queued') },
           { id: 'draft', label: t('chat.mobileHome.filters.pr.draft', 'Draft') },
           { id: 'merged', label: t('chat.mobileHome.filters.pr.merged', 'Merged') },
           { id: 'closed', label: t('chat.mobileHome.filters.pr.closed', 'Closed') },
@@ -6743,6 +7438,12 @@ function WorkspaceChatLanding({
       t,
     ]
   );
+  /* Row-menu parent changes (the picker sets through its own host; detach comes here). */
+  const handleMobileSetParentConversation = useCallback(
+    (chatId: string, parentId: string | null) =>
+      setSessionParentConversation(chatId as SessionId, parentId as SessionId | null),
+    [setSessionParentConversation]
+  );
   const handleMobileChatTogglePin = useCallback(
     (chatId: string, nextPinned: boolean) => {
       void setSessionPinned(chatId as SessionId, nextPinned).catch((error: unknown) =>
@@ -6776,7 +7477,14 @@ function WorkspaceChatLanding({
           return;
         }
         console.error('Failed to restore archived conversation', error);
-        toast.error(t('archive.restoreFailed', 'Failed to restore conversation.'));
+        toast.error(
+          isArchivedInputCleanupPendingError(error)
+            ? t(
+                'archive.restoreInputCleanupPending',
+                'Messages queued before archiving could not be canceled yet. Try restoring again shortly.'
+              )
+            : t('archive.restoreFailed', 'Failed to restore conversation.')
+        );
       });
     },
     [restoreSession, t]
@@ -6831,7 +7539,9 @@ function WorkspaceChatLanding({
   const projectUrlMachineId = preSelectedMachine ? (preSelectedMachine as MachineId) : null;
   const projectUrlProjectId = preSelectedProject ? (preSelectedProject as LocalProjectId) : null;
   const projectUrlRepoFullName =
-    projectUrlMachineId && projectUrlProjectId ? null : (preSelectedRepo ?? null);
+    (projectUrlMachineId && projectUrlProjectId) || preSelectedContextProp === 'gitlab'
+      ? null
+      : (preSelectedRepo ?? null);
   const mobileProjectContext = useMemo<MobileProjectContext | null>(() => {
     if (!isMobile) return null;
     if (projectUrlMachineId && projectUrlProjectId) {
@@ -7057,6 +7767,7 @@ function WorkspaceChatLanding({
           ),
           isWorking: activity.isWorking,
           isWaitingPermission: activity.isWaitingPermission,
+          hasFailedTurn: activity.hasFailedTurn,
           isOffline: !isOnline,
           hasUnreadMessages: activity.hasUnreadMessages,
           isPinned: Boolean(session.isPinned),
@@ -7069,7 +7780,11 @@ function WorkspaceChatLanding({
              id for nesting. An opener outside this project simply leaves the
              created Session as a top-level row (the tree's orphan fallback). */
           openedBySessionId: session.openedBySessionId ?? null,
-          openedByRowSessionId: resolveSidebarLogicalParentRowId(session, mobileOpenerRowResolver),
+          openedByRowSessionId: resolveSidebarLogicalParentRowId(
+            session,
+            mobileParentLookup,
+            mobileProjectShowArchived ? ALL_PARENT_RECORDS_ARE_ROWS : undefined
+          ),
           projectAvatarUrl,
           isWorktree: kind === 'local' && session.isWorktree === true,
           /* Owner avatar — see the home Chat-tab builder for rationale.
@@ -7084,7 +7799,7 @@ function WorkspaceChatLanding({
     chatScope,
     myAccountId,
     mobileChildSessionsByParent,
-    mobileOpenerRowResolver,
+    mobileParentLookup,
     liveSessionStatuses,
     mobileProjectContext,
     mobileProjectShowArchived,
@@ -7129,7 +7844,7 @@ function WorkspaceChatLanding({
   const mobileProjectFilterPills = useMemo<FilterPill[]>(() => {
     if (!mobileProjectContext) return [];
     const allRunning = ['working', 'waiting', 'idle', 'offline'] as const;
-    const allPr = ['open', 'draft', 'merged', 'closed', 'no-pr'] as const;
+    const allPr = ['open', 'queued', 'draft', 'merged', 'closed', 'no-pr'] as const;
     const machineOptions = mobileHomeMachines.map((m) => ({ id: m.id, label: m.name }));
     const allMachineIds = machineOptions.map((m) => m.id);
 
@@ -7166,6 +7881,7 @@ function WorkspaceChatLanding({
         label: t('chat.mobileHome.filters.pr.label', 'PR'),
         options: [
           { id: 'open', label: t('chat.mobileHome.filters.pr.open', 'Open') },
+          { id: 'queued', label: t('chat.mobileHome.filters.pr.queued', 'Queued') },
           { id: 'draft', label: t('chat.mobileHome.filters.pr.draft', 'Draft') },
           { id: 'merged', label: t('chat.mobileHome.filters.pr.merged', 'Merged') },
           { id: 'closed', label: t('chat.mobileHome.filters.pr.closed', 'Closed') },
@@ -7413,14 +8129,16 @@ function WorkspaceChatLanding({
   const legacyPiProviders = executorConfigs.filter(
     (config) => isLegacyPiProvider(config) && isOwnVisibleMachine(config.machineId)
   );
+  const patchAgentConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const [piMigrationBusy, setPiMigrationBusy] = useState(false);
   const [piMigrationError, setPiMigrationError] = useState(false);
-  const migratablePiProviders = legacyPiProviders.filter((config) =>
-    machineSupportsProtocolCapability(
-      machines.get(config.machineId),
-      MACHINE_PROTOCOL_CAPABILITIES.builtinPi
-    )
-  );
+  const migratablePiProviders = legacyPiProviders.filter(({ machineId }) => {
+    const machine = machines.get(machineId);
+    return (
+      machineOwnsAgentConfig(machine) &&
+      machineSupportsProtocolCapability(machine, MACHINE_PROTOCOL_CAPABILITIES.builtinPi)
+    );
+  });
   const canMigratePi = migratablePiProviders.length > 0;
   const confirmPiMigration = async () => {
     if (!runtime || piMigrationBusy || !canMigratePi) return;
@@ -7428,16 +8146,10 @@ function WorkspaceChatLanding({
     setPiMigrationError(false);
     try {
       for (const config of migratablePiProviders) {
-        await runtime.writer.flockRowUpdate(
-          getMachineFlockDocId(runtime.workspaceId, config.machineId),
-          machineFlockKeys.agentConfig(config.id),
-          (current) =>
-            isLegacyPiProvider(current) &&
-            current.id === config.id &&
-            current.machineId === config.machineId
-              ? migratePiProvider(current)
-              : undefined
-        );
+        await patchAgentConfig({
+          config,
+          patch: () => ({ cliType: 'builtin', agentType: 'pi' }),
+        });
       }
     } catch {
       setPiMigrationError(true);
@@ -7461,14 +8173,25 @@ function WorkspaceChatLanding({
         key={`recovery:${runtime.accountId}:${runtime.workspaceId}`}
         workspaceId={runtime.workspaceId}
         accountId={runtime.accountId}
-        onSetup={() =>
-          void navigate({
-            to: '/workspace/e2ee/$workspaceId',
-            params: { workspaceId: runtime.workspaceId },
-            search: { tab: 'recovery' },
-          })
-        }
-      />
+        onSetup={() => openSettings('encryption', { encryptionSection: 'recovery' })}
+      >
+        {runtime.accountId ? (
+          <E2eeNewDeviceNotice
+            workspaceId={runtime.workspaceId}
+            accountId={runtime.accountId}
+            runtime={nativeE2ee}
+            memberProfiles={e2eeWorkspacesPort?.memberProfiles}
+            onReview={() => openSettings('encryption', { encryptionSection: 'devices' })}
+          />
+        ) : null}
+        {runtime.accountId ? (
+          <E2eeAddPhoneNotice
+            workspaceId={runtime.workspaceId}
+            accountId={runtime.accountId}
+            runtime={nativeE2ee}
+          />
+        ) : null}
+      </E2eeRecoveryNotice>
     ) : null;
   // Pi migration and the sharing review are page guidance; an embedded
   // landing keeps only the notices that concern the send itself.
@@ -7497,12 +8220,44 @@ function WorkspaceChatLanding({
             disabled={submitting}
           />
         ) : null}
-        {e2eeLocalAgentNode}
-        {e2eeRecoveryNoticeNode}
+        {/* Encrypted-workspace prompts are cards: keep them apart and off the composer's
+            selectors. The stack collapses while every prompt is still deciding to show. */}
+        {e2eeLocalAgentNode || e2eeRecoveryNoticeNode ? (
+          <div {...stylex.props(landingStyles.e2eeNotices)}>
+            {e2eeLocalAgentNode}
+            {e2eeRecoveryNoticeNode}
+          </div>
+        ) : null}
         {landingSharingReviewNoticeNode}
         {sessionLimitNoticeNode}
       </>
     ) : null;
+
+  const mcpAttentionDialogNode = mcpSelection.attention ? (
+    <McpSendAttentionDialog
+      request={mcpAttentionRequest}
+      onCancel={() => setMcpAttentionRequest(null)}
+      onOpenSettings={(serverId) => {
+        setMcpAttentionRequest(null);
+        mcpSelection.attention?.openSettings(serverId as McpServerId);
+      }}
+      onWithout={() => {
+        const request = mcpAttentionRequest;
+        setMcpAttentionRequest(null);
+        if (!request) return;
+        const blocked = new Set(request.issues.map((issue) => issue.serverId));
+        void handleSubmit(false, {
+          acknowledged: true,
+          ids: request.ids.filter((id) => !blocked.has(id)),
+        });
+      }}
+      onContinue={() => {
+        const request = mcpAttentionRequest;
+        setMcpAttentionRequest(null);
+        if (request) void handleSubmit(false, { acknowledged: true, ids: request.ids });
+      }}
+    />
+  ) : null;
 
   const mobileNewChatSheetContentProps: MobileNewChatSheetContentProps | null = viewportIsMobile
     ? (() => {
@@ -7510,6 +8265,12 @@ function WorkspaceChatLanding({
           folders: mobileProjectFolders,
           repositories: mobileProjectRepos,
           groups: mobileProjectGroups,
+          gitlabRepositories: gitlabSupported ? gitlabProjects : [],
+          gitlabMachineId:
+            gitlabSupported && scopedMachineId === mobileProjectSelectedMachineId
+              ? scopedMachineId
+              : null,
+          latestMessageAtByGitLabRepo: mobileSheetRecency.byGitLabRepo,
           machineId: mobileProjectSelectedMachineId,
           query: '',
         });
@@ -7522,13 +8283,15 @@ function WorkspaceChatLanding({
           },
           ...mobileProjectChoices.map((option) => ({
             ...option,
-            searchText: `${option.label} ${option.description ?? ''}`,
+            searchText: option.searchText ?? `${option.label} ${option.description ?? ''}`,
             disabled: Boolean(option.disabledReason),
             icon:
               option.selection.kind === 'group' ? (
                 <Folders {...stylex.props(landingStyles.glyph16)} />
               ) : option.selection.kind === 'local' ? (
                 <FolderOpen {...stylex.props(landingStyles.glyph16)} />
+              ) : option.selection.kind === 'gitlab' ? (
+                <GitLabIcon {...stylex.props(landingStyles.glyph16)} />
               ) : (
                 <GitHubOwnerAvatarIcon repoFullName={option.selection.repoFullName} />
               ),
@@ -7545,15 +8308,15 @@ function WorkspaceChatLanding({
             label: t('repos.connectMore', 'Connect more GitHub projects'),
             selection: null,
           },
+          {
+            value: '__connect_gitlab__',
+            icon: <GitLabIcon {...stylex.props(landingStyles.glyph16)} />,
+            label: t('settings.gitHosts.addProject', 'Add a GitLab project'),
+            selection: null,
+          },
         ];
         const mobileInlineProjectValue =
-          desktopProjectSelection.kind === 'group'
-            ? `group:${desktopProjectSelection.projectId}`
-            : desktopProjectSelection.kind === 'local'
-              ? `local:${desktopProjectSelection.machineId}:${desktopProjectSelection.localProjectId}`
-              : desktopProjectSelection.kind === 'github'
-                ? `github:${desktopProjectSelection.repoFullName}`
-                : 'none';
+          getUnifiedProjectSelectionValue(desktopProjectSelection) ?? 'none';
         const mobileInlineValue = (icon: ReactNode, value: string) => (
           <span {...stylex.props(landingStyles.inlineValue)}>
             <span {...stylex.props(landingStyles.inlineIcon)}>{icon}</span>
@@ -7566,6 +8329,8 @@ function WorkspaceChatLanding({
             <Folders {...stylex.props(landingStyles.glyph16)} />
           ) : desktopProjectSelection.kind === 'local' ? (
             <FolderOpen {...stylex.props(landingStyles.glyph16)} />
+          ) : desktopProjectSelection.kind === 'gitlab' ? (
+            <GitLabIcon {...stylex.props(landingStyles.glyph16)} />
           ) : desktopProjectSelection.kind === 'github' ? (
             <GitHubOwnerAvatarIcon repoFullName={desktopProjectSelection.repoFullName} />
           ) : (
@@ -7574,18 +8339,22 @@ function WorkspaceChatLanding({
         const mobileLocalGitProject =
           contextType === 'local' && !!selectedLocalProject && activeLocalGitState?.git === true;
         const mobileBranchVisible =
-          mobileLocalGitProject || (contextType === 'github' && !!selectedRepo);
-        const mobileBranchLabel = resolveMobileNewChatBranchLabel({
-          contextType,
-          currentBranch: activeLocalGitState?.git ? activeLocalGitState.currentBranch : null,
-          selectedBranch: currentBranch,
-          useWorktree: effectiveWorkdirMode === 'worktree',
-          labels: {
-            local: t('chat.branchLocal'),
-            remote: t('chat.branchRemote'),
-            placeholder: t('chat.branchPlaceholder', 'Branch'),
-          },
-        });
+          mobileLocalGitProject ||
+          (contextType === 'github' && !!selectedRepo) ||
+          Boolean(activeGitLabRepo);
+        const mobileBranchLabel = isGitLabBranchMode
+          ? (effectiveBranchValue ?? t('chat.branchPlaceholder', 'Branch'))
+          : resolveMobileNewChatBranchLabel({
+              contextType,
+              currentBranch: activeLocalGitState?.git ? activeLocalGitState.currentBranch : null,
+              selectedBranch: currentBranch,
+              useWorktree: effectiveWorkdirMode === 'worktree',
+              labels: {
+                local: t('chat.branchLocal'),
+                remote: t('chat.branchRemote'),
+                placeholder: t('chat.branchPlaceholder', 'Branch'),
+              },
+            });
         const mobileNewChatSheetContentProps: MobileNewChatSheetContentProps = {
           labels: {
             title: t('chat.mobileNewChat.title', '新建对话'),
@@ -7663,6 +8432,7 @@ function WorkspaceChatLanding({
                   const item = mobileInlineProjects.find((entry) => entry.value === value);
                   if (value === '__add_local__') handleAddLocalProject();
                   else if (value === '__connect_github__') handleConnectGitRepo();
+                  else if (value === '__connect_gitlab__') addGitLabProject();
                   else if (item?.selection) handleDesktopProjectChange(item.selection);
                 }}
                 ariaLabel={t('chat.projectPicker.title', 'Project')}
@@ -7690,17 +8460,19 @@ function WorkspaceChatLanding({
                   <div {...stylex.props(landingStyles.inlineBranchBody)}>
                     <MobileInlinePicker
                       id="new-branch"
-                      value={currentBranch}
-                      onChange={setCurrentBranch}
+                      value={effectiveBranchValue}
+                      onChange={handleEffectiveBranchChange}
                       options={mobileSheetBranchOptions}
                       disabled={
                         isBranchDisabled ||
                         (mobileLocalGitProject && effectiveWorkdirMode !== 'worktree')
                       }
                       loading={
-                        contextType === 'local' &&
-                        !selectedLocalBranch &&
-                        (loadingLocalGitState || runtimeInitializing)
+                        isGitLabBranchMode
+                          ? gitlabRepoBranches.isLoading && gitlabRepoBranches.branches.length === 0
+                          : contextType === 'local' &&
+                            !selectedLocalBranch &&
+                            (loadingLocalGitState || runtimeInitializing)
                       }
                       searchable
                       onOpenChange={contextType === 'local' ? setBranchPickerOpen : undefined}
@@ -7709,7 +8481,8 @@ function WorkspaceChatLanding({
                       onReachEnd={branchListHasMore ? onBranchListEnd : undefined}
                       footer={branchListFooter}
                       emptyText={
-                        isGitHubBranchList && searchingRepoBranches
+                        (isGitHubBranchList && searchingRepoBranches) ||
+                        (isGitLabBranchMode && gitlabRepoBranches.isLoading)
                           ? t('chat.branchSearching', { defaultValue: 'Searching branches...' })
                           : undefined
                       }
@@ -7889,6 +8662,10 @@ function WorkspaceChatLanding({
           onConversationArchive={handleMobileChatArchive}
           onConversationRestore={handleMobileChatRestore}
           onConversationPermanentDelete={handleMobileChatPermanentDelete}
+          statusCommands={mobileStatusCommands}
+          statusWritable={statusViewWritable}
+          statusPreferable={statusViewPreferable}
+          onConversationSetParent={handleMobileSetParentConversation}
           /* New-chat chip uses the same sheet the home page opens. The
              sheet reads the current project context from chat-landing
              state, so it lands preselected without needing extra
@@ -7955,20 +8732,13 @@ function WorkspaceChatLanding({
     );
   }
 
-  const e2eeRemoteMachinePairingDialogNode =
-    isE2eeWorkspace && e2eeRemoteMachinePairingRuntime && workspaceId ? (
-      <E2eeRemoteMachinePairingDialog
-        key={workspaceId}
-        open={e2eeMachinePairingDialogOpen}
-        onOpenChange={setE2eeMachinePairingDialogOpen}
-        workspaceId={workspaceId}
-        runtime={e2eeRemoteMachinePairingRuntime}
-      />
-    ) : null;
+  const hasE2eeRemoteMachinePairingRuntime =
+    isE2eeWorkspace && machinePairingUnavailableReason === null;
 
   if (isMobile) {
     return (
       <>
+        {scanToJoin.dialog}
         <MobileHomeScreen
           workspace={mobileHomeWorkspace}
           workspaceOptions={mobileHomeWorkspaceOptions}
@@ -8131,9 +8901,9 @@ function WorkspaceChatLanding({
                   ),
                   commandHint: t(
                     'e2ee.remoteMachine.commandHelp',
-                    'Expires in 10 minutes. You can resume by running the same command. Never send it to an untrusted machine.'
+                    'Expires in 30 minutes. You can resume by running the same command. Never send it to an untrusted machine.'
                   ),
-                  encryptedActionLabel: e2eeRemoteMachinePairingRuntime
+                  encryptedActionLabel: hasE2eeRemoteMachinePairingRuntime
                     ? t('e2ee.remoteMachine.create', 'Create connection command')
                     : t('settings.tabs.workspaceGeneral', 'General'),
                   nextStepsHeading: t(
@@ -8220,6 +8990,7 @@ function WorkspaceChatLanding({
           chatStatusPreferable={statusViewPreferable}
           chatScopeHiddenCounts={mobileScopeHiddenCounts}
           onChatArchive={handleMobileChatArchive}
+          onChatSetParentConversation={handleMobileSetParentConversation}
           onChatAddToToday={
             runtime && currentUser?.id
               ? (chatId) => {
@@ -8270,8 +9041,8 @@ function WorkspaceChatLanding({
           onOnboardingConnectMachine={
             isE2eeWorkspace
               ? () => {
-                  if (e2eeRemoteMachinePairingRuntime) {
-                    setE2eeMachinePairingDialogOpen(true);
+                  if (hasE2eeRemoteMachinePairingRuntime) {
+                    openMachinePairing();
                   } else {
                     void navigate({
                       to: '/$workspaceName/settings/workspace',
@@ -8290,6 +9061,7 @@ function WorkspaceChatLanding({
               userEmail={currentUser?.email ?? null}
               workspaces={mobileHomeWorkspaceOptions}
               onSelect={handleMobileHomeWorkspaceSelect}
+              onScanToJoin={scanToJoin.open}
               /* "Create Workspace" pops the dedicated mobile create sheet
                  below — it's a 2-field form (name + slug), so a focused
                  bottom-sheet beats a full-screen settings detour. The
@@ -8309,6 +9081,7 @@ function WorkspaceChatLanding({
               labels={{
                 title: t('organization.switchWorkspace', '切换工作空间'),
                 workspacesHeading: t('organization.workspaces', 'Workspaces'),
+                scanToJoin: t('e2ee.scanJoin.action'),
                 createWorkspace: t('organization.createNew', 'Create Workspace'),
                 inviteMembers: t('organization.inviteMembers', 'Invite members'),
               }}
@@ -8316,23 +9089,17 @@ function WorkspaceChatLanding({
             <MobileCreateWorkspaceSheet
               open={mobileCreateWorkspaceOpen}
               onOpenChange={setMobileCreateWorkspaceOpen}
-              onCreated={(createdSlug, createdWorkspaceId) => {
-                void navigate(
-                  createdWorkspaceId
-                    ? {
-                        to: '/workspace/e2ee/$workspaceId',
-                        params: { workspaceId: createdWorkspaceId },
-                      }
-                    : {
-                        to: '/$workspaceName/chat',
-                        params: { workspaceName: createdSlug },
-                      }
-                );
+              onCreated={(createdSlug) => {
+                void navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: createdSlug },
+                });
               }}
             />
           </>
         ) : null}
         {mobileNewChatSheetNode}
+        {mcpAttentionDialogNode}
         <AddLocalProjectDialogContainer
           open={addProjectOpen}
           onOpenChange={handleAddProjectOpenChange}
@@ -8340,7 +9107,6 @@ function WorkspaceChatLanding({
           onAdded={handleLocalProjectAdded}
           onLocated={handleLocalProjectAdded}
         />
-        {e2eeRemoteMachinePairingDialogNode}
       </>
     );
   }
@@ -8416,6 +9182,7 @@ function WorkspaceChatLanding({
             onFileRemove={handleRemoveFile}
             onFileRetry={handleRetryFile}
             mcp={mcpSelection.menu}
+            slashHub={desktopSlashHubController}
             topSelector={
               isEmbedded ? (
                 topSelectorNode
@@ -8446,6 +9213,7 @@ function WorkspaceChatLanding({
             hintDaemonStartingMessage={t('chat.cliHint.daemonStarting')}
             hintReportBugLabel={t('chat.cliHint.reportBug')}
             hintNoAgentConfigMessage={t('chat.cliHint.noAgentConfig')}
+            hintSetupLodyAgentLabel={t('chat.cliHint.setupLodyAgent', 'Set up Lody Agent')}
             hintGoToSettingsLabel={t('chat.cliHint.goToSettings')}
             hintDiscordMessage={t(
               'chat.cliHint.discordMessage',
@@ -8454,6 +9222,7 @@ function WorkspaceChatLanding({
             hintDiscordLabel={t('chat.cliHint.discordLink', 'Discord')}
             onDownloadClient={handleDownloadClient}
             onReportBug={handleReportBug}
+            onSetupLodyAgent={lodyAgentEnabled ? handleSetupLodyAgent : undefined}
             onGoToAgentSettings={handleGoToAgentSettings}
             onOpenMobileDrawer={() => openMobileDrawer(true)}
             leftSidebarExpandSlot={
@@ -8477,6 +9246,7 @@ function WorkspaceChatLanding({
           />
         </>
       )}
+      {mcpAttentionDialogNode}
       <AddLocalProjectDialogContainer
         open={addProjectOpen}
         onOpenChange={handleAddProjectOpenChange}
@@ -8484,90 +9254,7 @@ function WorkspaceChatLanding({
         onAdded={handleLocalProjectAdded}
         onLocated={handleLocalProjectAdded}
       />
-      {isE2eeWorkspace ? (
-        e2eeRemoteMachinePairingDialogNode
-      ) : (
-        <MachinePairingDialog
-          open={machinePairingDialogOpen}
-          onOpenChange={handleMachinePairingOpenChange}
-          defaultTab={machinePairingDefaultTab}
-          requestId={machinePairing?.requestId ?? null}
-          status={machinePairingStatus}
-          machineId={pairedMachineId}
-          machineName={observedMachinePairing?.machineName}
-          command={machinePairingStatus === 'pending' ? (machinePairing?.command ?? null) : null}
-          windowsCommand={
-            machinePairingStatus === 'pending' ? (machinePairing?.windowsCommand ?? null) : null
-          }
-          expiresAt={machinePairing?.expiresAt ?? null}
-          creating={machinePairingCreating}
-          createError={machinePairingCreateError}
-          onRetry={() => void createNewMachinePairing()}
-          onCancelRequest={async () => {
-            if (!machinePairing) return;
-            await cancelMachinePairingRequest({ requestId: machinePairing.requestId });
-          }}
-          onConfigureAgents={() => openSettings('agents', { machineId: pairedMachineId })}
-          cloudMachineProvision={
-            workspaceId && cloudMachineWorkspaceAccess
-              ? {
-                  access: cloudMachineWorkspaceAccess,
-                  cloudMachines,
-                  onProvision: async ({ displayName, shape }) => {
-                    const result = await startProvisionCloudMachine({
-                      workspaceId,
-                      displayName,
-                      shape,
-                    });
-                    const newMachineId = result.machine.lodyMachineId as MachineId;
-                    if (
-                      isReadyCloudMachineLifecycle(result.machine.lifecycleState) &&
-                      machines.has(newMachineId)
-                    ) {
-                      handleMachineChange(newMachineId);
-                    } else {
-                      pendingCloudMachineSelectRef.current = newMachineId;
-                    }
-                    if (machinePairing) {
-                      void cancelMachinePairingRequest({
-                        requestId: machinePairing.requestId,
-                      }).catch(() => {});
-                    }
-                    return result.machine;
-                  },
-                  onRemove: canManageAllMachines(myAccountId, activeOrganization?.members ?? [])
-                    ? async (lodyMachineId) => {
-                        await removeCloudMachine({ workspaceId, lodyMachineId });
-                      }
-                    : undefined,
-                  onOpenMachineSettings: (targetMachineId) => {
-                    const selectedCloud = selectWorkspaceCloudMachines(cloudMachines);
-                    const fallbackId =
-                      targetMachineId ??
-                      selectedCloud.primaryProvisioning?.lodyMachineId ??
-                      selectedCloud.primaryReady?.lodyMachineId ??
-                      selectedCloud.primaryFailed?.lodyMachineId;
-                    openSettings(
-                      'machines',
-                      fallbackId ? { machineId: fallbackId as MachineId } : undefined
-                    );
-                  },
-                  onConfigureAgents: (newMachineId) => {
-                    openSettings('agents', { machineId: newMachineId as MachineId });
-                  },
-                }
-              : null
-          }
-        />
-      )}
-      <AgentRoleEditorDialog
-        editor={agentRoleEditor}
-        accessibleRoles={workspaceAgentRoles}
-        onChange={setAgentRoleEditor}
-        onClose={() => setAgentRoleEditor(null)}
-        onSaved={handleAgentRoleSaved}
-        source="chat_landing"
-      />
+      <AgentRoleEditorDialog {...agentRoleEditorDialogProps} source="chat_landing" />
     </>
   );
 }

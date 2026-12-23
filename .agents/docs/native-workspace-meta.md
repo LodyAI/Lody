@@ -7,18 +7,12 @@ legacy Meta Flock replicas. Binding rules live in
 the decisions and rejected alternatives are in the
 [decision note](../notes/implemented/architecture/2026-11-19-native-workspace-meta.md).
 
-The mode is opt-in and, by the owner's decision of 2026-12-04, reachable only
-through the environment variables `LODY_NATIVE_WORKSPACE_META` and (cloud builds)
-`LODY_NATIVE_E2EE`, for development and tests. The "Experimental: native engine"
-row in Settings > General > Advanced is shown to nobody
-(`NATIVE_ENGINE_SETTING_AUDIENCE`), and a value it stored earlier in
-`<data dir>/native-engine.json` no longer turns the engine on
-(`NATIVE_ENGINE_SETTING_ENABLES`), so nobody runs the engine without seeing it.
-Desktop main resolves the switch once at startup (`native-engine-switch.ts`). A
-remote "disabled" wins over everything: a signed-in cloud window reads
-`nativeEngine:getSwitch` (capability `cloudSync`) and main caches the last value
-in the same file, so offline starts keep it. Local builds make no such request. A remote "disabled" that reaches a running
-native engine asks the user to restart. The machine bug report carries a
+During the Nightly rollout pause, desktop channels ignore saved opt-ins and
+hide the native engine setting. The environment variables
+`LODY_NATIVE_WORKSPACE_META` and (cloud builds) `LODY_NATIVE_E2EE` remain
+available for development and tests.
+Desktop main resolves the switch once at startup (`native-engine-switch.ts`).
+Stale remote fields in the settings file are ignored. The machine bug report carries a
 `native-engine.json` section (`native-diagnostics.ts`, the v1 shape in
 `@lody/cloud-api/native-engine-diagnostics`): the switch and its source, engine
 version and connection state, this process's host lifecycle counts and
@@ -38,12 +32,11 @@ times, key material, plaintext, tokens, URLs or the engine's free-text errors.
 An encrypted workspace's desktop report attaches desktop main's copy alone,
 after the user previews it (`app.collectNativeDiagnostics`). Main hands the result, with its source, to
 every CLI process it launches, so the daemon never disagrees with main until the
-next start. A change therefore applies after a restart; turning the switch off
-takes the write-back path below on that start. A standalone CLI reads only the
+next start. Switch-off recovery depends on the platform as described below. A standalone CLI reads only the
 environment variables. The mode applies to the local platform's unencrypted workspaces, and, in
-the cloud composition, to encrypted workspaces as phase 1 of the
-[native engine cloud/E2EE Spec](../../specs/native-engine-cloud-e2ee.md) wires
-them in (see [Encrypted workspaces](#encrypted-workspaces)). The settings page does
+the cloud composition, to [encrypted](#encrypted-workspaces) and
+[plaintext](#plaintext-cloud-workspaces) workspaces under the
+[native engine cloud/E2EE Spec](../../specs/native-engine-cloud-e2ee.md). The settings page does
 not enable the mode. Main registers the native service only when enabled and tells
 the product window's preload whether that service is present. With it off, the
 renderer uses its legacy Repo without calling native IPC.
@@ -94,8 +87,8 @@ flowchart LR
   build's host to take it over. Its reconnect factory never gives up: after a host
   crash, whichever process reconnects first relaunches the host. Neither side ever stops the
   host, so one side quitting does not affect the other.
-- **Renderer.** A window never sees the engine. Main admits only the local
-  platform's single workspace and exposes `available/open/release/commit/importLegacy`
+- **Renderer.** A window never sees the engine. Main admits each workspace
+  per request and exposes `available/open/release/commit/importLegacy`
   ([`native-workspace-meta-ipc.ts`](../../apps/electron/src/main/ipc/services/native-workspace-meta-ipc.ts)).
   Views are owned per window and dropped only when the window is destroyed or its document is replaced. In-page routing retains views.
 
@@ -260,10 +253,10 @@ ids instead of opening a replica.
   `replaceEditableTail`, imports and stored copies are refused.
 - **Authorization and outcomes.** Main admits patches only to `history`, `mq`,
   `humanInputReceipts` and `cancelRequest`; a receipt only as a set for the current
-  local user (`authorizeSessionPatch`). In an encrypted workspace the writer must
+  local user (`authorizeSessionPatch`). In a cloud workspace, plaintext or encrypted, the writer must
   also be allowed to edit the Session (below). A renderer's legacy replica of a
-  Session is not imported: it is a copy of what the daemon (local) or the cloud
-  (encrypted) already holds, and a raw import would bypass these checks. A refused write rolls the optimistic state
+  Session is not imported: it is a copy of what the daemon (local workspace) or the
+  cloud already holds, and a raw import would bypass these checks. A refused write rolls the optimistic state
   back to the engine's; a lost reply is `RemoteWriteIndeterminateError` and is never
   treated as unwritten. Receipts are committed before the turn is written or
   activated (`commitSessionState`).
@@ -380,12 +373,12 @@ The owner moved Prompt Shortcuts to the engine on 2026-12-05
 ([Spec section 9](../../specs/native-engine-cloud-e2ee.md)). Their rooms keep
 their legacy ids and streams:
 
-| Room | Kind | Remote |
-| --- | --- | --- |
-| `<ws>:shortcut-index` | Flock | its stream, encrypted in an encrypted workspace |
-| `<ws>:shortcut:<body>` | Loro document | its stream |
-| `shortcut-local:<ws>:<user>` (outbox ledger) | Flock | never: a skip route |
-| `shortcut-working:<id>` (working copy) | Loro document | never: a skip route |
+| Room                                         | Kind          | Remote                                          |
+| -------------------------------------------- | ------------- | ----------------------------------------------- |
+| `<ws>:shortcut-index`                        | Flock         | its stream, encrypted in an encrypted workspace |
+| `<ws>:shortcut:<body>`                       | Loro document | its stream, encrypted in an encrypted workspace |
+| `shortcut-local:<ws>:<user>` (outbox ledger) | Flock         | never: a skip route                             |
+| `shortcut-working:<id>` (working copy)       | Loro document | never: a skip route                             |
 
 `isNativeShortcutFlockDocId` and `isNativeShortcutDocId` add them to the owned
 ids. With the switch on, `PromptShortcutProvider` runs the same
@@ -398,8 +391,8 @@ has committed it, because the engine owns the upload. Local workspaces keep no
 remote, as before.
 
 Main checks every request (`authorizeNativeShortcutRoom`): a ledger is only its
-own member's, and in an encrypted workspace the index and bodies are written
-only with the write role, so a Guest's commit is refused even if the renderer
+own member's, and in a cloud workspace, plaintext or encrypted, the index and
+bodies are written only with the write role, so a Guest's commit is refused even if the renderer
 allowed it. Every room a window opens or writes is recorded in the migrations
 room, because the engine has no room listing and write-back needs the list.
 
@@ -418,9 +411,13 @@ On write-back the daemon writes one handoff per member that has a ledger,
 `<data dir>/native-repo/shortcut-handoff/<sha256(workspace \0 user)[0..40]>.json`:
 
 ```json
-{ "v": 1, "workspaceId": "…", "userId": "…",
+{
+  "v": 1,
+  "workspaceId": "…",
+  "userId": "…",
   "flocks": [{ "id": "…", "file": "<base64 Flock file>" }],
-  "docs": [{ "id": "…", "snapshot": "<base64 Loro snapshot>" }] }
+  "docs": [{ "id": "…", "snapshot": "<base64 Loro snapshot>" }]
+}
 ```
 
 It holds the shared index and bodies, every working copy and that member's
@@ -430,19 +427,21 @@ for its member's file (`readShortcutHandoff`, a file read that starts no
 engine), merges it into the store before the ledger opens, then asks main to
 remove it (`ackShortcutHandoff`), which happens only if the file's SHA-256 still
 matches what was read. Flock and Loro imports are idempotent, so a crash before
-the removal merges the same file again and creates no Shortcut twice. An
-encrypted workspace writes back when Shortcut rooms are recorded even with
-nothing pending upload, because the ledger never uploads.
+the removal merges the same file again and creates no Shortcut twice. Only a
+local workspace writes back during the rollout pause (see
+[Migration from legacy replicas](#migration-from-legacy-replicas)). The cloud path, now
+suspended, writes back when Shortcut rooms are recorded even with nothing pending
+upload, because the ledger never uploads.
 
 ## Code Collab file index
 
-A Session's file index `<ws>:fi:<session>` and its signal `<ws>:fis:<session>`
-are owned by the same switch (`isNativeFileIndexFlockDocId`), as the owner decided
+A Session's file index `<ws>:fi:<session>` and historical signal room `<ws>:fis:<session>`
+remain under the same switch (`isNativeFileIndexFlockDocId`), as the owner decided
 on 2026-12-05 ([Spec section 9](../../specs/native-engine-cloud-e2ee.md)).
 
-- **Daemon writes.** The daemon publishes through `repo.openFlockDoc` as before.
-  Its replica (at most the file index budget) commits to the engine room through
-  the external Flock owner.
+- **Historical rooms.** Both daemons keep current indexes local. Code Collab
+  never opens these rooms to publish, repair, delete or renew rows. The following
+  routing and projection rules cover existing rooms and older daemon versions.
 - **Renderer reads without a replica.** A renderer never opens or commits these
   rooms as Flock replicas; main refuses both. It reads through
   `observeFileIndex`: main pulls the room once, bounded, and sends its rows and
@@ -481,16 +480,16 @@ replicas in the renderer, as the owner decided on 2026-12-05
 - **Routing.** The room keeps its document id, so the encrypted AAD is
   unchanged. Its stream needs the SDK route rule with a fixed-length tail
   (`route_tail`), because `{rest}` cannot turn the dash between user and date
-  into `:`. An encrypted workspace's engine owns Today pages only while it
+  into `:`. A cloud workspace's engine owns Today pages only while it
   advertises `route_tail` (`ownsTodayPages`). Until then they stay on the legacy
   path everywhere: in the renderer's owner, its backlog replay, main's admission
   and the CLI's import. So an engine never uploads a page to a wrong stream.
   Local workspaces have no remote and always use the engine.
-- **Access.** In an encrypted workspace a write needs the write role. Every
+- **Access.** In a cloud workspace a write needs the write role. Every
   member reads every member's page, as on the legacy path.
 - **Migration.** The CLI imports every Today page in its legacy store when native
   mode starts, as for Preview comments. A renderer imports its own replica of a
-  page on first open. Encrypted unconfirmed edits are replayed through main.
+  page on first open. In a cloud workspace its unconfirmed edits are replayed through main.
   Write-back is that of every owned document. Web and mobile keep the legacy path
   and read the same bytes.
 
@@ -537,9 +536,9 @@ _source_: the CLI SQLite store (`cli-sqlite`) and each renderer IndexedDB store
 
 This is the room-level step a workspace import also needs (merge an exported room
 into an existing workspace), so the general export/import feature can call
-`importLegacyMeta` per room rather than adding another framework.
+`importLegacyRoom` per room rather than adding another framework.
 
-Turning the flag off writes native state back. Native mode leaves a
+On the local-only platform, turning the flag off writes native state back. Native mode leaves a
 `native-meta-published` file beside the CLI SQLite store. A legacy-mode daemon that
 finds it merges the native room's complete export (`exportFlockRaw`, with clocks
 and tombstones) into its legacy Meta Flock and named Flock documents, and every
@@ -560,23 +559,20 @@ clear before opening its legacy replica. Missing engine storage or a write-back
 error retains the marker and refuses the stale workspace, so the next start can
 retry.
 
-An encrypted workspace switched off runs legacy at once. If its namespace still
-holds rows not yet uploaded (`nativeEncryptedPendingUpload`), or the CLI imported
-its replica (the marker file), the daemon writes the engine's state back into
-its legacy replica. The engine counts pending rows per remote, so a namespace
-whose content remote was never configured (a first native start offline) would
-read as empty: the attachment keeps a local row in the never-synced migrations
-room until the first configuration, and while it is there the namespace counts
-as holding unuploaded rows. A missing Meta room is skipped. Meta and owned Flocks merge by clock, and a document is
-written only when the engine holds operations the replica lacks. The legacy
-client then uploads them. The rows also stay in the namespace, so a later start
-repeats the check without growing the replica. The start-up log names the
-backlog per remote (counts, health, last error with URL queries removed, and
-blocked rooms as a hash of their id). Limit, approved by the owner on
-2026-12-03 ([Spec](../../specs/native-engine-cloud-e2ee.md)): the backlog may
-hold rows the desktop's writer wrote, which the daemon's legacy client then
-uploads under the machine's signature. Nothing is started where the engine was
-never used.
+During the rollout pause, cloud workspaces (plaintext and encrypted) open
+their existing legacy replicas directly with the switch off. The daemon skips
+both the native outbox probe and automatic write-back, even when the marker
+exists. Desktop availability follows the switch alone. An unavailable engine
+therefore cannot block normal cloud startup. Membership checks, encryption
+and pending access-loss wipes still apply.
+
+The legacy transport resumes from its own persisted cursors. It can recover
+uploaded data from Streams. Edits held only by the engine and device-local
+Shortcut changes remain in native storage and are unavailable to the legacy
+replica until separately recovered. Keep the outbox and migration markers
+intact. Before resuming the rollout, reconcile both replicas, including
+legacy edits made after this switch-off. The automatic cloud write-back in the
+[Spec](../../specs/native-engine-cloud-e2ee.md) is suspended during this pause.
 
 ## Encrypted workspaces
 
@@ -646,17 +642,17 @@ both share the namespace on one engine.
 The keyring, snapshot policy and live transport live in engine memory, so they are reinstalled on
 every reconnect (host restart or build handoff). Until that reinstall, the engine refuses
 a local write to an encrypted room that names this process's writer
-(`WRITER_NOT_BOUND`), because only the connection that installed a seed may write
+(`WRITER_NOT_BOUND`), because only the connection that installed its signing key may write
 as it. The attachment therefore tracks whether its writer is bound
 (`setNativeWriterState`). Every write that names the writer goes through
 `withNativeWriter`: it waits, bounded at 30 s, until the writer is bound, and on a
 `WRITER_NOT_BOUND` refusal it waits for the next install and writes again. A
 streamed turn or a renderer patch in a host-restart window therefore lands once
-the seed is back, instead of failing. A read-only or retired writer has no seed to
+the signing key is back, instead of failing. A read-only or retired writer has no key to
 wait for and fails at once. `refresh()` reruns the install
 for the Spec's notification table. Daemon and main share the namespace, and each
 installs its own writer. The engine seals a writer's rows only for the connection
-that installed its seed (K1), so every local write names this process's writer
+that installed its signing key (K1), so every local write names this process's writer
 (`nativeWriteOptions`). A replica's local edits are imported with
 `enqueueOutbox` (`nativeLocalImportOptions`); without it the engine marks them
 synced and never uploads them. The writer that may write registers its token at
@@ -708,8 +704,9 @@ wipe; only a completed drop clears the marker.
 
 The daemon attaches through `CliE2eeWorkspaceLegacy.attachNativeEngine`. It runs
 only in the cloud composition, with `LODY_NATIVE_WORKSPACE_META=1` and
-`LODY_NATIVE_E2EE=1`. Its writer is `machine:<signing public key>`, and the seed
-reaches the engine only through custody's purpose-limited `withEngineSeed`.
+`LODY_NATIVE_E2EE=1`. Its writer is `machine:<signing public key>`, and the
+device key reaches the engine only through custody's purpose-limited
+`withEngineDeviceKey`.
 Content-token refusals go to the same credential-failure handler as Streams
 tokens, and the install reruns after every verified background refresh.
 
@@ -717,7 +714,7 @@ On the desktop, main attaches on the first native request a window makes while i
 holds the workspace's E2EE reader lease
 ([`native-encrypted-access.ts`](../../apps/electron/src/main/services/native-encrypted-access.ts)).
 Its writer is `personal:<signing public key>`, and the desktop host's
-`syncEngineKeyring` installs the seed through the same `withEngineSeed`. The host
+`syncEngineKeyring` installs the key through the same `withEngineDeviceKey`. The host
 reports every successful key round and ledger ingest, and main then reinstalls.
 When the last reader leaves, main stops reinstalling. Each Session document request
 is checked with the shared
@@ -827,9 +824,9 @@ offline).
 
 On the daemon, `LoroDocumentManager.create` attaches plaintext cloud workspaces
 using `options.streamsTokens` and migrates legacy SQLite state split by
-`cliLegacyConfirmedVersions(..., () => LORO_STREAMS_BUCKET_ID)`; switching the
-flag off writes unuploaded native state and Prompt Shortcut handoffs back into
-the legacy SQLite replica and cloud handoff directory. On the desktop, Electron
+`cliLegacyConfirmedVersions(..., () => LORO_STREAMS_BUCKET_ID)`. Writing unuploaded
+native state and Prompt Shortcut handoffs back when the flag is off is suspended
+during the rollout pause. On the desktop, Electron
 main admits plaintext cloud workspaces via
 [`native-cloud-access.ts`](../../apps/electron/src/main/services/native-cloud-access.ts)
 (refusing any workspace with an E2EE identity, classifying online via
@@ -839,6 +836,60 @@ enforces the same `session-visibility.ts` rules on Session and Preview comment
 reads and writes, and refuses raw renderer imports so the renderer replays its
 unconfirmed IndexedDB backlog through `replayRendererLegacyBacklog`.
 
+## Desktop native Roost sessions
+
+When the connected native engine host advertises `roost_v04` and `roost_sync`
+(`nativeWorkspaceMeta.roostSupported`), desktop renderers read, write, and observe
+Roost-backed Sessions (`historyBackend === 'roost'`) through Main IPC
+([`native-workspace-meta-ipc.ts`](../../apps/electron/src/main/ipc/services/native-workspace-meta-ipc.ts))
+over the shared [`RepoRoostNativeClient`](../../packages/shared/src/node/native-roost-client.ts)
+and [`NativeRoostSessionHandle`](../../packages/shared/src/node/native-roost-session.ts),
+rather than maintaining a browser IndexedDB Roost replica.
+
+- **Admission and backend verification (`admitRoostSession`)**: validates the
+  `sessionId` against `RoostSessionId` (blocking `:`, `\0`, and `comment-*`),
+  admits the workspace (local, plaintext cloud, or encrypted), enforces
+  `assertNativeWriteAllowed` on all write IPCs (`upgradeRequired` throws
+  `e2ee_upgrade_required` before `!mayWrite` throws `native_doc_write_denied`),
+  and verifies Session visibility/editability via `authorizeNativeSessionAccess`.
+  When local Meta lacks the row, holds a local tombstone, or has an unset
+  `historyBackend`, main first checks authoritative SQLite state via
+  `readDocFresh`. In cloud and encrypted workspaces, if SQLite still cannot
+  confirm the backend, main pulls the `meta` room before deciding: a failed pull
+  throws the retryable `native_roost_meta_unpulled` rather than a permanent
+  mismatch, and only a completed pull whose `readDocFresh` row is missing,
+  deleted, or non-Roost throws `native_roost_session_mismatch`.
+- **Author identity and desktop seeds**: `roostAcceptUserTurn` derives
+  `expectedUserId` strictly in main from the admitted account or local snapshot.
+  Account-scoped 32-byte Ed25519 Roost author seeds stay in main (`0o600` files
+  under the native engine data directory) and are never exposed to renderers.
+- **Bounded caching, view buckets, and teardown**: main caches at most 128
+  `NativeRoostSessionHandle` entries in an LRU map keyed by
+  `(workspaceId, accountScope, sessionId)`, protecting entries with
+  `inFlight > 0` or `activeObserverCount() > 0` from eviction. Live
+  subscriptions (`roostObserve`) run under `NativeViews` bucket `roost` (limit
+  64 per window), isolate all `sender.send` pushes, and emit
+  `{ observationId, invalidated: true }` on `nativeWorkspaceMeta.roost` when
+  invalidated. Workspace access loss (`onNativeAccessLost`) closes all cached
+  Roost handles and `RepoRoostNativeClient` adapters for that workspace and
+  prunes unreferenced in-memory seed entries; single-window detach
+  (`onNativeSenderWorkspaceClosed`) fences and invalidates only that window's
+  views and in-flight calls.
+- **Legacy browser Roost IndexedDB replay**: `replayRendererLegacyBacklog` runs
+  a strict three-phase pass — **Meta / Flocks / non-Session Loro docs → shared
+  browser Roost IndexedDB (`lody-roost-replica-v2:*`) → Loro Session docs (`mq`,
+  receipts, Loro history)** — so offline Roost turns land before Loro `mq`
+  deduplication queries `hasTurn` (`roostSync` + `roostReadTurns`, converting
+  transient scope/unpulled/read errors into retryable `native_roost_pull_incomplete`).
+  Because browser Roost IndexedDB is shared across all windows of a workspace
+  (no `windowId`), Phase 2 claims an independent workspace-level source
+  (`formatRendererRoostSource`: `renderer:roost.<sha256>`) and tracks legacy
+  toggle-backs through `markLegacyRoostUse` separately from per-window Loro
+  `markLegacyReplicaUse`. Multiple unconfirmed `state:` records for the same
+  `businessId` collapse to the latest update without overwriting already-resolved
+  remote system proposals, and only confirmed deleted or non-Roost sessions
+  (`session_deleted` / `native_roost_session_mismatch`) settle `'refused'`.
+
 ## Slices and budgets
 
 | Slice    | Content                                                                                               | Product-line budget   |
@@ -846,7 +897,6 @@ unconfirmed IndexedDB backlog through `replayRendererLegacyBacklog`.
 | 1 (this) | Host, shared connection, observation, Meta adapter, migration, daemon/main/renderer wiring, packaging | 1,500 (actual ≈1,300) |
 | 2        | Write-back on flag-off                                                                                | 400 (actual ≈60)      |
 | 3        | Workspace catalog (`wf`) on the same lifecycle                                                        | 600 (actual ≈390 net) |
-| —        | Switch to the released SDK packages when loro-repo #290/#308 ship                                     | manifests only        |
 | 4        | Machine Flock (`mf`) and schedule registry (`sr`)                                                     | 800 (actual ≈40)      |
 | 5        | Session Loro documents through the external document owner                                            | 700 (actual ≈490)     |
 | 6        | Paged Session directory; reopen from retained bytes plus ops since its version                        | 400 (actual ≈140)     |
@@ -856,7 +906,6 @@ unconfirmed IndexedDB backlog through `replayRendererLegacyBacklog`.
 | 12       | Schedule documents (`schedule-*`) on the same owner                                                   | small (actual ≈20)    |
 | 13       | Preview comment documents (`preview-comment-*`) on the same owner                                     | small (actual ≈30)    |
 | —        | Legacy agent/machine rooms: Meta records only, covered by slice 1; no document owner needed           | none                  |
-| —        | Cloud replication of native rooms (needs remote Meta design)                                          | separate proposal     |
 
 ## Performance
 
@@ -995,14 +1044,6 @@ for a loaded room; RSS deltas below 20 MB are within measurement noise.
 
 ## Limits
 
-- Session documents require unreleased SDK branches: binary Loro update
-  subscriptions (`lody/loro-doc-updates`), the external Loro document owner
-  (`lody/external-docs`), the client framer fix (`lody/framer-chunks`), exports
-  since a version (`lody/loro-export-since`), retained reopen
-  (`lody/external-docs-reuse`), list-field reads and changed paths
-  (`lody/doc-list-read`), size-triggered compaction (`lody/compact-by-bytes`) and
-  declared-root reads (`lody/declared-root-reads`). Local builds are used only through an uncommitted
-  override.
 - The remote store's measurements use one engine connection; the renderer adds a
   main-process IPC hop per read, which the benchmark does not measure, and no
   packaged desktop run exists yet. The daemon reads idle Sessions from the engine
@@ -1117,9 +1158,6 @@ These checks wait for the real desktop acceptance run:
   repeatedly, so the byte budget unloads rooms) and record the host RSS per
   cycle. The trim fix applies only to glibc; macOS uses its own allocator.
 - A packaged desktop with its main-process IPC hop, on each shipped platform.
-- Packaging: the bundled `@loro-dev/loro-repo-engine-linux-x64-gnu` platform
-  package carries an older addon. Local runs load the main package's own binary
-  first, so they are unaffected; switching to the released packages replaces both.
 
 ## Appendix: loro-crdt reads after `fromSnapshot`
 

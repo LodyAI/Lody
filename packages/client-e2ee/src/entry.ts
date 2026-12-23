@@ -1,3 +1,4 @@
+import { browserDeviceLabel } from '@lody/shared/e2ee-device-notes';
 import { memberPairingOffer } from '@lody/e2ee-client/member';
 import { Cause, Effect, Exit, Result, Scope, Semaphore, type Layer } from 'effect';
 import {
@@ -43,6 +44,7 @@ import {
 import type {
   E2eeAccountApprovalSession,
   E2eeAccountPairingRuntime,
+  E2eeManagementState,
   E2eeRuntimeFactory,
   E2eeWorkspaceRuntime,
   PlatformSessionState,
@@ -67,6 +69,7 @@ export interface PersonalEntryOptions {
     offer: PersonalPairingOffer;
     drainOld: (binding: ClientCustodyBinding) => Effect.Effect<void, unknown>;
     currentAccount: () => Effect.Effect<string | null>;
+    localAccount: () => Effect.Effect<string | null>;
     mode: 'create-or-open' | 'open-existing';
     remoteMachineEndpoints?: { deploymentUrl: string; ingressUrl: string };
   }) => Layer.Layer<PersonalHostPorts, unknown>;
@@ -86,7 +89,10 @@ export interface PersonalEntryOptions {
   readonly accountPairing?: {
     readonly store: (accountId: string) => AccountPairingStore;
     readonly relay: AccountPairingRelay;
+    /** Fallback when neither `deviceLabel` nor the browser can name this device. */
     readonly deviceName: string;
+    /** A native shell's model and OS, read when a request is created. */
+    readonly deviceLabel?: () => string | undefined;
     readonly appendRecord: (request: E2eeAppendRecordRequest) => Promise<unknown>;
     readonly historyBatch?: (
       items: E2eeWorkspaceHistoryRequest[]
@@ -141,6 +147,8 @@ export interface PersonalEntryRecovery {
     workspaceId: string,
     input: Parameters<PersonalRuntimeRecovery['abandonRecovery']>[0]
   ): Promise<Effect.Success<ReturnType<PersonalRuntimeRecovery['abandonRecovery']>>>;
+  /** The workspace's devices in this device's stored verified ledger, without a network read. */
+  ledgerDevices(workspaceId: string): Promise<E2eeManagementState['devices']>;
 }
 const recoveries = new WeakMap<E2eeWorkspaceRuntime, PersonalEntryRecovery>();
 /** Closed commands borrowing the application's existing identity owner. */
@@ -159,6 +167,7 @@ type RecordEntry = {
   failure?: unknown;
   recovery?: Promise<void>;
 };
+const LIVE_ACCOUNT_WAIT_MS = 15_000;
 const key = (accountId: string, workspaceId: string) => JSON.stringify([accountId, workspaceId]);
 const sameOffer = samePersonalOffer;
 /** The exact public codes the shared providers recognise as terminal access loss. */
@@ -301,9 +310,11 @@ export function personalEntry(options: PersonalEntryOptions) {
       const state = session.get();
       return state.status === 'authenticated'
         ? state.user.id
-        : state.status === 'unauthenticated' && state.uncertain
-          ? lastAccount
-          : null;
+        : state.status === 'loading'
+          ? (state.localAccountId ?? null)
+          : state.uncertain
+            ? lastAccount
+            : null;
     };
     const check = (accountId: string) => {
       if (closed || identity() !== accountId) throw fail('scope-mismatch');
@@ -326,12 +337,14 @@ export function personalEntry(options: PersonalEntryOptions) {
     };
     // A refresh does not prove logout. Hold the account guard until a definite
     // session result; a retained in-page identity may continue local offline reads.
-    const resolveAccount = (live: () => boolean = () => true) =>
+    const awaitsLogin = (local: boolean) =>
+      session.get().status === 'loading' && !(local && identity());
+    const resolveAccount = (live: () => boolean = () => true, local = false) =>
       Effect.callback<string | null>((resume) => {
         let done = false,
           stop = () => {};
         const publish = () => {
-          if (done || (!closed && live() && session.get().status === 'loading')) return;
+          if (done || (!closed && live() && awaitsLogin(local))) return;
           done = true;
           stop();
           accountWaiters.delete(publish);
@@ -347,9 +360,16 @@ export function personalEntry(options: PersonalEntryOptions) {
           accountWaiters.delete(publish);
         });
       });
+    const liveAccount = (live?: () => boolean) =>
+      resolveAccount(live).pipe(
+        Effect.timeoutOrElse({
+          duration: LIVE_ACCOUNT_WAIT_MS,
+          orElse: () => Effect.fail(fail('network')),
+        })
+      );
     const account = async () => {
       observe();
-      const id = await execute(resolveAccount());
+      const id = await execute(resolveAccount(undefined, true));
       return id
         ? {
             userId: id,
@@ -424,10 +444,9 @@ export function personalEntry(options: PersonalEntryOptions) {
       if (source && typeof source !== 'function' && Result.isFailure(verifyPersonalOffer(source)))
         throw fail('invalid-input');
       observe();
+      const local = !source;
       const accountId =
-        live() && session.get().status !== 'loading'
-          ? identity()
-          : await execute(resolveAccount(live));
+        live() && !awaitsLogin(local) ? identity() : await execute(resolveAccount(live, local));
       if (!live()) throw fail('closed');
       if (!accountId) throw fail('scope-mismatch');
       const id = key(accountId, workspaceId);
@@ -439,8 +458,15 @@ export function personalEntry(options: PersonalEntryOptions) {
       // earlier synchronous read that an account switch may have overtaken.
       const supplied = typeof source === 'function' ? source(accountId) : source;
       if (supplied && Result.isFailure(verifyPersonalOffer(supplied))) throw fail('invalid-input');
-      const saved = await execute(options.pins.read(accountId, workspaceId));
+      let saved = await execute(options.pins.read(accountId, workspaceId));
       check(accountId);
+      if (local && saved?.phase !== 'ready' && session.get().status === 'loading') {
+        await execute(liveAccount(live));
+        if (!live()) throw fail('closed');
+        check(accountId);
+        saved = await execute(options.pins.read(accountId, workspaceId));
+        check(accountId);
+      }
       if (supplied) assertPersonalEntryOffer(saved, supplied);
       const offer = supplied ?? saved?.offer;
       if (!offer) throw fail('approval-required');
@@ -484,6 +510,10 @@ export function personalEntry(options: PersonalEntryOptions) {
             catch: (error) => error,
           });
         const run = <A>(program: Effect.Effect<A, unknown>) => execute(program);
+        const recordAccount = (local: boolean) =>
+          resolveAccount(() => !record.retired, local).pipe(
+            Effect.map((observedAccount) => (record.retired ? null : observedAccount))
+          );
         record.ready = executeExit(
           makePersonalWorkspaceRuntime({
             accountId,
@@ -497,10 +527,8 @@ export function personalEntry(options: PersonalEntryOptions) {
               accountId,
               offer: { ...offer },
               drainOld,
-              currentAccount: () =>
-                resolveAccount(() => !record.retired).pipe(
-                  Effect.map((observedAccount) => (record.retired ? null : observedAccount))
-                ),
+              currentAccount: () => recordAccount(false),
+              localAccount: () => recordAccount(true),
               mode: saved?.phase === 'ready' ? 'open-existing' : 'create-or-open',
             }),
             retainedOffer: () =>
@@ -508,9 +536,9 @@ export function personalEntry(options: PersonalEntryOptions) {
                 .read(accountId, workspaceId)
                 .pipe(Effect.map((pin) => pin?.offer ?? null)),
             account: () =>
-              resolveAccount(() => !record.retired).pipe(
+              recordAccount(true).pipe(
                 Effect.map((observedAccount) =>
-                  !record.retired && observedAccount === accountId
+                  observedAccount === accountId
                     ? {
                         userId: accountId,
                         source:
@@ -572,9 +600,10 @@ export function personalEntry(options: PersonalEntryOptions) {
       );
     /**
      * A new invitation for a workspace whose earlier join is still pinned as pending: ask
-     * that join once and stop routing to it if it ended (rejected, cancelled, or its
-     * invitation expired). The pin grants nothing; the host still retires the old request
-     * through the relay before a new identity, and an admitted join claims as committed.
+     * that join once and stop routing to it only if it is confirmed ended (rejected,
+     * cancelled, or expired) or if only an orphan pin was written before any local claim
+     * original existed. Uncertain claim failures preserve the original pending request;
+     * explicit cancellation happens only when the user chooses it.
      */
     const settleEndedMemberJoin = async (invitation: import('@lody/cloud-api').E2eeMemberOffer) => {
       observe();
@@ -587,7 +616,11 @@ export function personalEntry(options: PersonalEntryOptions) {
       const { runtime, entry } = await get(invitation.workspaceId);
       const pending = await runtime.pendingMemberJoin!(invitation.workspaceId);
       check(accountId);
-      if (!pending?.requestId) return;
+      if (!pending?.requestId) {
+        await execute(options.pins.finish(accountId, entry.offer, 'cancelled'));
+        check(accountId);
+        return;
+      }
       const { state } = await runtime.claimMemberJoin!(invitation.workspaceId, pending.requestId);
       check(accountId);
       const ended =
@@ -596,6 +629,40 @@ export function personalEntry(options: PersonalEntryOptions) {
         (state === 'pending' && pending.offer.expiresAt <= Date.now());
       if (ended) await execute(options.pins.finish(accountId, entry.offer, 'cancelled'));
       check(accountId);
+    };
+    /** A new invitation can reach an already removed member: a temporary reader refreshes
+     * so `lose()` retires the stale ready pin on confirmed loss; else `already_member`. */
+    const settleRemovedMemberPin = async (workspaceId: string) => {
+      observe();
+      const accountId = await execute(resolveAccount());
+      if (!accountId) return;
+      const pin = await execute(options.pins.read(accountId, workspaceId));
+      check(accountId);
+      if (!pin || pin.phase !== 'ready') return;
+      const { entry, runtime } = await get(workspaceId);
+      const reader = crypto.randomUUID();
+      let opened = false;
+      try {
+        const status = await runtime
+          .open(workspaceId, undefined, accountId, reader)
+          .catch((error: unknown) => project(entry, accountId, error));
+        opened = true;
+        check(accountId);
+        const openLoss = statusLoss(status);
+        if (openLoss && (await lose(entry, accountId))) throw new Error(openLoss);
+        const refreshed = await runtime
+          .refresh(workspaceId, { keyMode: 'none' })
+          .catch((error: unknown) => project(entry, accountId, error));
+        const refreshLoss = statusLoss(refreshed);
+        if (refreshLoss && (await lose(entry, accountId))) throw new Error(refreshLoss);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        if (message === 'e2ee_member_removed' || message === 'e2ee_device_revoked') return;
+        throw error;
+      } finally {
+        if (opened) await runtime.close(workspaceId, accountId, reader).catch(() => {});
+      }
+      throw Object.assign(new Error('already_member'), { code: 'already_member' });
     };
     /**
      * The single way to an approval session. Acquiring it opens the workspace, and every
@@ -849,6 +916,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       revokeDevice: (id, device, confirmation) =>
         call(id, 'revokeDevice', [id, device, confirmation]),
       revokeDeviceAndRotate: (id, device) => call(id, 'revokeDeviceAndRotate', [id, device]),
+      ownerRemovalRotatesKey: true,
       removeMember: (id, member) => call(id, 'removeMember', [id, member]),
       setMemberRole: (id, member, role) => call(id, 'setMemberRole', [id, member, role]),
       // Team management on the portable runtime (admin side). The member relay port is
@@ -898,6 +966,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       // member join, so personal pairing never shows it; the portable host verifies admission.
       prepareMemberJoin: async (invitation, options) => {
         await settleEndedMemberJoin(invitation);
+        await settleRemovedMemberPin(invitation.workspaceId);
         const { runtime, accountId, entry } = await get(invitation.workspaceId, {
           kind: 'reconcile-pin',
           source: (account) => memberPairingOffer(account, invitation),
@@ -906,6 +975,34 @@ export function personalEntry(options: PersonalEntryOptions) {
         const value = await runtime.prepareMemberJoin!(invitation, options);
         check(accountId);
         if (entry.retired) throw fail('closed');
+        return value;
+      },
+      cancelPendingMemberJoin: async (id, expectedRequestId) => {
+        observe();
+        const accountId = await execute(resolveAccount());
+        if (!accountId) return { state: 'cancelled' };
+        const pin = await execute(options.pins.read(accountId, id));
+        check(accountId);
+        if (!pin || pin.phase === 'cancelled' || pin.kind !== 'member')
+          return { state: 'cancelled' };
+        if (pin.phase === 'ready') return { state: 'committed' };
+        if (expectedRequestId !== undefined && pin.offer.pairingSessionId !== expectedRequestId)
+          throw fail('conflict');
+        const { runtime, entry } = await get(id);
+        const pending = await runtime.pendingMemberJoin!(id);
+        check(accountId);
+        if (!pending?.requestId) {
+          await execute(options.pins.finish(accountId, entry.offer, 'cancelled'));
+          check(accountId);
+          return { state: 'cancelled' };
+        }
+        const value = await runtime.cancelPendingMemberJoin!(id, expectedRequestId);
+        check(accountId);
+        if (entry.retired) throw fail('closed');
+        if (value.state === 'cancelled') {
+          await execute(options.pins.finish(accountId, entry.offer, 'cancelled'));
+          check(accountId);
+        }
         return value;
       },
       pendingMemberJoin: async (id) => {
@@ -1348,7 +1445,13 @@ export function personalEntry(options: PersonalEntryOptions) {
         const effects = makeAccountPairing({
           store: configured.store(owner),
           account: owner,
-          deviceName: configured.deviceName,
+          get deviceName() {
+            return (
+              (configured.deviceLabel
+                ? configured.deviceLabel()
+                : browserDeviceLabel(globalThis.navigator)) ?? configured.deviceName
+            );
+          },
           relay: configured.relay,
           // Every workspace this account is ready in on this device, opened or not.
           approverWorkspaces: (filter?: {
@@ -1445,13 +1548,21 @@ export function personalEntry(options: PersonalEntryOptions) {
       // Route selection keys on these methods; a failure means "use Streams RPC".
       facade.irohPath = (id, target) =>
         call(id, 'irohPath', [id, target]).catch(() => 'none' as const);
-      facade.irohReady = (id, target) => call(id, 'irohReady', [id, target]).catch(() => false);
-      facade.irohCall = (id, target, envelope, timeoutMs) =>
-        call(id, 'irohCall', [id, target, envelope, timeoutMs]);
+      facade.irohReady = (id, target) =>
+        execute(liveAccount())
+          .then(() => call(id, 'irohReady', [id, target]))
+          .catch(() => false);
+      facade.irohCall = async (id, target, envelope, timeoutMs) => {
+        await execute(liveAccount());
+        return call(id, 'irohCall', [id, target, envelope, timeoutMs]);
+      };
     }
     const withTemporaryReader = async <A>(
       workspaceId: string,
-      work: (commands: PersonalRuntimeRecovery) => Effect.Effect<A, unknown>
+      work: (
+        commands: PersonalRuntimeRecovery,
+        runtime: E2eeWorkspaceRuntime
+      ) => Effect.Effect<A, unknown>
     ) => {
       const opened = await get(workspaceId);
       const commands = personalRuntimeRecovery(opened.runtime);
@@ -1461,7 +1572,7 @@ export function personalEntry(options: PersonalEntryOptions) {
         await opened.runtime.open(workspaceId, undefined, opened.accountId, reader);
         check(opened.accountId);
         if (opened.entry.retired) throw fail('closed');
-        const result = await execute(work(commands));
+        const result = await execute(work(commands, opened.runtime));
         check(opened.accountId);
         if (opened.entry.retired) throw fail('closed');
         return result;
@@ -1497,6 +1608,13 @@ export function personalEntry(options: PersonalEntryOptions) {
       abandonRecovery: (workspaceId, input) =>
         withTemporaryReader(workspaceId, (commands) =>
           commands.abandonRecovery({ ...input, skipInitialRefresh: true })
+        ),
+      ledgerDevices: (workspaceId) =>
+        withTemporaryReader(workspaceId, (_commands, runtime) =>
+          Effect.map(
+            Effect.tryPromise(() => runtime.managementState!(workspaceId)),
+            (state) => state.devices
+          )
         ),
     });
     facades.set(session, facade);

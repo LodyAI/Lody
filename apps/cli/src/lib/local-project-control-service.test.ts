@@ -219,7 +219,10 @@ description: Checks diffs
     try {
       const skillPath = join(rootPath, '.agents', 'skills', 'review', 'SKILL.md');
       await mkdir(join(rootPath, '.agents', 'skills', 'review'), { recursive: true });
-      await writeFile(skillPath, '---\nname: Review Bot\n---\nCheck the diff.\n');
+      await writeFile(
+        skillPath,
+        '---\nname: Review Bot\ndisplay_name: 审查助手\n---\nCheck the diff.\n'
+      );
       const service = new LocalProjectControlService(createLogger());
 
       const first = await service.listProjectSkills(rootPath, ['.agents/skills']);
@@ -228,6 +231,16 @@ description: Checks diffs
         content: 'Check the diff.',
       });
       expect(first.unchanged).toBeUndefined();
+      expect(first.groups[0]?.skills[0]).not.toHaveProperty('displayName');
+      const translated = await service.listProjectSkills(rootPath, ['.agents/skills'], {
+        knownFingerprint: first.contentFingerprint,
+        includeDisplayNames: true,
+      });
+      expect(translated.groups[0]?.skills[0]).toMatchObject({
+        name: 'Review Bot',
+        displayName: '审查助手',
+      });
+      expect(translated.contentFingerprint).not.toBe(first.contentFingerprint);
 
       const repeat = await service.listProjectSkills(rootPath, ['.agents/skills'], {
         knownFingerprint: first.contentFingerprint,
@@ -290,6 +303,124 @@ description: Checks diffs
       ]);
     } finally {
       await rm(rootPath, { recursive: true, force: true });
+    }
+  });
+
+  it('discovers skills inside gitignored directories while keeping .git, external symlinks, and general file reads blocked', async () => {
+    const rootPath = await createTempProject();
+    const outsidePath = await createTempProject();
+    try {
+      await writeFile(join(rootPath, '.gitignore'), '.agents/skills/\n.claude/skills/\n.env\n');
+      await writeFile(join(rootPath, '.env'), 'SECRET=value\n');
+      await mkdir(join(rootPath, '.agents', 'skills', 'installed'), { recursive: true });
+      await mkdir(join(rootPath, '.claude', 'skills', 'direct'), { recursive: true });
+      await mkdir(join(rootPath, 'tracked-skills', 'shared'), { recursive: true });
+      await mkdir(join(rootPath, '.git', 'skills', 'leak'), { recursive: true });
+      await mkdir(join(rootPath, '.git', 'hidden-skill'), { recursive: true });
+      await mkdir(join(outsidePath, 'external-skill'), { recursive: true });
+
+      await writeFile(
+        join(rootPath, '.agents', 'skills', 'installed', 'SKILL.md'),
+        '---\nname: installed-skill\n---\nInstalled via postinstall.\n'
+      );
+      await writeFile(
+        join(rootPath, '.claude', 'skills', 'direct', 'SKILL.md'),
+        '---\nname: direct-skill\n---\nDirect Claude skill.\n'
+      );
+      await writeFile(
+        join(rootPath, 'tracked-skills', 'shared', 'SKILL.md'),
+        '---\nname: shared-skill\n---\nTracked target.\n'
+      );
+      await writeFile(
+        join(rootPath, '.git', 'skills', 'leak', 'SKILL.md'),
+        '---\nname: git-leak\n---\nMust stay blocked.\n'
+      );
+      await writeFile(
+        join(rootPath, '.git', 'hidden-skill', 'SKILL.md'),
+        '---\nname: git-symlink-leak\n---\nMust stay blocked.\n'
+      );
+      await writeFile(
+        join(outsidePath, 'external-skill', 'SKILL.md'),
+        '---\nname: outside-skill\n---\nMust stay skipped.\n'
+      );
+
+      const symlinksCreated =
+        (await createDirectorySymlink(
+          join(rootPath, '.agents', 'skills', 'installed'),
+          join(rootPath, '.claude', 'skills', 'from-ignored')
+        )) &&
+        (await createDirectorySymlink(
+          join(rootPath, 'tracked-skills', 'shared'),
+          join(rootPath, '.claude', 'skills', 'from-tracked')
+        )) &&
+        (await createDirectorySymlink(
+          join(rootPath, '.git', 'hidden-skill'),
+          join(rootPath, '.agents', 'skills', 'git-escape')
+        )) &&
+        (await createDirectorySymlink(
+          join(outsidePath, 'external-skill'),
+          join(rootPath, '.agents', 'skills', 'external')
+        ));
+
+      const service = new LocalProjectControlService(createLogger());
+      const result = await service.listProjectSkills(rootPath, [
+        '.agents/skills',
+        '.claude/skills',
+        '.git/skills',
+      ]);
+
+      expect(result.groups.map((group) => group.dir)).toEqual(['.agents/skills', '.claude/skills']);
+
+      const agentsGroup = result.groups.find((group) => group.dir === '.agents/skills');
+      expect(agentsGroup?.skills.map((skill) => skill.relativePath)).toEqual([
+        '.agents/skills/installed/SKILL.md',
+      ]);
+      if (symlinksCreated) {
+        expect(agentsGroup?.skippedExternalSymlinks).toBe(1);
+      }
+
+      const claudeGroup = result.groups.find((group) => group.dir === '.claude/skills');
+      if (symlinksCreated) {
+        expect(claudeGroup?.skills.map((skill) => skill.relativePath).sort()).toEqual([
+          '.claude/skills/direct/SKILL.md',
+          '.claude/skills/from-ignored/SKILL.md',
+          '.claude/skills/from-tracked/SKILL.md',
+        ]);
+        expect(
+          claudeGroup?.skills.find(
+            (skill) => skill.relativePath === '.claude/skills/from-ignored/SKILL.md'
+          )
+        ).toMatchObject({
+          name: 'installed-skill',
+          isSymlink: true,
+          symlinkTarget: '.agents/skills/installed',
+        });
+        expect(
+          claudeGroup?.skills.find(
+            (skill) => skill.relativePath === '.claude/skills/from-tracked/SKILL.md'
+          )
+        ).toMatchObject({
+          name: 'shared-skill',
+          isSymlink: true,
+          symlinkTarget: 'tracked-skills/shared',
+        });
+      } else {
+        expect(claudeGroup?.skills.map((skill) => skill.relativePath)).toEqual([
+          '.claude/skills/direct/SKILL.md',
+        ]);
+      }
+
+      // General file browsing/reading must still respect .gitignore and block .git.
+      expect(await service.readProjectFileAsync(rootPath, '.env')).toBeNull();
+      const rootList = await service.listProjectDirectory(rootPath, '');
+      expect(rootList.entries.map((entry) => entry.name)).not.toContain('.env');
+      expect(rootList.entries.map((entry) => entry.name)).not.toContain('.git');
+      const allFiles = await service.listProjectFiles(rootPath);
+      expect(allFiles.paths).not.toContain('.env');
+      expect(allFiles.paths).not.toContain('.agents/skills/installed/SKILL.md');
+    } finally {
+      await rm(rootPath, { recursive: true, force: true });
+      await rm(outsidePath, { recursive: true, force: true });
     }
   });
 
@@ -602,6 +733,31 @@ describe('LocalProjectControlService image reads', () => {
       const svg = await service.readProjectFileAsync(rootPath, 'icon.svg');
       expect(svg?.encoding).toBeUndefined();
       expect(svg?.content).toContain('<svg');
+    } finally {
+      await rm(rootPath, { recursive: true, force: true });
+    }
+  });
+
+  it('limits resolved remote images on free workspaces without changing local or paid reads', async () => {
+    const rootPath = await createTempProject();
+    try {
+      const bytes = Buffer.alloc(2 * 1024 * 1024 + 1, 65);
+      await writeFile(join(rootPath, 'photo.png'), bytes);
+      const service = new LocalProjectControlService(createLogger());
+      const read = (remoteEntitlement?: () => Promise<boolean>) =>
+        service.readProjectFileAsync(rootPath, 'photo.png', {
+          maxBytes: bytes.length,
+          remoteEntitlement,
+        });
+      expect(await read(async () => false)).toMatchObject({
+        encoding: 'base64',
+        truncated: true,
+        content: '',
+      });
+      for (const result of [await read(), await read(async () => true)]) {
+        expect(result?.truncated).toBe(false);
+        expect(Buffer.from(result?.content ?? '', 'base64').equals(bytes)).toBe(true);
+      }
     } finally {
       await rm(rootPath, { recursive: true, force: true });
     }

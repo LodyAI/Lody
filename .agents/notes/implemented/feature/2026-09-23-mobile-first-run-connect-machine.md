@@ -13,7 +13,7 @@ plus a button that opened the download page in the phone's browser — which
 re-pitched the mobile app the user had literally just installed, and could
 never move bytes to the machine that actually needs them. The card is now a
 connect-a-machine guide built around the two artifacts a phone can hand to
-another device: a copyable `npx lody daemon start` pill for the CLI path, and
+another device: a copyable official-installer command pill for the CLI path, and
 a "Send to computer" system share sheet (AirDrop / Messages / Mail) for both
 the command and the localized download link, with clipboard copy as the
 universal fallback. The phone never navigates to the download page at all. A
@@ -60,9 +60,10 @@ shaped around the insight that a phone cannot transmit anything — it can only
 *display* something the user carries across themselves. So both cards lead
 with the artifact as a typeable mono pill:
 
-- **Command card** — `npx lody daemon start` in a large mono pill. Typing it
-  on the target machine is the baseline path (22 characters, memorable);
-  tapping the pill copies it (covers paste-into-SSH-client flows like
+- **Command card** — the official installer command from
+  `buildDaemonInstallCommands` (`src/lib/daemon-installation.ts`) in a large
+  mono pill. It replaced the original `npx lody daemon start` because npx runs
+  cannot be updated remotely and need a system Node.js; tapping the pill copies it (covers paste-into-SSH-client flows like
   Termius/Blink), and an icon-only share button pinned to the pill's trailing
   edge sends `command + link` in one `text` field.
 - **Desktop card** — the share sheet is the interaction: a full-width
@@ -89,7 +90,7 @@ guide renders statically; calm beats cute here.
 ### The command is the primary path, desktop app secondary
 
 Docs and the CLI's own preflight (`apps/cli/src/commands/daemon-auth-preflight.ts`)
-agree on the real journey: `npx lody daemon start` validates credentials, runs
+agree on the real journey: the installer's `daemon install --start` validates credentials, runs
 device authorization in the visible terminal, opens or prints a sign-in link,
 and waits — so a headless server's printed link can be opened on the very phone
 showing the guide, which is already signed in. The desktop app is the friendlier
@@ -112,7 +113,7 @@ added.
 ## Verification
 
 `tests/mobile-home-onboarding.test.tsx` renders the component in jsdom and
-asserts observable behavior: the command pill copies `npx lody daemon start`
+asserts observable behavior: the command pill copies the installer command
 through a stubbed `navigator.clipboard` and flips to the copied label; the
 guide renders no outbound `<a href>` at all (the phone never links out); the
 command override renders verbatim; with `navigator.share` stubbed, the two

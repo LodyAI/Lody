@@ -1,15 +1,12 @@
 {
-  "title": "Concepts fondamentaux",
+  "title": "Concepts clés",
   "pages": [
     "concepts",
+    "machines",
     "session",
-    "session-tabs",
     "local-project",
-    "cloud-machine",
     "github",
-    "worktrees",
-    "encrypted-workspaces",
-    "encrypted-workspaces-ledger",
-    "encrypted-workspaces-security-code"
+    "gitlab",
+    "worktrees"
   ]
 }

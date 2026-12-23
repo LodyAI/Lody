@@ -32,6 +32,7 @@ function getLocalProjectWorktreeScriptPath(
   localProjectId: LocalProjectId,
   phase: WorktreeScriptPhase
 ): string {
+  if (!/^[\w-]+$/.test(localProjectId)) throw new Error('Invalid local project id');
   return path.join(getLodyDataDir(), 'local-project-setup', localProjectId, `${phase}.json`);
 }
 

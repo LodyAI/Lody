@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
 import { SessionReadonlyContext } from '../src/components/ai-gui/session-readonly-context';
 import { SessionLinkProvider } from '../src/components/ai-gui/session-link-context';
@@ -24,11 +24,6 @@ const testI18n = createTestI18n();
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
-
-afterAll(async () => {
-  // Copy-tex installs a document listener; finish the renderer's lazy import before jsdom closes.
-  await vi.dynamicImportSettled();
-});
 
 describe('PR remote images', () => {
   let root: Root, container: HTMLDivElement;
@@ -156,6 +151,20 @@ describe('anonymous Markdown resource boundary', () => {
 describe('conversation Markdown images across row remounts', () => {
   let root: Root, container: HTMLDivElement;
   beforeEach(() => {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
     container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);
@@ -163,6 +172,9 @@ describe('conversation Markdown images across row remounts', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    delete window.__LODY_ELECTRON__;
+    delete window.ipc;
+    vi.restoreAllMocks();
   });
   // Virtua unmounts a row outside its overscan and mounts it again on return.
   const remount = async (text: string) => {
@@ -182,6 +194,79 @@ describe('conversation Markdown images across row remounts', () => {
     expect(container.querySelector('img')).toBeNull();
     expect(container.querySelector('[role="img"]')?.textContent).toBe('Local preview');
   });
+
+  it('opens ZoomableImageViewer when clicking a standalone Markdown image', async () => {
+    const src = 'https://images.example/chart.png';
+    await act(async () =>
+      root.render(withTestI18n(<MarkdownRenderer text={`![Chart](${src})`} />, testI18n))
+    );
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open image in full screen"]'
+    );
+    expect(trigger).not.toBeNull();
+    await act(async () => trigger!.click());
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.querySelector<HTMLImageElement>('img.lody-photo-slider-image')?.src).toBe(src);
+  });
+
+  it('keeps linked Markdown images clickable as links without nesting a zoom button while supporting Electron right-click export', async () => {
+    const src = 'https://images.example/badge.png';
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === 'image.showPreviewMenu') return { action: null };
+      throw new Error(`unexpected channel ${channel}`);
+    });
+    window.__LODY_ELECTRON__ = true;
+    window.ipc = { invoke, on: () => () => {}, send: () => {} };
+
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <MarkdownRenderer text={`[![Badge](${src})](https://example.com/build)`} />,
+          testI18n
+        )
+      )
+    );
+    const anchor = container.querySelector<HTMLAnchorElement>(
+      'a[href="https://example.com/build"]'
+    );
+    expect(anchor).not.toBeNull();
+    expect(anchor!.querySelector('button')).toBeNull();
+    const img = anchor!.querySelector('img')!;
+    expect(img).not.toBeNull();
+    await act(async () => img.click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    const contextEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    await act(async () => {
+      img.dispatchEvent(contextEvent);
+    });
+    expect(contextEvent.defaultPrevented).toBe(true);
+    expect(invoke).toHaveBeenCalledWith('image.showPreviewMenu', expect.any(Object));
+  });
+
+  it('right-clicks a standalone Markdown image in Electron and passes its derived filename', async () => {
+    const src = 'https://images.example/reports/quarterly-chart.png';
+    const invoke = vi.fn(async (channel: string) => {
+      if (channel === 'image.showPreviewMenu') return { action: null };
+      throw new Error(`unexpected channel ${channel}`);
+    });
+    window.__LODY_ELECTRON__ = true;
+    window.ipc = { invoke, on: () => () => {}, send: () => {} };
+
+    await act(async () =>
+      root.render(withTestI18n(<MarkdownRenderer text={`![Chart](${src})`} />, testI18n))
+    );
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open image in full screen"]'
+    )!;
+    const contextEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    await act(async () => {
+      trigger.dispatchEvent(contextEvent);
+    });
+    expect(contextEvent.defaultPrevented).toBe(true);
+    expect(invoke).toHaveBeenCalledWith('image.showPreviewMenu', expect.any(Object));
+  });
 });
 
 describe('file Markdown images', () => {
@@ -189,6 +274,20 @@ describe('file Markdown images', () => {
   const blobs = new Map<string, Blob>();
   let sequence = 0;
   beforeEach(() => {
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
     container = document.createElement('div');
     document.body.append(container);
     root = createRoot(container);
@@ -263,7 +362,18 @@ describe('file Markdown images', () => {
     expect(blobs.get(img.src)?.type).toBe('image/png');
     expect(blobs.get(img.src)?.size).toBe(4);
     await act(async () => img.dispatchEvent(new Event('load')));
-    expect(container.querySelector('button')).toBeNull();
+    expect(container.textContent).not.toContain('Load image');
+    const zoomTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open image in full screen"]'
+    )!;
+    expect(zoomTrigger).not.toBeNull();
+    expect(zoomTrigger.hidden).toBe(false);
+    await act(async () => zoomTrigger.click());
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.querySelector<HTMLImageElement>('img.lody-photo-slider-image')?.src).toBe(
+      img.src
+    );
   });
 
   it('shows a failed read and can retry it', async () => {
@@ -280,7 +390,7 @@ describe('file Markdown images', () => {
             }),
     });
     await click();
-    expect(container.textContent).toContain('Machine offline');
+    expect(container.textContent).toContain('File is temporarily unavailable');
     expect(container.textContent).toContain('Retry');
     available = true;
     await click();
@@ -354,7 +464,9 @@ describe('file Markdown images', () => {
       'lody-file://synthetic/image',
     ]);
     expect(
-      [...container.querySelectorAll('button')].map((button) => button.getAttribute('aria-label'))
+      [...container.querySelectorAll<HTMLButtonElement>('button')]
+        .filter((button) => !button.hidden)
+        .map((button) => button.getAttribute('aria-label'))
     ).toEqual(['Copy agent file path: ../notes.md', 'Copy agent file path: ../images/plot.png#L3']);
   });
 
@@ -670,5 +782,27 @@ describe('Markdown session links', () => {
     );
     expect(container.querySelector('button[data-today-link]')).toBeNull();
     expect(container.querySelector('[data-today-link]')?.textContent).toBe('Today note');
+  });
+
+  it('renders a Today node https address as the same chip, opening its lody link', async () => {
+    const web =
+      'https://lody.ai/acme/today?member=user-1&date=2026-12-07&workspace=ws_1&focus=12%40987';
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <SessionLinkProvider enabled>
+            <MarkdownRenderer
+              text={`Check [Plan](${web}) or [x](https://lody.ai.evil.test/acme/today?member=user-1&date=2026-12-07&workspace=ws_1).`}
+            />
+          </SessionLinkProvider>,
+          testI18n
+        )
+      )
+    );
+    const chips = container.querySelectorAll<HTMLButtonElement>('button[data-today-link]');
+    expect(chips).toHaveLength(1);
+    expect(chips[0]!.textContent).toBe('Plan');
+    await act(async () => chips[0]!.click());
+    expect(opened).toEqual(['lody://today/user-1/2026-12-07?workspace=ws_1&focus=12%40987']);
   });
 });

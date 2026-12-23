@@ -1,0 +1,613 @@
+#[path = "mcp_feedback_runtime.rs"]
+mod mcp_feedback_runtime;
+#[path = "mcp_simulator_runtime.rs"]
+mod mcp_simulator_runtime;
+#[path = "mcp_today_runtime.rs"]
+mod mcp_today_runtime;
+
+use crate::invocation_context::{
+    resolve_active_invocation_context, resolve_session_exists_in_workspace,
+    revoke_preview_candidate_in_workspace,
+};
+use crate::{
+    DaemonRuntime, acp_helpers, code_collab_rpc, machine_agent_config, startup_supervisors,
+    ts_schedule_sync_gate,
+};
+use lody_app::{
+    AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, McpHttpEndpointConfig,
+    PortError, PortErrorKind, PortResult, SessionId, TerminalEventSink, UserId, VerifiedPrincipal,
+    WorkspaceId,
+};
+use lody_ports::{
+    AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
+    AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, ClockPort, IdGeneratorPort,
+    MachineMonitorSampler, SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus,
+    WorkspaceBundlePort,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+fn e2ee_pairing_unavailable() -> PortError {
+    PortError::with_code(ErrorCode::CapabilityUnavailable, "e2ee_pairing_unavailable")
+}
+
+impl ApplicationService for DaemonRuntime {
+    fn verified_session_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        ws: &WorkspaceId,
+        method: &str,
+        params: Value,
+    ) -> PortResult<Value> {
+        use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
+        match method {
+            "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
+            "session/steer" => rpc::session_steer(self, caller, ws, &params),
+            "session/withdraw-input" => rpc::session_withdraw_input(self, caller, ws, &params),
+            _ => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "unsupported session control",
+            )),
+        }
+    }
+
+    fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
+        self.block_on_sync("tokio runtime unavailable", self.execute_async(caller, cmd))
+    }
+
+    fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(self.query_async(caller, query)))
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(self.query_async(caller, query))
+            } else {
+                self.query_sync(caller, query)
+            }
+        } else if let Some(rt) = &self.owned_tokio {
+            rt.block_on(self.query_async(caller, query))
+        } else {
+            self.query_sync(caller, query)
+        }
+    }
+
+    fn set_mcp_http_endpoint(&self, endpoint: McpHttpEndpointConfig) {
+        *self.mcp_endpoint.write() = Some(endpoint);
+    }
+
+    fn clear_mcp_http_endpoint(&self, expected_url: &str) {
+        let mut guard = self.mcp_endpoint.write();
+        if guard.as_ref().is_some_and(|ep| ep.url == expected_url) {
+            *guard = None;
+        }
+    }
+
+    fn register_terminal_sink(&self, sink_id: u64, sink: Arc<dyn TerminalEventSink>) {
+        self.deps.pty.register_sink(sink_id, sink);
+    }
+
+    fn unregister_terminal_sink(&self, sink_id: u64) {
+        self.deps.pty.unregister_sink(sink_id);
+    }
+
+    fn drain_for_shutdown(&self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(self.shutdown()));
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(self.shutdown());
+            } else {
+                lody_telemetry::tracing::warn!(
+                    "single-threaded tokio runtime skipped sync drain_for_shutdown"
+                );
+            }
+        } else if let Some(rt) = &self.owned_tokio {
+            rt.block_on(self.shutdown());
+        }
+    }
+
+    fn acp_binary_status(
+        &self,
+        caller: &VerifiedPrincipal,
+        agent_type: &str,
+    ) -> PortResult<lody_ports::AcpBinaryStatus> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot query host ACP binaries",
+            ));
+        }
+        self.deps.artifacts.acp_binary_status(agent_type)
+    }
+
+    fn install_acp_binary(
+        &self,
+        caller: &VerifiedPrincipal,
+        agent_type: &str,
+        on_progress: &(dyn Fn(lody_ports::AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<lody_ports::AcpBinaryInstallOutcome> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot install host ACP binaries",
+            ));
+        }
+        self.deps
+            .artifacts
+            .acp_binary_install(agent_type, on_progress)
+    }
+
+    fn cloud_provider_check(
+        &self,
+        ws: &WorkspaceId,
+        method: &str,
+        params: &Value,
+        host: &BTreeMap<String, String>,
+        binary: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+        auth: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<Value> {
+        self.provider_rpc(ws, method, params, host, binary, auth)
+    }
+
+    fn refresh_acp_capabilities(
+        &self,
+        caller: &VerifiedPrincipal,
+        request: &AcpCapabilityRefreshRequest,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot refresh host ACP capabilities",
+            ));
+        }
+        self.run_acp_capability_refresh(request, on_progress)
+    }
+
+    fn authenticate_acp(
+        &self,
+        caller: &VerifiedPrincipal,
+        request: &AcpAuthenticateRequest,
+        on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<AcpAuthenticateOutcome> {
+        acp_helpers::run_authenticate_acp(self, caller, request, on_progress)
+    }
+
+    fn set_data_plane_push_sink(&self, sink: Arc<dyn lody_ports::DataPlanePushSink>) {
+        self.attach_data_plane_push_sink(sink);
+    }
+
+    fn set_remote_sync_handle(&self, handle: Arc<dyn lody_ports::RemoteSyncHandle>) {
+        self.attach_remote_sync_handle(handle);
+    }
+
+    fn cloud_diagnostics(&self) -> Option<lody_ports::RemoteCloudDiagnostics> {
+        self.remote_sync_handle_cloned()
+            .and_then(|rh| rh.cloud_diagnostics())
+    }
+
+    fn trigger_cloud_recheck(&self) -> bool {
+        self.remote_sync_handle_cloned()
+            .is_some_and(|rh| rh.trigger_cloud_recheck())
+    }
+
+    fn notify_data_plane_room_changed(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &lody_ports::DataPlaneRoom,
+    ) {
+        self.handle_data_plane_room_changed(workspace_id, room);
+        ts_schedule_sync_gate::handle_schedule_room_changed(self, workspace_id, room);
+    }
+
+    fn bootstrap_trusted_local_workspace_supervisor(
+        &self,
+        workspace_id: &WorkspaceId,
+        owner_user_id: &UserId,
+    ) -> PortResult<bool> {
+        startup_supervisors::bootstrap_trusted_local_workspace_supervisor(
+            self,
+            workspace_id,
+            owner_user_id,
+        )
+    }
+
+    fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
+        Some(Arc::clone(&self.machine_monitor))
+    }
+
+    fn machine_status(
+        &self,
+        caller: &VerifiedPrincipal,
+        include_disk: bool,
+    ) -> PortResult<lody_ports::MachineStatusSnapshot> {
+        if caller.is_remote() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "remote principals cannot query local machine status directly",
+            ));
+        }
+        self.machine_monitor.sample_machine_status(
+            self.project_catalog_data_dir.as_deref(),
+            include_disk,
+            &self.launch_mode,
+        )
+    }
+
+    fn session_live_status(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        include_activity: bool,
+    ) -> PortResult<SessionLiveStatus> {
+        if let Some(runner) = &self.loro_runner {
+            return Ok(runner.live_status(workspace_id, &session_id.0, include_activity));
+        }
+        Ok(SessionLiveStatus {
+            state: "unknown".to_string(),
+            observed_at_ms: self.deps.clock.now_epoch_ms().as_u64(),
+            reason: None,
+            activity: None,
+        })
+    }
+
+    fn dispatch_session_turn(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn: lody_ports::LoroPendingUserTurn,
+    ) -> PortResult<String> {
+        self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
+        if let Some(runner) = &self.loro_runner {
+            return runner.offer_rpc_turn(workspace_id, &session_id.0, turn);
+        }
+        Ok("not-owned".to_string())
+    }
+
+    fn steer_session_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        expected_turn_id: Option<&str>,
+        turn: lody_ports::LoroPendingUserTurn,
+    ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
+        self.steer_session_rpc_sync(caller, workspace_id, session_id, expected_turn_id, turn)
+    }
+
+    fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
+        if self.data_plane.is_some() {
+            Some(Arc::clone(&self.roost_history) as Arc<dyn SessionHistoryRpcPort>)
+        } else {
+            None
+        }
+    }
+
+    fn session_fork(&self) -> Option<Arc<dyn lody_app::SessionForkPort>> {
+        Some(Arc::new(crate::session_fork::RuntimeSessionFork::new(
+            self.clone(),
+        )))
+    }
+
+    fn code_collab_rpc(&self) -> Option<Arc<dyn lody_app::CodeCollabRpcPort>> {
+        Some(Arc::new(code_collab_rpc::RuntimeCodeCollabRpc::new(
+            self.clone(),
+        )))
+    }
+
+    fn session_title_goal(&self) -> Option<Arc<dyn lody_app::SessionTitleGoalPort>> {
+        Some(Arc::new(
+            crate::session_goal::RuntimeSessionTitleGoalPort::new(self.clone()),
+        ))
+    }
+
+    fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {
+        Some(Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>)
+    }
+
+    fn workspace_bundle(&self) -> Option<Arc<dyn WorkspaceBundlePort>> {
+        if self.data_plane.is_some() {
+            Some(Arc::clone(&self.workspace_bundle) as Arc<dyn WorkspaceBundlePort>)
+        } else {
+            None
+        }
+    }
+
+    fn clock(&self) -> Arc<dyn ClockPort> {
+        Arc::clone(&self.deps.clock)
+    }
+
+    fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+        Arc::clone(&self.deps.ids)
+    }
+
+    fn local_e2ee_pairing(&self, payload: Value) -> PortResult<Value> {
+        let handler = self
+            .local_e2ee_control()
+            .ok_or_else(e2ee_pairing_unavailable)?;
+        let res = handler.handle_local_e2ee_pairing(payload)?;
+        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        Ok(res)
+    }
+
+    fn local_e2ee_reset_identity(&self, payload: Value) -> PortResult<Value> {
+        let handler = self
+            .local_e2ee_control()
+            .ok_or_else(e2ee_pairing_unavailable)?;
+        let res = handler.handle_local_e2ee_reset_identity(payload)?;
+        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        Ok(res)
+    }
+
+    fn pair_remote_machine_offer(&self, offer_token: &str, json_output: bool) -> PortResult<Value> {
+        let handler = self
+            .local_e2ee_control()
+            .ok_or_else(e2ee_pairing_unavailable)?;
+        let res = handler.pair_remote_machine_offer(offer_token, json_output)?;
+        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        Ok(res)
+    }
+
+    fn e2ee_doctor_summary(&self) -> Value {
+        self.local_e2ee_control()
+            .map(|handler| handler.e2ee_doctor_summary())
+            .unwrap_or_else(|| json!({ "enabled": false, "workspaces": [] }))
+    }
+
+    fn is_workspace_encrypted(&self, workspace_id: &str) -> bool {
+        self.local_e2ee_control()
+            .is_some_and(|handler| handler.is_workspace_encrypted(workspace_id))
+    }
+
+    fn upload_encrypted_file(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        kind: &str,
+        file_path: &std::path::Path,
+        file_name: &str,
+        mime_type: &str,
+    ) -> PortResult<Value> {
+        let handler = self
+            .local_e2ee_control()
+            .ok_or_else(e2ee_pairing_unavailable)?;
+        handler.upload_encrypted_file(
+            workspace_id,
+            session_id,
+            kind,
+            file_path,
+            file_name,
+            mime_type,
+        )
+    }
+
+    fn download_encrypted_file(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        manifest: &Value,
+        dest_path: &std::path::Path,
+    ) -> PortResult<Value> {
+        let handler = self
+            .local_e2ee_control()
+            .ok_or_else(e2ee_pairing_unavailable)?;
+        handler.download_encrypted_file(workspace_id, session_id, manifest, dest_path)
+    }
+
+    fn execute_remote_e2ee_rpc(
+        &self,
+        request: lody_app::RemoteE2eeRpcEnvelope,
+    ) -> PortResult<Value> {
+        self.block_on_sync(
+            "tokio runtime unavailable for remote E2EE RPC",
+            self.execute_remote_e2ee_rpc_async(request),
+        )
+    }
+
+    fn active_invocation_context(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Option<lody_ports::ActiveInvocationContext>> {
+        resolve_active_invocation_context(self, caller, workspace_id, session_id)
+    }
+
+    fn session_exists_in_workspace(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        resolve_session_exists_in_workspace(self, workspace_id, session_id)
+    }
+
+    fn has_web_preview(&self) -> bool {
+        self.preview_worker.has_worker_override()
+            || lody_agent::node_runtime::EMBEDDED
+            || std::env::current_exe()
+                .is_ok_and(|p| p.with_file_name("lody-preview-worker.mjs").is_file())
+    }
+    fn web_preview(
+        &self,
+        caller: &VerifiedPrincipal,
+        ws: &WorkspaceId,
+        method: &str,
+        params: serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        let _hold = self
+            .tonbo_hold
+            .enter_work(format!("preview:{method}:{}", self.deps.ids.next_uuid()));
+        self.tonbo_hold.mark_activity("web-preview");
+        self.request_preview(caller, ws, method, params)
+    }
+
+    fn revoke_preview_candidate(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        stop_process: bool,
+    ) -> PortResult<bool> {
+        revoke_preview_candidate_in_workspace(self, workspace_id, session_id, stop_process)
+    }
+
+    fn resolve_session_tool_account_binding(
+        &self,
+    ) -> PortResult<lody_app::SessionToolAccountBinding> {
+        self.resolve_session_tool_account_binding_sync()
+    }
+
+    fn resolve_session_tool_invocation_context(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<lody_app::SessionToolInvocationContext> {
+        self.resolve_session_tool_invocation_context_sync(caller, workspace_id, session_id)
+    }
+
+    fn control_machine_agent_config(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+    ) -> PortResult<Value> {
+        machine_agent_config::control_machine_agent_config(self, caller, workspace_id, params)
+    }
+
+    fn cloud_attachment_upload(&self) -> Option<&dyn lody_ports::CloudAttachmentUploadPort> {
+        self.deps
+            .backend
+            .as_deref()
+            .and_then(|b| b.cloud_attachment_upload())
+    }
+
+    fn record_uploaded_session_attachments(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        kind: &str,
+        items: &[Value],
+    ) -> PortResult<Option<(String, String)>> {
+        let Some(runner) = &self.loro_runner else {
+            return Ok(None);
+        };
+        let cb = runner.roost_mutated.read().clone();
+        let sink = runner.push_sink.read().clone();
+        crate::attachments::record_uploaded_session_attachments_with(
+            &self.deps,
+            &runner.data_plane,
+            cb.as_ref(),
+            sink.as_ref(),
+            workspace_id,
+            session_id,
+            kind,
+            items,
+        )
+    }
+
+    fn today_read(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        action: &str,
+        args: Value,
+    ) -> PortResult<Value> {
+        mcp_today_runtime::handle_today_read(self, caller, workspace_id, action, args)
+    }
+
+    fn today_edit(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        action: &str,
+        args: Value,
+    ) -> PortResult<Value> {
+        mcp_today_runtime::handle_today_edit(self, caller, workspace_id, action, args)
+    }
+
+    fn submit_agent_feedback(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        feedback: &str,
+        cli_version: &str,
+    ) -> PortResult<Value> {
+        mcp_feedback_runtime::handle_submit_agent_feedback(
+            self,
+            caller,
+            workspace_id,
+            session_id,
+            feedback,
+            cli_version,
+        )
+    }
+
+    fn simulator_preview_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        platform: &str,
+        command: Value,
+    ) -> PortResult<Value> {
+        mcp_simulator_runtime::handle_simulator_preview_control(
+            self,
+            caller,
+            workspace_id,
+            session_id,
+            platform,
+            command,
+        )
+    }
+
+    fn propose_schedule_with_options(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        invoking_session_id: &SessionId,
+        request_id: String,
+        title: String,
+        prompt_text: String,
+        rule: Value,
+        destination: Option<Value>,
+        target: Option<Value>,
+    ) -> PortResult<lody_ports::ScheduleProposalOutcome> {
+        self.block_on_sync(
+            "tokio runtime unavailable for schedule proposal",
+            self.handle_propose_schedule_with_options(
+                caller,
+                workspace_id,
+                invoking_session_id,
+                request_id,
+                title,
+                prompt_text,
+                rule,
+                destination,
+                target,
+            ),
+        )
+    }
+
+    fn code_collab_extended_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        owner_session_id_hint: Option<&str>,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        crate::code_collab_rpc::RuntimeCodeCollabRpc::new(self.clone()).dispatch_extended_rpc(
+            caller,
+            workspace_id,
+            owner_session_id_hint,
+            method,
+            params,
+        )
+    }
+}

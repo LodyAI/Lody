@@ -20,6 +20,7 @@ import { useOrganization } from '@/hooks/useOrganization';
 import { prepareAndWriteLocalProject } from '@/lib/local-project-import';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { useLocalAgentOffMachineId } from '@/hooks/use-enable-local-agent';
 import {
   AddLocalProjectDialog,
   type AddLocalProjectDialogProps,
@@ -32,16 +33,17 @@ import { buildAddLocalProjectMachineOptions } from './local-project-machine-opti
 function normalizeResponse<T>(
   response: LocalProjectControlResponse | null,
   expectedType: string,
-  timeoutMessage: string
+  messages: { timeout: string; unexpected: string }
 ): RemoteDirectoryOpResult<T> {
   if (!response) {
-    return { ok: false, errorCode: 'timeout', message: timeoutMessage };
+    return { ok: false, errorCode: 'timeout', message: messages.timeout };
   }
   if (!response.ok) {
     return { ok: false, errorCode: response.error, message: response.message };
   }
   if (response.type !== expectedType) {
-    return { ok: false, message: `Unexpected response: ${response.type}` };
+    console.warn(`Unexpected local project response: ${response.type} (expected ${expectedType})`);
+    return { ok: false, message: messages.unexpected };
   }
   // Result shape is validated on the wire by the RPC client's zod schema and is
   // discriminated by `type`, so the cast is safe at this boundary.
@@ -63,6 +65,7 @@ export function useAddLocalProjectMachines(): {
 } {
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const localAgentOffMachineId = useLocalAgentOffMachineId();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const security = useWorkspaceSecurityContext(currentWorkspaceId ?? runtime?.workspaceId);
@@ -84,6 +87,7 @@ export function useAddLocalProjectMachines(): {
         accessByMachineId,
         onlineMachineIds,
         localMachineId,
+        localAgentOffMachineId,
         currentUserId,
         security,
         ownerNameByUserId,
@@ -93,6 +97,7 @@ export function useAddLocalProjectMachines(): {
       accessByMachineId,
       onlineMachineIds,
       localMachineId,
+      localAgentOffMachineId,
       currentUserId,
       security,
       ownerNameByUserId,
@@ -121,6 +126,10 @@ export function useAddLocalProjectController(
 
   const ops = useMemo<RemoteDirectoryOps>(() => {
     const timeoutMessage = t('localProjects.add.timeout', 'The machine did not respond in time.');
+    const unexpectedMessage = t(
+      'localProjects.add.unexpectedResponse',
+      'The machine sent an unexpected response. Update Lody on that machine and try again.'
+    );
     const requestControl = async <T,>(
       buildRequest: (activeRuntime: NonNullable<typeof runtime>) => LocalProjectControlRequest,
       expectedType: LocalProjectControlResponse['type'],
@@ -134,7 +143,7 @@ export function useAddLocalProjectController(
       return normalizeResponse<T>(
         await runtime.requestLocalProjectControl(request, { timeoutMs: options.timeoutMs }),
         expectedType,
-        timeoutMessage
+        { timeout: timeoutMessage, unexpected: unexpectedMessage }
       );
     };
     return {

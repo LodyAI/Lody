@@ -9,9 +9,20 @@ const nativeFlags = [
   './scripts/node-test-ts-resolve.mjs'
 ]
 
-// Each group shares transforms and module state. The two large runtime suites
-// retain separate processes so their actual test work can still overlap.
+// Each group shares transforms and module state. The large runtime suites retain
+// separate processes and start first (longest-processing-time order) so a 4-worker
+// runner avoids tailing on a slow suite started late.
 export const ELECTRON_TEST_GROUPS = [
+  {
+    id: 'e2ee-runtime',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-runtime.test.mjs']
+  },
+  {
+    id: 'e2ee-account-runtime-part-3',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-account-runtime-part-3.test.mjs']
+  },
   {
     id: 'desktop',
     flags: [
@@ -25,6 +36,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/auth-fetch.test.mjs',
       'src/main/auth-storage.test.mjs',
       'src/main/renderer-process-gone.test.mjs',
+      'src/main/app-language-core.test.mjs',
       'src/main/desktop-log-core.test.mjs',
       'src/main/renderer-hang-watchdog.test.mjs',
       'src/main/close-focused-tab-or-window.test.mjs',
@@ -34,16 +46,22 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/embed-frames.test.mjs',
       'src/main/context-menu-template.test.mjs',
       'src/main/window-persistence-core.test.mjs',
+      'src/main/onboarding-launch-policy.test.mjs',
+      'src/main/window-runtime-policy.test.mjs',
       'src/main/window-theme.test.mjs',
       'src/main/desktop-channel.test.mjs',
       'src/main/desktop-startup.test.mjs',
+      'src/main/services/cli-service.test.mjs',
       'src/main/services/desktop-exclusion.test.mjs',
       'src/main/ipc/ipc-channel-list.test.mjs',
+      'src/main/ipc/local-project-dispatch.test.mjs',
       'src/main/services/local-file-resource.test.mjs',
       'src/main/services/local-html-preview.test.mjs',
       'src/main/services/local-path-launcher-core.test.mjs',
+      'src/main/services/shell-env.test.mjs',
       'src/main/services/native-session-read.test.mjs',
       'src/main/services/notification-delivery.test.mjs',
+      'src/main/services/browser-cookie-import.test.mjs',
       'src/main/services/public-browser-state.test.mjs',
       'src/main/services/app-updater-linux-install.test.mjs',
       'src/main/services/app-updater-sparkle-policy.test.mjs',
@@ -51,28 +69,24 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/services/loro-data-plane-relay.test.mjs',
       'src/main/services/storage-guard.test.mjs',
       'src/main/services/workspace-bundle-service.test.mjs',
+      'src/shared/app-server-wire.test.mjs',
+      'src/main/app-server-bridge.test.mjs',
+      'src/main/app-server-cutover-switch.test.mjs',
+      'src/main/services/app-server-bridge-manager.test.mjs',
+      'src/main/services/app-server-runtime.test.mjs',
+      'src/main/services/sync-logs-export.test.mjs',
+      'src/renderer/src/app-server-doc-bridge.test.mjs',
       'src/renderer/renderer-csp.test.mjs',
       'src/renderer/src/auth-callback-transaction.test.mjs',
+      'src/renderer/src/local-e2ee-repair-wizard.test.mjs',
       'src/renderer/src/renderer-error-reporting.test.mjs'
     ]
   },
   {
-    id: 'native-packaging',
-    flags: [
-      '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON',
-      '--experimental-strip-types',
-      '--import',
-      './scripts/node-test-ts-resolve.mjs'
-    ],
-    files: ['scripts/cli-native-deps.test.mjs']
+    id: 'e2ee-runtime-part-3',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-runtime-part-3.test.mjs']
   },
-  ...['e2ee-runtime', 'e2ee-account-runtime'].flatMap((name) =>
-    ['', '-part-2', '-part-3'].map((suffix) => ({
-      id: `${name}${suffix}`,
-      flags: nativeFlags,
-      files: [`src/main/services/${name}${suffix}.test.mjs`]
-    }))
-  ),
   {
     id: 'e2ee-adapters',
     flags: nativeFlags,
@@ -84,6 +98,35 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/services/e2ee-recovery-vault.test.mjs',
       'src/main/services/e2ee-passkey-macos.test.mjs'
     ]
+  },
+  {
+    id: 'e2ee-runtime-part-2',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-runtime-part-2.test.mjs']
+  },
+  {
+    id: 'e2ee-account-runtime-part-2',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-account-runtime-part-2.test.mjs']
+  },
+  {
+    id: 'native-packaging',
+    flags: [
+      '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON',
+      '--experimental-strip-types',
+      '--import',
+      './scripts/node-test-ts-resolve.mjs'
+    ],
+    files: [
+      'scripts/app-server-packaging.test.mjs',
+      'scripts/cli-native-deps.test.mjs',
+      'scripts/rust-cli-packaging.test.mjs'
+    ]
+  },
+  {
+    id: 'e2ee-account-runtime',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-account-runtime.test.mjs']
   },
   {
     id: 'vite-config',

@@ -8,7 +8,7 @@ import { Settings } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import type { E2eeDeviceProfile, E2eeWorkspaceMemberProfiles } from '@lody/cloud-api';
-import { collectE2eeDeviceProfile } from '@/lib/e2ee-device-profile';
+import { collectE2eeDeviceProfile, currentE2eeDeviceLabel } from '@/lib/e2ee-device-profile';
 import { LODY_APP_INFO_UPDATED_EVENT } from '@/lib/native-app-info';
 import { recordClientError } from '@/lib/client-log';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
@@ -140,12 +140,10 @@ export function useSecurityState() {
       await loadRef.current?.(false);
     },
   };
-  const localProfile = useLocalDeviceProfile();
   const directory = useDeviceDirectory(port, session, workspaceId, mode?.accountId, state.data);
   return {
     state,
     directory,
-    localProfile,
     workspaceId,
     accountId: mode?.accountId,
     native,
@@ -169,7 +167,7 @@ export function E2eeSettingsIcon() {
   return <E2eeSettingsGlyph attention={attention} />;
 }
 
-/** True while a link join request waits for this manager; woken by push hints with 15 s fallback. */
+/** True while a link or email join request waits for this manager; woken by push hints with 15 s fallback. */
 export function useMemberJoinAttention(
   native: E2eeWorkspaceRuntime | undefined,
   workspaceId: string | null,
@@ -206,7 +204,8 @@ export function useMemberJoinAttention(
                 key,
                 attention: requests.items.some(
                   (request) =>
-                    request.source === 'link' && ['pending', 'admitting'].includes(request.state)
+                    (request.source === 'link' || request.source === 'email') &&
+                    ['pending', 'admitting'].includes(request.state)
                 ),
               });
           } catch {
@@ -255,6 +254,17 @@ export function useLocalDeviceProfile(): E2eeDeviceProfile {
     return () => window.removeEventListener(LODY_APP_INFO_UPDATED_EVENT, update);
   }, []);
   return profile;
+}
+
+/** This device's own note text, from this host alone. */
+export function useLocalDeviceLabel(): string | undefined {
+  const [label, setLabel] = useState(currentE2eeDeviceLabel);
+  useEffect(() => {
+    const update = () => setLabel(currentE2eeDeviceLabel());
+    window.addEventListener(LODY_APP_INFO_UPDATED_EVENT, update);
+    return () => window.removeEventListener(LODY_APP_INFO_UPDATED_EVENT, update);
+  }, []);
+  return label;
 }
 
 // A server without the display-profile mutation refuses every report identically.

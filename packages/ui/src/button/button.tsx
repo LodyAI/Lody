@@ -33,6 +33,8 @@ export interface ButtonProps extends Omit<BaseProps, 'className'> {
   fontWeight?: CSSProperties['fontWeight'];
   /** Constant label and currentColor glyph ink, independent of the variant's fills. */
   labelColor?: CSSProperties['color'];
+  /** Marks a button anchoring a floating popup so press does not translate it. */
+  'data-popup-trigger'?: string | boolean;
   xstyle?: stylex.StyleXStyles;
   className?: string;
 }
@@ -127,30 +129,44 @@ const styles = stylex.create({
     backgroundColor: {
       default: button.primaryBackground,
       ':hover': `color-mix(in oklab, ${button.primaryBackground}, ${button.primaryLabel} 12%)`,
+      ':disabled': button.primaryBackgroundDisabled,
     },
-    backgroundImage: { default: button.primarySheen, ':active': 'none' },
-    color: button.primaryLabel,
+    backgroundImage: {
+      default: button.primarySheen,
+      ':active': button.primarySheenActive,
+      ':disabled': button.primarySheenDisabled,
+    },
+    color: { default: button.primaryLabel, ':disabled': button.primaryLabelDisabled },
     boxShadow: {
       default: button.primaryEdge,
       ':focus-visible': `${RING}, ${button.primaryEdge}`,
       ':active': 'none',
+      ':disabled': button.primaryEdgeDisabled,
     },
+    filter: { default: 'none', ':hover': button.hoverFilter, ':active': button.activeFilter },
     transform: { default: 'none', ':active': PRESS.transform },
   },
   secondary: {
     backgroundColor: {
       default: button.secondaryBackground,
       ':hover': `color-mix(in oklab, ${button.secondaryBackground}, ${colors.label} 4%)`,
+      ':disabled': button.secondaryBackgroundDisabled,
     },
-    backgroundImage: { default: button.secondarySheen, ':active': 'none' },
-    color: colors.label,
+    backgroundImage: {
+      default: button.secondarySheen,
+      ':active': button.secondarySheenActive,
+      ':disabled': button.secondarySheenDisabled,
+    },
+    color: { default: button.secondaryLabel, ':disabled': button.secondaryLabelDisabled },
     boxShadow: {
       default: button.secondaryShadow,
       ':focus-visible': `${RING}, ${button.secondaryShadow}`,
       // Pressed flush: the lift goes and the edge stays, sunk by one hair, so
       // a white button on a white card does not vanish under the finger.
       ':active': PRESSED_EDGE,
+      ':disabled': button.secondaryShadowDisabled,
     },
+    filter: { default: 'none', ':hover': button.hoverFilter, ':active': button.activeFilter },
     transform: { default: 'none', ':active': PRESS.transform },
   },
   ghost: {
@@ -164,22 +180,40 @@ const styles = stylex.create({
       '@media (hover: hover)': {
         ':hover': `color-mix(in oklab, ${button.primaryBackground} 90%, transparent)`,
       },
+      ':disabled': button.primaryBackgroundDisabled,
     },
-    color: button.primaryLabel,
-    boxShadow: { default: 'none', ':focus-visible': RING },
+    backgroundImage: {
+      default: button.solidSheen,
+      ':active': button.solidSheenActive,
+      ':disabled': button.solidSheenDisabled,
+    },
+    color: { default: button.primaryLabel, ':disabled': button.primaryLabelDisabled },
+    boxShadow: {
+      default: button.solidEdge,
+      ':focus-visible': `${RING}, ${button.solidEdge}`,
+      ':disabled': 'none',
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter, ':active': button.activeFilter },
   },
   destructive: {
     backgroundColor: {
-      default: colors.destructive,
-      ':hover': `color-mix(in oklab, ${colors.destructive}, ${colors.label} 10%)`,
+      default: button.destructiveBackground,
+      ':hover': `color-mix(in oklab, ${button.destructiveBackground}, ${colors.label} 10%)`,
+      ':disabled': button.destructiveBackgroundDisabled,
     },
-    backgroundImage: { default: button.primarySheen, ':active': 'none' },
-    color: colors.onDestructive,
+    backgroundImage: {
+      default: button.destructiveSheen,
+      ':active': button.destructiveSheenActive,
+      ':disabled': button.destructiveSheenDisabled,
+    },
+    color: { default: button.destructiveLabel, ':disabled': button.destructiveLabelDisabled },
     boxShadow: {
-      default: button.primaryEdge,
-      ':focus-visible': `${RING}, ${button.primaryEdge}`,
+      default: button.destructiveEdge,
+      ':focus-visible': `${RING}, ${button.destructiveEdge}`,
       ':active': 'none',
+      ':disabled': button.destructiveEdgeDisabled,
     },
+    filter: { default: 'none', ':hover': button.hoverFilter, ':active': button.activeFilter },
     transform: { default: 'none', ':active': PRESS.transform },
   },
   link: {
@@ -287,7 +321,66 @@ const styles = stylex.create({
     color: { default: colors.destructive, ':hover': colors.destructive },
     backgroundColor: { ':hover': `color-mix(in oklab, ${colors.destructive} 10%, transparent)` },
   },
+  /**
+   * Anchored popup triggers stay visually steady on press: dropping the sheen
+   * (`background-image`, non-transitionable) and swapping the raised shadow to
+   * `PRESSED_EDGE` flashes the button right as the menu/popover opens or closes.
+   * Restate the non-active conditions because StyleX replaces per property.
+   */
+  primaryPopupTrigger: {
+    backgroundImage: {
+      default: button.primarySheen,
+      ':disabled': button.primarySheenDisabled,
+    },
+    boxShadow: {
+      default: button.primaryEdge,
+      ':focus-visible': `${RING}, ${button.primaryEdge}`,
+      ':disabled': button.primaryEdgeDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+    transform: 'none',
+  },
+  secondaryPopupTrigger: {
+    backgroundImage: {
+      default: button.secondarySheen,
+      ':disabled': button.secondarySheenDisabled,
+    },
+    boxShadow: {
+      default: button.secondaryShadow,
+      ':focus-visible': `${RING}, ${button.secondaryShadow}`,
+      ':disabled': button.secondaryShadowDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+    transform: 'none',
+  },
+  solidPopupTrigger: {
+    backgroundImage: {
+      default: button.solidSheen,
+      ':disabled': button.solidSheenDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+  },
+  destructivePopupTrigger: {
+    backgroundImage: {
+      default: button.destructiveSheen,
+      ':disabled': button.destructiveSheenDisabled,
+    },
+    boxShadow: {
+      default: button.destructiveEdge,
+      ':focus-visible': `${RING}, ${button.destructiveEdge}`,
+      ':disabled': button.destructiveEdgeDisabled,
+    },
+    filter: { default: 'none', ':hover': button.hoverFilter },
+    transform: 'none',
+  },
 });
+
+const popupTriggerStyles: Partial<Record<ButtonVariant, stylex.StyleXStyles>> = {
+  primary: styles.primaryPopupTrigger,
+  secondary: styles.secondaryPopupTrigger,
+  solid: styles.solidPopupTrigger,
+  destructive: styles.destructivePopupTrigger,
+};
 
 const sizeStyles = {
   mini: styles.mini,
@@ -331,6 +424,7 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
     lineHeight,
     fontWeight,
     labelColor,
+    'data-popup-trigger': popupTrigger,
     xstyle,
     className,
     children,
@@ -339,6 +433,7 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
   ref
 ) {
   const segment = useContext(ButtonGroupContext);
+  const isPopupTrigger = popupTrigger != null && popupTrigger !== false;
   const sx = stylex.props(
     styles.base,
     sizeStyles[size],
@@ -346,6 +441,7 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
     shape === 'pill' && styles.pill,
     segment && (shape === 'pill' ? styles.segmentPill : segmentStyles[size]),
     styles[variant],
+    isPopupTrigger && popupTriggerStyles[variant],
     tone === 'destructive' &&
       variant !== 'primary' &&
       variant !== 'solid' &&
@@ -374,6 +470,9 @@ export const Button = forwardRef<HTMLElement, ButtonProps>(function Button(
       data-variant={variant}
       data-size={size}
       {...rest}
+      data-popup-trigger={
+        isPopupTrigger ? (typeof popupTrigger === 'string' ? popupTrigger : '') : undefined
+      }
       data-ui-button-group-item={segment ? '' : undefined}
       className={className ? `${sx.className} ${className}` : sx.className}
       style={

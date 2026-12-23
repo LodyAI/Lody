@@ -14,9 +14,13 @@ directory index. Stories: `src/stories/Mobile*.stories.tsx`.
   See [app icon contract](../../../../../specs/app-icon-selection.md).
 
 - `mobile-home-screen.tsx` — workspace home. `workspaceTabSpecs` builds the
-  Inbox / Chat / Projects dock tabs. The header's connection/pull pill is
-  absolutely centred on the h-9 chrome row, and the pill bar expands above the
-  scroll region. Its Add project and private-resource Help sheets opt into
+  Inbox / Chat / Schedules / Projects dock tabs. The header keeps trailing
+  actions to Today and Settings; the connection/pull pill mounts inside the
+  middle flex slot (never overlapping leading or trailing discs), and the Chat
+  filter pill bar (including the Archived toggle) expands above the scroll
+  region. Scan-to-join lives in `mobile-workspace-switcher-sheet.tsx`, Add
+  project sits on the Projects sub-tab row, and Schedules creation reuses the
+  bottom compose button. Its Add project and private-resource Help sheets opt into
   [DrawerContent](../../ui/drawer.tsx)'s `bottomPadding="safeArea"`; the sheet owns
   that local bottom clearance.
 - `mobile-project-screen.tsx`, `mobile-chat-landing-screen.tsx`,
@@ -53,8 +57,19 @@ headings show the conversation count. Activity indicators appear on the rows.
   without the write role, where no pin can be sealed either (`canPrefer: false`).
 - A row nested under its opener carries its own id (`data-status-row-id`) and
   its opener's (`data-status-root-id`). Its menu and swipes act on it alone
-  (the Spec's opened-by rule); it has no order of its own, so it does not drag
-  and drops land relative to its opener.
+  (the Spec's opened-by rule). It drags on its own like a desktop child row;
+  a drop on its own list is a no-op, elsewhere it lands as a top-level row.
+- Every other grouping takes explicitly settled conversations (the layout's
+  Settled tier) out of their groups into one collapsed Settled section at the
+  end, in layout order, each row labelled with its project; its rows have the
+  Status view's Settled menu and swipe. Rows quiet for 7 days stay put and
+  show the idle mark (`statusViewIdle`; in Status grouping, the layout's
+  `idle`), which changes nothing.
+- Named sections offer Move to Focus and Later. Only default pins show a pin icon and Unpin.
+- The row menu offers Settle on any pinned row (settling unpins; Undo re-pins),
+  and Set or Change parent conversation and Detach as standalone. A folded
+  opener shows its hidden children's highest status (Waiting > Working >
+  Failed > Unread) with counts in its title and label.
 - `use-mobile-status-list.tsx` owns the surface state the shared contract leaves
   to each surface: the clock (re-render at `nextChangeAt`, each minute while
   Later countdowns show, and on foreground), the order frozen while a row is
@@ -83,7 +98,8 @@ headings show the conversation count. Activity indicators appear on the rows.
   so the lift and slot feedback stay silent on a freshly loaded page whose
   first gesture is a long press.
 - `MobileStatusSwipeRow`: a leading swipe pins or unpins; a trailing swipe gives
-  Settle and Later on Focus and Later rows, Archive on Settled and pinned rows.
+  Settle on every manageable active row, including Pinned and named sections,
+  and Archive only in Settled. Keep the Settled header even at zero.
 - On a fold, one list instance portals its first bucket into the upper panel
   (`splitTargets`), so both panels share one layout, one drag and one planner
   input.
@@ -156,8 +172,8 @@ relative-time`, a collapsed `Archived (N)` disclosure whose rows restore and
 
 ## Run config and pickers
 
-- `mobile-native-select.tsx` — branded trigger over a real `<select>` for
-  touch-native target lists; used by the new-chat header and footer rail.
+- `mobile-native-select.tsx` — branded trigger over a real `<select>`; only its
+  `MobileNativeSelectOption` type is still imported (`chat-landing.tsx`).
 - `mobile-footer-rail.tsx` — horizontal footer scroller with a right-edge fade
   while more controls remain; used by the new-chat composer.
 - `mobile-new-chat-project-sheet.tsx` — mobile project picker: machine row, one
@@ -175,7 +191,6 @@ relative-time`, a collapsed `Archived (N)` disclosure whose rows restore and
 - Provider-defined pickers have a separate coordinator ID namespace, so an ACP
   option named `permission` or `model` cannot open or dismiss a built-in row.
   [Collision fix and builtin audit](../../../../../.agents/notes/implemented/bug-fix/2026-10-09-dimcode-mobile-permission-picker.md).
-- `mobile-fast-plan-toggles.tsx` survives for the in-session composer only.
 
 ## Settings
 

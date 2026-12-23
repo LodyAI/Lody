@@ -1,3 +1,4 @@
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { control } from '@lody/ui/tokens/scales.stylex';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useAtomValue } from 'jotai';
@@ -19,7 +20,7 @@ import {
 } from '@/hooks/use-local-project-file-paths';
 import { buildFileTreeFromPaths, markFileTreeModified } from '@/lib/file-tree';
 import { getBasename } from '@/lib';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import {
   flattenVisibleFileTreeRows,
@@ -44,11 +45,14 @@ import { resolveEffectiveCodeCollabWorkspaceId } from '@/lib/code-collab-workspa
 import { currentWorkspaceIdAtom, getMachineMetaByIdAtomFamily, userAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { runtimeAtom } from '@/atoms/runtime';
-import type { FileWorkspaceProvider } from '@/lib/file-workspace-provider';
+import type {
+  FileWorkspaceDirectoryPagingState,
+  FileWorkspaceProvider,
+} from '@/lib/file-workspace-provider';
 import { Button } from '@/ui';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import {
-  createFileIconComponent,
+  useFileIconFactory,
   createFolderIconComponent,
   DefaultFileIcon,
   DefaultFolderIcon,
@@ -78,6 +82,10 @@ interface FileTreeViewProps {
   // unmount (the side panel swaps the Files tab out for a file/diff viewer).
   // Callers that stay mounted can omit it and keep component-local state.
   viewStateKey?: string;
+  /** Whether the Files surface is currently visible; hidden panels never poll/refresh. */
+  isVisible?: boolean;
+  /** Bumped by callers on turn end / save / reconnect to revalidate visible dirs. */
+  refreshTrigger?: string | number;
 }
 
 type ControlledFileTreeViewProps = Omit<FileTreeViewProps, 'session' | 'autoCodeCollab'>;
@@ -87,6 +95,7 @@ const VIRTUAL_FILE_TREE_ROW_HEIGHT_PX = 22;
 const VIRTUAL_FILE_TREE_OVERSCAN = 12;
 const TREE_INDENT_PX = 8;
 const EMPTY_FILE_TREE: FileTreeItem[] = [];
+const LOAD_MORE_DIR_ITEM_PREFIX = '\0lody-load-more:';
 
 const styles = stylex.create({
   modified: { color: 'hsl(var(--modified-file))' },
@@ -207,21 +216,50 @@ const buildLocalFileRefreshToken = (session: SessionMeta): string => {
 
 const fileTreeToTreeData = (
   items: FileTreeItem[],
+  createFileIconComponent: ReturnType<typeof useFileIconFactory>,
   onFileOpen: (filePath: string) => void,
-  onLazyDirectoryOpen?: (directoryId: string) => void
+  onLazyDirectoryOpen?: (directoryId: string) => void,
+  pagingOptions?: {
+    readonly getDirectoryPagingState?: (dirId: string) => FileWorkspaceDirectoryPagingState | null;
+    readonly onLoadMoreDirectory?: (dirId: string) => void;
+    readonly loadMoreLabel: string;
+    readonly loadingLabel: string;
+  }
 ): TreeDataItem[] => {
+  const buildLoadMoreItem = (dirId: string): TreeDataItem | null => {
+    if (!pagingOptions) return null;
+    const paging = pagingOptions.getDirectoryPagingState?.(dirId);
+    if (!paging?.hasMore) return null;
+    return {
+      id: `${LOAD_MORE_DIR_ITEM_PREFIX}${dirId}`,
+      name: paging.loadingMore
+        ? pagingOptions.loadingLabel
+        : paging.error
+          ? `${pagingOptions.loadMoreLabel} (${paging.error})`
+          : pagingOptions.loadMoreLabel,
+      disabled: paging.loadingMore,
+      icon: RefreshCw,
+      onClick: () => pagingOptions.onLoadMoreDirectory?.(dirId),
+    };
+  };
+
   const walk = (item: FileTreeItem): TreeDataItem => {
     const name = getBasename(item.path);
     if (item.type === 'directory') {
       const FolderIcon = createFolderIconComponent(item.path);
       const lazyDirectoryId = item.lazyDirectoryId;
+      const children = (item.children ?? []).map(walk);
+      const loadMoreChild = buildLoadMoreItem(item.path);
+      if (loadMoreChild) {
+        children.push(loadMoreChild);
+      }
       return {
         id: item.path,
         name,
         icon: FolderIcon,
         openIcon: FolderIcon,
         forceNode: lazyDirectoryId !== undefined,
-        children: (item.children ?? []).map(walk),
+        children,
         ...(lazyDirectoryId === undefined || onLazyDirectoryOpen === undefined
           ? {}
           : { onClick: () => onLazyDirectoryOpen(lazyDirectoryId) }),
@@ -239,7 +277,12 @@ const fileTreeToTreeData = (
     };
   };
 
-  return items.map(walk);
+  const result = items.map(walk);
+  const rootLoadMore = buildLoadMoreItem('');
+  if (rootLoadMore) {
+    result.push(rootLoadMore);
+  }
+  return result;
 };
 
 // Memoize the changed-paths lookup so a stable `changedFilePaths` array does not
@@ -455,6 +498,7 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
   readonly onToggleDirectory: (itemId: string) => void;
   readonly fileMenuItems?: readonly SessionFileMenuItem[];
 }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const item = row.item;
   const disabled = item.disabled === true;
   const isLeaf = !row.hasChildren;
@@ -466,9 +510,12 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
         : (item.icon ?? (isLeaf ? DefaultFileIcon : DefaultFolderIcon));
   const paddingLeft = row.level * TREE_INDENT_PX + 8 + (isLeaf ? 18 : 0);
 
+  const isLoadMoreRow = item.id.startsWith(LOAD_MORE_DIR_ITEM_PREFIX);
   const activate = () => {
     if (disabled) return;
-    onSelect(item.id);
+    if (!isLoadMoreRow) {
+      onSelect(item.id);
+    }
     if (row.hasChildren) {
       const willOpen = !row.isOpen;
       onToggleDirectory(item.id);
@@ -481,7 +528,7 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
   // A directory always carries a `children` array (empty while a lazy one is
   // uninitialized); only a file has none. `hasChildren` cannot stand in for
   // this — an empty directory has none either.
-  const isFile = item.children === undefined;
+  const isFile = item.children === undefined && !isLoadMoreRow;
   const rowProps = stylex.props(
     styles.row,
     styles.rowInk,
@@ -556,7 +603,7 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
             <ContextMenu.Item
               key={menuItem.id}
               icon={ItemIcon}
-              onClick={() => menuItem.run(item.id)}
+              onClick={() => menuItem.run(item.id, writeTextToClipboard)}
             >
               {menuItem.label}
             </ContextMenu.Item>
@@ -592,12 +639,106 @@ function useLazyDirectoryOpen(
   );
 }
 
+function useLoadMoreDirectory(
+  fileProvider: FileWorkspaceProvider | null | undefined
+): (directoryId: string) => void {
+  return useCallback(
+    (directoryId: string) => {
+      if (!fileProvider?.loadMoreDirectory) return;
+      void fileProvider.loadMoreDirectory(directoryId).catch((error: unknown) => {
+        warnCodeCollab('provider load-more directory failed', {
+          directoryId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    },
+    [fileProvider]
+  );
+}
+
+function useVisibleDirectoryRefresh(
+  fileProvider: FileWorkspaceProvider | null | undefined,
+  viewStateKey: string | undefined,
+  isVisible: boolean,
+  refreshTrigger: string | number | undefined
+): void {
+  const lastObservedRef = useRef<{
+    provider: FileWorkspaceProvider | null | undefined;
+    visible: boolean;
+    trigger: string | number | undefined;
+  } | null>(null);
+
+  useEffect(() => {
+    const refreshFn = fileProvider?.refreshVisibleDirectories?.bind(fileProvider);
+    if (!isVisible || !refreshFn) {
+      lastObservedRef.current = {
+        provider: fileProvider,
+        visible: isVisible,
+        trigger: refreshTrigger,
+      };
+      return undefined;
+    }
+    const prev = lastObservedRef.current;
+    const shouldRunNow =
+      prev !== null &&
+      prev.provider === fileProvider &&
+      (!prev.visible || prev.trigger !== refreshTrigger);
+    lastObservedRef.current = {
+      provider: fileProvider,
+      visible: isVisible,
+      trigger: refreshTrigger,
+    };
+
+    const controller = new AbortController();
+    const run = () => {
+      if (controller.signal.aborted) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const expandedIds = [...readFileTreeViewState(viewStateKey).expandedIds];
+      void refreshFn(expandedIds, controller.signal).catch(() => undefined);
+    };
+    if (shouldRunNow) {
+      run();
+    }
+    const onVisibilityOrFocus = () => run();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onVisibilityOrFocus);
+    }
+    return () => {
+      controller.abort();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onVisibilityOrFocus);
+      }
+    };
+  }, [fileProvider, isVisible, refreshTrigger, viewStateKey]);
+}
+
+function hasAnyLimitedV3Directory(
+  fileProvider: FileWorkspaceProvider | null | undefined,
+  viewStateKey: string | undefined
+): boolean {
+  const getPaging = fileProvider?.getDirectoryPagingState?.bind(fileProvider);
+  if (!getPaging) return false;
+  if (getPaging('')?.coverage === 'limited') return true;
+  for (const dirId of readFileTreeViewState(viewStateKey).expandedIds) {
+    if (getPaging(dirId)?.coverage === 'limited') return true;
+  }
+  return false;
+}
+
 type FileTreeBodyProps = {
   readonly branch: 'loading' | 'local-error' | 'unavailable' | 'empty' | 'tree';
   readonly items: FileTreeItem[];
   readonly changedFilePaths?: readonly string[];
   readonly handleOpenFile: (filePath: string) => void;
   readonly onLazyDirectoryOpen?: (directoryId: string) => void;
+  readonly getDirectoryPagingState?: (dirId: string) => FileWorkspaceDirectoryPagingState | null;
+  readonly onLoadMoreDirectory?: (dirId: string) => void;
   readonly viewStateKey?: string;
   readonly fileMenuItems?: readonly SessionFileMenuItem[];
   readonly message?: string;
@@ -612,6 +753,8 @@ function FileTreeBody({
   changedFilePaths,
   handleOpenFile,
   onLazyDirectoryOpen,
+  getDirectoryPagingState,
+  onLoadMoreDirectory,
   viewStateKey,
   fileMenuItems,
   message,
@@ -622,10 +765,34 @@ function FileTreeBody({
   const { t } = useTranslation();
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const changedFilePathSet = useChangedFilePathSet(changedFilePaths);
+  const createFileIconComponent = useFileIconFactory();
+  const loadMoreLabel = t('localProjects.add.loadMore', 'Load more');
+  const loadingLabel = t('common.loading', 'Loading…');
   const fileTreeData = useMemo(() => {
     const marked = changedFilePathSet ? markFileTreeModified(items, changedFilePathSet) : items;
-    return fileTreeToTreeData(marked, handleOpenFile, onLazyDirectoryOpen);
-  }, [changedFilePathSet, items, handleOpenFile, onLazyDirectoryOpen]);
+    return fileTreeToTreeData(
+      marked,
+      createFileIconComponent,
+      handleOpenFile,
+      onLazyDirectoryOpen,
+      {
+        getDirectoryPagingState,
+        onLoadMoreDirectory,
+        loadMoreLabel,
+        loadingLabel,
+      }
+    );
+  }, [
+    changedFilePathSet,
+    createFileIconComponent,
+    getDirectoryPagingState,
+    handleOpenFile,
+    items,
+    loadMoreLabel,
+    loadingLabel,
+    onLazyDirectoryOpen,
+    onLoadMoreDirectory,
+  ]);
 
   if (branch === 'loading') {
     return <FileTreeSkeletonSurface />;
@@ -702,12 +869,24 @@ function ControlledFileTreeView({
   changedFilePaths,
   viewStateKey,
   fileMenuItems,
+  isVisible = true,
+  refreshTrigger,
 }: ControlledFileTreeViewProps) {
+  const { t } = useTranslation();
   const providerFileTree = useFileWorkspaceTree(fileProvider, {
     enabled: Boolean(fileProvider),
   });
   const handleLazyDirectoryOpen = useLazyDirectoryOpen(fileProvider);
+  const handleLoadMoreDirectory = useLoadMoreDirectory(fileProvider);
+  useVisibleDirectoryRefresh(fileProvider, viewStateKey, isVisible, refreshTrigger);
+  const getDirectoryPagingState = useCallback(
+    (dirId: string) => fileProvider?.getDirectoryPagingState?.(dirId) ?? null,
+    [fileProvider]
+  );
   const message = providerFileTree.message ?? fileProviderMessage;
+  const limitedTruncatedNote = hasAnyLimitedV3Directory(fileProvider, viewStateKey)
+    ? t('sessions.worktree.files.truncated', 'Session file list was truncated.')
+    : null;
 
   // Collapse the connecting/ready phases into a single "loading" surface: the
   // user only needs to know files are loading, not which internal phase we're
@@ -749,10 +928,13 @@ function ControlledFileTreeView({
       changedFilePaths={changedFilePaths}
       handleOpenFile={handleOpenFile}
       onLazyDirectoryOpen={handleLazyDirectoryOpen}
+      getDirectoryPagingState={getDirectoryPagingState}
+      onLoadMoreDirectory={handleLoadMoreDirectory}
       viewStateKey={viewStateKey}
       fileMenuItems={fileMenuItems}
       message={message}
       onRetry={fileProvider ? providerFileTree.retry : undefined}
+      truncatedNote={limitedTruncatedNote}
     />
   );
 }
@@ -780,6 +962,8 @@ const AutoFileTreeView = ({
   changedFilePaths,
   viewStateKey,
   fileMenuItems,
+  isVisible = true,
+  refreshTrigger,
 }: AutoFileTreeViewProps) => {
   const { t } = useTranslation();
   // Bumping this nonce changes the local file refresh token, which re-triggers a
@@ -890,6 +1074,17 @@ const AutoFileTreeView = ({
   });
   const sessionFileActions = useSessionFileActions({ session, fileProvider: activeFileProvider });
   const handleLazyDirectoryOpen = useLazyDirectoryOpen(activeFileProvider);
+  const handleLoadMoreDirectory = useLoadMoreDirectory(activeFileProvider);
+  useVisibleDirectoryRefresh(
+    shouldUseProviderFileList ? activeFileProvider : null,
+    viewStateKey,
+    isVisible,
+    refreshTrigger
+  );
+  const getDirectoryPagingState = useCallback(
+    (dirId: string) => activeFileProvider?.getDirectoryPagingState?.(dirId) ?? null,
+    [activeFileProvider]
+  );
 
   const localFileTree = useMemo(
     () => buildFileTreeFromPaths(localProjectFileData.entry?.paths ?? []),
@@ -989,6 +1184,11 @@ const AutoFileTreeView = ({
           ? 'unavailable'
           : fileTreeRenderBranch;
 
+  const providerLimitedNote =
+    shouldUseProviderFileList && hasAnyLimitedV3Directory(activeFileProvider, viewStateKey)
+      ? t('sessions.worktree.files.truncated', 'Session file list was truncated.')
+      : null;
+
   return (
     <FileTreeBody
       branch={bodyBranch}
@@ -996,6 +1196,8 @@ const AutoFileTreeView = ({
       changedFilePaths={changedFilePaths}
       handleOpenFile={handleOpenFile}
       onLazyDirectoryOpen={handleLazyDirectoryOpen}
+      getDirectoryPagingState={shouldUseProviderFileList ? getDirectoryPagingState : undefined}
+      onLoadMoreDirectory={shouldUseProviderFileList ? handleLoadMoreDirectory : undefined}
       viewStateKey={viewStateKey}
       fileMenuItems={fileMenuItems ?? sessionFileActions.menuItems}
       message={emptyFileTreeMessage ?? providerMessage}
@@ -1007,7 +1209,9 @@ const AutoFileTreeView = ({
             ? providerFileTree.retry
             : undefined
       }
-      truncatedNote={shouldUseLocalFileList && localListTruncated ? localTruncatedLabel : null}
+      truncatedNote={
+        shouldUseLocalFileList && localListTruncated ? localTruncatedLabel : providerLimitedNote
+      }
     />
   );
 };

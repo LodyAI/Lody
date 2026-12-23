@@ -283,6 +283,20 @@ export function getSessionFileErrorPresentation(
     };
   }
 
+  // A long-settled conversation's worktree is reclaimed to free disk space and
+  // recreated by its next turn. Producer: `message-handler.ts`
+  // (WORKSPACE_RECLAIMED_RESOLUTION), reported as `workspace_root_unavailable`.
+  if (normalized.includes('workspace was reclaimed')) {
+    return {
+      kind: 'content-unavailable',
+      title: t('sessions.fileError.workspaceReclaimed.title', 'Workspace was reclaimed'),
+      description: t(
+        'sessions.fileError.workspaceReclaimed.description',
+        'This conversation was idle, so Lody removed its working copy to free disk space. Its branch and local files are saved. Send a message to restore it.'
+      ),
+    };
+  }
+
   // Protected-workspace refusals (Guest role, host without signed file RPC) arrive
   // as `permission_denied`; "Access denied" would wrongly blame filesystem rights.
   const trimmed = message.trim();
@@ -381,7 +395,9 @@ export function SessionFileErrorState({
   reason,
   fileActions,
   onRetry,
+  upgrade,
 }: {
+  readonly upgrade?: { readonly limitBytes: number; readonly onClick: () => void };
   readonly onRetry?: () => void;
   readonly message: string;
   readonly reason?: CodeCollabContentUnavailableReason;
@@ -389,9 +405,42 @@ export function SessionFileErrorState({
 }) {
   const { t } = useTranslation();
   const presentation = getSessionFileErrorPresentation(message, reason, t);
+  if (upgrade && presentation.kind === 'too-large') {
+    return (
+      <SessionFileNoticeCard
+        presentation={{
+          title: t('sessions.fileError.freeLimit.title', 'File exceeds the free preview limit'),
+          description: t(
+            'sessions.fileError.freeLimit.description',
+            'Free workspaces can preview files up to 2 MB. Upgrade to a paid plan to preview files up to {{limit}} MB.',
+            { limit: upgrade.limitBytes / (1024 * 1024) }
+          ),
+        }}
+        onUpgrade={upgrade.onClick}
+        onRetry={onRetry}
+        fileActions={fileActions}
+      />
+    );
+  }
   const actions = fileActions && offersFileActions(presentation.kind) ? fileActions : undefined;
   return (
     <SessionFileNoticeCard presentation={presentation} fileActions={actions} onRetry={onRetry} />
+  );
+}
+
+export function BinaryFileNotice({ fileActions }: { fileActions?: SessionFileErrorActions }) {
+  const { t } = useTranslation();
+  return (
+    <SessionFileNoticeCard
+      presentation={{
+        title: t('sessions.fileDiff.binary.title', 'Binary file'),
+        description: t(
+          'sessions.fileViewer.binary.message',
+          'This binary file cannot be previewed.'
+        ),
+      }}
+      fileActions={fileActions}
+    />
   );
 }
 
@@ -400,7 +449,9 @@ export function SessionFileNoticeCard({
   presentation,
   fileActions: actions,
   onRetry,
+  onUpgrade,
 }: {
+  readonly onUpgrade?: () => void;
   readonly onRetry?: () => void;
   readonly presentation: Pick<
     SessionFileErrorPresentation,
@@ -418,11 +469,18 @@ export function SessionFileNoticeCard({
       <section data-testid="session-file-error-state" {...stylex.props(styles.card)}>
         <h2 {...stylex.props(styles.title)}>{presentation.title}</h2>
         <p {...stylex.props(styles.description)}>{presentation.description}</p>
-        {onRetry ? (
+        {onUpgrade || onRetry ? (
           <div {...stylex.props(styles.actions)}>
-            <Button size="small" variant="secondary" onClick={onRetry}>
-              {t('common.retry', 'Retry')}
-            </Button>
+            {onUpgrade ? (
+              <Button size="small" onClick={onUpgrade}>
+                {t('sessions.fileError.freeLimit.upgrade', 'Upgrade plan')}
+              </Button>
+            ) : null}
+            {onRetry ? (
+              <Button size="small" variant="secondary" onClick={onRetry}>
+                {t('common.retry', 'Retry')}
+              </Button>
+            ) : null}
           </div>
         ) : null}
         {actions ? (

@@ -1,8 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 /**
  * The turn details popover (ⓘ in a finished assistant turn's footer) with the
- * per-turn token section, including the cost-estimate row: compact
- * product-language units, exact values on hover.
+ * per-turn token section, including average output speed (TPS) and the
+ * cost-estimate row: compact product-language units, exact values on hover.
  */
 import type { Meta, StoryObj } from '@storybook/react';
 import type { SessionHistoryParsed, SessionId } from '@lody/shared';
@@ -72,6 +72,44 @@ export const English: Story = {
   args: { sessionId, items, renderMessageRow },
   globals: { theme: 'dark', locale: 'en' },
   render,
+};
+
+const longModelTurn: SessionHistoryParsed = {
+  ...finishedTurn,
+  id: 'long-model-assistant',
+  modelInfo: {
+    modelId: 'magpie/deepseek/deepseek-flash-latest-2026-08',
+    name: 'magpie/deepseek/deepseek-flash-latest-2026-08',
+  },
+  inputConfig: {
+    modeId: 'agent-full-access',
+    configOptionValues: {
+      thought_level: 'off',
+      'behavior:prompt_suggestion': true,
+      permission_mode: 'agent-full-access',
+    },
+  },
+  tokenUsage: undefined,
+};
+
+const longModelItems: ChatStreamItem[] = [
+  { type: 'message', sessionId, message: longModelTurn, turnIndex: 0 } as const,
+];
+
+export const LongModelName: Story = {
+  args: { sessionId, items: longModelItems, renderMessageRow },
+  globals: { theme: 'light', locale: 'zh_CN' },
+  render: () => (
+    <div {...stylex.props(storyLayout.frame)}>
+      <SessionChatStreamView
+        items={longModelItems}
+        sessionId={sessionId}
+        renderMessageRow={renderMessageRow}
+        lastAssistantMessageId={longModelTurn.id}
+        lastCompletedAssistantMessageId={longModelTurn.id}
+      />
+    </div>
+  ),
 };
 
 export const Chinese: Story = {

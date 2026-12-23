@@ -246,7 +246,7 @@ function fixture(kind: 0 | 1 | 2 = 0, activeDevices = 2) {
       path: files.keys,
       mode: openMode,
       genesis: f.context.genesis,
-      recipient: f.owner.publicKey,
+      recipient: f.owner.deviceId,
       ledger,
       protector: native.protector,
     });
@@ -2190,7 +2190,7 @@ describe('durable local epoch rotation', () => {
               expect(f.row()!.consumed).toBe(0);
               expect(f.row()!.blob).toEqual(original.blob);
               expect(db.prepare('SELECT publisher FROM epoch_rotation_meta').get()).toEqual({
-                publisher: Buffer.from(f.owner.publicKey.toBytes()).toString('hex'),
+                publisher: Buffer.from(f.owner.deviceId.toBytes()).toString('hex'),
               });
               db.exec('DROP TRIGGER ack_fault');
               yield* rotation.acknowledge(done!);
@@ -2204,6 +2204,55 @@ describe('durable local epoch rotation', () => {
       );
     }
   });
+  it('binds RotationCandidateBody and epoch_rotation_meta to deviceId(32) and rejects transportPubkey(32)', async () => {
+    const f = fixture();
+    const prefixLen = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0').length;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { rotation } = yield* f.open('create');
+          f.stageFailure(true);
+          expect(Result.isFailure(yield* Effect.result(rotation.publish()))).toBe(true);
+          const original = f.row()!;
+          const plain = yield* Effect.promise(() => f.native.protector.unprotect(original.blob));
+          let misboundBlob: Uint8Array;
+          try {
+            expect(plain.subarray(prefixLen + 32, prefixLen + 64)).toEqual(
+              f.owner.deviceId.toBytes()
+            );
+            expect(plain.subarray(prefixLen + 32, prefixLen + 64)).not.toEqual(
+              f.owner.publicKey.toBytes()
+            );
+            plain.set(f.owner.publicKey.toBytes(), prefixLen + 32);
+            misboundBlob = yield* Effect.promise(() => f.native.protector.protect(plain));
+          } finally {
+            plain.fill(0);
+          }
+          const db = new Database(f.files.candidate);
+          try {
+            expect(
+              db.prepare('SELECT publisher FROM epoch_rotation_meta WHERE id=1').get()
+            ).toEqual({ publisher: Buffer.from(f.owner.deviceId.toBytes()).toString('hex') });
+            db.prepare('UPDATE epoch_rotation_candidates SET blob=?').run(misboundBlob);
+          } finally {
+            db.close();
+          }
+          f.stageFailure(false);
+          failureCode(yield* Effect.exit(rotation.resume()), 'corrupt');
+        })
+      )
+    );
+    const db = new Database(f.files.candidate);
+    try {
+      db.prepare('UPDATE epoch_rotation_meta SET publisher=? WHERE id=1').run(
+        Buffer.from(f.owner.publicKey.toBytes()).toString('hex')
+      );
+    } finally {
+      db.close();
+    }
+    const reopened = await Effect.runPromise(Effect.scoped(Effect.exit(f.open('open'))));
+    failureCode(reopened, 'incompatible');
+  });
   it('rejects Recovery/machine and known rollback before random/signing or submission', async () => {
     for (const kind of [1, 2] as const) {
       const f = fixture(kind);
@@ -2215,7 +2264,7 @@ describe('durable local epoch rotation', () => {
               path: path.join(path.dirname(f.files.keys), 'other.sqlite'),
               mode: 'create',
               genesis: f.context.genesis,
-              recipient: f.phone.publicKey,
+              recipient: f.phone.deviceId,
               ledger: f.lookup,
               protector: f.native.protector,
             });

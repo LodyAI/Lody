@@ -1,3 +1,4 @@
+import { assistantItemIndex } from '../../lib/assistant-item-index';
 import type { MessageContent, SessionHistory, SessionHistoryParsed, SessionId } from '@lody/shared';
 import {
   loadedStart,
@@ -8,7 +9,10 @@ import {
   type TurnIndexRow,
 } from '@/lib/conversation-view';
 import type { ChatStreamItem, PlaceholderSessionItem } from './view';
-import { normalizeMessageContent } from './message-content-guards';
+import {
+  normalizeMessageContent,
+  readLocalWorktreeBaseWarningMeta,
+} from './message-content-guards';
 
 export type BuildChatStreamItemsCache = ReadonlyMap<string, CachedChatStreamMessageItem>;
 
@@ -34,8 +38,19 @@ type CachedChatStreamMessageItem = {
 
 const EMPTY_CHAT_STREAM_ITEM: ChatStreamItem = { type: 'empty' };
 
+/** Local-worktree base notices describe where the conversation starts, not a turn. */
+const isLocalWorktreeBaseMessage = (message: SessionHistoryParsed): boolean =>
+  assistantItemIndex(message.items)?.hasNotices !== false &&
+  message.items.some(
+    (item) =>
+      item.type === 'system_notice' &&
+      item.name === 'agent_warning' &&
+      readLocalWorktreeBaseWarningMeta(item.meta) !== null
+  );
+
 const parseHistoryItemsForRender = (rawItems: unknown): MessageContent[] => {
   if (!Array.isArray(rawItems)) return [];
+  if (assistantItemIndex(rawItems)?.normalized) return rawItems;
   return rawItems
     .map((item) => normalizeMessageContent(item))
     .filter((item): item is MessageContent => item !== null);
@@ -193,6 +208,8 @@ export function buildChatStreamItems(
    *  non-hydrated user turn resets it: the header then shows nothing rather
    *  than an older turn's configuration. */
   let lastUserInputConfig: SessionHistoryParsed['inputConfig'] | undefined;
+  /** Worktree base notices open the conversation instead of ending it. */
+  const originItems: ChatStreamItem[] = [];
 
   for (let turnIndex = loadedStart(view); turnIndex < view.turnCount; turnIndex += 1) {
     const row = view.index(turnIndex);
@@ -226,7 +243,7 @@ export function buildChatStreamItems(
       if (seenIds.has(entry.id)) continue;
       seenIds.add(entry.id);
       cache.set(entry.id, cached);
-      items.push(cached.item);
+      (isLocalWorktreeBaseMessage(cached.item.message) ? originItems : items).push(cached.item);
       continue;
     }
 
@@ -254,6 +271,14 @@ export function buildChatStreamItems(
 
     if (isEmptyAssistantMessage(message)) continue;
     if (seenIds.has(message.id)) continue;
+
+    if (isLocalWorktreeBaseMessage(message)) {
+      seenIds.add(message.id);
+      const cachedMessageItem = createCachedMessageItem(entry, sessionId, turnIndex, message);
+      cache.set(message.id, cachedMessageItem);
+      originItems.push(cachedMessageItem.item);
+      continue;
+    }
 
     // An agent warning / failure is durably its OWN system turn — the CLI keeps
     // it out of the assistant entry so it never reaches titles or replay
@@ -286,7 +311,8 @@ export function buildChatStreamItems(
     items.push(cachedMessageItem.item);
   }
 
-  if (!items.length) {
+  const orderedItems = originItems.length ? [...originItems, ...items] : items;
+  if (!orderedItems.length) {
     return {
       items: [EMPTY_CHAT_STREAM_ITEM],
       lastAssistantMessageId: null,
@@ -294,5 +320,5 @@ export function buildChatStreamItems(
       cache,
     };
   }
-  return { items, lastAssistantMessageId, lastCompletedAssistantMessageId, cache };
+  return { items: orderedItems, lastAssistantMessageId, lastCompletedAssistantMessageId, cache };
 }

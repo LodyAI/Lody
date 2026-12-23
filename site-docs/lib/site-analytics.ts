@@ -283,7 +283,7 @@ export type ConversionAction =
     }
   | {
       event: 'copy_install_command';
-      install_method: 'npx_lody' | 'homebrew';
+      install_method: 'official_installer' | 'npx_lody' | 'homebrew';
     };
 
 export function classifyConversionHref(
@@ -418,6 +418,9 @@ export function classifyInstallCommand(
   text: string | null | undefined
 ): Extract<ConversionAction, { event: 'copy_install_command' }> | null {
   if (!text) return null;
+  if (/\bhttps:\/\/api\.lody\.ai\/install\.(?:sh|ps1)\b/u.test(text)) {
+    return { event: 'copy_install_command', install_method: 'official_installer' };
+  }
   if (/\bbrew\s+install\s+--cask\s+lody\b/u.test(text)) {
     return { event: 'copy_install_command', install_method: 'homebrew' };
   }
@@ -442,9 +445,9 @@ export type CtaSurface =
 
 export function resolveCtaSurface(element: Element | null): CtaSurface {
   if (!element || typeof element.closest !== 'function') return 'page_body';
-  if (element.closest('.underwater-hero')) return 'landing_hero';
-  if (element.closest('.uw-cta')) return 'landing_cta';
-  if (element.closest('.uw-cli')) return 'landing_cli';
+  if (element.closest('.landing-hero')) return 'landing_hero';
+  if (element.closest('.landing-close')) return 'landing_cta';
+  if (element.closest('.landing-cli')) return 'landing_cli';
   if (element.closest('.pricing-card')) return 'pricing_card';
   if (element.closest('.download-nightly')) return 'nightly_card';
   if (element.closest('.download-card')) return 'download_card';

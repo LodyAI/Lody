@@ -151,6 +151,7 @@ vi.mock('../src/hooks/use-code-collab-session-file-provider', () => ({
 
 import {
   SessionChatInputArea,
+  clearSessionChatInputDrafts,
   setSessionChatInputTextDraft,
   type SessionChatInputAreaHandle,
   type SessionChatInputAreaProps,
@@ -400,11 +401,63 @@ describe('SessionChatInputArea submission feedback', () => {
     return composerIn(container!);
   }
 
+  it('confirms removal separately from cancelling or saving a queued edit', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    const rows = ['Keep', 'Remove'];
+    const submitted: SessionInputBlock[][] = [];
+    const props = {
+      composerRef,
+      sessionId: 'queue-delete',
+      onSendMessage: async (blocks: SessionInputBlock[]) => {
+        submitted.push(blocks);
+        return true;
+      },
+    };
+    await renderComposer({ ...props, overrides: { initialInputText: 'Draft' } });
+    await act(async () => composerRef.current!.beginQueueEdit('Remove'));
+    const textarea = await renderComposer({
+      ...props,
+      overrides: {
+        queueEdit: {
+          cid: 'second',
+          position: 2,
+          keptBlocks: [],
+          onRemoveKeptBlock: () => undefined,
+        },
+        onQueueEditDelete: async () => {
+          rows.pop();
+          composerRef.current!.finishQueueEdit('restore');
+        },
+      },
+    });
+    const trigger = container!.querySelector<HTMLButtonElement>(
+      '[data-queue-edit-banner] button[aria-haspopup="dialog"]'
+    )!;
+    const answer = (label: string) =>
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')).find(
+        (button) => button.textContent === label
+      )!;
+    await act(async () => trigger.click());
+    await act(async () => answer('Cancel').click());
+    expect(rows).toEqual(['Keep', 'Remove']);
+    expect(textarea.value).toBe('Remove');
+    await act(async () => trigger.click());
+    await act(async () => answer('Delete').click());
+    expect(rows).toEqual(['Keep']);
+    expect(textarea.value).toBe('Draft');
+    expect(submitted).toEqual([]);
+  });
+
   it('edits a queued message in the composer and hands the stashed draft back', async () => {
     const composerRef = createRef<SessionChatInputAreaHandle>();
     const submitted: SessionInputBlock[][] = [];
     let cancelled = 0;
-    const queueEdit = { position: 2, keptBlocks: [], onRemoveKeptBlock: () => undefined };
+    const queueEdit = {
+      cid: 'second',
+      position: 2,
+      keptBlocks: [],
+      onRemoveKeptBlock: () => undefined,
+    };
     const props = (editing: boolean) => ({
       composerRef,
       onSendMessage: async (blocks: SessionInputBlock[]) => {
@@ -468,7 +521,12 @@ describe('SessionChatInputArea submission feedback', () => {
       onSendMessage: async () => true,
       overrides: {
         initialInputText: '',
-        queueEdit: { position: 1, keptBlocks: [], onRemoveKeptBlock: () => undefined },
+        queueEdit: {
+          cid: 'first',
+          position: 1,
+          keptBlocks: [],
+          onRemoveKeptBlock: () => undefined,
+        },
         onQueueEditCancel: () => {
           cancelled += 1;
         },
@@ -684,6 +742,212 @@ describe('SessionChatInputArea submission feedback', () => {
       report.mockRestore();
       notify.mockRestore();
     }
+  });
+
+  it.each([
+    { label: 'remote', sessionMachineId: 'machine-remote', localMachineId: 'machine-local' },
+    { label: 'same-machine', sessionMachineId: 'machine-local', localMachineId: 'machine-local' },
+  ])(
+    'offers project and machine skills for a $label local-project session and expands SKILL.md on send',
+    async ({ label, sessionMachineId, localMachineId }) => {
+      const store = getDefaultStore();
+      const workspaceId = `workspace-skills-${label}`;
+      const sessionId = `skill-session-${label}-${++nextSession}`;
+      const localProjectId = `local-project-${label}`;
+      store.set(userAtom, { id: 'user-1' } as never);
+      store.set(currentWorkspaceIdAtom, workspaceId as never);
+      store.set(localProbeResultAtom, { ok: true, machineId: localMachineId });
+
+      const control = vi.fn(
+        async (request: {
+          type: string;
+          machineId?: string;
+          workspaceId?: string;
+          localProjectId?: string;
+        }) => {
+          if (request.type === 'local-project/list-skills') {
+            return {
+              ok: true,
+              type: request.type,
+              result: {
+                groups: [
+                  {
+                    scope: 'project',
+                    dir: '.agents/skills',
+                    truncated: false,
+                    skills: [
+                      {
+                        id: 'sample-skill',
+                        name: 'sample-skill',
+                        relativePath: '.agents/skills/sample-skill/SKILL.md',
+                        isSymlink: false,
+                      },
+                    ],
+                  },
+                ],
+                contentFingerprint: 'project-fingerprint',
+              },
+            };
+          }
+          if (request.type === 'local-project/list-global-skills') {
+            return {
+              ok: true,
+              type: request.type,
+              result: {
+                groups: [
+                  {
+                    scope: 'global',
+                    dir: '~/.gemini/config/skills',
+                    truncated: false,
+                    skills: [
+                      {
+                        id: 'machine-skill',
+                        name: 'machine-skill',
+                        relativePath: '~/.gemini/config/skills/machine-skill/SKILL.md',
+                        absolutePath: '~/.gemini/config/skills/machine-skill/SKILL.md',
+                        isSymlink: false,
+                      },
+                    ],
+                  },
+                ],
+                contentFingerprint: 'global-fingerprint',
+              },
+            };
+          }
+          throw new Error(`Unexpected local project control request: ${request.type}`);
+        }
+      );
+      store.set(runtimeAtom, {
+        workspaceId,
+        sendResources: resources,
+        requestLocalProjectControl: control,
+      } as never);
+
+      const submitted: SessionInputBlock[][] = [];
+      const textarea = await renderComposer({
+        sessionId,
+        onSendMessage: async (blocks) => {
+          submitted.push(blocks);
+          return true;
+        },
+        overrides: {
+          initialInputText: '',
+          session: {
+            id: sessionId,
+            userId: 'user-1',
+            machineId: sessionMachineId,
+            cliType: 'builtin',
+            agentType: 'antigravity',
+            status: { type: 'idle' },
+            isArchived: false,
+            createdAt: '2026-09-05T00:00:00.000Z',
+            project: { kind: 'local', localProjectId, branch: 'main' },
+          } as SessionMeta,
+        },
+      });
+
+      textarea.focus();
+      await act(async () => textarea.edit('¥', 1));
+      await act(async () => {});
+      await act(async () => {});
+
+      const projectRequest = control.mock.calls.find(
+        ([request]) => (request as { type: string }).type === 'local-project/list-skills'
+      )?.[0] as { machineId?: string; workspaceId?: string; localProjectId?: string } | undefined;
+      expect(projectRequest).toMatchObject({
+        machineId: sessionMachineId,
+        workspaceId,
+        localProjectId,
+      });
+      expect(
+        control.mock.calls.some(
+          ([request]) => (request as { type: string }).type === 'local-project/list-global-skills'
+        )
+      ).toBe(true);
+      expect(document.body.textContent).toContain('sample-skill');
+      expect(document.body.textContent).toContain('machine-skill');
+
+      await act(async () => textarea.edit('', 0));
+      await act(async () => {});
+      await act(async () => textarea.edit('¥sample', 7));
+      await act(async () => {});
+      await act(async () => {});
+      expect(document.body.textContent).toContain('sample-skill');
+      expect(document.body.textContent).not.toContain('machine-skill');
+      await act(async () => {
+        textarea.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
+      });
+      expect(textarea.value.trimEnd()).toBe('$sample-skill');
+
+      await act(async () => {});
+      await submit('button');
+      expect(submitted).toEqual([
+        [
+          expect.objectContaining({
+            type: 'text',
+            text: 'use /sample-skill [Skill Path](.agents/skills/sample-skill/SKILL.md)',
+          }),
+        ],
+      ]);
+    }
+  );
+
+  it('keeps a no-project session free of project skill scans', async () => {
+    const store = getDefaultStore();
+    const workspaceId = 'workspace-no-project-skills';
+    const sessionId = `no-project-skill-${++nextSession}`;
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(currentWorkspaceIdAtom, workspaceId as never);
+    const control = vi.fn(async (request: { type: string }) => {
+      if (request.type === 'local-project/list-global-skills') {
+        return {
+          ok: true,
+          type: request.type,
+          result: {
+            groups: [
+              {
+                scope: 'global',
+                dir: '~/.agents/skills',
+                truncated: false,
+                skills: [
+                  {
+                    id: 'machine-skill',
+                    name: 'machine-skill',
+                    relativePath: '~/.agents/skills/machine-skill/SKILL.md',
+                    absolutePath: '~/.agents/skills/machine-skill/SKILL.md',
+                    isSymlink: false,
+                  },
+                ],
+              },
+            ],
+            contentFingerprint: 'global-fingerprint',
+          },
+        };
+      }
+      throw new Error(`Unexpected local project control request: ${request.type}`);
+    });
+    store.set(runtimeAtom, {
+      workspaceId,
+      sendResources: resources,
+      requestLocalProjectControl: control,
+    } as never);
+
+    const textarea = await renderComposer({
+      sessionId,
+      onSendMessage: async () => true,
+      overrides: { initialInputText: '' },
+    });
+    textarea.focus();
+    textarea.type('¥');
+    await act(async () => {});
+    await act(async () => {});
+
+    expect(control.mock.calls.map(([request]) => (request as { type: string }).type)).toEqual([
+      'local-project/list-global-skills',
+    ]);
+    expect(document.body.textContent).toContain('machine-skill');
   });
 
   async function submit(source: 'keyboard' | 'button') {
@@ -1031,7 +1295,10 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(textarea.value).toBe('Prefix ' + original);
   });
 
-  async function scheduledComposer(fail: boolean) {
+  async function scheduledComposer(
+    fail: boolean,
+    { repeat, schedules = 3 }: { repeat?: unknown; schedules?: number } = {}
+  ) {
     const store = getDefaultStore();
     store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'workspace-upload' as never);
@@ -1039,7 +1306,7 @@ describe('SessionChatInputArea submission feedback', () => {
       id: 'machine-1',
       ownerUserId: 'user-1',
       timeZone: 'Asia/Shanghai',
-      protocolCapabilities: { schedules: 3 },
+      protocolCapabilities: { schedules },
     } as MachineMeta;
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();
@@ -1073,6 +1340,7 @@ describe('SessionChatInputArea submission feedback', () => {
         scheduleId: 'scheduled-test',
         activationId: 'activation',
         activityId: 'create',
+        ...(repeat ? { repeat } : {}),
       })
     );
     const composerRef = createRef<SessionChatInputAreaHandle>();
@@ -1110,6 +1378,53 @@ describe('SessionChatInputArea submission feedback', () => {
   const openScheduleEdit = async () => {
     await act(async () => scheduledActionButton()!.click());
   };
+
+  const pressSend = () =>
+    act(async () => {
+      container!.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click();
+    });
+
+  it('saves a repeating send as an interval schedule for this chat, first sent at the chosen time', async () => {
+    const h = await scheduledComposer(false, {
+      repeat: { every: 3, unit: 'days' },
+      schedules: 5,
+    });
+    await pressSend();
+    const saved = await h.repository.read('scheduled-test');
+    expect(saved?.definition.trigger).toEqual({
+      kind: 'interval',
+      everyMs: 3 * 86_400_000,
+      anchorAt: '2099-01-01T00:00:00.000Z',
+    });
+    // A complete message is consumed by its first dispatch, so it must not be one.
+    expect(saved?.message).toBeUndefined();
+    expect(saved?.prompt).toBe('focus regression draft');
+    expect(saved?.definition.destination.kind).toBe('existing_session');
+    expect((await h.repository.list())[0]?.scheduledMessage).toBeUndefined();
+    expect(h.ordinary).toEqual([]);
+    expect(composerIn(container!).value).toBe('');
+  });
+
+  it('keeps the draft instead of dropping a reference from a repeating send', async () => {
+    const h = await scheduledComposer(false, {
+      repeat: { every: 3, unit: 'days' },
+      schedules: 5,
+    });
+    await act(async () => {
+      h.composerRef.current!.addCommentReference({
+        source: 'lody',
+        path: 'notes.ts',
+        lineNumber: 1,
+        side: 'additions',
+        commentBody: 'Review this',
+        authorName: 'Reviewer',
+      });
+    });
+    await pressSend();
+    expect(await h.repository.read('scheduled-test')).toBeNull();
+    expect(h.ordinary).toEqual([]);
+    expect(composerIn(container!).value).toBe('focus regression draft');
+  });
 
   it('schedules complete content without sending now and clears only after durable acceptance', async () => {
     const h = await scheduledComposer(false);
@@ -1531,6 +1846,74 @@ describe('SessionChatInputArea submission feedback', () => {
       await act(async () => acceptance.resolve(true));
       expect(submissions).toHaveLength(1);
       expect(submissions[0][2]?.mcpServerIds).toEqual(['files']);
+    });
+
+    it('asks before sending when the execution machine reports a selected server cannot load', async () => {
+      const submissions: Parameters<SessionChatInputAreaProps['onSendMessage']>[] = [];
+      const onSendMessage: SessionChatInputAreaProps['onSendMessage'] = async (...args) => {
+        submissions.push(args);
+        return false; // Keep the draft so each choice is observed on its own.
+      };
+      const openSettings = vi.fn();
+      const mcpAttention = {
+        machineName: 'Tonbo',
+        remote: true,
+        issuesFor: (ids: readonly McpServerId[]) =>
+          ids.includes('search' as McpServerId)
+            ? [{ serverId: 'search', serverName: 'PostHog', state: 'needs_sign_in' as const }]
+            : [],
+        openSettings,
+      };
+      const sessionId = `mcp-attention-${++nextSession}`;
+      await renderComposer({
+        sessionId,
+        onSendMessage,
+        overrides: { mcp: mcp(['files', 'search']), mcpAttention },
+      });
+      const choose = async (label: string) => {
+        const button = [...document.querySelectorAll('button')].find(
+          (candidate) => candidate.textContent === label
+        );
+        if (!button) throw new Error(`Missing ${label}`);
+        await act(async () => button.click());
+      };
+
+      await submit('keyboard');
+      expect(submissions).toEqual([]);
+      expect(document.body.textContent).toContain(
+        'PostHog is selected, but Tonbo is not signed in.'
+      );
+      // Tonbo is another machine: a sign-in on this one would not reach it.
+      expect(document.querySelector('[data-mcp-remote-hint]')?.textContent).toBe(
+        'Sign-in has to happen on Tonbo; signing in on this machine does not make it available there.'
+      );
+      await choose('Cancel');
+      expect(submissions).toEqual([]);
+      expect(composerIn(container!).value).toBe('focus regression draft');
+
+      await submit('keyboard');
+      await choose('Send without them');
+      expect(submissions).toHaveLength(1);
+      expect(submissions[0][2]?.mcpServerIds).toEqual(['files']);
+
+      await submit('keyboard');
+      await choose('Send anyway');
+      expect(submissions).toHaveLength(2);
+      expect(submissions[1][2]?.mcpServerIds).toEqual(['files', 'search']);
+
+      await submit('keyboard');
+      await choose('Open MCP settings');
+      expect(openSettings).toHaveBeenCalledWith('search');
+      expect(submissions).toHaveLength(2);
+
+      // Unknown states never pretend to be failures: a selection without issues sends at once.
+      await renderComposer({
+        sessionId,
+        onSendMessage,
+        overrides: { mcp: mcp(['files']), mcpAttention },
+      });
+      await submit('keyboard');
+      expect(submissions).toHaveLength(3);
     });
   });
 
@@ -2295,5 +2678,132 @@ describe('SessionChatInputArea submission feedback', () => {
       expect(emptyComposer.value).toBe('');
       expect(probed.every((i) => i >= 8)).toBe(true);
     });
+  });
+
+  it('restores a failed pending send into the composer, allows removing the broken image, and resends without re-uploading ready images', async () => {
+    const sessionId = 'session-restore-failed' as SessionId;
+    clearSessionChatInputDrafts(sessionId);
+    const sent: Array<{
+      blocks: SessionInputBlock[];
+      attachmentsCount: number;
+    }> = [];
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        createElement(SessionChatInputArea, {
+          ref: composerRef,
+          session: {
+            id: sessionId,
+            machineId: 'machine-1' as never,
+            userId: 'user-1',
+            status: { type: 'idle' },
+            isArchived: false,
+            createdAt: '2026-09-15T00:00:00.000Z',
+            cliType: 'claude',
+            agentType: 'claude-code',
+            agentConfigId: 'agent-1',
+          },
+          isDark: false,
+          isEmptyConversation: false,
+          selectedModeId: null,
+          selectedModelId: null,
+          modeOptions: [],
+          modelOptions: [],
+          configOptionSelectors: [],
+          configOptionValues: {},
+          onModeChange: () => undefined,
+          onModelChange: () => undefined,
+          onConfigOptionChange: () => undefined,
+          onSendMessage: async (blocks, _role, options) => {
+            sent.push({
+              blocks,
+              attachmentsCount: options?.attachments?.length ?? 0,
+            });
+            return true;
+          },
+          onStop: () => undefined,
+        })
+      );
+    });
+
+    const okFile = new File(['ok'], 'ok.png', { type: 'image/png' });
+    const badFile = new File(['bad'], 'broken.png', { type: 'image/png' });
+    let restored = false;
+    await act(async () => {
+      restored = composerRef.current!.restorePendingSendDraft({
+        text: 'Inspect this screenshot',
+        mentions: [],
+        images: [
+          {
+            localId: 'img-ok',
+            previewUrl: 'blob:ok',
+            ownsPreviewUrl: true,
+            file: okFile,
+            source: 'restored',
+            status: 'uploaded',
+            progress: 100,
+            uploaded: {
+              imageId: 'uploaded-img-1',
+              mimeType: 'image/png',
+              fileName: 'ok.png',
+              sizeBytes: 2,
+            },
+          },
+          {
+            localId: 'img-broken',
+            previewUrl: 'blob:broken',
+            ownsPreviewUrl: true,
+            file: badFile,
+            source: 'restored',
+            status: 'failed',
+            progress: 0,
+            error: 'Upload failed',
+          },
+        ],
+        files: [],
+        commentReferences: [],
+        visualAnnotationReferences: [],
+      });
+    });
+
+    expect(restored).toBe(true);
+    const composer = composerIn(container);
+    expect(composer.value).toBe('Inspect this screenshot');
+    expect(container.querySelectorAll('img[alt="ok.png"]')).toHaveLength(1);
+    expect(container.querySelectorAll('img[alt="broken.png"]')).toHaveLength(1);
+    expect(container.querySelectorAll('button[aria-label="Retry upload"]')).toHaveLength(1);
+
+    // Remove the failed image (second remove button) and resend.
+    const removeButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[aria-label="Remove image"]')
+    );
+    expect(removeButtons).toHaveLength(2);
+    await act(async () => {
+      removeButtons[1]!.click();
+    });
+    expect(container.querySelectorAll('img[alt="broken.png"]')).toHaveLength(0);
+    expect(container.querySelectorAll('img[alt="ok.png"]')).toHaveLength(1);
+
+    const sendButton = container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!;
+    await act(async () => {
+      sendButton.click();
+    });
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.attachmentsCount).toBe(0);
+    expect(sent[0]!.blocks).toEqual([
+      {
+        type: 'image',
+        imageId: 'uploaded-img-1',
+        mimeType: 'image/png',
+        fileName: 'ok.png',
+        sizeBytes: 2,
+      },
+      { type: 'text', text: 'Inspect this screenshot' },
+    ]);
   });
 });

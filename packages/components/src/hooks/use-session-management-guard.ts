@@ -59,12 +59,23 @@ export function useSessionManagementGuard(runtime: WorkspaceRuntime | null) {
           deny();
       };
       assertScope();
-      const entries = await Promise.all(
-        [...new Set(sessionIds)].map(async (id) => ({
-          id,
-          entry: await runtime.repo.getDocMeta(getSessionRoomId(id)),
-        }))
-      );
+      const uniqueIds = [...new Set(sessionIds)];
+      const entries =
+        uniqueIds.length > 1 && typeof runtime.repo.getDocMetaMany === 'function'
+          ? await (async () => {
+              const roomIds = uniqueIds.map((id) => getSessionRoomId(id));
+              const snapshots = await runtime.repo.getDocMetaMany(roomIds);
+              return uniqueIds.map((id, index) => ({
+                id,
+                entry: snapshots.get(roomIds[index]!),
+              }));
+            })()
+          : await Promise.all(
+              uniqueIds.map(async (id) => ({
+                id,
+                entry: await runtime.repo.getDocMeta(getSessionRoomId(id)),
+              }))
+            );
       assertScope();
       const access = latest.current;
       for (const { id, entry } of entries) {
@@ -76,7 +87,8 @@ export function useSessionManagementGuard(runtime: WorkspaceRuntime | null) {
             access.machines.visibleMachineIds,
             access.projects.visibleLocalProjectKeys,
             store.get(userAtom)?.id ?? runtime.accountId,
-            access.machines.ownedMachineIds
+            access.machines.ownedMachineIds,
+            access.machines.openLocalProjectMachineIds
           )
         )
           continue;

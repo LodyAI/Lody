@@ -7,9 +7,9 @@ import type { MobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { isSymbolFontFamily } from '@/lib/local-fonts';
 import {
   SETTINGS_DEFAULT_TAB,
-  SETTINGS_TAB_CONFIGS,
+  SETTINGS_TAB_PARENTS,
   type SettingsTabId,
-} from '@/components/settings/settings-tabs';
+} from '@/components/settings/settings-tab-ids';
 import { workspaceSwitchRevisionAtom } from './workspace-context';
 
 /** Automatically load external HTTPS images in GitHub review content on this device. */
@@ -190,10 +190,18 @@ export const extendedCodeLanguagesEnabledAtom = atom(
   }
 );
 
+/** The part of Settings > Encryption to show first. */
+export type EncryptionSettingsSection = 'devices' | 'recovery' | 'security';
+export const parseEncryptionSettingsSection = (
+  value: unknown
+): EncryptionSettingsSection | undefined =>
+  value === 'devices' || value === 'recovery' || value === 'security' ? value : undefined;
+
 type SettingsContext = {
   machineId?: MachineId | null;
   projectKey?: string | null;
   machineOwnerUserId?: string | null;
+  encryptionSection?: EncryptionSettingsSection | null;
 };
 
 type SettingsLocation = SettingsContext & {
@@ -239,7 +247,14 @@ export const settingsDialogOpenAtom = atom(
     const navigation = get(settingsNavigationAtom);
     set(
       settingsNavigationAtom,
-      open ? { ...navigation, open } : { ...navigation, open, past: [], future: [] }
+      open
+        ? { ...navigation, open }
+        : {
+            open,
+            location: { ...navigation.location, plugin: null },
+            past: [],
+            future: [],
+          }
     );
   }
 );
@@ -255,6 +270,9 @@ export const settingsSelectedProjectKeyAtom = atom(
 );
 export const settingsMachineOwnerFilterAtom = atom(
   (get) => get(settingsLocationAtom).machineOwnerUserId ?? null
+);
+export const settingsEncryptionSectionAtom = atom(
+  (get) => get(settingsLocationAtom).encryptionSection ?? null
 );
 
 // Route-based settings can seed resource targets without adding desktop history.
@@ -294,6 +312,7 @@ const changeDesktopSettingsLocationAtom = atom(
       (current.machineId ?? null) === (next.machineId ?? null) &&
       (current.projectKey ?? null) === (next.projectKey ?? null) &&
       (current.machineOwnerUserId ?? null) === (next.machineOwnerUserId ?? null) &&
+      (current.encryptionSection ?? null) === (next.encryptionSection ?? null) &&
       current.plugin?.pluginId === next.plugin?.pluginId &&
       current.plugin?.page === next.plugin?.page
     ) {
@@ -327,7 +346,7 @@ function getSettingsParent(location: SettingsLocation): SettingsLocation | undef
     return { ...location, machineId: null };
   }
   if (location.tab === 'plugins' && location.plugin) return { tab: 'plugins' };
-  const parent = SETTINGS_TAB_CONFIGS.find((tab) => tab.id === location.tab)?.parent;
+  const parent = SETTINGS_TAB_PARENTS[location.tab];
   return parent ? { tab: parent } : undefined;
 }
 
@@ -380,8 +399,8 @@ export const electronSessionCompletionNotificationsEnabledAtom = atomWithStorage
   true
 );
 
-// Desktop app, per computer: while this window is focused, the Host that finishes
-// one of your turns skips the mobile push (published as `desktop-foreground` presence).
+// Desktop app, per computer: while the app is open (computer awake and unlocked), Hosts
+// skip your mobile pushes (published as `desktop-foreground` presence).
 export const electronSuppressMobilePushWhenFocusedAtom = atomWithStorage<boolean>(
   'lody-electron-suppress-mobile-push-when-focused',
   true
@@ -550,6 +569,16 @@ export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
 
+/**
+ * The Lody Agent Spotlight modal is strictly an opt-in Beta announcement.
+ * Requiring both the feature gate and the explicit Beta opt-in guarantees that
+ * promoting Lody Agent to default-on never fires an unsolicited modal on
+ * workspace load for users who did not opt into Beta.
+ */
+export const lodyAgentSpotlightEnabledAtom = atom(
+  (get) => get(lodyAgentFeatureEnabledAtom) && get(lodyAgentBetaEnabledAtom)
+);
+
 export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v1';
 
 export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
@@ -581,6 +610,20 @@ export const cloudMachinesBetaEnabledAtom = atomWithStorage<boolean>(
 
 export const cloudMachinesDeveloperGateAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
+);
+
+export const RUST_DAEMON_BETA_STORAGE_KEY = 'lody-rust-daemon-beta-enabled';
+
+/** Install commands for new machines use the experimental Rust daemon while this is on. */
+export const rustDaemonBetaEnabledAtom = atomWithStorage<boolean>(
+  RUST_DAEMON_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const rustDaemonDeveloperGateAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(rustDaemonBetaEnabledAtom)
 );
 
 export type MachinePairingDialogRequest =

@@ -18,6 +18,7 @@ import {
   githubMergePullRequest,
   githubSetPullRequestState,
   isGitHubAutoMergeCleanStatusError,
+  type GitHostEnvironmentDeployment,
   type GitHubCheckRunsSummary,
   type GitHubIssueComment,
   type GitHubMergeMethod,
@@ -32,6 +33,7 @@ import {
   setSessionPrMergeFailed,
   setSessionPrMergedOptimistic,
   setSessionPrMerging,
+  setSessionPrQueuedOptimistic,
 } from '@/atoms/session-pr-merge-status';
 import {
   isGitHubOperationTokenConnectionLostError,
@@ -78,32 +80,27 @@ export interface GitHubPrDetailsData {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  environments?: GitHostEnvironmentDeployment[];
 }
 
 export type PrAutoMergeOutcome = 'auto-merge-enabled' | 'enqueued' | 'merged';
 
-export interface UseGitHubPrDetailsResult {
+export interface PrDetailsBaseResult {
   canWrite: boolean;
   state: GitHubPrDetailsState;
   data: GitHubPrDetailsData | null;
   error: Error | null;
-  checksPermissionError: boolean;
   /** True while any slice is being revalidated in the background. */
   isRevalidating: boolean;
-  /** Fetch every slice from GitHub while bypassing the browser HTTP cache. */
+  /** Fetch fresh PR/MR details from the host. */
   refresh: () => Promise<GitHubPrDetailsData | null>;
-  /** Fetch a fresh PR head + its check runs. Rejects instead of returning
-   * cached checks when either GitHub read fails. */
+  /** Fetch fresh PR/MR head + checks. Rejects instead of returning cached checks on failure. */
   refreshCheckRuns: () => Promise<GitHubPrDetailsData | null>;
   postComment: (body: string) => Promise<void>;
   isPostingComment: boolean;
-  /** Resolves true only when GitHub merged the PR. */
+  /** Resolves true when merged, 'enqueued' when added to a merge queue, or false if not merged. */
   mergePullRequest: (method: GitHubMergeMethod) => Promise<boolean | 'enqueued'>;
   isMerging: boolean;
-  enableAutoMerge: (method: GitHubMergeMethod) => Promise<PrAutoMergeOutcome | false>;
-  disableAutoMerge: () => Promise<boolean>;
-  dequeuePullRequest: () => Promise<boolean>;
-  isUpdatingMergeQueue: boolean;
   setPullRequestState: (state: 'open' | 'closed') => Promise<void>;
   isUpdatingState: boolean;
   /** Resolves true only when the ready-for-review transition landed. */
@@ -111,11 +108,16 @@ export interface UseGitHubPrDetailsResult {
   isMarkingReady: boolean;
   deleteBranch: () => Promise<void>;
   isDeletingBranch: boolean;
-  /** `null` while we haven't checked yet (or the check doesn't apply — PR
-   *  still open, etc.), `true` when the head ref is confirmed present on
-   *  GitHub, `false` when the branch is gone (never existed, already
-   *  deleted, or we just deleted it via `deleteBranch`). */
+  /** `null` while unchecked/inapplicable, `true` when confirmed present, `false` when gone. */
   branchExists: boolean | null;
+}
+
+export interface UseGitHubPrDetailsResult extends PrDetailsBaseResult {
+  checksPermissionError: boolean;
+  enableAutoMerge: (method: GitHubMergeMethod) => Promise<PrAutoMergeOutcome | false>;
+  disableAutoMerge: () => Promise<boolean>;
+  dequeuePullRequest: () => Promise<boolean>;
+  isUpdatingMergeQueue: boolean;
 }
 
 export interface UseGitHubPrDetailsInput {
@@ -1142,6 +1144,12 @@ export function useGitHubPrDetails({
         if (!result.merged) {
           if (target.sessionId) clearSessionPrMergeStatus(store, target.sessionId, 'merging');
           if (!result.queued) return false;
+          if (target.sessionId) {
+            setSessionPrQueuedOptimistic(store, target.sessionId, {
+              prNumber: target.prNumber,
+              repoFullName: target.repoFullName,
+            });
+          }
           const stillViewingSamePr = applyOptimisticPrUpdate(target, (pr) => ({
             ...pr,
             mergeQueue: {
@@ -1230,6 +1238,12 @@ export function useGitHubPrDetails({
               }),
             target.repositoryId
           );
+          if (result.queued && target.sessionId) {
+            setSessionPrQueuedOptimistic(store, target.sessionId, {
+              prNumber: target.prNumber,
+              repoFullName: target.repoFullName,
+            });
+          }
           const stillViewingSamePr = applyOptimisticPrUpdate(target, (pr) => ({
             ...pr,
             ...(result.queued
@@ -1270,6 +1284,12 @@ export function useGitHubPrDetails({
             return commitMergedPr(target) ? 'merged' : false;
           }
           if (!mergeResult.queued) return false;
+          if (target.sessionId) {
+            setSessionPrQueuedOptimistic(store, target.sessionId, {
+              prNumber: target.prNumber,
+              repoFullName: target.repoFullName,
+            });
+          }
           const stillViewingSamePr = applyOptimisticPrUpdate(target, (pr) => ({
             ...pr,
             mergeQueue: {
@@ -1360,9 +1380,16 @@ export function useGitHubPrDetails({
     [runPullRequestNodeMutation]
   );
 
-  const dequeuePullRequest = useCallback(
-    () =>
-      runPullRequestNodeMutation(githubDequeuePullRequest, (pr) => ({
+  const dequeuePullRequest = useCallback(() => {
+    const targetSessionId = sessionId;
+    return runPullRequestNodeMutation(
+      async (token, pullRequestNodeId) => {
+        await githubDequeuePullRequest(token, pullRequestNodeId);
+        if (targetSessionId) {
+          clearSessionPrMergeStatus(store, targetSessionId, 'queued');
+        }
+      },
+      (pr) => ({
         ...pr,
         mergeQueue: {
           ...pr.mergeQueue,
@@ -1370,9 +1397,9 @@ export function useGitHubPrDetails({
           inQueue: false,
           entry: null,
         },
-      })),
-    [runPullRequestNodeMutation]
-  );
+      })
+    );
+  }, [runPullRequestNodeMutation, sessionId, store]);
 
   const setPullRequestState = useCallback(
     async (nextState: 'open' | 'closed') => {

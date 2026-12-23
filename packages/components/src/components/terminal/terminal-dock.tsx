@@ -6,12 +6,14 @@ import {
 import { ChevronDown, Plus, TerminalSquare, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
 import { useSetAtom } from 'jotai';
+import i18next from 'i18next';
+import { useTranslation } from 'react-i18next';
 import { usePostHog } from '@/lib/posthog-context';
 import * as stylex from '@stylexjs/stylex';
 import { control, space } from '@lody/ui/tokens/scales.stylex';
 
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { LocalTerminalPanel } from './local-terminal-panel';
 import {
   terminalControllerAtom,
@@ -243,6 +245,13 @@ function formatTerminalError(error: unknown): string {
   if (message.includes('session_machine_mismatch')) {
     return 'Terminal is only available on the machine that owns this session.';
   }
+  // Producer: `terminal-workdir-resolver.ts` (`workdir_unavailable:workspace_reclaimed:`).
+  if (message.includes('workspace_reclaimed')) {
+    return i18next.t(
+      'sessions.terminal.workspaceReclaimed',
+      'This conversation’s workspace was reclaimed to free disk space. Send a message to restore it.'
+    );
+  }
   if (message.includes('workdir_unavailable')) {
     return 'Session workdir is unavailable.';
   }
@@ -270,6 +279,7 @@ export function TerminalDock({
   defaultView,
   className,
 }: TerminalDockProps) {
+  const { t } = useTranslation();
   const postHog = usePostHog();
   const [terminals, setTerminals] = useState<TerminalSnapshot[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -665,7 +675,7 @@ export function TerminalDock({
                         </button>
                         <button
                           type="button"
-                          aria-label="Close terminal"
+                          aria-label={t('sessions.terminal.close', 'Close terminal')}
                           onClick={() => handleCloseTerminal(term.terminalId)}
                           {...stylex.props(
                             styles.close,
@@ -681,10 +691,12 @@ export function TerminalDock({
               {sessionId ? (
                 <button
                   type="button"
-                  aria-label="New terminal"
+                  aria-label={t('sessions.terminal.new', 'New terminal')}
                   title={
                     terminalLimitReached
-                      ? `Limit ${TERMINAL_MAX_PER_SESSION} terminals per session`
+                      ? t('sessions.terminal.limit', 'Limit {{max}} terminals per session', {
+                          max: TERMINAL_MAX_PER_SESSION,
+                        })
                       : undefined
                   }
                   disabled={!canOpenTerminal || isOpeningTerminal}
@@ -706,7 +718,7 @@ export function TerminalDock({
             {/* Collapse the whole dock back down. */}
             <button
               type="button"
-              aria-label="Hide panel"
+              aria-label={t('sessions.terminal.hidePanel', 'Hide panel')}
               onClick={toggleDock}
               {...stylex.props(styles.action, styles.actionHover)}
             >
@@ -731,7 +743,9 @@ export function TerminalDock({
             ) : (
               <div {...stylex.props(styles.empty, Boolean(terminalError) && styles.error)}>
                 {terminalError ??
-                  (isLoadingTerminals ? 'Loading terminals...' : 'No terminal open')}
+                  (isLoadingTerminals
+                    ? t('sessions.terminal.loading', 'Loading terminals...')
+                    : t('sessions.terminal.empty', 'No terminal open'))}
               </div>
             )}
           </div>

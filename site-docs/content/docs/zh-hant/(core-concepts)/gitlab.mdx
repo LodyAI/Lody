@@ -1,0 +1,160 @@
+---
+title: GitLab 整合
+description: 依機器接入 gitlab.com 與自部署 GitLab 實例，支援自動偵測內網主機、應用程式內 MR 審查、託管工作樹、GitLab 自動交付與純本機憑證隔離。
+---
+
+# GitLab 整合
+
+Lody 為 **`gitlab.com`** 與 **自部署 GitLab** 提供原生依機器整合支援，完整相容企業內網網域、自訂連接埠、相對子路徑（如 `/gitlab`）、多層巢狀子群組、SSH 主機別名與企業私有 CA 憑證。
+
+與工作區級的 [GitHub 整合](/zh-hant/docs/github)不同，GitLab 實例依機器設定，所有請求均由該機器上的 Lody Daemon 直接發往你的 GitLab 伺服器。因此位於 VPN 或公司內網後的私有 GitLab 無需暴露公網即可直接使用，同時也完整支援純本機開源建置。
+
+<Callout type="info" title="憑證只儲存在本機">
+  Personal Access Token 僅儲存在目標機器的 `~/.lody/git-host-credentials.json`（權限 `0600`）。Token 不會進入工作區同步資料、不會上傳到 Lody 雲端，也禁止在檔案預覽中讀取。
+</Callout>
+
+## 設定方式
+
+<SettingsSpotlightPreview locale="zh-hant" target="git-gitlab" />
+
+你可以在桌面端、Web 或行動端的設定介面中設定，也可以直接在無介面伺服器上透過 CLI 完成接入。
+
+<Tabs items={['設定介面', 'CLI']}>
+<Tab value="設定介面">
+
+<Steps>
+<Step>
+
+### 1. 開啟 GitLab 設定並選擇目標機器
+
+進入 **設定 → Git 整合 → GitLab**（桌面端、Web、iOS 與 Android 均支援），在頂部選擇需要設定的目標機器。
+
+</Step>
+<Step>
+
+### 2. 檢視自動發現的 GitLab 實例
+
+Lody 會從該機器的四個本機來源自動偵測候選主機：
+
+- 已註冊的[本機專案](/zh-hant/docs/local-project)的 Git remote
+- 本機 `glab` CLI 設定（`glab-cli/config.yml`）
+- `~/.ssh/config` 中的 `Host` / `HostName` 別名對應
+- `GITLAB_HOST` 環境變數
+
+**GitLab 實例** 清單優先展示已連線的主機。點擊未連線實例可複用既有憑證或填寫 Personal Access Token；點擊實例右側 **…** 可測試連通性或修改設定。
+
+</Step>
+<Step>
+
+### 3. 手動新增或自訂實例
+
+點擊 **新增實例**（或既有項目的 **設定**）設定詳細參數：
+
+- **服務位址（Base URL）**：如 `https://gitlab.com`、`https://git.corp.internal:8443` 或 `https://corp.example.com/gitlab`
+- **SSH 主機別名**：對應到同一 GitLab 實例的額外 SSH 主機名稱或 `~/.ssh/config` 別名
+- **驗證方式**：`auto`（預設）、`pat`、`env` 或 `cli`
+- **自訂環境變數**：使用 `env` 或 `auto` 時優先讀取的環境變數名稱
+- **TLS 選項**：企業私有 CA PEM 憑證路徑，或僅對該實例生效的略過 TLS 校驗開關
+
+隨時可點擊 **測試連線** 驗證連通性、目前帳號與伺服器端版本。
+
+</Step>
+<Step>
+
+### 4. 開啟新對話可用的 GitLab 專案
+
+在 **GitLab 專案** 中搜尋或翻頁，打開需要在新對話選擇器中出現的專案開關。選擇依工作區和機器分別儲存；關閉開關只會將其移出選擇器，不會影響 GitLab 儲存庫本身。
+
+</Step>
+</Steps>
+
+</Tab>
+<Tab value="CLI">
+
+在終端機或 SSH 工作階段中直接完成偵測、新增、測試與檢視：
+
+```bash
+# 偵測本機上的自部署 GitLab 候選主機
+lody git-host discover
+
+# 新增實例（透過 stdin 傳入 Token，避免落入指令歷史）
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "公司 GitLab" \
+  --ssh-host corp-gitlab \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+
+# 測試連通性與登入身份
+lody git-host test https://git.corp.internal/gitlab
+
+# 檢視已設定主機及即時狀態
+lody git-host list --probe
+```
+
+完整參數與子指令說明見 [CLI 指令參考](/zh-hant/docs/cli)。
+
+</Tab>
+</Tabs>
+
+## PAT 權限與憑證解析順序
+
+### Personal Access Token 所需權限
+
+| 權限範圍 | 解鎖的能力 |
+| --- | --- |
+| `read_api` | 自動追蹤 Merge Request、同步 CI 管線狀態以及應用程式內唯讀檢視 MR |
+| `api` + `write_repository` | 應用程式內評論、回覆與解決討論、核准 / 取消核准、標記可審查、Merge / Squash / Rebase、關閉 / 重開，以及免手動 clone 的 GitLab 託管工作樹推送 |
+
+### 憑證解析順序（`auto` 模式）
+
+驗證方式保持預設的 `auto` 時，本機依以下順序解析憑證：
+
+1. `~/.lody/git-host-credentials.json` 中為該主機儲存的 Personal Access Token
+2. 自訂環境變數，或標準 `GITLAB_TOKEN` / `GL_TOKEN`（當 `GITLAB_HOST` 相符時）
+3. `glab` CLI 為該主機儲存的登入憑證
+
+## 應用程式內 MR 審查、託管工作樹與自動交付
+
+機器設定好 GitLab 主機後，無論是 Git remote 符合該主機的[本機專案](/zh-hant/docs/local-project)，還是在新建對話時直接選取的 GitLab 專案，都能獲得完整體驗：
+
+- **應用程式內 MR 審查分頁**：點擊任意 MR 徽標（`!iid`）、關聯 MR 或對話中的 GitLab MR 連結，即可直接在 Lody 內檢視 **Summary**、**Commits**、**Changes / Diff**、即時 **CI 管線作業**與程式碼討論（機器離線時自動回退到瀏覽器開啟）。
+- **審查與合併操作**：支援評論、回覆與解決討論、**核准 / 取消核准**、**標記為可審查**、**Merge / Squash / Rebase**、**關閉 / 重開**以及合併後刪除來源分支。
+- **免手動 Clone 的託管工作樹**：在新建對話直接選擇已啟用的 GitLab 儲存庫與基線分支。Lody 會在目標機器上維護共享 bare 儲存庫與獨立的工作階段[工作樹](/zh-hant/docs/worktrees)，並按次注入主機憑證與私有 CA 憑證，絕不把 Token 寫入 `.git/config`。
+- **自動關聯徽標與舊版相容**：側邊欄與工作階段頂欄即時同步 Open、Draft、Merged 與 Closed 狀態徽標，並自動相容較舊或介面受限的自部署 GitLab 版本。
+- **GitLab 自動交付（Auto Delivery）**：為 GitLab MR 工作階段開啟[自動交付](/zh-hant/docs/automations)，讓 Lody 自動建立或就緒草稿 MR、修復失敗的 CI 管線、解決合併衝突並推動 MR 自動合併。
+
+## 常見問題
+
+### Lody 雲端伺服器需要能存取我的內網自部署 GitLab 嗎？
+
+不需要。所有 GitLab 請求均由你目標機器上的 Lody Daemon 直接發起，位於 VPN 或企業內網中的私有實例無需暴露公網。
+
+### 我的 GitLab Token 儲存在哪裡？會同步到雲端嗎？
+
+Token 僅儲存在設定該主機的機器本機 `~/.lody/git-host-credentials.json`（權限 `0600`），不會進入工作區同步資料，也不會上傳到 Lody 雲端。當你從桌面端或行動端遠端設定另一台機器時，Token 透過加密封裝的機器通道傳輸，並在日誌中自動遮罩敏感資訊。
+
+### Git remote 使用了 `~/.ssh/config` 裡的 SSH 別名，能自動比對嗎？
+
+可以。自動偵測會讀取 `~/.ssh/config` 的 `Host` / `HostName` 對應，你也可以在 **SSH 主機別名** 欄位（或 CLI 的 `--ssh-host`）補充任意別名，讓 `git@corp-gitlab:platform/team/app.git` 準確對應到對應 GitLab 位址。
+
+### 內網自部署 GitLab 使用私有企業 CA 憑證怎麼辦？
+
+在實例設定的 **自訂 CA 憑證檔案路徑（PEM）** 填入企業 PEM 憑證路徑（或在 `lody git-host add` 傳入 `--ca-file /path/to/ca.pem`）。該憑證套件僅對該 GitLab 實例生效，無需全域關閉 TLS 校驗。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/automations" title="Automations 與自動交付">
+    讓 Lody 自動修復失敗的 GitLab CI 管線並推動 MR 合併。
+  </Card>
+  <Card href="/zh-hant/docs/worktrees" title="工作樹">
+    了解 GitLab 託管工作樹的目錄結構與封存清理規則。
+  </Card>
+  <Card href="/zh-hant/docs/cli" title="CLI 指令參考">
+    檢視 `lody git-host` 完整參數，用於腳本化或無頭伺服器接入。
+  </Card>
+  <Card href="/zh-hant/docs/github" title="GitHub 整合">
+    對比工作區級 GitHub App 整合與 Merge Queue 支援。
+  </Card>
+</Cards>

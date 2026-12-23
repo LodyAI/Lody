@@ -1,48 +1,12 @@
 /*
- * Reads Sorbet's machine-wide Host settings out of the harness store and
- * writes patches back through `sorbet.updateHostSettings`. Unlike the
- * sessionDefaults-backed controls, Host settings are per machine — there is
- * no profile/device split to reconcile, so the value is whatever the machine
- * last answered and a write is a single RPC.
+ * Reads Sorbet's machine-wide Host settings from the TanStack Query layer
+ * (`useSorbetHostSettings`) with serialized FIFO mutations and frame-0
+ * optimistic updates derived from the shared MutationCache.
  */
-import { useCallback } from 'react';
-import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/local-machine-rpc';
+import { useSorbetHostSettings, type SorbetHostSettingsState } from './sorbet';
 
-import { sorbet } from './sorbet';
-import { useHarness, type HostSettingsStatus } from './store';
-
-export interface HostSettings {
-  /** The machine's last answer; `null` until it reports (or read failed). */
-  settings: SorbetHostSettings | null;
-  /** Whether the machine speaks `sorbet/host-settings-*`; gates the controls. */
-  supported: boolean;
-  /** Lifecycle of the `sorbet/host-settings-get` read so loading never flashes as unsupported. */
-  status: HostSettingsStatus;
-  /** Whether the machine advertises `harnessFeedback` (Host settings v2+). */
-  feedbackSupported: boolean;
-  /** Whether updates may null a model reference to clear it (Host settings v3+). */
-  clearSupported: boolean;
-  /** Merge a patch on the machine and re-read. */
-  update: (patch: SorbetHostSettingsUpdate) => Promise<void>;
-  /** Re-read Host settings after a transient network failure. */
-  retry: () => void;
-}
+export type HostSettings = SorbetHostSettingsState;
 
 export function useHostSettings(): HostSettings {
-  const state = useHarness();
-  const update = useCallback(async (patch: SorbetHostSettingsUpdate) => {
-    await sorbet.updateHostSettings(patch);
-  }, []);
-  const retry = useCallback(() => {
-    sorbet.refreshHostSettings();
-  }, []);
-  return {
-    settings: state.hostSettings,
-    supported: state.hostSettingsSupported,
-    status: state.hostSettingsStatus,
-    feedbackSupported: state.harnessFeedbackSupported,
-    clearSupported: state.hostSettingsClearSupported,
-    update,
-    retry,
-  };
+  return useSorbetHostSettings();
 }

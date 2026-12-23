@@ -9,7 +9,7 @@ import {
   fetch as directFetch,
 } from 'undici';
 import { WebSocket, WebSocketServer } from 'ws';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as S from '@lody/shared';
 import { createLocalCloudPort } from '@lody/platform';
 import { encryptedRuntimeCloudPort } from '@/lib/e2ee/runtime-cloud-port';
@@ -30,11 +30,10 @@ vi.mock('./preview-tunnel-readiness', async (orig) => ({
   verifyPreviewTunnelRoundTrip: vi.fn(),
 }));
 
-const prevDispatcher = getGlobalDispatcher();
 const viewerDispatcher = new Agent({ connect: { lookup: previewTestLookup } });
-beforeAll(() => setGlobalDispatcher(viewerDispatcher));
+const viewerFetch: typeof directFetch = (input, init) =>
+  directFetch(input, { ...init, dispatcher: viewerDispatcher });
 afterAll(async () => {
-  setGlobalDispatcher(prevDispatcher);
   await viewerDispatcher.close();
 });
 
@@ -234,34 +233,37 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     ).rejects.toThrow('Remote preview authorization is unavailable.');
   });
 
-  it('coalesces reported preparation in background and joins Browser clicks', async () => {
-    const dl = Promise.withResolvers<void>();
-    const done = Promise.withResolvers<string>();
-    vi.mocked(ensureCloudflaredBinary).mockImplementationOnce(
-      async () => (dl.resolve(), done.promise)
-    );
+  it('keeps reports local until explicit sharing and serves the same viewer after a 429', async () => {
     const { service, state, changes } = setup();
     const req = createReq();
     const rep = { ...req, type: 'session/preview-candidate-report' as const };
-    expect((await service.reportCandidate(rep, userId)).success).toBe(true);
-    await dl.promise;
-    const preparing = state().connection;
-    expect(preparing?.status).toBe('creating');
-    expect((await service.reportCandidate(rep, userId)).success).toBe(true);
-    const opened = service.createPreview(req);
-    done.resolve('/synthetic/cloudflared');
-    expect(await opened).toMatchObject({
-      success: true,
-      connection: { status: 'active', endpointId: preparing?.endpointId },
+    const local = await service.acquireEndpoint(req);
+    const url = local.endpoint!.viewerUrl;
+    vi.mocked(startCloudflaredProcess).mockRejectedValueOnce(
+      new CloudflaredError('start', 'quick tunnel provisioning failed with status 429')
+    );
+    for (const path of ['/first', '/second']) {
+      expect(
+        (await service.reportCandidate({ ...rep, target: { ...req.target, path } })).success
+      ).toBe(true);
+      expect(state().candidate?.target.path).toBe(path);
+      expect(await (await viewerFetch(url)).text()).toBe('development server');
+    }
+    expect(changes.every((c) => !c.connection)).toBe(true);
+    const share = await service.createPreview({
+      ...req,
+      approval: { ...req.approval, source: 'share_action' },
     });
-    expect(
-      changes
-        .filter((c) => c.connection?.status === 'creating')
-        .every((c) => c.connection?.endpointId === preparing?.endpointId)
-    ).toBe(true);
+    expect(share).toMatchObject({
+      success: false,
+      error: 'tunnel_creation_failed',
+      message: expect.stringContaining('429'),
+    });
+    expect(await (await viewerFetch(url)).text()).toBe('development server');
+    expect((await service.createPreview(req)).success).toBe(true);
   });
 
-  it.each(['download', 'readiness', 'manual-readiness'] as const)(
+  it.each(['download', 'readiness'] as const)(
     'revokes pending %s without publishing a late active endpoint',
     async (phase) => {
       const entered = Promise.withResolvers<AbortSignal>();
@@ -283,23 +285,20 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
         );
       const { service, state, changes } = setup();
       const req = createReq();
-      if (phase !== 'manual-readiness')
-        await service.reportCandidate({ ...req, type: 'session/preview-candidate-report' }, userId);
-      const opening = phase === 'manual-readiness' ? service.createPreview(req) : undefined;
+      const opening = service.createPreview(req);
       const signal = await entered.promise;
-      const joined = opening ?? service.createPreview(req);
       expect(
         (await service.revokePreview({ ...req, type: 'session/preview-revoke' })).success
       ).toBe(true);
       expect(signal.aborted).toBe(true);
-      expect((await joined).success).toBe(false);
+      expect((await opening).success).toBe(false);
       expect(state().connection?.closedReason).toBe('revoked');
       expect(changes.some((c) => c.connection?.status === 'active')).toBe(false);
       if (phase !== 'download') await expect(fetch(proxyOrigin)).rejects.toThrow();
     }
   );
 
-  it('cancels queued preparation and invalidates in-flight/stale reports during cleanup and replacement', async () => {
+  it('cancels pending creation and invalidates in-flight/stale reports during cleanup and replacement', async () => {
     const entered = Promise.withResolvers<void>();
     vi.mocked(ensureCloudflaredBinary).mockImplementationOnce(async ({ signal }) => {
       entered.resolve();
@@ -312,7 +311,7 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     const rep = { ...req, type: 'session/preview-candidate-report' as const };
     const manual = q.service.createPreview(req);
     await entered.promise;
-    await q.service.reportCandidate(rep, userId);
+    await q.service.reportCandidate(rep);
     await q.service.closeAllActiveTunnelsForCleanup('queued cleanup');
     expect((await manual).success).toBe(false);
     expect(q.state().connection?.closedReason).toBe('session_ended');
@@ -324,7 +323,7 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     r.repo.getDocMeta.mockImplementationOnce(
       async () => (metaIn.resolve(), await metaGo.promise, { meta: r.meta() })
     );
-    const pendingReport = r.service.reportCandidate(rep, userId);
+    const pendingReport = r.service.reportCandidate(rep);
     await metaIn.promise;
     await r.service.closeAllActiveTunnelsForCleanup('cleanup during validation');
     metaGo.resolve();
@@ -343,6 +342,26 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     readGo.resolve();
     const [, current] = await Promise.all([oldRep, newRep]);
     expect(g.changes).toEqual([{ candidate: current.candidate }]);
+
+    const unapproved = setup();
+    await unapproved.service.reportCandidate(rep);
+    const fastReject = await unapproved.service.createPreview({
+      ...req,
+      approval: undefined as unknown as S.PreviewTargetApproval,
+    });
+    expect(fastReject).toMatchObject({
+      success: false,
+      error: 'user_confirmation_required',
+    });
+    const wrongTargetReject = await unapproved.service.createPreview({
+      ...req,
+      approval: { ...req.approval, target: { ...req.target, port: port + 1 } },
+    });
+    expect(wrongTargetReject).toMatchObject({
+      success: false,
+      error: 'target_changed',
+    });
+    expect(unapproved.state().connection).toBeUndefined();
   });
 
   it('shares machine slot limit across workspaces and releases slots on revoke and failed creation', async () => {
@@ -425,7 +444,9 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     );
     expect(stopTargetProcess).not.toHaveBeenCalled();
     await expect(fetch(proxyOrigin)).rejects.toThrow();
-    expect(await (await fetch(local.endpoint?.viewerUrl ?? '')).text()).toBe('development server');
+    expect(await (await viewerFetch(local.endpoint?.viewerUrl ?? '')).text()).toBe(
+      'development server'
+    );
 
     expect(
       (await service.revokePreview({ ...req, type: 'session/preview-revoke', stopProcess: true }))
@@ -433,9 +454,10 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     ).toBe(true);
     expect(state().connection?.status).toBe('closed');
     expect(stopTargetProcess).toHaveBeenCalledWith(
-      expect.objectContaining({ protocol: 'http', host: '127.0.0.1', port })
+      expect.objectContaining({ protocol: 'http', host: '127.0.0.1', port }),
+      sessionId
     );
-    await expect(fetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
+    await expect(viewerFetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
   });
 
   it('observes status without extending, renews matching endpoint for authorized callers, permits restart, and expires', async () => {

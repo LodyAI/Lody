@@ -543,6 +543,7 @@ export function PendingMessageRow({
   conversationFontSize = DEFAULT_CONVERSATION_FONT_SIZE,
   onNavigateSession,
   onRetry,
+  onEdit,
   onCancel,
   busy = false,
 }: {
@@ -553,6 +554,7 @@ export function PendingMessageRow({
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   busy?: boolean;
   onRetry: () => void;
+  onEdit?: () => void;
   onCancel: () => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -730,6 +732,11 @@ export function PendingMessageRow({
               <Button size="small" variant="ghost" disabled={busy} onClick={onCancel}>
                 {t(acceptedInput ? 'sessions.removeLocalInput' : 'sessions.cancelPendingSend')}
               </Button>
+              {failed && onEdit ? (
+                <Button size="small" variant="secondary" disabled={busy} onClick={onEdit}>
+                  {t('sessions.editPendingSend')}
+                </Button>
+              ) : null}
               {failed ? (
                 <Button size="small" disabled={busy} onClick={onRetry}>
                   {t('sessions.retryPendingSend')}
@@ -755,6 +762,7 @@ export function useSessionPendingMessages({
   showSenderIdentity = false,
   conversationFontSize,
   onNavigateSession,
+  onEditPendingSend,
 }: {
   sessionId: SessionId;
   history?: Pick<ConversationView, 'indexOf' | 'turn' | 'subscribe'> | null;
@@ -762,6 +770,8 @@ export function useSessionPendingMessages({
   showSenderIdentity?: boolean;
   conversationFontSize?: ConversationFontSize;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
+  /** Return a failed pending send back into the composer for editing. */
+  onEditPendingSend?: (send: PendingSessionSend) => void | Promise<boolean | void>;
 }) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const pendingSends = runtime?.pendingSends;
@@ -805,10 +815,11 @@ export function useSessionPendingMessages({
   }, [sends, sessionId, landedKey]);
   const delivered = useAtomValue(rpcDeliveredTurnsAtom);
   const action = useCallback(
-    async (send: PendingSessionSend, kind: 'retry' | 'cancel') => {
+    async (send: PendingSessionSend, kind: 'retry' | 'cancel' | 'edit') => {
       setBusy(send.id);
       try {
         if (kind === 'cancel') await pendingSends?.cancel(send.id);
+        else if (kind === 'edit') await onEditPendingSend?.(send);
         else pendingSends?.retry(send.id);
         setFailure(null);
       } catch (error) {
@@ -817,7 +828,7 @@ export function useSessionPendingMessages({
         setBusy(null);
       }
     },
-    [pendingSends, t]
+    [onEditPendingSend, pendingSends, t]
   );
   const rows = useMemo(
     () =>
@@ -834,11 +845,21 @@ export function useSessionPendingMessages({
             onNavigateSession={onNavigateSession}
             busy={busy === send.id}
             onRetry={() => void action(send, 'retry')}
+            onEdit={onEditPendingSend ? () => void action(send, 'edit') : undefined}
             onCancel={() => void action(send, 'cancel')}
           />
         ),
       })),
-    [pending, user, showSenderIdentity, conversationFontSize, onNavigateSession, busy, action]
+    [
+      pending,
+      user,
+      showSenderIdentity,
+      conversationFontSize,
+      onNavigateSession,
+      busy,
+      action,
+      onEditPendingSend,
+    ]
   );
   const failureNotice = useMemo(
     () =>

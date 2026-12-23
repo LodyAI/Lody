@@ -25,7 +25,7 @@
   Machine sharing is the shared `@lody/e2ee-machine-sharing` host, never a fabricated
   capability: core verifies policy signatures, pins and generations as on desktop. Its
   IndexedDB store is named per installation under the fixed namespace, its transport is
-  the device-authenticated relay, and generations come only from local ledger originals.
+  the device-authenticated relay, and generations come only from the verified local ledger state.
 - Tests use synthetic identities and intercepted I/O.
 
 - `personalEntry` is the sole application registry. Keep its Scope, executor
@@ -35,7 +35,10 @@
   never the final workspace ID before the server names it. `recordCreated` rewraps
   the same device/epoch material into the real workspace binding, writes the
   initial request and approval originals, and only then marks the entry pin ready.
-  Retrying the same intent never signs a second genesis.
+  Retrying an intent whose genesis was returned never signs another; an incomplete
+  preparation never returned may be signed again.
+- A retained, unconfirmed login opens only `ready` pins. Network calls await the live login,
+  bounded ([offline open](README.md#offline-open)).
 - Entry pins route an exact desktop offer; they grant no approval. Never clear a
   ready/pending pin to bypass replacement or missing native protection.
   Only `seal` and `openContent` may use `reuse-active`; all other entry calls
@@ -43,8 +46,8 @@
 - Access loss (`e2ee_device_revoked`/`e2ee_member_removed`) comes only from
   `E2eeAccessRefusal` (credential-bound, same account), runtime verified-ledger
   `revoked`, exact plain `Error(code)`, or a status missing this device. Confirmed
-  under a definite same-account session and matching ready/cancelled pin, it cancels
-  that pin (keeping offer/genesis) and retires the entry. A credential
+  under a definite same-account session and matching ready/cancelled pin (or pending
+  during a restore), it cancels that pin (keeping offer/genesis) and retires the entry. A credential
   `e2ee_device_revoked` history or snapshot read fails with that refusal and is never
   re-read under the account login (specs/e2ee/snapshot-join.md). Cloud calls
   time out at 30 s as retryable `unavailable` (never access loss), retrying only
@@ -57,8 +60,8 @@
 - Account pairing maps a named `workspace` to its `workspaceId` only after it matches the
   requester list's ID and genesis (`pairing-tampered` otherwise), and cancellation keeps
   its `expectedLookupId`. The relay parses the backend's exact reply DTOs; as on desktop, only
-  `e2ee_account_pairing_{disabled,rate_limited}` become typed `pairing-*` codes; all else
-  stays retryable. The approver offers every `ready` pin of the account (`listReady`),
+  `e2ee_account_pairing_{disabled,rate_limited}` become typed `pairing-*` codes, and
+  `_conflict` for an approver-shown code becomes `pairing-used`; all else stays retryable. The approver offers every `ready` pin of the account (`listReady`),
   opening unopened ones on demand; display names are best effort. Requester methods
   exist only when the host passes `requester`.
 - Every approval session comes from `approvalSession`: acquisition and operations
@@ -74,13 +77,12 @@
   Hosts without the port keep encrypted Streams RPC. `irohPath` must reach the
   existing portable session without opening an endpoint. See [transport composition](README.md#transport-composition).
 
-- `personalEntryRecovery` borrows the same registry/runtime as content. It exposes
-  only setup/restore commands, releases only its own setup reader and marks pins
-  ready only after a verified committed restore that installed the current epoch key;
-  it never creates a second host. A partial restore leaves the pin unready and its
-  journal partial, so the plan keeps offering the restore. A restore never routes to a
+- `personalEntryRecovery` borrows content's registry/runtime, never a second host. It exposes
+  only setup, restore, old-recovery-device revocation, abandonment and a verified device
+  list, releases only its own reader and marks pins ready only after a verified committed
+  restore, [partial ones included](README.md#partial-restore). A restore never routes to a
   cancelled pin's offer. Exact loss of a retained identity during restore cancels its
-  pin, and the engine retries once with the account offer so the host replaces it.
+  pin; for `e2ee_device_revoked` the engine retries once with the account offer.
 - `makeClientRecovery` and `makeRecoveryWorkspaces` bound remote Convex RPCs at 90 s
   including retry delays, so a dead WebSocket releases `commands` and `active`.
   File/passkey ceremonies stay uncapped. `makeRecoveryWorkspaces` unlocks the vault

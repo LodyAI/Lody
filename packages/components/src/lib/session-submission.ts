@@ -14,6 +14,7 @@ import {
   getSessionRoomId,
   getMachineRoomId,
   getServerNow,
+  isWorktreeSessionMeta,
   LEGACY_SESSION_HISTORY_BACKEND,
   machineSupportsE2eeRoostStreams,
   normalizeSessionTurnInputConfig,
@@ -97,11 +98,7 @@ function buildSessionCreateResult(
   if (payload.projectRun) {
     sessionMeta.projectRun = payload.projectRun;
   }
-  if (
-    payload.isWorktree === true ||
-    payload.project?.kind === 'github' ||
-    payload.project?.useWorktree === true
-  ) {
+  if (isWorktreeSessionMeta(payload)) {
     sessionMeta.isWorktree = true;
   }
   const baseBranch =
@@ -163,7 +160,24 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     // A new top-level conversation lands at the top of Status Focus. Sessions
     // opened by another conversation and child Tabs render nested under their
     // opener, so they keep no key and never reorder the root row.
-    if (!payload.parentSessionId && !payload.openedBySessionId && !payload.openedByRootSessionId) {
+    const parentId =
+      payload.parentConversationId === null
+        ? undefined
+        : (payload.parentConversationId ??
+          payload.openedByRootSessionId ??
+          payload.openedBySessionId);
+    if (payload.openedBySessionId) result.sessionMeta.openedBySessionId = payload.openedBySessionId;
+    if (payload.openedByRootSessionId)
+      result.sessionMeta.openedByRootSessionId = payload.openedByRootSessionId;
+    if (payload.parentConversationId !== undefined)
+      result.sessionMeta.parentConversationId = payload.parentConversationId;
+    if (!payload.parentSessionId && parentId) {
+      const parent = readSessionMeta(parentId);
+      if (parent?.isPinned && parent.pinSectionId && !parent.isArchived) {
+        result.sessionMeta.isPinned = true;
+        result.sessionMeta.pinSectionId = parent.pinSectionId;
+      }
+    } else if (!payload.parentSessionId) {
       const orderKey = payload.orderKey ?? planNewSessionOrderKey?.();
       if (orderKey) result.sessionMeta.orderKey = orderKey;
       if (payload.isPinned === true) {
@@ -205,7 +219,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
 
   const startSession = async (
     payload: SessionToCreate,
-    history: Omit<SessionHistoryInput, 'id'>,
+    history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     attachments?: SessionAttachmentDraft[]
   ): Promise<StartSessionResult> => {
     if (!runtime) {
@@ -220,7 +234,7 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     // archived).
     sessionMeta.lastMessageAt = getServerNow();
     const sessionRoomId = getSessionRoomId(sessionId);
-    const historyEntry = { ...history, id: uuidv4() } as SessionHistory;
+    const historyEntry = { ...history, id: history.id ?? uuidv4() } as SessionHistory;
     const inputConfig = normalizeSessionTurnInputConfig(historyEntry.inputConfig);
     const userId = historyEntry.userId?.trim();
     const timestamp = historyEntry.timestamp?.trim();

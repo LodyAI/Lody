@@ -93,8 +93,8 @@ this page is the full text of the rules summarised there.
   safe. `parseBrowserAddress` never routes LAN there and `PreviewTargetApproval.targetClass` is
   the literal `'loopback'`, but the CLI's `normalizeTarget` is the authoritative rejection.
   The public engine has NO network guard — no resolver check, no per-request hostname policy.
-  It is a sandboxed view with no preload, script injection, page capture, or agent tool, so
-  the only reader of what it renders is the person looking at it, and it is strictly less
+  It is a sandboxed view with no preload, script injection, or agent tool. Its only page
+  capture is the freeze frame `captureSnapshot` returns to the renderer, so the only reader of what it renders is the person looking at it, and it is strictly less
   capable than the user's own Chrome. The DNS guard it once had broke every fake-IP proxy user
   (Clash, Surge, sing-box, Shadowrocket — all their answers land in `198.18.0.0/15`) while
   protecting nothing. The engine split is therefore by hostname TEXT: a public name that
@@ -103,17 +103,17 @@ this page is the full text of the rules summarised there.
   A guard must return if the view gains a non-human READER, attached to that path rather than
   to human navigation. A non-human NAVIGATOR already exists and is handled here, not in
   Electron: a Managed Preview page is served by the agent machine, so the navigation requests
-  its injected script posts up (`handleManagedNavigationRequest`) are agent-authored. Those
-  carry `fromPageContent`, and `openAddress` refuses a private-LAN destination for them —
+  its injected script posts up (`onNavigationRequest`) are agent-authored. Those
+  carry `fromPage`, and `openAddress` refuses a private-LAN destination for them —
   public is an ordinary external link and loopback still needs its own approval in the managed
   branch, but a LAN address would open silently on the USER's network at a page's request.
   Only the address bar may reach one.
   The composer info-bar Browser action is an explicit candidate-navigation request, not merely a
   panel-open action. It opens the reported candidate even when another page is already visible.
-  An eligible local Agent report already starts background remote preparation using
-  the active Session owner's execution identity. The click joins that work or reuses
-  the resulting endpoint. It remains exact-target authorization when a new endpoint
-  is needed, without a confirmation dialog; the CLI accepts only LOOPBACK targets.
+  Reports validate and record loopback candidates without opening tunnels.
+  Same-machine desktop navigation acquires a local proxy. Remote navigation
+  authorizes the exact target and creates or reuses a Quick Tunnel. Sharing
+  from the desktop keeps the local viewer mounted even if tunnel creation fails.
   Enter on a typed loopback address and Share likewise authorize the exact target,
   without a second confirmation. No candidate is required for a user-started server.
   The approver is any authenticated user with Session machine/project access (machine owner or authorized team member; encrypted workspaces still require a verified writer role).
@@ -184,3 +184,63 @@ this page is the full text of the rules summarised there.
   exiting on `Escape`, outside clicks, annotation mode, or any blocking overlay detected by
   `lib/blocking-overlay.ts`. Static HTML file previews omit `focusCapture` and do not capture
   shortcuts or `Escape`.
+
+## Desktop public browser sessions & cookie import
+
+- **Shared persistent partition**: Desktop public-browser `WebContentsView` surfaces and their
+  OAuth popups share `PUBLIC_BROWSER_PARTITION` (`persist:lody-public-browser`, defined in
+  `apps/electron/src/main/services/public-browser-state.ts`). This partition is strictly separate
+  from `session.defaultSession` so untrusted website storage never mixes with Lody's auth or E2EE
+  state, and is cleared on `hard` desktop local reset (`local-reset-service.ts`).
+- **OAuth compatibility & popup parity**: The shared public-browser session strips `Electron/`
+  and `Lody*/` tokens from its User-Agent, permits only `clipboard-sanitized-write` and
+  `fullscreen`, and blocks downloads (`will-download`). `setWindowOpenHandler` allows auxiliary
+  OAuth/SSO popups (`disposition === 'new-window'` or explicit popup window features targeting
+  `about:blank` or a `public-web` URL) using the exact same `PUBLIC_BROWSER_WEB_PREFERENCES`
+  (sandbox, context isolation, no preload) and attaches `will-navigate` + `will-redirect`
+  engine-routing guards to the child window so popups cannot escape into loopback or non-HTTP(S).
+  Context-menu navigation routes through `goBack`/`goForward`/`reload` so `navigationSequence`
+  stays synchronized, and external links reuse `openExternalUrl` (`@/lib/native-browser`).
+- **On-demand per-domain cookie import (`browser-cookie-import-service.ts`)**:
+  - `listProfiles()` inspects only profile metadata (`Local State`, `profiles.ini`, cookie DB file
+    presence) and MUST NEVER touch macOS Keychain.
+  - `importCookiesForUrl()` runs strictly in Electron main and NEVER returns cookie plaintext over
+    IPC (only domain, imported/skipped counts, and browser/profile labels).
+  - Imports and per-site clears resolve scope through the complete Public Suffix List (`tldts`,
+    `allowIcannDomains: true`, `allowPrivateDomains: true`) so independent sites under public or
+    private suffixes (e.g. `a.blogspot.com` vs `b.blogspot.com`, `example.com.pk`) never cross
+    boundaries. When a host has no registrable domain (IPs, bare public suffixes like `co.uk`, or
+    unlisted internal/LAN hosts), scope falls back to exact-host-only (`matchSubdomains: false`).
+  - Partitioned and non-default container cookies cannot preserve their original isolation semantics
+    in Electron's flat cookie store and MUST be skipped (Chromium rows with non-empty
+    `top_frame_site_key` / CHIPS; Firefox rows with non-empty `originAttributes` such as
+    Multi-Account Containers, First-Party Isolation, State Partitioning, or Private Browsing).
+  - Firefox `cookies.sqlite` stores `expiry` in Unix milliseconds starting at SQLite
+    `PRAGMA user_version >= 16` (seconds in older schemas); convert to Unix seconds before expiry
+    filtering and `session.cookies.set`.
+  - Async post-import and post-clear reloads MUST be fenced (`captureReloadGuard`) on the original
+    `PublicBrowserRecord` instance, `navigationSequence`, and `committedUrl` captured before the
+    async work starts, so navigating away while an import/clear is in flight never reloads the new
+    page.
+  - Cookie databases are copied alongside `-wal` / `-shm` sidecars into a temporary directory
+    snapshot (cleaned in `finally`) and read via `better-sqlite3` (`readonly: true`) so running
+    browsers are never locked or mutated.
+  - macOS Chromium decryption (`v10` AES-128-CBC with Keychain Safe Storage PBKDF2-SHA1 key cached
+    in memory only, keyed by `service\0account`) verifies and strips the 32-byte `SHA-256(host_key)`
+    prefix added in Chrome 130+ (`meta.version >= 24`); hash mismatches return `null`.
+  - Electron `session.cookies.set` conversion omits `domain` on host-only cookies (preventing
+    Electron from widening them into `.host` domain cookies) and skips expired cookies; Chromium's
+    native `cookies.set` validation handles RFC 6265 prefix/SameSite rejection.
+  - Deliberate platform boundaries: never probe Safari's TCC-protected `Cookies.binarycookies`
+    (avoiding Full Disk Access prompts) and never attempt to bypass Windows Chromium `v20`
+    App-Bound Encryption (cross-platform Firefox remains supported and persistent sign-in inside
+    Lody covers all other sites).
+- **Native view overlay ordering & bounds**: `PublicBrowserSurface` passes `{ includeMenus: true }`
+  to `observeBlockingOverlay` so opening toolbar menus or `PublicBrowserSessionMenu` hides the
+  native `WebContentsView` instead of letting it paint over DOM overlays. Before hiding an active
+  healthy view for an overlay, `PublicBrowserSurface` requests a bounded renderer-only freeze-frame
+  JPEG via `publicBrowser.captureSnapshot`, paints it into the host backdrop before calling
+  `setVisible(false)`, and clears it once the view becomes visible again (never persisted or exposed
+  to agents/CLI). `normalizePublicBrowserBounds` scales renderer CSS pixel bounds by
+  `hostWindow.webContents.getZoomFactor()` and clamps edge overshoot to the host window content
+  area while still rejecting completely off-screen rects.

@@ -671,6 +671,90 @@ it('retains machine-only workflow contributions without executing a client regis
   expect(owner.installations()).toEqual([]);
 });
 
+it('routes machine calls to the installation that owns the machine over a workspace one naming it', async () => {
+  const owner = new WorkspaceClientPlugins('w', 'routing');
+  const calls: string[] = [];
+  const base = {
+    workspaceId: 'w',
+    machineId: 'm',
+    pluginId: 'instabox',
+    dev: {
+      workspaceId: 'w',
+      machineId: 'm',
+      owner: true,
+      manifest: { id: 'instabox', title: 'InstaBox sandboxes', version: '0.1.0' },
+    },
+    registry: () => ({}) as never,
+  };
+  const workspaceHalf = {
+    ...base,
+    sourceKey: 'workspace' as const,
+    digest: 'builtin:instabox:1',
+    enabled: true,
+  };
+  const machineHalf = {
+    ...base,
+    sourceKey: 'machine:m' as const,
+    digest: '',
+    enabled: true,
+    machinePort: {
+      call: async (_method: string, descriptorId: string) => {
+        calls.push(descriptorId);
+        return {};
+      },
+    } as never,
+  };
+  owner.setOnlineMachines(['m']);
+  try {
+    await owner.update([workspaceHalf, machineHalf]);
+    expect(owner.resolveMachine('instabox', 'm')).toBe(machineHalf);
+    const port = routedPluginPort('w', (id) => owner.resolveMachine('instabox', id));
+    await port.call(
+      'plugin/query',
+      'status',
+      { workspaceId: 'w', machineId: 'm' },
+      {},
+      new AbortController().signal
+    );
+    expect(calls).toEqual(['status']);
+
+    // Without a machine installation, a workspace installation that merely names
+    // the same machine must never be returned for machine calls or configuration.
+    await owner.update([workspaceHalf]);
+    expect(() => owner.resolveMachine('instabox', 'm')).toThrow(/Extension unavailable on machine/);
+    expect(() => owner.resolveMachine('instabox', 'm', { allowDisabled: true })).toThrow(
+      /Extension unavailable on machine/
+    );
+
+    // A disabled machine installation rejects runtime calls, but config resolution
+    // still reaches it while the machine is online (and rejects when offline).
+    const disabledMachineHalf = { ...machineHalf, enabled: false };
+    await owner.update([workspaceHalf, disabledMachineHalf]);
+    expect(() => owner.resolveMachine('instabox', 'm')).toThrow(/Extension unavailable on machine/);
+    expect(owner.resolveMachine('instabox', 'm', { allowDisabled: true })).toBe(
+      disabledMachineHalf
+    );
+    owner.setOnlineMachines([]);
+    expect(() => owner.resolveMachine('instabox', 'm', { allowDisabled: true })).toThrow(
+      /Machine offline/
+    );
+
+    // An online machine whose plugin host is only reachable locally surfaces
+    // local_only instead of generic not_found when no machine catalog is present.
+    owner.setOnlineMachines(['m']);
+    owner.setLocalOnlyMachines(['m']);
+    await owner.update([workspaceHalf]);
+    try {
+      owner.resolveMachine('instabox', 'm', { allowDisabled: true });
+      throw Error('Expected local_only error');
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'local_only' });
+    }
+  } finally {
+    await owner.close();
+  }
+});
+
 it('routes to the requested machine and prefers a usable compiled client over machine metadata', async () => {
   type Entry = import('../src/plugins/client-host-provider').ClientCatalogInstallation;
   const owner = new WorkspaceClientPlugins('w', 'routes');
@@ -787,15 +871,10 @@ it('registers inline-attachments policy dynamically and tears down cleanly on Ab
 it('toggles built-in client plugins at the host level while preserving the plugin internal switch', async () => {
   const { WorkspaceClientPlugins: FreshWorkspaceClientPlugins } =
     await import('../src/plugins/client-host-provider');
-  const {
-    builtinClientCatalog,
-    isBuiltinClientPluginEnabled,
-    setBuiltinClientPluginEnabled,
-  } = await import('../src/plugins/builtins/catalog');
-  const {
-    readInlineAttachmentsPreferences,
-    writeInlineAttachmentsPreferences,
-  } = await import('../src/plugins/builtins/inline-attachments');
+  const { builtinClientCatalog, isBuiltinClientPluginEnabled, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { readInlineAttachmentsPreferences, writeInlineAttachmentsPreferences } =
+    await import('../src/plugins/builtins/inline-attachments');
   const { getComposerInlineAttachmentsPolicy } =
     await import('../src/plugins/composer-contributions');
   const { createWorkspacePluginRegistry } =

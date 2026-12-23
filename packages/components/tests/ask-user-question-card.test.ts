@@ -770,3 +770,95 @@ describe('Provider question cards', () => {
     expect(container.textContent).toContain('PostgreSQL');
   });
 });
+
+describe('AskUserQuestionCard pending read-only', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  beforeEach(async () => {
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    flushSync(() => root.unmount());
+    container.remove();
+  });
+
+  it('keeps choices readable and pageable while blocking selection, then transitions to answered', () => {
+    const multiMeta: AskUserQuestionPermissionMeta = {
+      source: 'lody',
+      version: 1,
+      allowCustomAnswer: true,
+      questions: [
+        {
+          id: 'database',
+          header: 'Database',
+          question: 'Which database should we use?',
+          options: [
+            { label: 'PostgreSQL', description: 'Primary relational store' },
+            { label: 'SQLite', description: 'Embedded local store' },
+          ],
+          multiSelect: false,
+          note: { fieldId: 'database_note', title: 'Context' },
+        },
+        {
+          id: 'cache',
+          header: 'Cache',
+          question: 'Enable Redis caching?',
+          options: [{ label: 'Yes' }, { label: 'No' }],
+          multiSelect: false,
+        },
+      ],
+    };
+
+    flushSync(() =>
+      root.render(
+        createElement(AskUserQuestionCard, {
+          meta: multiMeta,
+          mode: { kind: 'readonly_pending' },
+        })
+      )
+    );
+
+    expect(container.textContent).toContain('Waiting for the author');
+    expect(container.textContent).not.toContain('Answered');
+    expect(container.textContent).toContain('Which database should we use?');
+    expect(container.textContent).toContain('PostgreSQL');
+    expect(container.textContent).toContain('SQLite');
+    expect(container.querySelector('input, textarea')).toBeNull();
+    expect(container.textContent).not.toContain('Submit');
+
+    const pgOption = getButton(container, 'PostgreSQL');
+    expect(pgOption.getAttribute('aria-disabled')).toBe('true');
+    expect(pgOption.getAttribute('aria-pressed')).toBe('false');
+    flushSync(() => {
+      pgOption.click();
+      pgOption.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(pgOption.getAttribute('aria-pressed')).toBe('false');
+
+    const infoButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Show details"]'
+    );
+    expect(infoButton).not.toBeNull();
+    flushSync(() => infoButton!.click());
+    expect(document.body.textContent).toContain('Primary relational store');
+
+    flushSync(() => getButton(container, 'Next').click());
+    expect(container.textContent).toContain('Enable Redis caching?');
+    expect(getButton(container, 'Yes').getAttribute('aria-disabled')).toBe('true');
+
+    flushSync(() =>
+      root.render(
+        createElement(AskUserQuestionCard, {
+          meta: multiMeta,
+          mode: { kind: 'readonly', answers: { database: 'PostgreSQL', cache: 'Yes' } },
+        })
+      )
+    );
+    expect(container.textContent).toContain('Answered');
+    expect(container.textContent).not.toContain('Waiting for the author');
+    expect(getButton(container, 'Yes').getAttribute('aria-pressed')).toBe('true');
+  });
+});

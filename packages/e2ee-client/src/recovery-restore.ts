@@ -752,8 +752,13 @@ export interface RecoveryRestoreTarget {
 export type RestoreOutcome =
   | { readonly outcome: 'Committed'; readonly partialEpochKey?: true }
   | {
-      readonly outcome: 'Pending' | 'Conflict' | 'Unconfirmed' | 'Failed' | 'not-backed-up';
+      readonly outcome: 'Pending' | 'Conflict' | 'Unconfirmed' | 'not-backed-up';
       readonly partialEpochKey?: never;
+    }
+  | {
+      readonly outcome: 'Failed';
+      readonly partialEpochKey?: never;
+      readonly code?: string;
     };
 
 /** A workspace's restore result, keyed by ID because names repeat. */
@@ -772,6 +777,18 @@ export const restoreOutcome = (result: {
       ? { outcome: 'Committed', partialEpochKey: true }
       : { outcome: 'Committed' }
     : { outcome: result.outcome };
+
+/** Run a recovery workflow again after `Conflict`. Core signs a new original only once the
+ * verified ledger shows another record at its position, and then needs another run. */
+export const retryDisplacedOriginal = <A extends { readonly outcome: string }, E, R>(
+  work: Effect.Effect<A, E, R>
+): Effect.Effect<A, E, R> =>
+  Effect.gen(function* () {
+    let result = yield* work;
+    for (let retries = 0; retries < 3 && result.outcome === 'Conflict'; retries++)
+      result = yield* work;
+    return result;
+  });
 
 /**
  * Restore every workspace a vault covers and this account can name. The genesis comes
@@ -844,10 +861,12 @@ export const restoreVaultWorkspaces = Effect.fnUntraced(function* (input: {
                   ),
               });
               const workflow = yield* makeWorkspaceRecovery(plan.workflow);
-              const result = yield* workflow.restoreFromRecovery({
-                personal: connected!.personal,
-                submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
-              });
+              const result = yield* retryDisplacedOriginal(
+                workflow.restoreFromRecovery({
+                  personal: connected!.personal,
+                  submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
+                })
+              );
               if (result.outcome === 'Committed') {
                 yield* connected!.adopt(connected!.recovered());
                 yield* marker.finish(result.partialEpochKey);

@@ -9,15 +9,14 @@ On the desktop and the daemon, local workspaces can already use the native
 loro-repo-rs engine for Workspace Meta, the `wf`/`mf`/`sr` Flock tables and the
 Session, `schedule-*` and Preview comment Loro documents. Section 9 adds Prompt
 Shortcuts, the Code Collab file index and Today pages. That path is behind a
-default-off switch. Cloud and encrypted (E2EE) workspaces still use the legacy
-JS loro-repo path.
+default-off switch. With the switch off, cloud and encrypted (E2EE) workspaces use
+the legacy JS loro-repo path.
 
 A user who signs in on that desktop expects their cloud and encrypted
 workspaces to behave as they do today. Their phone, the Web app and older
 desktops keep working in the same workspace. The server never sees plaintext.
 
-This Spec decides how the native engine joins those workspaces. It is a design
-only and changes no product code.
+This Spec decides how the native engine joins those workspaces.
 
 ## Owner decisions
 
@@ -50,7 +49,8 @@ formats**:
 - length-prefixed update appends, the shared snapshot codec and HEAD/bootstrap
   catch-up;
 - for encrypted workspaces, LSCE v2 with provider headers `[3]`/`[4]`, the
-  loro-repo room AAD wrapper over namespace `lody-e2ee:<genesis>`, and the
+  loro-repo room AAD wrapper over namespace `lody-e2ee:<genesis>` (Roost history
+  streams use the envelope AAD without this wrapper, section 7), and the
   current [content frame v1](e2ee/formats-v1.md#11-content-frames-v1) with
   deviceId signers and ECDSA-P384 signatures.
 
@@ -154,6 +154,12 @@ wrote; the daemon's legacy client then uploads them under the machine's
 signature. Both identities belong to the same member, but the signer of those
 rows becomes the machine.
 
+**Current state (rollout pause).** The automatic write-back above is suspended for
+cloud workspaces, plaintext and encrypted. With the switch off, the daemon opens its
+legacy store directly and does not read the native outbox. Rows held only by the
+engine stay in its local storage: they are neither lost nor uploaded until they are
+recovered separately ([design document](../.agents/docs/native-workspace-meta.md)).
+
 **Turning native on.** A legacy store can hold writes its remote never
 confirmed (written offline, or refused). They are not lost or hidden when the
 engine takes over. Each process replays its own: the daemon queues them under its
@@ -188,6 +194,8 @@ reversible.
   starts keep it; until it first receives one, the environment variables decide.
   A running engine applies it on the next start and asks the user to restart.
   Local builds make no product-cloud request and have no remote switch.
+  Current state: no shipped client reads this flag. The desktop resolves the switch
+  from the environment variables alone, so "disabled" has no effect today.
 - _Diagnostics._ The machine bug report gains a native engine section: the switch
   and its source; the engine version and connection state; host launches,
   takeovers, disconnects, reconnects, stalls, migration and write-back failures, with
@@ -230,16 +238,21 @@ material when its state changes.
 for its machine identity. A renderer never installs anything and never
 receives key material.
 
-**Notifications.** Each trigger has one owner, and each owner pushes one thing:
+**Notifications.** Each trigger has one owner. For every trigger except the last
+three rows below, the owner runs the same idempotent full sync
+(`EngineKeyringSync.sync`). The table names the change that matters for that
+trigger:
 
 | Trigger | Who pushes | What the engine receives |
 | ------- | ---------- | ------------------------ |
 | Content-open admission, with a usable key in core | main or daemon | full install |
 | New epoch committed and installed in core | the same | install that epoch, then move the seal epoch to it |
 | Ledger advances or a new device is admitted | the same | admit the new public keys |
-| This device loses write permission (Guest, role change, exhausted 15-minute epoch budget) | the same | hold sealing and snapshot upload for its writer; admission and older epochs stay |
-| This device's member is removed or the device is revoked | the same | clear the keyring, remove the remote, drop the namespace |
+| This device loses write permission (Guest, role change, exhausted 15-minute epoch budget) | the same | hold sealing for its writer and turn the namespace's snapshot upload policy off; admission and older epochs stay |
 | The host restarts, reconnects or hands off to a new build | the same, on reconnect | full reinstall (the keyring never persists) |
+| The workspace needs a newer app version | the same | hold receiving and sealing for its writer; keep the keys |
+| This device's member is removed | the same | remove the remote, drop the namespace; the drop also clears the keyring |
+| This device is revoked while its member stays | the same | hold sealing and remove this writer's signer; remove the remote and drop the namespace only when no other identity of this installation is current (owner decision, 2026-11-22) |
 
 A revoked or removed member's public key stays admitted, so their historical
 frames stay readable as core requires. Rows written before keys arrive wait in
@@ -249,8 +262,10 @@ frames stay readable as core requires. Rows written before keys arrive wait in
 
 - **Write only.** No engine request returns key material. The engine exposes
   content sealing and opening, never a general signing call.
-- **Same-user access only.** The socket and `engine.json` are mode 0600 in the
-  user's data directory.
+- **Same-user access only.** On macOS and Linux the socket and `engine.json` are
+  mode 0600 in the user's data directory. When that path is too long for a socket,
+  the socket is in a private mode-0700 directory under `/tmp`. Windows uses a named
+  pipe.
 - **One channel.** Keys travel only from main or the daemon to the engine, in
   binary frames. They never pass through a renderer, disk, JSON or logs.
 - **Writer-bound connections (K1).** Only the connection that installed a
@@ -259,26 +274,26 @@ frames stay readable as core requires. Rows written before keys arrive wait in
 
 **Accepted cost.** The host is a third process holding keys and device signing
 keys in memory. The owner accepts this because the data process is trusted and managed
-by Lody. Its one mitigation is that the host process disables core dumps and
-attaches no crash reporter.
+by Lody. Its one mitigation is that the host process attaches no crash reporter
+and, on macOS and Linux, disables core dumps. The core dump part does not cover
+Windows yet.
 
-**Removal and cleanup.** On credential-confirmed member removal or revocation
-of this device, Lody:
+**Removal and cleanup.** On credential-confirmed member removal, or on revocation
+of this device when no other identity of this installation is current, Lody:
 
-1. writes a durable *pending wipe* marker beside the workspace's identity
-   records;
-2. clears the keyring;
-3. removes the remote;
-4. drops the namespace (E1).
+1. writes a durable *pending wipe* marker (`pending-wipes/` in the engine data
+   directory);
+2. removes the remote;
+3. drops the namespace (E1), which also clears its keyring.
 
 A successful `dropNamespace` reply is the confirmation, and only that reply
 clears the marker.
 
 If the host is down at that moment, there are no keys to clear, because the
-keyring never persists. On the next connect, Lody finishes steps 2 to 4 before
-any other request for that namespace. While the marker exists, content-open
-admission refuses the namespace. A failed wipe is reported and retried; it
-blocks nothing else.
+keyring never persists. On the next connect, Lody finishes steps 2 and 3 before
+any other request for that namespace. While the marker exists, opening the
+namespace finishes the wipe first and fails if the drop fails. A failed wipe is
+retried on the next connection; it blocks nothing else.
 
 **Unchanged rules.**
 
@@ -365,25 +380,51 @@ this on 2026-11-30.
 
 ### 7. Roost
 
-Roost and native cloud sync **coexist**; neither migrates into the other in
-this design.
+Roost history remains a distinct session history backend alongside native Loro
+rooms; neither format migrates into the other. Native Loro and Flock rooms carry
+Meta, catalogs, and the Session control document, while Roost session history
+stays on `{workspaceId}:sh:{sessionId}`.
 
 Plaintext and encrypted Roost history streams both sync directly over workspace
-Loro Streams (`{workspaceId}:sh:{sessionId}`) via explicit mode. Plaintext uses
-bucket `lody`; encrypted workspaces use bucket `lody-ec` protected with `LSCE v2`
-(`roost-update`, purpose code `10`, update batches only — never snapshots),
-with independent inner Roost author keys and signed `e2eeIntent` execution
-verification for both user turns (`entry.e2eeIntent`) and tool permission
-responses (`outcome.e2eeIntent`, kind `4`, binding the rendered prompt and
-outcome). Under workspace-wide epoch keys, Roost shares the same accepted
-shared-workspace content boundary as Loro ([session access](session-access.md#accepted-trust-boundary-and-later-phases));
+Loro Streams (`{workspaceId}:sh:{sessionId}`) via explicit mode, using the
+`encodeItems` batch framing and encryption contract locked in
+[Roost Streams format](roost-streams-format.md). Plaintext uses bucket `lody`;
+encrypted workspaces use bucket `lody-ec` protected with `LSCE v2`
+(`roost-update`, purpose code `10`, 51-byte `envelope_aad`, update batches
+only — never snapshots), with independent inner Roost author keys and signed
+`e2eeIntent` execution verification for both user turns (`entry.e2eeIntent`,
+kind `1`) and tool permission responses (`outcome.e2eeIntent`, kind `4`,
+binding the rendered prompt and outcome). Under workspace-wide epoch keys,
+Roost shares the same accepted shared-workspace content boundary as Loro
+([session access](session-access.md#accepted-trust-boundary-and-later-phases));
 cryptographic isolation against unshared members is enforced on execution and
 permission verification rather than per-session stream encryption. Encrypted
 Roost history RPC (`session/history-read` and `session/history-write`) is
-removed. Native Streams rooms carry Meta, catalogs, and the Session control
-document; the engine's own `RoostStream` rooms are not used by Lody here
-(encrypted Roost currently runs through the JS Streams bridge and keeps the
-same wire format for future native adoption).
+removed.
+
+Under the native engine switch (`LODY_NATIVE_WORKSPACE_META` /
+`LODY_NATIVE_E2EE`), both the daemon/CLI (`apps/cli`) and Electron desktop
+(`apps/electron` via Main IPC and
+`@lody/shared/node/native-roost-{client,session}`) use the native engine's
+`RoostStream` (`roost_stream`) rooms when the host advertises the `roost_v04` +
+`roost_sync` capabilities, over that identical `{workspaceId}:sh:{sessionId}`
+stream and `encodeItems` + `LSCE v2` wire format:
+
+- **Crypto and author identity.** Encrypted desktop and daemon Roost rooms reuse
+  the host-resident engine keyring (§5). `e2eeIntent` (kind `1` / kind `4`)
+  signing and verification stay in Electron main and the daemon
+  (`@lody/e2ee-core`), and account-scoped desktop Ed25519 Roost author seeds
+  stay in main as atomic `0o600` files — never exposed to renderers.
+- **Switch-on adoption and rollback.** Turning the switch on adopts daemon
+  legacy Roost streams and replays unconfirmed legacy browser Roost IndexedDB
+  (`lody-roost-replica-v2:*`) offline backlog through main before Loro Session
+  `mq` deduplication (§4;
+  [design document](../.agents/docs/native-workspace-meta.md#desktop-native-roost-sessions)).
+  Legacy desktop and CLI Roost JS transition paths (browser
+  `RoostHistoryReplica` and `@loro-dev/roost-node`) remain behind the switch-off
+  rollback path until Phase 3 default-on soak completes.
+- **Web and mobile interop.** Web and mobile webviews keep the JS
+  `RoostHistoryReplica` (§8) and interoperate over the identical wire format.
 
 Session read authority is backend independent. Plaintext and encrypted Roost
 both use the same [session read admission](session-access.md). This design adds
@@ -437,7 +478,7 @@ of Lody domain concepts.
 
 | ID | Blocks | Primitive (draft) |
 | -- | ------ | ----------------- |
-| K0 | E2EE | **Host-resident keyring.** Today `ContentKeyring` runs in the napi client process, and the host protocol has no install request. Add install requests in binary frames: `keyringConfigure(ns, genesis)`, `keyringInstallEpoch`, `keyringSetSigner(ns, writer, signingKey)`, `keyringAdmit` and `keyringClear`. The host zeroizes on clear, drop, handoff and exit, and no request returns key material. |
+| K0 | E2EE | **Host-resident keyring.** Install requests in binary frames: `keyringConfigure(ns, genesis, { contentVersion: 1 })`, `keyringInstallEpoch`, `keyringSetDeviceSigner(ns, writer, deviceId, signingKey)`, `keyringAdmitDevices` and `keyringClear`. Lody uses these content-v1 forms; `keyringSetSigner` and `keyringAdmit` are the older content-v0 forms, which cannot seal encrypted Roost rooms. The host zeroizes on clear, drop, handoff and exit, and no request returns key material. |
 | K1 | E2EE | **Writer-bound connections.** Only the connection that installed writer W's signing key may write or seal as W. |
 | K2 | E2EE | **Seal policy separate from admission:** `keyringSetSealEpoch(ns, epoch)` and `keyringHoldSealing(ns, writer)` / `release`. A hold keeps admission and older epochs, unlike `revokeWriterPubkey`. |
 | S1 | cloud | Per-room live interest and pull: `setRoomInterest(ns, rooms, {live})` and `syncRooms(ns, rooms)`. Fix the binary Loro-update subscription so that it counts as interest. |
@@ -464,8 +505,6 @@ Encrypted workspaces ship first (owner decision 2).
 | 2     | Plaintext cloud workspaces on the same core.                                                                                                                                                                                                                          | CLOUDSYNC-001 and the cloud journeys with native on; layer-B WAN profiles; W6 clock skew; switch off and on again.                                                                                                                                                                                                                       | Same as phase 1.                                                                                                                                         | ~500         |
 | 3     | Default on after soak, then remove the legacy desktop and daemon path. Web and mobile are unchanged. `streams-crdt` stays: presence, machine-monitor and prompt-suggestions use it as ephemeral channels.                                                                                                                                                                  | Full `verify:release`.                                                                                                                                                                                                                                                                                                                   | Release revert.                                                                                                                                          | net negative |
 
-The private harness has no native device actor yet; phase 1 adds one.
-
 ## Open questions for the owner
 
 None.
@@ -484,6 +523,9 @@ None.
 - **Inspected.**
   - The native stack: draft PRs #2902–#2942 (top `native-desktop-acceptance-fixes`
     @ `840f6d05`) and its design doc `.agents/docs/native-workspace-meta.md`.
+  - Section 7 native Roost adoption (Milestone 8): PRs #4022, #4024, #4099,
+    #4110, #4079 and #4130, [Roost Streams format](roost-streams-format.md), and
+    [Desktop native Roost sessions](../.agents/docs/native-workspace-meta.md#desktop-native-roost-sessions).
   - loro-dev/loro-repo `main` @ `ad97aa3`:
     - `rust/packages/client`: remote, auth and status types;
     - `rust/npm/engine`: `ContentKeyring`;
@@ -496,8 +538,8 @@ None.
     [key rules](../packages/e2ee-core/src/internal/keys/AGENTS.md),
     [client rules](../packages/e2ee-client/AGENTS.md) and the
     [bootstrap guide](../.agents/docs/e2ee-workspace-bootstrap.md).
-- **Not executed.** Nothing has been run. The keyring's equality with core is
-  tested inside the SDK only against its own content-v0 reimplementation. Phase
-  0 replaces that with the real core package.
+- **Keyring equality with core:**
+  [`engine-keyring.test.ts`](../packages/e2ee-core/test/keys/engine-keyring.test.ts)
+  runs the SDK keyring against the real core package.
 - **Backend.** Backend-specific details are in the private repository's design
   document.

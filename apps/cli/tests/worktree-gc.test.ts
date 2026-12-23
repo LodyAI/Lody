@@ -4,7 +4,7 @@ import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  STATUS_VIEW_SETTLE_INACTIVITY_MS,
+  STATUS_VIEW_IDLE_AFTER_MS,
   type RepoId,
   type SessionId,
   type SessionMeta,
@@ -20,11 +20,22 @@ import {
 import {
   resolveSettledSinceMs,
   SETTLED_ARTIFACT_CLEANUP_GRACE_MS,
+  SETTLED_WORKTREE_RECLAIM_GRACE_MS,
   WorktreeGarbageCollector,
   type WorktreeGcDeps,
   type WorktreeOwnerState,
 } from '../src/session/worktree/worktree-gc';
 import { getWorktreeManager } from '../src/session/worktree/worktree-manager';
+import {
+  heldFilesDir,
+  LOCAL_FILES_BYTES_LIMIT,
+  needsSetupRerun,
+  rerunWorktreeSetup,
+} from '../src/session/worktree/worktree-local-files';
+import {
+  isWorktreeReclaimed,
+  type ReclaimRetainReason,
+} from '../src/session/worktree/worktree-reclaim';
 import type { Logger } from '../src/utils/logger';
 import {
   createLocalRepo,
@@ -119,7 +130,7 @@ describe('WorktreeGarbageCollector', () => {
       readOwnerState: async (sessionId) => states[sessionId] ?? { kind: 'unknown' },
       isRuntimeActive: () => false,
       runCleanupScript: async () => {},
-      recordArchivedBranch: async () => {},
+      recordWorktreeBranch: async () => {},
       ...overrides,
     });
     return { gc };
@@ -142,7 +153,7 @@ describe('WorktreeGarbageCollector', () => {
       { [sessionId]: { kind: 'deleted', meta: undefined } },
       {
         runCleanupScript: async () => fs.writeFileSync(hookMarker, 'cleanup'),
-        recordArchivedBranch: async () => fs.writeFileSync(hookMarker, 'branch'),
+        recordWorktreeBranch: async () => fs.writeFileSync(hookMarker, 'branch'),
       }
     );
 
@@ -169,7 +180,7 @@ describe('WorktreeGarbageCollector', () => {
     const { gc } = createGc(states, {
       logger: { ...createSilentLogger(), warn: (message) => warnings.push(message) },
       runCleanupScript: async () => fs.writeFileSync(path.join(full, 'hook-ran'), ''),
-      recordArchivedBranch: async () => fs.writeFileSync(path.join(full, 'hook-ran'), ''),
+      recordWorktreeBranch: async () => fs.writeFileSync(path.join(full, 'hook-ran'), ''),
     });
 
     expect(await gc.sweep()).toEqual({
@@ -600,7 +611,7 @@ describe('WorktreeGarbageCollector', () => {
         },
       },
       {
-        recordArchivedBranch: async (_, branchName) => {
+        recordWorktreeBranch: async (_, branchName) => {
           meta.branchName = branchName;
         },
       }
@@ -661,7 +672,7 @@ describe('WorktreeGarbageCollector', () => {
             ? { kind: 'active' }
             : { kind: 'archived', meta: sessionMeta(sessionId, { isArchived: true }) };
         },
-        recordArchivedBranch: async () => finish(),
+        recordWorktreeBranch: async () => finish(),
       }
     );
 
@@ -702,10 +713,10 @@ describe('WorktreeGarbageCollector', () => {
           nowMs
         )
       ).toBeNull();
-      const inactiveAt = nowMs - STATUS_VIEW_SETTLE_INACTIVITY_MS - DAY_MS;
+      const inactiveAt = nowMs - STATUS_VIEW_IDLE_AFTER_MS - DAY_MS;
       expect(
         resolveSettledSinceMs(sessionMeta('s2' as SessionId, { lastMessageAt: inactiveAt }), nowMs)
-      ).toBe(inactiveAt + STATUS_VIEW_SETTLE_INACTIVITY_MS);
+      ).toBe(inactiveAt + STATUS_VIEW_IDLE_AFTER_MS);
       expect(
         resolveSettledSinceMs(
           sessionMeta('s2' as SessionId, {
@@ -1068,6 +1079,306 @@ describe('WorktreeGarbageCollector', () => {
       expect(cleaned.artifactsCleaned).toEqual([sessionId]);
       expect(markerPresentAtRm).toBe(true);
       expect(hasWorktreeArtifactsCleaned(worktree.hostPath)).toBe(true);
+    });
+  });
+
+  describe('settled worktree reclaim', () => {
+    const settledAt = 1_000_000;
+    const dueAt = settledAt + SETTLED_WORKTREE_RECLAIM_GRACE_MS;
+    const settled = (sessionId: SessionId, settledSinceMs = settledAt) =>
+      ({
+        kind: 'settled',
+        meta: sessionMeta(sessionId, { settledAt: settledSinceMs }),
+        settledSinceMs,
+      }) satisfies WorktreeOwnerState;
+
+    /** A worktree with an unpushed commit, build output and files only this disk has. */
+    const createSettledWorktree = async (sessionId: SessionId) => {
+      const created = await createGitHubWorktree(sessionId);
+      const root = created.worktree.hostPath;
+      fs.writeFileSync(path.join(root, '.gitignore'), '.env\n.artideck/\nnode_modules/\ndist/\n');
+      // A tracked directory that merely shares an artifact name is source.
+      fs.mkdirSync(path.join(root, 'src', 'build'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'src', 'build', 'main.ts'), 'before');
+      const head = gitCommit(root, 'add source');
+      fs.writeFileSync(path.join(root, 'src', 'build', '.env'), 'BUILD=local\n');
+      fs.writeFileSync(path.join(root, '.env'), 'TOKEN=local\n', { mode: 0o600 });
+      fs.mkdirSync(path.join(root, '.artideck'));
+      fs.writeFileSync(path.join(root, '.artideck', 'design.json'), '{"a":1}');
+      fs.symlinkSync('design.json', path.join(root, '.artideck', 'latest.json'));
+      fs.mkdirSync(path.join(root, 'node_modules', 'pkg'), { recursive: true });
+      return { ...created, root, head };
+    };
+    const reclaimedEntries = (root: string) => fs.readdirSync(path.dirname(heldFilesDir(root)));
+    const expectLocalFiles = (root: string) => {
+      expect(fs.readFileSync(path.join(root, '.env'), 'utf8')).toBe('TOKEN=local\n');
+      expect(fs.statSync(path.join(root, '.env')).mode & 0o777).toBe(0o600);
+      expect(fs.readFileSync(path.join(root, 'src', 'build', '.env'), 'utf8')).toBe(
+        'BUILD=local\n'
+      );
+      expect(fs.readlinkSync(path.join(root, '.artideck', 'latest.json'))).toBe('design.json');
+      expect(runGit(root, ['status', '--porcelain'])).toBe('');
+    };
+
+    it('removes a clean worktree after three days and restores it on the next turn', async () => {
+      const sessionId = 'gc-reclaim-roundtrip' as SessionId;
+      const { manager, root, head, bareGitDir } = await createSettledWorktree(sessionId);
+      runGit(root, ['branch', '-m', 'renamed-in-terminal']);
+      runGit(root, ['tag', 'renamed-in-terminal']);
+      const recorded: string[] = [];
+      let nowMs = dueAt - 1;
+      const { gc } = createGc(
+        { [sessionId]: settled(sessionId) },
+        {
+          now: () => nowMs,
+          recordWorktreeBranch: async (_, branchName) => {
+            recorded.push(branchName);
+          },
+        }
+      );
+      expect((await gc.sweep()).removed).toEqual([]);
+      expect(fs.existsSync(root)).toBe(true);
+
+      nowMs = dueAt;
+      expect((await gc.sweep()).removed).toEqual([sessionId]);
+      expect(recorded).toEqual(['renamed-in-terminal']);
+      expect(isWorktreeReclaimed(root)).toBe(true);
+      expect(fs.existsSync(path.join(bareGitDir, 'worktrees', sessionId))).toBe(false);
+
+      const recreated = await manager.createWorktree(sessionId, undefined, recorded[0]);
+      expect(recreated.headSha).toBe(head);
+      await rerunWorktreeSetup(root, async () => {
+        // Setup may read the conversation's files, and cannot replace them.
+        expect(fs.readFileSync(path.join(root, '.env'), 'utf8')).toBe('TOKEN=local\n');
+        fs.writeFileSync(path.join(root, '.env'), 'TOKEN=example\n');
+      });
+      expectLocalFiles(root);
+      expect(fs.existsSync(path.join(root, 'node_modules'))).toBe(false);
+      expect(needsSetupRerun(root)).toBe(false);
+    });
+
+    it('waits while the machine is busy, then drains the longest-settled first', async () => {
+      const ids = ['newest', 'oldest', 'middle', 'older'] as SessionId[];
+      const ages: Record<string, number> = { oldest: 0, older: 1, middle: 2, newest: 3 };
+      const states: Record<string, WorktreeOwnerState> = {};
+      for (const id of ids) {
+        await createGitHubWorktree(id);
+        states[id] = settled(id, settledAt + (ages[id] ?? 0));
+      }
+      const archivedId = 'archived' as SessionId;
+      await createGitHubWorktree(archivedId);
+      states[archivedId] = {
+        kind: 'archived',
+        meta: sessionMeta(archivedId, { isArchived: true }),
+      };
+      let busy: string | null = '1 active turn(s)';
+      const { gc } = createGc(states, {
+        now: () => dueAt + 3,
+        reclaimBusyReason: async () => busy,
+      });
+
+      expect((await gc.sweep()).removed).toEqual([archivedId]);
+      busy = null;
+      expect((await gc.sweep()).removed).toEqual(['oldest', 'older', 'middle']);
+      expect((await gc.sweep()).removed).toEqual(['newest']);
+    });
+
+    /** Each state holds something that only this directory, or its submodules' Git data, has. */
+    const addSubmodule = (root: string): string => {
+      const { remoteBareDir } = createRemoteRepo(path.join(testDir, 'submodule-source'), 'main');
+      const allowFile = ['-c', 'protocol.file.allow=always'];
+      const url = toFileUrl(remoteBareDir);
+      runGit(root, [...allowFile, 'submodule', 'add', '-b', 'main', url, 'vendor/lib']);
+      gitCommit(root, 'add submodule');
+      return path.join(root, 'vendor', 'lib');
+    };
+    const commitIn = (repo: string, message: string) => {
+      fs.writeFileSync(path.join(repo, `${message}.txt`), 'only here');
+      gitCommit(repo, message);
+    };
+    const unsafeStates: Array<[ReclaimRetainReason, string, (root: string) => void]> = [
+      ['dirty', 'an untracked file', (root) => fs.writeFileSync(path.join(root, 'notes'), 'x')],
+      ['detached-head', 'a detached HEAD', (root) => runGit(root, ['checkout', '--detach'])],
+      ['locked', 'a Git lock', (root) => runGit(root, ['worktree', 'lock', root])],
+      [
+        'hidden-local-changes',
+        'an edit hidden from git status',
+        (root) => {
+          runGit(root, ['update-index', '--skip-worktree', 'src/build/main.ts']);
+          fs.writeFileSync(path.join(root, 'src', 'build', 'main.ts'), 'local');
+        },
+      ],
+      [
+        'over-limit',
+        'too many local files',
+        (root) => fs.truncateSync(path.join(root, '.env'), LOCAL_FILES_BYTES_LIMIT),
+      ],
+      [
+        'nested-repository',
+        'another repository in build output',
+        (root) => runGit(root, ['init', '-q', path.join(root, 'dist', 'scratch')]),
+      ],
+      [
+        'database-in-use',
+        'a database a service still has open',
+        (root) => fs.writeFileSync(path.join(root, '.artideck', 'dev.db-wal'), 'wal'),
+      ],
+      [
+        'submodule-unpublished',
+        'an unpushed submodule commit',
+        (root) => {
+          commitIn(addSubmodule(root), 'local');
+          gitCommit(root, 'bump submodule');
+        },
+      ],
+      [
+        'submodule-unpublished',
+        'a branch of a deinitialized submodule',
+        (root) => {
+          const submodule = addSubmodule(root);
+          runGit(submodule, ['checkout', '-q', '-b', 'wip']);
+          commitIn(submodule, 'wip');
+          runGit(submodule, ['checkout', '-q', 'main']);
+          runGit(root, ['submodule', 'deinit', '-q', '-f', 'vendor/lib']);
+        },
+      ],
+      [
+        'submodule-unpublished',
+        'a submodule commit only the reflog names',
+        (root) => {
+          const submodule = addSubmodule(root);
+          runGit(submodule, ['checkout', '-q', '--detach']);
+          commitIn(submodule, 'bump');
+          runGit(submodule, ['checkout', '-q', 'main']);
+        },
+      ],
+      [
+        'submodule-files',
+        'an ignored file in a submodule',
+        (root) => {
+          const submodule = addSubmodule(root);
+          const exclude = runGit(submodule, ['rev-parse', '--git-path', 'info/exclude']);
+          fs.appendFileSync(path.resolve(submodule, exclude), '.env\n');
+          fs.writeFileSync(path.join(submodule, '.env'), 'SUB=1\n');
+        },
+      ],
+      [
+        'submodule-files',
+        'a file in an uninitialized submodule',
+        (root) => {
+          const submodule = addSubmodule(root);
+          runGit(root, ['submodule', 'deinit', '-q', '-f', 'vendor/lib']);
+          fs.writeFileSync(path.join(submodule, 'notes'), 'only here');
+        },
+      ],
+    ];
+    it.each(unsafeStates)('keeps a worktree (%s) with %s', async (reason, description, prepare) => {
+      const sessionId = `gc-reclaim-unsafe-${description.replaceAll(' ', '-')}` as SessionId;
+      const { manager, root } = await createSettledWorktree(sessionId);
+      prepare(root);
+      const outcome = await manager.reclaimDormantWorktree(sessionId, {
+        prepareRemoval: async () => {},
+        recordBranch: async () => {},
+        isStillDormant: async () => true,
+        isInUse: () => false,
+      });
+      expect(outcome).toEqual({ kind: 'retained', reason });
+      expect(fs.existsSync(path.join(root, '.env'))).toBe(true);
+    });
+
+    it('reclaims a worktree whose submodule is fully published', async () => {
+      const sessionId = 'gc-reclaim-submodule' as SessionId;
+      const { root } = await createSettledWorktree(sessionId);
+      addSubmodule(root);
+      const { gc } = createGc({ [sessionId]: settled(sessionId) }, { now: () => dueAt });
+      expect((await gc.sweep()).removed).toEqual([sessionId]);
+    });
+
+    type LateChange = (root: string, wake: () => void, open: () => void) => void;
+    const lateChanges: Array<[string, LateChange]> = [
+      ['a turn starts', (_root, wake) => wake()],
+      ['a terminal opens', (_root, _wake, open) => open()],
+      ['a file is saved', (root) => fs.writeFileSync(path.join(root, 'src/build/main.ts'), 'x')],
+      ['a file is deleted', (root) => fs.rmSync(path.join(root, '.gitignore'))],
+    ];
+    it.each(lateChanges)('keeps the worktree when %s mid-reclaim', async (what, change) => {
+      const sessionId = `gc-reclaim-late-${what.replaceAll(' ', '-')}` as SessionId;
+      const { root } = await createSettledWorktree(sessionId);
+      let state: WorktreeOwnerState = settled(sessionId);
+      let opening = false;
+      let opened = false;
+      const { gc } = createGc(
+        {},
+        {
+          now: () => dueAt,
+          readOwnerState: async () => {
+            // The last possible moment: while the final owner check is being answered.
+            opened = opening;
+            return state;
+          },
+          isRuntimeActive: () => opened,
+          // Runs after the last clean-state inspection.
+          recordWorktreeBranch: async () =>
+            change(
+              root,
+              () => (state = { kind: 'active' }),
+              () => (opening = true)
+            ),
+        }
+      );
+      const result = await gc.sweep();
+      expect(result).toMatchObject({ removed: [], failed: [] });
+      expect(fs.readFileSync(path.join(root, '.env'), 'utf8')).toBe('TOKEN=local\n');
+      expect(reclaimedEntries(root)).toEqual([]);
+      // The cleanup script ran, so the next turn has to set the worktree up again.
+      expect(needsSetupRerun(root)).toBe(true);
+    });
+
+    it('recovers from stopping on either side of the commit point', async () => {
+      const sessionId = 'gc-reclaim-stopped' as SessionId;
+      const { manager, root, worktree, head } = await createSettledWorktree(sessionId);
+      const moved = `${heldFilesDir(root)}.moved`;
+      const { gc } = createGc({ [sessionId]: settled(sessionId) }, { now: () => dueAt });
+
+      // Before: the directory was moved, but its local files are held nowhere else.
+      fs.mkdirSync(path.dirname(moved), { recursive: true });
+      fs.renameSync(root, moved);
+      await manager.createWorktree(sessionId, undefined, worktree.branch);
+      expectLocalFiles(root);
+
+      // After: deleting the directory failed half way.
+      const rm = fs.promises.rm.bind(fs.promises);
+      const failing = vi.spyOn(fs.promises, 'rm').mockImplementation(async (target, options) => {
+        if (target !== moved || !fs.existsSync(moved)) return await rm(target, options);
+        await rm(path.join(moved, '.gitignore'));
+        throw new Error('ENOTEMPTY: directory not empty');
+      });
+      try {
+        expect((await gc.sweep()).removed).toEqual([sessionId]);
+      } finally {
+        failing.mockRestore();
+      }
+      expect(reclaimedEntries(root)).toEqual([sessionId, `${sessionId}.moved`]);
+      await gc.sweep();
+      expect(reclaimedEntries(root)).toEqual([sessionId]);
+      const recreated = await manager.createWorktree(sessionId, undefined, worktree.branch);
+      expect(recreated.headSha).toBe(head);
+      expect(runGit(root, ['status', '--porcelain'])).toBe('');
+    });
+
+    it('discards held files once the reclaimed owner is archived', async () => {
+      const sessionId = 'gc-reclaim-archived' as SessionId;
+      const { root } = await createSettledWorktree(sessionId);
+      let state: WorktreeOwnerState = settled(sessionId);
+      const { gc } = createGc({}, { now: () => dueAt, readOwnerState: async () => state });
+      expect((await gc.sweep()).removed).toEqual([sessionId]);
+      state = { kind: 'unknown' };
+      await gc.sweep();
+      expect(reclaimedEntries(root)).toEqual([sessionId]);
+      state = { kind: 'archived', meta: sessionMeta(sessionId, { isArchived: true }) };
+      await gc.sweep();
+      expect(reclaimedEntries(root)).toEqual([]);
+      expect(needsSetupRerun(root)).toBe(false);
     });
   });
 });

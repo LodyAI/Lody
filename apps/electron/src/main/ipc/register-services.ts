@@ -17,6 +17,7 @@ import { NotificationsIpc } from './services/notifications-ipc'
 import { PublicBrowserIpc } from './services/public-browser-ipc'
 import { SessionControlIpc } from './services/session-control-ipc'
 import { StorageGuardIpc } from './services/storage-guard-ipc'
+import { SyncLogsIpc } from './services/sync-logs-ipc'
 import { TerminalIpc } from './services/terminal-ipc'
 import { UpdaterIpc } from './services/updater-ipc'
 import { WorkspaceBundleIpc } from './services/workspace-bundle-ipc'
@@ -42,6 +43,7 @@ export const IPC_SERVICE_CONSTRUCTORS = [
   PublicBrowserIpc,
   SessionControlIpc,
   StorageGuardIpc,
+  SyncLogsIpc,
   TerminalIpc,
   UpdaterIpc,
   WorkspaceBundleIpc
@@ -50,12 +52,19 @@ export const IPC_SERVICE_CONSTRUCTORS = [
 function createRegisteredIpcServices() {
   return createServices(
     IPC_SERVICE_CONSTRUCTORS.filter(
-      (service) => nativeWorkspaceMetaEnabled || service !== NativeWorkspaceMetaIpc
+      (service) => nativeWorkspaceMetaEnabled() || service !== NativeWorkspaceMetaIpc
     )
   )
 }
 
 export type ElectronIpcServices = MergeIpcService<ReturnType<typeof createRegisteredIpcServices>>
+
+let disposeE2eeLifecycle: (() => void) | undefined
+
+export function disposeIpcServices() {
+  disposeE2eeLifecycle?.()
+  disposeE2eeLifecycle = undefined
+}
 
 export function registerIpcServices(deps: IpcServiceDeps) {
   setIpcServiceDeps(deps)
@@ -115,6 +124,9 @@ export function registerIpcServices(deps: IpcServiceDeps) {
   const e2eeService = Object.values(services).find(
     (service): service is E2eeIpc => service instanceof E2eeIpc
   )
-  if (e2eeService) installE2eePowerLifecycle(e2eeService)
+  if (e2eeService) {
+    disposeE2eeLifecycle?.()
+    disposeE2eeLifecycle = installE2eePowerLifecycle(e2eeService)
+  }
   return services
 }

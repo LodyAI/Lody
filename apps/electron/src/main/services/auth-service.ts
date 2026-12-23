@@ -625,6 +625,25 @@ export class AuthService {
     }
   }
 
+  /**
+   * Returns a verified account id only when paired with the currently verified
+   * session or directly bound to the persisted auth cookie. Never borrows a
+   * cached renderer bearer's identity when an unrecognized cookie is present.
+   */
+  getVerifiedSessionAccountId(): string | null {
+    const resolved = readSessionFromResponse(this.lastResolvedSessionResponse)
+    if (resolved.token && resolved.userId) return resolved.userId
+    try {
+      const cookie = readSessionTokenFromCookieHeader(getElectronAuthCookieHeader())
+      if (cookie) {
+        return offlineAuthIdentity.read(cookie)
+      }
+    } catch {
+      console.warn('[Auth] e2ee_identity_cookie_unavailable')
+    }
+    return null
+  }
+
   private retainOfflineIdentity(token: string | null, userId: string | null): void {
     if (!token || !userId) return
     try {
@@ -680,7 +699,23 @@ export class AuthService {
       // Password login stays in Electron's own Better Auth client so its session
       // cookie is stored in the Desktop profile, never borrowed from the browser.
       // Do not log this input: it contains the user's password.
-      return await authClient.signIn.email(input)
+      const result = await authClient.signIn.email(input)
+      if (generation !== this.authGeneration) {
+        throw new Error('Dev email/password login was superseded')
+      }
+      const { token, userId } = readSessionFromResponse(result)
+      if (!result.error && token && userId) {
+        const data = asRecord(result.data)
+        const session = ElectronAuthCallbackSessionSchema.parse({
+          session: { ...asRecord(data?.session), token },
+          user: data?.user
+        })
+        this.authGeneration += 1
+        this.clearInFlightSessionRequests()
+        this.commitResolvedSession(session, token, token)
+        this.login.publishAuthenticated(session)
+      }
+      return result
     })
   }
 

@@ -440,7 +440,7 @@ export function MobileProjectSettings({
 
   const githubConnection =
     githubSubpage.length > 0 ? (
-      <MobileSettingsSection title={t('chat.contextSwitch.github', 'GitHub')}>
+      <MobileSettingsSection title={t('settings.subpages.gitIntegrations', 'Git integrations')}>
         <SettingsSubpageRow tabId="github" />
       </MobileSettingsSection>
     ) : null;

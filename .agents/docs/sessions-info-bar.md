@@ -26,7 +26,11 @@ The execution-machine control sits before the canonical cluster and never
 takes the stage. `session-machine-info.tsx` shows a monitor icon and machine name
 on desktop, or a compact icon-only button on mobile (`compactMachineInfo`).
 Its tap/click popover (also hover on desktop) exposes ownership from machine
-metadata, device identity when known, and connection status. Unknown presence
+metadata, device identity when known, connection status, and—when the target is
+online (or awake for a Cloud Machine) and fresh presence resource telemetry
+exists—live CPU, memory, and available disk usage via `MachineResourceSummary`,
+subscribed lazily only while the popover is open (or supplied via
+`machine.resources`). Unknown presence
 stays neutral, while confirmed offline presence tints the control. Unknown local
 identity omits the device row.
 Below a 360px bar the desktop control also drops its name (icon only), and the
@@ -36,7 +40,8 @@ repository action label, and the ±diff chip clips last inside itself.
 Mobile controls remain in the same 32px row. With only machine information the bar
 is a transparent row; existing items and actions retain the raised bar surface. The
 [draft Spec](../../specs/composer-machine-owner.md) owns the presentation intent.
-The parent passes already-resolved metadata and presence without new subscriptions.
+The parent passes already-resolved metadata and presence without new subscriptions;
+live resource meters subscribe per machine inside the open popover only.
 The workspace diff entry uses the complete changed-path count (`diffStats.allChange.files`)
 when supplied, including binary, empty-file and permission changes. Positive text
 additions/deletions remain the visible summary for text-only and mixed comparisons;
@@ -49,7 +54,8 @@ uses durable session statistics. Project Member selection retains its Member sco
 
 Scheduled-message drafts must not add an info-bar item. Their state is the
 composer's secondary action beside Send; the bar only carries machine, status,
-goal, schedule, and context. This is distinct from the pending Agent task countdown
+goal, schedule, and context. Sent reservations are machine-owned Schedules shown in the
+queue's Scheduled section ([decision](../notes/implemented/feature/2026-10-27-scheduled-messages.md)). This is distinct from the pending Agent task countdown
 and the schedule that created the conversation.
 With the compact mobile control, a private-access label collapses to its lock icon
 at container widths up to 420px, leaving room for repository actions. Its full
@@ -181,7 +187,7 @@ labelClassName`) so the stage diffstat never clips. Wired from
   upward-opening menu. A DEMOTED merge action must stay in that menu (as one item that
   performs the already-selected method) instead of being filtered out — dropping it
   would make Merge unreachable on exactly the dirty sessions that rank
-  Commit & Push first. Regression coverage: `tests/session-info-bar-actions.test.tsx`
+  Commit & Push first. Regression coverage: `tests/session-info-action-state.test.ts`
   - the `DirtyWorktreeOutranksMerge` story. The primary action + chevron form one subtle, borderless background
     surface with a low-contrast internal divider (single actions use the same surface without the chevron). Neither half
     leaves an external focus outline/ring; keyboard focus stays visible as an internal background tint.
@@ -270,6 +276,29 @@ machines act after metadata sync; this is not an instantaneous cross-machine sto
 The scope follows creation/containment edges, not every unrelated session that
 has exchanged a message. See the [decision](../notes/implemented/feature/2026-10-11-stop-conversation-tree.md).
 
+## Auto delivery in the context More menu
+
+Auto delivery no longer renders a standing switch in the cluster. Instead,
+`resolveSessionInfoBarAutoDeliveryAction` (`session-info-action-state.ts`) threads
+an `autoDeliveryAction` into the context stage's right-side More menu
+(`ContextChipActions` in `session-info-chips.tsx` and `PrMergeButton` in
+`pr-merge-button.tsx`). It appears for every GitHub or GitLab repository — even
+before a PR/MR or local changes exist and while the agent works — and is omitted
+for non-GitHub/GitLab or purely local repositories. `autoDeliveryAction` participates
+in `hasContext` (so the bar mounts when it is the only context) but stays out of
+`contextSignature` so toggling Auto delivery never steals stage focus from a staged
+Goal or Schedule. When a primary repository action leads, Auto delivery sits below
+a separator inside its chevron dropdown (including Merge and Merge Queue buttons,
+through the shared `ContextOverflowMenu`); when no primary action is shown, a
+compact standalone `⋯` trigger keeps it reachable. An encrypted workspace or an
+unreachable automation owner leaves the menu item visible and disabled with its
+reason (`encrypted-workspace` takes precedence over `machine-unreachable`, and
+offline non-merged `SessionMeta.autoDelivery` remains fallback evidence that it is
+on). Selecting Auto delivery opens `AutoDeliveryDialog`, which detects whether
+an open or draft PR/MR is linked and shows neutral guidance to create one (or make
+changes first) when none is linked, or lets the user retune or turn off an active
+delivery. Intent: [Spec](../../specs/session-auto-delivery.md).
+
 ## Repositories panel and the active repository
 
 `session-project-members-chip.tsx` renders a multi-repository conversation's
@@ -303,4 +332,4 @@ person wrote. Do not add a Tailwind size utility or a `text-[Npx]` here: both ig
 the Appearance setting, and a caption step one pixel under the footnote reads as noise.
 A role sets size and leading only; an element takes one role. Hierarchy rules:
 [Workspace visual hierarchy](../../specs/workspace-visual-hierarchy.md) (draft);
-decision: [note](../notes/proposed/architecture/2026-10-16-workspace-visual-hierarchy.md).
+decision: [note](../notes/implemented/architecture/2026-10-16-workspace-visual-hierarchy.md).

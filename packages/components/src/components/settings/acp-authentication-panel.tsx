@@ -31,7 +31,10 @@ import {
   useMachineAcpAuthentication,
   type MachineAcpAuthenticationArgs,
 } from '@/hooks/use-machine-acp-authentication';
-import { resyncMachineFlockRows } from '@/hooks/use-machine-flock-rows';
+import {
+  hasActiveJoinedMachineFlockRoom,
+  resyncMachineFlockRows,
+} from '@/hooks/use-machine-flock-rows';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
@@ -358,7 +361,23 @@ export function AcpAuthenticationPanel({
   const [runningMethodId, setRunningMethodId] = useState<string | null>(null);
   const waiting = phase === 'running' || phase === 'verifying';
   const elapsedSeconds = useElapsedSeconds(waiting ? runningSince : null);
-  const [error, setError] = useState<string | null>(null);
+  const [rawError, setError] = useState<string | null>(null);
+  // The CLI composes these two failures from plain English text (there is no
+  // structured error channel yet); map the deterministic suffixes onto the
+  // localized copy and keep everything else verbatim.
+  const error = useMemo(() => {
+    if (!rawError) return null;
+    if (/authentication timed out\. Please try again\.?$/.test(rawError)) {
+      return t('agents.authentication.timeout', 'Authentication timed out. Please try again.');
+    }
+    if (/authentication is already running$/.test(rawError)) {
+      return t(
+        'agents.authentication.alreadyRunning',
+        'Sign-in is already in progress for this agent.'
+      );
+    }
+    return rawError;
+  }, [rawError, t]);
   const [authorization, setAuthorization] = useState<AcpAuthorizationDetails | null>(null);
   const [interaction, setInteraction] = useState<AuthenticationInteraction | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
@@ -764,7 +783,9 @@ export function AcpAuthenticationPanel({
             setFormValues({});
             setAuthorizationCode('');
             setPhase(response.authRequired ? 'error' : 'authenticated');
-            await resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+            if (!hasActiveJoinedMachineFlockRoom(runtime, machineId)) {
+              void resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+            }
             if (activeAuthenticationRef.current?.requestId === operation.requestId) {
               try {
                 await onAuthenticatedWithoutCapabilities?.();
@@ -782,7 +803,9 @@ export function AcpAuthenticationPanel({
           setAuthorizationCode('');
           setError(null);
           setPhase('authenticated');
-          await resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+          if (!hasActiveJoinedMachineFlockRoom(runtime, machineId)) {
+            void resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+          }
           if (activeAuthenticationRef.current?.requestId === operation.requestId) {
             await onAuthenticated?.();
           }
@@ -824,9 +847,7 @@ export function AcpAuthenticationPanel({
     active.cancel();
   };
 
-  const acceptAuthorizationConsent = async (options: {
-    copyOnly: boolean;
-  }): Promise<void> => {
+  const acceptAuthorizationConsent = async (options: { copyOnly: boolean }): Promise<void> => {
     const active = activeAuthenticationRef.current;
     if (!authorization) return;
     if (!options.copyOnly && !active) return;
@@ -843,9 +864,9 @@ export function AcpAuthenticationPanel({
     const interactionId = authorization.interactionId;
     const needsConsent = Boolean(
       active &&
-        authorization.requiresAuthorizationConsent &&
-        interactionId &&
-        interactionIdRef.current === interactionId
+      authorization.requiresAuthorizationConsent &&
+      interactionId &&
+      interactionIdRef.current === interactionId
     );
 
     // Trigger popup/clipboard synchronously inside the user-gesture turn before any await.
@@ -1137,7 +1158,7 @@ export function AcpAuthenticationPanel({
         <p {...stylex.props(styles.hint)}>
           {t(
             'agents.authentication.remoteSorbetHelp',
-            'This Lody Agent runs on a remote machine. If offered, choose device sign-in or a method that lets you copy a code or return URL into Lody. A localhost callback points to the remote machine, not this device; it will not complete in your local browser. Radius supports device sign-in or a callback on the remote machine.'
+            'This Lody Agent runs on a remote machine. If offered, choose device sign-in or a method that lets you copy a code or return URL into Lody. A localhost callback points to the remote machine, not this device; it will not complete in your local browser.'
           )}
         </p>
       ) : null}
@@ -1406,11 +1427,11 @@ export function AcpAuthenticationAuthorizationView({
               {authorization.message ??
                 (isManualReturn
                   ? manualReturnInstructions
-                  : isolatedBrowserHint ??
+                  : (isolatedBrowserHint ??
                     t(
                       'agents.authentication.browserOpened',
                       'Complete authorization in the browser window, then return to Lody.'
-                    ))}
+                    )))}
             </p>
           ) : null}
         </div>

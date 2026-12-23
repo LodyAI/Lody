@@ -69,7 +69,7 @@ describe('AcpAuthenticationAuthorizationView', () => {
       await renderPanel('remote', 'sorbet');
       expect(container.textContent).toContain('choose device sign-in');
       expect(container.textContent).toContain('localhost callback points to the remote machine');
-      expect(container.textContent).toContain('Radius supports device sign-in');
+      expect(container.textContent).not.toContain('Radius');
       await renderPanel('local', 'sorbet');
       expect(container.textContent).not.toContain('choose device sign-in');
       await renderPanel('remote', 'codex');
@@ -971,5 +971,67 @@ describe('AcpAuthenticationAuthorizationView', () => {
     } finally {
       Reflect.deleteProperty(window, '__LODY_CLIPBOARD__');
     }
+  });
+
+  it('completes authentication and invokes onAuthenticated without waiting on a stalled Machine Flock remote resync', async () => {
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    const store = createStore();
+    const machineId = 'local-stalled-flock' as MachineId;
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        protocolCapabilities: { acpAuthenticationInteractions: 2 },
+      } as never,
+    });
+    let resolveResponse!: (response: MachineAcpAuthenticateResponse) => void;
+    const promise = new Promise<MachineAcpAuthenticateResponse>((resolve) => {
+      resolveResponse = resolve;
+    });
+    vi.spyOn(authenticationHook, 'useMachineAcpAuthentication').mockReturnValue({
+      startAuthentication: () => ({ requestId: 'auth-stalled-flock', promise }),
+      cancelAuthentication: vi.fn(),
+      submitAuthorizationCode: vi.fn(),
+      submitAuthenticationInput: vi.fn(),
+    });
+    // Simulate a stalled Cloud/Loro Streams syncOnce that never settles.
+    const resyncSpy = vi
+      .spyOn(machineFlock, 'resyncMachineFlockRows')
+      .mockReturnValue(new Promise<void>(() => {}));
+    const onAuthenticated = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <AcpAuthenticationPanel
+            machineId={machineId}
+            configId={'provider-deepseek' as AgentConfigId}
+            cliType="builtin"
+            agentType="sorbet"
+            onAuthenticated={onAuthenticated}
+          />
+        </Provider>
+      );
+    });
+
+    const start = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Sign in')
+    );
+    await act(async () => start?.click());
+    await act(async () => {
+      resolveResponse({
+        type: 'machine/acp-authenticate_response',
+        machineId,
+        requestId: 'auth-stalled-flock',
+        agentType: 'sorbet',
+        success: true,
+        disposition: 'authenticated',
+        capabilitiesRefreshed: true,
+      });
+      await promise;
+    });
+
+    expect(resyncSpy).toHaveBeenCalledOnce();
+    expect(onAuthenticated).toHaveBeenCalledOnce();
+    expect(container.textContent).toContain('sign-in completed');
   });
 });

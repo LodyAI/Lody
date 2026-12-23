@@ -21,7 +21,7 @@ import { runtimeAtom, userAtom, type WorkspaceRuntime } from '../src/atoms';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { lodyPresenceSyncStateAtom } from '../src/atoms/presence';
-import { writeTextToClipboard } from '../src/lib/clipboard';
+import { PopupWindowShell } from '../src/lib/popup-window-portal';
 import { saveBytesAsFile } from '../src/lib/download-file';
 import { toast } from '../src/lib/toast';
 import { writeIosSimulatorSelectedDevice } from '../src/lib/ios-simulator/ios-simulator-model';
@@ -50,7 +50,6 @@ vi.mock('react-i18next', () => ({
     },
   }),
 }));
-vi.mock('../src/lib/clipboard', () => ({ writeTextToClipboard: vi.fn(async () => true) }));
 vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock('../src/lib/download-file', () => ({
   saveBytesAsFile: vi.fn(async () => ({ saved: true })),
@@ -233,11 +232,13 @@ async function dispatchMsg(
 }
 
 async function renderPanel(opts: {
+  popup?: Window;
   machine?: ReturnType<typeof createFakeMachine>;
   iosControl?: WorkspaceRuntime['requestIosSimulatorControl'];
   androidControl?: WorkspaceRuntime['requestAndroidEmulatorControl'];
   platform?: 'ios' | 'android';
   contentMode?: 'plaintext' | 'e2ee';
+  protectedCodeCollabRole?: 'read' | 'write';
   meta?: MachineMeta;
   presence?: 'synced' | 'idle';
   localMachine?: boolean;
@@ -251,6 +252,12 @@ async function renderPanel(opts: {
     workspaceId: WORKSPACE,
     workspaceSlug: 'sim',
     contentMode: opts.contentMode,
+    protectedCodeCollabRole: opts.protectedCodeCollabRole
+      ? {
+          get: () => opts.protectedCodeCollabRole!,
+          subscribe: () => () => {},
+        }
+      : undefined,
     requestIosSimulatorControl: opts.iosControl ?? opts.machine?.requestIosSimulatorControl,
     requestAndroidEmulatorControl: opts.androidControl,
   } as unknown as WorkspaceRuntime);
@@ -259,25 +266,31 @@ async function renderPanel(opts: {
   });
   store.set(lodyPresenceSyncStateAtom, opts.presence ?? 'idle');
   if (opts.localMachine) store.set(localProbeResultAtom, { machineId: MACHINE } as never);
-  container = document.createElement('div');
-  document.body.appendChild(container);
+  const owner = opts.popup?.document ?? document;
+  container = owner.createElement('div');
+  owner.body.appendChild(container);
   root = createRoot(container);
   let curSession = opts.session ?? SESSION;
   const render = async (active: boolean, session = curSession) => {
     curSession = session;
     await act(async () => {
+      const panel = createElement(SessionDevicePreviewPanel, {
+        platform: opts.platform,
+        session,
+        active,
+        onAttachScreenshot: opts.onAttachScreenshot,
+        controlsLayout: opts.controlsLayout,
+      });
       root?.render(
-        createElement(
-          Provider,
-          { store },
-          createElement(SessionDevicePreviewPanel, {
-            platform: opts.platform,
-            session,
-            active,
-            onAttachScreenshot: opts.onAttachScreenshot,
-            controlsLayout: opts.controlsLayout,
-          })
-        )
+        <Provider store={store}>
+          {opts.popup ? (
+            <PopupWindowShell title="Simulator" target={{ host: 'browser', popup: opts.popup }}>
+              {panel}
+            </PopupWindowShell>
+          ) : (
+            panel
+          )}
+        </Provider>
       );
     });
     await flush();
@@ -386,6 +399,29 @@ it.each([false, true])(
       androidControl: makeAndroidControl({}),
     });
     expect(text()).toContain('Pixel A');
+    const disclosure = container?.querySelector('[data-testid="device-preview-tunnel-disclosure"]');
+    if (localMachine) expect(disclosure).toBeNull();
+    else expect(disclosure?.textContent).toContain('not end-to-end encrypted');
+  }
+);
+
+it.each(['ios', 'android'] as const)(
+  'blocks E2EE guest read-only access and hides tunnel disclosure for %s preview',
+  async (platform) => {
+    const iosControl = vi.fn(async () => answer());
+    const androidControl = vi.fn(makeAndroidControl({}));
+    await renderPanel({
+      platform,
+      contentMode: 'e2ee',
+      protectedCodeCollabRole: 'read',
+      meta: macMeta(platform === 'ios' ? { iosSimulator: 1 } : { androidEmulator: 1 }),
+      iosControl,
+      androidControl,
+    });
+    expect(text()).toContain('cannot create, renew or revoke remote previews');
+    expect(container?.querySelector('[data-testid="device-preview-tunnel-disclosure"]')).toBeNull();
+    expect(iosControl).not.toHaveBeenCalled();
+    expect(androidControl).not.toHaveBeenCalled();
   }
 );
 
@@ -499,7 +535,7 @@ describe('SessionIosSimulatorPanel', () => {
     ]);
   });
 
-  it('cancels exact operation, refuses occupied takeover, and copies redacted Xcode diagnostics', async () => {
+  it('cancels exact operation and refuses occupied takeover', async () => {
     const m = createFakeMachine({
       devices: [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })],
       preview: preview({ phase: 'connecting', operationId: 'op-9' }),
@@ -532,9 +568,21 @@ describe('SessionIosSimulatorPanel', () => {
     expect(text()).toContain('Another session is using this simulator');
     expect(() => button('Preview')).toThrow();
     expect(() => button('Start and preview')).toThrow();
-    unmountPanel();
-    clearAllDevicePreviewCaches();
+  });
 
+  it('copies redacted Xcode diagnostics from a detached simulator', async ({ onTestFinished }) => {
+    const frame = document.createElement('iframe');
+    document.body.appendChild(frame);
+    onTestFinished(() => frame.remove());
+    const popup = frame.contentWindow!;
+    let copied = '';
+    Object.defineProperty(popup.navigator, 'clipboard', {
+      value: {
+        writeText: async (value: string) => {
+          copied = value;
+        },
+      },
+    });
     const noXcode = createFakeMachine({
       devices: [],
       list: answer({
@@ -543,12 +591,11 @@ describe('SessionIosSimulatorPanel', () => {
         message: 'xcrun failed at /Users/alice/Library via https://relay.example/?token=abc',
       }),
     });
-    await renderPanel({ machine: noXcode });
+    await renderPanel({ machine: noXcode, popup });
     expect(text()).toContain('Xcode isn’t set up on Studio');
     expect(text()).not.toContain('relay.example');
     expect(text()).not.toContain('alice');
     await click('Copy diagnostics');
-    const copied = vi.mocked(writeTextToClipboard).mock.calls.at(-1)?.[0] ?? '';
     expect(copied).toContain('error=environment');
     expect(copied).not.toContain('alice');
     expect(copied).not.toContain('relay.example');
@@ -1022,6 +1069,111 @@ describe('SessionDevicePreviewPanel cache & shutdown', () => {
         expect(container!.querySelector('iframe')).toBeNull();
         expect(frameA.isConnected).toBe(false);
         expect(portA.peer?.closed).toBe(true);
+      } finally {
+        if (orig) proto.moveBefore = orig;
+        else delete proto.moveBefore;
+      }
+    }
+  );
+
+  it.each(['ios', 'android'] as const)(
+    'destroys cached %s preview iframe and MessagePort when demoted to E2EE guest',
+    async (platform) => {
+      testDom.reconfigure({ url: 'file:///app/index.html' });
+      const proto = HTMLElement.prototype as HTMLElement & {
+        moveBefore?: (n: Node, c: Node | null) => void;
+      };
+      const orig = proto.moveBefore;
+      proto.moveBefore = function (n: Node, c: Node | null) {
+        this.insertBefore(n, c);
+      };
+      stubMessageChannel();
+      try {
+        let role: 'write' | 'read' = 'write';
+        const listeners = new Set<() => void>();
+        const store = createStore();
+        store.set(userAtom, { id: 'user-1', name: 'Sim User', email: 'sim@example.com' } as never);
+        store.set(runtimeAtom, {
+          workspaceId: WORKSPACE,
+          workspaceSlug: 'sim',
+          contentMode: 'e2ee',
+          protectedCodeCollabRole: {
+            get: () => role,
+            subscribe: (listener: () => void) => {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
+          },
+          requestIosSimulatorControl: async ({ sessionId, command }) =>
+            answer({
+              sessionId,
+              devices:
+                command.action === 'list'
+                  ? [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })]
+                  : undefined,
+              preview:
+                command.action !== 'list'
+                  ? preview({ operationId: 'op-demote', phase: 'ready', viewerUrl: VIEWER_URL })
+                  : undefined,
+            }),
+          requestAndroidEmulatorControl: makeAndroidControl({
+            devices: [androidDevice({ id: 'Pixel_9', name: 'Pixel 9' })],
+            onCommand: (_sid, cmd) =>
+              cmd.action !== 'list'
+                ? {
+                    operationId: 'op-demote',
+                    id: 'Pixel_9',
+                    phase: 'ready',
+                    viewerUrl: VIEWER_URL,
+                    transport: 'remote',
+                  }
+                : undefined,
+          }),
+        } as unknown as WorkspaceRuntime);
+        store.set(machineMetaCacheAtom, {
+          [getMachineRoomId(MACHINE)]: macMeta({
+            iosSimulator: 1,
+            iosSimulatorControls: 2,
+            androidEmulator: 1,
+          }),
+        });
+        store.set(lodyPresenceSyncStateAtom, 'idle');
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        root = createRoot(container);
+        await act(async () => {
+          root?.render(
+            <Provider store={store}>
+              <SessionDevicePreviewPanel platform={platform} session={SESSION} active />
+            </Provider>
+          );
+        });
+        await flush();
+        const frame = container.querySelector('iframe')!;
+        const ports: MockPort[] = [];
+        vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(((
+          msg: unknown,
+          _t: string,
+          tr?: MockPort[]
+        ) => {
+          if ((msg as { type?: string })?.type === 'lody:ios-simulator:init' && tr?.[0]) {
+            ports.push(tr[0]);
+          }
+        }) as never);
+        await act(async () => frame.dispatchEvent(new Event('load')));
+        const port = ports[0]!;
+        expect(frame.isConnected).toBe(true);
+        expect(port.peer?.closed).not.toBe(true);
+
+        await act(async () => {
+          role = 'read';
+          for (const listener of listeners) listener();
+        });
+        await flush();
+        expect(container.querySelector('iframe')).toBeNull();
+        expect(frame.isConnected).toBe(false);
+        expect(port.peer?.closed).toBe(true);
+        expect(text()).toContain('cannot create, renew or revoke remote previews');
       } finally {
         if (orig) proto.moveBefore = orig;
         else delete proto.moveBefore;

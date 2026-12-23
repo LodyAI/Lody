@@ -32,6 +32,7 @@ import {
   Files,
   GitPullRequest,
   MessageSquare,
+  MessagesSquare,
   MonitorPlay,
   Plus,
   Smartphone,
@@ -43,7 +44,7 @@ import { useHorizontalWheelScroll } from '@/hooks/use-horizontal-wheel-scroll';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Menu } from '@/ui/menu';
 import { dndPointerPoint } from '@/lib/dnd-pointer';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import {
   getEffectiveSidePanelTabSplit,
@@ -128,7 +129,7 @@ const LONG_PRESS_DETACH_MS = 220;
 const pulse = stylex.keyframes({ '0%, 100%': { opacity: 1 }, '50%': { opacity: 0.5 } });
 
 const styles = stylex.create({
-  busySpinner: { width: '14px', height: '14px', color: colors.tertiaryLabel },
+  busySpinner: { width: '14px', height: '14px', flexShrink: 0, color: colors.tertiaryLabel },
   addMenu: { minWidth: '160px' },
   emptyState: {
     containerName: 'empty-panel',
@@ -141,7 +142,7 @@ const styles = stylex.create({
   },
   emptyContent: {
     width: '100%',
-    maxWidth: '20rem',
+    maxWidth: '25rem',
     textAlign: 'center',
   },
   emptyTitle: {
@@ -155,7 +156,7 @@ const styles = stylex.create({
     gridAutoRows: 'minmax(40px, 1fr)',
     gridTemplateColumns: {
       default: 'repeat(1, minmax(0, 1fr))',
-      '@container empty-panel (min-width: 320px)': 'repeat(2, minmax(0, 1fr))',
+      '@container empty-panel (min-width: 360px)': 'repeat(2, minmax(0, 1fr))',
     },
     gap: space[2],
     marginTop: '16px',
@@ -180,6 +181,7 @@ const styles = stylex.create({
         '@media (hover: hover)': 'hsl(var(--background))',
       },
     },
+    paddingBlock: space[2],
     paddingInline: space[3],
     textAlign: 'left',
     fontSize: '0.875rem',
@@ -486,10 +488,12 @@ const styles = stylex.create({
   tabGlyph: {
     width: '14px',
     height: '14px',
+    flexShrink: 0,
   },
   tabGlyphDimmed: {
     width: '14px',
     height: '14px',
+    flexShrink: 0,
     opacity: 0.7,
   },
   addGlyph: {
@@ -566,6 +570,8 @@ export function SidePanelTabIcon({
     return <Spinner className={stylex.props(styles.busySpinner).className} />;
   }
   switch (tab.kind) {
+    case 'sub-conversations':
+      return <MessagesSquare {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'files':
       return <Files {...stylex.props(styles.tabGlyphDimmed)} />;
     case 'changes':
@@ -989,7 +995,8 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   ): { left: number; top: number; height: number } | null => {
     if (
       !intent ||
-      (intent.kind !== 'reorder' && (intent.kind !== 'unsplit' || intent.targetSlotIndex === undefined))
+      (intent.kind !== 'reorder' &&
+        (intent.kind !== 'unsplit' || intent.targetSlotIndex === undefined))
     ) {
       return null;
     }
@@ -1156,8 +1163,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   const dropTargetId =
     drag &&
     dropIntent?.kind === 'split' &&
-    (!effectiveSplit ||
-      (effectiveSplit[0] !== drag.tabId && effectiveSplit[1] !== drag.tabId))
+    (!effectiveSplit || (effectiveSplit[0] !== drag.tabId && effectiveSplit[1] !== drag.tabId))
       ? dropIntent.split.find((id) => id !== drag.tabId)
       : undefined;
 
@@ -1194,8 +1200,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
       onSelect: onTabSelect,
       onClose: onTabClose,
       onDetach: onTabDetach ? () => onTabDetach(tab.id) : undefined,
-      onDuplicate:
-        canDuplicate && optionForKind ? () => onPanelOpen(optionForKind.id) : undefined,
+      onDuplicate: canDuplicate && optionForKind ? () => onPanelOpen(optionForKind.id) : undefined,
       onCloseOthers: onCloseOtherTabs ? () => onCloseOtherTabs(tab.id) : undefined,
     };
   };
@@ -1264,11 +1269,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
                     );
                   }
                   return (
-                    <SidePanelTab
-                      key={slot.item.id}
-                      {...getTabProps(slot.item)}
-                      groupRole={null}
-                    />
+                    <SidePanelTab key={slot.item.id} {...getTabProps(slot.item)} groupRole={null} />
                   );
                 })}
               </div>

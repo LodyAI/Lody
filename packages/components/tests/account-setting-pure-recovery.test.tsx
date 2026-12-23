@@ -155,11 +155,14 @@ describe('AccountSettingsPure workspace General and Members', () => {
     expect(container.querySelector('[data-testid="join-requests"]')).not.toBeNull();
   });
 
-  it('points an encrypted workspace member list at the encryption console', async () => {
+  it('lists an encrypted workspace from its ledger, with the account list only as its fallback', async () => {
     await renderWorkspace('members', {
-      encryptedMembersSlot: <button data-testid="members-console">console</button>,
+      encryptedMembersSlot: () => <p>Verified member</p>,
     });
+    expect(container.textContent).toContain('Verified member');
+    expect(container.textContent).not.toContain('Alice Example');
 
-    expect(container.querySelector('[data-testid="members-console"]')).not.toBeNull();
+    await renderWorkspace('members', { encryptedMembersSlot: (accountList) => accountList });
+    expect(container.textContent).toContain('Alice Example');
   });
 });

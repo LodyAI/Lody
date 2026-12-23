@@ -6,7 +6,7 @@ Runtime output is written below ignored `e2e/artifacts/` directories.
 | -------------------- | --------------------------------------------------------------- |
 | `failure.png`        | Full-window state at the failing step                           |
 | `trace.zip`          | Playwright actions, DOM snapshots, network, and screenshots     |
-| `failure.webm`       | Daily-only recording retained for a failed scenario             |
+| `failure.webm`       | Daily and pull-request recording kept for a failed scenario     |
 | `runtime.json`       | Electron, renderer, process, DOM, and memory snapshot           |
 | `console.log`        | Timestamped renderer, Electron main, page, and request failures |
 | `cli-backlog.json`   | Bundled CLI output exposed through the production IPC service   |

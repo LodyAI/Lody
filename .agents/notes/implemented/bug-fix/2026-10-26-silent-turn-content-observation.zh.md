@@ -43,7 +43,7 @@ Claude 在普通文本中发送思考标签及 checklist；Codex 的 `CodexPlanS
 已记录的支持包括主 agent 任务快照与最终尾部输出，不包括实时子增量。分类不需新添按
 provider 名称的例外。参见[共享 reducer](../../../../packages/shared/src/acp/history-apply.ts)、
 [附件物化](../../../../apps/cli/src/lib/acp-agent-attachments.ts)和
-[provider 证据](../../proposed/architecture/2026-09-26-subagent-events.md)。
+[provider 证据](../architecture/2026-09-26-subagent-events.md)。
 
 ## 所有权与故障隔离
 

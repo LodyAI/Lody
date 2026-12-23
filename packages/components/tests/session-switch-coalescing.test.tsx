@@ -365,6 +365,40 @@ describe('sidebar visible session 1-9 shortcuts and pills', () => {
     expect(store.get(sidebarShortcutOverlayActiveAtom)).toBe(false);
   });
 
+  /** The class that carries the 20px width of the centered status column. */
+  function restStatusWidthClass(): string {
+    const renderProbe = (node: ReactNode): HTMLElement | null => {
+      const probe = document.createElement('div');
+      container.appendChild(probe);
+      const probeRoot = createRoot(probe);
+      act(() =>
+        probeRoot.render(
+          withTestI18n(createElement(Provider, { store }, node), testI18n)
+        )
+      );
+      const element = probe.firstElementChild as HTMLElement | null;
+      act(() => probeRoot.unmount());
+      probe.remove();
+      return element;
+    };
+    const withStatus = renderProbe(
+      createElement(SidebarRowEndSlot, { sessionId: '', isWorking: true })
+    );
+    const wrapper = withStatus?.querySelector('[data-session-row-indicator]')?.parentElement;
+    const plain = renderProbe(
+      createElement(SidebarRowEndSlot, { sessionId: '', restIcon: 'x' })
+    );
+    // The wrapper carries rest + restStatus; the width class is the one absent
+    // from a plain (no-status) rest wrapper.
+    const plainClasses = new Set(
+      (plain?.querySelector('span')?.className ?? '').split(' ')
+    );
+    return (wrapper?.className ?? '')
+      .split(' ')
+      .filter((name) => name && !plainClasses.has(name))
+      .join(' ');
+  }
+
   it('renders macOS icon pills and Windows Control pills only on the first 9 rows', () => {
     renderWith(
       createElement(
@@ -390,6 +424,16 @@ describe('sidebar visible session 1-9 shortcuts and pills', () => {
     expect(pill1?.textContent).toBe('1');
     expect(pill9?.textContent).toBe('9');
     expect(pill10).toBeNull();
+
+    // The pill is wider than the row's trailing 20px column; it must center on
+    // the same axis as the status marks rather than hang off the row's edge.
+    // That axis lives in the centered rest wrapper, so the wrapper keeps the
+    // status column width while the overlay is up.
+    const restWrapper = pill1?.parentElement;
+    expect(restWrapper?.tagName).toBe('SPAN');
+    const restWidthClass = restStatusWidthClass();
+    expect(restWidthClass.length).toBeGreaterThan(0);
+    expect(restWrapper?.className).toContain(restWidthClass);
 
     act(() => {
       store.set(sidebarShortcutPlatformOverrideAtom, 'windows');

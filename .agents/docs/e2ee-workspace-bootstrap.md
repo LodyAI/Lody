@@ -12,12 +12,15 @@ Encrypted workspace creation fixes the content mode and exposes verified control
 | Public cloud requests and responses         | [Cloud DTOs](../../packages/cloud-api/src/e2ee-workspaces.ts)                                      |
 | Host/cloud composition and ownership        | [Platform port](../../packages/platform/src/e2ee-workspaces.ts)                                    |
 | Durable device preparation                  | [Desktop bootstrap](../../apps/electron/src/main/services/e2ee-bootstrap.mts)                      |
+| Desktop custody in the Lody Rust Engine     | [App-server lifecycle](../../apps/cli-rs/crates/lody-client/src/e2ee_runtime/desktop_lifecycle.rs) |
 | Cloud account and receipt checks            | [Cloud adapter](../../packages/components/src/providers/cloud-e2ee-workspaces.ts)                  |
 | Pending requests and fixed local identity   | [Renderer storage](../../packages/components/src/lib/e2ee-workspace-storage.ts)                    |
 | Signature verification and readable history | [Ledger reader](../../packages/components/src/lib/e2ee-ledger-history.ts)                          |
 | Control page                                | [Workspace ledger](../../packages/components/src/components/pages/e2ee-workspace-control-page.tsx) |
 | Runtime admission                           | [Runtime provider](../../packages/components/src/providers/runtime-provider.tsx)                   |
 | Decision and evidence limits                | [Implementation note](../notes/implemented/feature/2026-10-17-e2ee-workspace-bootstrap.md)         |
+
+When the Lody Rust Engine's `e2eeRuntime` module is active, `lody-app-server` owns desktop custody and Electron main refuses its own custody calls. The app-server keeps custody in its own `e2ee.sqlite3`; it neither imports nor modifies main's `e2ee/` directory, so a device paired only through main reports `missing-binding` and pairs or recovers again. Where this page describes main's custody files and account owners, it describes the path with that module off.
 
 ## Creation ownership
 
@@ -36,7 +39,7 @@ sequenceDiagram
   UI->>UI: Compare receipt, retain genesis pin, complete intent
 ```
 
-The developer preference controls new creation, not access to existing workspaces or retry of an unresolved intent. Only a host with the persistent preparation capability offers creation. Desktop main verifies the signed-in account itself; IPC exposes neither arbitrary signing nor private-key export. The Ed25519 signing and X-Wing encryption private keys, and epoch zero, remain in desktop custody. Cloud creation receives public canonical signed bytes. Workspace names and slugs are ordinary cloud metadata in this preview.
+The developer preference controls new creation, not access to existing workspaces or retry of an unresolved intent. Only a host with the persistent preparation capability offers creation. Desktop main verifies the signed-in account itself; IPC exposes neither arbitrary signing nor private-key export. The signing (ML-DSA-65 and P-384), X-Wing encryption and Ed25519 transport private keys, and epoch zero, remain in desktop custody. Cloud creation receives public canonical signed bytes. Workspace names and slugs are ordinary cloud metadata in this preview.
 
 The ledger user ID is the signed-in account ID in a frozen 32-byte encoding, computed locally before signing; the service checks it names the authenticated account ([decision](../notes/implemented/architecture/2026-11-06-e2ee-ledger-user-id.md)). Each request ID freezes account, name, slug and genesis. An unknown cloud result retries the same bytes, and never switches mode or replaces identity. Independent windows retain independent pending requests; completing one must not remove another. Pending intents are parsed per canonical request key; malformed JSON or a mismatched key remains byte-for-byte in storage for reconciliation and cannot block healthy or new requests. Archiving a saved request only writes a per-request display marker (`lody-e2ee-pending-creation-archived:<account>:<request>`): the request record, its slug reservation evidence and host-prepared identity stay unchanged, nothing is cancelled on the server, and restore resumes the same request. Archived requests are never resumed automatically; a submit in flight keeps its request even if another window archives it, and a late unknown result leaves it archived. Completing or removing a request also drops its marker. Deleting a saved request is permanent and confirmed first: the same request is reconciled with the server, a workspace it already created is deleted through `e2eeWorkspaces:deleteWorkspace` to release its allowance slot, and only then is the request removed. A refusal that proves no reservation (including `free_workspace_limit_reached`, checked only after the retained-receipt lookup) removes it without creating anything; an unknown result or a failed workspace deletion keeps the request, archived state included. Host-retained keys are not deleted. Host storage owns interrupted key preparation. Missing protected material after an interrupted preparation fails visibly instead of silently creating replacement keys.
 
@@ -64,8 +67,8 @@ matching workspace/account reset even before any delivery slot exists. Registrat
 rechecks that ticket and original owner under the account lock; same-account login
 cannot reuse an earlier generation. Tickets are released when the call settles and
 never gate unrelated workspaces. A control-only sender receives its missing current
-key before distribution. Existing main retries retain admission, back off from ten
-seconds to five minutes for at most eight automatic retries, and stop on revoked or
+key before distribution. Existing main retries retain admission, back off from half
+a second to five minutes for at most eight automatic retries, and stop on revoked or
 removed access. Delivery slots also retain their login generation, so an already
 registered retry cannot borrow a later same-account login. Explicit retry accepts
 the original `personal-device-<UUID>` id.
@@ -93,7 +96,7 @@ A paired device can have valid identity and approval evidence before its first e
 
 A workspace without encrypted evidence may open its local Repo before authenticated mode classification, so local reads and editing do not wait for the network. A cached workspace ID or a provisional `descriptor: null` grants no ordinary body egress. The provider owns one classification result for that initialization; transport attachment, tokens, RPC, accepted sends, sharing and exports wait for it. An encrypted or contradictory answer retires the provisional runtime before any ordinary path can use its bytes. A lookup failure leaves local data available and outbound work rejected or pending; it never classifies the workspace as plaintext. A later send or online event can retry the read, and a newly retained matching ordinary/legacy proof can recover admission on the same Repo. Retained immutable ordinary/legacy admission still opens offline without a new lookup. Encryption evidence, pins and encrypted listings retain their stricter content-open admission. See [the egress decision](../notes/implemented/bug-fix/2026-10-29-unknown-workspace-egress.md). Direct attachment I/O also requires account/workspace-bound mode proof before sending source bytes; provisional runtime admission cannot authorize HTTP or local attachment fallback. Failed verification preserves the composer for retry.
 
-Legacy remote machine/project, inbox, GitHub and shortcut catalogs also wait for the runtime admission atom to hold a trusted ordinary or legacy descriptor matching the current account, workspace ID and routed slug. A provisional runtime or an unmarked listing cannot enable these queries. Unknown catalogs remain pending while local reads and input remain available. Numeric usage queries also accept a matching encrypted admission; session activity records DAU through the cloud mutation. CLI account-token reporting sends only numeric counters, model identifiers and opaque accounting IDs, and skips encrypted turns attributed to another user. Device-only machine ports have no account usage capability. Lock-screen widgets and Live Activity retain their separate plaintext-only guards.
+Legacy remote machine/project and shortcut catalogs also wait for the runtime admission atom to hold a trusted ordinary or legacy descriptor matching the current account, workspace ID and routed slug. A provisional runtime or an unmarked listing cannot enable these queries. Unknown catalogs remain pending while local reads and input remain available. Inbox and GitHub queries accept the same descriptor or a matching admitted encrypted runtime; GitHub then also requires a verified member role above Guest, and managing it requires Owner or Admin. Numeric usage queries also accept a matching encrypted admission; session activity records DAU through the cloud mutation. CLI account-token reporting sends only numeric counters, model identifiers and opaque accounting IDs, and skips encrypted turns attributed to another user. Device-only machine ports have no account usage capability. Lock-screen widgets and Live Activity retain their separate plaintext-only guards.
 
 Legacy organizations with all four mode/crypto fields absent may receive an explicit `legacy-unclassified` admission only after the service excludes retained encrypted-workspace evidence. That preserves their existing behavior without classifying them as plaintext. This account/workspace/slug-bound admission can also be retained for offline startup; a local encrypted pin always overrides it. Partial or unknown formats and lookup failures never grant this compatibility path.
 
@@ -103,11 +106,13 @@ An authenticated ordinary/legacy descriptor can open the current runtime even if
 
 Desktop main selects the offline E2EE account from one local record that binds a session token hash to the user ID it resolved (`makeOfflineAuthIdentityCache` in `apps/electron/src/main/auth-storage.ts`). It is directory selection only, never a credential. Better Auth stores the session cookie signed as `token.signature`, while session responses and the renderer bearer carry the raw token, so the record is keyed by the raw token and a signed cookie matches it by the part before its last `.`; a record written earlier under the signed form still matches that cookie. The bearer a window binds through `e2ee.account` stays the remembered token: the embedded CLI's bootstrap may receive the cookie token, but an unconfirmed cookie never replaces it, and a verification that cannot reach the network does not drop it. Without those rules an offline cold start lost its identity once the CLI started and later E2EE calls failed with `e2ee_account_unavailable`. When main masks a non-public failure as `e2ee_host_operation_failed`, it logs one `[E2EE] masked failure` warning carrying only the short code (the error's `code`, its `e2ee_*` message suffix, or `_tag`/`name`), never message text.
 
+Web and the mobile WebView select that account from the retained login instead: a stored session token plus the account snapshot written with it (`lody:auth-bootstrap`, valid for seven days after its last use). While the server has not answered, the platform session stays `loading` with that `localAccountId`; another tab signing out or storing another account's login ends it, also while offline: this tab forgets its in-memory session, ignores late answers for it, closes the workspace and moves account pages to the login page without touching the stored login; public pages stay where they are. The signing-in tab stores the account snapshot before its token, so a new token under the same account's snapshot is a refresh and changes nothing on screen. A sign-out in this tab forgets the in-memory session too; otherwise the app would store that login again when the sign-out request fails offline. It selects local encrypted data only, under the [offline open rules](../../packages/client-e2ee/README.md#offline-open). A device that cannot open the workspace by itself gets an in-place offline message with Retry, and initialization retries when the same account signs in. After an offline open, that same sign-in edge subscribes to ledger hints and repeats a failed refresh, so a revocation or removal made meanwhile applies even without a browser `online` event. The `online` event retries mode classification only for provisionally opened ordinary workspaces; it never retires an admitted encrypted runtime.
+
 An account owner closed because the identity became unavailable, switched or changed login takes its window readers with it, and `e2ee.status`, content and dispatch calls from those windows then fail as the masked `not_open`. Main snapshots the readers of such an owner and, once the cached identity names that account again, sends each still-current window (same reload epoch) `e2ee.accessLost` with `reason: 'reader-dropped'`. The runtime provider answers with one `open` of its workspace (concurrent hints join it), adopts the new reader owner for its later close, and handles an access-loss refusal of that open as a removal. Removals, resets, logout and quit close owners without this hint, and `not_open` stays non-public.
 
 ## Live ledger updates
 
-An open console can subscribe to the optional cloud ledger-head hint. It ignores
+An open Encryption or Members settings page can subscribe to the optional cloud ledger-head hint. It ignores
 unchanged heads, coalesces pending notifications and reads only suffixes from its
 current host position. The existing reader verifies and publishes those records;
 notification values never become trusted checkpoints. Successful admission also
@@ -122,11 +127,13 @@ The member join page also watches the authenticated claim status for its active
 request. A state change wakes the host's existing claim immediately. Only the
 host's verified result can advance membership or open the workspace. A timer
 covers missed notifications. Once the host confirms admission, early key checks
-back off from 500 ms to 3 s, then return to 10 s after two minutes.
+back off from 500 ms to 3 s, then return to 5 s after two minutes. Email and link requests
+both need explicit approval from an Owner or Admin
+([joining surfaces](../notes/implemented/feature/2026-10-28-e2ee-team-joining-ui.md)).
 
 ## Ledger compatibility
 
-Ledger v1 locks its backward-compatibility baseline when a production deployment first enables creation, not when this code merges; until then an owner-approved format change may regenerate the vector, and production creation waits for a format review of the open permission-ledger items. Once that baseline is locked, existing v1 record verification stays backward-compatible and future evolution moves strictly forward: the [foundations Spec](../../specs/e2ee-foundations.md#format-compatibility) owns the contract, and `packages/e2ee-core/test/ledger-v1-vector.json` (generated by an independent Python encoder) must keep verifying unchanged. New operations need an earlier capability declaration (tag 9) from an Owner or Admin personal device. This client supports capability 1 (independent removal) and 2 (epoch abandonment and device quotas); an unsupported genuine declaration ends verification at its position: the control page shows the verified prefix, stops paging and asks the user to update Lody. A newer mode version or unknown `activation` likewise fails closed with an update message instead of reporting damage. Snapshot and other formats stay current-only because they can be rebuilt from v1 history.
+Ledger v1 (its records carry record version 2) locks its backward-compatibility baseline when a production deployment first enables creation, not when this code merges; until then an owner-approved format change may regenerate the vector, and production creation waits for a format review of the open permission-ledger items. Once that baseline is locked, existing v1 record verification stays backward-compatible and future evolution moves strictly forward: the [foundations Spec](../../specs/e2ee-foundations.md#format-compatibility) owns the contract, and `packages/e2ee-core/test/ledger-v2-vector.json` (generated by an independent Python encoder) must keep verifying unchanged. New operations need an earlier capability declaration (tag 9) from an Owner or Admin personal device. This client supports capability 1 (independent removal) and 2 (epoch abandonment and device quotas); an unsupported genuine declaration ends verification at its position: the control page shows the verified prefix, stops paging and asks the user to update Lody. A newer mode version or unknown `activation` likewise fails closed with an update message instead of reporting damage. Snapshot and other formats stay current-only because they can be rebuilt from v1 history.
 
 ## Encrypted markers and local recovery
 
@@ -182,11 +189,13 @@ are not revoked. Personal identities still require OS protection.
 
 ## Member controls and terminal local cleanup
 
-The native member controls sign ordinary `SetRole` and capability-1 `RemoveMember` commands through the existing `host.manage` entry and its durable submission journal. Only `rotate` recovers an uncommitted candidate; independent commands first reconcile any unknown CAS using its original bytes, then compare the full operation intent before reporting success. Role changes require Owner authority. Owner/Admin removal preserves the epoch and leaves rotation to the existing settings key-update entry. A `rotationRequired` hint never gates sending. Only a credential-authenticated whole-member removal response triggers automatic cleanup: match the original native account/device/credential, retain a terminal receipt, stop the workspace and drain its owners. The account coordinator then takes the exclusive identity lease before erasing native data. Renderer storage and cleanup share the exact account/workspace/genesis/signing-key namespace; replica/cursor/high-water state adds window scope, and pending inputs/locks/broadcasts share the identity instance across windows. A public retained locator handles cold-open removal without deleting another account or rejoined device. CLI content lives at `e2ee/<account-hash>/<workspace>/content/<genesis>/<signing-key>` under the same identity lease as its owner. Close waits for identity verification and the terminal receipt before releasing custody; full deletion remains independent of parent close. CLI execution drains before deletion and keeps user project directories. Busy/interrupted deletion retries on the next relevant workspace open; ordinary network and individual-device failures retain data. See [the decision and limits](../notes/proposed/architecture/2026-10-28-e2ee-member-controls-and-local-removal.md).
+The native member controls sign ordinary `SetRole` and capability-1 `RemoveMember` commands through the existing `host.manage` entry and its durable submission journal. Only `rotate` recovers an uncommitted candidate; independent commands first reconcile any unknown CAS using its original bytes, then compare the full operation intent before reporting success. Role changes require Owner authority. Owner/Admin removal preserves the epoch and leaves rotation to the existing settings key-update entry. A `rotationRequired` hint never gates sending. Only a credential-authenticated whole-member removal response triggers automatic cleanup: match the original native account/device/credential, retain a terminal receipt, stop the workspace and drain its owners. The account coordinator then takes the exclusive identity lease before erasing native data. Renderer storage and cleanup share the exact account/workspace/genesis/signing-key namespace; replica/cursor/high-water state adds window scope, and pending inputs/locks/broadcasts share the identity instance across windows. A public retained locator handles cold-open removal without deleting another account or rejoined device. CLI content lives at `e2ee/<account-hash>/<workspace>/content/<genesis>/<signing-key>` (the 32-byte Ed25519 transport public key in hex) under the same identity lease as its owner. Close waits for identity verification and the terminal receipt before releasing custody; full deletion remains independent of parent close. CLI execution drains before deletion and keeps user project directories. Busy/interrupted deletion retries on the next relevant workspace open; ordinary network and individual-device failures retain data. See [the decision and limits](../notes/implemented/architecture/2026-10-28-e2ee-member-controls-and-local-removal.md). Removal and rotation are separate ledger commands ([independent removal](../notes/implemented/architecture/2026-10-27-e2ee-independent-member-removal.md)), and rotation runs only when a person asks for it ([manual rotation](../notes/implemented/architecture/2026-10-27-e2ee-mvp-manual-rotation.md)).
 
 ## Automatic personal-device request
 
 Native hosts with automatic pairing start a current-workspace request when an unapproved device opens that workspace. The new device shows the existing 128-bit pairing code (28 characters, and a QR code on a computer). An existing same-account personal device asks for that code, typed, pasted or scanned, and labels the requester's device name as unverified; it signs only a request its host verified under the code, for the workspaces left ticked. A wrong code ends nothing. Later retains a Device requests count in desktop and mobile chrome and resumes the same request. The dialog initially focuses its container, never the authorization button; another open dialog defers presentation. Manual invitation and recovery remain under help. Approval does not bypass the existing reader, ledger or current-key installation.
+
+An approved computer can also add a phone in the reverse direction: **Add a phone** shows a one-time QR code, the phone scans it from its home screen or waiting page inside Lody, and the person allows it on the computer. Scanning signs nothing, and closing the computer's dialog drops the code. See [the decision and phone sequence](../notes/implemented/architecture/2026-11-01-e2ee-account-personal-pairing.md#adding-a-phone-from-a-computer-2026-12-10).
 
 The relay announcement is discovery only and never carries the code; the code moves only out of band, so the account pairing MACs keep their 128-bit authentication. See [the coordinator and limits](../../packages/e2ee-client/README.md#automatic-pairing-by-code). Deploy the private discovery relay before clients and update an approving app too. A running background desktop shows a deduplicated generic OS notification and focuses only after its click. This path adds no APNs/FCM wakeup for suspended mobile apps.
 
@@ -194,26 +203,24 @@ The relay announcement is discovery only and never carries the code; the code mo
 
 The [member display directory decision](../notes/implemented/feature/2026-10-26-e2ee-member-profile-directory.md) keeps account/device labels separate from verified ledger authority.
 
-The Devices tab joins each host-verified device's crypto user ID to the optional account
-profile directory and its original signing public key to a display profile. It shows owner avatar/name,
-device name/model, client kind, OS/version and available Lody version; the full public key
-and machine ID remain expandable details. Unknown owners and legacy profiles keep explicit
-fallbacks. Browser compatibility UA versions never establish a real OS version or hardware
-model. Native iPhone identifiers use an explicit known-model lookup; unknown identifiers
-remain unchanged. These self-reported labels grant no authority.
+Device names come from the workspace's encrypted [device notes](../../specs/e2ee/device-notes.md),
+keyed by the ledger deviceId. The Spec owns the format, precedence and approval paths. The
+Devices tab, change log and revoke confirmation show the note and its approval time beside
+the device ID. Without a note, this device's own row uses what this host collects, a machine
+row uses its name and OS from the workspace machine directory (matched by ledger machine ID),
+and any other row shows its ledger type and ID. The account directory supplies only owner
+names and avatars. Browser compatibility UA versions never establish a real OS version or
+hardware model; native iPhone identifiers use an explicit known-model lookup.
 
-Updated personal clients report only their current admitted device when the encrypted
-workspace security state opens, including after native app info arrives. Daemons report their
-own hostname, kernel platform/version and CLI version through the existing cloud adapter.
-The hosted device projection stores the bounded optional display fields, separately from
-ledger originals and Flock metadata. Reopening backfills old records without re-pairing.
-Failed or older endpoints preserve ledger reads and original revoke behavior; an endpoint
-without the report mutation is logged once and not retried until the profile or scope changes.
+Approval surfaces call `rememberE2eeDeviceApproval` with the label they showed. The writer
+mounted with the workspace turns waiting approvals into notes once the verified ledger has
+the device, and adds this device's own name once. The standalone console page has no open
+workspace, so it shows IDs.
 
-The row marked as this device always shows the profile this host collects locally, so it does
-not wait for a report round trip. A machine row without a stored profile uses that machine's
-name, OS and CLI version from the workspace machine directory, matched by its ledger machine ID.
-No other row borrows local or machine data. A row with nothing to show keeps the owner and device
-kind as its title; "details unavailable" and a missing OS version appear only in its expanded
-details. This component
+Clients and daemons still report a display profile to the hosted device projection for older
+clients. It is not read as a device name. Failed or older endpoints preserve ledger reads and
+original revoke behavior; an endpoint without the report mutation is logged once and not
+retried until the profile or scope changes.
+
+This component
 coverage does not establish native hardware/plugin, installed app or deployed backend acceptance.

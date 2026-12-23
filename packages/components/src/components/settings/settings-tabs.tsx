@@ -1,6 +1,15 @@
 import type { LucideIcon } from 'lucide-react';
 import { LodyAgentIcon } from '../icons/lody-agent-icon';
 import type { PlatformCapability } from '@lody/platform';
+import { useAtomValue } from 'jotai';
+import {
+  lodyAgentFeatureEnabledAtom,
+  internalExtensionsFeatureEnabledAtom,
+} from '../../atoms/settings';
+import { useAppCapabilityCheck } from '../../lib/app-platform';
+import { getIpcServices } from '../../lib/electron-ipc-client';
+import { useIsEncryptedWorkspace, useWorkspaceFeature } from '../../hooks/use-workspace-feature';
+import { SETTINGS_TAB_PARENTS, type SettingsTabId } from './settings-tab-ids';
 import {
   Brain,
   Bot,
@@ -9,18 +18,22 @@ import {
   CreditCard,
   DatabaseBackup,
   FolderOpen,
-  Github,
+  GitBranch,
   Info,
   Keyboard,
+  MessageSquareText,
   Monitor,
   Plug,
   FileText,
   SlidersHorizontal,
   Share2,
+  ShieldCheck,
   UserRound,
   UserRoundCog,
   Users,
 } from 'lucide-react';
+
+export { SETTINGS_DEFAULT_TAB, type SettingsTabId } from './settings-tab-ids';
 
 export type SettingsSectionId =
   | 'account'
@@ -51,28 +64,6 @@ export const SETTINGS_NAV_SECTIONS: Array<{
   { id: 'other', headingKey: null, defaultHeading: null },
 ];
 
-export type SettingsTabId =
-  | 'account'
-  | 'preferences'
-  | 'keyboard-shortcuts'
-  | 'workspace'
-  | 'shares'
-  | 'people'
-  | 'machines'
-  | 'agents'
-  | 'lody-agent'
-  | 'memory'
-  | 'agent-roles'
-  | 'prompt-shortcuts'
-  | 'mcp'
-  | 'projects'
-  | 'github'
-  | 'ai-usage'
-  | 'billing'
-  | 'data'
-  | 'plugins'
-  | 'about';
-
 export type SettingsPath =
   | '/$workspaceName/settings/account'
   | '/$workspaceName/settings/preferences'
@@ -80,6 +71,7 @@ export type SettingsPath =
   | '/$workspaceName/settings/workspace'
   | '/$workspaceName/settings/shares'
   | '/$workspaceName/settings/people'
+  | '/$workspaceName/settings/encryption'
   | '/$workspaceName/settings/machines'
   | '/$workspaceName/settings/agents'
   | '/$workspaceName/settings/lody-agent'
@@ -93,6 +85,7 @@ export type SettingsPath =
   | '/$workspaceName/settings/billing'
   | '/$workspaceName/settings/data'
   | '/$workspaceName/settings/plugins'
+  | '/$workspaceName/settings/feedback'
   | '/$workspaceName/settings/about';
 
 export type SettingsTabConfig = {
@@ -109,6 +102,8 @@ export type SettingsTabConfig = {
   lodyAgent?: boolean;
   /** Needs the desktop host's workspace bundle service (file dialogs and the local agent). */
   workspaceBundleHost?: boolean;
+  /** Shown only in an end-to-end encrypted workspace. */
+  encryptedWorkspace?: boolean;
   /**
    * A sub-page reached from a row on its parent page. It keeps its own route and
    * tab id, is not a nav entry, and the nav highlights the parent while it is open.
@@ -116,8 +111,6 @@ export type SettingsTabConfig = {
   parent?: SettingsTabId;
   path: SettingsPath;
 };
-
-export const SETTINGS_DEFAULT_TAB: SettingsTabId = 'preferences';
 
 export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {
@@ -145,7 +138,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     descriptionKey: 'settings.categories.keyboardShortcuts.description',
     icon: Keyboard,
     desktopOnly: true,
-    parent: 'preferences',
+    parent: SETTINGS_TAB_PARENTS['keyboard-shortcuts'],
     path: '/$workspaceName/settings/keyboard-shortcuts',
   },
   {
@@ -167,13 +160,23 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     path: '/$workspaceName/settings/people',
   },
   {
+    id: 'encryption',
+    section: 'workspace',
+    labelKey: 'settings.tabs.encryption',
+    descriptionKey: 'settings.categories.encryption.description',
+    icon: ShieldCheck,
+    capability: 'cloudAccount',
+    encryptedWorkspace: true,
+    path: '/$workspaceName/settings/encryption',
+  },
+  {
     id: 'shares',
     section: 'workspace',
     labelKey: 'settings.subpages.shares',
     descriptionKey: 'settings.shares.description',
     icon: Share2,
     capability: 'teamSharing',
-    parent: 'workspace',
+    parent: SETTINGS_TAB_PARENTS.shares,
     path: '/$workspaceName/settings/shares',
   },
   {
@@ -184,7 +187,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     icon: DatabaseBackup,
     desktopOnly: true,
     workspaceBundleHost: true,
-    parent: 'workspace',
+    parent: SETTINGS_TAB_PARENTS.data,
     path: '/$workspaceName/settings/data',
   },
   {
@@ -206,11 +209,9 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {
     id: 'github',
     section: 'workspace',
-    labelKey: 'settings.subpages.github',
-    descriptionKey: 'settings.categories.github.description',
-    icon: Github,
-    capability: 'githubIntegration',
-    parent: 'projects',
+    labelKey: 'settings.subpages.gitIntegrations',
+    descriptionKey: 'settings.categories.gitIntegrations.description',
+    icon: GitBranch,
     path: '/$workspaceName/settings/github',
   },
   {
@@ -289,6 +290,15 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     path: '/$workspaceName/settings/plugins',
   },
   {
+    id: 'feedback',
+    section: 'other',
+    labelKey: 'settings.tabs.feedback',
+    descriptionKey: 'settings.categories.feedback.description',
+    icon: MessageSquareText,
+    capability: 'bugReport',
+    path: '/$workspaceName/settings/feedback',
+  },
+  {
     id: 'about',
     section: 'other',
     labelKey: 'settings.tabs.about',
@@ -297,6 +307,26 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     path: '/$workspaceName/settings/about',
   },
 ];
+
+export function useVisibleSettingsTabs(): SettingsTabConfig[] {
+  const internalExtensions = useAtomValue(internalExtensionsFeatureEnabledAtom);
+  const hasCapability = useAppCapabilityCheck();
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const shortcutsAllowed = useWorkspaceFeature('shortcuts');
+  const sharingAllowed = useWorkspaceFeature('sharing');
+  const encrypted = useIsEncryptedWorkspace();
+  return SETTINGS_TAB_CONFIGS.filter(
+    (tab) =>
+      (tab.id !== 'plugins' || internalExtensions) &&
+      (tab.capability === undefined || hasCapability(tab.capability)) &&
+      (!tab.lodyAgent || lodyAgentEnabled) &&
+      (!tab.workspaceBundleHost || Boolean(getIpcServices()?.workspaceBundle)) &&
+      (!tab.encryptedWorkspace || encrypted) &&
+      (tab.id !== 'data' || !encrypted) &&
+      (tab.id !== 'prompt-shortcuts' || shortcutsAllowed) &&
+      (tab.id !== 'shares' || sharingAllowed)
+  );
+}
 
 /** The nav entry that stands for a tab: a sub-page's parent, else the tab itself. */
 export function getSettingsNavTabId(tab: SettingsTabConfig): SettingsTabId {
@@ -315,6 +345,7 @@ export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
     ['/settings/workspace', 'workspace'],
     ['/settings/shares', 'shares'],
     ['/settings/people', 'people'],
+    ['/settings/encryption', 'encryption'],
     ['/settings/machines', 'machines'],
     ['/settings/devices', 'machines'],
     ['/settings/agents', 'agents'],
@@ -330,6 +361,7 @@ export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
     ['/settings/stats', 'ai-usage'],
     ['/settings/billing', 'billing'],
     ['/settings/plugins', 'plugins'],
+    ['/settings/feedback', 'feedback'],
     ['/settings/about', 'about'],
   ];
   if (/\/settings\/plugins\/[^/]+\/?$/.test(pathname)) return 'plugins';

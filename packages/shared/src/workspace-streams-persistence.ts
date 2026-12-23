@@ -1,3 +1,4 @@
+import type { createStreamsAttribution } from './streams-attribution';
 import { z } from 'zod';
 import { getLoroStreamsRemoteCursorUrlAliases } from './loro-streams-routing';
 import { recordStreamsHttpFallback } from './streams-transport-diagnostics';
@@ -50,8 +51,7 @@ function covers(local: JsonObject, remote: JsonObject): boolean {
       typeof known.physicalTime === 'number' &&
       typeof known.logicalCounter === 'number' &&
       (clock.physicalTime < known.physicalTime ||
-        (clock.physicalTime === known.physicalTime &&
-          clock.logicalCounter <= known.logicalCounter))
+        (clock.physicalTime === known.physicalTime && clock.logicalCounter <= known.logicalCounter))
     );
   });
 }
@@ -60,7 +60,8 @@ function covers(local: JsonObject, remote: JsonObject): boolean {
 async function snapshotIsCheaper(
   url: string,
   cursor: RemoteCursor,
-  auth: StreamsAuthProvider | undefined
+  auth: StreamsAuthProvider | undefined,
+  send: (url: string, init?: RequestInit) => Promise<Response>
 ): Promise<SnapshotProbeOutcome> {
   const local = byteOffset(cursor.nextOffset);
   if (local === null) return { useSnapshot: false, conclusive: false };
@@ -79,7 +80,7 @@ async function snapshotIsCheaper(
         : auth;
     signal.throwIfAborted();
     return Promise.race([
-      fetch(endpoint, {
+      send(endpoint, {
         method,
         signal,
         redirect: 'error',
@@ -144,6 +145,7 @@ export function createWorkspaceStreamsTransportAdapter<
 >(
   createAdapter: (persistence: StreamsReplicaPersistence) => Adapter,
   options: {
+    attribution?: ReturnType<typeof createStreamsAttribution>;
     persistence: StreamsReplicaPersistence;
     owner: object;
     auth: StreamsAuthProvider | undefined;
@@ -168,7 +170,12 @@ export function createWorkspaceStreamsTransportAdapter<
     if (probedUrls.has(url)) return false;
     const inFlight = inFlightProbes.get(url);
     if (inFlight) return inFlight;
-    const probe = snapshotIsCheaper(url, cursor, options.auth)
+    const probe = snapshotIsCheaper(
+      url,
+      cursor,
+      options.auth,
+      options.attribution?.probe() ?? fetch
+    )
       .then((outcome) => {
         if (outcome.conclusive) {
           probedUrls.add(url);
@@ -190,6 +197,7 @@ export function createWorkspaceStreamsTransportAdapter<
       return {
         async load(url) {
           const cursor = await store.load(url);
+          options.attribution?.cursor(url, cursor ? undefined : 'empty_store');
           if (!cursor) {
             forced.delete(target.flock);
             return null;
@@ -203,6 +211,10 @@ export function createWorkspaceStreamsTransportAdapter<
             // Delete progress only. Bootstrap merges into the same replica;
             // SDK exports writes made before or during that merge afterwards.
             await store.delete?.(url);
+            options.attribution?.cursor(
+              url,
+              forced.has(target.flock) ? 'deadline' : 'snapshot_cheaper'
+            );
             forced.delete(target.flock);
             return null;
           }

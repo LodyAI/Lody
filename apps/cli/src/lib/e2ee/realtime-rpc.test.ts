@@ -447,6 +447,7 @@ effectIt.effect.each([
           const sender = yield* makeEncryptedStreamsRpc({
             workspaceId: f.workspaceId,
             requesterDevice: original.requesterDevice,
+            requesterDeviceId: original.requesterDeviceId,
             client,
             acceptResponse: async (prepared, input, frame) => {
               inFlight.count++;
@@ -504,6 +505,7 @@ effectIt.effect(
           const sender = yield* makeEncryptedStreamsRpc({
             workspaceId: f.workspaceId,
             requesterDevice: original.requesterDevice,
+            requesterDeviceId: original.requesterDeviceId,
             client: streams.client,
             acceptResponse: (prepared, input, frame) =>
               Effect.runPromise(f.sender.acceptResponse(prepared.targetMachineId, input, frame)),
@@ -516,6 +518,8 @@ effectIt.effect(
           const repeated = yield* f.sender.prepareDispatch(f.machineId, f.input);
           expect(repeated).toEqual(original);
           expect(yield* sender.send(repeated, f.input)).toEqual(f.ack);
+          const deviceId = Buffer.from(f.ledger.owner.deviceId.toBytes()).toString('hex');
+          expect(streams.writes.at(-1)?.stream).toBe(`${f.workspaceId}:e2ee-rpc:res:${deviceId}`);
           const requests = streams.writes.filter((write) => write.stream.includes(':req:'));
           expect(requests.map((write) => write.value)).toEqual([
             { id: original.requestId, frame: original.frameHex },
@@ -602,6 +606,8 @@ effectIt.effect(
       );
       expect(saved).toEqual(['SYNTHETIC_ENCRYPTED_SAVE']);
       const replies = streams.writes.filter((write) => write.stream.includes(':res:'));
+      const deviceId = Buffer.from(f.ledger.owner.deviceId.toBytes()).toString('hex');
+      expect(first[0]?.stream).toBe(`${f.workspaceId}:e2ee-rpc:res:${deviceId}`);
       expect(replies.slice(first.length)).toEqual(first);
       const reply = replies.at(-1)?.value as { frame: string };
       expect(yield* f.sender.acceptFeatureResponse(input, reply.frame)).toEqual({
@@ -1343,7 +1349,8 @@ effectIt.effect(
         machineId: f.machineId,
         native: f.nativeReceiver,
         journal: () => f.receipts,
-        authorize: () => Effect.succeed({ _tag: 'Authorized' as const }),
+        authorize: () =>
+          Effect.succeed({ _tag: 'Authorized' as const, principal: 'owner' as const }),
         authorizeRead: () => Effect.die('write used read authority'),
         isOpen: () => true,
         handle: async () => {
@@ -1444,7 +1451,8 @@ effectIt.effect(
               machineId: f.machineId,
               native: f.nativeReceiver,
               journal: () => journal,
-              authorize: () => Effect.succeed({ _tag: 'Authorized' as const }),
+              authorize: () =>
+                Effect.succeed({ _tag: 'Authorized' as const, principal: 'owner' as const }),
               authorizeRead: () => Effect.die('write must not borrow read authority'),
               isOpen: () => true,
               client: streams.client,
@@ -1507,7 +1515,7 @@ for (const method of ['sorbet/credentials-list', 'sorbet/credentials-logout'] as
               checkCount++;
               if (!authorized) yield* Deferred.succeed(checked, undefined);
               return authorized
-                ? { _tag: 'Authorized' as const }
+                ? { _tag: 'Authorized' as const, principal: 'owner' as const }
                 : { _tag: 'Denied' as const, reason: 'e2ee_machine_not_owned' as const };
             }),
           authorizeRead: () => Effect.die('credentials must not use read authority'),
@@ -1574,7 +1582,7 @@ for (const method of ['sorbet/credentials-list', 'sorbet/credentials-logout'] as
                   checkCount++;
                   if (checkCount === before + 2) yield* Deferred.succeed(revoked, undefined);
                   return authorized
-                    ? { _tag: 'Authorized' as const }
+                    ? { _tag: 'Authorized' as const, principal: 'owner' as const }
                     : { _tag: 'Denied' as const, reason: 'e2ee_machine_not_owned' as const };
                 }),
             });
@@ -1586,6 +1594,81 @@ for (const method of ['sorbet/credentials-list', 'sorbet/credentials-logout'] as
         expect(streams.writes.filter((write) => write.stream.includes(':res:'))).toEqual(replies);
       })
   );
+}
+
+for (const method of ['sorbet/host-settings-update', 'sorbet/credentials-logout'] as const) {
+  it(`refuses an owner-only write for a shared member and executes for the owner (${method})`, async () =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const { makeEncryptedFeatureReceiver } = yield* Effect.promise(
+          () => import('./feature-rpc')
+        );
+        const f = fixture();
+        const streams = memoryStreams();
+        const input = {
+          requestId: (method === 'sorbet/host-settings-update' ? 'd1' : 'd2').repeat(16),
+          request: {
+            workspaceId: f.workspaceId,
+            machineId: f.machineId,
+            ...(method === 'sorbet/host-settings-update'
+              ? { method, params: { patch: { permissionModeCeiling: 'full-access' } } }
+              : { method, params: { configId: 'config', providerId: 'provider' } }),
+          },
+        };
+        const original = yield* f.sender.prepareFeature(input);
+        const envelope = { id: original.requestId, frame: original.frameHex };
+        const calls: string[] = [];
+        const receiveOptions = (principal: 'owner' | 'member') => ({
+          workspaceId: f.workspaceId,
+          genesis: Buffer.from(f.ledger.context.genesis.toBytes()).toString('hex'),
+          machineId: f.machineId,
+          native: f.nativeReceiver,
+          journal: () => f.receipts,
+          authorize: () => Effect.succeed({ _tag: 'Authorized' as const, principal }),
+          authorizeRead: () => Effect.die('write must not borrow read authority'),
+          isOpen: () => true,
+          client: streams.client,
+          handle: async (
+            request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest
+          ) => {
+            calls.push(request.method);
+            return { ok: false as const, error: 'synthetic outcome' };
+          },
+        });
+        // A shared member on an owner-only method gets a definite refusal and no execution.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const receive = yield* makeEncryptedFeatureReceiver(receiveOptions('member'));
+            yield* receive(envelope);
+            yield* streams.waitResponse(original.requestId, 1);
+          })
+        );
+        const memberReplies = streams.writes.filter((write) => write.stream.includes(':res:'));
+        expect(calls).toEqual([]);
+        expect(memberReplies).toHaveLength(1);
+        const reply = memberReplies[0]?.value as { frame: string };
+        expect(yield* f.sender.acceptFeatureResponse(input, reply.frame)).toMatchObject({
+          ok: false,
+          code: 'e2ee_machine_not_owned',
+        });
+        // The machine owner is admitted for both. Retry bytes never mix with the
+        // member attempt: this is a fresh request id.
+        calls.length = 0;
+        const ownerInput = {
+          ...input,
+          requestId: (method === 'sorbet/host-settings-update' ? 'e1' : 'e2').repeat(16),
+        };
+        const ownerOriginal = yield* f.sender.prepareFeature(ownerInput);
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const receive = yield* makeEncryptedFeatureReceiver(receiveOptions('owner'));
+            yield* receive({ id: ownerOriginal.requestId, frame: ownerOriginal.frameHex });
+            yield* streams.waitResponse(ownerOriginal.requestId, 1);
+          })
+        );
+        expect(calls).toEqual([method]);
+      })
+    ));
 }
 
 it('connects the renderer feature facade to the CLI listener with large encrypted request and response chunks', async () => {
@@ -1799,8 +1882,8 @@ it('protects interaction progress from another workspace member and binds both d
   const { e2eeAcpInteractionInputContext, e2eeAcpInteractionResponseContext } =
     await import('@lody/shared/e2ee-rpc');
   const { E2eeAcpInteractionResultSchema } = await import('@lody/shared/local-machine-rpc');
-  const initiator = await createRpcSecretRecipient(2);
-  const other = await createRpcSecretRecipient(2);
+  const initiator = await createRpcSecretRecipient();
+  const other = await createRpcSecretRecipient();
   const identity = {
     workspaceId: 'workspace',
     machineId: 'machine',
@@ -1831,7 +1914,7 @@ it('protects interaction progress from another workspace member and binds both d
   expect(E2eeAcpInteractionResultSchema.safeParse(result).success).toBe(true);
   expect(E2eeAcpInteractionResultSchema.safeParse({ ...result, progress }).success).toBe(false);
   expect(JSON.stringify(result)).not.toContain('SYNTHETIC-CODE');
-  const target = await createRpcSecretRecipient(2);
+  const target = await createRpcSecretRecipient();
   const inputContext = e2eeAcpInteractionInputContext({
     ...identity,
     interactionId: 'interaction',

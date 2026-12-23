@@ -12,7 +12,7 @@ builds to `site-docs/out/client`. Binding rules live in
 | `app/`        | CSS only: reading theme, landing, pricing                   | [`app/AGENTS.md`](app/AGENTS.md)               |
 | `components/` | Landing, marketing, and product-replica React components    | [`components/AGENTS.md`](components/AGENTS.md) |
 | `content/`    | MDX SSOT for docs, blog, changelog, legal                   | [`content/AGENTS.md`](content/AGENTS.md)       |
-| `context/`    | Landing demo sequencing and screenshot notes                | —                                              |
+| `context/`    | Homepage screenshot and scroll checks                       | —                                              |
 | `lib/`        | Server-only content lookups, metadata, browser-safe helpers | [`lib/AGENTS.md`](lib/AGENTS.md)               |
 | `public/`     | Static assets, `.well-known/`, generated SEO files          | [`public/AGENTS.md`](public/AGENTS.md)         |
 | `scripts/`    | Path enumeration and SEO/content generators                 | [`scripts/AGENTS.md`](scripts/AGENTS.md)       |
@@ -20,58 +20,69 @@ builds to `site-docs/out/client`. Binding rules live in
 
 ## Component responsibilities
 
-- `components/landing.tsx` — landing copy, nav, and footer.
+- `components/landing.tsx` composes the hero, native and desktop screenshots,
+  product workflows, feature list and shared navigation. Localized text
+  lives in `components/landing-copy.ts`.
+- `components/landing-ribbon.tsx` starts the optional homepage WebGL effect
+  in `components/landing-light.ts` after load. CSS supplies the initial light.
+- `components/landing-dispatch.ts` animates the prerendered session report
+  when it comes into view. `components/landing-dispatch-glass.ts` draws the
+  glass under both the machine picker and the localized session report.
 - `components/promo-banner.tsx` and `components/use-public-promo.ts` — narrow
   dismissible promotional strip below the fixed landing nav and shared client fetch
   for `/api/billing/public-promo`.
-- `components/landing-hero-download.tsx` and `components/landing-cta-section.tsx` —
-  platform-aware download and Web App links on the landing page; unknown platforms
-  link to all downloads.
-- `components/underwater-experience.tsx` — hero, in-flow product stage, and the
-  post-demo stack (free scroll; no wheel lock). Styles in `app/underwater.css`.
-- `components/underwater-background.tsx` — the three.js point-cloud scene and
-  desktop cursor interaction.
-- `components/landing-feature-tabs.tsx` — the onboarding indicator above the app
-  (`.underwater-tabs`) with auto-advancing progress bars.
-- `components/landing-app-preview.tsx` — the product stage: scripted ghost-cursor
-  demos and their state, rendered with the replica below.
-- `components/landing-replica/` — display-only replicas of the app's shell,
-  conversation, composer, diff, browser, mobile, and usage/PR views. They take demo
-  data as props and import nothing from the app; `scripts/app-boundary.mjs` checks
-  that in `test`.
+- `components/landing-hero-download.tsx` renders a single download action in
+  the hero and closing section. Unknown platforms open the localized download
+  page. The hero also links to the same GitHub repository as the top navigation. The footer links to the Web App,
+  X and Discord.
+- `components/article-content.tsx` imports the browser MDX collections during
+  article loading. `components/docs-page.tsx` renders the docs layout. The
+  homepage loads neither the MDX registry nor the docs layout.
 - `content/docs/` — public docs grouped by reader path; only parenthesized virtual
   groups move, so published URLs stay stable
   ([decision](../.agents/notes/implemented/feature/2026-10-01-docs-information-architecture.md)).
-  `(migrating)/acp-feature-support` is a maintainer-checked capability snapshot, not
+  `(reference)/(agents-and-extensions)/acp-feature-support` is a maintainer-checked capability snapshot, not
   runtime probing ([decision](../.agents/notes/implemented/feature/2026-10-06-docs-acp-feature-support.md)).
 - `components/docs-replica/` — display-only previews embedded in docs pages. The
   original sidebar session list and home composer repo/branch pickers share the
   directory with the Feature List / reference previews for conversation diffs,
   files, mentions, commands, images, Browser preview, Agent/CLI runtime cards,
-  goals, quota, usage, and notification chrome. They reuse the landing replica's
-  primitives and `.lody-app-preview` token scope, take synthetic mock data plus a
-  locale, and never import the app or real user content.
-- `components/landing-preview-data.ts` — demo copy, session rows, the scripted
-  conversations, and the mock diff.
-- `components/marketing-atmosphere.tsx` — the shared marketing ambient field,
-  hosted once by `components/site-root-provider.tsx`; its GLSL (single-pass and
-  split field, temporal blend) is in `components/marketing-atmosphere-shaders.ts`.
+  goals, quota, usage, and notification chrome. They use pure `@lody/views`
+  in `SiteViewsPreviewScope` alongside the remaining site-owned primitives.
+  They accept synthetic data and a locale and never import the app runtime.
+- components/site-page.tsx shares navigation across subpages. Only the landing page renders SiteFooter.
+  Docs and Blog skip the header light. app/marketing-shell.css styles shared surfaces
+  and typography. app/reading-theme.css adapts the Docs layout.
+- components/changelog.tsx renders six recent summaries and a monthly archive
+  of direct links. Release details and posts use the same reading width.
 - `components/pricing-page.tsx` — pricing table, plans, and FAQ.
-
-Demo sequencing and screenshot notes live in
-[context/landing-demos.md](context/landing-demos.md). Measurements, history, and
-the product replica's recorded shape are in
-[landing and marketing internals](../.agents/docs/site-landing-and-marketing.md).
 
 ## Changing landing visuals
 
-Edit `components/underwater-background.tsx` (scene/shaders) and
-`app/underwater.css` (layout/legibility); copy and CTA live in
-`components/landing.tsx`. Every scene knob lives in one `PARAMS` object, and
-`DEFAULT_PARAMS` is the shipped look. Open any page with `?tune` for a live slider
-panel, then bake copied values into `DEFAULT_PARAMS`. Verify with
-`pnpm --filter @lody/site-docs build` and a screenshot; WebGL renders in headless
-Chromium. There is no second legacy site tree.
+Edit `app/landing-first-paint.css` for the hero and `app/landing-home.css` for
+the scroll sections. The static build inlines the same files so deferred styles
+do not move the screenshot. Check both themes and both screenshot shapes with
+the [capture and review guide](context/landing-demos.md). The
+[marketing internals](../.agents/docs/site-landing-and-marketing.md) describe
+when the optional hero and glass renderers load.
+
+The mobile section shows direct store links on every device. Only desktop
+layouts with a fine pointer and hover show the QR codes in `public/landing/`. When a store
+URL changes in `components/landing-platform-download.ts`, regenerate the
+matching `app-store.svg`, `app-store-cn.svg` or `google-play.svg` with
+`qrcode` (version 5, correction M, four-module margin, dark #101419 on white).
+The 135 px display size gives each module three pixels. Decode screenshots in
+Chromium and WebKit and compare the results with the links, including `/zh/`.
+
+## Updating screenshots and blog covers
+
+Keep original images under `public/_docs-assets`. To add a responsive blog
+cover, list its original path and dimensions in `scripts/blog-covers.json`.
+After changing a cover or an inline PNG, run
+`node scripts/compress-article-images.mjs` from site-docs with cwebp installed.
+Review the generated WebP, size table and the article at mobile and desktop
+widths. The MDX compiler adds dimensions and native lazy loading. The
+compression tool is only needed to refresh the tracked assets.
 
 ## Local development
 

@@ -71,5 +71,5 @@ export function isUnstartedTrailingDispatchPreStart(
 ): boolean {
   const dispatchedAtMs = resolveUnstartedTrailingDispatchAtMs(history);
   if (dispatchedAtMs === null) return false;
-  return nowMs - dispatchedAtMs < timeoutMs;
+  return nowMs >= dispatchedAtMs && nowMs - dispatchedAtMs < timeoutMs;
 }

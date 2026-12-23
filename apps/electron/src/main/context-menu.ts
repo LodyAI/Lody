@@ -15,7 +15,7 @@ import { translateMenu } from './menu'
  */
 export function installContextMenu(window: BrowserWindow): void {
   window.webContents.on('context-menu', (_event, params) => {
-    const template = buildContextMenuTemplate(params, resolveLabels())
+    const template = buildContextMenuTemplate(params, resolveContextMenuLabels())
     if (template.length === 0 || window.isDestroyed()) {
       return
     }
@@ -28,7 +28,7 @@ export function installContextMenu(window: BrowserWindow): void {
   })
 }
 
-function resolveLabels(): ContextMenuLabels {
+export function resolveContextMenuLabels(): ContextMenuLabels {
   return {
     undo: translateMenu('common.undo', 'Undo'),
     redo: translateMenu('common.redo', 'Redo'),

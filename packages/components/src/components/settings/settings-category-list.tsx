@@ -2,19 +2,22 @@ import { preloadSettingsPanel } from './settings-code';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Bug, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { duration, ease, space } from '@lody/ui/tokens/scales.stylex';
 import { Card } from '@lody/ui/card';
-import { useAtomValue, useSetAtom } from 'jotai';
+import { useAtomValue } from 'jotai';
 import { useNavigate } from '@tanstack/react-router';
-import { bugReportDialogOpenAtom, currentWorkspaceSlugAtom, userAtom } from '@/atoms';
+import { currentWorkspaceSlugAtom, userAtom } from '@/atoms';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useAppCapability } from '@/lib/app-platform';
 import { useOrganization } from '@/hooks/useOrganization';
-import { type SettingsTabConfig, SETTINGS_NAV_SECTIONS } from './settings-tabs';
-import { useVisibleSettingsTabs } from './use-visible-settings-tabs';
+import {
+  useVisibleSettingsTabs,
+  type SettingsTabConfig,
+  SETTINGS_NAV_SECTIONS,
+} from './settings-tabs';
 import { SettingsAccountEntry } from './settings-account-entry';
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 import { settingsSurface as surface } from './surface';
@@ -177,7 +180,6 @@ const styles = stylex.create({
     fontWeight: 400,
     color: colors.secondaryLabel,
   },
-  footer: { marginTop: 'auto', paddingTop: '20px' },
   /** A category is one line of the section's card; the whole line is the button. */
   row: {
     display: 'flex',
@@ -284,8 +286,6 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
   const scopeId = useId();
   const navigate = useNavigate();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
-  const setBugReportDialogOpen = useSetAtom(bugReportDialogOpenAtom);
-  const canReportBug = useAppCapability('bugReport');
   const { activeOrganization } = useOrganization();
   const user = useAtomValue(userAtom);
   const visibleTabs = useVisibleSettingsTabs().filter((tab) => tab.desktopOnly !== true);
@@ -392,19 +392,6 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
         );
       })}
     </>
-  );
-  const footer = canReportBug && (
-    <div {...stylex.props(styles.footer)}>
-      <SettingsActionRow
-        icon={Bug}
-        label={t('bugReport.title', 'Report a bug')}
-        description={t(
-          'settings.bugReport.description',
-          'Send a report with optional machine logs'
-        )}
-        onSelect={() => setBugReportDialogOpen(true)}
-      />
-    </div>
   );
 
   return (
@@ -540,7 +527,6 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
           <div aria-hidden="true" style={{ flex: `0 0 ${fold.gapHeight}px` }} />
           <div data-settings-fold-lower {...stylex.props(styles.foldPanel, styles.foldLower)}>
             <div {...stylex.props(styles.groups)}>{renderSections()}</div>
-            {footer}
           </div>
         </>
       ) : (
@@ -549,7 +535,6 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
             {account}
             {renderSections()}
           </div>
-          {footer}
         </>
       )}
     </FocusScope>
@@ -590,38 +575,6 @@ function SettingsCategoryRow({
       </div>
       <ChevronRight {...stylex.props(styles.chevron)} aria-hidden="true" />
     </button>
-  );
-}
-
-function SettingsActionRow({
-  icon: Icon,
-  label,
-  description,
-  onSelect,
-}: {
-  icon: typeof Bug;
-  label: string;
-  description: string;
-  onSelect: () => void;
-}) {
-  return (
-    <div {...stylex.props(surface.card, styles.inset)}>
-      <button
-        type="button"
-        data-id="settings:report-bug"
-        data-scope-item="row"
-        onClick={onSelect}
-        {...stylex.props(styles.row, styles.rowPressed)}
-      >
-        <span {...stylex.props(styles.rowIcon)}>
-          <Icon {...stylex.props(styles.glyph)} aria-hidden="true" />
-        </span>
-        <div {...stylex.props(styles.rowText)}>
-          <h3 {...stylex.props(styles.rowLabel)}>{label}</h3>
-          <p {...stylex.props(styles.rowDescription)}>{description}</p>
-        </div>
-      </button>
-    </div>
   );
 }
 

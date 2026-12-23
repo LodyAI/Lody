@@ -651,7 +651,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     expect(await adapterA.syncStream(streamId, { timeoutMs: 5_000 })).toBe(false);
   }, 45_000);
 
-  it('enforces E2EE halt/resume, finishNativeWipe non-resurrection with zero plaintext in riverrun, and cross-interops native content-v1 <-> @lody/e2ee-core over lody-ec only', async () => {
+  it('enforces E2EE halt/resume, wipe non-resurrection with zero plaintext in riverrun, and cross-interops native content-v1 <-> @lody/e2ee-core over lody-ec only', async () => {
     const streams = await startRealStreamsServer(['lody', 'lody-ec']);
     const proxy = await startRecordingProxy(streams.baseUrl);
     const hostNative = await openRealNativeHost('e2ee-native');
@@ -895,12 +895,7 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
 
     const nsFile = namespaceFilePath(hostNative.dataDir, workspaceId);
     expect(existsSync(nsFile)).toBe(true);
-    await finishNativeWipe({
-      client: hostNative.client,
-      workspaceId,
-      pendingWipe: nativePendingWipeMarker(hostNative.dataDir, workspaceId),
-      identities: nativeLocalIdentities(hostNative.dataDir, workspaceId),
-    });
+    await e2eeHandle.wipe();
     await expect(
       nativeAdapter.stream(streamId).create([], JSON.stringify({ afterWipe: true }))
     ).rejects.toSatisfy((err: unknown) => err instanceof StoreError && err.code === 'closed');
@@ -1035,6 +1030,12 @@ describe('Slice 1 zero-mock native Roost adapter (real NAPI host + real LoroDocu
     expect(await adapterA.syncStream(healthyStreamId, { pullOnly: true, timeoutMs: 15_000 })).toBe(
       true
     );
+    expect(await adapterA.syncStream(sealBlockedRoom.id, { timeoutMs: 10_000 })).toBe(true);
+
+    await hostA.client.keyringHoldSealing(workspaceId, writerA);
+    await adapterA
+      .stream(sealBlockedRoom.id)
+      .create([], JSON.stringify({ ownWriterSealBlock: true }));
     expect(await adapterA.syncStream(sealBlockedRoom.id, { timeoutMs: 10_000 })).toBe(false);
 
     expect(await adapterB.syncStream(healthyStreamId, { pullOnly: true, timeoutMs: 15_000 })).toBe(
@@ -1788,6 +1789,7 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
 
     setNativeWriterState(host.client, ws, 'pending');
     const queuedWrite = stream.create([], encodeRoostContentText('must-not-resurrect-after-wipe'));
+    const queuedWriteRejected = expect(queuedWrite).rejects.toThrow(/closed|halted/i);
     await new Promise((resolve) => setTimeout(resolve, 40));
 
     adapter.close();
@@ -1800,7 +1802,7 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     expect(existsSync(nsFile)).toBe(false);
 
     setNativeWriterState(host.client, ws, 'bound');
-    await expect(queuedWrite).rejects.toThrow(/closed|halted/i);
+    await queuedWriteRejected;
     expect(existsSync(nsFile)).toBe(false);
   }, 30_000);
 
@@ -1898,9 +1900,9 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
   it('syncStream({ pullOnly: true }) returns false when remote is paused even under sticky error, and closeAsync drains in-flight purge/dispose without post-wipe resurrection', async () => {
     const bucket = 'lody';
     const streams = await startRealStreamsServer([bucket]);
-    let rejectWith401 = false;
+    let rejectWritesWith401 = false;
     const gateProxy = createServer((req, res) => {
-      if (rejectWith401) {
+      if (rejectWritesWith401 && req.method !== 'GET' && req.method !== 'HEAD') {
         res.writeHead(401);
         res.end();
         return;
@@ -1951,6 +1953,9 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     });
     cleanups.push(() => adapter.closeAsync());
 
+    // Keep write 401 rejection active before pausing through pullOnly verification so an
+    // in-flight background outbox push cannot succeed in between and flip health to catching_up/paused.
+    rejectWritesWith401 = true;
     await host.client.configureRemote(ws, {
       remote_id: NATIVE_CLOUD_REMOTE_ID,
       base_url: proxyBaseUrl,
@@ -1963,13 +1968,12 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
       await adapter.stream(streamId).create([], encodeRoostContentText('paused-drain'))
     ).updates[0]!.turnId;
     await adapter.stream(streamId).seal(pausedTurn, 1n);
-    rejectWith401 = true;
     await host.client.syncNamespace(ws, NATIVE_CLOUD_REMOTE_ID).catch(() => undefined);
-    rejectWith401 = false;
     const statuses = await host.client.getRemoteStatus(ws, NATIVE_CLOUD_REMOTE_ID);
     expect(statuses[0]?.paused).toBe(true);
     expect(statuses[0]?.health).toBe('auth_required');
     expect(await adapter.syncStream(streamId, { pullOnly: true })).toBe(false);
+    rejectWritesWith401 = false;
 
     const nsFile = namespaceFilePath(host.dataDir, ws);
     await adapter.stream(streamId).create([], encodeRoostContentText('before-wipe-drain'));
@@ -2379,7 +2383,7 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     await boundMgr.cleanUp({ fast: true, preserveSessionStatus: true });
     fakeEncWorkspace.detachNativeEngine();
 
-    // 6. Switching native mode off on wsEnc runs writeBackNativeWorkspaceMeta
+    // 6. Switching native mode off on wsEnc preserves native recovery state
     // without closing the shared RepoClient held by siblingMgr.
     const prevSwitch = process.env.LODY_NATIVE_WORKSPACE_META;
     process.env.LODY_NATIVE_WORKSPACE_META = '0';
@@ -2389,6 +2393,8 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
         localMachineId: 'machine-defer' as MachineId,
         encryptedWorkspace: fakeEncWorkspace as never,
       });
+      expect(switchedOffMgr.repo.metadataMode).toBe('legacy');
+      expect(existsSync(join(encRepoDir, 'native-meta-published'))).toBe(true);
       await switchedOffMgr.cleanUp({ fast: true, preserveSessionStatus: true });
     } finally {
       process.env.LODY_NATIVE_WORKSPACE_META = prevSwitch;

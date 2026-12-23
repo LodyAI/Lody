@@ -8,19 +8,21 @@ import {
   validateScheduleTrigger,
 } from '../src/schedule-time';
 import {
+  buildScheduleRegistryRow,
   manualScheduleRunKey,
   scheduleRegistryKeys,
   scheduleDefinitionFingerprint,
 } from '../src/schedule-registry';
 import {
   normalizeLegacyScheduleAgent,
+  resolveScheduleRoleBinding,
   SCHEDULED_MESSAGE_RETENTION_MS,
   ScheduleAgentSchema,
   ScheduleDefinitionSchema,
 } from '../src/schedule-types';
 import { scheduleDeclarationSubject } from '../src/e2ee-execution-intent';
 import { readScheduleAuthorization } from '../src/schedule-authorization';
-import { ScheduleRepository, type ScheduleRepositoryPort } from '../src/schedule-repository';
+import { ScheduleRepository } from '../src/schedule-repository';
 import {
   applyScheduleEditProposal,
   zonedLocalInputToInstant,
@@ -1019,5 +1021,85 @@ describe('Schedule MCP selection contract', () => {
         message: { inputBlocks: [{ type: 'text', text: 'Hello' }], mcpServerIds: ['mcp-a'] },
       })
     ).toThrow('message payload');
+  });
+
+  it('enforces nested agentRole invariants across schema, fingerprint, and registry summaries', () => {
+    const snapshot = { id: 'role-reviewer', revision: 3, name: 'Reviewer', emoji: '🔍' };
+    // Reject mismatched snapshot id or revision on nested agentRole.
+    expect(
+      ScheduleAgentSchema.safeParse({
+        agentConfigId: 'agent',
+        agentRole: { id: 'role-reviewer', revision: 3, snapshot: { ...snapshot, id: 'other' } },
+      }).success
+    ).toBe(false);
+    expect(
+      ScheduleAgentSchema.safeParse({
+        agentConfigId: 'agent',
+        agentRole: { id: 'role-reviewer', revision: 4, snapshot },
+      }).success
+    ).toBe(false);
+
+    // Reject agent.agentRole alongside a ScheduledMessage payload.
+    expect(() =>
+      scheduleDefinitionFingerprint({
+        definition: {
+          ...definition(),
+          messageVersion: 1,
+          trigger: { kind: 'once', at: '2026-01-01T00:00:00.000Z' },
+          destination: { kind: 'existing_session', sessionId: 'chat-1' },
+          agent: { agentConfigId: 'agent', agentRole: { id: 'role-1' } },
+        },
+        prompt: 'Hello',
+        message: { inputBlocks: [{ type: 'text', text: 'Hello' }] },
+      })
+    ).toThrow('Agent Role selection in the message payload');
+
+    const baseDoc = { definition: definition(), prompt: 'Check status', timeline: [] };
+    const roleDoc = {
+      definition: {
+        ...definition(),
+        agent: ScheduleAgentSchema.parse({
+          agentConfigId: 'agent',
+          modeId: 'plan',
+          agentRole: {
+            id: ' role-reviewer ',
+            revision: 3,
+            snapshot: { ...snapshot, id: ' role-reviewer ', name: ' Reviewer ' },
+            promptPrefix: 'Review carefully.',
+          },
+        }),
+      },
+      prompt: 'Check status',
+      timeline: [],
+    };
+    expect(scheduleDefinitionFingerprint(roleDoc)).not.toBe(scheduleDefinitionFingerprint(baseDoc));
+    const row = buildScheduleRegistryRow(roleDoc);
+    expect(row.agentRoleId).toBe('role-reviewer');
+    expect(row.agentRoleSnapshot).toEqual(snapshot);
+
+    // Explicit null agentRoleId in ScheduledMessage never leaks into summary or binding.
+    const clearedMsgRow = buildScheduleRegistryRow({
+      definition: {
+        ...definition(),
+        messageVersion: 1,
+        trigger: { kind: 'once', at: '2026-01-01T00:00:00.000Z' },
+        destination: { kind: 'existing_session', sessionId: 'chat-1' },
+      },
+      prompt: 'Hello',
+      message: {
+        inputBlocks: [{ type: 'text', text: 'Hello' }],
+        agentRoleId: null,
+        agentRoleSnapshot: snapshot,
+      },
+      timeline: [],
+    });
+    expect(clearedMsgRow.agentRoleId).toBeUndefined();
+    expect(clearedMsgRow.agentRoleSnapshot).toBeUndefined();
+    expect(resolveScheduleRoleBinding(roleDoc)).toEqual({
+      id: 'role-reviewer',
+      revision: 3,
+      snapshot,
+      promptPrefix: 'Review carefully.',
+    });
   });
 });

@@ -311,7 +311,7 @@ function FoldedGroupsSidebar({ folded, heading }: { folded: boolean; heading?: s
 
           <div {...stylex.props(migrationStyles.group)}>
             <SidebarSectionHeader
-              label="GitHub Worktrees"
+              label="Repositories"
               collapsed={false}
               toggleLabel="Toggle"
               onToggleCollapsed={() => undefined}

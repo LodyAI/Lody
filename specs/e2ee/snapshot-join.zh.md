@@ -1,6 +1,6 @@
 # 检查点加入（原“优先使用快照的工作区邀请”）
 
-Status: draft · 检查点加入取代背书设备签名的快照（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)）；本修订补充 `cloud-api` 快照读取接口与读权限规则
+Status: draft · 检查点加入取代背书设备签名的快照（[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)）；本修订补充 `cloud-api` 快照读取接口与读权限规则
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Translation: current
 
@@ -8,7 +8,7 @@ Translation: current
 
 ## 对检查点的信任从哪里来
 
-新设备不从创世回放账本，而是从一个检查点加入。检查点是位于 129 的整数倍位置上的账本记录，承诺其父记录之后授权状态的摘要。创世算 0 号检查点，第一个检查点出现之前，锚点链从创世开始。设备从托管存储下载这个检查点的快照，按摘要核对，再验证之后的每一条记录。托管后端在接受检查点之前就生成并存好快照，所以没有设备需要上传快照，也没有任何加入消息携带整份授权状态。
+新设备从加入路径选定的检查点开始。检查点是位于 129 的整数倍位置上的账本记录，承诺其父记录之后授权状态的摘要。选定的检查点在创世之后时，设备从托管存储下载它的快照，按摘要核对，再验证之后的每一条记录。创世算 0 号检查点，没有快照；选定的检查点就是创世时，设备从创世开始回放账本，即使账本后来已有新的检查点：第一个检查点出现之前生成的邀请链接，固定的仍是创世。托管后端在接受检查点之前就生成并存好快照，所以没有设备需要上传快照，也没有任何加入消息携带整份授权状态。
 
 设备只通过所在加入路径在服务端之外认证的锚点信任检查点，从不因为快照里的角色声明或写入检查点一方的角色而信任它：
 
@@ -17,7 +17,7 @@ Translation: current
 - **链接邀请成员：** 链接由邀请设备生成、由管理员在服务端之外发送，固定创世哈希及该设备核验过的最新检查点。
 - **邮件邀请：** 除服务端外没有锚点。设备首次使用时信任服务端给出的状态，直到比对安全码（[邀请信任](invitation-trust.zh.md)）。
 
-写出锚点或为锚点担保的设备，在越过检查点继续追加之前已经核验过它，所以锚点同时也为检查点担保。由 Member 批准的设备也走这些路径；它们此前需要重放完整历史。每条路径如何使用锚点见[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)。
+写出锚点或为锚点担保的设备，在越过检查点继续追加之前已经核验过它，所以锚点同时也为检查点担保。由 Member 批准的设备也走这些路径；它们此前需要重放完整历史。每条路径如何使用锚点见[提案](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#8-检查点加入与追赶)。
 
 这是明确的锚点信任方式。接受检查点意味着就该状态和历史归属信任担保锚点的设备；它不等于独立验证了全部历史，不能证明恶意的担保设备没有撒谎，也不能证明恶意服务端返回了最新状态。它取代了经加入邮箱投递、由背书设备签名的快照和链头证明（`snapshot/v1`、`head-attest/v1`），以及账号配对经配对中继发送的邀请快照。
 
@@ -66,7 +66,7 @@ Translation: current
      - `404`：对应快照清单或分块未存储。
      - 其他拒绝（如 `401`、`403`）：`Content-Type: application/json`，响应体**不超过 `1 KiB`（`1,024 B`）**，返回 `{ "code": string }`，其中 `code` 匹配 `^[a-z0-9_-]{1,64}$`（例如 `{ "code": "e2ee_device_revoked" }`）。
 
-3. **客户端流式读取与核验流程（与 `formats-v1` §7.2 一致）：**
+3. **客户端流式读取与核验流程（与 `formats-v1` §7.2 一致）：** 本流程描述共享客户端下载器（`packages/e2ee-client`）。
    - **读体前响应头校验：** 读取任何 `200` 清单或分块响应体之前，客户端只要看到 `Content-Encoding` 存在且不是 `identity`，或 `Content-Length` 缺失、格式非法、超出对应路由上限，必须立即拒绝。
    - **受限错误体解析：** 对 `404` 以外的非 `200` 响应，客户端流式最多读取 **`1 KiB`（`1,024 B`）** 再解析 JSON `{ "code": string }`；若超出 `1 KiB`、格式非法或 `code` 不匹配 `^[a-z0-9_-]{1,64}$`，则取消读取并按拒绝处理；合法的 `code` 原样上报。
    - **清单限长与中止规则：**
@@ -74,8 +74,8 @@ Translation: current
      - 读体前若 `Content-Length` 超过清单上限即拒绝；流式读取时一旦已收字节超过 `Content-Length` 或清单上限，立即中止；最终收到的字节少于 `Content-Length` 时拒绝。
      - 解码 `SnapshotManifestV7` 后，检查 `snapshotVersion`（`> 7` 立即 `upgrade-required` 停机），并要求 `SnapshotManifestV7[1] == expectedStateDigest` 且 `0 < totalBytes <= B`。
    - **分块限长、发请求前预算核对与中止规则：**
-     - 预算 `B` **仅用于所有分块的尝试**，累计收到的分块字节不得超过 **`min(B, totalBytes)`**；失败和重试时已经收到的字节均**不退还**。
-     - 对每个 `chunkIndex = 0 .. totalChunks - 1`（可续跑），**在发请求之前**先拿剩余累计预算与下一块的预期字节长度（`chunkIndex < totalChunks - 1` 为 `2,097,152`，末块为 `totalBytes - (totalChunks - 1) * 2,097,152`）比较，不够就不发请求，直接闭门失败。
+     - 预算 `B` 限制快照大小（`totalBytes <= B`）。**一次下载的所有分块尝试**累计收到的字节另有上限 **`min(3 * B, max(3 * totalBytes, 4 MiB))`**；失败和重试时已经收到的字节均**不退还**。（已批准的修订把它限制为 `min(B, totalBytes)`；现有客户端放宽到这个上限，以便瞬时失败后可以重试。）
+     - 对每个 `chunkIndex = 0 .. totalChunks - 1`（可续跑），**在发请求之前**先拿剩余累计预算（上述上限减去已计入的字节）与下一块的预期字节长度（`chunkIndex < totalChunks - 1` 为 `2,097,152`，末块为 `totalBytes - (totalChunks - 1) * 2,097,152`）比较，不够就不发请求，直接闭门失败。
      - 收到 `200` 时只核对自身的 `Content-Length` 与预期块长、剩余累计预算（缺失、非法、与预期块长不符或超过剩余预算即拒绝）；流式读取时一旦已收字节超过 `Content-Length`、预期块长或剩余累计预算，立即中止；最终收到的字节少于 `Content-Length` 时拒绝。按 `formats-v1` §7.2 核验精确字节长度与 `chunkDigest[chunkIndex]` 后再保留该分块。
    - 拼接 `snapshotBytes`、解码 `SnapshotV7`、验证 §7.1 全部不变量并确认重算的 `stateDigest == expectedStateDigest`，之后才原子替换本地快照与加入锚点。
 
@@ -95,11 +95,11 @@ Translation: current
   - *超预算恢复路径（不重复提交 `tag 1`）：* 邮件受邀者遇到 `snapshot-budget-exceeded` 时 `tag 1` 已提交，重新走新链接邀请会被账本当作 `replay` 拒绝。恢复方式为**“为现有准入补一个带外锚点”**：管理员在服务端之外提供**原准入（`tag 1`）之前最近的检查点锚点** `(genesisHash, checkpointPosition, checkpointHash)`（若此前无检查点则为创世 `0`）；客户端保留原来的密钥材料、请求、设备与 membership，按 `p = checkpointPosition` 解锁 `B = (p + 1) * 4,096 B`，从该检查点开始重放并核对原请求、成员实例和本设备公钥，再追到当前链头——`tag 1` 只提交一次。
 - **“已撤销的历史绑定设备”的两步核验、读取截止边界与账号会话隔离：**
   - *收窄的保证范围：* 撤销读取截止点专门针对**被撤销的设备凭据**（“被撤销**设备凭据**最多只能读到撤销记录”）。活跃成员的**账号会话**保留独立的读取权限（被盗设备上残留账号会话属于账号会话撤销问题，不归 E2EE 账本管）。
-  - *规范客户端要求（第 5 阶段实现）：* 客户端在设备凭据收到 `e2ee_device_revoked` 后，**禁止**改用账号会话重新读取账本（明确改变现有 `network.ts:526` 的回退行为，由第 5 阶段实现）。
+  - *规范客户端要求：* 客户端在设备凭据收到 `e2ee_device_revoked` 后，**禁止**改用账号会话重新读取账本。共享客户端已实现：它上报拒绝，不会去掉设备凭据再重试读取。
   - *两步核验（账本不存 `credentialHash`）：*
     1. **托管端凭据绑定：** 用托管端维护的设备凭据绑定表，认证出示的凭据对应 `(workspaceId, deviceId)`。
     2. **已验证账本身份：** 在同一工作区的已验证账本中确认该 `deviceId` 存在于 `deviceHistory`——覆盖**创世（genesis）登记的创建设备**、`tag 1` 成员准入、`tag 4` 设备准入以及**机器原地替换**（`tag 4`、`kind = 1`、`replaces != null`）——并读取其已验证的 `kind` 与失效位置。（快照接口拒绝 `R` 严格依据此处已验证的 `kind == 2`。）
-  - *统一可读范围与撤销后读取截止点（新旧 `history` 接口及 `cursor`、`after`、`fromIndex`、批量读取均须按此执行；后端实现排在第 5 阶段 5A）：*
+  - *统一可读范围与撤销后读取截止点（新旧 `history` 接口及 `cursor`、`after`、`fromIndex`、批量读取均须按此执行）：*
     - **`history`（统一上界计算）：** 每次请求先取**“本轮固定的链头（`checkpoint`）”与“撤销截止点（首条令该设备失效的记录，含该条：`tag 5`/`tag 12` 撤销、`tag 4` 原子替换或所属成员 `tag 8`/`tag 10` 移除）”中较早的一个**作为本轮可读上界，再统一用这个上界生成返回的 `checkpoint`（`headHash`、`length`）与结束游标 `nextCursor = null`，并按**本轮可读的历史长度**（而非工作区总长度）判断旧客户端容量（`> 16,384` 条或 `> 32 MiB`）。若本轮固定链头早于撤销记录，需等到下一轮刷新时可读范围才推进到撤销记录。*示例：* 在位置 `150` 被撤销、工作区已有 `20,000` 条记录的设备，本轮可读长度为 `151`（`<= 16,384`），应当能读到位置 `150` 的撤销记录（返回 `checkpoint = { headHash: recordHash(150), length: 151 }` 且读完位置 `150` 时 `nextCursor = null`），绝不应收到升级错误。`cursor`、`after`、`fromIndex` 与批量读取均遵守同一边界。
     - **快照 HTTP 路由（`manifest` / `chunks`）：** 仅允许读取**严格早于该失效记录的检查点**（`checkpointPosition < invalidationPosition`）。
     - 撤销之后新增的成员、角色与 `machineId` 均不得再通过该被撤销设备凭据读到。
@@ -113,4 +113,4 @@ Translation: current
 
 ## 实现边界
 
-检查点加入是提案，尚未实现（[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)第 5 阶段）。检查点、状态摘要、快照分块和配对命令的精确字节布局随第 1 阶段测试向量确定。现有代码实现的是此前批准、使用 Ed25519 签名的背书快照入口：公开工作区门面通过显式注入的 Effect Layer 管理编排，Lab 是首个真实使用方，邀请传输与本地 SQLite 保存属于 Lab 适配器。本修订不启用产品 E2EE。
+检查点加入已在 [`checkpoint-join.ts`](../../packages/e2ee-client/src/checkpoint-join.ts) 中实现，使用 core 的[账本核验器](../../packages/e2ee-core/src/internal/ledger/README.md)。检查点、状态摘要、快照分块和配对命令的精确字节见 [formats-v1](formats-v1.zh.md)。本修订不启用产品 E2EE。

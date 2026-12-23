@@ -12,7 +12,7 @@ import {
 } from '@tanstack/react-router';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PlatformE2eeWorkspaces } from '@lody/platform';
+import type { PlatformE2eeWorkspaces, PlatformSessionState } from '@lody/platform';
 import {
   listPendingE2eeWorkspaces,
   readE2eeGenesisPin,
@@ -33,9 +33,13 @@ const fixture = vi.hoisted(() => ({
     slug: string;
     contentMode?: 'e2ee';
   } | null,
+  slugAvailable: true,
+  slugError: null as string | null,
   creationEnabled: false,
   cancelPreparation: false,
   convexAuthenticated: true,
+  organizationsLoading: false,
+  liveSession: { isPending: false, isRetrying: false, error: null as Error | null },
   referralLead: false,
   referralListeners: new Set<() => void>(),
   createOrganization: undefined as unknown as (name: string, slug: string) => Promise<unknown>,
@@ -130,9 +134,7 @@ vi.mock('@/hooks/use-authenticated-convex', () => ({
 vi.mock('@/hooks/useStableSession', () => ({
   useStableSession: () => ({
     data: { user: { id: 'account' } },
-    isPending: false,
-    isRetrying: false,
-    error: null,
+    ...fixture.liveSession,
   }),
 }));
 vi.mock('@/hooks/useOrganization', () => ({
@@ -143,7 +145,7 @@ vi.mock('@/hooks/useOrganization', () => ({
       if (!fixture.serverWorkspaces.delete(id)) throw new Error('no such workspace');
     },
     organizations: fixture.organizations,
-    loading: false,
+    loading: fixture.organizationsLoading,
     activeOrganization: fixture.activeOrganization,
   }),
 }));
@@ -159,8 +161,8 @@ vi.mock('@/hooks/useWorkspaceSlugField', async () => {
         resetSlug,
         canReset: false,
         isChecking: false,
-        isAvailable: true,
-        error: null,
+        isAvailable: fixture.slugAvailable,
+        error: fixture.slugError,
       };
     },
   };
@@ -179,17 +181,22 @@ vi.mock('@/lib/electron', async (importOriginal) => ({
 vi.mock('@/lib/native-browser', () => ({ openExternalUrl: async () => false }));
 
 import { Route } from '../src/routes/workspace/create';
-import { E2eeActionTimeoutError } from '../src/providers/cloud-e2ee-workspaces';
+import {
+  createCloudE2eeWorkspaces,
+  E2eeActionTimeoutError,
+} from '../src/providers/cloud-e2ee-workspaces';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
 
 const pending = { accountId: 'account', requestId: 'request-1', name: 'Saved', slug: 'saved' };
+const defaultPort = platform.e2eeWorkspaces;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 
 beforeEach(() => {
   localStorage.clear();
+  platform.e2eeWorkspaces = defaultPort;
   stable.session = { status: 'authenticated', user: { id: 'account' } };
   fixture.redirect = undefined;
   fixture.allowExisting = undefined;
@@ -199,8 +206,12 @@ beforeEach(() => {
   fixture.organizations = [];
   fixture.activeOrganization = null;
   fixture.creationEnabled = false;
+  fixture.slugAvailable = true;
+  fixture.slugError = null;
   fixture.cancelPreparation = false;
   fixture.convexAuthenticated = true;
+  fixture.organizationsLoading = false;
+  fixture.liveSession = { isPending: false, isRetrying: false, error: null };
   fixture.referralLead = false;
   fixture.serverWorkspaces = new Set();
   stable.availability.canCreateFree = true;
@@ -219,9 +230,10 @@ afterEach(() => {
   root = undefined;
 });
 
+const Component = (Route as unknown as { options: { component: () => JSX.Element } }).options
+  .component;
+const rerender = () => act(async () => root!.render(<Component />));
 async function render() {
-  const Component = (Route as unknown as { options: { component: () => JSX.Element } }).options
-    .component;
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -238,8 +250,248 @@ const typeInto = (id: string, value: string) =>
     field.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
+describe('what the user entered survives background account work', () => {
+  const encryptedOption = () =>
+    container!.querySelector<HTMLButtonElement>('[data-testid="e2ee-workspace-create"]')!;
+  const loadingSession = { status: 'loading' } as unknown as typeof stable.session;
+
+  it('keeps the field being typed in while the active workspace loads', async () => {
+    fixture.allowExisting = true;
+    fixture.organizations = [{ id: 'w', name: 'First', slug: 'first' }];
+    await render();
+    await typeInto('workspace-name', 'Priv');
+    const field = input('workspace-name');
+    field.focus();
+
+    fixture.organizationsLoading = true;
+    await rerender();
+    expect(document.activeElement).toBe(field);
+    await typeInto('workspace-name', 'Private');
+    fixture.organizationsLoading = false;
+    await rerender();
+    expect(input('workspace-name')).toBe(field);
+    expect(field.value).toBe('Private');
+  });
+
+  it('keeps the name and the encrypted choice through a failing session check, and submits only once it recovers', async () => {
+    fixture.creationEnabled = true;
+    await render();
+    await typeInto('workspace-name', 'Private');
+    await typeInto('workspace-slug', 'private');
+    await act(async () => encryptedOption().click());
+    const authenticated = stable.session;
+
+    for (const failing of [
+      { isPending: false, isRetrying: true, error: null },
+      { isPending: false, isRetrying: false, error: new Error('offline') },
+    ]) {
+      fixture.liveSession = failing;
+      stable.session = failing.isRetrying ? loadingSession : authenticated;
+      await rerender();
+      expect(input('workspace-name').value).toBe('Private');
+      expect(encryptedOption().getAttribute('aria-checked')).toBe('true');
+      expect(button('organization.createWorkspace')!.disabled).toBe(failing.isRetrying);
+    }
+
+    fixture.liveSession = { isPending: false, isRetrying: false, error: null };
+    stable.session = authenticated;
+    await rerender();
+    await click('organization.createWorkspace');
+    expect(fixture.create).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'Private', slug: 'private' })
+    );
+    expect(fixture.createOrganization).not.toHaveBeenCalled();
+  });
+
+  describe('an encrypted workspace whose creation reply arrives during a failing session check', () => {
+    const hash = 'bb'.repeat(32);
+    const healthy = { isPending: false, isRetrying: false, error: null };
+    const retrying = { isPending: false, isRetrying: true, error: null };
+    const failed = { isPending: false, isRetrying: false, error: new Error('offline') };
+    let requests: string[];
+    let reachable: boolean;
+    let deliverReply: () => void;
+    let navigate: ReturnType<typeof vi.fn>;
+
+    /** As the cloud platform reports it: a retry is `loading`, a final error keeps the user. */
+    const sessionCheck = async (next: typeof healthy | typeof failed) => {
+      fixture.liveSession = next;
+      stable.session = next.isRetrying
+        ? loadingSession
+        : { status: 'authenticated', user: { id: 'account' } };
+      await rerender();
+    };
+
+    beforeEach(() => {
+      fixture.creationEnabled = true;
+      requests = [];
+      reachable = true;
+      navigate = vi.fn(async () => {});
+      fixture.router = { navigate } as unknown as AnyRouter;
+      const reply = new Promise<void>((resolve) => {
+        deliverReply = resolve;
+      });
+      // The real account guard reads the same session as the page.
+      platform.e2eeWorkspaces = createCloudE2eeWorkspaces({
+        session: () => stable.session as PlatformSessionState,
+        prepareCreation: async (request) => ({
+          ...request,
+          genesisRecordHex: 'aa',
+          genesisHashHex: hash,
+          deviceCredentialHash: 'cc',
+        }),
+        remote: {
+          create: async ({ requestId, name, slug }) => {
+            requests.push(requestId);
+            if (requests.length === 1) await reply;
+            if (!reachable) throw new Error('unreachable');
+            return {
+              workspaceId: 'ws-committed',
+              name,
+              slug,
+              contentMode: 'e2ee',
+              contentModeVersion: 1,
+              genesisHash: hash,
+              cryptoOrgId: hash,
+              activation: 'control-only',
+            };
+          },
+          deleteWorkspace: unusedAction,
+          describe: unusedAction,
+          history: unusedAction,
+        },
+        refreshWorkspaces: async () => {},
+      }) as typeof platform.e2eeWorkspaces;
+    });
+
+    const submitEncrypted = async () => {
+      await render();
+      await typeInto('workspace-name', 'Private');
+      await typeInto('workspace-slug', 'private');
+      await act(async () => encryptedOption().click());
+      await click('organization.createWorkspace');
+    };
+    const expectOpened = (workspaceName = 'private') => {
+      expect(new Set(requests).size).toBe(1);
+      expect(navigate).toHaveBeenCalledExactlyOnceWith({
+        to: '/$workspaceName/chat',
+        params: { workspaceName },
+        replace: true,
+      });
+      expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
+      expect(container!.textContent).not.toContain('e2ee.create.failed');
+    };
+
+    it('opens after a submitted creation once the check recovers', async () => {
+      await submitEncrypted();
+      await sessionCheck(retrying);
+      await act(async () => deliverReply());
+      expect(navigate).not.toHaveBeenCalled();
+
+      await sessionCheck(healthy);
+      expectOpened();
+      expect(requests).toHaveLength(2);
+    });
+
+    it('opens after a creation resumed on page load once the check recovers', async () => {
+      savePendingE2eeWorkspace(localStorage, pending);
+      await render();
+      await sessionCheck(retrying);
+      await act(async () => deliverReply());
+      expect(navigate).not.toHaveBeenCalled();
+
+      await sessionCheck(healthy);
+      expectOpened(pending.slug);
+      expect(requests).toEqual([pending.requestId, pending.requestId]);
+    });
+
+    it('opens when the check recovers only after its retries ran out', async () => {
+      await submitEncrypted();
+      await sessionCheck(retrying);
+      await act(async () => deliverReply());
+      reachable = false;
+      await sessionCheck(failed);
+      expect(navigate).not.toHaveBeenCalled();
+
+      reachable = true;
+      await sessionCheck(healthy);
+      expectOpened();
+    });
+  });
+
+  it('stays blank after a standard workspace is saved until its page opens', async () => {
+    let opened!: () => void;
+    const navigate = vi.fn(() => new Promise<void>((resolve) => (opened = resolve)));
+    fixture.router = { navigate } as unknown as AnyRouter;
+    fixture.allowExisting = true;
+    await render();
+    await typeInto('workspace-name', 'Plain');
+    await typeInto('workspace-slug', 'plain');
+    fixture.createOrganization = async (name, slug) => {
+      fixture.organizationsLoading = true;
+      return { id: 'w', name, slug };
+    };
+    await click('organization.createWorkspace');
+    await rerender();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(input('workspace-name')).toBeNull();
+    await act(async () => opened());
+  });
+
+  it('does not show the form to an account that is being sent to its workspace', async () => {
+    fixture.organizations = [{ id: 'w', name: 'First', slug: 'first' }];
+    await render();
+    expect(input('workspace-name')).toBeNull();
+    fixture.organizations = [];
+    fixture.organizationsLoading = true;
+    await rerender();
+    expect(input('workspace-name')).toBeNull();
+  });
+});
+
 describe('create workspace route encrypted creation (zero draft UI + silent reconciliation)', () => {
   const hash = 'bb'.repeat(32);
+
+  it('does not auto-reconcile or hijack navigation after a timed-out request once the user edits the form', async () => {
+    fixture.creationEnabled = true;
+    const navigate = vi.fn(async () => {});
+    fixture.router = { navigate } as unknown as AnyRouter;
+    const seenRequestIds: string[] = [];
+    fixture.create = vi.fn(async (request) => {
+      seenRequestIds.push(request.requestId);
+      if (seenRequestIds.length === 1) throw new E2eeActionTimeoutError('create', 30_000);
+      return {
+        workspaceId: 'ws-alpha',
+        name: request.name,
+        slug: request.slug,
+        contentMode: 'e2ee' as const,
+        contentModeVersion: 1 as const,
+        genesisHash: hash,
+        cryptoOrgId: hash,
+        activation: 'control-only' as const,
+      };
+    });
+    await render();
+    await typeInto('workspace-name', 'Alpha');
+    await typeInto('workspace-slug', 'alpha');
+    await act(async () =>
+      container!.querySelector<HTMLButtonElement>('[data-testid="e2ee-workspace-create"]')!.click()
+    );
+    await click('organization.createWorkspace');
+    expect(seenRequestIds).toHaveLength(1);
+
+    // User starts creating Beta instead; session recovery must not auto-resume Alpha.
+    await typeInto('workspace-name', 'Beta');
+    await typeInto('workspace-slug', 'beta');
+    fixture.liveSession = { isPending: false, isRetrying: true, error: null };
+    await rerender();
+    fixture.liveSession = { isPending: false, isRetrying: false, error: null };
+    await rerender();
+    expect(seenRequestIds).toHaveLength(1);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(input('workspace-name').value).toBe('Beta');
+    expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
+  });
 
   it('preserves pending intent on create timeout, unlocks the form, and reuses the same requestId on retry', async () => {
     fixture.creationEnabled = true;
@@ -277,7 +529,12 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
       slug: 'private',
     });
 
-    // Retrying submits the exact same requestId so an already-committed workspace is claimed cleanly.
+    // Retrying submits the exact same requestId even after the server marks the slug taken and slot full.
+    fixture.slugAvailable = false;
+    fixture.slugError = 'unavailable';
+    stable.availability.canCreateFree = false;
+    await rerender();
+    expect(button('organization.createWorkspace')!.disabled).toBe(false);
     await click('organization.createWorkspace');
     expect(seenRequestIds).toEqual([
       savedAfterTimeout[0]!.requestId,
@@ -285,8 +542,8 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     ]);
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     expect(navigate).toHaveBeenCalledWith({
-      to: '/workspace/e2ee/$workspaceId',
-      params: { workspaceId: 'ws-claimed' },
+      to: '/$workspaceName/chat',
+      params: { workspaceName: 'private' },
       replace: true,
     });
   });
@@ -332,7 +589,7 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).toBeNull();
   });
 
-  it('preserves pending intent on transient/network failure so later reconciliation can claim it', async () => {
+  it('preserves pending intent on transient/network failure and shows saved requests UI', async () => {
     fixture.creationEnabled = true;
     fixture.create = vi.fn(async () => {
       throw new Error('reply lost');
@@ -350,11 +607,83 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     expect(saved[0]).toMatchObject({ accountId: 'account', name: 'Private', slug: 'private' });
     expect(input('workspace-name').disabled).toBe(false);
     expect(input('workspace-name').value).toBe('Private');
-    expect(button('e2ee.create.resume')).toBeUndefined();
+    expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
+    expect(button('e2ee.create.resume')).toBeDefined();
+  });
+
+  it('does not hijack navigation when E2EE creation is disabled and lets the user resume or delete saved requests', async () => {
+    fixture.creationEnabled = false;
+    savePendingE2eeWorkspace(localStorage, pending);
+    const navigate = vi.fn(async () => {});
+    fixture.router = { navigate } as unknown as AnyRouter;
+    fixture.serverWorkspaces.add('ws-reconciled');
+    fixture.create = vi.fn(async (request) => ({
+      workspaceId: 'ws-reconciled',
+      name: request.name,
+      slug: request.slug,
+      contentMode: 'e2ee' as const,
+      contentModeVersion: 1 as const,
+      genesisHash: hash,
+      cryptoOrgId: hash,
+      activation: 'control-only' as const,
+    }));
+    await render();
+    expect(fixture.create).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
+    expect(container!.textContent).toContain(pending.name);
+
+    await click('e2ee.create.resume');
+    expect(fixture.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requestId: pending.requestId,
+        name: pending.name,
+        slug: pending.slug,
+      })
+    );
+    expect(readE2eeGenesisPin(localStorage, 'account', 'ws-reconciled')).toBe(hash);
+    expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
+    expect(navigate).toHaveBeenCalledWith({
+      to: '/$workspaceName/chat',
+      params: { workspaceName: pending.slug },
+      replace: true,
+    });
+  });
+
+  it('deletes a stuck saved request and its committed workspace when confirmed', async () => {
+    fixture.creationEnabled = false;
+    savePendingE2eeWorkspace(localStorage, pending);
+    fixture.serverWorkspaces.add('ws-stuck');
+    fixture.create = vi.fn(async (request) => ({
+      workspaceId: 'ws-stuck',
+      name: request.name,
+      slug: request.slug,
+      contentMode: 'e2ee' as const,
+      contentModeVersion: 1 as const,
+      genesisHash: hash,
+      cryptoOrgId: hash,
+      activation: 'control-only' as const,
+    }));
+    await render();
+    await act(async () =>
+      container!
+        .querySelector<HTMLButtonElement>(
+          `[data-testid="e2ee-creation-delete-${pending.requestId}"]`
+        )!
+        .click()
+    );
+    const confirmBtn = [...document.body.querySelectorAll('button')].find(
+      (b) => b.textContent === 'e2ee.create.deleteConfirmAction'
+    );
+    expect(confirmBtn).toBeDefined();
+    await act(async () => confirmBtn!.click());
+    expect(fixture.serverWorkspaces.size).toBe(0);
+    expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).toBeNull();
   });
 
-  it('silently reconciles a leftover pending request on mount and enters the committed workspace', async () => {
+  it('silently reconciles a leftover pending request on a clean E2EE-enabled first-workspace mount', async () => {
+    fixture.creationEnabled = true;
     savePendingE2eeWorkspace(localStorage, pending);
     const navigate = vi.fn(async () => {});
     fixture.router = { navigate } as unknown as AnyRouter;
@@ -379,13 +708,14 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     expect(readE2eeGenesisPin(localStorage, 'account', 'ws-reconciled')).toBe(hash);
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     expect(navigate).toHaveBeenCalledWith({
-      to: '/workspace/e2ee/$workspaceId',
-      params: { workspaceId: 'ws-reconciled' },
+      to: '/$workspaceName/chat',
+      params: { workspaceName: pending.slug },
       replace: true,
     });
   });
 
   it('waits for Convex auth readiness before silently reconciling a leftover pending request', async () => {
+    fixture.creationEnabled = true;
     savePendingE2eeWorkspace(localStorage, pending);
     fixture.convexAuthenticated = false;
     const navigate = vi.fn(async () => {});
@@ -412,13 +742,14 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     expect(fixture.create).toHaveBeenCalledTimes(1);
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([]);
     expect(navigate).toHaveBeenCalledWith({
-      to: '/workspace/e2ee/$workspaceId',
-      params: { workspaceId: 'ws-reconciled-after-auth' },
+      to: '/$workspaceName/chat',
+      params: { workspaceName: pending.slug },
       replace: true,
     });
   });
 
-  it('preserves a leftover pending request on mount when reconciliation hits a transient error without showing errors or draft UI', async () => {
+  it('preserves a leftover pending request on mount when reconciliation hits a transient error and shows saved requests UI', async () => {
+    fixture.creationEnabled = true;
     savePendingE2eeWorkspace(localStorage, pending);
     fixture.create = vi.fn(async () => {
       throw new Error('server unreachable');
@@ -427,7 +758,7 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
     expect(fixture.create).toHaveBeenCalledTimes(1);
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([pending]);
     expect(container!.textContent).not.toContain('e2ee.create.failed');
-    expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).toBeNull();
+    expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
     expect(input('workspace-name').disabled).toBe(false);
     expect(input('workspace-name').value).toBe('');
   });
@@ -523,6 +854,20 @@ describe('mobile workspace limit', () => {
     expect(button('organization.backToPreviousWorkspace')).toBeUndefined();
     await click('organization.signOut');
     expect(fixture.signedOut).toBe(1);
+  });
+
+  it('keeps the mobile limit view intact without paid checkout when saved requests exist', async () => {
+    savePendingE2eeWorkspace(localStorage, pending);
+    const navigate = vi.fn(async () => {});
+    fixture.router = { navigate } as unknown as AnyRouter;
+    await render();
+    expect(container!.textContent).toContain('organization.mobileWorkspaceLimitReachedTitle');
+    expect(container!.textContent).not.toContain('organization.createPlusWorkspaceTitle');
+    expect(container!.textContent).not.toContain('organization.continueToCheckout');
+    expect(input('workspace-name')).toBeNull();
+    expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
+    expect(container!.textContent).toContain(pending.name);
+    expect(button('e2ee.create.resume')).toBeDefined();
   });
 });
 

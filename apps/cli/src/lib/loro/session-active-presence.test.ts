@@ -71,31 +71,57 @@ const harness = Effect.fnUntraced(function* (options: SessionActivePresenceOptio
 const close = (scope: Scope.Closeable) => Scope.close(scope, Exit.void);
 
 describe('native session presence leases', () => {
-  it.effect('hands presence between native work and a turn without releasing the turn early', () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const h = yield* harness({ intervalMs: 3_000 });
-        h.owner.setNativeWork(sessionId, 'background');
-        yield* TestClock.adjust(1_000);
-        expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
-        expect(h.owner.has(sessionId)).toBe(false);
+  it.effect(
+    'hands presence between native running work and a turn without releasing the turn early',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* harness({ intervalMs: 3_000 });
+          h.owner.setNativeWork(sessionId, 'running');
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          expect(h.owner.has(sessionId)).toBe(false);
 
-        const turn = yield* Scope.make();
-        yield* Scope.provide(h.owner.hold(sessionId, 'requestPermission'), turn);
-        expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
-        h.owner.setNativeWork(sessionId, null);
-        yield* TestClock.adjust(1_000);
-        expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
-        h.owner.setNativeWork(sessionId, 'running');
-        yield* close(turn);
-        expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
-        yield* TestClock.adjust(3_000);
-        expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
-        h.owner.setNativeWork(sessionId, null);
-        yield* TestClock.adjust(1_000);
-        expect(h.entries.has(sessionId)).toBe(false);
-      })
-    )
+          const turn = yield* Scope.make();
+          yield* Scope.provide(h.owner.hold(sessionId, 'requestPermission'), turn);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+          h.owner.setNativeWork(sessionId, null);
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+          h.owner.setNativeWork(sessionId, 'running');
+          yield* close(turn);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          yield* TestClock.adjust(3_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          h.owner.setNativeWork(sessionId, 'background');
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.has(sessionId)).toBe(false);
+        })
+      )
+  );
+
+  it.effect(
+    'does not publish running presence for auxiliary background work such as a dev server terminal',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* harness({ intervalMs: 3_000 });
+          h.owner.setNativeWork(sessionId, 'background');
+          yield* TestClock.adjust(2_000);
+          expect(h.entries.has(sessionId)).toBe(false);
+          expect(h.writes).toEqual([]);
+          expect(h.owner.getStatus(sessionId)).toBeNull();
+          expect(h.owner.activeSessionCount()).toBe(0);
+
+          const turn = yield* Scope.make();
+          yield* Scope.provide(h.owner.hold(sessionId, 'thinking'), turn);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          h.owner.setNativeWork(sessionId, 'background');
+          yield* close(turn);
+          expect(h.entries.has(sessionId)).toBe(false);
+          expect(h.owner.getStatus(sessionId)).toBeNull();
+        })
+      )
   );
 
   it.effect('coalesces rapid native changes and retires native presence', () =>
@@ -107,7 +133,7 @@ describe('native session presence leases', () => {
         yield* TestClock.adjust(1_000);
         expect(h.entries.has(sessionId)).toBe(false);
         expect(h.writes).toEqual([]);
-        h.owner.setNativeWork(sessionId, 'background');
+        h.owner.setNativeWork(sessionId, 'running');
         yield* TestClock.adjust(1_000);
         expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
         h.owner.retire();
@@ -305,6 +331,50 @@ describe('native session presence leases', () => {
           h.owner.noteLateActivity(sessionId);
           yield* TestClock.adjust(2_000);
           expect(h.entries.has(sessionId)).toBe(false);
+        })
+      )
+  );
+
+  it.effect(
+    'scopes out-of-turn permission waits with refcounting, heartbeat persistence, and active-lease shadowing',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* harness({ intervalMs: 3_000 });
+          h.owner.setNativeWork(sessionId, 'running');
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+
+          const wait1 = yield* Scope.make();
+          const wait2 = yield* Scope.make();
+          yield* Scope.provide(h.owner.holdPermissionWait(sessionId), wait1);
+          yield* Scope.provide(h.owner.holdPermissionWait(sessionId), wait2);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+          expect(h.owner.activeSessionCount()).toBe(1);
+
+          // Reconciler keeps requestPermission heartbeating past intervalMs.
+          const writesBefore = h.writes.length;
+          yield* TestClock.adjust(4_000);
+          expect(h.writes.length).toBeGreaterThan(writesBefore);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+
+          // Closing one overlapping wait preserves requestPermission until the last closes.
+          yield* close(wait1);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+
+          // An active turn lease shadows the out-of-turn wait; releasing it restores requestPermission.
+          const turnLease = yield* Scope.make();
+          yield* Scope.provide(h.owner.hold(sessionId, 'thinking'), turnLease);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          yield* close(turnLease);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+
+          // Closing the last wait falls back to native work, or clears when idle.
+          h.owner.setNativeWork(sessionId, null);
+          yield* close(wait2);
+          expect(h.entries.has(sessionId)).toBe(false);
+          expect(h.owner.getStatus(sessionId)).toBeNull();
+          expect(h.owner.activeSessionCount()).toBe(0);
         })
       )
   );

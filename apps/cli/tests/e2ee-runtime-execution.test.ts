@@ -90,7 +90,6 @@ import {
   executionFixture,
   hex,
   memberAccount,
-  noKeyring,
   ownerAccount,
   page,
   queuedInputHarness,
@@ -1503,7 +1502,6 @@ describe('machine execution authorization freshness', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(
             Result.getOrThrow(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()))
@@ -1594,7 +1592,6 @@ describe('machine execution authorization freshness', () => {
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
-            keyring: noKeyring,
           });
           const device = yield* custody.openDevice(
             Result.getOrThrow(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()))
@@ -2728,7 +2725,7 @@ describe('machine execution authorization freshness', () => {
           );
           // Encrypted workspaces use rpc-secret v2 only.
           const createRecipient = async () => {
-            const created = await createRpcSecretRecipient(2);
+            const created = await createRpcSecretRecipient();
             return {
               publicKey: RpcSecretPublicKeyV2Schema.parse(created.publicKey),
               decrypt: (envelope: unknown, context: string) =>
@@ -3066,7 +3063,7 @@ it('revokes a real encrypted ACP owner when the verified runtime ledger changes'
         const { createRpcSecretRecipient } = yield* Effect.promise(
           () => import('@lody/loro-streams-rpc')
         );
-        const recipient = yield* Effect.promise(() => createRpcSecretRecipient(2));
+        const recipient = yield* Effect.promise(() => createRpcSecretRecipient());
         const started = deferred<void>();
         const stopped = deferred<void>();
         let cancelled = false;
@@ -4613,6 +4610,7 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           >({
             workspaceId: 'workspace',
             requesterDevice: hex(fixture.owner.publicKey.toBytes()),
+            requesterDeviceId: hex(fixture.owner.deviceId),
             client: streamsClient as unknown as Parameters<
               typeof makeEncryptedRpcListener
             >[0]['client'],
@@ -6876,9 +6874,9 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       const asst2BeforeAdopt = await backend.readTurn('asst-2');
       expect(
         (
-          (asst2BeforeAdopt.state === 'ready'
-            ? asst2BeforeAdopt.turn.items?.[0]
-            : undefined) as { permissionRequest?: { outcome?: unknown } } | undefined
+          (asst2BeforeAdopt.state === 'ready' ? asst2BeforeAdopt.turn.items?.[0] : undefined) as
+            | { permissionRequest?: { outcome?: unknown } }
+            | undefined
         )?.permissionRequest?.outcome
       ).toBeUndefined();
 
@@ -6891,9 +6889,9 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       const asst2AfterAdopt = await backend.readTurn('asst-2');
       expect(
         (
-          (asst2AfterAdopt.state === 'ready'
-            ? asst2AfterAdopt.turn.items?.[0]
-            : undefined) as { permissionRequest?: { outcome?: unknown } } | undefined
+          (asst2AfterAdopt.state === 'ready' ? asst2AfterAdopt.turn.items?.[0] : undefined) as
+            | { permissionRequest?: { outcome?: unknown } }
+            | undefined
         )?.permissionRequest?.outcome
       ).toEqual({ outcome: 'selected', optionId: 'allow_once' });
 

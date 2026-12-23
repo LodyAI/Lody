@@ -378,14 +378,14 @@ describe('resolveBuiltinACPSetting', () => {
       });
       expect(launch).toEqual({
         command: process.execPath,
-        args: [expect.stringContaining('stdio-cli.js'), '--no-session-title', '--example'],
+        args: [expect.stringContaining('stdio-cli.js'), '--example'],
         env: {
           SORBET_DATA_DIR: join(getLodyDataDir(), 'sorbet'),
           SORBET_OBSERVABILITY_RECORDING: 'false',
           SORBET_OBSERVABILITY_CONFIG: '',
         },
         // The delivered connector remains fixed even with an empty npm cache.
-        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.41+auth-discovery:1',
+        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.49+auth-discovery:1',
       });
       expect(
         await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
@@ -401,7 +401,7 @@ describe('resolveBuiltinACPSetting', () => {
         agentType: 'sorbet',
       });
       expect(launch.capabilitySourceVersion).toBe(
-        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.41+auth-discovery:1'
+        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.49+auth-discovery:1'
       );
       // A compatible running service may differ; always probe its capabilities.
       expect(
@@ -420,7 +420,7 @@ describe('resolveBuiltinACPSetting', () => {
     try {
       await expect(
         resolveACPProcessLaunchAsync({ cliType: 'builtin', agentType: 'sorbet' })
-      ).rejects.toThrow('Bundled Sorbet runtime is missing. Reinstall this Lody version');
+      ).rejects.toThrow('Bundled Lody Agent runtime is missing (@sorbetai/acp@0.1.0-alpha.49).');
     } finally {
       probe.mockRestore();
     }

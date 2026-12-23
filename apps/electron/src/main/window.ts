@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   consumePendingDeepLink,
-  getMainWindow,
+  getPreferredConversationWindow,
   isAppQuitting,
   isWindowsTrayAvailable,
   setMainWindow,
@@ -34,11 +34,15 @@ import { formatUnknownError, normalizeExternalHttpUrl } from './utils'
 import { describeDeepLinkForAuthDebug } from './auth-debug'
 import { captureElectronMainException } from './posthog-error-reporting'
 import { createRendererProcessGoneHandling } from './renderer-process-gone'
+import { translateAppText } from './app-language'
 import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
 import { installTodayEmbedReferrer } from './embed-frames'
-import { desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
-import { resolveMainWindowRuntimePolicy } from './window-runtime-policy'
+import { isLocalPlatform, desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
+import {
+  resolveMainWindowRuntimePolicy,
+  resolveProcessMainWindowRuntimePolicy
+} from './window-runtime-policy'
 import {
   E2EE_CLIENT_LOSS_PROBE,
   NATIVE_WORKSPACE_META_IPC_ARGUMENT,
@@ -62,6 +66,8 @@ import {
   type ReloadTarget,
   type RecoveryContext
 } from './renderer-recovery'
+
+declare const __LODY_CLOUD_ENDPOINTS__: Readonly<Record<string, string>>
 
 let productWindowIcon = ''
 
@@ -297,13 +303,16 @@ function attachMainWindowDiagnostics(window: BrowserWindow, recoveryTarget: Relo
     showDialog: async () => {
       const { response } = await dialog.showMessageBox(window, {
         type: 'warning',
-        buttons: ['Wait', 'Reload window', 'Force quit'],
+        buttons: [
+          translateAppText('desktop.hang.wait'),
+          translateAppText('desktop.hang.reload'),
+          translateAppText('desktop.hang.forceQuit')
+        ],
         defaultId: 0,
         cancelId: 0,
-        title: 'Lody is unresponsive',
-        message: 'Lody is not responding.',
-        detail:
-          'You can keep waiting, reload the window (your in-progress edits in this window will be lost), or force-quit the app.'
+        title: translateAppText('desktop.hang.title'),
+        message: translateAppText('desktop.hang.message'),
+        detail: translateAppText('desktop.hang.detail')
       })
       return response
     },
@@ -330,7 +339,7 @@ function attachMainWindowDiagnostics(window: BrowserWindow, recoveryTarget: Relo
     if (details.errorCode === -3) return
     if (isInRecovery(window)) return
     showRecovery({
-      message: 'Lody could not load its window.',
+      message: translateAppText('desktop.recovery.loadFailed'),
       details: formatLoadFailure(details),
       source: 'did-fail-load'
     })
@@ -347,7 +356,7 @@ function attachMainWindowDiagnostics(window: BrowserWindow, recoveryTarget: Relo
     console.error('[Electron] Main window preload failed', { preloadPath, error: formatted })
     if (isInRecovery(window)) return
     showRecovery({
-      message: 'Lody preload script failed to initialize.',
+      message: translateAppText('desktop.recovery.preloadFailed'),
       details: `Preload: ${preloadPath}\n${formatted}`,
       source: 'preload-error'
     })
@@ -367,7 +376,7 @@ function attachMainWindowDiagnostics(window: BrowserWindow, recoveryTarget: Relo
       exitCode: details.exitCode
     })
     if (isInRecovery(window)) return
-    const handling = createRendererProcessGoneHandling(details)
+    const handling = createRendererProcessGoneHandling(details, translateAppText)
     if (!handling) return
 
     // This executes in main because the crashing renderer cannot finish its own
@@ -422,9 +431,14 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
       // language detection does not mistake the available .pak for user intent.
       additionalArguments: [
         serializePreferredSystemLanguagesArgument(app.getPreferredSystemLanguages()),
+        ...(isLocalPlatform()
+          ? []
+          : [
+              `--lody-cloud-endpoints=${encodeURIComponent(JSON.stringify(__LODY_CLOUD_ENDPOINTS__))}`
+            ]),
         // Preload admits the probe channels only when main registered them.
         ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : []),
-        ...(nativeWorkspaceMetaEnabled ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
+        ...(nativeWorkspaceMetaEnabled() ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
       ],
       sandbox: false,
       nodeIntegration: false,
@@ -538,11 +552,14 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
 
 type OpenMainWindowOptions = {
   icon: string
-  initialPath?: '/' | '/onboarding'
+  initialPath?: `/${string}`
   hideWindowOnAutoLaunch?: boolean
 }
 
 export function focusMainWindow(window: BrowserWindow): void {
+  if (!resolveProcessMainWindowRuntimePolicy(app.isPackaged).showWhenReady) {
+    return
+  }
   if (window.isMinimized()) {
     window.restore()
   }
@@ -641,10 +658,10 @@ export function openLinkInMainWindow(url: string): void {
 }
 
 export function openOrFocusMainWindow(options: OpenMainWindowOptions): BrowserWindow {
-  const mainWindow = getMainWindow()
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    focusMainWindow(mainWindow)
-    return mainWindow
+  const targetWindow = getPreferredConversationWindow()
+  if (targetWindow && !targetWindow.isDestroyed()) {
+    focusMainWindow(targetWindow)
+    return targetWindow
   }
 
   return openMainWindow(options)

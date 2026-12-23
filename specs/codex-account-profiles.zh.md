@@ -14,8 +14,9 @@ ChatGPT 沿用设备登录；自定义 API 确认 Base URL，并通过现有秘�
 执行机器拥有不透明账户标识、独立 Codex 目录及凭据。共享配置仅含账户引用、认证方式
 和规范化地址。新建 ChatGPT 账户在私有目录中使用 Codex 原生凭据存储默认值；没有系统
 密钥库的机器可以在该目录写入 `auth.json`。已有的密钥库账户继续使用密钥库，升级不应
-使其失联。Lody 不在账户之间交换或复制全局认证文件。API Key 使用宿主系统凭据库；
-凭据库不可用或锁定时拒绝继续。没有账户引用的现有配置保留原生行为和历史。
+使其失联。Lody 不在账户之间交换或复制全局认证文件。API Key 存储在宿主 Codex 配置
+目录下的仅所有者私有文件中（`0700` 目录、`0600` 原子写入、拒绝符号链接、Windows
+仅所有者 DACL）；存储校验失败时拒绝继续。没有账户引用的现有配置保留原生行为和历史。
 
 远程秘密输入复用与请求绑定的加密 Machine RPC，不新增托管凭据服务或模型代理。
 OSS 组合保持纯本地。API 请求经过用户执行机器上的进程级回环转发器；转发器只向已确认
@@ -53,7 +54,7 @@ API 密钥轮换先暂存新代次，以不执行工具的合成 Responses 请�
 
 实现归属：[账户存储](../apps/cli/src/agent/codex-profile-store.ts)、
 [凭据转发](../apps/cli/src/agent/codex-credential-broker.ts)、
-[决策及验证限制](../.agents/notes/proposed/architecture/2026-09-26-codex-account-profiles.zh.md)、
+[决策及验证限制](../.agents/notes/implemented/architecture/2026-09-26-codex-account-profiles.zh.md)、
 [限额隔离](../.agents/notes/implemented/bug-fix/2026-09-30-provider-rate-limit-isolation.zh.md)、
 [凭据失败恢复与消融](../.agents/notes/implemented/bug-fix/2026-10-07-codex-credential-failure-recovery.zh.md)。
 草案不表示全部生命周期或平台验收已经完成。

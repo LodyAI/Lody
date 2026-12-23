@@ -1,20 +1,22 @@
 import { readSessionHistoryMetadata } from '@lody/shared/session-data';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { useAtomValue } from 'jotai';
+import { atom, useAtomValue } from 'jotai';
 import { useNavigate } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
-import { CalendarClock } from 'lucide-react';
+import { ArrowUpRight, CalendarClock } from 'lucide-react';
 import { v4 as uuid } from 'uuid';
 import {
   applyScheduleEditProposal,
+  formatAgentRoleLabel,
   scheduleEditProposalActivityId,
   applyScheduleRecurrence,
   defaultScheduleRecurrence,
   getServerNow,
   resolveSessionConversationConfig,
   withScheduleRecurrenceTimeZone,
+  type ScheduleDestination,
   type ScheduleRecurrence,
   type ScheduleTrigger,
   getDeviceTimeZone,
@@ -27,6 +29,7 @@ import {
   type ScheduleEditProposalMeta,
   type ScheduleProposalMeta,
   type SessionId,
+  type SessionMeta,
 } from '@lody/shared';
 import { currentWorkspaceSlugAtom, userAtom } from '@/atoms';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
@@ -51,6 +54,7 @@ import { Textarea } from '@lody/ui/textarea';
 import { settingsCard } from '@/components/settings/compact-layout';
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
+import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { describeDestination, describeRecurrence, describeTrigger } from './schedule-format';
 import { diffPromptLines } from './schedule-prompt-diff';
 import {
@@ -65,6 +69,7 @@ import { collectScheduleSaveBlockers } from './schedule-save-blockers';
 const DARK =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
 const COLOR_MIX = '@supports (color: color-mix(in lab, red, red))';
+const noSessionMeta = atom<SessionMeta | undefined>(undefined);
 
 const styles = stylex.create({
   receipt: {
@@ -165,12 +170,32 @@ const styles = stylex.create({
   proposalRows: {
     display: 'grid',
     gridTemplateColumns: 'auto minmax(0, 1fr)',
+    alignItems: 'baseline',
     columnGap: 'calc(var(--spacing) * 3)',
     rowGap: 'calc(var(--spacing) * 1)',
     fontSize: '0.9em',
   },
   proposalLabel: { color: 'hsl(var(--muted-foreground) / 1)' },
   proposalValue: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  chatLink: {
+    maxWidth: '100%',
+    minWidth: 0,
+    justifyContent: 'flex-start',
+    gap: 'calc(var(--spacing) * 1)',
+    verticalAlign: 'baseline',
+  },
+  chatLinkLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  chatLinkIcon: {
+    width: 'calc(var(--spacing) * 3.5)',
+    height: 'calc(var(--spacing) * 3.5)',
+    flexShrink: 0,
+    color: 'hsl(var(--muted-foreground) / 1)',
+  },
   contents: { display: 'contents' },
   reasons: {
     margin: 0,
@@ -262,7 +287,7 @@ function useProposalCard<Meta>({
     },
     [navigate, slug]
   );
-  return { runtime, readOutcome, writeOutcome, openSchedule };
+  return { runtime, slug, navigate, readOutcome, writeOutcome, openSchedule };
 }
 
 export type ScheduleProposalNoticeProps = {
@@ -271,6 +296,7 @@ export type ScheduleProposalNoticeProps = {
   /** History entry carrying this notice, so the outcome can be written back. */
   entryId: string;
   itemIndex: number;
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
 };
 
 /**
@@ -292,14 +318,16 @@ export function ScheduleProposalNotice({
   sessionId,
   entryId,
   itemIndex,
+  onNavigateSession,
 }: ScheduleProposalNoticeProps) {
   const { t, i18n } = useTranslation();
   const user = useAtomValue(userAtom);
-  const { runtime, writeOutcome, openSchedule } = useProposalCard<ScheduleProposalMeta>({
-    sessionId,
-    entryId,
-    itemIndex,
-  });
+  const { runtime, slug, navigate, writeOutcome, openSchedule } =
+    useProposalCard<ScheduleProposalMeta>({
+      sessionId,
+      entryId,
+      itemIndex,
+    });
   const session = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
   const { roles } = useWorkspaceAgentRoles();
@@ -351,6 +379,20 @@ export function ScheduleProposalNotice({
     [agents, meta, roles, runConfig, session]
   );
   const target = resolved.ok ? resolved.target : null;
+  const destination: ScheduleDestination =
+    target?.destination ??
+    (meta.destination?.kind === 'own_session'
+      ? { kind: 'own_session', epoch: 0 }
+      : meta.destination?.kind === 'existing_session'
+        ? { kind: 'existing_session', sessionId: meta.destination.sessionId }
+        : { kind: 'new_session' });
+  const destinationSessionId =
+    destination.kind === 'existing_session' && destination.sessionId !== sessionId
+      ? (destination.sessionId as SessionId)
+      : null;
+  const destinationSession = useAtomValue(
+    destinationSessionId ? sessionMetaAtomFamily(getSessionRoomId(destinationSessionId)) : noSessionMeta
+  );
   const machine = target ? machines.get(target.agentConfig.machineId) : undefined;
   // A rule the agent proposed without a zone runs on the target machine's clock.
   const machineTimeZone = machine?.timeZone ?? getDeviceTimeZone();
@@ -610,7 +652,43 @@ export function ScheduleProposalNotice({
     no_agent: t('schedules.proposal.noAgent', 'This conversation has no Agent to run with.'),
   };
   const reasons = problem ? [problemText[problem]] : [...editProblems, ...blockers];
-  const rows: [string, string][] = [
+  const destinationValue: ReactNode = (() => {
+    if (destination.kind === 'existing_session') {
+      if (destination.sessionId === sessionId) {
+        return t('schedules.destination.currentChat', 'Current chat');
+      }
+      const chatTitle =
+        destinationSession?.title?.trim() || t('schedules.destination.untitledChat', 'Untitled chat');
+      if (onNavigateSession || slug) {
+        return (
+          <Button
+            type="button"
+            variant="link"
+            fontSize="inherit"
+            fontWeight={400}
+            xstyle={styles.chatLink}
+            title={t('schedules.openChat', 'Open chat “{{title}}”', { title: chatTitle })}
+            onClick={() => {
+              if (onNavigateSession) {
+                onNavigateSession({ sessionId: destination.sessionId as SessionId });
+              } else if (slug) {
+                void navigate({
+                  to: '/$workspaceName/sessions/$sessionId',
+                  params: { workspaceName: slug, sessionId: destination.sessionId as SessionId },
+                });
+              }
+            }}
+          >
+            <span {...stylex.props(styles.chatLinkLabel)}>{chatTitle}</span>
+            <ArrowUpRight {...stylex.props(styles.chatLinkIcon)} aria-hidden="true" />
+          </Button>
+        );
+      }
+      return chatTitle;
+    }
+    return describeDestination(destination, t);
+  })();
+  const rows: [string, ReactNode][] = [
     // While editing, the rule has its own controls above.
     ...(editing
       ? []
@@ -620,17 +698,14 @@ export function ScheduleProposalNotice({
             recurrence
               ? describeRecurrence(recurrence, t, i18n.language, machineTimeZone)
               : t('schedules.trigger.manual', 'Manual'),
-          ] as [string, string],
+          ] as [string, ReactNode],
         ]),
-    [
-      t('schedules.sendTo', 'Send to'),
-      describeDestination(target?.destination ?? { kind: 'new_session' }, t),
-    ],
+    [t('schedules.sendTo', 'Send to'), destinationValue],
     [
       t('schedules.agent', 'Agent'),
       target
         ? [
-            target.role ? `${target.role.emoji ?? ''} ${target.role.name}`.trim() : null,
+            target.role ? formatAgentRoleLabel(target.role) : null,
             target.agentConfig.name,
             machine?.name,
           ]
@@ -644,12 +719,14 @@ export function ScheduleProposalNotice({
             t('schedules.project', 'Project'),
             target.project.kind === 'github'
               ? target.project.repoFullName
-              : ([...local.projects.values()].find(
-                  (entry) =>
-                    entry.project.id ===
-                    (target.project as { localProjectId: string }).localProjectId
-                )?.project.name ?? target.project.localProjectId),
-          ] as [string, string],
+              : target.project.kind === 'gitlab'
+                ? target.project.remoteRepo.repoPath
+                : ([...local.projects.values()].find(
+                    (entry) =>
+                      entry.project.id ===
+                      (target.project as { localProjectId: string }).localProjectId
+                  )?.project.name ?? target.project.localProjectId),
+          ] as [string, ReactNode],
         ]
       : []),
   ];

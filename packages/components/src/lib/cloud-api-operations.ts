@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CodeCollabV3TrustedRemoteContextSchema } from '@lody/shared/code-collab-v3';
 import {
   decodeExternalList,
   decodeExternalObject,
@@ -18,11 +19,20 @@ import {
   type CloudQuery,
   type PlatformCapability,
 } from '@lody/platform';
+import {
+  CompleteSyncLogUploadReplySchema,
+  RequestSyncLogUploadUrlReplySchema,
+  SyncLogUploadRequestSchema,
+  type CompleteSyncLogUploadInput,
+  type CompleteSyncLogUploadReply,
+  type RequestSyncLogUploadUrlInput,
+  type RequestSyncLogUploadUrlReply,
+  type SyncLogUploadRequest,
+} from '@lody/shared/sync-diagnostics';
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex/server';
 import type { MachinePairingView } from '@lody/shared';
 
 type ConvexApi = typeof import('@lody/cloud-api').api;
-type NativeEngineRemoteSwitch = import('@lody/cloud-api').NativeEngineRemoteSwitch;
 
 type QueryDescriptor<Reference extends FunctionReference<'query'>> = CloudQuery<
   FunctionArgs<Reference>,
@@ -115,11 +125,12 @@ function capabilityForOperation(name: string): PlatformCapability {
   if (name.startsWith('workspaceMembers:')) return 'teamSharing';
   if (name.startsWith('e2eeMachineSharing:')) return 'teamSharing';
   if (name.startsWith('promptShortcuts:')) return 'cloudAccount';
+  if (name.startsWith('feedback:')) return 'bugReport';
   if (name.startsWith('billing:') || name.startsWith('referrals:')) return 'billing';
   if (name.startsWith('usage:')) return 'usageAnalytics';
   if (name.startsWith('github:') || name.startsWith('githubPersonalAuthorization:'))
     return 'githubIntegration';
-  if (name.startsWith('activity:')) return 'telemetry';
+  if (name.startsWith('activity:') || name.startsWith('syncDiagnostics:')) return 'telemetry';
   if (name.startsWith('deviceAuth:') || name === 'auth:getUserById') return 'cloudAccount';
   if (name.startsWith('cloudMachines:')) return 'cloudAccount';
   if (name.startsWith('auth:')) return 'multiWorkspace';
@@ -161,6 +172,20 @@ function objectDecoder<T>(boundary: string, schema: z.ZodType<T>): CloudOperatio
       onDiagnostic: reportCloudBoundaryDiagnostic,
     });
 }
+
+const UserFeedbackItemSchema = z.object({
+  id: z.string().min(1),
+  source: z.enum(['app', 'mcp', 'cli']),
+  description: z.string(),
+  status: z.enum(['open', 'in_progress', 'fixed', 'wontfix']),
+  publicPrUrl: z.string().nullable(),
+  publicPrNumber: z.number().nullable(),
+  fixedInVersion: z.string().nullable(),
+  note: z.string().nullable(),
+  hasDiagnostics: z.boolean(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
 
 const E2eeMemberWorkspaceSchema = z
   .object({
@@ -286,6 +311,8 @@ const CloudMachineEnsureAwakeReplySchema = z
     status: z.enum(['awake', 'waking']),
     powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
     machine: CloudMachineSummarySchema,
+    wakeOperationId: z.string().optional(),
+    wakeTelemetryReceipt: z.string().optional(),
   })
   .passthrough();
 
@@ -293,6 +320,10 @@ const MachineSessionAccessSchema = z
   .object({
     machineId: z.string().min(1),
     readSharedSessionIds: z.array(z.string()),
+    // Keep malformed advertisements distinct from an older Host that omitted the field.
+    codeCollabV3StreamsContext: CodeCollabV3TrustedRemoteContextSchema.nullable()
+      .optional()
+      .catch(null),
     canManage: z.boolean(),
   })
   .passthrough();
@@ -404,18 +435,6 @@ const action = <Reference extends FunctionReference<'action'>>(
  * public cloud client contract, never from generated server API declarations.
  */
 export const cloudOperations = {
-  nativeEngine: {
-    getSwitch: defineCloudQuery<Record<string, never>, NativeEngineRemoteSwitch>(
-      'cloudSync',
-      'nativeEngine:getSwitch',
-      (raw) =>
-        raw !== null &&
-        typeof raw === 'object' &&
-        typeof (raw as { disabled?: unknown }).disabled === 'boolean'
-          ? { ok: true, data: { disabled: (raw as NativeEngineRemoteSwitch).disabled } }
-          : { ok: false, error: new Error('nativeEngine:getSwitch returned an invalid switch') }
-    ),
-  },
   analytics: {
     getUsageSharing: defineCloudQuery<Record<string, never>, boolean>(
       'telemetry',
@@ -424,6 +443,23 @@ export const cloudOperations = {
     setUsageSharing: defineCloudMutation<{ enabled: boolean }, null>(
       'telemetry',
       'analytics:setUsageSharing'
+    ),
+  },
+  syncDiagnostics: {
+    listPendingRequests: defineCloudQuery<{ workspaceId: string }, SyncLogUploadRequest[]>(
+      'telemetry',
+      'syncDiagnostics:listPendingRequests',
+      listDecoder('convex.syncDiagnostics.listPendingRequests', SyncLogUploadRequestSchema)
+    ),
+    requestUploadUrl: defineCloudAction<RequestSyncLogUploadUrlInput, RequestSyncLogUploadUrlReply>(
+      'telemetry',
+      'syncDiagnostics:requestUploadUrl',
+      objectDecoder('convex.syncDiagnostics.requestUploadUrl', RequestSyncLogUploadUrlReplySchema)
+    ),
+    completeRequest: defineCloudMutation<CompleteSyncLogUploadInput, CompleteSyncLogUploadReply>(
+      'telemetry',
+      'syncDiagnostics:completeRequest',
+      objectDecoder('convex.syncDiagnostics.completeRequest', CompleteSyncLogUploadReplySchema)
     ),
   },
   e2eeMachineSharing: {
@@ -798,6 +834,9 @@ export const cloudOperations = {
       'cloudMachines:ensureAwake',
       objectDecoder('convex.cloudMachines.ensureAwake', CloudMachineEnsureAwakeReplySchema)
     ),
+    reportWakeClientMilestone: mutation<ConvexApi['cloudMachines']['reportWakeClientMilestone']>(
+      'cloudMachines:reportWakeClientMilestone'
+    ),
     updateSpec: action<ConvexApi['cloudMachines']['updateSpec']>(
       'cloudMachines:updateSpec',
       objectDecoder('convex.cloudMachines.updateSpec', CloudMachineMutationReplySchema)
@@ -813,6 +852,13 @@ export const cloudOperations = {
     deleteScheduleAlarm: mutation<ConvexApi['cloudMachines']['deleteScheduleAlarm']>(
       'cloudMachines:deleteScheduleAlarm'
     ),
+  },
+  feedback: {
+    listMine: query<ConvexApi['feedback']['listMine']>(
+      'feedback:listMine',
+      listDecoder('convex.feedback.listMine', UserFeedbackItemSchema)
+    ),
+    submit: mutation<ConvexApi['feedback']['submit']>('feedback:submit'),
   },
   usage: {
     getWorkspaceUsageCalendar: query<ConvexApi['usage']['getWorkspaceUsageCalendar']>(

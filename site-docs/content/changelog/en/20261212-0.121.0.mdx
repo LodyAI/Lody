@@ -1,0 +1,21 @@
+---
+title: '20261212-0.121.0'
+version: 0.121.0
+date: 2026-12-12
+description: Add a phone with a QR code, manage workspace encryption in Settings, connect GitLab, and start sessions from the Android share sheet.
+---
+
+Version 0.121.0
+
+### New features
+
+- **Add a phone and manage workspace encryption.** On your computer, open Settings → Encryption and scan the QR code with your phone to add it. You can also check your backup, verify the security code, and replace the workspace key there.
+- **Connect GitLab.** In Settings → Git integrations, connect GitLab.com or a self-hosted GitLab instance for each machine. You can then track merge requests and pipeline status in your sessions.
+- **Use multiple accounts for an agent.** Claude, Grok, and MiniMax support separate account profiles. Choose the account you want when starting a session.
+- **Start a session from the Android share sheet.** Share a link, text, image, or file to Lody to open a prefilled New Session screen. On Android 16 devices that support Live Updates, you can also see session status in the system notification.
+
+### Improvements and fixes
+
+- Authorized devices can keep using locally available encrypted workspace data while offline. The desktop app now shows the result when a phone pairs, and an online desktop can resend a missing workspace key.
+- Mark all as read now includes local projects, conversations returning from snooze, and child session tabs. Click a quote to jump to the original message. Fixed styling and interaction issues in detached desktop windows.
+- Updated the bundled Codex, Claude, Grok, Antigravity, Devin, and Pi runtimes, and improved error messages when an agent fails to start.

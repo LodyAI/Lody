@@ -1,3 +1,4 @@
+import { leaseMetaPeer, destroyWorkspaceRepo } from '@lody/shared/meta-peer-lease';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -37,6 +38,7 @@ import { useTestDataDirectory } from '../../../tests/temporary-installation';
 import {
   AliasedRemoteCursorStore,
   createCliSqliteRepoStore,
+  cliMetaPeers,
   createSqliteRepoMaintenanceStore,
 } from './sqlite-repo-store';
 import { makeSqliteRepoMaintenance, SqliteRepoMaintenanceLegacy } from './sqlite-repo-maintenance';
@@ -91,6 +93,36 @@ afterEach(async () => {
 });
 
 describe('SQLite Loro repo store', () => {
+  it('reuses a Meta peer across SQLite command owners, but never while checked out', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-meta-'));
+    createdPaths.add(root);
+    const open = async () => {
+      const store = await createCliSqliteRepoStore('lease' as WorkspaceId, undefined, root);
+      const repo = await LoroRepo.create({
+        storageAdapter: store.storageAdapter,
+        metaDebounceCommitMs: 0,
+      });
+      await leaseMetaPeer(repo, cliMetaPeers(store.dbPath, root));
+      return repo;
+    };
+    const seen = new Set<string>();
+    for (let i = 0; i < 20; i++) {
+      const repo = await open();
+      const meta = repo.getMeta();
+      seen.add(meta.peerId());
+      meta.set(['m', 'session-' + i, 'title'], 'test', 100 - i);
+      expect(meta.getEntry(['m', 'session-' + i, 'title'])?.clock.logicalCounter).toBe(i);
+      await destroyWorkspaceRepo(repo);
+      expect(seen.has(meta.peerId())).toBe(false);
+    }
+    expect(seen.size).toBe(1);
+    const [a, b] = await Promise.all([open(), open()]);
+    expect(a.getMeta().peerId()).not.toBe(b.getMeta().peerId());
+    expect([a, b].filter((r) => seen.has(r.getMeta().peerId()))).toHaveLength(1);
+    expect(a.getMeta().scan({ prefix: ['m'] })).toHaveLength(20);
+    await Promise.all([a, b].map(destroyWorkspaceRepo));
+  });
+
   it.each(['esm', 'cjs'] as const)(
     'keeps %s write failures unchanged across nested storage capabilities',
     async (entry) => {
@@ -242,6 +274,22 @@ describe('SQLite Loro repo store', () => {
         streamId: getLoroStreamIdForDocId(workspaceId, deletedRoomId),
       });
       await store.sharedDocumentRemoteCursorStore.save(createCursor(deletedCursorUrl));
+      const setupDb = Reflect.get(store.sqliteStore, 'db') as Database.Database;
+      setupDb.exec(`
+        CREATE TABLE IF NOT EXISTS "cli_process_doc_cursors" (
+          stream_url TEXT PRIMARY KEY,
+          doc_id TEXT NOT NULL,
+          next_offset TEXT NOT NULL,
+          server_lower_bound_version TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+      `);
+      setupDb
+        .prepare(
+          `INSERT INTO "cli_process_doc_cursors" (stream_url, doc_id, next_offset, server_lower_bound_version, updated_at_ms)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(deletedCursorUrl, deletedRoomId, '00000000000000000042', '{"1":1}', 123);
 
       const deletedFlockId = getCodeCollabFileIndexFlockDocId(workspaceId, deletedSessionId);
       const deletedFlockHandle = await repo.openFlockDoc(deletedFlockId);
@@ -310,6 +358,9 @@ describe('SQLite Loro repo store', () => {
         db.prepare('SELECT 1 FROM doc_updates WHERE doc_id = ?').get(deletedRoomId)
       ).toBeUndefined();
       expect(await store.sharedDocumentRemoteCursorStore.load(deletedCursorUrl)).toBeNull();
+      expect(
+        db.prepare('SELECT 1 FROM cli_process_doc_cursors WHERE doc_id = ?').get(deletedRoomId)
+      ).toBeUndefined();
       expect(
         db.prepare('SELECT 1 FROM flock_docs WHERE flock_doc_id = ?').get(deletedFlockId)
       ).toBeUndefined();
@@ -550,6 +601,270 @@ describe('SQLite Loro repo store', () => {
       resolvedBucket = 'lody-ec';
       await maintenanceStore.purgeStoredDoc(docId);
       expect(await store.sharedDocumentRemoteCursorStore.load(streamUrl)).toBeNull();
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('skips oversized stored docs during compaction while compacting normal docs', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-sqlite-compact-cap-'));
+    createdPaths.add(baseDir);
+    const workspaceId = 'ws-compact-cap' as WorkspaceId;
+
+    const store = await createCliSqliteRepoStore(workspaceId, undefined, baseDir);
+    openStores.add(store.sqliteStore);
+    const db = Reflect.get(store.sqliteStore, 'db') as Database.Database;
+    const repo = await LoroRepo.create({
+      storageAdapter: store.storageAdapter,
+      metaDebounceCommitMs: 0,
+      metaPersistDebounceMs: 0,
+    });
+
+    try {
+      const oversizedRoomId = getSessionRoomId('sess-oversized' as SessionId);
+      const smallRoomId = getSessionRoomId('sess-small' as SessionId);
+
+      let seed = 0x12345678;
+      const chars: string[] = [];
+      for (let i = 0; i < 96 * 1024; i += 1) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        chars.push(String.fromCharCode(33 + (seed % 90)));
+      }
+      const oversizedHandle = await repo.openPersistedDoc(oversizedRoomId);
+      oversizedHandle.doc.getText('payload').insert(0, chars.join(''));
+      oversizedHandle.doc.commit();
+      await repo.flush();
+      const baseStore = createSqliteRepoMaintenanceStore(store, 'shared-durable');
+      await baseStore.compactStoredDoc(oversizedRoomId);
+      const snapshotBytes = (
+        db
+          .prepare('SELECT LENGTH(snapshot) AS n FROM docs WHERE doc_id = ?')
+          .get(oversizedRoomId) as {
+          n: number;
+        }
+      ).n;
+      expect(snapshotBytes).toBeGreaterThan(64 * 1024);
+
+      for (let i = 0; i < 4; i += 1) {
+        oversizedHandle.doc.getText('payload').insert(0, `u${i}-`);
+        oversizedHandle.doc.commit();
+        await repo.flush();
+      }
+
+      const smallHandle = await repo.openPersistedDoc(smallRoomId);
+      for (let i = 0; i < 4; i += 1) {
+        smallHandle.doc.getText('stream').insert(0, `msg-${i}\n`);
+        smallHandle.doc.commit();
+        await repo.flush();
+      }
+
+      const oversizedUpdatesBefore = (
+        db
+          .prepare('SELECT COUNT(*) AS n FROM doc_updates WHERE doc_id = ?')
+          .get(oversizedRoomId) as { n: number }
+      ).n;
+      expect(oversizedUpdatesBefore).toBeGreaterThanOrEqual(4);
+
+      const maintenance = new SqliteRepoMaintenanceLegacy({
+        repo,
+        store: baseStore,
+        logger: getLogger(),
+        isDocActive: () => false,
+        policy: {
+          minCompactUpdateCount: 2,
+          minCompactUpdateBytes: 1024 * 1024,
+          maxCompactDocBytes: 64 * 1024,
+        },
+      });
+
+      const report = await maintenance.runOnce();
+      expect(report.docsCompacted).toBe(1);
+
+      expect(
+        (
+          db.prepare('SELECT COUNT(*) AS n FROM doc_updates WHERE doc_id = ?').get(smallRoomId) as {
+            n: number;
+          }
+        ).n
+      ).toBe(0);
+      expect(
+        (
+          db
+            .prepare('SELECT COUNT(*) AS n FROM doc_updates WHERE doc_id = ?')
+            .get(oversizedRoomId) as { n: number }
+        ).n
+      ).toBe(oversizedUpdatesBefore);
+
+      const reloadedSmall = await store.storageAdapter.loadDoc(smallRoomId);
+      expect(reloadedSmall?.getText('stream').toString()).toContain('msg-3');
+
+      await maintenance.close();
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('pauses compaction pass and cools down a doc after Loro global memory-limit errors', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-sqlite-memlimit-'));
+    createdPaths.add(baseDir);
+    const workspaceId = 'ws-memlimit' as WorkspaceId;
+
+    const store = await createCliSqliteRepoStore(workspaceId, undefined, baseDir);
+    openStores.add(store.sqliteStore);
+    const db = Reflect.get(store.sqliteStore, 'db') as Database.Database;
+    const repo = await LoroRepo.create({
+      storageAdapter: store.storageAdapter,
+      metaDebounceCommitMs: 0,
+      metaPersistDebounceMs: 0,
+    });
+
+    try {
+      const heavyRoomId = getSessionRoomId('sess-heavy' as SessionId);
+      const normalRoomId = getSessionRoomId('sess-normal' as SessionId);
+
+      const heavyHandle = await repo.openPersistedDoc(heavyRoomId);
+      for (let i = 0; i < 4; i += 1) {
+        heavyHandle.doc.getText('body').insert(0, `h${i}:${'x'.repeat(2048)}\n`);
+        heavyHandle.doc.commit();
+        await repo.flush();
+      }
+
+      const normalHandle = await repo.openPersistedDoc(normalRoomId);
+      for (let i = 0; i < 4; i += 1) {
+        normalHandle.doc.getText('body').insert(0, `n${i}\n`);
+        normalHandle.doc.commit();
+        await repo.flush();
+      }
+
+      const baseStore = createSqliteRepoMaintenanceStore(store, 'shared-durable');
+      const attempted: string[] = [];
+      let failHeavyOnce = true;
+      const wrappedStore = {
+        ...baseStore,
+        compactStoredDoc: async (docId: string) => {
+          attempted.push(docId);
+          if (docId === heavyRoomId && failHeavyOnce) {
+            failHeavyOnce = false;
+            throw new Error(
+              'Unknown Error (MemoryLimitExceeded:kind=global_budget,used=542031302,limit=536870912)'
+            );
+          }
+          await baseStore.compactStoredDoc(docId);
+        },
+      };
+
+      const baseNowMs = 1_800_000_000_000;
+      const cooldownMs = 60_000;
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(baseNowMs);
+            const maintenance = yield* makeSqliteRepoMaintenance({
+              repo,
+              store: wrappedStore,
+              logger: getLogger(),
+              isDocActive: () => false,
+              policy: {
+                initialDelayMs: 60 * 60_000,
+                intervalMs: 60 * 60_000,
+                minCompactUpdateCount: 2,
+                memoryLimitCooldownMs: cooldownMs,
+              },
+            });
+
+            const pass1 = yield* maintenance.runOnce;
+            expect(pass1.docsCompacted).toBe(0);
+            expect(attempted).toEqual([heavyRoomId]);
+
+            const pass2 = yield* maintenance.runOnce;
+            expect(pass2.docsCompacted).toBe(1);
+            expect(attempted).toEqual([heavyRoomId, normalRoomId]);
+            expect(
+              (
+                db
+                  .prepare('SELECT COUNT(*) AS n FROM doc_updates WHERE doc_id = ?')
+                  .get(normalRoomId) as { n: number }
+              ).n
+            ).toBe(0);
+
+            yield* TestClock.adjust(cooldownMs);
+            const pass3 = yield* maintenance.runOnce;
+            expect(pass3.docsCompacted).toBe(1);
+            expect(attempted).toEqual([heavyRoomId, normalRoomId, heavyRoomId]);
+            expect(
+              (
+                db
+                  .prepare('SELECT COUNT(*) AS n FROM doc_updates WHERE doc_id = ?')
+                  .get(heavyRoomId) as { n: number }
+              ).n
+            ).toBe(0);
+          })
+        ).pipe(Effect.provide(TestClock.layer()))
+      );
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('defers doc compaction while Loro WASM memory is under pressure', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-sqlite-maint-wasm-pressure-'));
+    createdPaths.add(baseDir);
+    const workspaceId = 'ws-wasm-pressure' as WorkspaceId;
+    const store = await createCliSqliteRepoStore(workspaceId, undefined, baseDir);
+    openStores.add(store.sqliteStore);
+    const repo = await LoroRepo.create({
+      storageAdapter: store.storageAdapter,
+      metaDebounceCommitMs: 0,
+      metaPersistDebounceMs: 0,
+    });
+    try {
+      const roomId = getSessionRoomId('session-pressure' as SessionId);
+      const handle = await repo.openPersistedDoc(roomId);
+      handle.doc.getMap('m').set('a', 1);
+      handle.doc.commit();
+      await repo.flush();
+      handle.doc.getMap('m').set('b', 2);
+      handle.doc.commit();
+      await repo.flush();
+
+      const maintenanceStore = createSqliteRepoMaintenanceStore(store, 'shared-durable');
+      const MIB = 1024 * 1024;
+      let wasmStats = {
+        liveHeapBytes: 400 * MIB,
+        linearBytes: 800 * MIB,
+        linearExceeded: false,
+      };
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const maintenance = yield* makeSqliteRepoMaintenance({
+              repo,
+              store: maintenanceStore,
+              logger: getLogger(),
+              isDocActive: () => false,
+              readWasmMemory: () => wasmStats,
+              policy: {
+                initialDelayMs: 60 * 60_000,
+                intervalMs: 60 * 60_000,
+                minCompactUpdateCount: 2,
+              },
+            });
+
+            const deferred = yield* maintenance.runOnce;
+            expect(deferred.docsCompacted).toBe(0);
+
+            wasmStats = {
+              liveHeapBytes: 100 * MIB,
+              linearBytes: 800 * MIB,
+              linearExceeded: false,
+            };
+            const resumed = yield* maintenance.runOnce;
+            expect(resumed.docsCompacted).toBe(1);
+          })
+        ).pipe(Effect.provide(TestClock.layer()))
+      );
     } finally {
       await repo.destroy();
     }

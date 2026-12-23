@@ -5,6 +5,7 @@ import {
   UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
 } from '../src/lib/session-dispatch-state';
 import {
+  resolveQueuedItemPrimaryAction,
   shouldRequestNativeQueueSteer,
   shouldShowQueuedItemSteer,
 } from '../src/components/sessions/message-queue/queued-message-steer';
@@ -67,6 +68,12 @@ describe('session-dispatch-state', () => {
       ).toBe(false);
     });
 
+    it('does not hold the composer busy for a future-dated send', () => {
+      expect(
+        isUnstartedTrailingDispatchPreStart([userTurnAt('2026-07-24T00:00:00Z')], dispatchedAt)
+      ).toBe(false);
+    });
+
     it('never shows pre-start for a turn without a usable timestamp', () => {
       expect(isUnstartedTrailingDispatchPreStart([userTurn('pending')], dispatchedAt)).toBe(false);
     });
@@ -87,6 +94,26 @@ describe('queued-message-steer', () => {
         expect(shouldRequestNativeQueueSteer(authority, capability)).toBe(expected);
       }
     );
+  });
+
+  describe('resolveQueuedItemPrimaryAction', () => {
+    it.each([
+      ['idle with native steer', { sendWhileIdle: true, nativeSteerAvailable: true }, 'send'],
+      ['idle without native steer', { sendWhileIdle: true, nativeSteerAvailable: false }, 'send'],
+      ['active with native steer', { sendWhileIdle: false, nativeSteerAvailable: true }, 'steer'],
+      [
+        'active without native steer',
+        { sendWhileIdle: false, nativeSteerAvailable: false },
+        'interrupt-and-send',
+      ],
+      [
+        'active with !isSessionActive gate',
+        { sendWhileIdle: false, nativeSteerAvailable: false && true },
+        'interrupt-and-send',
+      ],
+    ] as const)('resolves %s: %s', (_label, options, expected) => {
+      expect(resolveQueuedItemPrimaryAction(options)).toBe(expected);
+    });
   });
 
   describe('shouldShowQueuedItemSteer', () => {

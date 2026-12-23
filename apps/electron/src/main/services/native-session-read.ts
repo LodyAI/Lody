@@ -32,6 +32,7 @@ export interface NativeEncryptedAccess {
   readonly membershipId: string | null
   /** The verified ledger lets this device write content (an active non-Guest member). */
   readonly mayWrite: boolean
+  readonly upgradeRequired?: boolean
   readMachineSharing(machineId: string): Promise<E2eeMachineSharingView>
 }
 
@@ -39,6 +40,7 @@ export interface NativeEncryptedAccess {
 export interface NativeCloudVisibility {
   readonly visibleMachineIds: ReadonlySet<MachineId>
   readonly ownedMachineIds: ReadonlySet<MachineId>
+  readonly openLocalProjectMachineIds?: ReadonlySet<MachineId>
   readonly visibleProjectKeys: ReadonlySet<string>
   readonly readSharedSessions: ReadonlyMap<string, SessionReadGrants>
 }
@@ -53,6 +55,25 @@ export interface NativeCloudAccess {
 
 export type NativeSessionAccess = NativeEncryptedAccess | NativeCloudAccess
 
+/** Single write guard for native write IPCs: upgrade-required always precedes read-only checks. */
+export function assertNativeWriteAllowed(
+  access: NativeSessionAccess | undefined,
+  options?: { readonly allowReadOnlyLocalLedger?: boolean }
+): void {
+  if (!access) return
+  if (access.kind !== 'cloud' && access.upgradeRequired) {
+    throw new Error('e2ee_upgrade_required')
+  }
+  if (!access.mayWrite && !options?.allowReadOnlyLocalLedger) {
+    throw new Error('native_doc_write_denied')
+  }
+}
+
+function rethrowIfAccessLost(error: unknown): undefined {
+  if ((error as Error | null)?.message === 'native_access_lost') throw error
+  return undefined
+}
+
 /**
  * A renderer reads a Session only under the session read rules, and writes one
  * only when it may edit it: the same shared functions the renderer lists and edits
@@ -65,7 +86,8 @@ export async function authorizeNativeSessionAccess(
   meta: NativeWorkspaceMeta,
   workspaceId: string,
   docId: string,
-  mode: 'read' | 'write'
+  mode: 'read' | 'write',
+  freshRow?: Awaited<ReturnType<NativeWorkspaceMeta['readDoc']>>
 ) {
   const sessionDocId = isNativePreviewCommentDocId(docId)
     ? getSessionRoomId(getSessionIdFromPreviewCommentRoomId(docId) as SessionId)
@@ -73,9 +95,19 @@ export async function authorizeNativeSessionAccess(
   if (!isNativeSessionDocId(sessionDocId)) return
   const denied = () =>
     new Error(mode === 'read' ? 'native_doc_read_denied' : 'native_doc_write_denied')
-  if (mode === 'write' && !access.mayWrite) throw denied()
+  if (mode === 'write') assertNativeWriteAllowed(access)
+  const freshReader = (
+    meta as NativeWorkspaceMeta & {
+      readDocFresh?: NativeWorkspaceMeta['readDoc']
+    }
+  ).readDocFresh
   const read = async (id: string) => {
-    const row = await meta.readDoc(id)
+    const row =
+      freshRow !== undefined && id === sessionDocId
+        ? freshRow
+        : freshRow !== undefined && typeof freshReader === 'function'
+          ? await freshReader.call(meta, id)
+          : await meta.readDoc(id)
     return row && !row.deleted ? (row.meta as SessionMachineRecord) : undefined
   }
   const id = sessionDocId.slice(SESSION_DOC_PREFIX.length)
@@ -91,20 +123,22 @@ export async function authorizeNativeSessionAccess(
   let visibleMachineIds: ReadonlySet<MachineId>
   let visibleProjectKeys: ReadonlySet<string>
   let ownedMachineIds: ReadonlySet<MachineId>
+  let openLocalProjectMachineIds: ReadonlySet<MachineId> | undefined
   let readSharedSessions: ReadonlyMap<string, SessionReadGrants> | undefined
   if (access.kind === 'cloud') {
-    const visibility = await access.readWorkspaceVisibility().catch(() => undefined)
+    const visibility = await access.readWorkspaceVisibility().catch(rethrowIfAccessLost)
     if (!visibility) throw denied()
     visibleMachineIds = visibility.visibleMachineIds
     visibleProjectKeys = visibility.visibleProjectKeys
     ownedMachineIds = visibility.ownedMachineIds
+    openLocalProjectMachineIds = visibility.openLocalProjectMachineIds
     readSharedSessions = visibility.readSharedSessions
   } else {
     const machineId =
       typeof session.machineId === 'string' ? (session.machineId as MachineId) : undefined
     const machine = machineId ? await read(`${MACHINE_DOC_PREFIX}${machineId}`) : undefined
     const view = machineId
-      ? await access.readMachineSharing(machineId).catch(() => undefined)
+      ? await access.readMachineSharing(machineId).catch(rethrowIfAccessLost)
       : undefined
     const owned =
       !!machineId &&
@@ -132,7 +166,8 @@ export async function authorizeNativeSessionAccess(
         visibleMachineIds,
         visibleProjectKeys,
         access.accountId,
-        ownedMachineIds
+        ownedMachineIds,
+        openLocalProjectMachineIds
       )
     )
       throw denied()
@@ -141,6 +176,7 @@ export async function authorizeNativeSessionAccess(
   const state = resolveSessionVisibilityState(session, visibleMachineIds, visibleProjectKeys, {
     currentUserId: access.accountId,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     readSharedSessions,
     sessionsById,
     workspaceId
@@ -155,6 +191,7 @@ function isRoostSessionRecord(record: SessionMachineRecord): boolean {
 interface ResolvedWorkspaceVisibility {
   readonly visibleMachineIds: ReadonlySet<MachineId>
   readonly ownedMachineIds: ReadonlySet<MachineId>
+  readonly openLocalProjectMachineIds?: ReadonlySet<MachineId>
   readonly visibleProjectKeys: ReadonlySet<string>
   readonly readSharedSessions: ReadonlyMap<string, SessionReadGrants> | undefined
 }
@@ -165,12 +202,13 @@ async function resolveWorkspaceVisibility(
   machinesById: ReadonlyMap<string, SessionMachineRecord>
 ): Promise<ResolvedWorkspaceVisibility | undefined> {
   if (access.kind === 'cloud') {
-    const visibility = await access.readWorkspaceVisibility().catch(() => undefined)
+    const visibility = await access.readWorkspaceVisibility().catch(rethrowIfAccessLost)
     if (!visibility) return undefined
     return {
       visibleMachineIds: visibility.visibleMachineIds,
       visibleProjectKeys: visibility.visibleProjectKeys,
       ownedMachineIds: visibility.ownedMachineIds,
+      openLocalProjectMachineIds: visibility.openLocalProjectMachineIds,
       readSharedSessions: visibility.readSharedSessions
     }
   }
@@ -181,7 +219,7 @@ async function resolveWorkspaceVisibility(
   const grants = new Map<string, SessionReadGrants>()
   await Promise.all(
     uniqueMachineIds.map(async (machineId) => {
-      const view = await access.readMachineSharing(machineId).catch(() => undefined)
+      const view = await access.readMachineSharing(machineId).catch(rethrowIfAccessLost)
       if (!view) return
       const isOwned =
         !view.removed &&
@@ -262,6 +300,7 @@ export async function listReadableNativeSessionIds(
       {
         currentUserId: access.accountId,
         ownedMachineIds: visibility.ownedMachineIds,
+        openLocalProjectMachineIds: visibility.openLocalProjectMachineIds,
         readSharedSessions: visibility.readSharedSessions,
         sessionsById,
         workspaceId
@@ -340,6 +379,7 @@ export async function filterReadableNativeSessionIds(
       {
         currentUserId: access.accountId,
         ownedMachineIds: visibility.ownedMachineIds,
+        openLocalProjectMachineIds: visibility.openLocalProjectMachineIds,
         readSharedSessions: visibility.readSharedSessions,
         sessionsById,
         workspaceId
@@ -365,6 +405,9 @@ export function authorizeNativeShortcutRoom(
 ) {
   const ledgerUser = room.kind === 'flock' ? shortcutLedgerUserId(workspaceId, room.id) : undefined
   if (ledgerUser !== undefined && ledgerUser !== userId) throw new Error('native_meta_scope_denied')
-  if (mode === 'write' && access && !access.mayWrite && isNativeSharedShortcutRoom(room))
-    throw new Error('native_doc_write_denied')
+  if (mode === 'write') {
+    assertNativeWriteAllowed(access, {
+      allowReadOnlyLocalLedger: !isNativeSharedShortcutRoom(room)
+    })
+  }
 }

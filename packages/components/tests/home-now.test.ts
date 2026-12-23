@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 
 import {
   HOME_NOW_RECENT_MS,
+  HOME_NOW_ROW_HORIZON_MS,
   buildHomeNow,
+  homeNowCarriesRow,
   homeNowReason,
   type HomeNowPr,
   type HomeNowRow,
@@ -33,6 +35,7 @@ function row(id: string, overrides: Partial<HomeNowRow> = {}): HomeNowRow {
     working: false,
     waiting: false,
     unread: false,
+    settled: false,
     pr: null,
     ...overrides,
   };
@@ -79,6 +82,53 @@ describe('why a session is on the page', () => {
     expect(homeNowReason(row('a', { pr: pr('closed') }), NOW)).toBeNull();
     expect(homeNowReason(row('a', { lastAt: NOW - HOME_NOW_RECENT_MS }), NOW)).toBe('recent');
     expect(homeNowReason(row('a', { lastAt: NOW - HOME_NOW_RECENT_MS - 1 }), NOW)).toBeNull();
+  });
+});
+
+describe('a settled session whose pull request is still open', () => {
+  it('asks the person to land it, whether open or queued, however long ago it settled', () => {
+    const old = NOW - 30 * 24 * 60 * MINUTE;
+    expect(homeNowReason(row('a', { settled: true, pr: pr('open', 'pending') }), NOW)).toBe(
+      'awaitingMerge'
+    );
+    expect(homeNowReason(row('a', { settled: true, pr: pr('queued', 'pass') }), NOW)).toBe(
+      'awaitingMerge'
+    );
+    expect(homeNowReason(row('a', { settled: true, pr: pr('open', 'pass', true) }), NOW)).toBe(
+      'awaitingMerge'
+    );
+    expect(
+      homeNowReason(row('a', { settled: true, lastAt: old, pr: pr('open', 'pending') }), NOW)
+    ).toBe('awaitingMerge');
+    expect(buildHomeNow({ rows: [row('a', { settled: true, pr: pr('open') })] }, NOW).attention.items)
+      .toMatchObject([{ id: 'a', reason: 'awaitingMerge', prNumber: 812 }]);
+  });
+
+  it('is carried past the horizon that drops other quiet sessions', () => {
+    const old = NOW - HOME_NOW_ROW_HORIZON_MS - 1;
+    expect(homeNowCarriesRow(row('a', { lastAt: old, settled: true, pr: pr('open') }), NOW)).toBe(
+      true
+    );
+    expect(homeNowCarriesRow(row('a', { lastAt: old, settled: true, pr: pr('queued') }), NOW)).toBe(
+      true
+    );
+    expect(homeNowCarriesRow(row('a', { lastAt: old, pr: pr('open') }), NOW)).toBe(false);
+    expect(homeNowCarriesRow(row('a', { lastAt: old, settled: true, pr: pr('merged') }), NOW)).toBe(
+      false
+    );
+    expect(homeNowCarriesRow(row('a', { lastAt: old, working: true }), NOW)).toBe(true);
+    expect(homeNowCarriesRow(row('a', { lastAt: NOW - HOME_NOW_ROW_HORIZON_MS }), NOW)).toBe(true);
+  });
+
+  it('keeps the more specific reason when there is one, and says nothing once the PR is done', () => {
+    expect(homeNowReason(row('a', { settled: true, pr: pr('open', 'fail') }), NOW)).toBe('ciFailed');
+    expect(homeNowReason(row('a', { settled: true, working: true, pr: pr('open') }), NOW)).toBe(
+      'working'
+    );
+    expect(homeNowReason(row('a', { settled: true, pr: pr('draft') }), NOW)).toBe('draft');
+    expect(homeNowReason(row('a', { settled: true, pr: pr('merged') }), NOW)).toBeNull();
+    expect(homeNowReason(row('a', { settled: true, pr: pr('closed') }), NOW)).toBeNull();
+    expect(homeNowReason(row('a', { pr: pr('open', 'pending') }), NOW)).toBe('openPr');
   });
 });
 

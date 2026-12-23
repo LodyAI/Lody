@@ -6,6 +6,18 @@
 import { getImagePreviewExportBridge } from './image-preview-export';
 import { isNativeAppShell } from './native-platform';
 
+// Custom PNGs share the exporter's per-side limit. Bound the final bitmap
+// to 16 MP as well so a narrow, long transcript cannot allocate a huge canvas.
+export const MAX_SHARE_PNG_SIDE = 16_384;
+
+export function maxSharePngWidth(width: number, height: number): number {
+  if (!(width > 0 && height > 0)) return 0;
+  const aspect = width / height;
+  return Math.floor(
+    Math.min(MAX_SHARE_PNG_SIDE, MAX_SHARE_PNG_SIDE * aspect, Math.sqrt(16_000_000 * aspect))
+  );
+}
+
 function pinOrderedListValues(element: HTMLElement): () => void {
   const originals = new Map<HTMLLIElement, string | null>();
   for (const list of element.querySelectorAll('ol')) {
@@ -82,13 +94,27 @@ async function sizeWebKitShareSvg(
   return image;
 }
 
-async function captureShareImage(element: HTMLElement, assertCurrent: () => void): Promise<Blob> {
+async function captureShareImage(
+  element: HTMLElement,
+  assertCurrent: () => void,
+  pngWidth?: number
+): Promise<Blob> {
   assertCurrent();
   await document.fonts.ready;
   assertCurrent();
   await Promise.all(Array.from(element.querySelectorAll('img')).map((image) => image.decode()));
   const { snapdom } = await import('@zumer/snapdom');
   assertCurrent();
+  // The preview can change while images and fonts load. Check the natural
+  // card size again just before allocating an output bitmap.
+  if (
+    pngWidth !== undefined &&
+    (!Number.isInteger(pngWidth) ||
+      pngWidth < 1 ||
+      pngWidth > maxSharePngWidth(element.offsetWidth, element.offsetHeight))
+  ) {
+    throw new RangeError('Invalid PNG width');
+  }
   // SnapDOM 2.24 treats absent li[value] as zero when resolving list-item counters.
   const restoreLists = pinOrderedListValues(element);
   let blob: Blob;
@@ -96,7 +122,16 @@ async function captureShareImage(element: HTMLElement, assertCurrent: () => void
     // Capture the natural-size card inside the scaled preview, without its scroll container.
     const options: import('@zumer/snapdom').SnapdomOptions = {
       type: 'png',
-      scale: 2,
+      ...(pngWidth === undefined
+        ? { scale: 2 }
+        : {
+            width: pngWidth,
+            height: Math.max(
+              1,
+              Math.floor((pngWidth * element.offsetHeight) / element.offsetWidth)
+            ),
+            scale: 1,
+          }),
       dpr: 1,
       embedFonts: true,
       compress: false,
@@ -121,8 +156,14 @@ async function captureShareImage(element: HTMLElement, assertCurrent: () => void
       // scaling. Resize its SVG first so the intermediate raster has real detail.
       const snapshot = await snapdom(element, options);
       const { vbW, vbH } = snapshot.meta;
-      const scale = Math.min(2, 16384 / vbW, 16384 / vbH, Math.sqrt((16384 * 16384) / (vbW * vbH)));
-      const width = Math.max(1, Math.floor(vbW * scale));
+      if (pngWidth !== undefined && pngWidth > maxSharePngWidth(vbW, vbH)) {
+        throw new RangeError('Invalid PNG width');
+      }
+      const scale =
+        pngWidth === undefined
+          ? Math.min(2, MAX_SHARE_PNG_SIDE / vbW, MAX_SHARE_PNG_SIDE / vbH)
+          : pngWidth / vbW;
+      const width = pngWidth ?? Math.max(1, Math.floor(vbW * scale));
       const height = Math.max(1, Math.floor(vbH * scale));
       const processed = await snapshot.toSvg({ width, height });
       const image = await sizeWebKitShareSvg(processed, width, height, vbW, vbH);
@@ -152,12 +193,13 @@ async function captureShareImage(element: HTMLElement, assertCurrent: () => void
 export async function copyShareImage(
   element: HTMLElement,
   assertCurrent: () => void = () => {},
-  admitOutput?: () => Promise<void>
+  admitOutput?: () => Promise<void>,
+  pngWidth?: number
 ): Promise<void> {
   assertCurrent();
   const bridge = getImagePreviewExportBridge();
   if (bridge) {
-    const blob = await captureShareImage(element, assertCurrent);
+    const blob = await captureShareImage(element, assertCurrent, pngWidth);
     const pngBytes = await blob.arrayBuffer();
     await admitOutput?.();
     assertCurrent();
@@ -173,7 +215,7 @@ export async function copyShareImage(
 
   // WebKit revokes transient user activation after an await. Start the clipboard
   // write synchronously and let ClipboardItem await the PNG capture itself.
-  const png = captureShareImage(element, assertCurrent).then(async (blob) => {
+  const png = captureShareImage(element, assertCurrent, pngWidth).then(async (blob) => {
     await admitOutput?.();
     assertCurrent();
     return blob;
@@ -200,9 +242,10 @@ export async function exportShareImage(
   title: string | undefined,
   fallback: string,
   assertCurrent: () => void = () => {},
-  admitOutput?: () => Promise<void>
+  admitOutput?: () => Promise<void>,
+  pngWidth?: number
 ): Promise<{ saved: boolean }> {
-  const blob = await captureShareImage(element, assertCurrent);
+  const blob = await captureShareImage(element, assertCurrent, pngWidth);
 
   const name =
     (title?.trim() || fallback)

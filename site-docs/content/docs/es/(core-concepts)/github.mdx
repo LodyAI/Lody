@@ -1,73 +1,125 @@
 ---
 title: "Integración con GitHub"
-description: "Conecta repositorios de GitHub a Lody para proyectos clonados, contexto de issues y PRs, sesiones con worktrees, estado de CI y sincronización de comentarios de revisión."
+description: "Conecta repositorios de GitHub a Lody para sesiones en worktrees aislados, menciones @Issue y @PR, identidad personal y de commits Git, revisión de PR en la app, Merge Queue, Auto Delivery y sincronización bidireccional de comentarios."
 ---
 
 # Integración con GitHub
 
-Para mantener los flujos de trabajo fluidos tanto en escritorio como en dispositivos móviles, Lody integra GitHub como una parte central del producto. Después de instalar la GitHub App de Lody en tus repositorios, Lody puede clonar tus proyectos desde cualquier dispositivo, obtener el contexto de Issues y PRs, y ofrecer un flujo de trabajo más ágil.
+Conectar GitHub permite a Lody clonar repositorios autorizados en cualquier máquina conectada (escritorio, servidor remoto o máquina compartida de equipo), crear [worktrees](/es/docs/worktrees) aislados, incorporar contexto de Issues y PRs directamente a tus prompts y mantener sincronizados en un solo lugar el estado del PR, las comprobaciones de CI y los hilos de revisión.
+
+<Callout type="info" title="¿Usas GitLab o GitLab autoalojado?">
+  Consulta la [Integración con GitLab](/es/docs/gitlab) para configuración por máquina, detección automática de servidores, revisión de Merge Requests y credenciales exclusivamente locales en **Configuración → Integraciones Git → GitLab**.
+</Callout>
 
 ## Configuración
 
-Abre **Settings** -> **Projects** -> **GitHub connection** -> **Manage** para ir a la página de instalación de la GitHub App.
-Selecciona los repositorios a los que quieres dar acceso a Lody y luego regresa a Lody. Los repositorios seleccionados aparecerán en **Repositories available to add to workspace**. Agrega los que necesites al espacio de trabajo actual.
+<SettingsSpotlightPreview locale="es" target="git-github" />
 
-Lody permite compartir un mismo repositorio entre varios espacios de trabajo. En otros espacios de trabajo, los repositorios que ya tienen la GitHub App instalada pueden seleccionarse y agregarse directamente.
+<Steps>
+<Step>
 
-### ¿No encuentras un repositorio en la lista de autorizados?
+### 1. Autoriza repositorios mediante la Lody GitHub App
 
-Si un repositorio que autorizaste no aparece en **Authorized Repositories**, es probable que la instalación de la GitHub App no lo haya incluido (por ejemplo, hiciste clic en **Install** antes de seleccionarlo, o el repositorio pertenece a una organización que requiere aprobación del administrador).
+Abre **Configuración → Integraciones Git → GitHub → Gestionar** para abrir la página de instalación de la Lody GitHub App, selecciona los repositorios a los que quieres que Lody acceda y guarda los cambios.
 
-La solución más sencilla es reiniciar la autorización:
+</Step>
+<Step>
 
-1. Abre [github.com/settings/installations](https://github.com/settings/installations) (para repositorios personales) o la página **Settings → GitHub Apps → Lody → Configure** de tu organización.
-2. Desinstala la GitHub App de **Lody**.
-3. De vuelta en Lody, abre **Settings → Projects → GitHub connection → Manage** y vuelve a instalar la aplicación, esta vez seleccionando todos los repositorios a los que quieres que Lody tenga acceso.
+### 2. Añade repositorios a tu espacio de trabajo
 
-Cuando termine la reinstalación, regresa a la página GitHub connection: los repositorios aparecerán en la lista y podrás agregarlos al espacio de trabajo.
+Vuelve a Lody. Los repositorios autorizados aparecen en **Repositorios autorizados**: añade los que necesite este espacio de trabajo.
 
-## Identidad personal de GitHub
+Un mismo repositorio puede compartirse entre varios espacios de trabajo de Lody; una vez autorizado en la GitHub App, otros espacios de trabajo pueden añadirlo directamente sin reinstalar.
 
-La instalación de la GitHub App otorga a Lody acceso a los repositorios. La identidad personal es independiente y opcional: actívala solo si deseas que los comentarios de PR, las acciones de revisión y los merges se realicen con tu propio usuario de GitHub. Para usarla, activa **Act as you for PRs, comments, and merges** en **Settings** -> **Projects** -> **GitHub connection** y luego autoriza tu cuenta de GitHub.
+</Step>
+</Steps>
 
-Tras la autorización, la página GitHub connection mostrará la cuenta de GitHub conectada. Esto no cambia a qué repositorios puede acceder Lody; el acceso a los repositorios sigue dependiendo de la instalación de la GitHub App. Puedes desactivar esta opción más adelante si quieres que Lody vuelva a usar únicamente la identidad de la GitHub App del espacio de trabajo.
+### Solución de problemas si falta un repositorio
 
-## Seleccionar un repositorio para una conversación
+Si un repositorio que esperabas ver no aparece en Lody (por ejemplo, se omitió en la configuración o pertenece a una organización que requiere aprobación de un administrador):
 
-En la página principal, usa el selector de repositorios en la parte superior izquierda del compositor para elegir un repositorio que se haya agregado al espacio de trabajo. A continuación, Lody mostrará las ramas de ese repositorio para que elijas desde dónde empezar.
+1. Abre [github.com/settings/installations](https://github.com/settings/installations) (cuenta personal) o **Settings → GitHub Apps → Lody → Configure** en tu organización.
+2. En **Repository access**, añade el repositorio que falta y haz clic en **Save** (o espera a que un administrador de la organización apruebe la solicitud pendiente).
+3. Vuelve a **Configuración → Integraciones Git → GitHub** en Lody y actualiza la lista.
+
+<Callout type="warn" title="No desinstales la GitHub App salvo que sea necesario">
+  Desinstala y reinstala la Lody GitHub App solo como último recurso. Al desinstalarla se revoca la autorización de repositorios para **todos** los espacios de trabajo de Lody que compartan esa instalación hasta que vuelvas a autorizarlos.
+</Callout>
+
+## Identidad personal de GitHub e identidad de commits Git
+
+Lody separa el acceso a repositorios, las acciones de GitHub y la autoría de commits de Git para que los equipos colaboren con seguridad sin exponer credenciales:
+
+- **Identidad personal de GitHub (`Actuar como tú`):** La instalación de la GitHub App controla a qué repositorios puede acceder Lody. Activa **Actuar como tú** en **Configuración → Integraciones Git → GitHub** y autoriza tu cuenta de GitHub si quieres que **Crear PR**, los comentarios de revisión, las aprobaciones y los merges aparezcan bajo tu propio usuario de GitHub en lugar de la identidad de la app. Otros miembros del espacio de trabajo nunca heredan tu token personal.
+- **Identidad de commit Git por miembro (`lody git-identity`):** Controla qué nombre y correo electrónico de autor/committer usa Git en tus sesiones, especialmente en máquinas compartidas de equipo. Ejecuta `lody git-identity` en la CLI para inspeccionar o configurar tu preferencia del espacio de trabajo:
+
+```bash
+# Inspecciona tu identidad Git efectiva en máquinas personales vs. compartidas
+lody git-identity show
+
+# Elige auto (predeterminado), account, github-noreply o custom
+lody git-identity set --mode github-noreply
+lody git-identity set --mode custom --name "Jane Doe" --email "jane@example.com"
+
+# Restablece al valor predeterminado del espacio de trabajo
+lody git-identity reset
+```
+
+## Empieza desde un repositorio, Issue o PR
+
+Elige cualquier repositorio del espacio de trabajo y rama base desde el compositor de inicio. Al iniciar una sesión se clona o actualiza el repositorio compartido en la máquina seleccionada y se crea un [worktree](/es/docs/worktrees) aislado en su propia rama.
 
 <GithubRepoPickerPreview locale="es" />
 
-Después de crear una conversación, Lody clona e inicializa el repositorio en la máquina de la CLI y crea un nuevo [Worktree](/es/docs/worktrees) a partir de la rama que seleccionaste. Cada conversación se ejecuta en su propia rama y no afecta a las demás conversaciones.
-
-## Empezar desde un Issue o Pull Request
-
-Después de seleccionar un repositorio en la página principal, escribe `@` para abrir el menú de menciones y luego elige **Issues** o **Pull Requests** para mencionar uno del repositorio actual.
+Una vez seleccionado un repositorio, escribe `@` en el compositor y elige **Issues** o **Pull Requests** para inyectar su contexto directamente en el prompt como `#<número>` — por ejemplo, `Fix #12` o `Review the implementation in #56`.
 
 <MentionPreview locale="es" kind="issue" />
 
-Usa las teclas de flecha arriba y abajo para seleccionar un elemento y presiona Enter para confirmar. Lody escribe el elemento seleccionado en el compositor como `#<number>` e inyecta su contexto en el prompt, para que el agente pueda encargarse de tareas como `Fix #12` o `Review the implementation in #56`.
+## Creación de PRs, revisión en la app, sincronización de CI y Commit & Push
 
-## Estado de PR y sincronización de CI
+<SessionActionSpotlightPreview locale="es" target="create-pr" />
 
-Cuando una sesión está vinculada a un PR de GitHub, Lody muestra el número del PR, el estado open/closed/merged y el estado de CI en la interfaz de la sesión. Las comprobaciones en ejecución, aprobadas y fallidas se actualizan en Lody, por lo que no necesitas cambiar constantemente a GitHub solo para ver si la rama está lista.
+- **Crear PR:** Usa **Crear PR** desde la barra de acciones de la sesión cuando tu rama tenga commits. Si trabajas en una rama que ya tiene un PR en GitHub, Lody lo detecta y vincula automáticamente.
+- **Panel de revisión de PR integrado:** Haz clic en la insignia del PR en la parte superior de una sesión vinculada —o en cualquier enlace a un PR de GitHub en mensajes de chat, descripciones de PR, comentarios o vistas previas de Markdown— para inspeccionar título, descripción, commits, diff, comprobaciones de CI en vivo y revisiones dentro de Lody. Abrir un enlace a un PR de otro repositorio lo muestra sin vincularlo a la sesión actual.
+- **Acciones del ciclo de vida del PR:** Marca borradores como **Listo para revisión**, fusiona PRs elegibles directamente desde Lody y, opcionalmente, elimina la rama remota tras el merge.
+- **Commit & Push y Corregir comentarios del PR:** Después de un turno de agente en una sesión vinculada a un PR, Lody comprueba si hay cambios sin confirmar o commits sin subir para que puedas lanzar **Commit & Push** en un clic, o hacer clic en **Corregir comentarios del PR** para enviar de vuelta al agente las observaciones pendientes.
 
-Si sigues trabajando en una rama que ya tiene un PR, Lody también intenta detectar ese PR y vincularlo automáticamente a la sesión.
+## GitHub Merge Queue y Auto Delivery
 
-## Acciones de PR en Lody
-
-Haz clic en la insignia del PR en la parte superior de una sesión vinculada para abrir el panel del PR. Desde ahí puedes revisar el título, la descripción, la rama, la CI, los comentarios y las revisiones del PR sin salir de Lody.
-
-Los PRs en borrador muestran una acción **Ready for review** en el panel del PR. Cuando el PR esté listo y se pueda fusionar, también puedes hacer merge desde Lody y eliminar la rama después del merge si la rama sigue existiendo en GitHub.
-
-## Commit y push en sesiones con PR
-
-En las sesiones respaldadas por GitHub que están vinculadas a un PR, Lody revisa el espacio de trabajo después de cada turno del agente. Si hay cambios sin confirmar o commits locales que aún no se han enviado, Lody puede pedirle al agente que haga commit y push a la rama del PR.
-
-Aún puedes ejecutar **Commit & Push** manualmente desde la interfaz de la sesión, o usar **Fix PR Comments** cuando los comentarios de revisión requieran otra pasada.
+- **GitHub Merge Queue:** En repositorios con Merge Queue habilitada, Lody muestra el estado en cola del PR directamente en la sesión y la barra lateral, y encola los PRs listos usando el método de merge queue configurado en el repositorio sin saltarse la protección de ramas.
+- **Auto Delivery:** Activa **Auto Delivery** por sesión para que Lody marque automáticamente los PRs en borrador como listos para revisión, diagnostique y repare comprobaciones fallidas de CI o Merge Queue, resuelva conflictos de fusión y lleve el PR hasta el merge. Consulta [Automatizaciones](/es/docs/automations) para ver todos los disparadores y controles de seguridad.
 
 ## Sincronización de comentarios de revisión
 
-En [Comentarios de diff](/es/docs/diff-comments), las sesiones vinculadas a un PR pueden publicar nuevos comentarios de línea de vuelta en GitHub activando **Sync to GitHub**.
+En el [Visor de diffs y comentarios en línea](/es/docs/diff-viewer), las sesiones vinculadas a un PR pueden publicar comentarios de revisión en línea directamente en GitHub activando **Sincronizar con GitHub**. Los hilos de revisión existentes del PR de GitHub también aparecen en línea sobre el diff para que puedas leer comentarios, responder en GitHub y pedir al agente que aplique correcciones en el mismo lugar.
 
-Los comentarios de línea existentes de revisiones de PR en GitHub también se muestran en los diffs de Lody, y las respuestas enviadas desde Lody se publican de vuelta en GitHub. Esto mantiene la revisión, la inspección del código y el trabajo de seguimiento del agente en un solo lugar.
+## Preguntas frecuentes
+
+### ¿Activar «Actuar como tú» da acceso a Lody a más repositorios?
+
+No. El acceso a los repositorios se rige estrictamente por la instalación de la Lody GitHub App. **Actuar como tú** solo define la identidad de usuario de GitHub usada para tus propios PRs, comentarios, revisiones y merges.
+
+### ¿Pueden mis compañeros usar mi autorización personal de GitHub en una máquina compartida?
+
+No. Los tokens personales de GitHub se limitan estrictamente a tus propias acciones; ningún otro miembro del espacio de trabajo hereda tus credenciales personales.
+
+### ¿Por qué no apareció un repositorio después de hacer clic en Gestionar?
+
+Comprueba primero **Repository access** en la página de configuración de la Lody GitHub App en GitHub. Si el repositorio pertenece a una Organización de GitHub, es posible que un propietario de la organización deba aprobar la solicitud de instalación antes de que aparezca en Lody.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/automations" title="Automatizaciones y Auto Delivery">
+    Automatiza la corrección de fallos de CI, comprobaciones de Merge Queue y entrega de PR de borrador a merge.
+  </Card>
+  <Card href="/es/docs/diff-viewer" title="Visor de diffs y comentarios en línea">
+    Revisa diffs por ronda y sincroniza comentarios de revisión en línea directamente con PRs de GitHub.
+  </Card>
+  <Card href="/es/docs/worktrees" title="Worktrees">
+    Configura scripts de preparación y limpieza por repositorio para cada sesión de GitHub.
+  </Card>
+  <Card href="/es/docs/gitlab" title="Integración con GitLab">
+    Conecta gitlab.com o instancias autoalojadas de GitLab por máquina.
+  </Card>
+</Cards>

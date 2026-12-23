@@ -142,10 +142,7 @@ export type CreateAcpClientOptions = {
   machineId?: MachineId;
   onStartupStage?: (event: AcpStartupStageEvent) => void;
   onUpdateMessage(message: AcpSessionNotification): void;
-  onRequestPermission(
-    requestId: string,
-    request: RequestPermissionRequest
-  ): Promise<RequestPermissionResponse>;
+  onRequestPermission: AgentClientOptions['onRequestPermission'];
   onUsageUpdate?(usage: SessionUsageUpdate, accountingId?: string): void;
   onContextWindowUsageUpdate?(usage: SessionContextWindowUsage): void;
   onRateLimitUpdate?(snapshot: RateLimitsSnapshot): void;
@@ -238,6 +235,8 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
  * TEMPORARY facade: auxiliary ACP agents become scoped processes once the
  * ACP connection layer is an Effect.
  */
+const sorbetConnectorProcesses = new WeakSet<ChildProcess>();
+
 export async function terminateAcpProcessTree(
   child: ChildProcess,
   options: {
@@ -249,6 +248,10 @@ export async function terminateAcpProcessTree(
     nodeProcess?: NodeProcessApi;
   }
 ): Promise<void> {
+  if (sorbetConnectorProcesses.has(child)) {
+    await closeSorbetConnector(child, options.nodeProcess);
+    return;
+  }
   // Deliver stdin EOF before signalling the process group so stdio ACP adapters
   // that stop child runtimes on `stdin` close (e.g. codex-acp) begin graceful
   // teardown immediately instead of waiting out the SIGTERM grace window.
@@ -356,10 +359,7 @@ export type StartLocalAcpAgentOptions = {
   onUsageUpdate?: CreateAcpClientOptions['onUsageUpdate'];
   onContextWindowUsageUpdate?: CreateAcpClientOptions['onContextWindowUsageUpdate'];
   onUpdateMessage(message: AcpSessionNotification): void;
-  onRequestPermission(
-    requestId: string,
-    request: RequestPermissionRequest
-  ): Promise<RequestPermissionResponse>;
+  onRequestPermission: AgentClientOptions['onRequestPermission'];
   onManagedRuntimeProgress?: ManagedRuntimeProgressCallback;
   signal?: AbortSignal;
   extraArgs?: string[];
@@ -573,14 +573,22 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
 
 // The connector can start a shared service on a cold launch. EOF disconnects it;
 // fallback signals may target the owned connector PID only, never its Windows process tree.
-async function closeSorbetConnector(proxy: ChildProcess) {
-  proxy.stdin?.end();
+async function closeSorbetConnector(proxy: ChildProcess, nodeProcess?: NodeProcessApi) {
+  try {
+    const stdin = proxy.stdin;
+    if (stdin && !stdin.destroyed && !stdin.writableEnded && stdin.writable) {
+      stdin.end();
+    }
+  } catch {
+    /** Best-effort EOF before PID-only termination. */
+  }
   const owned = childTree(proxy);
   await runPromiseSquashedLegacy(
     Effect.gen(function* () {
       if (!(yield* waitUntilGone(owned, 3000)))
         yield* terminateTree(owned, { graceMs: 1000, killWaitMs: 3000 });
-    })
+    }),
+    nodeProcess ? toShared({ nodeProcess }) : undefined
   );
 }
 
@@ -838,6 +846,13 @@ async function startLocalAcpProtocol<T>(
         args: spawnArgs,
         spawnImpl: options.spawnImpl,
       });
+      if (
+        options.cliType === 'builtin' &&
+        options.agentType === 'sorbet' &&
+        spawnArgs.some((arg) => arg.endsWith('stdio-cli.js'))
+      ) {
+        sorbetConnectorProcesses.add(agentProcess);
+      }
       preparedLaunch?.recordSpawnedPid(agentProcess.pid);
       agentProcess.once('exit', () => {
         void preparedLaunch?.release();

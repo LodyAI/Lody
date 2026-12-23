@@ -16,6 +16,7 @@ import type {
   SubmissionOutcome,
 } from '@lody/shared/agent-domain';
 import type { LodyExtensionCapabilities } from 'acp-extension-core';
+import { readStructuredErrorDataMessages } from '../../../utils/format-error';
 
 export const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -30,12 +31,15 @@ export const toSendOptions = (
   signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : undefined;
 
 /** Serialize async tasks strictly in arrival order without letting one failure stall the queue. */
-export const createSerialQueue = (): ((task: () => Promise<void>) => Promise<void>) => {
+export const createSerialQueue = () => {
   let chain: Promise<void> = Promise.resolve();
-  return async (task) => {
-    const next = chain.then(task);
-    chain = next.catch(() => {});
-    await next;
+  return {
+    enqueue(task: () => Promise<void>): Promise<void> {
+      const next = chain.then(task);
+      chain = next.catch(() => {});
+      return next;
+    },
+    drainReceived: (): Promise<void> => chain,
   };
 };
 
@@ -375,6 +379,16 @@ export const projectLodyExtensionCapabilities = (
   ...(isPlainRecord(rawMeta) ? { rawMeta } : {}),
 });
 
+const extractWireRejectionReason = (error: unknown): string => {
+  if (typeof error === 'object' && error !== null) {
+    const [detail] = readStructuredErrorDataMessages((error as { data?: unknown }).data);
+    if (detail) return detail;
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim().length > 0) return message;
+  }
+  return String(error);
+};
+
 /** Classify a wire prompt RPC error into `rejected_before_insert` vs `transport_ambiguous`. */
 export const classifyPromptSubmissionError = (
   error: unknown,
@@ -393,7 +407,7 @@ export const classifyPromptSubmissionError = (
     return {
       status: 'rejected_before_insert',
       code,
-      reason: error instanceof Error ? error.message : String(error),
+      reason: extractWireRejectionReason(error),
       ...(code === -32800 ? { isCancelled: true } : {}),
       isAuthRequired: code === -32000,
     };

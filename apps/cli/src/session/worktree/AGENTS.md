@@ -58,9 +58,10 @@ and file responsibilities: [../README.md](../README.md).
   correct workspace never takes the pointer back. A session in workspace A would then
   authenticate through B's token manager and fail with `repo_not_linked` →
   `terminal prompts disabled`.
-- Keep `brokerAuth` a per-call argument: `getWorktreeManager` caches by `repoId` alone, so two
-  workspaces sharing a repo share one manager instance. The helper's connection-refused
-  fallback is scoped by `LODY_GIT_CRED_BROKER_STATE_FILE`
+- Keep `WorktreeGitAuth` per-call on shared `WorktreeManager` instances, append GitLab config
+  via `appendGitConfigEnvOverlay`, and restore evicted `gitlab` parents in `resolveSharedWorkdir`
+  ([git-hosts](../../lib/git-hosts/AGENTS.md)). The GitHub helper's
+  connection-refused fallback is scoped by `LODY_GIT_CRED_BROKER_STATE_FILE`
   (per-workspace `broker-<workspaceId>.json`) for the same reason. Diagnostics must probe the
   same broker the failing command used, or they report a misroute as the caller's workspace
   lacking the repo link. Regression test: `worktree-manager-broker-auth.test.ts`.
@@ -92,7 +93,7 @@ and file responsibilities: [../README.md](../README.md).
   the durable value survives instead of becoming a stale `false`.
 - Because these flags are now the ONLY unpublished-work signal, BOTH cancellation routes must
   refresh them via `syncWorkspaceGitState`: the one in `finalizeTurn` (Stop raced finalization)
-  and `finalizeCancelledTurn` (Stop during the prompt — the common one). That helper owns
+  and `finalizeCancelledTurnEffect` (Stop during the prompt — the common one). That helper owns
   the GitHub-capability gate itself because those callers carry no `ProjectRef`; do not
   re-test it per call site. Single-project flags need a GitHub
   repository; Project groups publish the OR across members.
@@ -127,19 +128,26 @@ and file responsibilities: [../README.md](../README.md).
   [../AGENTS.md](../AGENTS.md): do not write per-session `sessionLaunchConfig`.
 - `resolveBaseRef` fails closed with `BRANCH_NOT_FOUND` for missing explicit remote branches except synthesized `main`/`master`.
 - Worktree archive/delete keeps branches and requires a backup commit. `worktree-gc.ts`
-  reconciles Session state (no command/acknowledgement): only archived/deleted root owners
-  remove worktrees after complete metadata; unknown stays intact. Root owners that remain
+  reconciles Session state (no command/acknowledgement): except for settled reclaim below,
+  only archived/deleted root owners remove worktrees after complete metadata; unknown stays intact. Root owners that remain
   in the Settled tier past the 24h grace period with no active/starting runtime or shared
   workdir terminals have only their gitignored build-artifact directories
   (`worktree-artifact-cleaner.ts`, excluding recovery/user-state dirs, nested `.git` repos,
   and symlinks) removed while keeping the worktree and branch intact.
   Chat workdirs: delete recursively for deleted roots; archive uses empty-only `rmdir`.
   Contract: specs/session-worktree-lifecycle.md.
+- INVARIANT: the held copy `reclaimed/<sessionId>` (`worktree-local-files.ts`) is files owed to
+  a worktree. Only `rerunWorktreeSetup` puts them back and deletes it, so every path that
+  recreates or reuses a worktree must check `needsSetupRerun`, and a start that leaves files
+  owed fails instead of degrading to another directory.
+- INVARIANT: in `worktree-reclaim.ts` that copy is the commit point; a directory moved aside
+  without one goes back. Never add an `await` between `owner.isInUse()` and the rename. Turns,
+  child Tabs and terminals must register before resolving the directory. Retain on any doubt.
 
 - Project roots use registrations. Repair links, never removing a correct one (tabs share
   it); archive unlinks without following targets.
-  Submodule init uses actual gitlinks; backup requires its own checkout. Only complete,
-  standalone, non-shallow repositories may lend objects. Unselected references must
-  match the effective submodule URL, stay inside the local source tree without
-  symlinks, and have no alternates. Always dissociate borrowed objects before
-  descending; selected Members retain their own initialization owner.
+  Materialization initializes only configured submodule Members non-recursively against
+  actual gitlinks, leaving unselected submodules for on-demand agent fetching. Only
+  complete, standalone, non-shallow repositories may lend objects to selected local
+  Members (`--dissociate`). Backup requires an independent checkout; archive deinitializes
+  materialized members deepest-first and preserves unsaved commits in unselected submodules.

@@ -198,10 +198,7 @@ export type AgentConfigMeta = {
   /**
    * Parent machine this config belongs to. Configs are scoped per-machine because
    * each machine has its own binaries, auth state, env, and rate-limit context.
-   *
-   * Legacy configs written before this field existed are normalized by the one-time
-   * `useAgentConfigMigration` hook in `@lody/components`. Consumers should filter
-   * out configs without a resolved machineId while the migration is running.
+   * Records written before this field existed are ignored.
    */
   machineId: MachineId;
   name: string;
@@ -236,6 +233,12 @@ export type AgentConfigMeta = {
    * (see resolveAgentBrandId).
    */
   brandId?: AgentBrandId;
+  /** Published by the machine in place of the account fields; see `resolveAgentAccountKind`. */
+  accountKind?: import('./agent-account-profile').AgentAccountKind;
+  /** Display only. A published row omits executable paths even when one is configured. */
+  usesManagedRuntime?: true;
+  /** Published by the machine: the Agent cannot run until the machine's owner reviews it. */
+  needsReview?: true;
 };
 
 /**
@@ -436,6 +439,21 @@ export function hasWorkspaceChanges(change: LineChange | null | undefined): bool
 export type SessionContextWindowUsage = {
   size: number;
   used: number;
+};
+
+/**
+ * Provider prompt-cache facts reported by the agent (Sorbet publishes them in
+ * usage metadata). Millisecond units use the machine-local epoch, so hosts can
+ * schedule directly against them. `expiresAtUnixMs` is absent for 'none'
+ * retention or when the agent cannot compute a deadline.
+ */
+export type SessionPromptCacheObservation = {
+  retention?: 'none' | 'short' | 'long';
+  ttlMs?: number;
+  warm: boolean;
+  lastSettledAtUnixMs?: number;
+  expiresAtUnixMs?: number;
+  compactedSince: boolean;
 };
 
 export type SessionTitleSource = 'user' | 'generated' | 'draft';
@@ -1108,6 +1126,12 @@ export type MachineMeta = {
   supportsLocalProjectHistoryRpc?: boolean;
   /** Versioned daemon protocols available to remote and local clients. */
   protocolCapabilities?: MachineProtocolCapabilities;
+  /**
+   * Encrypted Workspace Meta hint for E2EE Code Collab v3 (`hostInstance`,
+   * `capabilityGeneration`, `capabilities`). Never an authorization credential:
+   * every E2EE v3 RPC is authenticated via the signed E2EE Feature RPC chain.
+   */
+  codeCollabV3E2eeContext?: import('./e2ee-rpc').E2eeCodeCollabV3ContextSnapshot;
   /**
    * IANA zone of the machine's clock, e.g. `Asia/Shanghai` (under 50 bytes,
    * rewritten only at registration). Schedules owned by this machine are

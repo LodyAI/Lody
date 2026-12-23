@@ -1,7 +1,7 @@
 import { MemoryBindingSchema, type MemoryBinding } from './memory-provider';
 import type { AgentConfigId, AgentRoleId, MachineId } from './ids';
 import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
-import { isBuiltinEffortConfigId } from './acp-model-capabilities';
+import { getBuiltinModelControlBinding, isBuiltinEffortConfigId } from './acp-model-capabilities';
 import { resolveAcpConfigOptionsForModel } from './acp-model-config-options';
 import {
   ACP_REASONING_EFFORT_CONFIG_ID,
@@ -195,6 +195,9 @@ export const DEFAULT_AGENT_ROLE_EMOJI = '🪼';
 export const getAgentRoleEmoji = (role: Pick<AgentRole, 'emoji'>): string =>
   role.emoji || DEFAULT_AGENT_ROLE_EMOJI;
 
+export const formatAgentRoleLabel = (role: Pick<AgentRole, 'emoji' | 'name'>): string =>
+  `${getAgentRoleEmoji(role)} ${role.name}`.trim();
+
 /**
  * Keep an emoji to one short, whitespace-free glyph.
  *
@@ -265,31 +268,57 @@ export const normalizeAgentRoleRunConfig = (value: unknown): AgentRoleRunConfig 
 };
 
 /**
+ * The per-model answers the probed runtime version gave. A list an older
+ * runtime recorded describes what that runtime knew (a model it did not know
+ * yet has no effort control), so it may inform the UI but never authorize
+ * removing a saved choice.
+ */
+const withCurrentObservedModelConfigOptions = (
+  capability: AcpCapabilityCacheEntry
+): AcpCapabilityCacheEntry => {
+  const observed = capability.observedModelConfigOptions;
+  const versions = capability.observedModelConfigOptionSourceVersions;
+  if (!observed || !versions) return capability;
+  const current = Object.fromEntries(
+    Object.entries(observed).filter(
+      ([modelId]) =>
+        capability.sourceVersion !== undefined && versions[modelId] === capability.sourceVersion
+    )
+  );
+  return { ...capability, observedModelConfigOptions: current };
+};
+
+/**
  * Reconciles a Role's `runConfig` against a runtime capability schema.
  *
  * Only removes non-permission option keys that the target model's schema
- * provably does not offer (either from its own observed/snapshot option list or
- * from per-model control declarations). Values of advertised fields, model pins,
- * and permission/approval/sandbox pins remain untouched.
+ * provably does not offer. Effort and Fast follow the target model's own
+ * support (its declaration first, then the legacy per-model map, then a list
+ * the current runtime recorded), even when a recorded list omits the option;
+ * other keys follow that model's option list. Values of advertised fields,
+ * model pins, and permission/approval/sandbox pins remain untouched.
  */
 export const reconcileAgentRoleRunConfig = (
   runConfig: AgentRoleRunConfig,
-  capability: AcpCapabilityCacheEntry
+  probed: AcpCapabilityCacheEntry
 ): AgentRoleRunConfig => {
-  if (capability.provenance !== 'runtime' || !capability.configOptions) return runConfig;
+  if (probed.provenance !== 'runtime' || !probed.configOptions) return runConfig;
+  const capability = withCurrentObservedModelConfigOptions(probed);
   const resolved = resolveAcpConfigOptionsForModel(
     capability.configOptions,
     capability.observedModelConfigOptions,
     runConfig.modelId
   );
-  const effectiveOptions = resolved.configOptions ?? capability.configOptions;
+  const effectiveOptions = resolved.configOptions ?? probed.configOptions;
   const advertised = new Set(effectiveOptions.map((option) => option.id));
   const modelSchemaKnown = resolved.source !== 'borrowed';
   const targetEfforts = getAcpModelEffortChoices(capability, runConfig.modelId);
   const targetSpeedTiers = getAcpModelSpeedTiers(capability, runConfig.modelId);
+  const snapshotOptionIds = new Set(capability.configOptions?.map((option) => option.id));
   const snapshotEffortOptionIds = new Set(
-    capability.configOptions.filter(isAcpThoughtLevelConfigOption).map((option) => option.id)
+    capability.configOptions?.filter(isAcpThoughtLevelConfigOption).map((option) => option.id)
   );
+  const binding = getBuiltinModelControlBinding(capability);
   const values = { ...runConfig.configOptionValues };
   let changed = false;
   const hasPlan = effectiveOptions.some(
@@ -308,6 +337,19 @@ export const reconcileAgentRoleRunConfig = (
       snapshotEffortOptionIds.has(key) ||
       key === ACP_REASONING_EFFORT_CONFIG_ID ||
       isBuiltinEffortConfigId(key);
+    const modelControlSupport =
+      isEffortKey && (snapshotEffortOptionIds.has(key) || key === binding?.effortConfigId)
+        ? targetEfforts
+        : isAcpFastModeConfigId(key) &&
+            (snapshotOptionIds.has(key) || key === binding?.fastConfigId)
+          ? targetSpeedTiers
+          : undefined;
+    if (modelControlSupport !== undefined) {
+      if (modelControlSupport.length > 0) continue;
+      delete values[key];
+      changed = true;
+      continue;
+    }
     const provablyUnsupportedModelControl =
       (isEffortKey && targetEfforts?.length === 0) ||
       (isAcpFastModeConfigId(key) && targetSpeedTiers?.length === 0);
@@ -525,6 +567,15 @@ export const withAgentRoleTargets = (
   };
 };
 
+declare const BOUND_AGENT_ROLE_BRAND: unique symbol;
+
+/**
+ * An `AgentRole` whose inline `machineId`, `agentConfigId`, `runConfig`, and
+ * `alias` are guaranteed to belong to the resolved target machine via
+ * `bindAgentRoleTarget`. Structurally assignable to `AgentRole`.
+ */
+export type BoundAgentRole = AgentRole & { readonly [BOUND_AGENT_ROLE_BRAND]: true };
+
 /**
  * The Role as one machine runs it: that target's machine, Agent Config, run
  * config and alias in the inline fields. Execution and provenance read only
@@ -533,16 +584,16 @@ export const withAgentRoleTargets = (
 export const bindAgentRoleTarget = (
   role: AgentRole,
   machineId: MachineId
-): AgentRole | undefined => {
+): BoundAgentRole | undefined => {
   // Already inline: the same object, so memoized consumers see no change.
-  if (role.machineId === machineId) return role;
+  if (role.machineId === machineId) return role as BoundAgentRole;
   const targets = getAgentRoleTargets(role);
   const target = targets.find((candidate) => candidate.machineId === machineId);
   if (!target) return undefined;
   return withAgentRoleTargets(role, [
     target,
     ...targets.filter((candidate) => candidate.machineId !== machineId),
-  ]);
+  ]) as BoundAgentRole;
 };
 
 /**

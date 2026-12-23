@@ -5,6 +5,7 @@ import { type WorkspaceStreamsMode } from '@lody/shared/workspace-streams-conten
 import {
   buildSessionImageApiUrl,
   getSessionImageDownloadApiPath,
+  getSessionImageDraftMaxBytes,
   getSessionImageThumbnailApiPath,
   getSessionImageUploadApiPath,
   SESSION_IMAGE_ALLOWED_EXTENSIONS,
@@ -36,7 +37,7 @@ export const getFileExtension = (fileName: string): string => {
   return trimmed.slice(dotIndex + 1);
 };
 
-export const validateSessionImageFile = (file: File): string | null => {
+const validateSessionImageWithLimit = (file: File, maxBytes: number): string | null => {
   const extension = getFileExtension(file.name);
   if (extension && !allowedExtensionSet.has(extension)) {
     return `Unsupported file extension: ${file.name}`;
@@ -47,16 +48,27 @@ export const validateSessionImageFile = (file: File): string | null => {
     return `Unsupported image type: ${mimeType || 'unknown'}`;
   }
 
-  if (file.size > SESSION_IMAGE_MAX_SIZE_BYTES) {
-    return `Image must be <= ${Math.floor(SESSION_IMAGE_MAX_SIZE_BYTES / (1024 * 1024))}MB`;
-  }
-
   if (file.size <= 0) {
     return 'Image is empty';
   }
 
+  if (file.size > maxBytes) {
+    return `Image must be <= ${Math.floor(maxBytes / (1024 * 1024))}MB`;
+  }
+
   return null;
 };
+
+export const validateSessionImageFile = (file: File): string | null =>
+  validateSessionImageWithLimit(file, SESSION_IMAGE_MAX_SIZE_BYTES);
+
+/**
+ * Draft-intake validation for composer image attachments: defers the per-MIME
+ * intake ceiling to `getSessionImageDraftMaxBytes` so compressible photos up to
+ * 50 MiB enter image drafts while oversized PNG/WebP/GIF stay gated at 5 MiB.
+ */
+export const validateSessionImageDraftFile = (file: File): string | null =>
+  validateSessionImageWithLimit(file, getSessionImageDraftMaxBytes(file.type));
 
 export const buildSessionImageUploadUrl = (workspaceId: WorkspaceId): string => {
   return buildSessionImageApiUrl(API_BASE_URL, getSessionImageUploadApiPath(workspaceId));

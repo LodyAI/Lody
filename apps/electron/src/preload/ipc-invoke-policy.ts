@@ -13,6 +13,7 @@ export const IPC_INVOKE_SERVICE_GROUPS = [
   'publicBrowser',
   'sessionControl',
   'storageGuard',
+  'syncLogs',
   'terminal',
   'updater',
   'workspaceBundle'
@@ -29,6 +30,7 @@ export function isIpcInvokeChannel(channel: string): boolean {
       'account',
       'createMemberInvitation',
       'pendingMemberJoin',
+      'cancelPendingMemberJoin',
       'prepareMemberJoin',
       'memberJoinRequests',
       'approveMemberJoin',

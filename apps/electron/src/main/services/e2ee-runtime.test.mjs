@@ -1946,6 +1946,7 @@ void test('local machine approval retains its exact signed original across resta
       const staged = yield* owner.host.stageLocalPairing(workspaceId, material)
       assert.deepEqual(staged, {
         pairingSessionId: context.pairingSessionId,
+        deviceId: material.deviceId,
         protection: 'file',
         admitted: false
       })

@@ -154,7 +154,10 @@ export interface E2eeManagementState {
   readonly updateInProgress?: boolean;
   readonly recoveryIssue?: 'candidate-unavailable';
   readonly devices: readonly {
+    /** Transport public key: the handle revoke commands take. Never shown as the device ID. */
     key: string;
+    /** Ledger deviceId, lowercase hex: what people see and what device notes are keyed by. */
+    deviceId?: string;
     kind: 'personal' | 'machine' | 'recovery';
     /** Account display lookup key derived from this device's verified ledger member. */
     cryptoUserId?: string;
@@ -254,6 +257,9 @@ export interface E2eeWorkspaceRuntime
   revokeDeviceAndRotate?(workspaceId: string, signingPublicKey: string): Promise<void>;
   /** Explicit management intent; the host signs once and retains the exact original. */
   removeMember?(workspaceId: string, membershipId: string): Promise<void>;
+  /** True when an owner's `removeMember` publishes the next epoch in the same record
+   * (tag 8), so callers must not trigger a second key rotation after removal. */
+  readonly ownerRemovalRotatesKey?: boolean;
   /** Owner-only Admin promotion/demotion, checked against the latest verified ledger. */
   setMemberRole?(
     workspaceId: string,
@@ -274,13 +280,22 @@ export interface E2eeWorkspaceRuntime
   ): Promise<import('@lody/cloud-api').E2eeMemberRequest>;
   /** The retained team join for this workspace. `joined` says this device's admission was
    * already accepted, so a reopened join page can show it joined at once; the page still
-   * claims to confirm. Hosts that omit it keep the ordinary resume. */
+   * claims to confirm. `submitted === false` says the request was persisted locally before
+   * the initial relay submit succeeded and must be resubmitted idempotently. Hosts that
+   * omit either field keep the ordinary resume. */
   pendingMemberJoin?(workspaceId: string): Promise<{
     offer: import('@lody/cloud-api').E2eeMemberOffer;
     requestId: string | null;
     joined?: boolean;
+    submitted?: boolean;
     upgradeRequired?: boolean;
   } | null>;
+  /** Explicitly cancel this device's pre-CAS pending member join request so the user can
+   * switch to another invitation. An admitting or committed request is never cancelled. */
+  cancelPendingMemberJoin?(
+    workspaceId: string,
+    expectedRequestId?: string
+  ): Promise<{ state: string }>;
   memberJoinRequests?(
     workspaceId: string
   ): Promise<import('@lody/cloud-api').E2eeMemberReplies['pending']>;
@@ -341,10 +356,13 @@ export interface E2eeWorkspaceRuntime
   account(options?: {
     token?: string;
   }): Promise<{ userId: string; source: 'network' | 'offline' } | null>;
-  beginRemoteMachinePairing?(
-    workspaceId: string
-  ): Promise<
-    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & { command: string }
+  /** `payload` is the encoded command for `lody machine pair --offer` or the installer's
+   * `--e2ee-offer`; it holds the in-memory claim secret, so it is shown, never stored. */
+  beginRemoteMachinePairing?(workspaceId: string): Promise<
+    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & {
+      command: string;
+      payload: string;
+    }
   >;
   inspectRemoteMachinePairing?(
     workspaceId: string,
@@ -365,9 +383,13 @@ export interface E2eeWorkspaceRuntime
     pairingSessionId: string
   ): Promise<import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2>;
   /** Prepare public same-user machine evidence; this never admits the device. */
-  prepareLocalAgent?(
-    workspaceId: string
-  ): Promise<{ pairingSessionId: string; protection: 'os-keystore' | 'file'; admitted: boolean }>;
+  prepareLocalAgent?(workspaceId: string): Promise<{
+    pairingSessionId: string;
+    protection: 'os-keystore' | 'file';
+    admitted: boolean;
+    /** The machine's ledger deviceId, lowercase hex. */
+    deviceId?: string;
+  }>;
   /** Explicit approval only; retries reconcile the persisted original ledger record. */
   admitLocalAgent?(
     workspaceId: string,
@@ -453,6 +475,7 @@ export interface E2eeWorkspaceRuntime
     workspaceId?: string;
     resetId: string;
     confirm: true;
+    expectedAccountId?: string;
   }): Promise<{ archive: string | null }>;
   /** Archive the local CLI machine identity; retain the desktop personal identity. */
   resetLocalAgent?(input: { workspaceId: string; resetId: string; confirm: true }): Promise<void>;

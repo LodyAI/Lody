@@ -1,5 +1,5 @@
 import { computeDiscoveryFingerprint } from './pr-poll-targets';
-import { planPullRequestLifecycle } from '@lody/shared';
+import { planPullRequestLifecycle, planSessionPullRequestLink } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   installWasmFaultMonitor,
@@ -1739,6 +1739,670 @@ describe('PrPollScheduler', () => {
       await advance(config.lowDiscoveryIntervalMs);
       expect(workspace.writtenPatches.length).toBe(writes);
     });
+  });
+
+  describe('self-hosted GitLab MR polling', () => {
+    async function withGitLabFixture(
+      fetchImpl: typeof fetch,
+      run: (gitHostService: import('@/lib/git-hosts').GitHostService) => Promise<void>
+    ): Promise<void> {
+      const fs = await import('node:fs');
+      const os = await import('node:os');
+      const path = await import('node:path');
+      const { GitHostService } = await import('@/lib/git-hosts');
+      const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-gl-poller-test-'));
+      const gitHostService = new GitHostService({
+        dataDir,
+        nowMs: () => now,
+        store: { readGlabConfigText: () => null },
+        transport: { nowMs: () => now, fetchImpl },
+      });
+      try {
+        await gitHostService.upsertInstance({
+          kind: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          authMode: 'pat',
+          token: 'glpat-internal-1',
+        });
+        await run(gitHostService);
+      } finally {
+        await gitHostService.dispose();
+        fs.rmSync(dataDir, { recursive: true, force: true });
+      }
+    }
+
+    it('discovers and updates self-hosted GitLab MRs with nested subgroups and never calls hosted GitHub association', async () => {
+      const mrUrl = 'https://git.corp.internal/gitlab/org/team/app/-/merge_requests/19';
+      const graphqlRequests: Array<{ url: string; token: string | null; fullPath?: string }> = [];
+      await withGitLabFixture(
+        (async (url: string | URL | Request, init?: RequestInit) => {
+          const href = String(url);
+          if (href.endsWith('/api/v4/user')) {
+            return new Response(JSON.stringify({ id: 7, username: 'dev' }), { status: 200 });
+          }
+          if (href.endsWith('/api/v4/version')) {
+            return new Response(JSON.stringify({ version: '17.6.0-ee' }), { status: 200 });
+          }
+          const headers = new Headers(init?.headers);
+          const body = init?.body ? JSON.parse(String(init.body)) : {};
+          if (body?.variables?.fullPath) {
+            graphqlRequests.push({
+              url: href,
+              token: headers.get('Authorization'),
+              fullPath: body.variables.fullPath,
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              data: {
+                project: {
+                  id: 'gid://gitlab/Project/101',
+                  fullPath: 'org/team/app',
+                  dOpen: {
+                    nodes: [
+                      {
+                        iid: '19',
+                        webUrl: mrUrl,
+                        state: 'opened',
+                        draft: false,
+                        sourceBranch: 'feat/self-hosted',
+                        updatedAt: '2026-07-17T10:00:00Z',
+                        diffHeadSha: 'deadbeef',
+                        conflicts: false,
+                        mergeStatus: 'can_be_merged',
+                        detailedMergeStatus: 'mergeable',
+                        headPipeline: { status: 'SUCCESS' },
+                      },
+                    ],
+                  },
+                  dMerged: { nodes: [] },
+                  dClosed: { nodes: [] },
+                },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }) as typeof fetch,
+        async (gitHostService) => {
+          const workspace = new FakeWorkspace('ws1');
+          workspace.metas.set(
+            sid('s1'),
+            makeMeta({
+              project: {
+                kind: 'local',
+                localProjectId: 'local-project-gl' as never,
+                remoteRepo: {
+                  provider: 'gitlab',
+                  baseUrl: 'https://git.corp.internal/gitlab',
+                  repoPath: 'org/team/app',
+                },
+              },
+              branchName: 'feat/self-hosted',
+            })
+          );
+
+          scheduler = new PrPollScheduler({
+            config,
+            stateStore: stateStore.store,
+            logger,
+            client: {
+              executeBatch: async () => {
+                throw new Error('GitHub client must not run for GitLab');
+              },
+            },
+            gitHostService,
+            nowMs: () => now,
+          });
+          scheduler.start();
+          scheduler.registerWorkspace(workspace.handle());
+          await advance(1);
+
+          expect(graphqlRequests).toEqual([
+            {
+              url: 'https://git.corp.internal/gitlab/api/graphql',
+              token: 'Bearer glpat-internal-1',
+              fullPath: 'org/team/app',
+            },
+          ]);
+          const meta = workspace.metas.get(sid('s1'));
+          expect(meta?.pullRequests).toEqual([{ url: mrUrl, status: 'open' }]);
+          expect(meta?.pullRequestState?.[mrUrl]).toMatchObject({ s: 's', m: 'c' });
+          expect(workspace.associateCalls).toEqual([]);
+        }
+      );
+    });
+
+    it('resolves explicit prLink for a self-hosted GitLab MR via status polling', async () => {
+      const mrUrl = 'https://git.corp.internal/gitlab/org/team/app/-/merge_requests/42';
+      await withGitLabFixture(
+        (async (url: string | URL | Request) => {
+          const href = String(url);
+          if (href.endsWith('/api/v4/user')) {
+            return new Response(JSON.stringify({ id: 7, username: 'dev' }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify({
+              data: {
+                project: {
+                  fullPath: 'org/team/app',
+                  statusMrs: {
+                    nodes: [
+                      {
+                        iid: '42',
+                        webUrl: mrUrl,
+                        state: 'merged',
+                        draft: false,
+                        sourceBranch: 'feat/linked',
+                        updatedAt: '2026-07-17T11:00:00Z',
+                        diffHeadSha: 'cafebabe',
+                        conflicts: false,
+                        mergeStatus: 'can_be_merged',
+                        detailedMergeStatus: 'merged',
+                        headPipeline: { status: 'SUCCESS' },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }) as typeof fetch,
+        async (gitHostService) => {
+          const workspace = new FakeWorkspace('ws1');
+          const linkPlan = planSessionPullRequestLink(undefined, mrUrl, 'user', T0);
+          if (!linkPlan.ok) throw new Error(`unexpected link failure: ${linkPlan.reason}`);
+          workspace.metas.set(
+            sid('s1'),
+            makeMeta({ [linkPlan.field]: linkPlan.value } as Partial<SessionMeta>)
+          );
+
+          scheduler = new PrPollScheduler({
+            config,
+            stateStore: stateStore.store,
+            logger,
+            client: {
+              executeBatch: async () => {
+                throw new Error('GitHub client must not run for GitLab');
+              },
+            },
+            gitHostService,
+            nowMs: () => now,
+          });
+          scheduler.start();
+          scheduler.registerWorkspace(workspace.handle());
+          await advance(1);
+
+          const meta = workspace.metas.get(sid('s1'));
+          expect(meta?.pullRequests).toEqual([{ url: mrUrl, status: 'merged' }]);
+          expect(workspace.associateCalls).toEqual([]);
+        }
+      );
+    });
+
+    it('keeps subpath GitLab and GitHub projectRun members with identical repoPath isolated during writeback', async () => {
+      const ghUrl = 'https://github.com/org/app/pull/5';
+      const glUrl = 'https://git.corp.internal/gitlab/org/app/-/merge_requests/19';
+      await withGitLabFixture(
+        (async (url: string | URL | Request) => {
+          const href = String(url);
+          if (href.endsWith('/api/v4/user')) {
+            return new Response(JSON.stringify({ id: 7, username: 'dev' }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify({
+              data: {
+                project: {
+                  fullPath: 'org/app',
+                  dOpen: {
+                    nodes: [
+                      {
+                        iid: '19',
+                        webUrl: glUrl,
+                        state: 'opened',
+                        draft: false,
+                        sourceBranch: 'feat/gl-member',
+                        updatedAt: '2026-07-17T12:00:00Z',
+                        diffHeadSha: '1234abcd',
+                        conflicts: false,
+                        mergeStatus: 'can_be_merged',
+                        detailedMergeStatus: 'mergeable',
+                        headPipeline: { status: 'SUCCESS' },
+                      },
+                    ],
+                  },
+                  dMerged: { nodes: [] },
+                  dClosed: { nodes: [] },
+                },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }) as typeof fetch,
+        async (gitHostService) => {
+          const workspace = new FakeWorkspace('ws1');
+          workspace.metas.set(
+            sid('s1'),
+            makeMeta({
+              pullRequests: [{ url: ghUrl, status: 'open' }],
+              projectRun: {
+                projectId: 'proj-1',
+                members: {
+                  gh: {
+                    src: { kind: 'github', repoFullName: 'org/app' },
+                    base: 'main',
+                    branch: 'feat/gh-member',
+                  },
+                  gl: {
+                    src: {
+                      kind: 'local',
+                      machineId: LOCAL_MACHINE,
+                      localProjectId: 'lp-gl' as never,
+                    },
+                    base: 'main',
+                    branch: 'feat/gl-member',
+                    remoteRepo: {
+                      provider: 'gitlab',
+                      baseUrl: 'https://git.corp.internal/gitlab',
+                      repoPath: 'org/app',
+                    },
+                  },
+                },
+              },
+            })
+          );
+
+          scheduler = new PrPollScheduler({
+            config,
+            stateStore: stateStore.store,
+            logger,
+            client: {
+              executeBatch: async () => ({
+                kind: 'success',
+                batch: {
+                  pullRequests: [
+                    {
+                      prNumber: 5,
+                      ok: true,
+                      pr: {
+                        number: 5,
+                        url: ghUrl,
+                        status: 'open',
+                        headRefName: 'feat/gh-member',
+                        updatedAt: '2026-07-17T09:00:00Z',
+                        ciState: 's',
+                        mergeState: 'c',
+                      },
+                    },
+                  ],
+                  discoveries: [{ branch: 'feat/gh-member', ok: true, prs: [] }],
+                  rateLimit: null,
+                },
+              }),
+            },
+            gitHostService,
+            nowMs: () => now,
+          });
+          scheduler.start();
+          scheduler.registerWorkspace(workspace.handle());
+          await advance(1);
+
+          const meta = workspace.metas.get(sid('s1'));
+          expect(meta?.pullRequests).toEqual([
+            { url: ghUrl, status: 'open' },
+            { url: glUrl, status: 'open' },
+          ]);
+          expect(workspace.associateCalls).toEqual([]);
+        }
+      );
+    });
+  });
+
+  it('refreshes low-lane merge-queue PRs at activeStatusIntervalMs and isolates unrelated projectRun members', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    const prUrl = 'https://github.com/owner/app/pull/42';
+    workspace.metas.set(
+      sid('s1'),
+      makeMeta({
+        lastMessageAt: now - config.activityWindowMs - 60_000,
+        pullRequests: [{ url: prUrl, status: 'open' }],
+        pullRequestState: { [prUrl]: { s: 's', m: 'q', t: now - 10_000 } },
+        projectRun: {
+          id: 'proj-1' as never,
+          name: 'Multi',
+          root: '/tmp/multi',
+          members: {
+            app: {
+              o: 0,
+              src: { kind: 'github', repoFullName: 'owner/app' },
+              placement: { kind: 'sibling' },
+              path: 'app',
+              access: 'worktree',
+              base: 'main',
+              branch: 'feat/queue',
+              diff: { add: 10, del: 2, files: 1 },
+            },
+            otherChanged: {
+              o: 1,
+              src: { kind: 'github', repoFullName: 'owner/other' },
+              placement: { kind: 'sibling' },
+              path: 'other',
+              access: 'worktree',
+              base: 'main',
+              branch: 'feat/queue',
+              diff: { add: 1, del: 0, files: 1 },
+            },
+            untouched: {
+              o: 2,
+              src: { kind: 'github', repoFullName: 'owner/untouched' },
+              placement: { kind: 'sibling' },
+              path: 'untouched',
+              access: 'worktree',
+              base: 'main',
+              branch: 'feat/queue',
+              diff: { add: 0, del: 0, files: 0 },
+              dirty: false,
+              unpushed: false,
+            },
+          },
+        },
+      })
+    );
+    clientHandler = async (batch) => {
+      const outcome = successOutcome(batch);
+      if (outcome.kind === 'success') {
+        for (const item of outcome.batch.pullRequests) {
+          item.pr = observation(item.prNumber, {
+            url: prUrl,
+            status: 'open',
+            ciState: 's',
+            mergeState: 'q',
+          });
+        }
+      }
+      return outcome;
+    };
+
+    const repoOf = (call: { batch: PrPollBatchQuery }) =>
+      `${call.batch.variables.owner}/${call.batch.variables.name}`;
+
+    await startWith([workspace]);
+    // Untouched zero-diff worktree member must never be polled.
+    expect(calls().some((call) => repoOf(call) === 'owner/untouched')).toBe(false);
+
+    const appCallsAfterStart = calls().filter((c) => repoOf(c) === 'owner/app').length;
+    const otherCallsAfterStart = calls().filter((c) => repoOf(c) === 'owner/other').length;
+    expect(appCallsAfterStart).toBe(1);
+    expect(otherCallsAfterStart).toBe(1);
+
+    // After activeStatusIntervalMs (60s), the queued PR refreshes without waiting 5m,
+    // while unrelated repo `owner/other` stays on its 20m discovery cadence.
+    await advance(config.activeStatusIntervalMs);
+    expect(calls().filter((c) => repoOf(c) === 'owner/app').length).toBe(appCallsAfterStart + 1);
+    expect(calls().filter((c) => repoOf(c) === 'owner/other').length).toBe(otherCallsAfterStart);
+
+    // Even at lowStatusIntervalMs (5m), `owner/other` still does not ride `owner/app`'s status cadence.
+    await advance(config.lowStatusIntervalMs - config.activeStatusIntervalMs);
+    expect(calls().filter((c) => repoOf(c) === 'owner/other').length).toBe(otherCallsAfterStart);
+  });
+
+  it('pauses confirmed long-idle no-PR discovery and resumes immediately on viewing presence or new activity', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    const idleLastMessageAt = now - config.idleDiscoveryStopAfterMs - 60_000;
+    workspace.metas.set(
+      sid('s1'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'owner/repo' } as SessionMeta['project'],
+        branchName: 'feat/old-branch',
+        lastMessageAt: idleLastMessageAt,
+      })
+    );
+
+    await startWith([workspace]);
+    // First discovery runs once to confirm no PR and persist the fingerprint.
+    expect(calls()).toHaveLength(1);
+    expect(scheduler.peekState().discoveryFingerprints['ws1:s1']).toBe(
+      computeDiscoveryFingerprint('owner/repo', 'feat/old-branch', idleLastMessageAt)
+    );
+
+    // Once confirmed and >7d idle, low-lane discovery pauses even past lowDiscoveryIntervalMs.
+    await advance(config.lowDiscoveryIntervalMs + 60_000);
+    expect(calls()).toHaveLength(1);
+
+    // Viewing the session promotes it to the high lane and resumes discovery immediately.
+    workspace.setPresence(viewingPresence(sid('s1'), now));
+    await advance(1_000);
+    expect(calls()).toHaveLength(2);
+
+    // Clearing presence returns to low lane and pauses again.
+    workspace.setPresence({});
+    await advance(config.lowDiscoveryIntervalMs + 60_000);
+    expect(calls()).toHaveLength(2);
+
+    // New conversation activity updates lastMessageAt and wakes discovery after metadata debounce.
+    workspace.metas.set(sid('s1'), {
+      ...workspace.metas.get(sid('s1'))!,
+      lastMessageAt: now,
+    });
+    workspace.notifyMetaChanged(sid('s1'));
+    await advance(2_000);
+    expect(calls()).toHaveLength(3);
+  });
+
+  it('does not starve discovery batches under exhausted quota across single or multiple credential scopes', async () => {
+    const wsA = new FakeWorkspace('ws-a');
+    // Pre-drain scope A's bucket using the real `updatedAtMs` field so every
+    // dispatch on scope A genuinely competes for the 4 pts/min refill.
+    const drainedState = emptyPrPollerState();
+    drainedState.scopes['managed:scope-1'] = {
+      tokens: 0,
+      updatedAtMs: now,
+    };
+    stateStore = makeStateStore(drainedState);
+    scheduler = makeScheduler();
+
+    // Scope A: 3 high-lane repos with open PRs (every 20s -> 9 pts/min > 4 pts/min refill)
+    // plus a 4th viewed high-lane repo waiting for its first PR discovery.
+    for (const idx of [1, 2, 3]) {
+      const repo = `owner/status-${idx}`;
+      wsA.metas.set(
+        sid(`s-high-${idx}`),
+        makeMeta({
+          project: { kind: 'github', repoFullName: repo } as SessionMeta['project'],
+          branchName: `feat/s-${idx}`,
+          lastMessageAt: now,
+          pullRequests: [{ url: `https://github.com/${repo}/pull/${idx}`, status: 'open' }],
+        })
+      );
+    }
+    wsA.metas.set(
+      sid('s-high-new'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'owner/new-repo' } as SessionMeta['project'],
+        branchName: 'feat/new',
+        lastMessageAt: now,
+      })
+    );
+    wsA.setPresence(viewingPresence(sid('s-high-new'), now));
+
+    // Scope A: 5 low-lane queued-PR repos (60s cadence -> 5 pts/min > 4 pts/min refill)
+    // competing with a low-lane repo waiting for first discovery.
+    for (const idx of [1, 2, 3, 4, 5]) {
+      const repo = `owner/low-q-${idx}`;
+      const url = `https://github.com/${repo}/pull/${idx}`;
+      wsA.metas.set(
+        sid(`s-low-${idx}`),
+        makeMeta({
+          project: { kind: 'github', repoFullName: repo } as SessionMeta['project'],
+          branchName: `feat/q-${idx}`,
+          lastMessageAt: now - config.activityWindowMs - 60_000,
+          pullRequests: [{ url, status: 'open' }],
+          pullRequestState: { [url]: { s: 's', m: 'q', t: now - 10_000 } },
+        })
+      );
+    }
+    wsA.metas.set(
+      sid('s-low-new'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'owner/low-new' } as SessionMeta['project'],
+        branchName: 'feat/low-new',
+        lastMessageAt: now - config.activityWindowMs - 60_000,
+      })
+    );
+
+    // Scope B (separate workspace/credential with full quota): runs high-lane
+    // discovery every 20s; must NEVER reset Scope A's status anti-starvation streak.
+    const wsB = new FakeWorkspace('ws-b');
+    wsB.credential = {
+      token: 'token-b',
+      source: 'managed',
+      credentialScope: 'managed:scope-2',
+    };
+    wsB.metas.set(
+      sid('s-b-disc'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'other/busy-disc' } as SessionMeta['project'],
+        branchName: 'feat/other',
+        lastMessageAt: now,
+      })
+    );
+    wsB.setPresence(viewingPresence(sid('s-b-disc'), now));
+
+    // Preserve `mergeState: 'q'` for the queued repos so they stay on the 60s active cadence.
+    clientHandler = async (batch) => {
+      const outcome = successOutcome(batch);
+      if (outcome.kind === 'success' && batch.variables.name?.startsWith('low-q-')) {
+        for (const item of outcome.batch.pullRequests) {
+          item.pr = observation(item.prNumber, {
+            url: `https://github.com/${batch.variables.owner}/${batch.variables.name}/pull/${item.prNumber}`,
+            status: 'open',
+            ciState: 's',
+            mergeState: 'q',
+          });
+        }
+      }
+      return outcome;
+    };
+
+    const repoOf = (call: { batch: PrPollBatchQuery }) =>
+      `${call.batch.variables.owner}/${call.batch.variables.name}`;
+
+    await startWith([wsA, wsB]);
+    // Keep viewing presence fresh across an 8-minute window under sustained contention.
+    for (let minute = 0; minute < 8; minute += 1) {
+      wsA.setPresence(viewingPresence(sid('s-high-new'), now));
+      wsB.setPresence(viewingPresence(sid('s-b-disc'), now));
+      await advance(60_000);
+    }
+
+    expect(calls().some((call) => repoOf(call) === 'other/busy-disc')).toBe(true);
+    expect(calls().some((call) => repoOf(call) === 'owner/new-repo')).toBe(true);
+    expect(calls().some((call) => repoOf(call) === 'owner/low-new')).toBe(true);
+  });
+
+  it('does not starve low-lane discovery when steady-state 60s status batches arrive staggered past the 60s scope-gate TTL', async () => {
+    const workspace = new FakeWorkspace('ws-stagger');
+    const drainedState = emptyPrPollerState();
+    drainedState.scopes['managed:scope-1'] = {
+      tokens: 0,
+      updatedAtMs: now,
+    };
+    // 4 low-lane queued-PR repos staggered 15s apart (exact steady-state 4 pts/min load).
+    // Each repo becomes due 60s after its previous success, outliving the 60s gate cache TTL.
+    for (const idx of [1, 2, 3, 4]) {
+      const repo = `owner/stagger-${idx}`;
+      const url = `https://github.com/${repo}/pull/${idx}`;
+      const sessionId = sid(`s-stagger-${idx}`);
+      workspace.metas.set(
+        sessionId,
+        makeMeta({
+          project: { kind: 'github', repoFullName: repo } as SessionMeta['project'],
+          branchName: `feat/stagger-${idx}`,
+          lastMessageAt: now - config.activityWindowMs - 60_000,
+          pullRequests: [{ url, status: 'open' }],
+          pullRequestState: { [url]: { s: 's', m: 'q', t: now - 10_000 } },
+        })
+      );
+      const lastSuccessAtMs = now - (5 - idx) * 15_000;
+      drainedState.targets[`ws-stagger|${sessionId}|${repo}|status|${idx}`] = { lastSuccessAtMs };
+      drainedState.targets[`ws-stagger|${sessionId}|${repo}|discovery|feat/stagger-${idx}`] = {
+        lastSuccessAtMs,
+      };
+    }
+    workspace.metas.set(
+      sid('s-stagger-new'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'owner/stagger-new' } as SessionMeta['project'],
+        branchName: 'feat/stagger-new',
+        lastMessageAt: now - config.activityWindowMs - 60_000,
+      })
+    );
+    stateStore = makeStateStore(drainedState);
+    scheduler = makeScheduler();
+
+    clientHandler = async (batch) => {
+      const outcome = successOutcome(batch);
+      if (outcome.kind === 'success' && batch.variables.name?.startsWith('stagger-')) {
+        for (const item of outcome.batch.pullRequests) {
+          item.pr = observation(item.prNumber, {
+            url: `https://github.com/${batch.variables.owner}/${batch.variables.name}/pull/${item.prNumber}`,
+            status: 'open',
+            ciState: 's',
+            mergeState: 'q',
+          });
+        }
+      }
+      return outcome;
+    };
+
+    const repoOf = (call: { batch: PrPollBatchQuery }) =>
+      `${call.batch.variables.owner}/${call.batch.variables.name}`;
+
+    await startWith([workspace]);
+    await advance(5 * 60_000);
+    expect(calls().some((call) => repoOf(call) === 'owner/stagger-new')).toBe(true);
+  });
+
+  it('wakes discovery for a long-idle session when local work returns after zero-diff pruning without new chat messages', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    const idleLastMessageAt = now - config.idleDiscoveryStopAfterMs - 60_000;
+    const baseMeta = makeMeta({
+      project: { kind: 'github', repoFullName: 'owner/repo' } as SessionMeta['project'],
+      branchName: 'feat/old-work',
+      baseBranch: 'main',
+      lastMessageAt: idleLastMessageAt,
+    });
+    workspace.metas.set(sid('s1'), baseMeta);
+
+    await startWith([workspace]);
+    expect(calls()).toHaveLength(1);
+
+    // Local diff drops to zero: discovery is pruned and its stale no-PR fingerprint is cleared.
+    workspace.metas.set(sid('s1'), {
+      ...baseMeta,
+      diffStats: { allChange: { add: 0, del: 0, files: 0 } },
+      workspaceDirty: false,
+      workspaceUnpushed: false,
+    });
+    workspace.notifyMetaChanged(sid('s1'));
+    await advance(2_000);
+    expect(scheduler.peekState().discoveryFingerprints['ws1:s1']).toBeUndefined();
+
+    // Restart scheduler while still zero-work -> still 0 extra calls.
+    scheduler.stop();
+    scheduler = makeScheduler();
+    await startWith([workspace]);
+    expect(calls()).toHaveLength(1);
+
+    // Local edits appear without any new chat message -> discovery is no longer paused
+    // and runs once it reaches the low discovery cadence (instead of staying paused forever).
+    workspace.metas.set(sid('s1'), {
+      ...workspace.metas.get(sid('s1'))!,
+      workspaceDirty: true,
+    });
+    workspace.notifyMetaChanged(sid('s1'));
+    await advance(config.lowDiscoveryIntervalMs);
+    expect(calls()).toHaveLength(2);
   });
 });
 

@@ -199,8 +199,13 @@ export function CloudPlatformProvider({
   useEffect(() => uninstallCloudHttpPort, [uninstallCloudHttpPort]);
 
   useEffect(() => {
+    if (session.loginReplaced) {
+      sessionStore.set({ status: 'unauthenticated' });
+      return;
+    }
     if (session.isPending || session.isRetrying || session.isOptimistic) {
-      sessionStore.set({ status: 'loading' });
+      const localAccountId = session.confirmedUnauthenticated ? undefined : session.data?.user?.id;
+      sessionStore.set({ status: 'loading', ...(localAccountId ? { localAccountId } : {}) });
       return;
     }
     const user = session.data?.user;
@@ -227,6 +232,7 @@ export function CloudPlatformProvider({
     session.isOptimistic,
     session.isPending,
     session.isRetrying,
+    session.loginReplaced,
     sessionStore,
   ]);
 
@@ -263,6 +269,8 @@ export function CloudPlatformProvider({
               createMemberInvitation: (input) => native.createMemberInvitation(input),
               prepareMemberJoin: (offer, options) => native.prepareMemberJoin(offer, options),
               pendingMemberJoin: (workspaceId) => native.pendingMemberJoin(workspaceId),
+              cancelPendingMemberJoin: (workspaceId, expectedRequestId) =>
+                native.cancelPendingMemberJoin(workspaceId, expectedRequestId),
               memberJoinRequests: (workspaceId) => native.memberJoinRequests(workspaceId),
               approveMemberJoin: (workspaceId, requestId, mode) =>
                 native.approveMemberJoin(workspaceId, requestId, mode),
@@ -386,7 +394,15 @@ export function CloudPlatformProvider({
               seal: (workspaceId, input) => native.seal(workspaceId, input),
               openContent: (workspaceId, input) => native.openContent(workspaceId, input),
               account: (options) => native.account(options),
-              resetIdentity: (request) => native.resetIdentity(request),
+              resetIdentity: (request) => {
+                const liveSession = sessionStore.get();
+                const expectedAccountId =
+                  request.expectedAccountId ??
+                  (liveSession.status === 'authenticated' ? liveSession.user.id : undefined);
+                return native.resetIdentity(
+                  expectedAccountId ? { ...request, expectedAccountId } : request
+                );
+              },
               resetLocalAgent: (request) => native.resetLocalAgent(request),
               recordCreated: (request) => native.recordCreated(request),
               open: (workspaceId, observed, expectedAccountId) =>

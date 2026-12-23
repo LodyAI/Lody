@@ -1,0 +1,87 @@
+---
+title: 알림
+description: 완료된 턴, 승인 요청, 질문, 오류에 대한 데스크톱·브라우저·모바일 푸시 알림과 컴퓨터에서 Lody가 열려 있는 동안 휴대폰 알림 자동 일시 중지 기능을 설정하세요.
+---
+
+# 알림
+
+코딩 에이전트가 턴을 마치거나 권한·입력을 요청하거나 오류를 만나면 Lody가 데스크톱, 브라우저, 모바일로 알려 주므로 창을 계속 지켜보지 않고도 장시간 작업을 백그라운드에서 실행할 수 있습니다.
+
+## Lody에서 알림 구성하기
+
+<SettingsSpotlightPreview locale="ko" target="notifications" />
+
+**데스크톱 앱**과 **데스크톱 브라우저** 모두 **Settings → Preferences → Conversations**에서 설정합니다.
+
+- **Enable notifications:** 세션 업데이트에 대한 데스크톱 또는 브라우저 알림을 켭니다.
+- **Pause phone notifications while Lody is open on this computer:** 데스크톱에서 켜 두면 Lody 데스크톱 앱이 열려 있는 동안 승인 요청과 질문을 포함한 모든 푸시 알림이 휴대폰으로 전송되지 않습니다. 컴퓨터가 잠자기 상태가 되거나 화면이 잠기거나 Lody를 종료하면 다시 전송됩니다.
+
+**모바일 앱**에서는 [iOS 또는 Android용 Lody를 설치](/ko/docs/mobile)하고 **Settings → Preferences**에서 푸시 알림을 켜세요.
+
+## 알림 트리거 매트릭스
+
+| 이벤트 | 데스크톱 포커스 중 | 데스크톱 비포커스 | 모바일 푸시 |
+| --- | --- | --- | --- |
+| **턴 완료** | 조용함(창에 표시) | 데스크톱 / 브라우저 알림 | 푸시 알림 |
+| **승인 필요** | 인앱 승인 프롬프트 | 데스크톱 / 브라우저 알림 | 푸시 알림 |
+| **에이전트 질문** | 인앱 질문 프롬프트 | 데스크톱 / 브라우저 알림 | 푸시 알림 |
+| **실패 / 오류** | 인앱 오류 안내 | 데스크톱 / 브라우저 알림 | 푸시 알림 |
+
+## 플랫폼별 권한 설정
+
+Lody에서 알림을 켰는데도 표시되지 않는다면 사용 중인 플랫폼의 OS 또는 브라우저 권한을 확인하세요.
+
+<Tabs items={['macOS', 'Windows / Linux', '브라우저', 'iOS / Android']}>
+<Tab value="macOS">
+
+1. Lody에서 **Settings → Preferences → Conversations**를 열고 데스크톱 알림을 켭니다.
+2. 이전에 시스템 권한 팝업을 거절했다면 macOS가 다시 묻지 않습니다. **시스템 설정(System Settings) → 알림(Notifications)**에서 **Lody** 또는 **Lody Nightly**를 선택하고 **알림 허용(Allow Notifications)**을 켜세요.
+3. **Lody**와 **Lody Nightly**는 macOS 알림 권한을 별도로 관리하므로 사용 중인 앱을 활성화해야 합니다.
+
+</Tab>
+<Tab value="Windows / Linux">
+
+1. Lody에서 **Settings → Preferences → Conversations**를 열고 데스크톱 알림을 켭니다.
+2. **Windows**에서는 **설정 → 시스템 → 알림**에서 알림이 켜져 있고 **Lody**가 허용되어 있는지 확인합니다(**방해 금지 모드** / 집중 지원이 배너를 숨기고 있지 않은지도 확인하세요).
+3. **Linux**에서는 데스크톱 환경의 알림 서비스가 실행 중이며 방해 금지 모드로 음소거되지 않았는지 확인합니다.
+
+</Tab>
+<Tab value="브라우저">
+
+1. **Settings → Preferences → Conversations**를 열고 알림을 켭니다.
+2. 브라우저에 권한 요청 팝업이 나타나면 **허용(Allow)**을 클릭합니다.
+3. 이전에 사이트 알림을 차단했다면 브라우저 주소 표시줄의 사이트 설정 아이콘을 클릭해 **알림(Notifications)**을 **허용**으로 변경하세요.
+
+</Tab>
+<Tab value="iOS / Android">
+
+1. [Lody 모바일 앱](/ko/docs/mobile)을 설치하고 워크스페이스에 로그인합니다.
+2. 앱 내 **Settings → Preferences**에서 푸시 알림을 켭니다.
+3. iOS **설정 → 알림** 또는 Android **앱 정보 → 알림**에서 **Lody** 알림이 허용되어 있는지 확인합니다.
+
+</Tab>
+</Tabs>
+
+## 알림 표시 예시
+
+### 데스크톱 브라우저 알림
+
+<NotificationPreview locale="ko" variant="browser" />
+
+### 모바일 푸시 배너
+
+<NotificationPreview locale="ko" variant="mobile" />
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/mobile" title="모바일 앱">
+    iOS 및 Android에서 작업을 승인하고 diff를 리뷰하며 에이전트 질문에 답합니다.
+  </Card>
+  <Card href="/ko/docs/automations" title="자동화">
+    자리를 비운 동안 자동 전달(Auto Delivery)이 초안 PR과 CI 수정을 처리하게 합니다.
+  </Card>
+  <Card href="/ko/docs/scheduled-tasks" title="예약 작업">
+    일정에 따라 반복 에이전트 작업을 실행하고 결과가 도착하면 알림을 받습니다.
+  </Card>
+</Cards>

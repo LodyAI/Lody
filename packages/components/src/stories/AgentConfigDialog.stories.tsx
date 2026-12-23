@@ -1,6 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
+import { createStore, Provider } from 'jotai';
+import { localProbeResultAtom } from '@/atoms/local-probe';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
   getAcpCapabilityCacheKey,
@@ -18,6 +20,7 @@ import {
   MIMO_TOKEN_PLAN_CREDENTIAL_MODE_ID,
   MINIMAX_CLAUDE_PRESET_ID,
 } from '@/components/settings/agent-config-dialog';
+import type { MachineAgentEdit } from '@/lib/machine-agent-control';
 import { Dialog } from '@/ui/dialog';
 const storyLayoutStyles = stylex.create({
   frame: {
@@ -97,6 +100,7 @@ const makeMachineWithClaudeCaps = (): MachineViewMeta => ({
   os: 'macOS',
   sessions: [],
   raceLimits: {},
+  protocolCapabilities: { machineAgentConfig: 1 },
   acpCapabilities: {
     [getAcpCapabilityCacheKey(existingConfigId)]: {
       cliType: 'builtin',
@@ -204,17 +208,34 @@ function NestedCreateWrapper() {
   );
 }
 
-function EditWrapper({ config = existingConfig }: { config?: AgentConfigMeta }) {
+function StoryMachineStoreProvider({ children }: { children: ReactNode }) {
+  const [store] = useState(() => {
+    const store = createStore();
+    store.set(localProbeResultAtom, { ok: true, machineId });
+    return store;
+  });
+  return <Provider store={store}>{children}</Provider>;
+}
+
+function EditWrapper({
+  config = existingConfig,
+  edit,
+}: {
+  config?: AgentConfigMeta;
+  edit?: MachineAgentEdit;
+}) {
   const [open, setOpen] = useState(true);
   return (
-    <AgentConfigDialog
-      open={open}
-      onOpenChange={setOpen}
-      mode={{ kind: 'edit', config }}
-      machine={makeMachineWithClaudeCaps()}
-      onSubmit={async () => {}}
-      onRefreshCapabilities={refreshCapabilities}
-    />
+    <StoryMachineStoreProvider>
+      <AgentConfigDialog
+        open={open}
+        onOpenChange={setOpen}
+        mode={{ kind: 'edit', config, edit }}
+        machine={makeMachineWithClaudeCaps()}
+        onSubmit={async () => {}}
+        onRefreshCapabilities={refreshCapabilities}
+      />
+    </StoryMachineStoreProvider>
   );
 }
 
@@ -332,6 +353,7 @@ function EditLongOptionListsWrapper() {
 function DeepSeekHarnessWrapper({
   initialForm,
   config,
+  edit,
 }: {
   initialForm?: {
     name: string;
@@ -342,31 +364,34 @@ function DeepSeekHarnessWrapper({
     deepseekCustomBaseUrl?: string;
   };
   config?: AgentConfigMeta;
+  edit?: MachineAgentEdit;
 } = {}) {
   const [open, setOpen] = useState(true);
   return (
-    <AgentConfigDialog
-      open={open}
-      onOpenChange={setOpen}
-      mode={
-        config
-          ? { kind: 'edit', config }
-          : {
-              kind: 'create',
-              initialForm: initialForm ?? {
-                name: 'DeepSeek Harness',
-                cliType: 'builtin',
-                agentType: 'deepseek',
-                env: {
-                  DEEPSEEK_API_KEY: 'sk-storybook-demo-token',
+    <StoryMachineStoreProvider>
+      <AgentConfigDialog
+        open={open}
+        onOpenChange={setOpen}
+        mode={
+          config
+            ? { kind: 'edit', config, edit }
+            : {
+                kind: 'create',
+                initialForm: initialForm ?? {
+                  name: 'DeepSeek Harness',
+                  cliType: 'builtin',
+                  agentType: 'deepseek',
+                  env: {
+                    DEEPSEEK_API_KEY: 'sk-storybook-demo-token',
+                  },
                 },
-              },
-            }
-      }
-      machine={makeMachineWithClaudeCaps()}
-      onSubmit={async () => {}}
-      onRefreshCapabilities={refreshCapabilities}
-    />
+              }
+        }
+        machine={makeMachineWithClaudeCaps()}
+        onSubmit={async () => {}}
+        onRefreshCapabilities={refreshCapabilities}
+      />
+    </StoryMachineStoreProvider>
   );
 }
 
@@ -609,6 +634,42 @@ export const Edit: Story = {
   render: () => <EditWrapper />,
 };
 
+function RuntimeUpdate({ phase }: { phase: 'available' | 'downloading' | 'failed' }) {
+  const [store] = useState(() => {
+    const store = createStore();
+    store.set(localProbeResultAtom, { ok: true, machineId });
+    return store;
+  });
+  const [installed, setInstalled] = useState(false);
+  return (
+    <Provider store={store}>
+      <AgentConfigDialog
+        open
+        onOpenChange={() => {}}
+        mode={{ kind: 'edit', config: existingConfig }}
+        machine={{
+          ...makeMachineWithClaudeCaps(),
+          protocolCapabilities: { machineAgentConfig: 1, managedRuntimeUpdates: 1 },
+        }}
+        onCheckBinaryStatus={async () => ({
+          status: 'installed',
+          version: installed ? '2.1.1' : '2.1.0',
+          runtimeUpdate: installed
+            ? undefined
+            : { targetVersion: '2.1.1', phase, percent: phase === 'downloading' ? 42 : undefined },
+        })}
+        onInstallBinary={async () => setInstalled(true)}
+        onSubmit={async () => {}}
+        onRefreshCapabilities={refreshCapabilities}
+      />
+    </Provider>
+  );
+}
+
+export const UpdateAvailable: Story = { render: () => <RuntimeUpdate phase="available" /> };
+export const BackgroundDownload: Story = { render: () => <RuntimeUpdate phase="downloading" /> };
+export const UpdateFailed: Story = { render: () => <RuntimeUpdate phase="failed" /> };
+
 /**
  * Title-generation selectors against a provider-scale catalog (~108 models):
  * the option list is taller than the dialog, so the popup must stay anchored
@@ -621,6 +682,24 @@ export const EditLongOptionLists: Story = {
 /** Signing in again lives here, not on the provider list row. */
 export const EditEnvCredentialProvider: Story = {
   render: () => <EditWrapper config={envCredentialConfig} />,
+};
+
+/** Values stored on the machine are listed by name, never shown, and can be removed. */
+export const EditStoredValues: Story = {
+  render: () => (
+    <EditWrapper
+      config={{ ...envCredentialConfig, env: {} }}
+      edit={{
+        revision: 2,
+        keepEnv: [
+          'ANTHROPIC_AUTH_TOKEN',
+          'CLAUDE_ACP_MODEL_DISCOVERY',
+          'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+          'ANTHROPIC_BASE_URL',
+        ],
+      }}
+    />
+  ),
 };
 
 export const DeepSeekHarness: Story = {
@@ -650,6 +729,15 @@ export const DeepSeekHarnessEditOfficial: Story = {
 
 export const DeepSeekHarnessEditCustom: Story = {
   render: () => <DeepSeekHarnessWrapper config={deepseekHarnessEditCustom} />,
+};
+
+export const DeepSeekHarnessEditStored: Story = {
+  render: () => (
+    <DeepSeekHarnessWrapper
+      config={{ ...deepseekHarnessEditOfficial, env: {} }}
+      edit={{ revision: 2, keepEnv: ['DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL'] }}
+    />
+  ),
 };
 
 export const MiMoPreset: Story = {

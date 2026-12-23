@@ -31,11 +31,30 @@ import type {
   GitHubUser,
 } from './session-comment-types';
 import type { SessionPullRequestMeta, SessionPullRequestLegacyMetaFields } from './schema';
+import { DEFAULT_GITHUB_BASE_URL, remoteRepoKey } from './git-host';
+import { formatPullRequestUrl, parsePullRequestUrl } from './pull-request-url';
 import {
+  resolveSessionPullRequestDisplayStatus,
+  type PrStatus,
+  type SessionPullRequestCiState,
+  type SessionPullRequestMergeState,
+} from './session-pull-request-meta';
+import type {
+  PrOverviewReviewDecision,
+  PrOverviewStateFilter,
+  RemotePullRequestSummary,
+} from './pr-overview/types';
+import {
+  SKILLS_LOCK_FILE,
   applyProjectSkillsResultBudget,
   buildProjectSkill,
+  extractProjectSkillMetadata,
+  getSkillMarkdownBody,
+  parseSkillsLockFile,
+  type ParsedSkillsLockEntry,
   type ProjectSkill,
   type ProjectSkillGroup,
+  type ProjectSkillLockfileMeta,
   type ProjectSkillsResult,
 } from './acp/skills';
 
@@ -839,6 +858,7 @@ async function addGitHubTreeSkillFromDirectory(args: {
   realSkillDir: string;
   inheritedSymlink: boolean;
   skills: ProjectSkill[];
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<'added' | 'missing' | 'external-symlink'> {
   const skillMd = await resolveGitHubTreeFile({
     token: args.token,
@@ -853,13 +873,7 @@ async function addGitHubTreeSkillFromDirectory(args: {
     return 'external-symlink';
   }
 
-  const markdown = await githubFetchFileAtCommit(
-    args.token,
-    args.repoFullName,
-    skillMd.path,
-    args.commitHash,
-    { maxBytes: DEFAULT_GITHUB_SKILL_MD_MAX_BYTES }
-  );
+  const markdown = await args.fetchRepoText(skillMd.path);
   const isSymlink = args.inheritedSymlink || skillMd.isSymlink;
   args.skills.push(
     buildProjectSkill({
@@ -880,6 +894,7 @@ async function scanGitHubTreeProjectSkillGroup(args: {
   commitHash: string;
   treeByPath: ReadonlyMap<string, GitHubTreeEntry>;
   skillDir: string;
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<ProjectSkillGroup | null> {
   const groupDir = normalizeGitHubSkillDir(args.skillDir);
   const resolvedGroup = await resolveGitHubTreeDirectory({
@@ -916,6 +931,7 @@ async function scanGitHubTreeProjectSkillGroup(args: {
     realSkillDir: resolvedGroup.path,
     inheritedSymlink: resolvedGroup.isSymlink,
     skills,
+    fetchRepoText: args.fetchRepoText,
   });
   if (rootSkillResult === 'external-symlink') {
     skippedExternalSymlinks += 1;
@@ -954,6 +970,7 @@ async function scanGitHubTreeProjectSkillGroup(args: {
       realSkillDir: resolvedChild.path,
       inheritedSymlink: resolvedGroup.isSymlink || resolvedChild.isSymlink,
       skills,
+      fetchRepoText: args.fetchRepoText,
     });
     if (addResult === 'external-symlink') {
       skippedExternalSymlinks += 1;
@@ -1119,6 +1136,7 @@ async function addGitHubContentsSkillFromDirectory(args: {
   realSkillDir: string;
   inheritedSymlink: boolean;
   skills: ProjectSkill[];
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<'added' | 'missing' | 'external-symlink'> {
   const skillMd = await resolveGitHubContentsFile({
     token: args.token,
@@ -1133,13 +1151,7 @@ async function addGitHubContentsSkillFromDirectory(args: {
     return 'external-symlink';
   }
 
-  const markdown = await githubFetchFileAtCommit(
-    args.token,
-    args.repoFullName,
-    skillMd.path,
-    args.commitHash,
-    { maxBytes: DEFAULT_GITHUB_SKILL_MD_MAX_BYTES }
-  );
+  const markdown = await args.fetchRepoText(skillMd.path);
   const isSymlink = args.inheritedSymlink || skillMd.isSymlink;
   args.skills.push(
     buildProjectSkill({
@@ -1159,6 +1171,7 @@ async function scanGitHubContentsProjectSkillGroup(args: {
   repoFullName: string;
   commitHash: string;
   skillDir: string;
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<ProjectSkillGroup | null> {
   const groupDir = normalizeGitHubSkillDir(args.skillDir);
   const resolvedGroup = await resolveGitHubContentsDirectory({
@@ -1193,6 +1206,7 @@ async function scanGitHubContentsProjectSkillGroup(args: {
     realSkillDir: resolvedGroup.path,
     inheritedSymlink: resolvedGroup.isSymlink,
     skills,
+    fetchRepoText: args.fetchRepoText,
   });
   if (rootSkillResult === 'external-symlink') {
     skippedExternalSymlinks += 1;
@@ -1229,6 +1243,7 @@ async function scanGitHubContentsProjectSkillGroup(args: {
       realSkillDir,
       inheritedSymlink: resolvedGroup.isSymlink || entryIsSymlink,
       skills,
+      fetchRepoText: args.fetchRepoText,
     });
     if (addResult === 'external-symlink') {
       skippedExternalSymlinks += 1;
@@ -1249,6 +1264,194 @@ async function scanGitHubContentsProjectSkillGroup(args: {
     skills,
     truncated: false,
     ...(skippedExternalSymlinks > 0 ? { skippedExternalSymlinks } : {}),
+  };
+}
+
+function normalizeGitHubLocalLockSource(source: string): string | null {
+  const trimmed = source.trim().replace(/\\/g, '/');
+  if (!trimmed || trimmed.includes('\0') || trimmed.startsWith('/')) {
+    return null;
+  }
+  const parts: string[] = [];
+  for (const rawPart of trimmed.split('/')) {
+    if (!rawPart || rawPart === '.') {
+      continue;
+    }
+    if (rawPart === '..') {
+      if (parts.length === 0) {
+        return null;
+      }
+      parts.pop();
+      continue;
+    }
+    parts.push(rawPart);
+  }
+  return parts.join('/');
+}
+
+function ensureSkillMdPath(rawPath: string): string {
+  const trimmed = rawPath.replace(/\/+$/, '');
+  const lower = trimmed.toLowerCase();
+  if (lower === 'skill.md' || lower.endsWith('/skill.md')) {
+    return trimmed;
+  }
+  return `${trimmed}/SKILL.md`;
+}
+
+function getLocalLockSkillCandidatePaths(entry: ParsedSkillsLockEntry): string[] {
+  const normalizedSource = normalizeGitHubLocalLockSource(entry.source);
+  if (normalizedSource === null) {
+    return [];
+  }
+  const candidates: string[] = [];
+  const addCandidate = (rawPath: string) => {
+    const normalized = normalizeGitHubRepoPath(rawPath);
+    if (normalized && !candidates.includes(normalized)) {
+      candidates.push(normalized);
+    }
+  };
+
+  if (entry.skillPath) {
+    addCandidate(ensureSkillMdPath(entry.skillPath));
+    if (normalizedSource) {
+      addCandidate(ensureSkillMdPath(`${normalizedSource}/${entry.skillPath}`));
+    }
+  }
+
+  const isSafeKeySegment =
+    !entry.key.includes('/') &&
+    !entry.key.includes('\\') &&
+    entry.key !== '.' &&
+    entry.key !== '..';
+  if (normalizedSource) {
+    if (isSafeKeySegment) {
+      addCandidate(`${normalizedSource}/${entry.key}/SKILL.md`);
+    }
+    addCandidate(`${normalizedSource}/SKILL.md`);
+  } else if (isSafeKeySegment) {
+    addCandidate(`${entry.key}/SKILL.md`);
+  }
+
+  return candidates;
+}
+
+function buildLockfileProjectSkill(args: {
+  entry: ParsedSkillsLockEntry;
+  resolved?: { path: string; isSymlink: boolean };
+  markdown?: string;
+}): ProjectSkill {
+  const { entry, resolved, markdown } = args;
+  const lockfile: ProjectSkillLockfileMeta = {
+    source: entry.source,
+    sourceType: entry.sourceType,
+    ...(entry.ref ? { ref: entry.ref } : {}),
+    ...(entry.commit ? { commit: entry.commit } : {}),
+    ...(entry.skillPath ? { skillPath: entry.skillPath } : {}),
+  };
+
+  if (resolved && markdown !== undefined) {
+    let metadata: ReturnType<typeof extractProjectSkillMetadata>;
+    try {
+      metadata = extractProjectSkillMetadata(markdown, entry.key);
+    } catch {
+      metadata = { name: entry.key };
+    }
+    const content = getSkillMarkdownBody(markdown);
+    return {
+      id: `${SKILLS_LOCK_FILE}/${entry.key}`,
+      relativePath: resolved.path,
+      isSymlink: resolved.isSymlink,
+      ...(resolved.isSymlink
+        ? { symlinkTarget: resolved.path.split('/').slice(0, -1).join('/') }
+        : {}),
+      ...(content ? { content } : {}),
+      ...metadata,
+      lockfile,
+    };
+  }
+
+  return {
+    id: `${SKILLS_LOCK_FILE}/${entry.key}`,
+    name: entry.key,
+    relativePath: entry.skillPath ?? entry.source,
+    isSymlink: false,
+    lockfile,
+  };
+}
+
+async function scanGitHubLockfileProjectSkillGroup(args: {
+  resolveFile: (
+    pathValue: string
+  ) => Promise<{ kind: 'file'; path: string; isSymlink: boolean } | 'external-symlink' | null>;
+  fetchRepoText: (pathValue: string) => Promise<string>;
+}): Promise<ProjectSkillGroup | null> {
+  const lockFile = await args.resolveFile(SKILLS_LOCK_FILE);
+  if (!lockFile || lockFile === 'external-symlink') {
+    return null;
+  }
+
+  let rawLockJson: string;
+  try {
+    rawLockJson = await args.fetchRepoText(lockFile.path);
+  } catch (error) {
+    if (error instanceof GitHubAuthError) {
+      throw error;
+    }
+    return null;
+  }
+
+  const entries = parseSkillsLockFile(rawLockJson);
+  if (entries.length === 0) {
+    return null;
+  }
+
+  const skills: ProjectSkill[] = [];
+  for (const entry of entries) {
+    if (entry.sourceType === 'local') {
+      let resolved: { path: string; isSymlink: boolean } | undefined;
+      let markdown: string | undefined;
+      for (const candidatePath of getLocalLockSkillCandidatePaths(entry)) {
+        let match: { kind: 'file'; path: string; isSymlink: boolean } | 'external-symlink' | null;
+        try {
+          match = await args.resolveFile(candidatePath);
+        } catch (error) {
+          if (error instanceof GitHubAuthError) {
+            throw error;
+          }
+          continue;
+        }
+        if (!match || match === 'external-symlink') {
+          continue;
+        }
+        try {
+          markdown = await args.fetchRepoText(match.path);
+          resolved = { path: match.path, isSymlink: match.isSymlink };
+          break;
+        } catch (error) {
+          if (error instanceof GitHubAuthError) {
+            throw error;
+          }
+        }
+      }
+      skills.push(buildLockfileProjectSkill({ entry, resolved, markdown }));
+      continue;
+    }
+
+    // External locked entries stay read-only metadata without cross-repo API fetches.
+    skills.push(buildLockfileProjectSkill({ entry }));
+  }
+
+  skills.sort((left, right) => {
+    const nameCompare = left.name.localeCompare(right.name);
+    return nameCompare === 0 ? left.id.localeCompare(right.id) : nameCompare;
+  });
+
+  return {
+    scope: 'project',
+    dir: SKILLS_LOCK_FILE,
+    sourceKind: 'lockfile',
+    skills,
+    truncated: false,
   };
 }
 
@@ -1690,6 +1893,18 @@ export async function githubFetchProjectSkillsAtCommit(
     GithubTreeSchema
   );
 
+  const fileTextCache = new Map<string, Promise<string>>();
+  const fetchRepoText = (pathValue: string): Promise<string> => {
+    let pending = fileTextCache.get(pathValue);
+    if (!pending) {
+      pending = githubFetchFileAtCommit(token, repoFullName, pathValue, commitHash, {
+        maxBytes: DEFAULT_GITHUB_SKILL_MD_MAX_BYTES,
+      });
+      fileTextCache.set(pathValue, pending);
+    }
+    return pending;
+  };
+
   const groups: ProjectSkillGroup[] = [];
   if (tree.truncated === true) {
     for (const skillDir of normalizedSkillDirs) {
@@ -1699,6 +1914,7 @@ export async function githubFetchProjectSkillsAtCommit(
           repoFullName,
           commitHash,
           skillDir,
+          fetchRepoText,
         });
         if (group) {
           groups.push(group);
@@ -1711,6 +1927,21 @@ export async function githubFetchProjectSkillsAtCommit(
           truncated: false,
           error: error instanceof Error ? error.message : String(error),
         });
+      }
+    }
+
+    try {
+      const lockfileGroup = await scanGitHubLockfileProjectSkillGroup({
+        resolveFile: (pathValue) =>
+          resolveGitHubContentsFile({ token, repoFullName, commitHash, pathValue }),
+        fetchRepoText,
+      });
+      if (lockfileGroup) {
+        groups.push(lockfileGroup);
+      }
+    } catch (error) {
+      if (error instanceof GitHubAuthError) {
+        throw error;
       }
     }
   } else {
@@ -1731,6 +1962,7 @@ export async function githubFetchProjectSkillsAtCommit(
           commitHash,
           treeByPath,
           skillDir,
+          fetchRepoText,
         });
         if (group) {
           groups.push(group);
@@ -1743,6 +1975,21 @@ export async function githubFetchProjectSkillsAtCommit(
           truncated: false,
           error: error instanceof Error ? error.message : String(error),
         });
+      }
+    }
+
+    try {
+      const lockfileGroup = await scanGitHubLockfileProjectSkillGroup({
+        resolveFile: (pathValue) =>
+          resolveGitHubTreeFile({ token, repoFullName, treeByPath, pathValue }),
+        fetchRepoText,
+      });
+      if (lockfileGroup) {
+        groups.push(lockfileGroup);
+      }
+    } catch (error) {
+      if (error instanceof GitHubAuthError) {
+        throw error;
       }
     }
   }
@@ -3054,4 +3301,441 @@ export async function githubFetchCheckRuns(
   }
   const payload = GithubCheckRunsResponseSchema.parse(JSON.parse(text) as unknown);
   return summarizeLatestCheckRuns(payload.check_runs);
+}
+
+const GithubRepoPullRequestsGraphQlNodeSchema = z
+  .object({
+    number: z.number(),
+    title: z.string(),
+    url: z.string().url().optional(),
+    state: z.string(),
+    isDraft: z.boolean().optional(),
+    isInMergeQueue: z.boolean().optional(),
+    mergeStateStatus: z.string().nullable().optional(),
+    mergeable: z.string().nullable().optional(),
+    reviewDecision: z.string().nullable().optional(),
+    headRefName: z.string().nullable().optional(),
+    baseRefName: z.string().nullable().optional(),
+    updatedAt: z.string(),
+    createdAt: z.string().nullable().optional(),
+    additions: z.number().nullable().optional(),
+    deletions: z.number().nullable().optional(),
+    comments: z.object({ totalCount: z.number().optional() }).passthrough().nullable().optional(),
+    author: z
+      .object({
+        login: z.string(),
+        avatarUrl: z.string().nullable().optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    commits: z
+      .object({
+        nodes: z
+          .array(
+            z
+              .object({
+                commit: z
+                  .object({
+                    statusCheckRollup: z
+                      .object({ state: z.string().nullable().optional() })
+                      .passthrough()
+                      .nullable()
+                      .optional(),
+                  })
+                  .passthrough()
+                  .nullable()
+                  .optional(),
+              })
+              .passthrough()
+              .nullable()
+          )
+          .nullable()
+          .optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+  })
+  .passthrough();
+
+const GithubRepoPullRequestsGraphQlResponseSchema = z
+  .object({
+    data: z
+      .object({
+        repository: z
+          .object({
+            nameWithOwner: z.string().optional(),
+            pullRequests: z
+              .object({
+                nodes: z.array(GithubRepoPullRequestsGraphQlNodeSchema.nullable()).nullable().optional(),
+              })
+              .passthrough()
+              .nullable()
+              .optional(),
+          })
+          .passthrough()
+          .nullable()
+          .optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    errors: z
+      .array(
+        z
+          .object({
+            message: z.string(),
+            type: z.string().optional(),
+          })
+          .passthrough()
+      )
+      .optional(),
+  })
+  .passthrough();
+
+const GithubRepoPullRequestRestItemSchema = z
+  .object({
+    number: z.number(),
+    title: z.string(),
+    html_url: z.string().url().optional(),
+    state: z.string(),
+    draft: z.boolean().optional(),
+    merged_at: z.string().nullable().optional(),
+    updated_at: z.string(),
+    created_at: z.string().nullable().optional(),
+    user: z
+      .object({
+        login: z.string(),
+        avatar_url: z.string().nullable().optional(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    head: z.object({ ref: z.string().nullable().optional() }).passthrough().nullable().optional(),
+    base: z.object({ ref: z.string().nullable().optional() }).passthrough().nullable().optional(),
+  })
+  .passthrough();
+
+const GithubRepoPullRequestsRestListSchema = z.array(GithubRepoPullRequestRestItemSchema);
+
+function mapGraphQlRollupCiState(state: string | null | undefined): SessionPullRequestCiState | null {
+  switch (state) {
+    case 'SUCCESS':
+      return 's';
+    case 'FAILURE':
+      return 'f';
+    case 'PENDING':
+      return 'p';
+    case 'ERROR':
+      return 'e';
+    case 'EXPECTED':
+      return 'x';
+    default:
+      return null;
+  }
+}
+
+function mapGraphQlMergeState(args: {
+  status: PrStatus;
+  isInMergeQueue?: boolean;
+  mergeStateStatus?: string | null;
+  mergeable?: string | null;
+}): SessionPullRequestMergeState | null {
+  if (args.status === 'open' && args.isInMergeQueue) return 'q';
+  switch (args.mergeStateStatus) {
+    case 'CLEAN':
+      return 'c';
+    case 'BLOCKED':
+      return 'b';
+    case 'DIRTY':
+      return 'd';
+    case 'BEHIND':
+      return 'h';
+    case 'UNSTABLE':
+    case 'HAS_HOOKS':
+      return 'u';
+    case 'DRAFT':
+      return null;
+    default:
+      return args.mergeable === 'CONFLICTING' ? 'd' : null;
+  }
+}
+
+function mapGraphQlReviewDecision(value: string | null | undefined): PrOverviewReviewDecision | null {
+  if (value === 'APPROVED' || value === 'CHANGES_REQUESTED' || value === 'REVIEW_REQUIRED') {
+    return value;
+  }
+  return null;
+}
+
+function parseIsoTimestampMs(value: string | null | undefined): number | undefined {
+  if (!value) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+const DEFAULT_REPO_PRS_TIMEOUT_MS = 15_000;
+
+export interface GitHubFetchRepoPullRequestsOptions extends GitHubReadRequestOptions {
+  /** Which PR states to request. Defaults to `'open'`. */
+  states?: PrOverviewStateFilter;
+  /** Maximum number of pull requests to return (clamped to 1..100). Defaults to `50`. */
+  limit?: number;
+  /** Optional abort signal (combined with a 15-second request timeout). */
+  signal?: AbortSignal;
+}
+
+/**
+ * Fetch repository pull request summaries for the PR overview.
+ *
+ * When `token` is provided, uses a single GraphQL query that includes CI rollup,
+ * merge-queue / conflict state, review decision, and diff stats. When `token` is
+ * empty (anonymous public-repository read), falls back to the unauthenticated
+ * GitHub REST pulls endpoint with `credentials: 'omit'` and `redirect: 'error'`.
+ */
+export async function githubFetchRepoPullRequests(
+  token: string,
+  repoFullName: string,
+  options?: GitHubFetchRepoPullRequestsOptions
+): Promise<RemotePullRequestSummary[]> {
+  const trimmedRepo = repoFullName.trim();
+  if (!/^[\w.-]+\/[\w.-]+$/.test(trimmedRepo)) {
+    return [];
+  }
+  const [owner, name] = trimmedRepo.split('/');
+  if (!owner || !name) {
+    return [];
+  }
+
+  const states = options?.states ?? 'open';
+  const limit = Math.max(1, Math.min(100, Math.floor(options?.limit ?? 50)));
+  const trimmedToken = token.trim();
+  const timeoutSignal = AbortSignal.timeout(DEFAULT_REPO_PRS_TIMEOUT_MS);
+  const requestSignal = options?.signal
+    ? AbortSignal.any([options.signal, timeoutSignal])
+    : timeoutSignal;
+
+  if (!trimmedToken) {
+    const restState = states === 'open' ? 'open' : states === 'all' ? 'all' : 'closed';
+    const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/pulls?state=${restState}&sort=updated&direction=desc&per_page=${limit}`;
+    const res = await fetch(url, {
+      headers: authHeaders(''),
+      credentials: 'omit',
+      redirect: 'error',
+      cache: options?.cache,
+      signal: requestSignal,
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      if (res.status === 403 || res.status === 404) {
+        throw new GitHubPermissionError({
+          resource: 'pull-requests',
+          status: res.status,
+          message: `Cannot read pull requests for ${trimmedRepo} (${res.status}).`,
+        });
+      }
+      throw new Error(`GitHub API error: ${res.status} ${text}`);
+    }
+    const items = GithubRepoPullRequestsRestListSchema.parse(JSON.parse(text) as unknown);
+    const repoKey = remoteRepoKey({
+      provider: 'github',
+      baseUrl: DEFAULT_GITHUB_BASE_URL,
+      repoPath: trimmedRepo,
+    });
+    const summaries: RemotePullRequestSummary[] = [];
+    for (const item of items) {
+      const isMerged = Boolean(item.merged_at);
+      if (states === 'merged' && !isMerged) continue;
+      if (states === 'closed' && (isMerged || item.state !== 'closed')) continue;
+      const status: PrStatus = isMerged
+        ? 'merged'
+        : item.state === 'closed'
+          ? 'closed'
+          : item.draft
+            ? 'draft'
+            : 'open';
+      const canonicalUrl = formatPullRequestUrl({
+        provider: 'github',
+        repoFullName: trimmedRepo,
+        number: item.number,
+      });
+      const parsedUrl = parsePullRequestUrl(canonicalUrl);
+      const updatedAtMs = parseIsoTimestampMs(item.updated_at) ?? 0;
+      const createdAtMs = parseIsoTimestampMs(item.created_at);
+      summaries.push({
+        key: parsedUrl?.key ?? canonicalUrl.toLowerCase(),
+        provider: 'github',
+        baseUrl: DEFAULT_GITHUB_BASE_URL,
+        repoFullName: trimmedRepo,
+        repoKey,
+        number: item.number,
+        url: canonicalUrl,
+        title: item.title,
+        status,
+        displayStatus: resolveSessionPullRequestDisplayStatus(status, null),
+        ...(item.user?.login ? { authorLogin: item.user.login } : {}),
+        ...(item.user?.avatar_url ? { authorAvatarUrl: item.user.avatar_url } : {}),
+        ...(item.head?.ref ? { headRefName: item.head.ref } : {}),
+        ...(item.base?.ref ? { baseRefName: item.base.ref } : {}),
+        updatedAtMs,
+        ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+        ci: null,
+        merge: null,
+        reviewDecision: null,
+      });
+    }
+    return summaries;
+  }
+
+  const graphQlStates =
+    states === 'open'
+      ? ['OPEN']
+      : states === 'merged'
+        ? ['MERGED']
+        : states === 'closed'
+          ? ['CLOSED']
+          : ['OPEN', 'MERGED', 'CLOSED'];
+
+  const query = `query RepoPullRequestsOverview($owner: String!, $name: String!, $first: Int!, $states: [PullRequestState!]) {
+    repository(owner: $owner, name: $name) {
+      nameWithOwner
+      pullRequests(first: $first, states: $states, orderBy: { field: UPDATED_AT, direction: DESC }) {
+        nodes {
+          number
+          title
+          url
+          state
+          isDraft
+          isInMergeQueue
+          mergeStateStatus
+          mergeable
+          reviewDecision
+          headRefName
+          baseRefName
+          updatedAt
+          createdAt
+          additions
+          deletions
+          comments { totalCount }
+          author { login avatarUrl }
+          commits(last: 1) {
+            nodes {
+              commit {
+                statusCheckRollup { state }
+              }
+            }
+          }
+        }
+      }
+    }
+  }`;
+
+  const res = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: { ...authHeaders(trimmedToken), 'content-type': 'application/json' },
+    body: JSON.stringify({
+      query,
+      variables: { owner, name, first: limit, states: graphQlStates },
+    }),
+    cache: options?.cache,
+    signal: requestSignal,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    if (res.status === 401) {
+      throw new GitHubAuthError();
+    }
+    if (res.status === 403 || res.status === 404) {
+      throw new GitHubPermissionError({
+        resource: 'pull-requests',
+        status: res.status,
+      });
+    }
+    throw new Error(`GitHub API error: ${res.status} ${text}`);
+  }
+
+  const parsed = GithubRepoPullRequestsGraphQlResponseSchema.parse(JSON.parse(text) as unknown);
+  const repo = parsed.data?.repository;
+  const nodes = repo?.pullRequests?.nodes;
+  if (!nodes) {
+    const errors = parsed.errors ?? [];
+    if (errors.some((e) => e.type === 'FORBIDDEN' || e.type === 'NOT_FOUND')) {
+      throw new GitHubPermissionError({
+        resource: 'pull-requests',
+        status: errors.some((e) => e.type === 'NOT_FOUND') ? 404 : 403,
+        message: errors.map((e) => e.message).join('; '),
+      });
+    }
+    if (errors.length > 0) {
+      throw new Error(errors.map((e) => e.message).join('; '));
+    }
+    return [];
+  }
+
+  const canonicalRepo = repo.nameWithOwner?.trim() || trimmedRepo;
+  const repoKey = remoteRepoKey({
+    provider: 'github',
+    baseUrl: DEFAULT_GITHUB_BASE_URL,
+    repoPath: canonicalRepo,
+  });
+
+  const summaries: RemotePullRequestSummary[] = [];
+  for (const node of nodes) {
+    if (!node) continue;
+    const status: PrStatus =
+      node.state === 'MERGED'
+        ? 'merged'
+        : node.state === 'CLOSED'
+          ? 'closed'
+          : node.isDraft
+            ? 'draft'
+            : 'open';
+    const merge = mapGraphQlMergeState({
+      status,
+      isInMergeQueue: node.isInMergeQueue,
+      mergeStateStatus: node.mergeStateStatus,
+      mergeable: node.mergeable,
+    });
+    const ci = mapGraphQlRollupCiState(
+      node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state
+    );
+    const displayStatus = resolveSessionPullRequestDisplayStatus(status, merge);
+    const canonicalUrl = formatPullRequestUrl({
+      provider: 'github',
+      repoFullName: canonicalRepo,
+      number: node.number,
+    });
+    const parsedUrl = parsePullRequestUrl(canonicalUrl);
+    const updatedAtMs = parseIsoTimestampMs(node.updatedAt) ?? 0;
+    const createdAtMs = parseIsoTimestampMs(node.createdAt);
+
+    summaries.push({
+      key: parsedUrl?.key ?? canonicalUrl.toLowerCase(),
+      provider: 'github',
+      baseUrl: DEFAULT_GITHUB_BASE_URL,
+      repoFullName: canonicalRepo,
+      repoKey,
+      number: node.number,
+      url: canonicalUrl,
+      title: node.title,
+      status,
+      displayStatus,
+      ...(node.author?.login ? { authorLogin: node.author.login } : {}),
+      ...(node.author?.avatarUrl ? { authorAvatarUrl: node.author.avatarUrl } : {}),
+      ...(node.headRefName ? { headRefName: node.headRefName } : {}),
+      ...(node.baseRefName ? { baseRefName: node.baseRefName } : {}),
+      updatedAtMs,
+      ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+      ci,
+      merge,
+      reviewDecision: mapGraphQlReviewDecision(node.reviewDecision),
+      ...(typeof node.comments?.totalCount === 'number'
+        ? { commentCount: node.comments.totalCount }
+        : {}),
+      ...(typeof node.additions === 'number' ? { additions: node.additions } : {}),
+      ...(typeof node.deletions === 'number' ? { deletions: node.deletions } : {}),
+    });
+  }
+  return summaries;
 }

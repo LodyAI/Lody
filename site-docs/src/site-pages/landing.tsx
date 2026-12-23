@@ -1,4 +1,5 @@
 import { LandingPage } from '@site/components/landing';
+import { LANDING_COPY } from '@site/components/landing-copy';
 import { landingJsonLd, landingMetaDescription, landingPageTitle } from '@site/lib/landing-seo';
 import { pageHead } from '@site/lib/metadata';
 import type { SiteHead } from '@site/lib/metadata';
@@ -11,6 +12,8 @@ export function landingHead(locale: SiteLocale, options?: { noindex?: boolean })
   return pageHead({
     title: landingPageTitle(locale),
     description: landingMetaDescription(locale),
+    image: `/landing/og-${locale}.jpg`,
+    imageAlt: `Lody — ${LANDING_COPY[locale].title.join(' ')}`,
     path: localizeSitePath(noindex ? '/home' : '/', locale),
     locale: localeCode(locale),
     alternates: noindex ? undefined : landingAlternates,

@@ -19,6 +19,9 @@ const githubDebugEnabled = () => typeof process !== 'undefined' && process.env?.
 const BENIGN_ACQUIRE_CODES = new Set(['personal_auth_missing', 'credential_missing']);
 const diagnostic = (source, stage, error) => {
   const detail = { source, stage, code: errorCode(error) };
+  if (detail.code === 'context_unreadable') {
+    detail.hint = 'The GitHub access file for this Lody session is missing or unreadable. Start a new Lody session in the same project to refresh access. Check the previous operation before retrying.';
+  }
   if (Number.isInteger(error?.status)) detail.status = error.status;
   if (typeof error?.requestId === 'string' && /^[a-f0-9-]{1,64}$/.test(error.requestId)) detail.requestId = error.requestId;
   if (githubDebugEnabled() || !(stage === 'acquire' && BENIGN_ACQUIRE_CODES.has(detail.code))) {

@@ -3,8 +3,7 @@
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 
 ACP client side of the CLI. File map: [README.md](README.md).
-Protocol: context/acp-protocol.md; edit-payload quirks:
-context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AGENTS.md).
+Adapter repos: [apps/cli/AGENTS.md](../../AGENTS.md).
 
 ## `agent-client.ts`
 
@@ -23,6 +22,8 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
 - Project config from setup, `set_config_option` responses, and `config_option_update`.
   Present `configOptions` (including `[]`) replaces the snapshot; only omission falls back
   to the requested value, updating both replacement startup state and `currentValue`.
+  Stamp inbound `session/update` notifications before queueing; config RPC commits advance
+  the watermark to fence delayed updates, and pending updates suppress skips.
 - Convert Core `_meta.lody.goal` epoch seconds to durable milliseconds here, and normalize
   `limited` to the durable `blocked` status.
 - Keep both built-in `lody` MCP transports. INVARIANT: MCP tools must not run inside the
@@ -62,7 +63,7 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
   Provider ID isolates homes; preserve user YAML/settings and legacy history:
   [contract](../../../../specs/deepseek-harness-settings.md).
   Credentials stay in env. Models/reasoning use the Agent request waterfall;
-  permissions use Harness presets. `agent_preset` uses `AgentPresets.mount/recompose`
+  permissions use Harness presets. `agent_preset` uses `agentPresets.mount/select`
   only before the first prompt. Per-Agent ACP stdio/HTTP MCP belongs in the adapter.
   Never modify JSONL; mixed roots fail naming both paths.
 - `managed-agent-runtime.ts`: native pins live only in `<name>-runtime-manifest.json`.

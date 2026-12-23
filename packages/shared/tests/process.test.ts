@@ -2,6 +2,9 @@ import { describe, expect, it } from '@effect/vitest';
 import { Cause, Deferred, Effect, Exit, Fiber, Option, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
 
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
@@ -16,8 +19,13 @@ import {
   readProcessStartIdentity,
   readProcessStartIdentityLegacy,
 } from '../src/node/process';
-import { terminateTree, windowsTree, type NodeProcessApi } from '../src/node/process';
-import { resolveWindowsCommand } from '../src/node/process';
+import {
+  posixGroupTree,
+  terminateTree,
+  windowsTree,
+  type NodeProcessApi,
+} from '../src/node/process';
+import { resolveCommandFromPath, resolveWindowsCommand } from '../src/node/process';
 import { FakeProcessTable } from '../src/node/process-testing';
 
 const spawnProcess = (spec: SpawnSpec) => acquireProcess(spec, { graceMs: 0, killWaitMs: 0 });
@@ -224,6 +232,47 @@ describe('resolveWindowsCommand', () => {
   });
 });
 
+describe('resolveCommandFromPath', () => {
+  it('resolves bare commands across absolute PATH entries, skips non-executables, and rejects paths with separators', async () => {
+    expect(
+      resolveCommandFromPath('./bin/nmem', { platform: 'linux', env: { PATH: '/usr/bin' } })
+    ).toBeNull();
+    expect(
+      resolveCommandFromPath('nmem\0', { platform: 'linux', env: { PATH: '/usr/bin' } })
+    ).toBeNull();
+    expect(
+      resolveCommandFromPath('nmem', {
+        platform: 'win32',
+        env: { Path: 'relative;C:\\Tools', PATHEXT: '.EXE;.CMD' },
+        isExecutable: (candidate) => candidate === 'C:\\Tools\\nmem.EXE',
+      })
+    ).toBe('C:\\Tools\\nmem.EXE');
+
+    if (process.platform === 'win32') return;
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lody-resolve-cmd-'));
+    try {
+      const nonExecDir = path.join(root, 'non-exec');
+      const execDir = path.join(root, 'exec');
+      await mkdir(nonExecDir, { recursive: true });
+      await mkdir(execDir, { recursive: true });
+      await writeFile(path.join(nonExecDir, 'nmem'), '#!/bin/sh\n', 'utf8');
+      await chmod(path.join(nonExecDir, 'nmem'), 0o644);
+      const realBin = path.join(execDir, 'nmem');
+      await writeFile(realBin, '#!/bin/sh\n', 'utf8');
+      await chmod(realBin, 0o755);
+
+      expect(
+        resolveCommandFromPath('nmem', {
+          platform: 'linux',
+          env: { PATH: `relative:${nonExecDir}:${execDir}` },
+        })
+      ).toBe(realBin);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 it('exchanges IPC frames, drains final log fragments and reports real child exit', async () => {
   const result = await Effect.runPromise(
     Effect.scoped(
@@ -386,5 +435,64 @@ describe('readProcessStartIdentity', () => {
 
         expect(yield* readProcessStartIdentity(exitedPid)).toBeNull();
       }).pipe(Effect.scoped, Effect.provide(processLayer({})))
+  );
+
+  it.effect('supports async listProcessGroup results and treats null as still alive', () =>
+    Effect.gen(function* () {
+      const table = new FakeProcessTable('darwin');
+      const zombieOnlyTree = posixGroupTree(
+        {
+          ...table.api,
+          listProcessGroup: async () => [{ pid: 4242, zombie: true }],
+        },
+        4242
+      );
+      expect(yield* zombieOnlyTree.hasRunningMembers!).toBe(false);
+
+      const unknownTree = posixGroupTree(
+        {
+          ...table.api,
+          listProcessGroup: async () => null,
+        },
+        4242
+      );
+      expect(yield* unknownTree.hasRunningMembers!).toBe(true);
+    })
+  );
+
+  it.effect(
+    'completes runCommand immediately when completeWhenStdout matches and terminates lingering descendants',
+    () =>
+      Effect.gen(function* () {
+        const table = new FakeProcessTable();
+        table.queueSpawn({ ignores: ['SIGTERM'] });
+        let rootPid = -1;
+        let descendantPid = -1;
+        const layer = processLayer({
+          nodeProcess: {
+            ...table.api,
+            spawn: (command, args, options) => {
+              const child = table.api.spawn(command, args, options);
+              rootPid = child.pid!;
+              descendantPid = table.addDescendant(rootPid, { ignores: ['SIGTERM'] });
+              table.childOf(rootPid)!.stdout.write('prefix__DONE__');
+              return child;
+            },
+          },
+        });
+
+        const output = yield* runCommand({
+          command: '/bin/sh',
+          args: ['-c', 'noop'],
+          timeout: 5_000,
+          abandonPolicy: { graceMs: 0, killWaitMs: 1_000 },
+          completeWhenStdout: (stdout) => stdout.includes('__DONE__'),
+        }).pipe(Effect.provide(layer));
+
+        expect(output.code).toBe(0);
+        expect(output.stdout.toString('utf8')).toBe('prefix__DONE__');
+        expect(table.isAlive(rootPid)).toBe(false);
+        expect(table.isAlive(descendantPid)).toBe(false);
+      })
   );
 });

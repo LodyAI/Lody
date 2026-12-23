@@ -47,10 +47,13 @@ import {
   isLoroRepoDocDeleted,
   readMachineFlockRowsFromFlock,
   sanitizeMessageTextSpans,
+  computeActivityWatermarkPatch,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   planStatusViewCommand,
+  statusViewTier,
   resolveSessionEffectiveUnreadAt,
+  resolveSessionOperationTargetsFromMetas,
   resolveSessionTreeParentId,
   validateSetParentConversation,
   type StatusViewCommand,
@@ -62,22 +65,34 @@ import { usePostHog } from '@/lib/posthog-context';
 // Default import: `debug` is CJS. Named `{ debug }` breaks Vite 8 / TanStack
 // module-runner interop used by site-docs SSR (UNEXPECTED named-export error).
 import debug from 'debug';
+import { toast } from '@/lib/toast';
+import i18next from 'i18next';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
+import {
+  buildStatusViewSessionsWithPresence,
+  readActiveStatusViewState,
+} from '@/atoms/status-view-state';
 import {
   clearSessionRunConfigDraftsAtom,
   sessionRunConfigDraftAccountAtom,
 } from '@/atoms/session-run-config-drafts';
 import {
+  readWarmArchiveTreeTargets,
   setDocMetaByRoomIdAtom,
   sessionMetaCacheAtom,
   sessionMetaCountAtom,
+  withBatchedLocalDocMetaEvents,
+  type RepoArchiveTreeTargets,
 } from '@/atoms/doc-meta';
+import { createScanYielder } from '@/lib/doc-meta-batch';
 import {
   addRpcDeliveredTurn,
   getRpcDeliveredTurnKey,
   rpcDeliveredTurnsAtom,
 } from '@/atoms/session-dispatch-delivery';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { recordClientError } from '@/lib/client-log';
 import { sendIpc } from '@/lib/electron-ipc-client';
 import { useAuthenticatedConvex } from './use-authenticated-convex';
 import { roostHistoryFeatureEnabledAtom } from '@/atoms/settings';
@@ -195,6 +210,25 @@ export function isArchivedLocalProjectRestoreUnavailableError(
   return error instanceof ArchivedLocalProjectRestoreUnavailableError;
 }
 
+/**
+ * Archive cancels pending input after its commit. While a failed cancellation
+ * still cannot complete, un-archiving would make the surviving input deliverable,
+ * so restore refuses. Retrying succeeds once input storage recovers; `cause`
+ * keeps the original storage error.
+ */
+export class ArchivedInputCleanupPendingError extends Error {
+  constructor(cause: unknown) {
+    super('Messages queued before archiving could not be canceled yet.', { cause });
+    this.name = 'ArchivedInputCleanupPendingError';
+  }
+}
+
+export function isArchivedInputCleanupPendingError(
+  error: unknown
+): error is ArchivedInputCleanupPendingError {
+  return error instanceof ArchivedInputCleanupPendingError;
+}
+
 async function assertArchivedLocalProjectCanRestore(
   runtime: WorkspaceRuntime,
   sessionMeta: SessionMeta
@@ -221,6 +255,144 @@ async function assertArchivedLocalProjectCanRestore(
     availableProjects[project.localProjectId] === undefined
   ) {
     throw new ArchivedLocalProjectRestoreUnavailableError();
+  }
+}
+
+/**
+ * Archive cancels pending input after its commit. Per runtime, each archived
+ * Session keeps that cleanup's outcome until it is confirmed (`true`) or as a
+ * failure (`false`), and each restored root bumps a generation that fences the
+ * archive's late-Tab repair.
+ */
+type ArchiveLifecycle = {
+  readonly cleanups: Map<SessionId, Promise<boolean>>;
+  readonly restores: Map<SessionId, number>;
+};
+const archiveLifecycles = new WeakMap<WorkspaceRuntime, ArchiveLifecycle>();
+
+function archiveLifecycle(runtime: WorkspaceRuntime): ArchiveLifecycle {
+  let lifecycle = archiveLifecycles.get(runtime);
+  if (!lifecycle) {
+    lifecycle = { cleanups: new Map(), restores: new Map() };
+    archiveLifecycles.set(runtime, lifecycle);
+  }
+  return lifecycle;
+}
+
+type SessionMetadataWrite = (sessionId: SessionId, patch: Record<string, unknown>) => Promise<void>;
+
+export const ARCHIVE_BATCH_CHUNK_SIZE = 20;
+
+export type ArchiveBatchOptions = {
+  canArchive?: (sessionId: SessionId) => boolean;
+  onBatchArchived?: (archivedIds: readonly SessionId[]) => void;
+  chunkSize?: number;
+  yieldBatch?: () => Promise<void>;
+};
+
+export type ArchiveBatchResult = {
+  archived: Set<SessionId>;
+  firstError?: unknown;
+};
+
+function yieldToNextPaint(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    // Bound by a short timer so background tabs (where rAF is paused) still make progress.
+    const timer = setTimeout(finish, 16);
+    if (
+      typeof requestAnimationFrame === 'function' &&
+      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+    ) {
+      requestAnimationFrame(() => {
+        clearTimeout(timer);
+        setTimeout(finish, 0);
+      });
+    }
+  });
+}
+
+function closeSessionTerminalBestEffort(sessionId: SessionId): void {
+  if (typeof window === 'undefined') return;
+  try {
+    sendIpc('terminal.closeSession', { sessionId });
+  } catch (error) {
+    log('[session-archive] terminal cleanup failed', { sessionId, error });
+  }
+}
+
+async function writeSessionArchived(write: SessionMetadataWrite, sessionId: SessionId) {
+  // The archived state is the whole request: the owning machine observes
+  // it, releases the runtime, and reconciles the worktree directory.
+  await write(sessionId, {
+    isArchived: true,
+    status: SessionStatusFactory.idle(),
+  } as Partial<SessionMeta>);
+  closeSessionTerminalBestEffort(sessionId);
+}
+
+function flushArchiveInBackground(
+  runtime: WorkspaceRuntime,
+  store: ReturnType<typeof useStore>,
+  flushToastId: string,
+  details: Parameters<typeof recordClientError>[2]
+): void {
+  let showedFlushError = false;
+  const flushArchive = () => {
+    void runtime.repo.flush().then(
+      () => {
+        if (showedFlushError) {
+          showedFlushError = false;
+          toast.dismiss(flushToastId);
+        }
+      },
+      (error: unknown) => {
+        recordClientError('session.archive_flush_failed', error, details, 'warn');
+        if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+        showedFlushError = true;
+        toast.error(i18next.t('archive.saveFailed', 'Could not save archive to disk'), {
+          id: flushToastId,
+          description: error instanceof Error ? error.message : String(error),
+          duration: 10_000,
+          action: {
+            label: i18next.t('common.retry', 'Retry'),
+            onClick: () => {
+              if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+              flushArchive();
+            },
+          },
+        });
+      }
+    );
+  };
+  flushArchive();
+}
+
+/**
+ * A held Tab creation already past its abort check when the archive scanned can
+ * still commit. Once the cancellation has joined it, archive the Tabs it created
+ * while `stillArchived` holds: a restore of the root or a workspace switch ends it.
+ */
+async function archiveLateCreatedTabs(
+  runtime: WorkspaceRuntime,
+  archived: readonly [SessionMeta, ...SessionMeta[]],
+  operation: 'archive' | 'archive-tree',
+  stillArchived: () => boolean,
+  write: SessionMetadataWrite
+): Promise<void> {
+  const root = await runtime.repo.getDocMeta(getSessionRoomId(archived[0].id));
+  if (isLoroRepoDocDeleted(root) || root?.meta?.isArchived !== true || !stillArchived()) return;
+  const known = new Set(archived.map((session) => session.id));
+  const [, ...tabs] = await runtime.readSessionOperationTargets(archived[0].id, operation);
+  for (const tab of tabs) {
+    if (known.has(tab.id) || tab.isArchived === true) continue;
+    if (!stillArchived()) return;
+    await writeSessionArchived(write, tab.id);
   }
 }
 
@@ -257,7 +429,7 @@ export type SessionActions = {
   createSession: (payload: SessionToCreate) => Promise<CreateSessionResult>;
   startSession: (
     payload: SessionToCreate,
-    history: Omit<SessionHistoryInput, 'id'>,
+    history: Omit<SessionHistoryInput, 'id'> & { id?: string },
     attachments?: SessionAttachmentDraft[]
   ) => Promise<StartSessionResult>;
   addSessionHistory: (
@@ -288,7 +460,7 @@ export type SessionActions = {
   requestSessionCancel: (
     sessionId: SessionId,
     turnId: string,
-    options?: { interrupt?: boolean }
+    options?: { interrupt?: boolean; confirm?: boolean }
   ) => Promise<void>;
   requestSessionSteer: (
     sessionId: SessionId,
@@ -326,8 +498,24 @@ export type SessionActions = {
   /** Archives contained Tabs; opened Sessions only with `includeOpenedSessions`. */
   archiveSession: (
     sessionId: SessionId,
-    options?: { includeOpenedSessions?: boolean }
+    options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets }
   ) => Promise<void>;
+  /** Skip a row that has left Settled or been settled again since the user selected it. */
+  archiveSettledSession: (sessionId: SessionId, settledAt: number) => Promise<boolean>;
+  /**
+   * Archive a batch of Settled conversations in small frame-yielding chunks,
+   * reusing one live containment index and batching local projection, cleanup,
+   * and persistence per chunk.
+   */
+  archiveSettledSessions: (
+    targets: readonly { id: SessionId; settledAt: number }[],
+    options?: ArchiveBatchOptions
+  ) => Promise<ArchiveBatchResult>;
+  /** Archive a batch of conversations in small frame-yielding chunks. */
+  archiveSessions: (
+    sessionIds: readonly SessionId[],
+    options?: ArchiveBatchOptions
+  ) => Promise<ArchiveBatchResult>;
   setTreeCollaborationStopped: (sessionId: SessionId, stopped: boolean) => Promise<void>;
   setSessionTabClosed: (sessionId: SessionId, closed: boolean) => Promise<void>;
   restoreSession: (sessionId: SessionId) => Promise<void>;
@@ -453,13 +641,36 @@ async function upsertSessionActivityPatch(
   return meta;
 }
 
+/**
+ * Rolls a Tab's activity onto its workspace's main session as activity only,
+ * like the CLI: unread and read receipts stay per Tab, so reading a Tab never
+ * clears the main tab's own output and a send never marks the main tab unread.
+ */
+async function rollActivityUpToParent(
+  runtime: WorkspaceRuntime,
+  parentSessionId: SessionId,
+  lastMessageAt: number,
+  assertCanManage?: (ids: readonly SessionId[]) => Promise<void>
+): Promise<void> {
+  const roomId = getSessionRoomId(parentSessionId);
+  const existing = await runtime.repo.getDocMeta(roomId);
+  if (isLoroRepoDocDeleted(existing)) return;
+  const meta = existing?.meta as SessionMeta | undefined;
+  if (!meta?.id && runtime.pendingSends?.hasPendingCreation(parentSessionId)) return;
+  const patch = computeActivityWatermarkPatch(meta, lastMessageAt, { alertUser: false });
+  if (Object.keys(patch).length > 0) {
+    await assertCanManage?.([parentSessionId]);
+    await runtime.writer.upsertDocMeta(roomId, patch as RepoDocMetaPatch);
+  }
+}
+
 export async function touchSessionActivityMeta(
   runtime: WorkspaceRuntime,
   sessionId: SessionId,
   proposal: SessionActivityProposal,
   assertCanManage?: (ids: readonly SessionId[]) => Promise<void>
 ): Promise<void> {
-  const rollsUpToParent = proposal.lastMessageAt !== undefined || proposal.lastReadAt !== undefined;
+  const rollsUpToParent = proposal.lastMessageAt !== undefined;
   if (assertCanManage) {
     const target = (await runtime.repo.getDocMeta(getSessionRoomId(sessionId)))?.meta as
       | SessionMeta
@@ -470,16 +681,8 @@ export async function touchSessionActivityMeta(
   }
   const meta = await upsertSessionActivityPatch(runtime, sessionId, proposal, assertCanManage);
   const parentSessionId = meta?.parentSessionId;
-  if (rollsUpToParent && parentSessionId && parentSessionId !== sessionId) {
-    await upsertSessionActivityPatch(
-      runtime,
-      parentSessionId,
-      {
-        ...(proposal.lastMessageAt !== undefined ? { lastMessageAt: proposal.lastMessageAt } : {}),
-        ...(proposal.lastReadAt !== undefined ? { lastReadAt: proposal.lastReadAt } : {}),
-      },
-      assertCanManage
-    );
+  if (proposal.lastMessageAt !== undefined && parentSessionId && parentSessionId !== sessionId) {
+    await rollActivityUpToParent(runtime, parentSessionId, proposal.lastMessageAt, assertCanManage);
   }
 }
 
@@ -667,13 +870,18 @@ export function useSessionActions(): SessionActions {
   );
 
   const requestSessionCancel = useCallback(
-    async (sessionId: SessionId, turnId: string, options?: { interrupt?: boolean }) => {
+    async (
+      sessionId: SessionId,
+      turnId: string,
+      options?: { interrupt?: boolean; confirm?: boolean }
+    ) => {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
       await assertCanManageSessions([sessionId]);
       await cancelSessionTurn(runtime, sessionId, turnId, {
         mode: options?.interrupt === true ? 'interrupt' : 'stop',
+        confirm: options?.confirm,
       });
     },
     [runtime, assertCanManageSessions]
@@ -871,11 +1079,14 @@ export function useSessionActions(): SessionActions {
         ? (store.get(sessionMetaCacheAtom)[getSessionRoomId(rootId)] as SessionMeta | undefined)
         : undefined;
       const rootSnoozedUntil = getFiniteTimestamp(rootMeta?.snoozedUntil);
+      const rootLastReadAt = getFiniteTimestamp(rootMeta?.lastReadAt);
+      // Reading a Tab acknowledges its conversation's wake-up, never the main
+      // tab's own output: compare against the root's own receipt.
       if (
         rootId &&
         rootSnoozedUntil !== null &&
         rootSnoozedUntil <= now &&
-        rootSnoozedUntil > readAt
+        (rootLastReadAt === null || rootSnoozedUntil > rootLastReadAt)
       ) {
         await touchSessionActivityMeta(
           runtime,
@@ -1088,55 +1299,504 @@ export function useSessionActions(): SessionActions {
     [runtime, store, assertCanManageSessions, updateSessionMetadata]
   );
 
-  const archiveSession = useCallback(
-    async (sessionId: SessionId, options?: { includeOpenedSessions?: boolean }) => {
+  const archive = useCallback(
+    async (
+      sessionId: SessionId,
+      options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets },
+      expectedSettledAt?: number
+    ) => {
       const includeOpenedSessions = options?.includeOpenedSessions === true;
       log('[session-archive] start', { sessionId, includeOpenedSessions });
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      const unwritten = runtime.pendingSends?.hasPendingCreation(sessionId) ?? false;
-      if (unwritten && !(await runtime.repo.getDocMeta(getSessionRoomId(sessionId)))?.meta?.id) {
+      // Only a creation whose metadata is not yet written decides whether there is
+      // anything to archive, and an in-flight write may yet create it. Once the
+      // metadata exists, the owner RPC still in flight is the ordinary tail below.
+      const roomId = getSessionRoomId(sessionId);
+      const metadataWritten = async () =>
+        Boolean((await runtime.repo.getDocMeta(roomId))?.meta?.id);
+      if (
+        expectedSettledAt === undefined &&
+        runtime.pendingSends?.hasPendingCreation(sessionId) === true &&
+        !(await metadataWritten())
+      ) {
         // Only a runtime-owned, uncommitted creation is cancelled here; no Repo mutation.
         if (store.get(activeWorkspaceRuntimeAtom) !== runtime)
           throw new Error('Workspace changed before archiving');
-        await runtime.pendingSends?.cancelSessions([sessionId]);
-        log('[session-archive] canceled unwritten conversation', { sessionId });
-        return;
+        await runtime.pendingSends.cancelSessions([sessionId]);
+        if (!(await metadataWritten())) {
+          log('[session-archive] canceled unwritten conversation', { sessionId });
+          return true;
+        }
       }
-      const archiveTargets = await runtime.readSessionOperationTargets(
-        sessionId,
-        includeOpenedSessions ? 'archive-tree' : 'archive'
-      );
+      const operation = includeOpenedSessions ? 'archive-tree' : 'archive';
+      const prefetched = options?.prefetchedTargets;
+      const archiveTargets =
+        prefetched &&
+        prefetched.runtime === runtime &&
+        prefetched.rootId === sessionId &&
+        !includeOpenedSessions
+          ? resolveSessionOperationTargetsFromMetas(prefetched.targets, sessionId, 'archive')
+          : await runtime.readSessionOperationTargets(sessionId, operation);
+      // A long batch must not cancel new work. Reuse the same ready snapshot as
+      // archive, including Tab activity, before any cancellation or write.
+      if (expectedSettledAt !== undefined) {
+        const [row] = buildStatusViewSessionsWithPresence(
+          archiveTargets,
+          store.get(lodyPresenceStatesAtom),
+          store.get(lodyPresenceNowMsAtom)
+        );
+        if (
+          !row ||
+          row.id !== sessionId ||
+          row.isPinned ||
+          row.settledAt !== expectedSettledAt ||
+          statusViewTier(row, getServerNow()) !== 'settled'
+        )
+          return false;
+      }
       await assertCanManageSessions(archiveTargets.map((target) => target.id));
       if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
         throw new Error('Workspace changed before archiving');
       }
-      // Held follow-ups would otherwise be written into archived conversations.
-      await runtime.pendingSends?.cancelSessions(archiveTargets.map((session) => session.id));
-      for (const session of archiveTargets) {
-        // The archived state is the whole request: the owning machine observes
-        // it, releases the runtime, and reconciles the worktree directory.
-        await updateSessionMetadata(session.id, {
-          isArchived: true,
-          status: SessionStatusFactory.idle(),
-        } as Partial<SessionMeta>);
-        if (typeof window !== 'undefined') {
-          // Cleanup failure cannot undo the accepted archive state.
-          try {
-            sendIpc('terminal.closeSession', { sessionId: session.id });
-          } catch (error) {
-            log('[session-archive] terminal cleanup failed', { sessionId: session.id, error });
-          }
+      const lifecycle = archiveLifecycle(runtime);
+      const generation = lifecycle.restores.get(sessionId) ?? 0;
+      const stillArchived = () =>
+        store.get(activeWorkspaceRuntimeAtom) === runtime &&
+        (lifecycle.restores.get(sessionId) ?? 0) === generation;
+      const targetIds = archiveTargets.map((session) => session.id);
+      // Only a held creation under these targets can commit a Tab after the scan.
+      const lateTabPossible =
+        runtime.pendingSends?.getSnapshot().some((send) => {
+          const parentId = send.creation?.parentSessionId;
+          return parentId !== undefined && targetIds.includes(parentId);
+        }) === true;
+      // Cancellation aborts this window's held work synchronously, and the archived
+      // flag makes every later Roost write refuse its target. Joining in-flight
+      // owner writes (up to their RPC deadline) and the input-storage cleanup is the
+      // tail; the archive does not wait for it, and its failure cannot undo it.
+      const cleanup = (runtime.pendingSends?.cancelSessions(targetIds) ?? Promise.resolve()).then(
+        () => true,
+        (error: unknown) => {
+          // Restore finishes a failed cancellation before un-archiving. Teardown
+          // aborts the tail of a workspace that is going away.
+          const teardown =
+            (error instanceof DOMException && error.name === 'AbortError') ||
+            store.get(activeWorkspaceRuntimeAtom) !== runtime;
+          recordClientError(
+            'session.archive_cleanup_failed',
+            error,
+            { sessionId },
+            teardown ? 'info' : 'error'
+          );
+          return false;
         }
+      );
+      let resolveWritesSettled!: () => void;
+      const writesSettled = new Promise<void>((resolve) => {
+        resolveWritesSettled = resolve;
+      });
+      for (const id of targetIds) lifecycle.cleanups.set(id, cleanup);
+      void cleanup
+        .then(async (confirmed) => {
+          if (!confirmed) return;
+          for (const id of targetIds)
+            if (lifecycle.cleanups.get(id) === cleanup) lifecycle.cleanups.delete(id);
+          if (lateTabPossible) {
+            await writesSettled;
+            await archiveLateCreatedTabs(
+              runtime,
+              archiveTargets,
+              operation,
+              stillArchived,
+              updateSessionMetadata
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          recordClientError('session.archive_late_tabs_failed', error, { sessionId }, 'warn');
+        });
+      try {
+        for (const id of targetIds) await writeSessionArchived(updateSessionMetadata, id);
+      } finally {
+        resolveWritesSettled();
+        // Start persistence now rather than after the meta debounce; nothing waits
+        // for it, so unrelated dirty documents never delay the archive.
+        flushArchiveInBackground(runtime, store, `archive-flush-failed:${sessionId}`, {
+          sessionId,
+        });
       }
-      await runtime.repo.flush();
+
       log('[session-archive] archived', {
         sessionId,
         targetSessionIds: archiveTargets.map((session) => session.id),
       });
+      return true;
     },
     [runtime, store, assertCanManageSessions, updateSessionMetadata]
+  );
+
+  const archiveBatch = useCallback(
+    async (
+      items: readonly { id: SessionId; settledAt?: number }[],
+      options?: ArchiveBatchOptions
+    ): Promise<ArchiveBatchResult> => {
+      const archived = new Set<SessionId>();
+      if (items.length === 0) return { archived };
+      if (!runtime) throw new Error('Runtime not ready');
+
+      const seenIds = new Set<SessionId>();
+      const uniqueItems: Array<{ id: SessionId; settledAt?: number }> = [];
+      for (const item of items) {
+        if (seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        uniqueItems.push(item);
+      }
+
+      const chunkSize = Math.max(1, Math.floor(options?.chunkSize ?? ARCHIVE_BATCH_CHUNK_SIZE));
+      const yieldBatch = options?.yieldBatch ?? yieldToNextPaint;
+      const scanYielder = createScanYielder();
+      const targetIndex = runtime.openSessionArchiveTargetIndex
+        ? await runtime.openSessionArchiveTargetIndex({ yieldSlice: scanYielder.yield })
+        : null;
+      let firstError: unknown;
+      const archivePatch = {
+        isArchived: true,
+        status: SessionStatusFactory.idle(),
+      } as Partial<SessionMeta>;
+
+      try {
+        for (let offset = 0; offset < uniqueItems.length; offset += chunkSize) {
+          if (store.get(activeWorkspaceRuntimeAtom) !== runtime) break;
+          const rawChunk = uniqueItems.slice(offset, offset + chunkSize);
+          const candidateItems = options?.canArchive
+            ? rawChunk.filter((item) => options.canArchive!(item.id))
+            : rawChunk;
+          if (candidateItems.length === 0) {
+            if (offset + chunkSize < uniqueItems.length) await yieldBatch();
+            continue;
+          }
+
+          // Uncommitted pending creations (non-settled bulk archive) keep the single-item
+          // path because cancellation decides whether any metadata was ever written.
+          const repoItems: Array<{ id: SessionId; settledAt?: number }> = [];
+          const chunkArchivedRoots: SessionId[] = [];
+          for (const item of candidateItems) {
+            if (
+              item.settledAt === undefined &&
+              runtime.pendingSends?.hasPendingCreation(item.id) === true
+            ) {
+              try {
+                if (await archive(item.id)) {
+                  archived.add(item.id);
+                  chunkArchivedRoots.push(item.id);
+                }
+              } catch (error) {
+                firstError ??= error;
+              }
+              continue;
+            }
+            repoItems.push(item);
+          }
+
+          if (repoItems.length > 0 && store.get(activeWorkspaceRuntimeAtom) === runtime) {
+            const rootIds = repoItems.map((item) => item.id);
+            let targetsByRoot: Map<SessionId, [SessionMeta, ...SessionMeta[]]>;
+            let errorsByRoot: Map<SessionId, Error>;
+
+            if (targetIndex) {
+              ({ targetsByRoot, errorsByRoot } = await targetIndex.readTargetsForRoots(rootIds));
+            } else {
+              targetsByRoot = new Map();
+              errorsByRoot = new Map();
+              await Promise.all(
+                rootIds.map(async (rootId) => {
+                  try {
+                    targetsByRoot.set(
+                      rootId,
+                      await runtime.readSessionOperationTargets(rootId, 'archive')
+                    );
+                  } catch (error) {
+                    errorsByRoot.set(
+                      rootId,
+                      error instanceof Error ? error : new Error(String(error))
+                    );
+                  }
+                })
+              );
+            }
+
+            for (const error of errorsByRoot.values()) firstError ??= error;
+
+            const presenceStates = store.get(lodyPresenceStatesAtom);
+            const presenceNowMs = store.get(lodyPresenceNowMsAtom);
+            const nowMs = getServerNow();
+            const eligibleGroups: Array<{
+              rootId: SessionId;
+              targets: [SessionMeta, ...SessionMeta[]];
+            }> = [];
+
+            for (const item of repoItems) {
+              const groupTargets = targetsByRoot.get(item.id);
+              if (!groupTargets) continue;
+              if (groupTargets.every((session) => session.isArchived === true)) continue;
+              if (item.settledAt !== undefined) {
+                const [row] = buildStatusViewSessionsWithPresence(
+                  groupTargets,
+                  presenceStates,
+                  presenceNowMs
+                );
+                if (
+                  !row ||
+                  row.id !== item.id ||
+                  row.isPinned ||
+                  row.settledAt !== item.settledAt ||
+                  statusViewTier(row, nowMs) !== 'settled'
+                ) {
+                  continue;
+                }
+              }
+              eligibleGroups.push({ rootId: item.id, targets: groupTargets });
+            }
+
+            if (eligibleGroups.length > 0 && store.get(activeWorkspaceRuntimeAtom) === runtime) {
+              const allTargetIds = [
+                ...new Set(eligibleGroups.flatMap((group) => group.targets.map((s) => s.id))),
+              ];
+              let authorizedGroups = eligibleGroups;
+              try {
+                await assertCanManageSessions(allTargetIds);
+              } catch (batchGuardError) {
+                // One unmanageable session must not block the rest of the chunk.
+                // Check groups concurrently, then re-verify the surviving set in
+                // one batch immediately before writing so no target's authority
+                // can go stale across sequential awaits.
+                const checks = await Promise.allSettled(
+                  eligibleGroups.map((group) =>
+                    assertCanManageSessions(group.targets.map((s) => s.id))
+                  )
+                );
+                authorizedGroups = [];
+                for (let i = 0; i < checks.length; i++) {
+                  const outcome = checks[i]!;
+                  if (outcome.status === 'fulfilled') {
+                    authorizedGroups.push(eligibleGroups[i]!);
+                  } else {
+                    firstError ??= outcome.reason;
+                  }
+                }
+                if (
+                  authorizedGroups.length > 0 &&
+                  store.get(activeWorkspaceRuntimeAtom) === runtime
+                ) {
+                  try {
+                    await assertCanManageSessions([
+                      ...new Set(
+                        authorizedGroups.flatMap((group) => group.targets.map((s) => s.id))
+                      ),
+                    ]);
+                  } catch (recheckError) {
+                    firstError ??= recheckError;
+                    authorizedGroups = [];
+                  }
+                }
+                if (authorizedGroups.length === 0) firstError ??= batchGuardError;
+              }
+
+              if (
+                authorizedGroups.length > 0 &&
+                store.get(activeWorkspaceRuntimeAtom) === runtime
+              ) {
+                const authorizedTargetIds = [
+                  ...new Set(authorizedGroups.flatMap((group) => group.targets.map((s) => s.id))),
+                ];
+                const lifecycle = archiveLifecycle(runtime);
+                const pendingSnapshot = runtime.pendingSends?.getSnapshot() ?? [];
+                const activePendingSessionIds = new Set<SessionId>();
+                const pendingCreationParentIds = new Set<SessionId>();
+                for (const send of pendingSnapshot) {
+                  activePendingSessionIds.add(send.sessionId);
+                  if (send.creation?.parentSessionId) {
+                    activePendingSessionIds.add(send.creation.parentSessionId);
+                    pendingCreationParentIds.add(send.creation.parentSessionId);
+                  }
+                }
+
+                let resolveWritesSettled!: () => void;
+                const writesSettled = new Promise<void>((resolve) => {
+                  resolveWritesSettled = resolve;
+                });
+
+                const startCleanup = (ids: readonly SessionId[]): Promise<boolean> => {
+                  const cleanup = (
+                    runtime.pendingSends?.cancelSessions(ids) ?? Promise.resolve()
+                  ).then(
+                    () => true,
+                    (error: unknown) => {
+                      const teardown =
+                        (error instanceof DOMException && error.name === 'AbortError') ||
+                        store.get(activeWorkspaceRuntimeAtom) !== runtime;
+                      recordClientError(
+                        'session.archive_cleanup_failed',
+                        error,
+                        { sessionCount: ids.length },
+                        teardown ? 'info' : 'error'
+                      );
+                      return false;
+                    }
+                  );
+                  for (const id of ids) lifecycle.cleanups.set(id, cleanup);
+                  void cleanup.then((confirmed) => {
+                    if (!confirmed) return;
+                    for (const id of ids) {
+                      if (lifecycle.cleanups.get(id) === cleanup) lifecycle.cleanups.delete(id);
+                    }
+                  });
+                  return cleanup;
+                };
+
+                // Keep one shared storage cancellation for idle sessions, while isolating
+                // any session with active local/in-flight sends so its slow RPC never
+                // delays restoring an unrelated session from the same chunk.
+                const activeIds: SessionId[] = [];
+                const idleIds: SessionId[] = [];
+                for (const id of authorizedTargetIds) {
+                  if (activePendingSessionIds.has(id)) activeIds.push(id);
+                  else idleIds.push(id);
+                }
+                const cleanupById = new Map<SessionId, Promise<boolean>>();
+                if (idleIds.length > 0) {
+                  const sharedCleanup = startCleanup(idleIds);
+                  for (const id of idleIds) cleanupById.set(id, sharedCleanup);
+                }
+                for (const id of activeIds) {
+                  cleanupById.set(id, startCleanup([id]));
+                }
+
+                for (const group of authorizedGroups) {
+                  const hasLateTab = group.targets.some((session) =>
+                    pendingCreationParentIds.has(session.id)
+                  );
+                  if (!hasLateTab) continue;
+                  const generation = lifecycle.restores.get(group.rootId) ?? 0;
+                  const stillArchived = () =>
+                    store.get(activeWorkspaceRuntimeAtom) === runtime &&
+                    (lifecycle.restores.get(group.rootId) ?? 0) === generation;
+                  const groupCleanups = [
+                    ...new Set(
+                      group.targets.flatMap((session) => {
+                        const c = cleanupById.get(session.id);
+                        return c ? [c] : [];
+                      })
+                    ),
+                  ];
+                  void Promise.all(groupCleanups)
+                    .then(async (outcomes) => {
+                      if (outcomes.includes(false)) return;
+                      await writesSettled;
+                      await archiveLateCreatedTabs(
+                        runtime,
+                        group.targets,
+                        'archive',
+                        stillArchived,
+                        updateSessionMetadata
+                      );
+                    })
+                    .catch((error: unknown) => {
+                      recordClientError(
+                        'session.archive_late_tabs_failed',
+                        error,
+                        { sessionId: group.rootId },
+                        'warn'
+                      );
+                    });
+                }
+
+                const writeResults = new Map<SessionId, boolean>();
+                try {
+                  await withBatchedLocalDocMetaEvents(runtime.repo, async () => {
+                    const settled = await Promise.allSettled(
+                      authorizedTargetIds.map(async (id) => {
+                        await runtime.writer.upsertDocMeta(getSessionRoomId(id), archivePatch);
+                        closeSessionTerminalBestEffort(id);
+                        return id;
+                      })
+                    );
+                    for (let i = 0; i < settled.length; i++) {
+                      const id = authorizedTargetIds[i]!;
+                      const outcome = settled[i]!;
+                      if (outcome.status === 'fulfilled') {
+                        writeResults.set(id, true);
+                      } else {
+                        writeResults.set(id, false);
+                        firstError ??= outcome.reason;
+                      }
+                    }
+                  });
+                } finally {
+                  resolveWritesSettled();
+                  flushArchiveInBackground(runtime, store, 'archive-batch-flush-failed', {
+                    sessionCount: authorizedTargetIds.length,
+                  });
+                }
+
+                for (const group of authorizedGroups) {
+                  if (writeResults.get(group.rootId)) {
+                    archived.add(group.rootId);
+                    chunkArchivedRoots.push(group.rootId);
+                  }
+                }
+              }
+            }
+          }
+
+          if (chunkArchivedRoots.length > 0) {
+            options?.onBatchArchived?.(chunkArchivedRoots);
+          }
+
+          if (
+            offset + chunkSize < uniqueItems.length &&
+            store.get(activeWorkspaceRuntimeAtom) === runtime
+          ) {
+            await yieldBatch();
+          }
+        }
+      } finally {
+        targetIndex?.close();
+        scanYielder.close();
+      }
+
+      log('[session-archive] batch archived', {
+        requestedCount: uniqueItems.length,
+        archivedCount: archived.size,
+      });
+      return { archived, ...(firstError !== undefined ? { firstError } : {}) };
+    },
+    [runtime, store, archive, assertCanManageSessions, updateSessionMetadata]
+  );
+
+  const archiveSession = useCallback<SessionActions['archiveSession']>(
+    async (sessionId, options) => {
+      await archive(sessionId, options);
+    },
+    [archive]
+  );
+  const archiveSettledSession = useCallback(
+    (sessionId: SessionId, settledAt: number) => archive(sessionId, undefined, settledAt),
+    [archive]
+  );
+  const archiveSettledSessions = useCallback<SessionActions['archiveSettledSessions']>(
+    (targets, options) => archiveBatch(targets, options),
+    [archiveBatch]
+  );
+  const archiveSessions = useCallback<SessionActions['archiveSessions']>(
+    (sessionIds, options) =>
+      archiveBatch(
+        sessionIds.map((id) => ({ id })),
+        options
+      ),
+    [archiveBatch]
   );
 
   const restoreSession = useCallback(
@@ -1146,10 +1806,31 @@ export function useSessionActions(): SessionActions {
         throw new Error('Runtime not ready');
       }
 
+      // From here on, a late-Tab repair of an earlier archive of this root stops.
+      const lifecycle = archiveLifecycle(runtime);
+      lifecycle.restores.set(sessionId, (lifecycle.restores.get(sessionId) ?? 0) + 1);
+
       const restoreTargets = await runtime.readSessionOperationTargets(sessionId, 'restore');
       await assertCanManageSessions(restoreTargets.map((target) => target.id));
       const [sessionMeta] = restoreTargets;
       await assertArchivedLocalProjectCanRestore(runtime, sessionMeta);
+      // Archive cancels pending input only after its commit. Only a cleanup this
+      // runtime has not confirmed can leave stored input that un-archiving would make
+      // deliverable: wait for one still running, retry a failed one, and refuse
+      // restore while it cannot complete. Other restores never touch input storage.
+      const cleanups = restoreTargets.flatMap((session) => {
+        const cleanup = lifecycle.cleanups.get(session.id);
+        return cleanup ? [cleanup] : [];
+      });
+      if (cleanups.length > 0 && (await Promise.all(cleanups)).includes(false)) {
+        const ids = restoreTargets.map((session) => session.id);
+        try {
+          await runtime.pendingSends?.cancelSessions(ids);
+        } catch (error) {
+          throw new ArchivedInputCleanupPendingError(error);
+        }
+        for (const id of ids) lifecycle.cleanups.delete(id);
+      }
       if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
         throw new Error('Workspace changed before restoring');
       }
@@ -1215,7 +1896,7 @@ export function useSessionActions(): SessionActions {
     async (sessionId: SessionId, includeOpened: boolean): Promise<SessionMeta[]> => {
       if (!runtime) throw new Error('Runtime not ready');
       if (includeOpened) {
-        const tree = await runtime.readSessionOperationTargets(sessionId, 'archive-tree');
+        const tree = [...(await readWarmArchiveTreeTargets(store, runtime, sessionId))];
         if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
           throw new Error('Workspace changed during session operation');
         }
@@ -1240,22 +1921,31 @@ export function useSessionActions(): SessionActions {
       const preferred: SessionId[] = [];
       for (const write of writes) {
         if (write.type !== 'session') continue;
-        (write.access === 'manage' ? managed : preferred).push(write.sessionId as SessionId);
+        if (write.access === 'prefer') preferred.push(write.sessionId as SessionId);
+        if (
+          write.access === 'manage' ||
+          'settledAt' in write.patch ||
+          'snoozedUntil' in write.patch
+        ) {
+          managed.push(write.sessionId as SessionId);
+        }
       }
       if (managed.length > 0) await assertCanManageSessions(managed);
       if (preferred.length > 0) await assertReadablePreferences(preferred);
-      for (const write of writes) {
-        if (write.type === 'session') {
-          await runtime.writer.upsertDocMeta(
-            getSessionRoomId(write.sessionId as SessionId),
-            statusViewPatchToMeta(write.patch) as RepoDocMetaPatch
-          );
-        } else if (write.type === 'putSection') {
-          await writeWorkspacePinSection(runtime, write.section);
-        } else {
-          await deleteWorkspacePinSection(runtime, write.sectionId);
-        }
-      }
+      await Promise.all(
+        writes.map((write) => {
+          if (write.type === 'session') {
+            return runtime.writer.upsertDocMeta(
+              getSessionRoomId(write.sessionId as SessionId),
+              statusViewPatchToMeta(write.patch) as RepoDocMetaPatch
+            );
+          }
+          if (write.type === 'putSection') {
+            return writeWorkspacePinSection(runtime, write.section);
+          }
+          return deleteWorkspacePinSection(runtime, write.sectionId);
+        })
+      );
     },
     [runtime, assertCanManageSessions, assertReadablePreferences]
   );
@@ -1264,12 +1954,28 @@ export function useSessionActions(): SessionActions {
     async (requested: StatusViewCommand, state?: StatusViewState) => {
       if (!runtime) throw new Error('Runtime not ready');
       let command = requested;
-      const base = state ?? emptyStatusViewState();
+      const isVisiblePartitionCommand = command.type === 'snooze' || command.type === 'settle';
+      const commandSessionId = 'sessionId' in command ? command.sessionId : undefined;
+      const activeVisibleState =
+        !state && isVisiblePartitionCommand
+          ? readActiveStatusViewState(store, runtime.workspaceId)
+          : null;
+      const base =
+        state ??
+        (activeVisibleState &&
+        commandSessionId !== undefined &&
+        activeVisibleState.sessions.some((session) => session.id === commandSessionId)
+          ? activeVisibleState
+          : emptyStatusViewState());
       const listed = new Set(base.sessions.map((session) => session.id));
       let reached: SessionMeta[] = [];
       switch (command.type) {
         case 'snooze':
         case 'settle':
+          if (!listed.has(command.sessionId)) {
+            reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
+          }
+          break;
         case 'moveToFocus':
           reached = await readSessionMetas(command.sessionId as SessionId, command.includeOpened);
           break;
@@ -1305,9 +2011,18 @@ export function useSessionActions(): SessionActions {
         default:
           break;
       }
-      const related = statusViewSessionsFromMetas(reached, {
-        keepArchivedId: 'sessionId' in command ? command.sessionId : undefined,
-      }).filter((session) => !listed.has(session.id));
+      const related = (
+        isVisiblePartitionCommand
+          ? buildStatusViewSessionsWithPresence(
+              reached,
+              store.get(lodyPresenceStatesAtom),
+              store.get(lodyPresenceNowMsAtom),
+              { keepArchivedId: 'sessionId' in command ? command.sessionId : undefined }
+            )
+          : statusViewSessionsFromMetas(reached, {
+              keepArchivedId: 'sessionId' in command ? command.sessionId : undefined,
+            })
+      ).filter((session) => !listed.has(session.id));
       const writes = planStatusViewCommand(
         { ...base, related: [...(base.related ?? []), ...related] },
         command,
@@ -1447,6 +2162,9 @@ export function useSessionActions(): SessionActions {
     setSessionParentConversation,
     deleteSessions,
     archiveSession,
+    archiveSettledSession,
+    archiveSettledSessions,
+    archiveSessions,
     setTreeCollaborationStopped,
     restoreSession,
     deleteArchivedSession,

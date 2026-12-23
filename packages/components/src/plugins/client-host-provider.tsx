@@ -10,6 +10,7 @@ import { PluginCatalogSubscriber } from './catalog-subscriber';
 import { setBuiltinClientPluginEnabled } from './builtins/catalog';
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from 'react';
 import { ClientPluginHost, type ClientInstallation } from './client-host';
+import { PluginFileIcons } from './shell-surfaces';
 import { pluginSafeMode } from './safe-mode';
 interface InternalExtensionTarget {
   workspaceId: string;
@@ -64,6 +65,7 @@ export class WorkspaceClientPlugins {
   private revision = 0;
   private listeners = new Set<() => void>();
   private online = new Set<string>();
+  private localOnly = new Set<string>();
   constructor(
     readonly workspaceId: string,
     readonly storageNamespace: string
@@ -112,6 +114,9 @@ export class WorkspaceClientPlugins {
   setOnlineMachines(ids: readonly string[]) {
     this.online = new Set(ids);
   }
+  setLocalOnlyMachines(ids: readonly string[]) {
+    this.localOnly = new Set(ids);
+  }
   machineOnline(id: string) {
     return this.online.has(id);
   }
@@ -139,15 +144,35 @@ export class WorkspaceClientPlugins {
       candidates[0]
     );
   }
-  resolveMachine(plugin: string, machine: string) {
+  /**
+   * Resolves the installation that owns one machine's behavior for an extension.
+   * A workspace installation of the same extension names a machine too, and it comes
+   * first in the catalog, but it has no port; only a machine installation owns that
+   * daemon's calls and machine-scoped configuration.
+   */
+  resolveMachine(
+    plugin: string,
+    machine: string,
+    { allowDisabled = false }: { allowDisabled?: boolean } = {}
+  ) {
     if (this.disposed || pluginSafeMode()) throw Error('Extension unavailable');
     if (!this.online.has(machine))
       throw Object.assign(Error('Machine offline'), { code: 'machine_offline' });
-    const entry = this.catalog.find(
-      (entry) => entry.pluginId === plugin && entry.dev.machineId === machine && entry.enabled
+    const candidates = this.catalog.filter(
+      (entry) =>
+        entry.pluginId === plugin &&
+        entry.sourceKey !== 'workspace' &&
+        entry.dev.machineId === machine &&
+        (allowDisabled || entry.enabled)
     );
-    if (!entry)
+    const entry = candidates.find((candidate) => candidate.machinePort) ?? candidates[0];
+    if (!entry) {
+      if (this.localOnly.has(machine))
+        throw Object.assign(Error('Configure this extension on the selected machine'), {
+          code: 'local_only',
+        });
       throw Object.assign(Error('Extension unavailable on machine'), { code: 'not_found' });
+    }
     return entry;
   }
   async update(entries: readonly ClientCatalogInstallation[]) {
@@ -273,7 +298,7 @@ export function ClientPluginHostProvider({
             <PluginCatalogSubscriber />
           </>
         )}
-        {children}
+        <PluginFileIcons workspaceId={owner?.workspaceId}>{children}</PluginFileIcons>
       </PluginSecretEditorProvider>
     </Context.Provider>
   );

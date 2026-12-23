@@ -1,6 +1,18 @@
 import { createHash } from 'node:crypto';
 import type { RateLimitsSnapshot } from 'acp-extension-core';
-import type { SessionId, SessionTurnInputConfig, SessionContextWindowUsage } from '@lody/shared';
+import type {
+  AcpCommandSummary,
+  SessionId,
+  SessionTurnInputConfig,
+  SessionContextWindowUsage,
+  SessionPromptCacheObservation,
+} from '@lody/shared';
+
+/** A same-named skill takes precedence when the client expands slash commands. */
+export function supportsNativeCompact(commands: readonly AcpCommandSummary[] | undefined): boolean {
+  const matches = commands?.filter(({ name }) => name === 'compact' || name === '/compact');
+  return !!matches?.length && matches.every(({ kind }) => kind !== 'skill');
+}
 
 export type ProviderBinding = { bindingId: string; fingerprint: string };
 
@@ -62,6 +74,8 @@ export type SessionAutomationObservation = {
   finalized: boolean;
   capacity?: RateLimitsSnapshot;
   context?: SessionContextWindowUsage;
+  /** Agent-reported prompt-cache facts (Sorbet usage metadata); absent when the agent does not publish them. */
+  promptCache?: SessionPromptCacheObservation;
   observedAt: number;
 };
 export type AutomationObservationSink = {

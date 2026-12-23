@@ -108,6 +108,93 @@ void test('the effective Nightly builder config registers only Nightly and prese
   }
 })
 
+void test('resolved OSS, Cloud, and Nightly macOS builder configs declare Local Network usage without Bonjour', async (t) => {
+  const repoRoot = fileURLToPath(new URL('../../', import.meta.url))
+  const electronDir = path.join(repoRoot, 'apps/electron')
+  const electronRequire = createRequire(path.join(electronDir, 'package.json'))
+  const builderRequire = createRequire(electronRequire.resolve('electron-builder'))
+  const { getConfig, validateConfiguration } = builderRequire(
+    'app-builder-lib/out/util/config/config.js'
+  )
+  const tempDir = mkdtempSync(path.join(tmpdir(), 'lody-macos-local-network-config-'))
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }))
+
+  const assertLocalNetworkExtendInfo = (resolvedConfig, expectedAppId, expectedFeedUrl) => {
+    assert.equal(resolvedConfig.appId, expectedAppId)
+    assert.equal(typeof resolvedConfig.mac?.extendInfo?.NSLocalNetworkUsageDescription, 'string')
+    assert.ok(resolvedConfig.mac.extendInfo.NSLocalNetworkUsageDescription.trim().length > 0)
+    assert.equal(resolvedConfig.mac.extendInfo.NSBonjourServices, undefined)
+    assert.equal(resolvedConfig.mac.extendInfo.SUFeedURL, expectedFeedUrl)
+  }
+
+  // OSS local packaging extends electron-builder.yml and overrides SUFeedURL.
+  const ossExtendingPath = path.join(tempDir, 'oss-electron-builder.json')
+  writeFileSync(
+    ossExtendingPath,
+    JSON.stringify({
+      extends: path.join(electronDir, 'electron-builder.yml'),
+      mac: { extendInfo: { SUFeedURL: 'https://updates.example.com/oss/appcast.xml' } }
+    }),
+    'utf8'
+  )
+  const ossConfig = await getConfig(electronDir, ossExtendingPath, null)
+  await validateConfiguration(ossConfig, { isEnabled: false })
+  assertLocalNetworkExtendInfo(
+    ossConfig,
+    'dev.loro.lody.oss',
+    'https://updates.example.com/oss/appcast.xml'
+  )
+
+  // Stable Cloud packaging extends electron-builder.cloud.yml and overrides SUFeedURL.
+  const cloudExtendingPath = path.join(tempDir, 'cloud-electron-builder.json')
+  const cloudGenerated = createElectronBuilderConfig({
+    baseConfigPath: path.join(electronDir, 'electron-builder.cloud.yml'),
+    repoRoot,
+    version: '1.2.3',
+    includeReleaseInfo: false,
+    updateBaseUrl: 'https://updates.example.com/production',
+    updateChannel: 'latest',
+    sparkleAppcastUrl: 'https://updates.example.com/production/appcast.xml'
+  })
+  writeFileSync(cloudExtendingPath, JSON.stringify(cloudGenerated), 'utf8')
+  const cloudConfig = await getConfig(electronDir, cloudExtendingPath, null)
+  await validateConfiguration(cloudConfig, { isEnabled: false })
+  assertLocalNetworkExtendInfo(
+    cloudConfig,
+    'ai.lody.desktop',
+    'https://updates.example.com/production/appcast.xml'
+  )
+
+  // Nightly packaging merges mac.extendInfo directly into the generated config.
+  const nightlyProfile = resolveElectronReleaseProfile({
+    environment: 'production',
+    baseVersion: '0.89.4',
+    env: {
+      LODY_RELEASE_CHANNEL: 'nightly',
+      LODY_NIGHTLY_BUILD_NUMBER: '42',
+      LODY_NIGHTLY_VERSION: '0.90.0-nightly.0',
+      LODY_SOURCE_SHA: 'b'.repeat(40),
+      LODY_BUILD_TIMESTAMP: '2026-09-23T00:00:00.000Z',
+      LODY_BUILD_RUN_ID: '123'
+    }
+  })
+  const nightlyConfig = createElectronBuilderConfig({
+    baseConfigPath: path.join(electronDir, 'electron-builder.cloud.yml'),
+    repoRoot,
+    version: nightlyProfile.version,
+    releaseProfile: nightlyProfile,
+    updateBaseUrl: 'https://updates.example.com/production/nightly',
+    updateChannel: 'nightly',
+    sparkleAppcastUrl: 'https://updates.example.com/production/nightly/appcast.xml'
+  })
+  await validateConfiguration(nightlyConfig, { isEnabled: false })
+  assertLocalNetworkExtendInfo(
+    nightlyConfig,
+    'ai.lody.desktop.nightly',
+    'https://updates.example.com/production/nightly/appcast.xml'
+  )
+})
+
 function createFixture() {
   const repoRoot = mkdtempSync(path.join(tmpdir(), 'lody-update-changelog-test-'))
   const changelogRoot = path.join(repoRoot, 'site-docs', 'content', 'changelog')

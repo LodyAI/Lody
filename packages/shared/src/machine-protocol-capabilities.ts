@@ -28,6 +28,8 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetProvidersRemote: 'sorbetProvidersRemote',
   sorbetHostSettings: 'sorbetHostSettings',
   sorbetHostSettingsRemote: 'sorbetHostSettingsRemote',
+  sorbetPlugins: 'sorbetPlugins',
+  sorbetPluginsRemote: 'sorbetPluginsRemote',
   sorbetRemoteRpc: 'sorbetRemoteRpc',
   localProjectHistoryProvider: 'localProjectHistoryProvider',
   codexAuthProfiles: 'codexAuthProfiles',
@@ -46,6 +48,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectCreateDirectory: 'localProjectCreateDirectory',
   localProjectBranchListing: 'localProjectBranchListing',
   providerSetup: 'providerSetup',
+  managedRuntimeUpdates: 'managedRuntimeUpdates',
   schedules: 'schedules',
   managedCloudSchedules: 'managedCloudSchedules',
   sessionAutomations: 'sessionAutomations',
@@ -77,6 +80,22 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   codeCollabAllChangesScope: 'codeCollabAllChangesScope',
   codeCollabDiffBlobs: 'codeCollabDiffBlobs',
   codeCollabOnDemandQueries: 'codeCollabOnDemandQueries',
+  codeCollabV3LocalBrowse: 'codeCollabV3LocalBrowse',
+  codeCollabV3LocalDiffList: 'codeCollabV3LocalDiffList',
+  codeCollabV3LocalFiles: 'codeCollabV3LocalFiles',
+  codeCollabV3LocalDiff: 'codeCollabV3LocalDiff',
+  codeCollabV3LocalSave: 'codeCollabV3LocalSave',
+  codeCollabV3LocalBinary: 'codeCollabV3LocalBinary',
+  codeCollabV3StreamsBrowse: 'codeCollabV3StreamsBrowse',
+  codeCollabV3StreamsDiffList: 'codeCollabV3StreamsDiffList',
+  codeCollabV3StreamsFiles: 'codeCollabV3StreamsFiles',
+  codeCollabV3StreamsDiff: 'codeCollabV3StreamsDiff',
+  codeCollabV3StreamsSave: 'codeCollabV3StreamsSave',
+  codeCollabV3E2eeBrowse: 'codeCollabV3E2eeBrowse',
+  codeCollabV3E2eeDiffList: 'codeCollabV3E2eeDiffList',
+  codeCollabV3E2eeFiles: 'codeCollabV3E2eeFiles',
+  codeCollabV3E2eeDiff: 'codeCollabV3E2eeDiff',
+  codeCollabV3E2eeSave: 'codeCollabV3E2eeSave',
   sessionHistory: 'sessionHistory',
   sessionHistoryIncremental: 'sessionHistoryIncremental',
   sessionHistorySubscription: 'sessionHistorySubscription',
@@ -94,7 +113,9 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
   sessionTitleRegeneration: 'sessionTitleRegeneration',
+  gitHostControl: 'gitHostControl',
   sessionAgentSwitch: 'sessionAgentSwitch',
+  machineAgentConfig: 'machineAgentConfig',
 } as const;
 
 export const AGENT_ACCOUNT_PROFILES_PROTOCOL_VERSION = 1;
@@ -108,12 +129,22 @@ export const E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION = 1;
 export const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION = 1;
 /** Encrypted workspace Roost history syncs directly over `lody-ec` Streams (`LSCE v2` `roost-update`). */
 export const E2EE_ROOST_STREAMS_PROTOCOL_VERSION = 1;
+/**
+ * This machine keeps its Agent configurations itself and changes them only through
+ * `machine/agent-config`; rows written to its shared document have no effect. Advertised per
+ * workspace, so it is not in `CURRENT_MACHINE_PROTOCOL_CAPABILITIES`.
+ */
+export const MACHINE_AGENT_CONFIG_PROTOCOL_VERSION = 1;
 export const SESSION_DIRECTORY_LISTING_PROTOCOL_VERSION = 1;
 
 export const OPERATION_INBOX_PROTOCOL_VERSION = 2;
-// v1 serves identity providers (Nowledge Mem). v2 adds account providers
-// (EverMe): sign-in, install, connect/disconnect; v3 adds uninstall.
-export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 3;
+/**
+ * v1 serves identity providers (Nowledge Mem). v2 adds account providers
+ * (EverMe): sign-in, install, connect/disconnect; v3 adds uninstall; v4 lets
+ * an explicit refresh ask a provider that caches its probe for a fresh read.
+ */
+export const MEMORY_PROVIDERS_PROTOCOL_VERSION = 4;
+const MEMORY_PROVIDER_UNINSTALL_PROTOCOL_VERSION = 3;
 const ACCOUNT_MEMORY_PROVIDERS_PROTOCOL_VERSION = 2;
 const MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION = 1;
 export const MCP_TOOL_DISCOVERY_PROTOCOL_VERSION = 1;
@@ -138,16 +169,23 @@ export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
 export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
 /** Update patches may null `defaultChildModel`/`approvalReviewer` to clear them; older daemons reject null. */
 export const SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION = 3;
+/** Host settings carry optional `locale` (nullable in updates to clear to system locale); older daemons reject it. */
+export const SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION = 4;
+/** Get/update carry the `tools` execution policy (read/search/edit); older daemons reject the field and `includeTools`. */
+export const SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION = 5;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
+/** `sorbet/plugins-{scan,config-get,config-update,entry-configure}` over Local Machine RPC. */
+export const SORBET_PLUGINS_PROTOCOL_VERSION = 1;
+/** The encrypted feature path forwards the same machine-wide Sorbet plugins methods. */
+export const SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION = SORBET_PLUGINS_PROTOCOL_VERSION;
 /** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */
 export const SORBET_REMOTE_RPC_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION = 1;
 
 /**
  * Encrypted `machine/acp-interaction`. v2: its secret keys and envelopes are
- * `rpc-secret` v2 (X-Wing) only. Clients require exactly this version, so a
- * v1 peer on either side refuses instead of falling back to P-256.
+ * `rpc-secret` (X-Wing). Clients require exactly this version.
  */
 export const E2EE_ACP_INTERACTION_PROTOCOL_VERSION = 2;
 export const ACP_AUTHENTICATION_INTERACTIONS_PROTOCOL_VERSION = 2;
@@ -165,7 +203,9 @@ const SCHEDULES_PROMPT_PROTOCOL_VERSION = 2;
 const SCHEDULED_MESSAGES_PROTOCOL_VERSION = 3;
 // v4 supports optional per-schedule `mcpServerIds` selection on `ScheduleDefinition`.
 const SCHEDULE_MCP_PROTOCOL_VERSION = 4;
-export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_MCP_PROTOCOL_VERSION;
+// v5 supports optional Agent Role binding on `ScheduleDefinition.agent`.
+const SCHEDULE_AGENT_ROLE_PROTOCOL_VERSION = 5;
+export const SCHEDULES_PROTOCOL_VERSION = SCHEDULE_AGENT_ROLE_PROTOCOL_VERSION;
 export const MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION = 1;
 export const PREPARED_SESSION_INPUT_PROTOCOL_VERSION = 1;
 export const MESSAGE_QUOTES_PROTOCOL_VERSION = 1;
@@ -189,6 +229,22 @@ export const CODE_COLLAB_ALL_CHANGES_SCOPE_PROTOCOL_VERSION = 1;
 export const CODE_COLLAB_DIFF_BLOBS_PROTOCOL_VERSION = 1;
 /** Daemon serves pure-read on-demand session queries (`code-collab/search-files`, `code-collab/list-dir`, `code-collab/check-paths`). */
 export const CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_BROWSE_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_DIFF_LIST_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_FILES_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_DIFF_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_SAVE_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_LOCAL_BINARY_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_STREAMS_BROWSE_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_STREAMS_DIFF_LIST_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_STREAMS_FILES_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_STREAMS_DIFF_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_STREAMS_SAVE_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_E2EE_BROWSE_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_E2EE_DIFF_LIST_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_E2EE_FILES_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_E2EE_DIFF_PROTOCOL_VERSION = 1;
+export const CODE_COLLAB_V3_E2EE_SAVE_PROTOCOL_VERSION = 1;
 /** v5 switches Roost history pages and incremental deltas to message-ID keys without global position/count. */
 export const SESSION_HISTORY_PROTOCOL_VERSION = 5;
 export const SESSION_HISTORY_INCREMENTAL_PROTOCOL_VERSION = 2;
@@ -206,8 +262,15 @@ export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 /** `local-project/list-skills` / `list-global-skills` accept `knownFingerprint`. */
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
+const LOCAL_PROJECT_SKILLS_DISPLAY_NAMES_PROTOCOL_VERSION = 2;
 /** Daemon answers `session/generate-title` to draft a title from recent session history. */
 export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
+/** Base `machine/git-host-control` protocol (list/discover/upsert/remove/test). */
+export const GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION = 1;
+/** `machine/git-host-control` v2 (MR details/actions, repo/branch browsing, and managed GitLab worktrees). */
+export const GIT_HOST_CONTROL_MR_PROTOCOL_VERSION = 2;
+/** Daemon answers `machine/git-host-control` v3 (adds read-only `list-github-prs` and `list-gitlab-mrs` overview queries). */
+export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 3;
 /** Daemon supports switching to another Agent Config on the same machine for the next turn. */
 export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 
@@ -231,6 +294,16 @@ export function machineSupportsProtocolCapability(
   return getMachineProtocolCapabilityVersion(machine, capability) >= minimumVersion;
 }
 
+export function machineOwnsAgentConfig(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.machineAgentConfig,
+    MACHINE_AGENT_CONFIG_PROTOCOL_VERSION
+  );
+}
+
 export function machineSupportsMemoryProviders(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
@@ -238,6 +311,18 @@ export function machineSupportsMemoryProviders(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
     MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon supports `machine/git-host-control` (v1: host settings; v2: MR review + managed repos; v3: repo PR/MR listing). */
+export function machineSupportsGitHostControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined,
+  minimumVersion: 1 | 2 | 3 = GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
+    minimumVersion
   );
 }
 
@@ -254,6 +339,17 @@ export function machineSupportsAccountMemoryProviders(
 
 /** Whether the daemon can remove an installable provider's global package again. */
 export function machineSupportsMemoryProviderUninstall(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
+    MEMORY_PROVIDER_UNINSTALL_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon accepts `fresh` on a `list` request; older ones reject the field. */
+export function machineSupportsFreshMemoryRead(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(
@@ -320,6 +416,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.terminalNotifications]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionCollaborationControl]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.memoryProviders]: MEMORY_PROVIDERS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.gitHostControl]: GIT_HOST_CONTROL_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.mcpToolDiscovery]: MCP_TOOL_DISCOVERY_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication]:
     MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION,
@@ -340,6 +437,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectBranchListing]:
     LOCAL_PROJECT_BRANCH_LISTING_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.providerSetup]: PROVIDER_SETUP_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.managedRuntimeUpdates]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.schedules]: SCHEDULES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.managedCloudSchedules]: MANAGED_CLOUD_SCHEDULES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionAutomations]: 1,
@@ -386,7 +484,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectFileSearch]:
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
-    LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION,
+    LOCAL_PROJECT_SKILLS_DISPLAY_NAMES_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2]: RPC_SECRET_V2_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
     SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
@@ -394,9 +492,8 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
 };
 
 /**
- * Whether the daemon accepts `rpc-secret` v2. Released daemons drop requests they
- * cannot parse without replying, so a client may send v2 only after this returns
- * true, and never retries a business request under the other version.
+ * Whether the daemon takes part in `rpc-secret`. Released daemons drop requests they
+ * cannot parse without replying, so a client sends only after this returns true.
  */
 export function machineSupportsRpcSecretV2(
   machine: MachineProtocolCapabilityCarrier | null | undefined
@@ -415,7 +512,12 @@ export function machineSupportsRpcSecretV2(
  * answer returns `null` so the caller never sends it.
  */
 export function adaptLocalProjectControlRequestToMachine<
-  TRequest extends { type: string; knownFingerprint?: string; magpieGatewayUrl?: string },
+  TRequest extends {
+    type: string;
+    knownFingerprint?: string;
+    magpieGatewayUrl?: string;
+    includeDisplayNames?: boolean;
+  },
 >(
   machine: MachineProtocolCapabilityCarrier | null | undefined,
   request: TRequest
@@ -437,6 +539,17 @@ export function adaptLocalProjectControlRequestToMachine<
   ) {
     request = { ...request };
     delete request.magpieGatewayUrl;
+  }
+  if (
+    request.includeDisplayNames !== undefined &&
+    !machineSupportsProtocolCapability(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint,
+      LOCAL_PROJECT_SKILLS_DISPLAY_NAMES_PROTOCOL_VERSION
+    )
+  ) {
+    request = { ...request };
+    delete request.includeDisplayNames;
   }
   if (
     request.knownFingerprint !== undefined &&
@@ -913,6 +1026,29 @@ export function machineSupportsScheduleMcpProtocol(
   );
 }
 
+/** Older strict schedule schemas reject `definition.agent.agentRole`, so Role bindings require v5. */
+export function machineSupportsScheduleAgentRoleProtocol(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.schedules,
+    SCHEDULE_AGENT_ROLE_PROTOCOL_VERSION
+  );
+}
+
+/** Minimum `schedules` protocol version required for a schedule's feature set. */
+export function requiredSchedulesProtocolVersion(features: {
+  hasMessage?: boolean;
+  hasMcpServers?: boolean;
+  hasAgentRole?: boolean;
+}): number {
+  if (features.hasAgentRole) return SCHEDULE_AGENT_ROLE_PROTOCOL_VERSION;
+  if (features.hasMcpServers) return SCHEDULE_MCP_PROTOCOL_VERSION;
+  if (features.hasMessage) return SCHEDULED_MESSAGES_PROTOCOL_VERSION;
+  return SCHEDULES_PROMPT_PROTOCOL_VERSION;
+}
+
 export function machineSupportsAndroidEmulatorProtocol(
   machine: Parameters<typeof machineSupportsIosSimulatorProtocol>[0]
 ): boolean {
@@ -1000,5 +1136,157 @@ export function machineSupportsCodeCollabOnDemandQueries(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.codeCollabOnDemandQueries,
     CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION
+  );
+}
+
+export type CodeCollabV3Plane = 'local' | 'streams' | 'e2ee';
+export type CodeCollabV3Feature = 'browse' | 'diffList' | 'files' | 'diff' | 'save';
+
+const CODE_COLLAB_V3_CAPABILITY_KEYS = {
+  local: {
+    browse: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalBrowse,
+    diffList: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalDiffList,
+    files: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalFiles,
+    diff: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalDiff,
+    save: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalSave,
+  },
+  streams: {
+    browse: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsBrowse,
+    diffList: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsDiffList,
+    files: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsFiles,
+    diff: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsDiff,
+    save: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsSave,
+  },
+  e2ee: {
+    browse: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeBrowse,
+    diffList: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeDiffList,
+    files: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeFiles,
+    diff: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeDiff,
+    save: MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3E2eeSave,
+  },
+} as const;
+
+export type CodeCollabV3PlaneCapabilityKey =
+  (typeof CODE_COLLAB_V3_CAPABILITY_KEYS)[CodeCollabV3Plane][CodeCollabV3Feature];
+
+export function getCodeCollabV3CapabilityKey(
+  plane: CodeCollabV3Plane,
+  feature: CodeCollabV3Feature
+): CodeCollabV3PlaneCapabilityKey {
+  return CODE_COLLAB_V3_CAPABILITY_KEYS[plane][feature];
+}
+
+export function machineSupportsCodeCollabV3Feature(
+  machine: MachineProtocolCapabilityCarrier | null | undefined,
+  plane: CodeCollabV3Plane,
+  feature: CodeCollabV3Feature
+): boolean {
+  const exact = (candidate: CodeCollabV3Feature) =>
+    getMachineProtocolCapabilityVersion(
+      machine,
+      CODE_COLLAB_V3_CAPABILITY_KEYS[plane][candidate]
+    ) === 1;
+  if (feature === 'browse') return exact('browse') || exact('files');
+  if (feature === 'diffList') return exact('diffList') || exact('diff');
+  if (feature === 'save') return exact('save') && exact('files');
+  return exact(feature);
+}
+
+export function machineSupportsCodeCollabV3LocalBrowse(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsCodeCollabV3Feature(machine, 'local', 'browse');
+}
+
+export function machineSupportsCodeCollabV3LocalDiffList(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsCodeCollabV3Feature(machine, 'local', 'diffList');
+}
+
+export function machineSupportsCodeCollabV3LocalFiles(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsCodeCollabV3Feature(machine, 'local', 'files');
+}
+
+export function machineSupportsCodeCollabV3LocalDiff(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsCodeCollabV3Feature(machine, 'local', 'diff');
+}
+
+export function machineSupportsCodeCollabV3LocalSave(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsCodeCollabV3Feature(machine, 'local', 'save');
+}
+
+export function machineSupportsCodeCollabV3LocalBinary(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3LocalBinary
+    ) === CODE_COLLAB_V3_LOCAL_BINARY_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsCodeCollabV3StreamsBrowse(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsBrowse
+    ) === CODE_COLLAB_V3_STREAMS_BROWSE_PROTOCOL_VERSION ||
+    machineSupportsCodeCollabV3StreamsFiles(machine)
+  );
+}
+
+export function machineSupportsCodeCollabV3StreamsDiffList(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsDiffList
+    ) === CODE_COLLAB_V3_STREAMS_DIFF_LIST_PROTOCOL_VERSION ||
+    machineSupportsCodeCollabV3StreamsDiff(machine)
+  );
+}
+
+export function machineSupportsCodeCollabV3StreamsFiles(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsFiles
+    ) === CODE_COLLAB_V3_STREAMS_FILES_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsCodeCollabV3StreamsDiff(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsDiff
+    ) === CODE_COLLAB_V3_STREAMS_DIFF_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsCodeCollabV3StreamsSave(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    machineSupportsCodeCollabV3StreamsFiles(machine) &&
+    getMachineProtocolCapabilityVersion(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsSave
+    ) === CODE_COLLAB_V3_STREAMS_SAVE_PROTOCOL_VERSION
   );
 }

@@ -1,72 +1,125 @@
 ---
-title: "GitHub 整合"
-description: "將 GitHub 儲存庫連接至 Lody，以支援專案複製、Issue 與 PR 上下文、Worktree 工作階段、CI 狀態與 Review 評論同步。"
+title: GitHub 整合
+description: 將 GitHub 儲存庫接入 Lody，獲得隔離工作樹工作階段、@Issue / @PR 上下文注入、個人與 Git 提交身份、應用程式內 PR 審查、Merge Queue、自動交付與雙向評論同步。
 ---
 
 # GitHub 整合
 
-為了讓桌面端與行動端的工作流程保持順暢，Lody 將 GitHub 整合視為產品的核心功能之一。為你的儲存庫安裝 Lody GitHub App 後，Lody 就能從任何裝置複製（Clone）你的專案、擷取 Issue 與 PR 上下文，並提供更流暢的工作流程。
+接入 GitHub 後，Lody 可以在任意已連線機器（桌面端、遠端伺服器或共享建置機）上自動複製授權儲存庫、為每個工作階段建立獨立[工作樹](/zh-hant/docs/worktrees)、在對話中直接引用 Issue 和 PR 上下文，並即時同步 PR、CI 與審查評論。
 
-## 設定
+<Callout type="info" title="使用 GitLab 或自部署 GitLab？">
+  請參閱 [GitLab 整合](/zh-hant/docs/gitlab)，在 **設定 → Git 整合 → GitLab** 中依機器自動發現並接入 `gitlab.com` 或內網自部署實例。
+</Callout>
 
-前往 **設定** -> **專案** -> **GitHub 連線** -> **管理**，即可跳轉至 GitHub App 安裝頁面。選取你希望 Lody 存取的儲存庫，然後返回 Lody。所選的儲存庫會顯示在 **可加入工作區的儲存庫** 下方，將需要的儲存庫加入目前的工作區即可。
+## 設定步驟
 
-Lody 支援在多個工作區之間共用同一個儲存庫。在其他工作區中，已安裝過 GitHub App 的儲存庫可以直接選取並加入。
+<SettingsSpotlightPreview locale="zh-hant" target="git-github" />
 
-### 在已授權列表中找不到儲存庫？
+<Steps>
+<Step>
 
-如果你已授權的儲存庫沒有出現在 **已授權儲存庫** 中，通常是 GitHub App 安裝過程中漏選了該儲存庫（例如在選取該儲存庫前就先按下了 **Install**，或是該儲存庫位於需要管理員核准的組織中）。
+### 1. 透過 Lody GitHub App 授權儲存庫
 
-最簡單的解決方式是重新進行授權：
+開啟 **設定 → Git 整合 → GitHub → 管理**，跳轉到 GitHub App 安裝管理頁面，勾選需要授權給 Lody 存取的儲存庫並儲存。
 
-1. 開啟 [github.com/settings/installations](https://github.com/settings/installations)（個人儲存庫），或前往所屬組織的 **Settings → GitHub Apps → Lody → Configure** 頁面。
-2. 解除安裝 **Lody** GitHub App。
-3. 回到 Lody，開啟 **設定 → 專案 → GitHub 連線 → 管理** 並重新安裝應用程式，這次請務必選取所有你希望 Lody 存取的儲存庫。
+</Step>
+<Step>
 
-重新安裝完成後，返回「GitHub 連線」頁面——儲存庫就會出現在列表中，並可加入工作區。
+### 2. 將儲存庫新增到目前工作區
 
-## 個人 GitHub 身分
+返回 Lody，在 **已授權的存放庫** 清單中選擇需要加入本工作區的儲存庫即可。
 
-GitHub App 安裝賦予 Lody 儲存庫的存取權限。個人身分則是獨立且可選的功能：僅當你希望 PR 評論、Review 操作與合併（Merge）以你自己的 GitHub 使用者身分執行時，才需要啟用它。若要使用此功能，請在 **設定** -> **專案** -> **GitHub 連線** 中開啟 **Act as you for PRs, comments, and merges**，然後授權你的 GitHub 帳號。
+同一個儲存庫可以同時被多個 Lody 工作區共享；已安裝過 GitHub App 的儲存庫在其他工作區可直接勾選新增，無需重複安裝。
 
-授權完成後，「GitHub 連線」頁面會顯示已連接的 GitHub 帳號。這不會改變 Lody 可存取的儲存庫範圍；儲存庫存取權限仍由 GitHub App 安裝決定。如果之後想改回僅使用工作區的 GitHub App 身分，隨時可以關閉此選項。
+</Step>
+</Steps>
 
-## 為對話選擇儲存庫
+### 在已授權清單中找不到某個儲存庫？
 
-在首頁中，使用輸入框左上角的儲存庫選擇器，選取已加入工作區的儲存庫。接著 Lody 會列出該儲存庫中的所有分支，讓你選擇要從哪一個分支開始。
+如果某個儲存庫沒有出現在清單中（例如初次設定時漏選，或所屬組織需要管理員核准）：
+
+1. 先開啟 [github.com/settings/installations](https://github.com/settings/installations)（個人帳號）或所屬組織的 **Settings → GitHub Apps → Lody → Configure**。
+2. 在 **Repository access** 中勾選漏掉的儲存庫並儲存（如屬組織儲存庫，請確認組織管理員已批准授權請求）。
+3. 回到 Lody 的 **設定 → Git 整合 → GitHub** 重新整理清單即可。
+
+<Callout type="warn" title="解除安裝 GitHub App 前請注意影響範圍">
+  僅在上述修改儲存庫權限仍無效時再考慮解除安裝重裝。解除安裝 Lody GitHub App 會**同時移除共享該安裝的所有 Lody 工作區**的儲存庫授權，需要逐一重新授權。
+</Callout>
+
+## 個人 GitHub 身份與 Git 提交身份
+
+Lody 將「儲存庫存取授權」「GitHub 互動身份」與「Git 提交作者」清晰解耦，便於多人團隊安全協作：
+
+- **個人 GitHub 身份（以個人身份操作）**：GitHub App 決定 Lody 可存取哪些儲存庫；如果你想讓 **建立 PR**、審查評論、核准與合併操作顯示為你自己的 GitHub 帳號，可在 **設定 → Git 整合 → GitHub** 開啟 **以個人身份操作** 並完成 OAuth 授權。其他工作區成員絕不會繼承你的個人憑證。
+- **成員級 Git 提交身份（`lody git-identity`）**：控制工作階段中 Git commit 使用的作者名稱與電子郵件（尤其在團隊共享機器上）。在終端機執行 `lody git-identity` 即可檢視或設定工作區偏好：
+
+```bash
+# 檢視你在個人機器與共享機器上實際生效的 Git 提交身份
+lody git-identity show
+
+# 選擇 auto（預設）、account、github-noreply 或 custom
+lody git-identity set --mode github-noreply
+lody git-identity set --mode custom --name "Jane Doe" --email "jane@example.com"
+
+# 重設為工作區預設原則
+lody git-identity reset
+```
+
+## 從儲存庫、Issue 或 PR 開始工作階段
+
+在首頁輸入框左上角選擇已加入工作區的儲存庫與基線分支。發起工作階段後，Lody 會在目標機器上複製或更新儲存庫，並為該工作階段建立獨立分支與[工作樹](/zh-hant/docs/worktrees)。
 
 <GithubRepoPickerPreview locale="zh-hant" />
 
-建立對話後，Lody 會在 CLI 機器上複製並初始化該儲存庫，然後從你選擇的分支建立一個新的 [Worktree](/zh-hant/docs/worktrees)。每個對話都在各自的分支上運作，不會影響其他對話。
-
-## 從 Issue 或 Pull Request 開始
-
-在首頁選取儲存庫後，輸入 `@` 開啟提及選單，接著選擇 **Issues** 或 **Pull Requests**，即可提及目前儲存庫中的項目。
+選取儲存庫後，在輸入框輸入 `@` 選擇 **Issues** 或 **Pull Requests**，即可把項目以 `#編號` 插入輸入框並注入完整上下文，例如 `修復 #12 的問題` 或 `審查 #56 的實作`。
 
 <MentionPreview locale="zh-hant" kind="issue" />
 
-使用上下方向鍵選取項目，然後按下 Enter 確認。Lody 會將所選項目以 `#<number>` 寫入輸入框，並將其上下文注入提示詞（Prompt）中，讓 Agent 能夠處理像是 `Fix #12` 或 `Review the implementation in #56` 這類任務。
+## 建立 PR、PR 審查、CI 同步與提交推送
 
-## PR 狀態與 CI 同步
+<SessionActionSpotlightPreview locale="zh-hant" target="create-pr" />
 
-當工作階段關聯到 GitHub PR 時，Lody 會在工作階段介面中顯示 PR 編號、開啟／關閉／已合併狀態，以及 CI 狀態。執行中、通過與失敗的檢查項目都會在 Lody 中即時更新，讓你無需一直切換回 GitHub 查看分支是否已準備就緒。
+- **建立 PR**：分支有提交後，在工作階段操作列點擊 **建立 PR**。若你在既有 PR 的分支上繼續開發，Lody 也會自動識別並關聯該 PR。
+- **應用程式內 PR 審查面板**：點擊工作階段頂部的 PR 徽標，或點擊訊息、PR 描述、評論與 Markdown 檔案預覽中的任意 GitHub PR 連結，即可在 Lody 內檢視標題、描述、提交紀錄、程式碼差異、即時 CI 檢查與審查意見。開啟其他儲存庫的 PR 連結僅作檢視，不會錯誤綁定到目前工作階段。
+- **PR 生命週期操作**：草稿 PR 可直接點擊 **標記為可審查**；就緒且滿足合併條件後可在應用程式內直接合併，並在分支仍存在時一併刪除遠端分支。
+- **提交並推送與處理評論**：關聯 PR 的工作階段每完成一輪，Lody 會偵測未提交改動與未推送提交，方便你一鍵觸發 **提交並推送**；收到 Review 意見時可點擊 **處理 PR 評論** 讓 Agent 逐條跟進修復。
 
-如果你在已經有 PR 的分支上繼續開發，Lody 也會嘗試偵測該 PR 並自動將它關聯至目前的工作階段。
+## GitHub Merge Queue 與自動交付
 
-## 在 Lody 中操作 PR
+- **GitHub Merge Queue**：當儲存庫啟用了 GitHub Merge Queue 時，Lody 會在側邊欄與工作階段頂欄同步顯示排隊狀態，並依儲存庫設定的合併佇列方式入隊，遵守分支保護原則。
+- **自動交付（Auto Delivery）**：為工作階段開啟 **自動交付** 後，Lody 可自動將草稿 PR 標記為可審查、排查並修復失敗的 CI 或 Merge Queue 檢查、解決合併衝突並推進合併。完整觸發規則與保護邊界見 [Automations](/zh-hant/docs/automations)。
 
-點擊已關聯工作階段頂部的 PR 徽章，即可開啟 PR 面板。你可以在不離開 Lody 的情況下，直接檢視 PR 標題、說明、分支、CI、評論與 Review。
+## 審查評論雙向同步
 
-草稿 PR 會在 PR 面板中顯示 **Ready for review** 操作。當 PR 就緒且可合併時，你也可以直接在 Lody 中進行合併；若 GitHub 上仍保留該分支，也可在合併後刪除該分支。
+在[程式碼差異與行評論](/zh-hant/docs/diff-viewer)中，已關聯 GitHub PR 的工作階段新增行評論時可開啟 **同步到 GitHub**，將審查意見直接發布為 GitHub PR Review 評論；GitHub 上既有的行級評論也會同步呈現在 Lody Diff 中，並支援直接回覆回 GitHub。
 
-## PR 工作階段的提交與推送
+## 常見問題
 
-對於已關聯 PR 的 GitHub 託管工作階段，Lody 會在每次 Agent 回合結束後檢查工作區。如果有尚未提交的變更，或有尚未推送的本機提交，Lody 可以請 Agent 將其提交並推送至對應的 PR 分支。
+### 開啟「以個人身份操作」會讓 Lody 獲得更多儲存庫的存取權限嗎？
 
-你依然可以隨時從工作階段介面手動觸發 **Commit & Push**，或在 Review 評論需要進一步處理時使用 **Fix PR Comments**。
+不會。儲存庫存取範圍始終由 Lody GitHub App 的安裝授權決定；**以個人身份操作** 僅控制你的 PR、評論、審查和合併以個人帳號名義執行。
 
-## Review 評論同步
+### 團隊共用機器時，同事會用到我的個人 GitHub 身份嗎？
 
-在 [Diff Comments](/zh-hant/docs/diff-comments) 中，已關聯 PR 的工作階段只要啟用 **Sync to GitHub**，就能將新的行內評論發佈回 GitHub。
+不會。個人 GitHub 授權嚴格依發起人隔離，其他成員無法繼承你的個人身份或權杖。
 
-GitHub 上現有的 PR Review 行內評論也會顯示在 Lody 的 Diff 檢視中，且在 Lody 中送出的回覆也會同步張貼回 GitHub。這讓程式碼審查、檢視與後續的 Agent 修正工作都能集中在同一處完成。
+### 在 GitHub 授權後回到 Lody 還是看不到某個儲存庫怎麼辦？
+
+請先在 GitHub 的 Lody App 設定頁檢查 **Repository access** 是否已勾選該儲存庫；如果儲存庫位於 GitHub Organization 下，還需確認組織管理員已批准安裝申請。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/automations" title="Automations 與自動交付">
+    自動修復失敗的 CI、Merge Queue 檢查並推動 PR 完成合併。
+  </Card>
+  <Card href="/zh-hant/docs/diff-viewer" title="程式碼差異與行評論">
+    依輪次審查 Diff，並將行級審查意見雙向同步到 GitHub PR。
+  </Card>
+  <Card href="/zh-hant/docs/worktrees" title="工作樹">
+    為 GitHub 儲存庫設定跨平台的 Worktree 初始化與清理腳本。
+  </Card>
+  <Card href="/zh-hant/docs/gitlab" title="GitLab 整合">
+    依機器接入 gitlab.com 或內網自部署 GitLab 實例。
+  </Card>
+</Cards>

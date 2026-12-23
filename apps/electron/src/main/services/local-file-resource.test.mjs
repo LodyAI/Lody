@@ -1,14 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, writeFile, rm, open, rename } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, rm, open, rename } from 'node:fs/promises'
 import { tmpdir, homedir } from 'node:os'
 import { join, relative } from 'node:path'
 import { LocalFileResources } from './local-file-resource.ts'
-import {
-  LocalFilePreviewRequestSchema,
-  previewLocalFile,
-  readFileMachineId
-} from './local-file-preview.ts'
+import { LocalFilePreviewRequestSchema, previewLocalFile } from './local-file-preview.ts'
+import { readFileMachineId, readLocalMachineId } from './local-machine-identity.ts'
 
 void test('desktop preview reads disk identity and files with no daemon dependency', async (t) => {
   const file = await fixture(t, 'notes.md', 'offline content')
@@ -79,6 +76,39 @@ void test('desktop relative paths require their supplied root and report filesys
     ),
     null
   )
+})
+
+void test('a local-only profile previews its own Today image with no credentials file', async (t) => {
+  // Local-only profiles never write credentials.json; the CLI keeps this machine's id in
+  // `<dataDir>/machine-id`, the same id the renderer stamps on a local Today image.
+  const dataDir = await mkdtemp(join(tmpdir(), 'lody-local-only-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  await writeFile(join(dataDir, 'machine-id'), 'local-desktop\n')
+  const assetDir = join(dataDir, 'today-assets', 'ws-local')
+  await mkdir(assetDir, { recursive: true })
+  const asset = join(assetDir, 'asset-1')
+  await writeFile(asset, syntheticPng(4096))
+  // A relaunched renderer has no cached bytes, so the image goes through the preview gate.
+  const request = LocalFilePreviewRequestSchema.parse({
+    machineId: 'local-desktop',
+    path: asset,
+    workspaceRoot: null
+  })
+  const resources = new LocalFileResources()
+  const preview = await previewLocalFile(resources, 1, request, await readLocalMachineId(dataDir))
+  assert.equal(preview?.status, 'resource')
+  assert.equal(preview.kind, 'binary')
+  const response = await resources.respond(new Request(preview.url))
+  assert.equal(response.status, 200)
+  assert.equal((await response.arrayBuffer()).byteLength, 4096)
+
+  // A signed-in profile keeps answering with its credentials' id, as before.
+  await writeFile(
+    join(dataDir, 'credentials.json'),
+    JSON.stringify({ machine: { machineId: 'cloud-desktop' } })
+  )
+  assert.equal(await readLocalMachineId(dataDir), 'cloud-desktop')
+  assert.equal(await readLocalMachineId(join(dataDir, 'missing')), null)
 })
 
 async function fixture(t, name, content) {

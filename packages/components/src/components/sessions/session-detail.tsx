@@ -1,5 +1,5 @@
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useWorkspaceClientPlugins } from '../../plugins/client-host-provider';
 import { usePluginSessionSwitch } from '../../plugins/use-session-events';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
@@ -29,6 +29,7 @@ import {
   resolveSidebarLogicalParentRowId,
 } from './session-list-rows';
 import { MobileLaterSheet } from '../mobile/mobile-later-sheet';
+import { isDefaultSessionPin } from '@/lib/sidebar-status-group';
 import {
   useCanManageSessionStatus,
   useMobileStatusActions,
@@ -65,6 +66,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { PluginRoute } from '../../plugins/plugin-route';
 import { MobilePluginContainer } from '../../plugins/mobile-container';
+import { buildPluginPanelCloseNavigation } from '../../plugins/routed-navigation';
 import { useRouter, useRouterState } from '@tanstack/react-router';
 import { useComposerNavigationFocus } from '../chat/submission/use-composer-navigation-focus';
 import { usePostHog } from '@/lib/posthog-context';
@@ -74,7 +76,9 @@ import {
   statusViewTier,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  isManagedRemoteProject,
   resolveProjectGitHubRepo,
+  resolveProjectRepoLabel,
   resolveSessionPullRequestViews,
   MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
@@ -82,7 +86,6 @@ import {
   type LocalProjectHistoryProvider,
   type LocalProjectId,
   type LocalProjectMeta,
-  type ProjectRef,
   type SessionFilePayload,
   type SessionId,
   type SessionMeta,
@@ -205,16 +208,20 @@ import {
   createSidePanelInstance,
   DetachedPanelWindowPortal,
   formatDetachedPanelWindowTitle,
+  formatPrTabDisplayTitle,
   getEffectiveSidePanelTabSplit,
   getSidePanelTabCloseFallback,
   getSidePanelTabSelection,
   getSidePanelTabStateAfterClose,
   getSideSessionPanelTabId,
+  isDetachableSidePanelKind,
   isMultiInstanceSidePanelKind,
   isPersistablePanelInstanceKind,
   isPersistableSidePanelSelection,
   isSingletonSidePanelKind,
   isViewerTabId,
+  isWorkspacePersistentDetachedKind,
+  normalizeSidePanelInstance,
   orderSidePanelTabs,
   parseSidePanelKindFromId,
   parseSideSessionPanelTabId,
@@ -222,15 +229,25 @@ import {
   renameSidePanelTabIdInOrder,
   reorderSidePanelTabIds,
   SIDE_PANEL_REGISTRY,
-  useDetachedPanelWindows,
-  type DetachedPanelWindowEntry,
+  useSessionDetachedPanels,
+  workspaceDetachedPanelsStore,
+  type ActiveSessionDetachedBridge,
+  type PendingSessionRedockRequest,
   type PersistablePanelInstanceKind,
+  type SessionDetachedPanelWindowEntry,
+  type SessionScopedDetachedKind,
   type SidePanelInstance,
   type SidePanelKind,
   type SidePanelTabSplit,
   type SingletonSidePanelKind,
   type SplittableSidePanelKind,
+  type ViewerTab,
+  type WorkspaceDetachedPanelPayload,
 } from './side-panel';
+import {
+  clearFileViewerScrollTop,
+  clearFileViewerUnsavedDraft,
+} from './side-panel/file-viewer-view-state-cache';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { getSessionTabCloseTarget, type SessionTabFocusRegion } from './session-tab-close-target';
 import {
@@ -262,8 +279,17 @@ import { SessionFileContentView, type SessionFileSaveViewState } from './session
 import { SessionFileAttachmentPane } from '../ai-gui/session-file-attachment';
 import { SessionFileQuickOpen } from './session-file-quick-open';
 import { PrTabContainer } from './pr-tab-container';
-import { matchesPrTabUrl, resolveActivePrTab } from './pr-tab-target';
-import { PrLinkProvider } from '@/components/ai-gui/pr-link-context';
+import {
+  canMachineHandleGitLabMrRpc,
+  canOpenPrTargetInApp,
+  matchesPrTabUrl,
+  prTabKey,
+  resolveActivePrTab,
+  type SelectedPrTab,
+} from './pr-tab-target';
+import { getGitHostPresentation } from '@/lib/git-host-presentation';
+import { PrLinkProvider, type PrLinkTarget } from '@/components/ai-gui/pr-link-context';
+import { resolveBuiltInBrowserLinkTarget } from '@/components/ai-gui/external-link-browser-context';
 import { SessionBrowserPanel, toPublicBrowserId } from './session-browser-panel';
 import {
   MANAGED_PREVIEW_BACKGROUND_CACHE_TTL_MS,
@@ -312,6 +338,7 @@ import { Drawer, DrawerContent, DrawerTitle } from '@/ui/drawer';
 import { VaulDrawerBody } from '@/components/mobile/vaul-drawer-edge-back-zone';
 import { Dialog } from '@/ui/dialog';
 import {
+  isArchivedInputCleanupPendingError,
   isArchivedLocalProjectRestoreUnavailableError,
   SessionCreateBillingError,
   useSessionActions,
@@ -357,6 +384,8 @@ import {
   resolveMachineDotlodyPath,
   resolveSessionWorkspacePath,
 } from '@/lib/session-workspace-path';
+import { GitLabIcon } from '@/lib/git-host-presentation';
+import { getSessionProjectAnalytics } from '@/lib/session-repo';
 import {
   EMPTY_SESSION_TAB_ID,
   getSessionTabFallback,
@@ -442,6 +471,7 @@ import {
   buildSessionCreateAcpAnalyticsProperties,
 } from '@/lib/session-create-analytics';
 import { persistAgentSessionDefaults } from '@/lib/local-storage-cache';
+import { SubConversationsPanel, useHasSubConversations } from './sub-conversations-panel';
 import { SessionChangesSidebar } from './session-changes-sidebar';
 
 type ViewerOpenDestination =
@@ -471,16 +501,16 @@ type DetachedPanelWindowBridge = {
   popDrill: (windowTabId: string) => void;
   dockBack: (tabId: string) => void;
   renderBody: (
-    entry: DetachedPanelWindowEntry,
-    kind: SidePanelKind,
+    entry: SessionDetachedPanelWindowEntry,
+    kind: SessionScopedDetachedKind,
     displayedViewerTab: ViewerTab | null,
     handlers: DetachedPanelBodyHandlers
   ) => ReactNode;
 };
 
 type DetachedSidePanelItemProps = {
-  entry: DetachedPanelWindowEntry;
-  kind: SidePanelKind;
+  entry: SessionDetachedPanelWindowEntry;
+  kind: SessionScopedDetachedKind;
   displayedViewerTab: ViewerTab | null;
   headerTitle: string;
   windowTitle: string;
@@ -621,7 +651,9 @@ const DetachedSidePanelItem = memo(function DetachedSidePanelItem({
       title={headerTitle}
       windowTitle={windowTitle}
       subtitle={headerSubtitle}
-      icon={<SidePanelTabIcon tab={{ kind: iconKind, filePath: iconFilePath, pending: iconPending }} />}
+      icon={
+        <SidePanelTabIcon tab={{ kind: iconKind, filePath: iconFilePath, pending: iconPending }} />
+      }
       dirty={dirty}
       saving={saving}
       conflict={conflict}
@@ -637,40 +669,6 @@ const DetachedSidePanelItem = memo(function DetachedSidePanelItem({
     </DetachedPanelWindowPortal>
   );
 }, areDetachedSidePanelItemPropsEqual);
-
-type ViewerTab =
-  | {
-      id: string;
-      type: 'file';
-      filePath: string;
-      fileId?: string;
-      label: string;
-      startLine?: number;
-      endLine?: number;
-      focusRequestSeq?: number;
-      /** One-shot request to enter the executable HTML preview after opening. */
-      htmlPreviewRequestSeq?: number;
-    }
-  | {
-      id: string;
-      type: 'diff';
-      turnId: string;
-      filePaths: string[];
-      focusFilePath: string | null;
-      focusComment?: DiffCommentFocusTarget | null;
-      focusRequestSeq: number;
-      mode?: 'conversation' | 'base';
-      label: string;
-    }
-  | {
-      /** A message attachment: bytes come from the attachment store, not a workspace path. */
-      id: string;
-      type: 'attachment';
-      file: SessionFilePayload;
-      /** The Session whose message carried it; `file.storageSessionId` wins when set. */
-      sessionId: SessionId;
-      label: string;
-    };
 
 const getViewerTabAnalyticsType = (tabId: string): 'file' | 'diff' | 'attachment' =>
   tabId.startsWith('file:') ? 'file' : tabId.startsWith('attachment:') ? 'attachment' : 'diff';
@@ -1104,39 +1102,6 @@ const getSortedUniqueDiffFilePaths = (filePaths: readonly string[]): string[] =>
     (left, right) => left.localeCompare(right)
   );
 
-const getSessionProjectAnalytics = (project: {
-  kind: ProjectRef['kind'] | null;
-  repoFullName: string | null;
-  githubRepoFullName: string | null;
-  localProjectId: LocalProjectId | null;
-  sessionRepoFullName: string | undefined;
-}) => {
-  const trimRepoFullName = (repoFullName: string | null | undefined): string | undefined => {
-    const trimmed = repoFullName?.trim();
-    return trimmed ? trimmed : undefined;
-  };
-  const resolvedProjectRepo =
-    project.kind === 'github'
-      ? project.repoFullName
-      : project.kind === 'local'
-        ? project.githubRepoFullName
-        : null;
-  const repoFullName =
-    trimRepoFullName(resolvedProjectRepo) ?? trimRepoFullName(project.sessionRepoFullName) ?? null;
-  const projectKind =
-    project.kind === 'local'
-      ? 'local'
-      : project.kind === 'github' || repoFullName
-        ? 'github'
-        : 'chat';
-
-  return {
-    project_kind: projectKind,
-    repo_full_name: repoFullName,
-    local_project_id: project.kind === 'local' ? project.localProjectId : null,
-  };
-};
-
 const getFileExtension = (filePath: string): string | null => {
   const basename = getBasename(filePath);
   const dotIndex = basename.lastIndexOf('.');
@@ -1155,13 +1120,11 @@ const MobileProjectInfo = memo(function MobileProjectInfo({
   localProjectMeta?: { name?: string; rootPath?: string } | null;
   isSyncing?: boolean;
 }) {
-  const project = session.project as
-    | { kind: 'github'; repoFullName?: string; branch?: string }
-    | { kind: 'local'; localProjectId?: string; branch?: string; githubRepoFullName?: string }
-    | undefined;
-  const repoFullName = (resolveProjectGitHubRepo(project) ?? session.repoFullName)?.trim() ?? '';
-  const isGitHub = project?.kind === 'github' || !!repoFullName;
-  const contextLabel = repoFullName || localProjectMeta?.name || '';
+  const project = session.project;
+  const repoLabel = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
+  const isGitLab = project?.kind === 'gitlab';
+  const isGitHub = !isGitLab && (project?.kind === 'github' || !!repoLabel);
+  const contextLabel = repoLabel || localProjectMeta?.name || '';
   const sessionTitle = session.title?.trim() ?? '';
 
   if (!sessionTitle && !contextLabel) {
@@ -1184,7 +1147,9 @@ const MobileProjectInfo = memo(function MobileProjectInfo({
       {showSubtitle && (
         <span {...stylex.props(detailStyles.projectSubtitle)}>
           <span {...stylex.props(detailStyles.inlineIcon)}>
-            {isGitHub ? (
+            {isGitLab ? (
+              <GitLabIcon {...stylex.props(detailStyles.icon12)} />
+            ) : isGitHub ? (
               <Github {...stylex.props(detailStyles.icon12)} />
             ) : (
               <Folder {...stylex.props(detailStyles.icon12)} />
@@ -1309,6 +1274,7 @@ function SessionChatSurface({
   );
   const openBrowser = useStableCallback(() => props.onOpenBrowser?.());
   const openExistingBrowser = useStableCallback(() => props.onOpenExistingBrowser?.());
+  const openBrowserUrl = useStableCallback((url: string) => props.onOpenBrowserUrl?.(url));
   const openIosSimulator = useStableCallback(() => props.onOpenIosSimulator?.());
   const openAndroidEmulator = useStableCallback(() => props.onOpenAndroidEmulator?.());
   const forkLastAssistant = useStableCallback(
@@ -1341,6 +1307,7 @@ function SessionChatSurface({
       ref={setChatRef}
       onOpenBrowser={props.onOpenBrowser ? openBrowser : undefined}
       onOpenExistingBrowser={props.onOpenExistingBrowser ? openExistingBrowser : undefined}
+      onOpenBrowserUrl={props.onOpenBrowserUrl ? openBrowserUrl : undefined}
       onOpenIosSimulator={props.onOpenIosSimulator ? openIosSimulator : undefined}
       onOpenAndroidEmulator={props.onOpenAndroidEmulator ? openAndroidEmulator : undefined}
       onForkLastAssistant={props.onForkLastAssistant ? forkLastAssistant : undefined}
@@ -1360,6 +1327,7 @@ const SessionDetail = ({
   urlTab,
   urlPrNumber,
   urlPrRepo,
+  urlPrBaseUrl,
   urlBrowser,
   urlSimulator,
   onMobileBack,
@@ -1369,6 +1337,7 @@ const SessionDetail = ({
   urlTab?: string;
   urlPrNumber?: number;
   urlPrRepo?: string;
+  urlPrBaseUrl?: string;
   urlBrowser?: boolean;
   urlSimulator?: boolean;
   onMobileBack?: () => void;
@@ -1446,8 +1415,7 @@ const SessionDetail = ({
      session-switch reset is needed. */
   const [restoredPrSidebar, setRestoredPrSidebar] = useState<{
     sessionId: SessionId;
-    prNumber: number;
-    repoFullName?: string;
+    tabKey: string;
   } | null>(null);
   const [activeSidebarTab, setActiveSidebarTab] = useState<SidePanelInstance['id'] | null>(
     () => getSidePanelTabSelection(getInitialTabState().sidePanel.activeTabId).activeSidebarTab
@@ -1486,6 +1454,14 @@ const SessionDetail = ({
     id: number;
   } | null>(null);
   const browserCandidateNavigationSequenceRef = useRef(0);
+  const [browserUrlNavigationRequest, setBrowserUrlNavigationRequest] = useState<{
+    sessionId: SessionId;
+    tabId: string;
+    id: number;
+    url: string;
+    fromPage: true;
+  } | null>(null);
+  const browserUrlNavigationSequenceRef = useRef(0);
   const [cachedBrowserSessions, setCachedBrowserSessions] = useState<
     BackgroundBrowserSessionEntry<SessionMeta>[]
   >([]);
@@ -1494,14 +1470,23 @@ const SessionDetail = ({
   const [activeViewerTabId, setActiveViewerTabId] = useState<string | null>(
     () => getInitialTabState().activeViewerTabId
   );
-  const activeSidebarTabKind = activeSidebarTab
-    ? parseSidePanelKindFromId(activeSidebarTab)
-    : null;
-  const detachedCloseHandlerRef = useRef<(tabId: string, kind: SidePanelKind) => void>(() => {});
-  const detachedPanels = useDetachedPanelWindows({
-    resetKey: sessionId,
-    onUserClosedDetachedWindow: (tabId, kind) => detachedCloseHandlerRef.current(tabId, kind),
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const detachedWorkspaceId = currentWorkspaceId ?? runtime?.workspaceId ?? null;
+  const activeSidebarTabKind = activeSidebarTab ? parseSidePanelKindFromId(activeSidebarTab) : null;
+  const detachedCloseHandlerRef = useRef<(tabId: string, kind: SessionScopedDetachedKind) => void>(
+    () => {}
+  );
+  const activeSessionDetachedBridgeRef = useRef<ActiveSessionDetachedBridge | null>(null);
+  const consumePendingRedockRef = useRef<(request: PendingSessionRedockRequest) => void>(() => {});
+  const detachedPanels = useSessionDetachedPanels({
+    workspaceId: isMobile ? null : detachedWorkspaceId,
+    rootSessionId: sessionId,
+    bridgeRef: activeSessionDetachedBridgeRef,
+    onConsumePendingRedock: (request) => consumePendingRedockRef.current(request),
+    onUserClosedSessionScopedWindow: (tabId, kind) => detachedCloseHandlerRef.current(tabId, kind),
   });
+  const { workspaceDetachedTabIds } = detachedPanels;
   const setDynamicSidePanelLabel = useCallback((tabId: string, label: string | null) => {
     setDynamicSidePanelLabels((current) => {
       const normalized = label?.trim() || null;
@@ -1633,7 +1618,6 @@ const SessionDetail = ({
   const routeTargetWorkspaceSlug = useWorkspaceRouteTargetSlug();
   const atomWorkspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const workspaceSlug = routeTargetWorkspaceSlug ?? atomWorkspaceSlug;
-  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
   const pendingSessionLink = useAtomValue(pendingSessionLinkAtom);
   const clearPendingSessionLink = useSetAtom(pendingSessionLinkAtom);
   // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
@@ -1641,7 +1625,6 @@ const SessionDetail = ({
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const exportAllowed = useWorkspaceFeature('export');
   const previewAllowed = useWorkspaceFeature('remote-preview');
-  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const runtimeInitializing = useAtomValue(runtimeInitializingAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localHomeDir = useAtomValue(localHomeDirAtom);
@@ -1742,24 +1725,26 @@ const SessionDetail = ({
     () =>
       viewerTabs.some(
         (tab) =>
+          !workspaceDetachedTabIds.has(tab.id) &&
           (tab.type === 'file' || tab.type === 'diff') &&
           (!isMobile || tab.id === activeViewerTabId)
       ),
-    [activeViewerTabId, isMobile, viewerTabs]
+    [activeViewerTabId, isMobile, viewerTabs, workspaceDetachedTabIds]
   );
-  const hasDiffViewerTabs = useMemo(
+  const hasLiveDiffViewerTabs = useMemo(
     () =>
-      viewerTabs.some((tab) => tab.type === 'diff' && (!isMobile || tab.id === activeViewerTabId)),
-    [activeViewerTabId, isMobile, viewerTabs]
+      viewerTabs.some(
+        (tab) =>
+          !workspaceDetachedTabIds.has(tab.id) &&
+          tab.type === 'diff' &&
+          (tab.mode === 'base' || tab.turnId === 'all-changes') &&
+          (!isMobile || tab.id === activeViewerTabId)
+      ),
+    [activeViewerTabId, isMobile, viewerTabs, workspaceDetachedTabIds]
   );
-  const isChangesDetached = detachedPanels.detachedTabIds.has('changes');
-  const isFilesDetached = detachedPanels.detachedTabIds.has('files');
-  const isChangesSidebarActive =
-    isChangesDetached || (isSidebarVisible && activeSidebarTabKind === 'changes');
+  const isChangesSidebarActive = isSidebarVisible && activeSidebarTabKind === 'changes';
   const isFileProviderSidebarActive =
-    isChangesSidebarActive ||
-    isFilesDetached ||
-    (isSidebarVisible && activeSidebarTabKind === 'files');
+    isChangesSidebarActive || (isSidebarVisible && activeSidebarTabKind === 'files');
   const isSessionStateCurrent = localStateSessionId === sessionId;
   const activeSessionFileProviderRequested = Boolean(
     activeSession &&
@@ -1775,12 +1760,18 @@ const SessionDetail = ({
       isFileProviderSidebarActive ||
       fileProviderRequestedByInteraction)
   );
-  const activeSessionNeedsFileIndex = Boolean(
-    isFileProviderSidebarActive ||
-    mobileDiffState !== null ||
-    mobileFilesBrowserOpen ||
-    hasDiffViewerTabs
+  const activeSessionNeedsFilesBrowse = Boolean(
+    (isSidebarVisible && activeSidebarTabKind === 'files') || mobileFilesBrowserOpen
   );
+  const activeSessionNeedsChangesDiff = Boolean(
+    isChangesSidebarActive ||
+    mobileDiffState?.mode === 'base' ||
+    mobileDiffState?.turnId === 'all-changes' ||
+    mobileDiffState?.view === 'files' ||
+    hasLiveDiffViewerTabs
+  );
+  const activeSessionNeedsFileIndex =
+    activeSessionNeedsFilesBrowse || activeSessionNeedsChangesDiff;
   const activeSessionFileProviderEnabled = Boolean(
     activeSessionFileProviderRequested && effectiveCodeCollabWorkspaceId
   );
@@ -1789,6 +1780,8 @@ const SessionDetail = ({
     sessionId: activeSession?.id ?? sessionId,
     enabled: activeSessionFileProviderEnabled,
     acquireFileIndex: activeSessionNeedsFileIndex,
+    acquireBrowseIndex: activeSessionNeedsFilesBrowse || isFileQuickOpenOpen,
+    acquireDiffIndex: activeSessionNeedsChangesDiff,
     requestedRole: codeCollabRequestedRole,
     machineId: activeSession?.machineId,
     requestedByUserId: user?.id ?? activeSession?.userId,
@@ -1808,6 +1801,8 @@ const SessionDetail = ({
     (activeSessionFileProviderBootstrapPending ||
       activeSessionCodeCollabFiles.status === 'checking' ||
       activeSessionCodeCollabFiles.status === 'loading');
+  const activeSessionDiffOrTreePending =
+    activeSessionFileProviderPending || Boolean(activeSessionCodeCollabFiles.handshakePending);
   const activeSessionFileProviderMessage = activeSessionFileProviderBootstrapPending
     ? CODE_COLLAB_CHECKING_MESSAGE
     : activeSessionCodeCollabFiles.message;
@@ -1932,6 +1927,7 @@ const SessionDetail = ({
     setMobileDiffState(null);
     setMobileFilesBrowserOpen(false);
     setFileProviderRequestedByInteraction(false);
+    setBrowserUrlNavigationRequest(null);
   }
 
   const setDraftTabs = useCallback(
@@ -2187,7 +2183,9 @@ const SessionDetail = ({
   const getForkWorktreeAvailability = useCallback(
     (source: SessionMeta): SessionForkWorktreeAvailability => {
       if (!canForkSessionToWorktree(source)) return 'hidden';
-      if (source.project?.kind === 'github') return 'available';
+      if (source.project?.kind === 'github' || source.project?.kind === 'gitlab') {
+        return 'available';
+      }
       if (source.project?.kind === 'local') {
         if (source.isWorktree === true || source.project.useWorktree === true) {
           return 'available';
@@ -2261,6 +2259,7 @@ const SessionDetail = ({
   }, [activeSession?.project, sessionMachineLocalProjects]);
 
   // The session displayed in the active tab
+  const visibleFileRefreshTrigger = `${activeSession?.status?.type ?? ''}:${activeSession?.lastMessageAt ?? ''}:${activeTabSessionMachineOnlineStatus ?? ''}`;
   const {
     ready: sessionDiffReady,
     synced: sessionDiffSynced,
@@ -2268,6 +2267,11 @@ const SessionDetail = ({
     changesReady = sessionDiffReady,
     changesSynced = sessionDiffSynced,
     changesUnavailableMessage = sessionDiffUnavailableMessage,
+    changesHasMore = false,
+    changesLoadingMore = false,
+    changesIncomplete = false,
+    loadMoreChanges,
+    refreshChangesNow,
     revision: allChangesRefreshToken,
     liveDiffStat,
     summary: {
@@ -2280,8 +2284,9 @@ const SessionDetail = ({
   } = useSessionDiffSummary(activeSessionTabId ?? sessionId, {
     enabled: activeSessionTabId !== null || isEmptyConversation,
     fileProvider: activeSessionFileProvider,
-    fileProviderPending: activeSessionFileProviderPending,
+    fileProviderPending: activeSessionDiffOrTreePending,
     refreshChanges: isChangesSidebarActive || mobileDiffState?.view === 'files',
+    refreshTrigger: visibleFileRefreshTrigger,
   });
   const messageFileDiffEntriesByTurn = useMemo(
     () => (Object.keys(diffEntriesByTurn).length > 0 ? diffEntriesByTurn : undefined),
@@ -2323,32 +2328,13 @@ const SessionDetail = ({
     sessionMachine,
     MACHINE_PROTOCOL_CAPABILITIES.codeCollabAllChangesScope
   );
-  const activeSessionProject = activeSession?.project;
-  const activeSessionProjectKind = activeSessionProject?.kind ?? null;
-  const activeSessionProjectRepoFullName =
-    activeSessionProject?.kind === 'github' ? activeSessionProject.repoFullName : null;
-  const activeSessionProjectGithubRepoFullName =
-    activeSessionProject?.kind === 'local'
-      ? (activeSessionProject.githubRepoFullName ?? null)
-      : null;
-  const activeSessionProjectLocalProjectId =
-    activeSessionProject?.kind === 'local' ? (activeSessionProject.localProjectId ?? null) : null;
   const sessionDetailProjectAnalytics = useMemo(
     () =>
       getSessionProjectAnalytics({
-        kind: activeSessionProjectKind,
-        repoFullName: activeSessionProjectRepoFullName,
-        githubRepoFullName: activeSessionProjectGithubRepoFullName,
-        localProjectId: activeSessionProjectLocalProjectId,
-        sessionRepoFullName: activeSession?.repoFullName,
+        project: activeSession?.project,
+        repoFullName: activeSession?.repoFullName,
       }),
-    [
-      activeSession?.repoFullName,
-      activeSessionProjectGithubRepoFullName,
-      activeSessionProjectKind,
-      activeSessionProjectLocalProjectId,
-      activeSessionProjectRepoFullName,
-    ]
+    [activeSession?.project, activeSession?.repoFullName]
   );
   const sessionDetailAnalyticsProperties = useMemo(
     () => ({
@@ -2474,10 +2460,13 @@ const SessionDetail = ({
   ]);
 
   // Reflect the active session's status in the favicon (web) or dock badge (electron).
-  // Priority: waiting > working > unread > idle.
+  // Priority: waiting > working > unread > idle. Unread is per tab, so any tab counts.
   const tabStatus = useMemo<TabStatus>(() => {
     if (!activeSession) return null;
-    const hasUnread = sessionHasUnreadMessages(activeSession);
+    const hasUnread =
+      sessionHasUnreadMessages(activeSession) ||
+      visibleChildSessions.some((child) => sessionHasUnreadMessages(child)) ||
+      visibleSideSessions.some((child) => sessionHasUnreadMessages(child));
     const isWaiting = activeSessionLiveStatus?.type === 'requestPermission';
     // CLI-reported presence is the fact source for "working"; persistent goal
     // state and meta dispatch pointers do not imply a prompt is running.
@@ -2486,7 +2475,7 @@ const SessionDetail = ({
     if (isWorking) return 'working';
     if (hasUnread) return 'unread';
     return 'idle';
-  }, [activeSession, activeSessionLiveStatus]);
+  }, [activeSession, activeSessionLiveStatus, visibleChildSessions, visibleSideSessions]);
   useTabStatus(tabStatus);
   // The Repositories panel in the conversation selects a Member; the PR tab,
   // URL target and header must describe that same repository.
@@ -2517,12 +2506,9 @@ const SessionDetail = ({
   );
   const latestPrNumber = getPullRequestNumber(latestPr);
   const latestPrRepoFullName = getPullRequestRepoFullName(latestPr) ?? repoFullName;
-  const [selectedPrTab, setSelectedPrTab] = useState<{
-    sessionId: SessionId;
-    repoFullName: string;
-    prNumber: number;
-    headCommitSha?: string;
-  } | null>(null);
+  const [selectedPrTab, setSelectedPrTab] = useState<
+    (SelectedPrTab & { sessionId: SessionId }) | null
+  >(null);
   const prOwnerSession = workspaceOwnerSession ?? activeTabSession;
   const associatedPrViews = useMemo(
     () => resolveSessionPullRequestViews(prOwnerSession),
@@ -2535,6 +2521,7 @@ const SessionDetail = ({
           selectedPrTab && selectedPrTab.sessionId === sessionId ? selectedPrTab : null,
         urlPrNumber,
         urlPrRepo,
+        urlPrBaseUrl,
         latestPr,
         latestPrNumber,
         latestPrRepoFullName,
@@ -2547,9 +2534,19 @@ const SessionDetail = ({
       latestPrRepoFullName,
       selectedPrTab,
       sessionId,
+      urlPrBaseUrl,
       urlPrNumber,
       urlPrRepo,
     ]
+  );
+  const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
+    activeSessionMachineId,
+    activeTabSessionMachineOnlineStatus,
+    sessionMachine
+  );
+  const canOpenPrTabTarget = useCallback(
+    (target: PrLinkTarget) => canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc }),
+    [canUseGitLabMrRpc, hasHostedGitHub]
   );
 
   const writeSessionUrlTab = useCallback(
@@ -2687,7 +2684,7 @@ const SessionDetail = ({
     (
       nextPrNumber: number | undefined,
       nextPrRepo?: string,
-      { push = false }: { push?: boolean } = {}
+      { push = false, baseUrl }: { push?: boolean; baseUrl?: string } = {}
     ) => {
       if (!workspaceSlug) {
         return;
@@ -2698,23 +2695,39 @@ const SessionDetail = ({
         params: { workspaceName: workspaceSlug, sessionId },
         search: (prev) => {
           const normalizedRepo = nextPrNumber === undefined ? undefined : nextPrRepo;
-          if (prev.pr === nextPrNumber && prev.prRepo === normalizedRepo) {
+          const normalizedBaseUrl = nextPrNumber === undefined ? undefined : baseUrl;
+          if (
+            prev.pr === nextPrNumber &&
+            prev.prRepo === normalizedRepo &&
+            prev.prBaseUrl === normalizedBaseUrl
+          ) {
             return prev;
           }
           if (nextPrNumber === undefined) {
-            if (prev.pr === undefined && prev.prRepo === undefined) {
+            if (
+              prev.pr === undefined &&
+              prev.prRepo === undefined &&
+              prev.prBaseUrl === undefined
+            ) {
               return prev;
             }
             const next = { ...prev };
             delete next.pr;
             delete next.prRepo;
+            delete next.prBaseUrl;
             return next;
           }
-          if (normalizedRepo) {
-            return { ...prev, pr: nextPrNumber, prRepo: normalizedRepo };
-          }
           const next = { ...prev, pr: nextPrNumber };
-          delete next.prRepo;
+          if (normalizedRepo) {
+            next.prRepo = normalizedRepo;
+          } else {
+            delete next.prRepo;
+          }
+          if (normalizedBaseUrl) {
+            next.prBaseUrl = normalizedBaseUrl;
+          } else {
+            delete next.prBaseUrl;
+          }
           return next;
         },
         replace: !push,
@@ -3477,9 +3490,14 @@ const SessionDetail = ({
         }
         console.error('Failed to reopen session tab', error);
         toast.error(
-          restoresArchivedChild
-            ? t('archive.restoreFailed', 'Failed to restore conversation.')
-            : t('sessions.tabReopenFailed', 'Could not reopen this tab')
+          isArchivedInputCleanupPendingError(error)
+            ? t(
+                'archive.restoreInputCleanupPending',
+                'Messages queued before archiving could not be canceled yet. Try restoring again shortly.'
+              )
+            : restoresArchivedChild
+              ? t('archive.restoreFailed', 'Failed to restore conversation.')
+              : t('sessions.tabReopenFailed', 'Could not reopen this tab')
         );
       }
     },
@@ -3562,7 +3580,12 @@ const SessionDetail = ({
   // Archive the parent session from the header menu (desktop)
   const handleArchiveCurrentSession = useCallback(async () => {
     if (!activeSession) return;
-    if (!(await archiveSessionWithConfirmation(activeSession.id))) return;
+    try {
+      if (!(await archiveSessionWithConfirmation(activeSession.id))) return;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+      return;
+    }
     handleBackToList();
   }, [activeSession, archiveSessionWithConfirmation, handleBackToList]);
 
@@ -3578,12 +3601,16 @@ const SessionDetail = ({
         closeDraftTab(activeDraftTab.id);
         return;
       }
-      if (activeTabSessionId && activeTabSessionId !== sessionId) {
-        await archiveSessionWithConfirmation(activeTabSessionId as SessionId, options);
-      } else {
-        // Archiving the parent
-        if (!(await archiveSessionWithConfirmation(activeSession.id, options))) return;
-        handleBackToList();
+      try {
+        if (activeTabSessionId && activeTabSessionId !== sessionId) {
+          await archiveSessionWithConfirmation(activeTabSessionId as SessionId, options);
+        } else {
+          // Archiving the parent
+          if (!(await archiveSessionWithConfirmation(activeSession.id, options))) return;
+          handleBackToList();
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
       }
     },
     [
@@ -3616,7 +3643,14 @@ const SessionDetail = ({
         return;
       }
       console.error('Failed to restore archived conversation', error);
-      toast.error(t('archive.restoreFailed', 'Failed to restore conversation.'));
+      toast.error(
+        isArchivedInputCleanupPendingError(error)
+          ? t(
+              'archive.restoreInputCleanupPending',
+              'Messages queued before archiving could not be canceled yet. Try restoring again shortly.'
+            )
+          : t('archive.restoreFailed', 'Failed to restore conversation.')
+      );
     }
   }, [activeSession, restoreSession, t]);
 
@@ -3754,15 +3788,12 @@ const SessionDetail = ({
 
   // Branch info for mobile menu
   const mobileBranchInfo = useMemo(() => {
-    const project = activeSession?.project as
-      | { kind: 'github'; repoFullName?: string; branch?: string }
-      | { kind: 'local'; localProjectId?: string; branch?: string; githubRepoFullName?: string }
-      | undefined;
-    const isGitHub = project?.kind === 'github' || !!repoFullName;
+    const project = activeSession?.project;
+    const isRemote = isManagedRemoteProject(project) || !!repoFullName;
     const baseBranch = activeSession?.baseBranch?.trim() || getProjectRefBranch(project) || '';
     const currentBranch = activeSession?.branchName?.trim() || '';
     const showBranchInfo = Boolean(
-      (isGitHub || project?.kind === 'local') && (baseBranch || currentBranch)
+      (isRemote || project?.kind === 'local') && (baseBranch || currentBranch)
     );
     const localPath = resolvedLocalProjectMeta?.rootPath ?? '';
     return { showBranchInfo, baseBranch, currentBranch, localPath };
@@ -3774,6 +3805,7 @@ const SessionDetail = ({
       ownerSessionId: activeSession.parentSessionId,
       isWorktree: activeSession.isWorktree,
       dotlodyPath: machineDotlodyPath,
+      project: activeSession.project,
       localProjectRootPath: resolvedLocalProjectMeta?.rootPath,
       repoFullName: resolveProjectGitHubRepo(activeSession.project) ?? activeSession.repoFullName,
       legacyWorkspacePath: sessionMachine?.workspacePaths?.[activeSession.id],
@@ -4025,17 +4057,16 @@ const SessionDetail = ({
      the restore); re-applying on every `latestPr` identity change would
      reopen a panel the user had closed. */
   if (!isMobile && urlPrNumber !== undefined) {
+    const activeTabKey = activePrTab ? prTabKey(activePrTab) : null;
     if (
       activePrTab &&
-      matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo) &&
-      (restoredPrSidebar?.sessionId !== sessionId ||
-        restoredPrSidebar.prNumber !== urlPrNumber ||
-        restoredPrSidebar.repoFullName?.toLowerCase() !== activePrTab.repoFullName.toLowerCase())
+      activeTabKey &&
+      matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo, urlPrBaseUrl) &&
+      (restoredPrSidebar?.sessionId !== sessionId || restoredPrSidebar.tabKey !== activeTabKey)
     ) {
       setRestoredPrSidebar({
         sessionId,
-        prNumber: urlPrNumber,
-        repoFullName: activePrTab.repoFullName,
+        tabKey: activeTabKey,
       });
       setSidebarRestoreSeq((seq) => seq + 1);
       setIsSidebarOpen(true);
@@ -4067,7 +4098,7 @@ const SessionDetail = ({
   useEffect(() => {
     if (isMobile) return;
     if (urlPrNumber === undefined) return;
-    if (!activePrTab || !matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo)) return;
+    if (!activePrTab || !matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo, urlPrBaseUrl)) return;
     if (
       (!isSidebarOpen || activeSidebarTabKind !== 'pr' || activeViewerTabId !== null) &&
       !detachedPanels.detachedTabIds.has('pr')
@@ -4082,6 +4113,7 @@ const SessionDetail = ({
     isMobile,
     isSidebarOpen,
     replaceSessionUrlPr,
+    urlPrBaseUrl,
     urlPrNumber,
     urlPrRepo,
   ]);
@@ -4559,17 +4591,24 @@ const SessionDetail = ({
         change_file_count: filePaths.length,
       });
     }
-  }, [activateSidebarTab, captureSessionDetailEvent, changeFilePaths, isMobile, nextFocusRequestSeq]);
+  }, [
+    activateSidebarTab,
+    captureSessionDetailEvent,
+    changeFilePaths,
+    isMobile,
+    nextFocusRequestSeq,
+  ]);
 
   const handleOpenPrTab = useCallback(
-    (args: { prNumber: number; repoFullName: string; headCommitSha?: string }) => {
+    (args: SelectedPrTab) => {
       setSelectedPrTab({
+        ...args,
         sessionId,
-        repoFullName: args.repoFullName,
-        prNumber: args.prNumber,
-        headCommitSha: args.headCommitSha,
       });
-      replaceSessionUrlPr(args.prNumber, args.repoFullName, { push: true });
+      replaceSessionUrlPr(args.prNumber, args.repoFullName, {
+        push: true,
+        baseUrl: args.provider === 'gitlab' ? args.baseUrl : undefined,
+      });
       if (!isMobile) {
         /* Expanding a collapsed sidebar restores the default/last panel size,
            and the empty state sits at whatever size it was left at — both are
@@ -4628,6 +4667,13 @@ const SessionDetail = ({
         targetBrowserTabId = activateSidebarTab('browser').tabId;
       }
       if (browserSessionId && navigateCandidate) {
+        setBrowserUrlNavigationRequest((current) =>
+          current &&
+          current.sessionId === browserSessionId &&
+          (targetBrowserTabId === null || current.tabId === targetBrowserTabId)
+            ? null
+            : current
+        );
         setBrowserCandidateNavigationRequest({
           sessionId: browserSessionId,
           tabId: targetBrowserTabId,
@@ -4653,6 +4699,72 @@ const SessionDetail = ({
   const handleBrowserCandidateNavigationRequestHandled = useCallback((requestId: number) => {
     setBrowserCandidateNavigationRequest((current) => (current?.id === requestId ? null : current));
   }, []);
+
+  // Stabilized so memoized detached Side Chat windows always read the current
+  // `activeBrowserSession` and `activateSidebarTab` (including newly detached
+  // Browser windows) without forcing full re-renders on unrelated tab switches.
+  const handleOpenBrowserUrl = useStableCallback((url: string, sourceSession?: SessionMeta) => {
+    requireWorkspaceFeature(
+      { mode: runtime?.contentMode === 'e2ee' ? 'protected' : 'plaintext' },
+      'remote-preview'
+    );
+    if (isMobile || !activeBrowserSession) return;
+    const parsed = resolveBuiltInBrowserLinkTarget(url, {
+      isElectron: isElectronRenderer(),
+      canOpenManagedPreview: !sourceSession || sourceSession.id === activeBrowserSession.id,
+    });
+    if (!parsed) return;
+    const dockedBrowsers = openedPanelInstancesRef.current.filter(
+      (item) => item.kind === 'browser' && !detachedPanels.detachedTabIds.has(item.id)
+    );
+    const reusableDocked =
+      dockedBrowsers.find((item) => item.id === activeSidebarTab) ?? dockedBrowsers[0];
+
+    let targetTabId: string;
+    if (reusableDocked) {
+      targetTabId = activateSidebarTab(reusableDocked.id).tabId;
+      setBrowserUrlNavigationRequest({
+        sessionId: activeBrowserSession.id,
+        tabId: targetTabId,
+        id: ++browserUrlNavigationSequenceRef.current,
+        url: parsed.logicalUrl,
+        fromPage: true,
+      });
+    } else {
+      const detachedTabId = detachedPanels.focusAndRequestBrowserUrlNavigation({
+        subjectSessionId: activeBrowserSession.id,
+        url: parsed.logicalUrl,
+        fromPage: true,
+      });
+      if (detachedTabId) {
+        targetTabId = detachedTabId;
+      } else {
+        targetTabId = activateSidebarTab('browser', { createNew: true }).tabId;
+        setBrowserUrlNavigationRequest({
+          sessionId: activeBrowserSession.id,
+          tabId: targetTabId,
+          id: ++browserUrlNavigationSequenceRef.current,
+          url: parsed.logicalUrl,
+          fromPage: true,
+        });
+      }
+    }
+
+    setBrowserCandidateNavigationRequest((current) =>
+      current &&
+      current.sessionId === activeBrowserSession.id &&
+      (current.tabId === null || current.tabId === targetTabId)
+        ? null
+        : current
+    );
+    captureSessionDetailEvent('session/browser_tab_opened', {
+      tab_session_id: sourceSession?.id ?? activeTabSessionId,
+    });
+  });
+
+  const handleBrowserUrlNavigationRequestHandled = (requestId: number) => {
+    setBrowserUrlNavigationRequest((current) => (current?.id === requestId ? null : current));
+  };
 
   const handleCloseBrowserTab = useCallback(() => {
     replaceSessionUrlBrowser(false);
@@ -4710,7 +4822,13 @@ const SessionDetail = ({
             })
           : resolveDirectMarkdownFileOpenTarget(filePath);
       if (!target) {
-        void writeTextToClipboard(filePath).then((copied) => {
+        const ownerWindow =
+          destination.kind === 'detached'
+            ? detachedPanels.sessionDetachedWindows.find(
+                (entry) => entry.tabId === destination.windowTabId
+              )?.popup
+            : undefined;
+        void writeTextToClipboard(filePath, ownerWindow).then((copied) => {
           if (request !== fileLinkRequestSeqsRef.current.get(destinationKey)) return;
           if (copied) toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
           else toast.error(t('sessions.fileViewer.pathCopyFailed', 'Failed to copy file path'));
@@ -4925,7 +5043,12 @@ const SessionDetail = ({
           return mutated ? next : current;
         });
         for (const [fromId, toId] of nextIdByPreviousId) {
-          detachedPanels.renameDetachedTabId(fromId, toId);
+          const updated = nextTabByPreviousId.get(fromId);
+          detachedPanels.renameDetachedTabId(
+            fromId,
+            toId,
+            updated?.type === 'file' ? updated : undefined
+          );
         }
       }
     })();
@@ -5044,11 +5167,17 @@ const SessionDetail = ({
   });
 
   const handleForkDestination = useCallback(
-    (source: SessionMeta, turnId: string, destination: SessionForkDestination = 'shared') => {
+    (
+      source: SessionMeta,
+      turnId: string,
+      destination: SessionForkDestination = 'shared',
+      draft?: string
+    ) => {
       void forkController.startFork(
         source,
         turnId,
-        destination === 'new-worktree' ? 'worktree' : 'tab'
+        destination === 'new-worktree' ? 'worktree' : 'tab',
+        { draft }
       );
     },
     [forkController.startFork]
@@ -5210,7 +5339,10 @@ const SessionDetail = ({
       const { tabId: activatedId } = activateSidebarTab(tabId, options);
       const kind = parseSidePanelKindFromId(activatedId);
       if (kind === 'pr' && activePrTab) {
-        replaceSessionUrlPr(activePrTab.prNumber, activePrTab.repoFullName, { push: true });
+        replaceSessionUrlPr(activePrTab.prNumber, activePrTab.repoFullName, {
+          push: true,
+          baseUrl: activePrTab.provider === 'gitlab' ? activePrTab.baseUrl : undefined,
+        });
       }
       captureSessionDetailEvent('session/sidebar_tab_selected', {
         sidebar_tab: kind ?? activatedId,
@@ -5226,6 +5358,12 @@ const SessionDetail = ({
       replaceSessionUrlPr,
     ]
   );
+
+  const hasSubConversations = useHasSubConversations(isMobile ? null : sessionId);
+  // Keep an open panel closeable when its last conversation is archived.
+  const showSubConversations =
+    hasSubConversations ||
+    openedPanelInstances.some((instance) => instance.kind === 'sub-conversations');
 
   // Fixed panels are persistable side-panel tabs; Side Chat is an action that
   // creates a new durable session instead, so the two lists stay separate and
@@ -5245,6 +5383,13 @@ const SessionDetail = ({
         kind: 'changes',
       },
     ];
+    if (showSubConversations) {
+      options.unshift({
+        id: 'sub-conversations',
+        label: t('sessions.detailTabs.subConversations', 'Sub-conversations'),
+        kind: 'sub-conversations',
+      });
+    }
     if (activeBrowserSession) {
       options.push({
         id: 'browser',
@@ -5269,7 +5414,10 @@ const SessionDetail = ({
     if (activePrTab) {
       options.push({
         id: 'pr',
-        label: t('sessions.detailTabs.pr', 'PR'),
+        label:
+          activePrTab.provider === 'gitlab'
+            ? t('sessions.detailTabs.mr', 'MR')
+            : t('sessions.detailTabs.pr', 'PR'),
         kind: 'pr',
       });
     }
@@ -5279,6 +5427,7 @@ const SessionDetail = ({
     activeIosSimulatorSession,
     activeAndroidEmulatorSession,
     activePrTab,
+    showSubConversations,
     t,
   ]);
   const sideChatOption = useMemo<SessionSidePanelOption | null>(() => {
@@ -5360,9 +5509,7 @@ const SessionDetail = ({
       const dynamicLabel = dynamicSidePanelLabels[instance.id];
       const baseLabel =
         dynamicLabel ??
-        ((countByKind.get(instance.kind) ?? 0) > 1
-          ? `${option.label} ${nextIndex}`
-          : option.label);
+        ((countByKind.get(instance.kind) ?? 0) > 1 ? `${option.label} ${nextIndex}` : option.label);
       return [
         {
           id: instance.id,
@@ -5506,16 +5653,37 @@ const SessionDetail = ({
   );
 
   const teardownClosedSidePanelTabs = useCallback(
-    (closingIds: ReadonlySet<string>) => {
+    (
+      closingIds: ReadonlySet<string>,
+      options: { readonly alreadyReleasedDetachedResources?: boolean } = {}
+    ) => {
       if (closingIds.size === 0) return;
       for (const id of closingIds) {
-        if (detachedPanels.detachedTabIds.has(id)) detachedPanels.dockTab(id);
+        const wasWorkspaceDetached = workspaceDetachedTabIds.has(id);
+        if (!options.alreadyReleasedDetachedResources && detachedPanels.detachedTabIds.has(id)) {
+          detachedPanels.closeDetachedTab(id);
+        }
         clearDetachedDrillStack(id);
         setDynamicSidePanelLabel(id, null);
-        if (parseSidePanelKindFromId(id) === 'browser' && activeBrowserSession) {
+        // Workspace-detached browsers are destroyed by `workspaceDetachedPanelsStore`
+        // using the record's `subjectSessionId`; only destroy docked ones here.
+        if (
+          !options.alreadyReleasedDetachedResources &&
+          !wasWorkspaceDetached &&
+          parseSidePanelKindFromId(id) === 'browser' &&
+          activeBrowserSession
+        ) {
           void getPublicBrowserBridge()
             ?.destroy(toPublicBrowserId(activeBrowserSession.id, id))
             .catch(() => {});
+        }
+      }
+      if (!options.alreadyReleasedDetachedResources && activeSession) {
+        for (const tab of viewerTabs) {
+          if (tab.type === 'file' && closingIds.has(tab.id)) {
+            clearFileViewerScrollTop(activeSession.id, tab.filePath);
+            clearFileViewerUnsavedDraft(activeSession.id, tab.filePath);
+          }
         }
       }
       if (closingIds.has('pr')) {
@@ -5537,6 +5705,9 @@ const SessionDetail = ({
       }
       setBrowserCandidateNavigationRequest((current) =>
         current?.tabId && closingIds.has(current.tabId) ? null : current
+      );
+      setBrowserUrlNavigationRequest((current) =>
+        current && closingIds.has(current.tabId) ? null : current
       );
       setSidePanelSplit((current) =>
         current && (closingIds.has(current[0]) || closingIds.has(current[1])) ? null : current
@@ -5563,11 +5734,14 @@ const SessionDetail = ({
     [
       activeBrowserSession,
       activePrTab?.isAssociated,
+      activeSession,
       clearDetachedDrillStack,
       detachedPanels,
       mobileFileViewerTabId,
       replaceSessionUrlPr,
       setDynamicSidePanelLabel,
+      viewerTabs,
+      workspaceDetachedTabIds,
     ]
   );
 
@@ -5782,10 +5956,12 @@ const SessionDetail = ({
     if (!targetSession || targetSession.isArchived) {
       return;
     }
-    void setSessionPinned(targetSession.id, !targetSession.isPinned).catch((error: unknown) => {
-      console.error('Failed to update session pin state', error);
-      toast.error(t('sessions.pin.updateFailed', 'Failed to update pinned state'));
-    });
+    void setSessionPinned(targetSession.id, !isDefaultSessionPin(targetSession)).catch(
+      (error: unknown) => {
+        console.error('Failed to update session pin state', error);
+        toast.error(t('sessions.pin.updateFailed', 'Failed to update pinned state'));
+      }
+    );
   }, [activeDraftTab, activeTabSession, setSessionPinned, t]);
 
   const handleSwitchSessionTab = useCallback(
@@ -5851,6 +6027,26 @@ const SessionDetail = ({
     when: () => Boolean(chatRefsMap.current.get(activeTabSessionId)),
     run: handleFocusActiveInput,
   });
+
+  useCommand(
+    {
+      id: 'session.openSlashHub',
+      title: t('commands.session.openSlashHub', 'Open Slash Command Hub'),
+      category: 'Editor',
+      keybindings: getCommandKeybindings('session.openSlashHub'),
+      when: () => {
+        const handle = chatRefsMap.current.get(activeTabSessionId);
+        return Boolean(handle && 'canOpenSlashHub' in handle && handle.canOpenSlashHub());
+      },
+      run: () => {
+        const handle = chatRefsMap.current.get(activeTabSessionId);
+        if (handle && 'openSlashHub' in handle) {
+          handle.openSlashHub();
+        }
+      },
+    },
+    !isMobile
+  );
 
   useCommand({
     id: 'session.saveCurrentFile',
@@ -6009,7 +6205,7 @@ const SessionDetail = ({
 
   // Multi-instance panels (Browser, iOS Simulator, Android Emulator) and Side Chat
   // always remain in the `+` menu so users can open as many instances as needed.
-  // Singleton panels (Files, All Changes, PR) hide while already open.
+  // Singleton panels hide while already open.
   const availableSidePanelOptions = useMemo(() => {
     const openedSingletons = new Set<string>(
       openedPanelInstances
@@ -6176,13 +6372,12 @@ const SessionDetail = ({
   const sessionWindowContextTitle =
     activeSession?.title?.trim() || t('sessions.untitled', 'Untitled session');
   const sessionWindowRepoName =
-    (resolveProjectGitHubRepo(activeSession?.project) ?? activeSession?.repoFullName)?.trim() ||
-    null;
+    resolveProjectRepoLabel(activeSession?.project, activeSession?.repoFullName) ?? null;
 
   const resolveDetachedWindowTitle = useCallback(
     (kind: SidePanelKind, panelTitle: string, detail?: string | null): string => {
       const resolvedDetail =
-        detail ?? (kind === 'pr' && activePrTab ? `#${activePrTab.prNumber}` : null);
+        detail ?? (kind === 'pr' && activePrTab ? formatPrTabDisplayTitle(activePrTab) : null);
       const resolvedRepo =
         kind === 'pr' && activePrTab ? activePrTab.repoFullName : sessionWindowRepoName;
       return formatDetachedPanelWindowTitle({
@@ -6207,9 +6402,9 @@ const SessionDetail = ({
     (tabId: string, coords?: { screenX?: number; screenY?: number }) => {
       const tab = allSidePanelTabById.get(tabId);
       const kind = tab?.kind ?? parseSidePanelKindFromId(tabId);
-      if (!kind) return;
+      if (!kind || !isDetachableSidePanelKind(kind)) return;
       const title = resolveDetachedWindowTitle(kind, tab?.label ?? tabId);
-      void detachedPanels.detachTab(tabId, kind, title, coords).then((opened) => {
+      const afterDetachOpened = (opened: boolean) => {
         if (!opened) return;
         const sideSessionId = parseSideSessionPanelTabId(tabId);
         if (sideSessionId) {
@@ -6220,6 +6415,10 @@ const SessionDetail = ({
         setSidePanelSplit((current) =>
           current && (current[0] === tabId || current[1] === tabId) ? null : current
         );
+        setBrowserCandidateNavigationRequest((current) =>
+          current?.tabId === tabId ? null : current
+        );
+        setBrowserUrlNavigationRequest((current) => (current?.tabId === tabId ? null : current));
         const latestTabIds = sidePanelTabIdsRef.current;
         const { fallbackTabId, sidebarOpen } = getSidePanelTabStateAfterClose(latestTabIds, tabId);
         if (!sidebarOpen) {
@@ -6228,9 +6427,99 @@ const SessionDetail = ({
         if (activeSidePanelTabIdRef.current === tabId) {
           selectSidePanelTab(fallbackTabId);
         }
-      });
+      };
+
+      if (isWorkspacePersistentDetachedKind(kind)) {
+        if (!detachedWorkspaceId || !runtime || !workspaceSlug) return;
+        let payload: WorkspaceDetachedPanelPayload | null = null;
+        let subjectSessionId: SessionId = activeSession?.id ?? sessionId;
+        if (kind === 'file' || kind === 'diff' || kind === 'attachment') {
+          const viewerTab = viewerTabs.find((candidate) => candidate.id === tabId);
+          if (!viewerTab) return;
+          if (viewerTab.type === 'file') {
+            payload = { kind: 'file', tab: viewerTab };
+          } else if (viewerTab.type === 'diff') {
+            payload = { kind: 'diff', tab: viewerTab };
+            if ((viewerTab.mode ?? 'conversation') === 'conversation' && activeSessionTabId) {
+              subjectSessionId = activeSessionTabId;
+            }
+          } else {
+            payload = { kind: 'attachment', tab: viewerTab };
+            subjectSessionId = viewerTab.sessionId;
+          }
+        } else if (kind === 'pr') {
+          if (!activePrTab) return;
+          payload = {
+            kind: 'pr',
+            prTab: activePrTab,
+            prSessionId,
+            actionSessionId: activeSessionTabId,
+          };
+        } else if (kind === 'files') {
+          payload = { kind: 'files' };
+        } else if (kind === 'changes') {
+          payload = { kind: 'changes' };
+        } else if (kind === 'browser') {
+          if (!activeBrowserSession || !previewAllowed) return;
+          subjectSessionId = activeBrowserSession.id;
+          payload = { kind: 'browser' };
+        } else if (kind === 'ios-simulator') {
+          if (!activeIosSimulatorSession) return;
+          subjectSessionId = activeIosSimulatorSession.id;
+          payload = { kind: 'ios-simulator', isPrimary: tabId === primaryIosSimulatorTabId };
+        } else if (kind === 'android-emulator') {
+          if (!activeAndroidEmulatorSession) return;
+          subjectSessionId = activeAndroidEmulatorSession.id;
+          payload = { kind: 'android-emulator', isPrimary: tabId === primaryAndroidEmulatorTabId };
+        }
+        if (!payload) return;
+        void workspaceDetachedPanelsStore
+          .openPanel({
+            workspaceId: detachedWorkspaceId,
+            workspaceSlug,
+            runtime,
+            rootSessionId: sessionId,
+            subjectSessionId,
+            tabId,
+            title,
+            rootLabel: tab?.label ?? tabId,
+            sessionTitle: sessionWindowContextTitle,
+            repoName:
+              kind === 'pr' && activePrTab ? activePrTab.repoFullName : sessionWindowRepoName,
+            payload,
+            coords,
+          })
+          .then(afterDetachOpened);
+        return;
+      }
+
+      void detachedPanels
+        .detachSessionScopedTab(tabId, kind, title, coords)
+        .then(afterDetachOpened);
     },
-    [allSidePanelTabById, detachedPanels, resolveDetachedWindowTitle, selectSidePanelTab]
+    [
+      activeAndroidEmulatorSession,
+      activeBrowserSession,
+      activeIosSimulatorSession,
+      activePrTab,
+      activeSession?.id,
+      activeSessionTabId,
+      allSidePanelTabById,
+      detachedPanels,
+      detachedWorkspaceId,
+      prSessionId,
+      previewAllowed,
+      primaryAndroidEmulatorTabId,
+      primaryIosSimulatorTabId,
+      resolveDetachedWindowTitle,
+      runtime,
+      selectSidePanelTab,
+      sessionId,
+      sessionWindowContextTitle,
+      sessionWindowRepoName,
+      viewerTabs,
+      workspaceSlug,
+    ]
   );
 
   // Promote any dirty file drilled inside a detached window into docked viewerTabs
@@ -6284,8 +6573,7 @@ const SessionDetail = ({
 
   detachedCloseHandlerRef.current = (tabId, kind) => {
     const promotedDirtyId = promoteDirtyDrillFiles(tabId);
-    const isDirtyFile = kind === 'file' && viewerTabSaveStates[tabId]?.dirty === true;
-    if (SIDE_PANEL_REGISTRY[kind].redockOnDetachedClose || isDirtyFile || promotedDirtyId) {
+    if (SIDE_PANEL_REGISTRY[kind].redockOnDetachedClose || promotedDirtyId) {
       ensureSidePanelTabOrderIncludes(tabId);
       revealRightSidebar();
       selectSidePanelTab(promotedDirtyId ?? tabId);
@@ -6293,6 +6581,97 @@ const SessionDetail = ({
     }
     handleSidePanelTabClose(tabId);
   };
+
+  const applyWorkspaceDetachedRedock = useCallback(
+    (params: {
+      readonly tabId: string;
+      readonly kind: SidePanelKind;
+      readonly selectTabId: string;
+      readonly viewerTabsToUpsert: readonly ViewerTab[];
+      readonly prTab?: SelectedPrTab;
+    }) => {
+      if (params.viewerTabsToUpsert.length > 0) {
+        setViewerTabs((current) => {
+          const next = [...current];
+          for (const incoming of params.viewerTabsToUpsert) {
+            const idx = next.findIndex((existing) => existing.id === incoming.id);
+            if (idx >= 0) next[idx] = incoming;
+            else next.push(incoming);
+          }
+          return next;
+        });
+      }
+      if (isPersistablePanelInstanceKind(params.kind)) {
+        const instance = normalizeSidePanelInstance(params.kind, params.tabId);
+        if (!openedPanelInstancesRef.current.some((item) => item.id === instance.id)) {
+          openedPanelInstancesRef.current = [...openedPanelInstancesRef.current, instance];
+        }
+        setOpenedPanelInstances((current) =>
+          current.some((item) => item.id === instance.id) ? current : [...current, instance]
+        );
+      }
+      if (params.prTab) {
+        setSelectedPrTab({ ...params.prTab, sessionId });
+      }
+      setSidePanelTabOrder((current) => {
+        const next = [...current];
+        for (const id of [
+          params.tabId,
+          ...params.viewerTabsToUpsert.map((tab) => tab.id),
+          params.selectTabId,
+        ]) {
+          if (!next.includes(id)) next.push(id);
+        }
+        return next;
+      });
+      revealRightSidebar();
+      selectSidePanelTab(params.selectTabId);
+      semanticRouterRef.current?.activate('side-panel');
+    },
+    [revealRightSidebar, selectSidePanelTab, sessionId]
+  );
+
+  consumePendingRedockRef.current = (pending) => {
+    applyWorkspaceDetachedRedock({
+      tabId: pending.ensureTabId,
+      kind: pending.kind,
+      selectTabId: pending.selectTabId,
+      viewerTabsToUpsert: pending.viewerTabsToUpsert,
+      ...(pending.prTab ? { prTab: pending.prTab } : {}),
+    });
+  };
+
+  activeSessionDetachedBridgeRef.current = detachedWorkspaceId
+    ? {
+        workspaceId: detachedWorkspaceId,
+        rootSessionId: sessionId,
+        dockTab: applyWorkspaceDetachedRedock,
+        onUserClosedCleanTab: (tabId) => {
+          teardownClosedSidePanelTabs(new Set([tabId]), {
+            alreadyReleasedDetachedResources: true,
+          });
+        },
+        onUserClosedDirtyTab: applyWorkspaceDetachedRedock,
+        addDocumentSelection: (selection) => {
+          if (!activeSession || activeSession.isArchived) return false;
+          const chat = chatRefsMap.current.get(activeSession.id);
+          return !closedConversationIds.has(activeSession.id) &&
+            chat &&
+            'addDocumentSelection' in chat
+            ? chat.addDocumentSelection(selection)
+            : false;
+        },
+        addCommentReference: handleAddCommentReferenceToActiveChatInput,
+        addVisualAnnotationReference: (reference) =>
+          activeSession ? handleAddPreviewAnnotationToChat(activeSession.id, reference) : false,
+        toggleVisualAnnotationReference: (reference) =>
+          activeSession ? handleTogglePreviewAnnotationInChat(activeSession.id, reference) : false,
+        attachSimulatorScreenshot: handleAttachSimulatorScreenshot,
+        openPrTab: handleOpenPrTab,
+        syncSaveState: handleViewerTabSaveStateChange,
+        setDynamicLabel: setDynamicSidePanelLabel,
+      }
+    : null;
   const resolveFocusedTabCloseTarget = useCallback(
     () =>
       getSessionTabCloseTarget({
@@ -6433,7 +6812,7 @@ const SessionDetail = ({
   const conversationLiveStatusMap = useAtomValue(conversationLiveStatusAtom);
   /** The conversation's tier, from the same Tab roll-up the home list classifies with. */
   const activeStatusTier = useMemo(() => {
-    if (!activeSession || activeSession.isArchived || activeSession.isPinned) return null;
+    if (!activeSession || activeSession.isArchived) return null;
     const live = new Map<string, SessionStatus>();
     for (const [id, status] of Object.entries(conversationLiveStatusMap))
       if (status) live.set(id, status);
@@ -6531,7 +6910,7 @@ const SessionDetail = ({
     if (activePrTab) {
       list.push({
         id: MOBILE_PR_VIEWER_ID,
-        label: `#${activePrTab.prNumber}`,
+        label: getGitHostPresentation(activePrTab.provider).formatNumber(activePrTab.prNumber),
         kind: 'pr',
         active: false,
       });
@@ -6598,11 +6977,7 @@ const SessionDetail = ({
     (id: string) => {
       if (id === MOBILE_PR_VIEWER_ID) {
         if (activePrTab) {
-          handleOpenPrTab({
-            prNumber: activePrTab.prNumber,
-            repoFullName: activePrTab.repoFullName,
-            headCommitSha: activePrTab.headCommitSha,
-          });
+          handleOpenPrTab(activePrTab);
         }
         return;
       }
@@ -6644,7 +7019,11 @@ const SessionDetail = ({
     ]
   );
 
-  const { currentUserId: myAccountId, ownedMachineIds } = useMySessionScope();
+  const {
+    currentUserId: myAccountId,
+    ownedMachineIds,
+    openLocalProjectMachineIds,
+  } = useMySessionScope();
   const visibleMachineIds = useMemo(
     () => new Set(sharingMachineAccessById.keys()),
     [sharingMachineAccessById]
@@ -6672,6 +7051,7 @@ const SessionDetail = ({
       localProjectVisibilityLoading,
       currentUserId: myAccountId,
       ownedMachineIds,
+      openLocalProjectMachineIds,
       workspaceId: currentWorkspaceId,
     });
   }, [
@@ -6687,6 +7067,7 @@ const SessionDetail = ({
     visibleLocalProjectKeys,
     visibleMachineIds,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     myAccountId,
   ]);
 
@@ -6965,7 +7346,7 @@ const SessionDetail = ({
       open={isFileQuickOpenOpen}
       onOpenChange={handleFileQuickOpenChange}
       provider={activeSessionFileProvider}
-      providerPending={activeSessionFileProviderPending}
+      providerPending={activeSessionDiffOrTreePending}
       providerMessage={activeSessionFileProviderMessage}
       fallbackPaths={changeFilePaths}
       onOpenFile={handleOpenIndexedFile}
@@ -7061,6 +7442,9 @@ const SessionDetail = ({
         mode={tab.mode ?? 'conversation'}
         allChangesScopeSupported={allChangesScopeSupported}
         refreshToken={(tab.mode ?? 'conversation') === 'base' ? allChangesRefreshToken : undefined}
+        refreshTrigger={
+          (tab.mode ?? 'conversation') === 'base' ? visibleFileRefreshTrigger : undefined
+        }
         fileDiffs={(tab.mode ?? 'conversation') === 'base' ? [] : resolveTurnFileDiffs(tab.turnId)}
         fileDiffsPending={!sessionDiffReady}
         session={activeSession}
@@ -7078,7 +7462,7 @@ const SessionDetail = ({
           (tab.mode ?? 'conversation') === 'base' ||
           canOpenHistoricalDiffs ||
           activeSessionFileProviderRequested
-            ? activeSessionFileProviderPending
+            ? activeSessionDiffOrTreePending
             : false
         }
         onOpenFile={
@@ -7100,7 +7484,9 @@ const SessionDetail = ({
   const [pluginId, panelId] = panelKey?.split(':') ?? [];
   panelParams.delete('panel');
   const closePanel = () =>
-    void router.navigate({ href: router.state.location.pathname + '?' + panelParams });
+    void router.navigate(
+      buildPluginPanelCloseNavigation(router.state.location.pathname, panelParams)
+    );
   const pluginPanel =
     workspaceSlug && currentWorkspaceId && pluginId && panelId ? (
       <PluginRoute
@@ -7255,7 +7641,10 @@ const SessionDetail = ({
             onClick: () => mobileStatusActions.settle(statusSessionId),
           });
         }
-        if (activeStatusTier !== 'focus') {
+        if (
+          activeStatusTier !== 'focus' ||
+          (activeSession.isPinned && activeSession.pinSectionId)
+        ) {
           mobileMenuActions.push({
             id: 'move-to-focus',
             icon: <Focus {...stylex.props(detailStyles.icon14)} />,
@@ -7440,7 +7829,10 @@ const SessionDetail = ({
       // The slide / swipe-to-dismiss and the base layer beneath are owned by
       // `MobileWorkspaceStack` (this renders inside its Vaul right-drawer), so
       // here we only need the session's own flex column.
-      <PrLinkProvider onOpenPrTab={hasHostedGitHub ? handleOpenPrTab : undefined}>
+      <PrLinkProvider
+        onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrTab : undefined}
+        canOpenPrTab={canOpenPrTabTarget}
+      >
         <div
           {...stylex.props(
             detailStyles.conversationPage,
@@ -7587,8 +7979,8 @@ const SessionDetail = ({
                     changesDiffStat={changesDiffStat}
                     onForkLastAssistant={
                       canForkSession(tabSession) && !isOptimisticTarget
-                        ? (turnId, destination) =>
-                            handleForkDestination(tabSession, turnId, destination)
+                        ? (turnId, destination, draft) =>
+                            handleForkDestination(tabSession, turnId, destination, draft)
                         : undefined
                     }
                     forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
@@ -7662,6 +8054,11 @@ const SessionDetail = ({
               ready: changesReady,
               synced: changesSynced,
               unavailableMessage: changesUnavailableMessage,
+              hasMoreChanges: changesHasMore,
+              loadingMoreChanges: changesLoadingMore,
+              incompleteChanges: changesIncomplete,
+              onLoadMoreChanges: loadMoreChanges,
+              onRefreshChanges: refreshChangesNow,
               changeEntries,
               changeFilePaths,
               onOpenChangesDiff: handleSelectMobileChange,
@@ -7681,6 +8078,11 @@ const SessionDetail = ({
                 refreshToken={
                   (mobileDiffState.mode ?? 'conversation') === 'base'
                     ? allChangesRefreshToken
+                    : undefined
+                }
+                refreshTrigger={
+                  (mobileDiffState.mode ?? 'conversation') === 'base'
+                    ? visibleFileRefreshTrigger
                     : undefined
                 }
                 fileDiffs={
@@ -7704,7 +8106,7 @@ const SessionDetail = ({
                   (mobileDiffState.mode ?? 'conversation') === 'base' ||
                   canOpenHistoricalDiffs ||
                   activeSessionFileProviderRequested
-                    ? activeSessionFileProviderPending
+                    ? activeSessionDiffOrTreePending
                     : false
                 }
                 onOpenFile={handleOpenFileFromDiff}
@@ -7814,7 +8216,7 @@ const SessionDetail = ({
                     <MobileProjectFileBrowser
                       ref={mobileFilesBrowserRef}
                       provider={activeSessionFileProvider}
-                      pending={activeSessionFileProviderPending}
+                      pending={activeSessionDiffOrTreePending}
                       message={activeSessionFileProviderMessage}
                       onOpenFile={(filePath) => {
                         setMobileFilesBrowserOpen(false);
@@ -7841,7 +8243,9 @@ const SessionDetail = ({
             direction="right"
             repositionInputs={isNativeAppShell()}
             open={Boolean(
-              urlPrNumber && activePrTab && matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo)
+              urlPrNumber &&
+              activePrTab &&
+              matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo, urlPrBaseUrl)
             )}
             onOpenChange={(open) => {
               if (!open) handleClosePrTab();
@@ -7854,34 +8258,40 @@ const SessionDetail = ({
               data-sidebar-swipe-open-disabled
             >
               <DrawerTitle className={stylex.props(detailStyles.srOnly).className}>
-                {t('sessions.detailTabs.pullRequest', 'Pull Request')}
+                {activePrTab?.provider === 'gitlab'
+                  ? t('sessions.detailTabs.mergeRequest', 'Merge Request')
+                  : t('sessions.detailTabs.pullRequest', 'Pull Request')}
               </DrawerTitle>
               <VaulDrawerBody topInset={MOBILE_DRAWER_HEADER_INSET}>
-                {activePrTab && matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo) && (
-                  <PrTabContainer
-                    key={`${activePrTab.repoFullName}#${activePrTab.prNumber}`}
-                    sessionId={activePrTab.isAssociated ? prSessionId : undefined}
-                    actionSessionId={activePrTab.isCurrentWorkPr ? activeSessionTabId : null}
-                    repoFullName={activePrTab.repoFullName}
-                    prNumber={activePrTab.prNumber}
-                    headCommitSha={activePrTab.headCommitSha}
-                    className={stylex.props(detailStyles.rootFill).className}
-                    leadingSlot={
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        icon
-                        width="calc(var(--spacing) * 11)"
-                        height="calc(var(--spacing) * 11)"
-                        xstyle={detailStyles.touchBackButton}
-                        onClick={handleClosePrTab}
-                        aria-label={t('common.back', 'Back')}
-                      >
-                        <ArrowLeft {...stylex.props(detailStyles.icon16)} />
-                      </Button>
-                    }
-                  />
-                )}
+                {activePrTab &&
+                  matchesPrTabUrl(activePrTab, urlPrNumber, urlPrRepo, urlPrBaseUrl) && (
+                    <PrTabContainer
+                      key={prTabKey(activePrTab)}
+                      provider={activePrTab.provider}
+                      baseUrl={activePrTab.provider === 'gitlab' ? activePrTab.baseUrl : undefined}
+                      machineId={activeSessionMachineId}
+                      sessionId={activePrTab.isAssociated ? prSessionId : undefined}
+                      actionSessionId={activePrTab.isCurrentWorkPr ? activeSessionTabId : null}
+                      repoFullName={activePrTab.repoFullName}
+                      prNumber={activePrTab.prNumber}
+                      headCommitSha={activePrTab.headCommitSha}
+                      className={stylex.props(detailStyles.rootFill).className}
+                      leadingSlot={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          icon
+                          width="calc(var(--spacing) * 11)"
+                          height="calc(var(--spacing) * 11)"
+                          xstyle={detailStyles.touchBackButton}
+                          onClick={handleClosePrTab}
+                          aria-label={t('common.back', 'Back')}
+                        >
+                          <ArrowLeft {...stylex.props(detailStyles.icon16)} />
+                        </Button>
+                      }
+                    />
+                  )}
               </VaulDrawerBody>
             </DrawerContent>
           </Drawer>
@@ -8105,17 +8515,24 @@ const SessionDetail = ({
       onOpenChangesDiff?: (filePath: string, filePaths: string[]) => void;
     }
   ): ReactNode => {
+    if (kind === 'sub-conversations') {
+      return visible ? (
+        <SubConversationsPanel sessionId={sessionId} onOpenSession={handleNavigateSession} />
+      ) : null;
+    }
     if (kind === 'files') {
       return (
         <FileTreeView
           session={activeSession}
           handleOpenFile={overrides?.onOpenFile ?? handleOpenIndexedFile}
           fileProvider={activeSessionFileProvider}
-          fileProviderPending={activeSessionFileProviderPending}
+          fileProviderPending={activeSessionDiffOrTreePending}
           fileProviderMessage={activeSessionFileProviderMessage}
           autoCodeCollab={false}
           fileMenuItems={activeSessionFileActions.menuItems}
           changedFilePaths={changeFilePaths}
+          isVisible={visible}
+          refreshTrigger={visibleFileRefreshTrigger}
           // Opening a file selects its viewer tab, which unmounts this tree. Key
           // its expanded folders per session so returning to Files restores them.
           viewStateKey={`session-files:${activeSession.id}`}
@@ -8125,7 +8542,10 @@ const SessionDetail = ({
     if (kind === 'pr' && activePrTab) {
       return (
         <PrTabContainer
-          key={`${activePrTab.repoFullName}#${activePrTab.prNumber}`}
+          key={prTabKey(activePrTab)}
+          provider={activePrTab.provider}
+          baseUrl={activePrTab.provider === 'gitlab' ? activePrTab.baseUrl : undefined}
+          machineId={activeSessionMachineId}
           sessionId={activePrTab.isAssociated ? prSessionId : undefined}
           actionSessionId={activePrTab.isCurrentWorkPr ? activeSessionTabId : null}
           repoFullName={activePrTab.repoFullName}
@@ -8144,6 +8564,11 @@ const SessionDetail = ({
           ready={changesReady}
           synced={changesSynced}
           unavailableMessage={changesUnavailableMessage}
+          hasMoreChanges={changesHasMore}
+          loadingMoreChanges={changesLoadingMore}
+          incompleteChanges={changesIncomplete}
+          onLoadMoreChanges={loadMoreChanges}
+          onRefreshChanges={refreshChangesNow}
           changeEntries={changeEntries}
           changeFilePaths={changeFilePaths}
           onOpenChangesDiff={overrides?.onOpenChangesDiff ?? handleOpenChangesDiff}
@@ -8219,6 +8644,9 @@ const SessionDetail = ({
       browserCandidateNavigationRequest?.sessionId === browserSession.id &&
       (browserCandidateNavigationRequest.tabId === null ||
         browserCandidateNavigationRequest.tabId === instanceId);
+    const matchesUrlRequest =
+      browserUrlNavigationRequest?.sessionId === browserSession.id &&
+      browserUrlNavigationRequest.tabId === instanceId;
     return (
       <SessionBrowserPanel
         session={browserSession}
@@ -8228,6 +8656,8 @@ const SessionDetail = ({
           matchesCandidateRequest ? browserCandidateNavigationRequest.id : 0
         }
         onCandidateNavigationRequestHandled={handleBrowserCandidateNavigationRequestHandled}
+        urlNavigationRequest={matchesUrlRequest ? browserUrlNavigationRequest : null}
+        onUrlNavigationRequestHandled={handleBrowserUrlNavigationRequestHandled}
         onTabLabelChange={
           reportLabel ? (label) => setDynamicSidePanelLabel(instanceId, label) : undefined
         }
@@ -8374,6 +8804,12 @@ const SessionDetail = ({
       onOpenAndroidEmulator: () => handleOpenAndroidEmulator(),
       onOpenBrowser: previewAllowed ? () => handleOpenBrowser(chatSession.id, true) : undefined,
       onOpenExistingBrowser: () => handleOpenBrowser(chatSession.id, false),
+      onOpenBrowserUrl:
+        !isMobile && previewAllowed && activeBrowserSession
+          ? (url: string) => handleOpenBrowserUrl(url, chatSession)
+          : undefined,
+      canOpenBrowserLoopbackUrl:
+        !isMobile && previewAllowed && activeBrowserSession?.id === chatSession.id,
       onNavigateToComment: handleNavigateToComment,
       onCommentReferencesChange: getCommentReferencesChangeHandler(chatSession.id),
       onVisualAnnotationReferencesChange: getVisualAnnotationReferencesChangeHandler(
@@ -8437,8 +8873,8 @@ const SessionDetail = ({
                 changesDiffStat={changesDiffStat}
                 onForkLastAssistant={
                   canForkSession(tabSession) && !forkController.isOptimisticFork(tabSession.id)
-                    ? (turnId, destination) =>
-                        handleForkDestination(tabSession, turnId, destination)
+                    ? (turnId, destination, draft) =>
+                        handleForkDestination(tabSession, turnId, destination, draft)
                     : undefined
                 }
                 forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
@@ -8535,7 +8971,10 @@ const SessionDetail = ({
       ? openedBrowserInstances.map((instance) => instance.id)
       : (cachedBrowserInstanceIdsRef.current.get(browserSession.id) ?? ['browser']);
     return instanceIdsToRender.map((instanceId) => {
-      if (isCurrentSession && detachedPanels.detachedTabIds.has(instanceId)) {
+      if (
+        (isCurrentSession && detachedPanels.detachedTabIds.has(instanceId)) ||
+        detachedPanels.detachedBrowserIds.has(toPublicBrowserId(browserSession.id, instanceId))
+      ) {
         return null;
       }
       const isCurrentBrowserActive =
@@ -8569,7 +9008,7 @@ const SessionDetail = ({
     openTurnDiff: openTurnDiffWithDestination,
     popDrill: popDetachedDrillTab,
     dockBack: handleSidePanelTabDockBack,
-    renderBody: (entry, kind, displayedViewerTab, handlers) => {
+    renderBody: (entry, _kind, displayedViewerTab, handlers) => {
       if (displayedViewerTab) {
         return renderViewerTabContent(
           displayedViewerTab,
@@ -8578,56 +9017,29 @@ const SessionDetail = ({
           { onOpenFile: handlers.openInThisWindow }
         );
       }
-      switch (kind) {
-        case 'files':
-          return renderSingletonPanelContent('files', true, {
-            onOpenFile: handlers.openCanonicalInThisWindow,
-          });
-        case 'changes':
-          return renderSingletonPanelContent('changes', true, {
-            onOpenChangesDiff: handlers.openChangesDiffInThisWindow,
-          });
-        case 'pr':
-          return renderSingletonPanelContent('pr', true);
-        case 'browser':
-          return activeBrowserSession && previewAllowed
-            ? renderBrowserSurface(activeBrowserSession, entry.tabId, true, true)
-            : null;
-        case 'ios-simulator':
-        case 'android-emulator':
-          return renderDevicePreviewSurface(kind, entry.tabId, true);
-        case 'session': {
-          const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
-          const sideSession = sideSessionId
-            ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
-            : undefined;
-          if (!sideSession) return null;
-          return (
-            <SessionChatSurface
-              {...getSharedChatSurfaceProps(sideSession, true, true)}
-              onFilePathClick={handlers.openInThisWindow}
-              onOpenHtmlFile={handlers.openHtmlInThisWindow}
-              onFileDiffClick={handlers.openTurnDiffInThisWindow}
-              isChildTab
-            />
-          );
-        }
-        default:
-          return null;
-      }
+      const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
+      const sideSession = sideSessionId
+        ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
+        : undefined;
+      if (!sideSession) return null;
+      return (
+        <SessionChatSurface
+          {...getSharedChatSurfaceProps(sideSession, true, true)}
+          onFilePathClick={handlers.openInThisWindow}
+          onOpenHtmlFile={handlers.openHtmlInThisWindow}
+          onFileDiffClick={handlers.openTurnDiffInThisWindow}
+          isChildTab
+        />
+      );
     },
   };
 
-  const detachedPanelPortals = detachedPanels.detachedWindows.map((entry) => {
+  const detachedPanelPortals = detachedPanels.sessionDetachedWindows.map((entry) => {
     const tabMeta = allSidePanelTabById.get(entry.tabId);
-    const kind = tabMeta?.kind ?? entry.kind;
+    const kind = entry.kind;
     const drillStack = detachedDrillStacks[entry.tabId] ?? [];
     const activeDrillTab = drillStack[drillStack.length - 1] ?? null;
-    const displayedViewerTab =
-      activeDrillTab ??
-      (kind === 'file' || kind === 'diff' || kind === 'attachment'
-        ? (viewerTabs.find((candidate) => candidate.id === entry.tabId) ?? null)
-        : null);
+    const displayedViewerTab = activeDrillTab;
 
     let contentDeps: readonly unknown[];
     if (displayedViewerTab) {
@@ -8655,80 +9067,27 @@ const SessionDetail = ({
           workspaceOwnerSession,
           allChangesScopeSupported,
           isBaseDiff ? allChangesRefreshToken : resolveTurnFileDiffs(displayedViewerTab.turnId),
+          isBaseDiff ? visibleFileRefreshTrigger : undefined,
           sessionDiffReady,
           activeCommentReferenceKeys,
           needsFileProvider ? activeSessionFileProvider : null,
-          needsFileProvider ? activeSessionFileProviderPending : false,
+          needsFileProvider ? activeSessionDiffOrTreePending : false,
         ];
       }
     } else {
-      switch (kind) {
-        case 'files':
-          contentDeps = [
-            activeSession,
-            activeSessionFileProvider,
-            activeSessionFileProviderPending,
-            activeSessionFileProviderMessage,
-            activeSessionFileActions.menuItems,
-            changeFilePaths,
-          ];
-          break;
-        case 'changes':
-          contentDeps = [
-            changesReady,
-            changesSynced,
-            changesUnavailableMessage,
-            changeEntries,
-            changeFilePaths,
-          ];
-          break;
-        case 'pr':
-          contentDeps = [activePrTab, prSessionId, activeSessionTabId];
-          break;
-        case 'browser': {
-          const matchesCandidateRequest =
-            activeBrowserSession &&
-            browserCandidateNavigationRequest?.sessionId === activeBrowserSession.id &&
-            (browserCandidateNavigationRequest.tabId === null ||
-              browserCandidateNavigationRequest.tabId === entry.tabId);
-          contentDeps = [
-            activeBrowserSession,
-            previewAllowed,
-            matchesCandidateRequest ? browserCandidateNavigationRequest.id : 0,
-            activeBrowserSession
-              ? visualAnnotationReferenceKeysBySession[activeBrowserSession.id]
-              : undefined,
-          ];
-          break;
-        }
-        case 'ios-simulator':
-        case 'android-emulator': {
-          const isIos = kind === 'ios-simulator';
-          contentDeps = [
-            isIos ? activeIosSimulatorSession : activeAndroidEmulatorSession,
-            isIos
-              ? entry.tabId === primaryIosSimulatorTabId
-              : entry.tabId === primaryAndroidEmulatorTabId,
-          ];
-          break;
-        }
-        case 'session': {
-          const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
-          const sideSession = sideSessionId
-            ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
-            : undefined;
-          contentDeps = [
-            sideSession,
-            activeSession,
-            sideSession ? forkController.isOptimisticFork(sideSession.id) : false,
-            sideSession ? forkController.getForkingTurnId(sideSession.id) : undefined,
-            previewAllowed,
-          ];
-          break;
-        }
-        default:
-          contentDeps = [];
-      }
+      const sideSessionId = parseSideSessionPanelTabId(entry.tabId);
+      const sideSession = sideSessionId
+        ? visibleSideSessions.find((candidate) => candidate.id === sideSessionId)
+        : undefined;
+      contentDeps = [
+        sideSession,
+        activeSession,
+        Boolean(activeBrowserSession),
+        Boolean(activeBrowserSession && sideSession && activeBrowserSession.id === sideSession.id),
+        sideSession ? forkController.isOptimisticFork(sideSession.id) : false,
+        sideSession ? forkController.getForkingTurnId(sideSession.id) : undefined,
+        previewAllowed,
+      ];
     }
 
     const rootLabel = tabMeta?.label ?? entry.tabId;
@@ -8738,9 +9097,7 @@ const SessionDetail = ({
       ? activeDrillTab.type === 'diff' && activeDrillTab.focusFilePath
         ? getBasename(activeDrillTab.focusFilePath)
         : activeDrillTab.label
-      : kind === 'pr' && activePrTab
-        ? `${rootLabel} #${activePrTab.prNumber}`
-        : rootLabel;
+      : rootLabel;
     const windowTitle = resolveDetachedWindowTitle(
       kind,
       rootLabel,
@@ -8886,7 +9243,10 @@ const SessionDetail = ({
   };
 
   return (
-    <PrLinkProvider onOpenPrTab={hasHostedGitHub ? handleOpenPrTab : undefined}>
+    <PrLinkProvider
+      onOpenPrTab={hasHostedGitHub || canUseGitLabMrRpc ? handleOpenPrTab : undefined}
+      canOpenPrTab={canOpenPrTabTarget}
+    >
       <div
         ref={desktopActionRootRef}
         className={stylex.props(detailStyles.rootFill).className}

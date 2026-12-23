@@ -5,11 +5,11 @@
 [code-collab](code-collab/AGENTS.md), [file-preview](file-preview/AGENTS.md),
 [loro](loro/AGENTS.md), [pr-poller](pr-poller/AGENTS.md), [today](today/AGENTS.md).
 
-**Before dispatch/sync read context/message-flow.md; before catalog/Fleet changes read [E2EE rules](e2ee/AGENTS.md).** WS/DO is deprecated; do not extend it.
+**Before dispatch/sync read the [session dispatch overview](../session/README.md); before catalog/Fleet changes read [E2EE rules](e2ee/AGENTS.md).** WS/DO is deprecated; do not extend it.
 
 Credential JSON publication creates an exclusive 0600 temporary file and atomically
-replaces its destination on POSIX. New state roots use 0700; existing custom
-directories keep their permissions. Windows retains direct file writes.
+replaces its destination on every platform; never write one in place. New state roots
+use 0700; existing custom directories keep their permissions.
 
 Before changing `machine-identity.ts`, `credentials-file.ts`, or `machine-identity-restore.ts`, read the [machine identity rules](../../../../.agents/docs/cli-lib-machine-identity.md): resolution precedence, default-dir anchor isolation, probe failure containment, telemetry read-only ordering, and offline/online restore boundaries.
 
@@ -22,6 +22,7 @@ Before changing `machine-identity.ts`, `credentials-file.ts`, or `machine-identi
 - Daemon commands borrow its replica; command cleanup failures never fence.
 - Before changing GitHub authentication or agent PATH merging, read the
   [credential broker rules](../session/worktree/AGENTS.md#git-credential-broker).
+  Managed Git, gh and credential scripts must use the CLI interpreter.
 
 - `cloud-cli-port.ts` is the sole official-build composition root for cloud clients and
   endpoint-derived adapters. Daemon runtime modules must not construct cloud SDK
@@ -54,7 +55,8 @@ Before changing `machine-identity.ts`, `credentials-file.ts`, or `machine-identi
   writes against its own repo over its own Streams connection; the CLI authors only
   agent-produced data. The v4-v6 write-intent envelope (`WorkspaceWriteIntentAuthor`,
   `intent`/`intent-ack` frames, CLI preview-comment mirror) is REMOVED; never
-  reintroduce a proxy-authoring path (invariants in `specs/local-first-two-plane.md`).
+  reintroduce a proxy-authoring path (see `specs/communication-architecture.zh.md`
+  and `packages/components/src/providers/AGENTS.md`).
   Local dispatch triggers off the renderer-authored `latestUserMsgId` doc-meta write
   plus the local Machine RPC fast path.
 
@@ -125,8 +127,7 @@ never pushed to renderers as local room health.
 - [acp/AGENTS.md](acp/AGENTS.md) specifies ACP buffering/flush in `message-handler.ts`,
   turn-evidence persistence, shutdown ordering, the non-expiring late-ACP target in
   `session-transient-store.ts`, and the `awaitTurnHistoryGate` requirement for
-  turn-scoped history LIST writes. Read it before changing any of them. The
-  `replay-prompt-builder` resume fallback is in `context/hotspots.md`.
+  turn-scoped history LIST writes. Read it before changing any of them.
 - External host delivery obeys [Ryugi delivery](../../../../specs/ryugi-feedback-delivery.md): read-only host merge, conflict yield, and unchanged text.
 
 ## Projects, providers, tasks
@@ -154,6 +155,11 @@ never pushed to renderers as local room health.
   inspect before submission and deletion, never force-delete or backup-commit dirty
   worktrees, record deleted/kept/failed results, and complete with visible results
   even on cleanup failure. Never delete the original project directory.
+- `MachineAgentStore` owns this machine's Agent rows in every workspace. Open them
+  only through `openMachineAgentRows`; never launch, install or sign in from the shared
+  Machine Flock, which is a published display copy
+  ([Spec](../../../../specs/machine-owned-agent-config.md),
+  [decision](../../../../.agents/notes/implemented/architecture/2026-12-10-machine-owned-agent-config.md)).
 - Before changing `provider-setup-manager.ts`, read its
   [rules](../../../../.agents/docs/cli-lib-provider-setup.md): row ownership and the
   single publish commit, cancellation, when the queue may start in cloud versus OSS

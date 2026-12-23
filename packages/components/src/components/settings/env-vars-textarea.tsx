@@ -4,15 +4,40 @@ import { Textarea } from '@lody/ui/textarea';
 import { Field as UiField } from '@lody/ui/field';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
+
+const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
 const styles = stylex.create({
   root: { display: 'flex', flexDirection: 'column', gap: space[2], minWidth: 0 },
+  textarea: {
+    fontFamily: MONO,
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+    fontWeight: 400,
+    letterSpacing: 'normal',
+  },
   errors: { display: 'flex', flexDirection: 'column', gap: space[1] },
-  error: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.destructive },
-  help: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.secondaryLabel },
+  error: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.destructive,
+  },
+  help: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
 });
+
+/** One invalid line. `code` is rendered through i18n by `formatEnvVarsParseError`. */
+export type EnvVarsParseError =
+  | { line: number; code: 'missing-separator' }
+  | { line: number; code: 'empty-key' }
+  | { line: number; code: 'invalid-key'; key: string };
 
 /**
  * Result of parsing environment variables from text
@@ -20,7 +45,31 @@ const styles = stylex.create({
 export interface EnvVarsParseResult {
   success: boolean;
   env: Record<string, string>;
-  errors: Array<{ line: number; message: string }>;
+  errors: EnvVarsParseError[];
+}
+
+type Translate = ReturnType<typeof useTranslation>['t'];
+
+/** The user-facing line for one parse error. */
+export function formatEnvVarsParseError(error: EnvVarsParseError, t: Translate): string {
+  const message = (() => {
+    switch (error.code) {
+      case 'missing-separator':
+        return t('agents.envVarsError.missingSeparator', 'Missing "=" separator');
+      case 'empty-key':
+        return t('agents.envVarsError.emptyKey', 'Empty key');
+      case 'invalid-key':
+        return t(
+          'agents.envVarsError.invalidKey',
+          'Invalid key "{{key}}": must start with a letter or underscore and contain only letters, digits, and underscores',
+          { key: error.key }
+        );
+    }
+  })();
+  return t('agents.envVarsLineError', 'Line {{line}}: {{message}}', {
+    line: error.line,
+    message,
+  });
 }
 
 /**
@@ -34,7 +83,7 @@ export interface EnvVarsParseResult {
 export function parseEnvVarsText(text: string): EnvVarsParseResult {
   const lines = text.split('\n');
   const env: Record<string, string> = {};
-  const errors: Array<{ line: number; message: string }> = [];
+  const errors: EnvVarsParseError[] = [];
 
   lines.forEach((line, index) => {
     let trimmedLine = line.trim();
@@ -55,18 +104,12 @@ export function parseEnvVarsText(text: string): EnvVarsParseResult {
     const equalIndex = trimmedLine.indexOf('=');
 
     if (equalIndex === -1) {
-      errors.push({
-        line: index + 1,
-        message: 'Missing "=" separator',
-      });
+      errors.push({ line: index + 1, code: 'missing-separator' });
       return;
     }
 
     if (equalIndex === 0) {
-      errors.push({
-        line: index + 1,
-        message: 'Empty key',
-      });
+      errors.push({ line: index + 1, code: 'empty-key' });
       return;
     }
 
@@ -82,10 +125,7 @@ export function parseEnvVarsText(text: string): EnvVarsParseResult {
 
     // Validate key format (alphanumeric + underscore, starts with letter or underscore)
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key)) {
-      errors.push({
-        line: index + 1,
-        message: `Invalid key "${key}": must start with letter or underscore, contain only alphanumeric and underscore`,
-      });
+      errors.push({ line: index + 1, code: 'invalid-key', key });
       return;
     }
 
@@ -111,6 +151,48 @@ export function envVarsToText(env: Record<string, string>): string {
     .join('\n');
 }
 
+export interface EnvVarsTextareaHandle {
+  /**
+   * Ensure `name=` is present in the draft text and move focus + selection to its value.
+   */
+  prepareKey: (name: string) => void;
+}
+
+function findKeyLineRange(
+  text: string,
+  key: string
+): { valueStart: number; valueEnd: number } | null {
+  const lines = text.split('\n');
+  let offset = 0;
+  let lastMatch: { valueStart: number; valueEnd: number } | null = null;
+
+  for (const line of lines) {
+    const lineStart = offset;
+    const lineContent = line.endsWith('\r') ? line.slice(0, -1) : line;
+    offset += line.length + 1;
+
+    const trimmed = lineContent.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) continue;
+
+    const leadingWs = lineContent.length - lineContent.trimStart().length;
+    const withoutLeading = lineContent.slice(leadingWs);
+    const exportMatch = /^export\s+/i.exec(withoutLeading);
+    const bodyStartInLine = leadingWs + (exportMatch ? exportMatch[0].length : 0);
+    const body = lineContent.slice(bodyStartInLine);
+    const equalIndex = body.indexOf('=');
+    if (equalIndex <= 0) continue;
+
+    if (body.slice(0, equalIndex).trim() === key) {
+      lastMatch = {
+        valueStart: lineStart + bodyStartInLine + equalIndex + 1,
+        valueEnd: lineStart + lineContent.length,
+      };
+    }
+  }
+
+  return lastMatch;
+}
+
 export interface EnvVarsTextareaProps {
   /**
    * Current value as Record<string, string>
@@ -123,7 +205,7 @@ export interface EnvVarsTextareaProps {
   /**
    * Called with parse errors when text is invalid
    */
-  onError?: (errors: Array<{ line: number; message: string }>) => void;
+  onError?: (errors: EnvVarsParseError[]) => void;
   /**
    * Whether to show the label
    */
@@ -132,6 +214,10 @@ export interface EnvVarsTextareaProps {
    * Custom label text
    */
   label?: string;
+  /**
+   * Custom placeholder text
+   */
+  placeholder?: string;
   /**
    * Number of rows for the textarea
    */
@@ -153,94 +239,132 @@ export interface EnvVarsTextareaProps {
  * Lines starting with # are treated as comments.
  * Empty lines are ignored.
  */
-export function EnvVarsTextarea({
-  value,
-  onChange,
-  onError,
-  showLabel = true,
-  label,
-  rows = 4,
-  className,
-  disabled = false,
-}: EnvVarsTextareaProps) {
-  const { t } = useTranslation();
-  const [text, setText] = React.useState(() => envVarsToText(value));
-  const [parseErrors, setParseErrors] = React.useState<Array<{ line: number; message: string }>>(
-    []
-  );
+export const EnvVarsTextarea = React.forwardRef<EnvVarsTextareaHandle, EnvVarsTextareaProps>(
+  function EnvVarsTextarea(
+    {
+      value,
+      onChange,
+      onError,
+      showLabel = true,
+      label,
+      placeholder: customPlaceholder,
+      rows = 4,
+      className,
+      disabled = false,
+    },
+    ref
+  ) {
+    const { t } = useTranslation();
+    const textareaRef = React.useRef<HTMLTextAreaElement>(null);
+    const pendingSelectionRef = React.useRef<{ start: number; end: number } | null>(null);
+    const [text, setText] = React.useState(() => envVarsToText(value));
+    const [parseErrors, setParseErrors] = React.useState<EnvVarsParseError[]>([]);
 
-  // Sync text when value prop changes externally
-  React.useEffect(() => {
-    const currentParsed = parseEnvVarsText(text);
-    const valueKeys = Object.keys(value).sort();
-    const parsedKeys = Object.keys(currentParsed.env).sort();
+    const applyParsedResult = React.useCallback(
+      (nextText: string) => {
+        const result = parseEnvVarsText(nextText);
+        setParseErrors(result.errors);
+        onError?.(result.errors);
+        onChange(result.env);
+      },
+      [onChange, onError]
+    );
 
-    // Only update if the actual values differ
-    if (
-      JSON.stringify(valueKeys) !== JSON.stringify(parsedKeys) ||
-      valueKeys.some((key) => value[key] !== currentParsed.env[key])
-    ) {
-      setText(envVarsToText(value));
-      setParseErrors([]);
-    }
-  }, [value, text]);
+    React.useLayoutEffect(() => {
+      const pending = pendingSelectionRef.current;
+      if (!pending) return;
+      pendingSelectionRef.current = null;
+      const element = textareaRef.current;
+      if (!element) return;
+      element.focus();
+      element.setSelectionRange(pending.start, pending.end);
+    }, [text]);
 
-  const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const newText = e.target.value;
-    setText(newText);
+    React.useImperativeHandle(
+      ref,
+      () => ({
+        prepareKey(name: string) {
+          const existing = findKeyLineRange(text, name);
+          if (existing) {
+            const element = textareaRef.current;
+            if (element) {
+              element.focus();
+              element.setSelectionRange(existing.valueStart, existing.valueEnd);
+            }
+            return;
+          }
+          const prefix = text.length === 0 ? '' : text.endsWith('\n') ? text : `${text}\n`;
+          const nextText = `${prefix}${name}=`;
+          pendingSelectionRef.current = { start: nextText.length, end: nextText.length };
+          setText(nextText);
+          applyParsedResult(nextText);
+        },
+      }),
+      [applyParsedResult, text]
+    );
 
-    const result = parseEnvVarsText(newText);
+    // Sync text when value prop changes externally
+    React.useEffect(() => {
+      const currentParsed = parseEnvVarsText(text);
+      const valueKeys = Object.keys(value).sort();
+      const parsedKeys = Object.keys(currentParsed.env).sort();
 
-    if (result.success) {
-      setParseErrors([]);
-      onChange(result.env);
-      onError?.([]);
-    } else {
-      setParseErrors(result.errors);
-      onError?.(result.errors);
-      // Still call onChange with successfully parsed vars
-      onChange(result.env);
-    }
-  };
+      // Only update if the actual values differ
+      if (
+        JSON.stringify(valueKeys) !== JSON.stringify(parsedKeys) ||
+        valueKeys.some((key) => value[key] !== currentParsed.env[key])
+      ) {
+        setText(envVarsToText(value));
+        setParseErrors([]);
+      }
+    }, [value, text]);
 
-  const hasErrors = parseErrors.length > 0;
-  const displayLabel = label ?? t('agents.envVars');
-  const placeholder = t('agents.envVarsTextareaPlaceholder', {
-    defaultValue: 'ENV_A=value1\nexport ENV_B=value2\n# This is a comment',
-  });
+    const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+      const newText = e.target.value;
+      setText(newText);
+      applyParsedResult(newText);
+    };
 
-  return (
-    <div {...withClassName(stylex.props(styles.root), className)}>
-      {showLabel && <UiField.Label>{displayLabel}</UiField.Label>}
-      <Textarea
-        value={text}
-        onChange={handleChange}
-        placeholder={placeholder}
-        rows={rows}
-        disabled={disabled}
-        // The well rings destructive from `aria-invalid`, so what a screen
-        // reader hears and what is drawn are one fact.
-        aria-invalid={hasErrors || undefined}
-      />
-      {hasErrors && (
-        <div {...stylex.props(styles.errors)}>
-          {parseErrors.map((error, index) => (
-            <p key={index} {...stylex.props(styles.error)}>
-              {t('agents.envVarsLineError', {
-                line: error.line,
-                message: error.message,
-                defaultValue: `Line ${error.line}: ${error.message}`,
-              })}
-            </p>
-          ))}
-        </div>
-      )}
-      <p {...stylex.props(styles.help)}>
-        {t('agents.envVarsTextareaHelp', {
-          defaultValue:
-            'One variable per line in KEY=VALUE format. A leading "export" and matching quotes around values are stripped automatically. Lines starting with # are comments.',
-        })}
-      </p>
-    </div>
-  );
-}
+    const hasErrors = parseErrors.length > 0;
+    const displayLabel = label ?? t('agents.envVars');
+    const placeholder =
+      customPlaceholder ??
+      t('agents.envVarsTextareaPlaceholder', {
+        defaultValue: 'ENV_A=value1\nexport ENV_B=value2\n# This is a comment',
+      });
+
+    return (
+      <div {...withClassName(stylex.props(styles.root), className)}>
+        {showLabel && <UiField.Label>{displayLabel}</UiField.Label>}
+        <Textarea
+          ref={textareaRef}
+          value={text}
+          onChange={handleChange}
+          placeholder={placeholder}
+          rows={rows}
+          disabled={disabled}
+          autoComplete="off"
+          spellCheck={false}
+          xstyle={styles.textarea}
+          // The well rings destructive from `aria-invalid`, so what a screen
+          // reader hears and what is drawn are one fact.
+          aria-invalid={hasErrors || undefined}
+        />
+        {hasErrors && (
+          <div {...stylex.props(styles.errors)}>
+            {parseErrors.map((error, index) => (
+              <p key={index} {...stylex.props(styles.error)}>
+                {formatEnvVarsParseError(error, t)}
+              </p>
+            ))}
+          </div>
+        )}
+        <p {...stylex.props(styles.help)}>
+          {t('agents.envVarsTextareaHelp', {
+            defaultValue: 'One KEY=VALUE per line. Supports export, quotes, and # comments.',
+          })}
+        </p>
+      </div>
+    );
+  }
+);

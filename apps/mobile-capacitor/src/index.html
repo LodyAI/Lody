@@ -38,6 +38,155 @@
        * once React has committed; on a synchronous boot throw it calls fail().
        */
       (function () {
+        // The bundle (and i18next with it) may never run, so this guard carries
+        // its own words. Language: the stored product choice (`lody-language`,
+        // JSON as `atomWithStorage` writes it), else the WebView's, else English —
+        // the same rule as `@lody/components/lib/boot-failure`.
+        var BOOT_COPY = {
+          en: {
+            title: 'Lody could not start',
+            hint: 'Copy the error and send it to us, then reload.',
+            reload: 'Reload app',
+            copy: 'Copy error',
+            copied: 'Copied',
+            safeMode: 'Reload without plugins',
+            reset: 'Reset app data',
+            resetConfirm: 'Clear all local app data and sign out? Unsynced data will be lost.',
+            resetting: 'Resetting…',
+            resetFailed: 'Reset failed — try again',
+          },
+          zh_CN: {
+            title: 'Lody 无法启动',
+            hint: '请复制错误信息发送给我们，然后重新加载。',
+            reload: '重新加载应用',
+            copy: '复制错误',
+            copied: '已复制',
+            safeMode: '不加载插件并重新加载',
+            reset: '重置应用数据',
+            resetConfirm: '要清除全部本地应用数据并退出登录吗？未同步的数据将会丢失。',
+            resetting: '正在重置…',
+            resetFailed: '重置失败，请重试',
+          },
+          zh_Hant: {
+            title: 'Lody 無法啟動',
+            hint: '請複製錯誤並傳送給我們，然後重新載入。',
+            reload: '重新載入應用程式',
+            copy: '複製錯誤',
+            copied: '已複製',
+            safeMode: '不載入外掛並重新載入',
+            reset: '重設應用程式資料',
+            resetConfirm: '要清除所有本機應用程式資料並登出嗎？尚未同步的資料將會遺失。',
+            resetting: '正在重設…',
+            resetFailed: '重設失敗，請再試一次',
+          },
+          ja: {
+            title: 'Lody を起動できませんでした',
+            hint: 'エラーをコピーして送信してから、再読み込みしてください。',
+            reload: 'アプリを再読み込み',
+            copy: 'エラーをコピー',
+            copied: 'コピーしました',
+            safeMode: 'プラグインなしで再読み込み',
+            reset: 'アプリデータをリセット',
+            resetConfirm:
+              'すべてのローカルアプリデータを消去してサインアウトしますか？同期されていないデータは失われます。',
+            resetting: 'リセット中…',
+            resetFailed: 'リセットに失敗しました。もう一度お試しください',
+          },
+          ko: {
+            title: 'Lody를 시작할 수 없습니다',
+            hint: '오류를 복사해 보내 주신 뒤 새로고침하세요.',
+            reload: '앱 새로고침',
+            copy: '오류 복사',
+            copied: '복사됨',
+            safeMode: '플러그인 없이 새로고침',
+            reset: '앱 데이터 재설정',
+            resetConfirm:
+              '모든 로컬 앱 데이터를 지우고 로그아웃할까요? 동기화되지 않은 데이터는 사라집니다.',
+            resetting: '재설정 중…',
+            resetFailed: '재설정하지 못했습니다. 다시 시도하세요',
+          },
+          es: {
+            title: 'Lody no pudo iniciarse',
+            hint: 'Copia el error y envíanoslo; después, recarga.',
+            reload: 'Recargar la app',
+            copy: 'Copiar error',
+            copied: 'Copiado',
+            safeMode: 'Recargar sin plugins',
+            reset: 'Restablecer datos de la app',
+            resetConfirm:
+              '¿Borrar todos los datos locales de la app y cerrar sesión? Se perderán los datos no sincronizados.',
+            resetting: 'Restableciendo…',
+            resetFailed: 'No se pudo restablecer. Inténtalo de nuevo',
+          },
+          fr: {
+            title: 'Lody n’a pas pu démarrer',
+            hint: 'Copiez l’erreur et envoyez-la-nous, puis rechargez.',
+            reload: 'Recharger l’app',
+            copy: 'Copier l’erreur',
+            copied: 'Copié',
+            safeMode: 'Recharger sans plugins',
+            reset: 'Réinitialiser les données de l’app',
+            resetConfirm:
+              'Effacer toutes les données locales de l’app et se déconnecter ? Les données non synchronisées seront perdues.',
+            resetting: 'Réinitialisation…',
+            resetFailed: 'Échec de la réinitialisation — réessayez',
+          },
+          ru: {
+            title: 'Не удалось запустить Lody',
+            hint: 'Скопируйте ошибку и отправьте её нам, затем перезагрузите.',
+            reload: 'Перезагрузить приложение',
+            copy: 'Скопировать ошибку',
+            copied: 'Скопировано',
+            safeMode: 'Перезагрузить без плагинов',
+            reset: 'Сбросить данные приложения',
+            resetConfirm:
+              'Удалить все локальные данные приложения и выйти? Несинхронизированные данные будут потеряны.',
+            resetting: 'Сброс…',
+            resetFailed: 'Не удалось выполнить сброс — попробуйте ещё раз',
+          },
+        };
+
+        function toBootLanguage(tag) {
+          if (typeof tag !== 'string') return null;
+          var trimmed = tag.trim();
+          if (Object.prototype.hasOwnProperty.call(BOOT_COPY, trimmed)) return trimmed;
+          var parts = trimmed.toLowerCase().split(/[-_]/);
+          if (parts[0] === 'zh') {
+            for (var i = 1; i < parts.length; i++) {
+              if (['hant', 'tw', 'hk', 'mo'].indexOf(parts[i]) !== -1) return 'zh_Hant';
+            }
+            return 'zh_CN';
+          }
+          return ['en', 'ja', 'ko', 'es', 'fr', 'ru'].indexOf(parts[0]) !== -1 ? parts[0] : null;
+        }
+
+        function resolveBootCopy() {
+          var candidates = [];
+          try {
+            var stored = window.localStorage.getItem('lody-language');
+            if (stored) {
+              candidates.push(stored);
+              try {
+                candidates.push(JSON.parse(stored));
+              } catch (e) {
+                /* a bare code rather than JSON */
+              }
+            }
+          } catch (e) {
+            /* WebKit storage may be inaccessible */
+          }
+          var nav = window.navigator || {};
+          candidates.push(nav.language);
+          if (nav.languages) candidates = candidates.concat(Array.prototype.slice.call(nav.languages));
+          for (var j = 0; j < candidates.length; j++) {
+            var language = toBootLanguage(candidates[j]);
+            if (language) return BOOT_COPY[language];
+          }
+          return BOOT_COPY.en;
+        }
+
+        var copyText = resolveBootCopy();
+
         // Capacitor injects native plugins before page scripts. Keep this here,
         // not in main.tsx: imports/WASM may fail before that module executes.
         var capacitor = window.Capacitor;
@@ -61,7 +210,7 @@
           var safe = document.createElement('button');
           safe.type = 'button';
           safe.className = 'bf-button bf-secondary';
-          safe.textContent = 'Reload without plugins';
+          safe.textContent = copyText.safeMode;
           safe.addEventListener('click', function () {
             var url = new URL(window.location.href);
             url.searchParams.set('safeMode', '1');
@@ -74,7 +223,7 @@
           if (!parent || !window.__LODY_NATIVE_RESET__) return;
           var reset = document.createElement('button');
           reset.type = 'button';
-          reset.textContent = 'Reset app data';
+          reset.textContent = copyText.reset;
           reset.style.cssText =
             'cursor:pointer;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-size:14px;' +
             'font-weight:600;padding:10px 16px;border-radius:10px;';
@@ -83,13 +232,11 @@
             reset.className = 'bf-button bf-secondary';
           }
           reset.addEventListener('click', function () {
-            if (
-              !window.confirm('Clear all local app data and sign out? Unsynced data will be lost.')
-            ) {
+            if (!window.confirm(copyText.resetConfirm)) {
               return;
             }
             reset.disabled = true;
-            reset.textContent = 'Resetting…';
+            reset.textContent = copyText.resetting;
             // No auth bundle is available on this path. Native credentials are
             // removed locally; normal React recovery also revokes the session.
             return Promise.resolve()
@@ -98,7 +245,7 @@
               })
               .catch(function () {
                 reset.disabled = false;
-                reset.textContent = 'Reset failed — try again';
+                reset.textContent = copyText.resetFailed;
               });
           });
           parent.appendChild(reset);
@@ -153,10 +300,10 @@
             'justify-content:center;gap:14px;padding:24px;background:#f8fafc;color:#0f172a;' +
             "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;";
           var title = document.createElement('div');
-          title.textContent = 'Lody could not start';
+          title.textContent = copyText.title;
           title.style.cssText = 'font-size:18px;font-weight:700;';
           var hint = document.createElement('div');
-          hint.textContent = 'Copy the error and send it to us, then reload.';
+          hint.textContent = copyText.hint;
           hint.style.cssText = 'font-size:13px;color:#475569;';
           var pre = document.createElement('pre');
           pre.textContent = text;
@@ -167,7 +314,7 @@
           row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
           var reload = document.createElement('button');
           reload.type = 'button';
-          reload.textContent = 'Reload app';
+          reload.textContent = copyText.reload;
           reload.style.cssText =
             'cursor:pointer;border:none;background:#0f172a;color:#f8fafc;font-size:14px;' +
             'font-weight:600;padding:10px 16px;border-radius:10px;';
@@ -176,7 +323,7 @@
           });
           var copy = document.createElement('button');
           copy.type = 'button';
-          copy.textContent = 'Copy error';
+          copy.textContent = copyText.copy;
           copy.style.cssText =
             'cursor:pointer;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-size:14px;' +
             'font-weight:600;padding:10px 16px;border-radius:10px;';
@@ -188,7 +335,7 @@
             } catch (e) {
               /* clipboard unavailable */
             }
-            copy.textContent = 'Copied';
+            copy.textContent = copyText.copied;
           });
           row.appendChild(reload);
           appendPluginRecovery(row);

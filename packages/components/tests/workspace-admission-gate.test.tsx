@@ -184,8 +184,25 @@ describe('WorkspaceAdmissionGate', () => {
     expect(button?.textContent).toBe('Pair this device again');
     await act(async () => button!.click());
     expect(navigation.calls).toEqual([
-      { to: '/workspace/e2ee/$workspaceId', params: { workspaceId: 'workspace-1' } },
+      {
+        to: '/workspace/e2ee/$workspaceId',
+        params: { workspaceId: 'workspace-1' },
+        search: { blocked: true },
+      },
     ]);
+  });
+
+  it('explains an encrypted workspace this device cannot open offline instead of routing to control', async () => {
+    navigation.calls.length = 0;
+    fail({ errorType: 'PersonalHostError', awaitingLogin: true });
+    await render();
+    expect(text()).toContain("can't open offline on this device");
+    expect(text()).toContain('Connect to the internet');
+    expect(text()).not.toContain('workspace content');
+    expect(navigation.calls).toEqual([]);
+    const before = store.get(workspaceModeAdmissionRetryAtom);
+    await act(async () => container.querySelector('button')!.click());
+    expect(store.get(workspaceModeAdmissionRetryAtom)).toBe(before + 1);
   });
 
   it('renders an ordinary workspace under a provisional verdict without mentioning encryption', async () => {
@@ -370,5 +387,16 @@ describe('WorkspaceAdmissionGate', () => {
     expect(gate!.textContent).toContain('WebAssembly is required for encrypted workspaces');
     expect(gate!.textContent).toContain('Lockdown Mode');
     expect(gate!.textContent).toContain('native iOS');
+  });
+
+  it('explains blocked browser storage and hides Retry on SecurityError', async () => {
+    fail({ errorType: 'SecurityError' });
+    await render();
+    const gate = container.querySelector('[data-testid="workspace-storage-blocked"]');
+    expect(gate).not.toBeNull();
+    expect(gate!.textContent).toContain('Browser storage is blocked');
+    expect(gate!.textContent).not.toContain('Retry');
+    const buttons = [...container.querySelectorAll('button')].map((b) => b.textContent);
+    expect(buttons).toEqual(['Back to workspaces']);
   });
 });

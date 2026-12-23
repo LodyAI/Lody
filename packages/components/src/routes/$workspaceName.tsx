@@ -166,6 +166,7 @@ function CloudWorkspaceGuardRoute() {
   const {
     data: session,
     confirmedUnauthenticated,
+    loginReplaced,
     hasLocalToken,
     isPending,
     isRetrying,
@@ -254,7 +255,7 @@ function CloudWorkspaceGuardRoute() {
   // The critical distinction: we only skip loading states when access is
   // UNKNOWN. Once server confirms denial, we block rendering to prevent
   // unauthorized access to workspace UI.
-  if (confirmedUnauthenticated) {
+  if (confirmedUnauthenticated || loginReplaced) {
     // The root sign-out path redirects from here; if it never does, this wait
     // still has to offer a way out.
     return (

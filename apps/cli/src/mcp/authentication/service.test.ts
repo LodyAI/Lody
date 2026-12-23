@@ -1,8 +1,12 @@
+import { createHash } from 'node:crypto';
+import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Effect, ManagedRuntime } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
-import { McpAuthenticationLegacy } from './legacy';
+import { McpAuthenticationLegacy, systemMcpCredentialStore } from './legacy';
 import type { WorkspaceMcpServerMeta } from '@lody/shared';
 import {
   McpAuthentication,
@@ -906,5 +910,49 @@ describe('pasted MCP authorization callbacks', () => {
     for (const secret of ['private-access', 'private-refresh', 'synthetic-code', 'issuer.example'])
       expect(serialized).not.toContain(secret);
     await facade.close();
+  });
+
+  it('persists local MCP credentials under <dataDir>/mcp-auth/<sha256(key)>.secret with owner-only permissions', async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), 'lody-mcp-auth-store-'));
+    try {
+      const store = systemMcpCredentialStore(path.join(dataDir, 'mcp-auth'));
+      const namespace = JSON.stringify(['mcp-host', 'ws-1', 'user-1']);
+      const key = createHash('sha256')
+        .update(JSON.stringify([namespace, 'docs-mcp']))
+        .digest('hex');
+      const expectedFileName = `${createHash('sha256').update(key, 'utf8').digest('hex')}.secret`;
+      const expectedPath = path.join(dataDir, 'mcp-auth', expectedFileName);
+
+      expect(await Effect.runPromise(store.read(key))).toBeUndefined();
+      await Effect.runPromise(store.write(key, '{"mode":"manual","token":"first"}'));
+      expect(await readFile(expectedPath, 'utf8')).toBe('{"mode":"manual","token":"first"}');
+      expect(await Effect.runPromise(store.read(key))).toBe('{"mode":"manual","token":"first"}');
+
+      if (process.platform !== 'win32') {
+        expect((await stat(path.join(dataDir, 'mcp-auth'))).mode & 0o777).toBe(0o700);
+        expect((await stat(expectedPath)).mode & 0o777).toBe(0o600);
+
+        await chmod(expectedPath, 0o644);
+        await expect(Effect.runPromise(store.read(key))).rejects.toThrow('storage_unavailable');
+        await chmod(expectedPath, 0o600);
+      }
+
+      await Effect.runPromise(store.write(key, '{"mode":"manual","token":"second"}'));
+      expect(await Effect.runPromise(store.read(key))).toBe('{"mode":"manual","token":"second"}');
+
+      await rm(expectedPath);
+      const decoy = path.join(dataDir, 'decoy.txt');
+      await writeFile(decoy, 'decoy', { mode: 0o600 });
+      await symlink(decoy, expectedPath);
+      await expect(Effect.runPromise(store.read(key))).rejects.toThrow('storage_unavailable');
+      await rm(expectedPath);
+
+      await Effect.runPromise(store.write(key, '{"mode":"manual","token":"third"}'));
+      await Effect.runPromise(store.remove(key));
+      await Effect.runPromise(store.remove(key));
+      expect(await Effect.runPromise(store.read(key))).toBeUndefined();
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
   });
 });

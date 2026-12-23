@@ -40,7 +40,8 @@ export interface SessionCommandHost {
   }): Promise<SessionSteerResponse>;
   cancelSession(
     sessionId: SessionId,
-    turnId?: string
+    turnId?: string,
+    mode?: 'interrupt'
   ): Promise<{ success: boolean; error?: string }>;
   dispatchSession(
     sessionId: SessionId,
@@ -93,7 +94,8 @@ export type DaemonWorkspaceAccess =
 export type DaemonLocalSessionHost = Pick<
   SessionCommandHost,
   'readActiveTurnId' | 'markTurnSettleOnCompletion' | 'steerSession' | 'dispatchSession'
->;
+> &
+  Partial<Pick<SessionCommandHost, 'cancelSession'>>;
 
 export interface DaemonWorkspace {
   workspaceId: WorkspaceId;

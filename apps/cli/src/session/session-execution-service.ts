@@ -1,9 +1,9 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
-import { isMissingHistoryUserTurn } from '@lody/shared';
+import { isMissingHistoryUserTurn, resolveProjectFromSessionMeta } from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
-import { classifyCapacityFailure } from './acp-error-classification';
 import {
   providerBindingFingerprint,
+  supportsNativeCompact,
   type AutomationObservationSink,
   type SessionAutomationObservation,
 } from './automation-observations';
@@ -132,12 +132,15 @@ import {
   type ChatFailedReason,
   type CustomAcpLaunchSpec,
   decideAcpCapabilityRefreshCache,
+  getMachineHostType,
+  getMachineRoomId,
   getManagedBuiltinRuntimeByAgentType,
   getManagedBuiltinRuntimeByRuntimeName,
   getServerNow,
   getSessionRoomId,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
+  isEmptyAcpCapabilityCatalog,
   hasManagedAccountProfile,
   hasRecentResumeNotice,
   isAgentIdentityDifferent,
@@ -157,6 +160,7 @@ import {
   type MachineAcpCapabilitiesRefreshRequestValidated,
   type MachineAcpCapabilitiesRefreshResponse,
   type MachineId,
+  type MachineMeta,
   type MachineLifecycleCapability,
   type MachinePiExtensionsResponse,
   type MachinePingRequestValidated,
@@ -172,9 +176,11 @@ import {
   resolveBaseBranchPreference,
   resolvePendingAgentSwitchHandover,
   resolveProjectGitHubRepo,
+  resolveProjectRemoteRepo,
   resolveSessionAcpIdentity,
   resolveSessionAuthoredText,
   normalizeSessionInputBlocks,
+  readMessageAuthor,
   resolveSessionExecutionInputBlocks,
   serializeCustomAcpLaunchSpec,
   SessionCancelRequestValidated,
@@ -213,6 +219,9 @@ import {
 } from '../agent/managed-profile';
 import { getCodexProfileStore } from '../agent/codex-profile-store';
 import {
+  classifyCapacityFailure,
+  extractCapacityResetAt,
+  getACPErrorFailureCode,
   getACPErrorUserMessage,
   isAcpForkError,
   isAcpResumeError,
@@ -366,6 +375,7 @@ function encryptedRefusalMessage(
 }
 
 const TURN_FINALIZATION_STAGE_WARN_MS = 5_000;
+const ACP_MAINTENANCE_COMMANDS_WAIT_MS = 2_000;
 /** Trailing history rows searched for the last assistant turn and its user input. */
 const DEAD_TURN_SCAN_ROWS = 64;
 const automationCancelKey = (sessionId: SessionId, turnId: string): string =>
@@ -518,6 +528,8 @@ type TurnRuntimeState = {
   workHoldActive: boolean;
   readonly awaitingPermissionRequestIds: Set<string>;
   releaseFailure?: unknown;
+  /** An explicit interrupt keeps queued input eligible, unlike ordinary Stop. */
+  resumeQueueAfterInterrupt?: boolean;
   releaseParentAdmission?: () => void;
   rawPromptCompletion?: Promise<void>;
   /** Authoritative L3 submission verdict (`inserted` | `rejected_before_insert` | `transport_ambiguous`). */
@@ -795,6 +807,13 @@ export type SessionExecutionServiceDeps = {
   /** Only encrypted workspace composition installs this shared execution gate. */
   encryptedExecution?: EncryptedAgentExecution;
   encryptedWorkspace?: boolean;
+  ensureCloudMachineAwake?: (request: {
+    workspaceId: WorkspaceId;
+    machineId: MachineId;
+    requesterUserId?: string;
+    localProjectId?: string;
+    callerObservedOffline?: boolean;
+  }) => Promise<unknown>;
   logger: Logger;
   sessionManager: SessionManager;
   workspaceDocument: LoroDocumentManager;
@@ -873,7 +892,8 @@ export type SessionExecutionServiceDeps = {
     sessionDoc: SessionDocument,
     reason: ChatFailedReason,
     message?: string,
-    code?: ChatFailedCode
+    code?: ChatFailedCode,
+    meta?: { resetAt?: string; resetAtEpochSeconds?: number }
   ) => Promise<void>;
   recordSessionStopFailure: (
     sessionId: SessionId,
@@ -1563,18 +1583,14 @@ export class SessionExecutionService {
   private readonly pendingGoalTurnBySession = new Map<SessionId, SessionGoalTurnRequest>();
   private readonly goalTurnWaiterSessions = new Set<SessionId>();
   private readonly handoverFence = makeHandoverWriteFence();
-  // Serializes ownership mutations per session so prompt completion and steer
-  // application never race the boundary. No global concurrency cap (Infinity):
-  // this is pure per-session serialization, matching the old hand-rolled lock.
+  // Serializes ownership mutations per session so prompt completion and steer application
+  // never race the boundary. Infinity cap: pure per-session serialization, matching the old hand-rolled lock.
   private readonly steerMutationQueue = new ConcurrentQueue<SessionId>(Number.POSITIVE_INFINITY);
   private readonly steerStatusQueue = new ConcurrentQueue<SessionId>(Number.POSITIVE_INFINITY);
-  // Analytics-only per-turn timing (spec §5b). Never read by product logic;
-  // kept here so capture stays side-effect-only.
+  // Analytics-only per-turn timing (spec §5b); never read by product logic.
   private readonly turnAnalyticsBySession = new Map<SessionId, TurnAnalyticsState>();
-  // Dedupes concurrent ACP capability refreshes for the same config and launch
-  // inputs. Refreshes spawn
-  // a fresh CLI subprocess and wait a few seconds; running it twice in parallel
-  // doubles process cost and races the final `updateAcpCapabilities` write.
+  // Dedupes concurrent ACP capability refreshes: each spawns a CLI subprocess,
+  // so a duplicate run doubles process cost and races the final `updateAcpCapabilities` write.
   private readonly providerQuotaRefresh = new ProviderQuotaRefreshCache(
     Date.now,
     (error) => !(error instanceof AcpQuotaCleanupError)
@@ -3434,7 +3450,6 @@ export class SessionExecutionService {
     return {
       sessionId,
       machineId: this.deps.machineId,
-      workspaceId: this.deps.workspaceId,
       workspaceDocument: this.deps.workspaceDocument,
       logger: this.deps.logger,
       getSessionHistoryQuery: () => this.getSessionHistoryQuery(sessionDoc),
@@ -3731,39 +3746,49 @@ export class SessionExecutionService {
   }
 
   /** Completion publications still waiting for agent work that outlived their Turn. */
-  private readonly nativeWorkSupersede = new Map<SessionId, Set<() => void>>();
+  private readonly nativeWorkSupersede = new Map<SessionId, Map<() => void, string>>();
 
   /**
    * Withdraws any pending post-turn background completion wait so Stop, archive, delete,
    * or a newer Turn will not emit stale `nativeWorkInterrupted` notices or outcomes.
    */
-  withdrawNativeWorkCompletion(sessionId: SessionId): void {
-    for (const supersede of [...(this.nativeWorkSupersede.get(sessionId) ?? [])]) supersede();
+  withdrawNativeWorkCompletion(sessionId: SessionId, turnId?: string): void {
+    const pending = this.nativeWorkSupersede.get(sessionId);
+    if (!pending) return;
+    for (const [withdraw, owner] of [...pending]) {
+      if (turnId === undefined || owner === turnId) withdraw();
+    }
   }
 
-  private registerNativeWorkWithdraw(sessionId: SessionId, withdraw: () => void): () => void {
-    const supersedeSet = this.nativeWorkSupersede.get(sessionId) ?? new Set();
-    supersedeSet.add(withdraw);
-    this.nativeWorkSupersede.set(sessionId, supersedeSet);
+  private registerNativeWorkWithdraw(
+    sessionId: SessionId,
+    turnId: string,
+    withdraw: () => void
+  ): () => void {
+    const pending = this.nativeWorkSupersede.get(sessionId) ?? new Map<() => void, string>();
+    pending.set(withdraw, turnId);
+    this.nativeWorkSupersede.set(sessionId, pending);
     return () => {
-      supersedeSet.delete(withdraw);
-      if (!supersedeSet.size && this.nativeWorkSupersede.get(sessionId) === supersedeSet)
+      pending.delete(withdraw);
+      if (!pending.size && this.nativeWorkSupersede.get(sessionId) === pending)
         this.nativeWorkSupersede.delete(sessionId);
     };
   }
 
   /**
-   * Watches the released Turn's own agent instance while it still reports work. Absent
-   * for agents that report no `sessionActivity`, which keep immediate completion.
+   * Watches the released Turn's own agent instance while it still reports active
+   * `running` work (its own model turn or a detached subagent). Auxiliary
+   * `background` work (such as a dev server terminal) does not withhold turn
+   * completion, and agents that report no `sessionActivity` keep immediate completion.
    */
-  private watchNativeWork(sessionId: SessionId): NativeWorkWatch | undefined {
+  private watchNativeWork(sessionId: SessionId, turnId: string): NativeWorkWatch | undefined {
     const sessionManager = this.deps.sessionManager;
     const session = sessionManager.getSession(sessionId);
     const client = session?.agentClient;
     if (!session || !client || session.hasLiveAgentProcess?.() === false) return undefined;
-    const readPending = (): 'running' | 'background' | null => {
+    const readPending = (): 'running' | null => {
       try {
-        return client.getNativeWork() ?? (client.hasUnsettledNativeWork?.() ? 'background' : null);
+        return client.getNativeWork() === 'running' ? 'running' : null;
       } catch (cause) {
         this.deps.logger.debug(
           `[${sessionId}] Native agent work unreadable at release: ${formatErrorMessage(cause)}`
@@ -3778,7 +3803,9 @@ export class SessionExecutionService {
     return {
       current: readPending,
       subscribe: (onEvent) => {
-        const unregister = this.registerNativeWorkWithdraw(sessionId, () => onEvent('superseded'));
+        const unregister = this.registerNativeWorkWithdraw(sessionId, turnId, () =>
+          onEvent('superseded')
+        );
         // Detach publishes null before removing the instance; read it after that.
         const onChanged = (changed: SessionId) => {
           if (changed !== sessionId) return;
@@ -3886,6 +3913,12 @@ export class SessionExecutionService {
       }
       if (this.canContinueAfterRelease(runtime)) this.releasedTurnBySession.set(sessionId, runtime);
       else this.releasedTurnBySession.delete(sessionId);
+      // A queue signal may already have been observed while this turn owned
+      // the session. Re-check after releasing this exact handle, even on
+      // legacy hosts without an Inbox wake or another document event.
+      if (runtime.resumeQueueAfterInterrupt) {
+        void this.ownBookkeeping(sessionId, this.deps.processMessageQueue(sessionId));
+      }
       daemonLossObserver.changed();
     }
     // Safety net: drop per-turn analytics state if the turn ended without a
@@ -4120,9 +4153,28 @@ export class SessionExecutionService {
           }),
         terminateSessionForce: () =>
           Effect.tryPromise({
-            try: () => session.terminate(true),
+            try: () =>
+              withTimeout(
+                session.terminate(true),
+                TURN_BUDGETS.agentCleanupMs,
+                'Cancelled Agent termination timed out'
+              ),
             catch: (cause) => cause,
-          }),
+          }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                // Normal native handoffs also drain older requests here.
+                // Only a cancelled owner may unwind without its prompt callback.
+                if (
+                  runtime?.cancelRequested &&
+                  this.getTurnRuntime(runtime.sessionId, runtime.turnId) === runtime
+                ) {
+                  this.deps.sessionManager.detachSession(session);
+                  this.requestTurnInterrupt(runtime);
+                }
+              })
+            )
+          ),
         onTerminateFailed: (error) =>
           Effect.sync(() => {
             this.deps.logger.warn(
@@ -4249,7 +4301,13 @@ export class SessionExecutionService {
           options.sessionId,
           'Failed to terminate session after stop request',
           self
-            .tryPromise(() => sessionToTerminate.terminate(true))
+            .tryPromise(() =>
+              withTimeout(
+                sessionToTerminate.terminate(true),
+                TURN_BUDGETS.agentCleanupMs,
+                'Cancelled Agent termination timed out'
+              )
+            )
             .pipe(
               Effect.tapError((error) =>
                 Effect.sync(() => {
@@ -4667,14 +4725,14 @@ export class SessionExecutionService {
     // physical availability there would name a number that was not the reason.
     if (
       result.effectiveAvailableCommitBytes !== undefined &&
-      result.commitThresholdBytes !== undefined
+      result.commitRefusalFloorBytes !== undefined
     ) {
       return (
         'The machine has run out of committable memory: ' +
         `${mb(result.availableCommitBytes ?? 0)} below the commit limit plus ` +
-        `${mb(result.commitGrowthBytes ?? 0)} the page file can still grow, against a safety ` +
-        `margin of ${mb(result.commitThresholdBytes)}. The turn was not started; close some ` +
-        'programs, or raise the page file maximum, and retry.'
+        `${mb(result.commitGrowthBytes ?? 0)} the page file can still grow, under the ` +
+        `${mb(result.commitRefusalFloorBytes)} minimum. The turn was not started; close some ` +
+        'programs, or let Windows manage the page file size (or raise its maximum), and retry.'
       );
     }
 
@@ -4987,9 +5045,20 @@ export class SessionExecutionService {
     const acpError = error ? parseACPError(error) : null;
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
     const turnId = this.turnControl.get(sessionId)?.turnId;
-    const tryRecordChatFailure = async (reason: ChatFailedReason, message: string) => {
+    const tryRecordChatFailure = async (
+      reason: ChatFailedReason,
+      message: string,
+      code?: ChatFailedCode,
+      meta?: { resetAt?: string; resetAtEpochSeconds?: number }
+    ) => {
       try {
-        await this.deps.recordChatFailure(sessionDoc, reason, message);
+        if (code === undefined && meta === undefined) {
+          await this.deps.recordChatFailure(sessionDoc, reason, message);
+        } else if (meta === undefined) {
+          await this.deps.recordChatFailure(sessionDoc, reason, message, code);
+        } else {
+          await this.deps.recordChatFailure(sessionDoc, reason, message, code, meta);
+        }
       } catch (noticeError) {
         this.deps.logger.warn(
           `[${sessionId}] Failed to record chat_failed notice (${reason}): ${formatErrorMessage(noticeError)}`
@@ -5012,7 +5081,17 @@ export class SessionExecutionService {
         );
 
         this.captureTurnFailed(sessionId, turnId, failureReason, true);
-        await tryRecordChatFailure(failureReason, recordedMessage);
+        // Quota failures may name the window's reset instant; persisting it in
+        // the notice lets the UI count down and align the automatic retry with
+        // the reset instead of hammering a still-exhausted quota.
+        const resetAt =
+          failureReason === 'acp_quota_exhausted' ? extractCapacityResetAt(error) : undefined;
+        await tryRecordChatFailure(
+          failureReason,
+          recordedMessage,
+          getACPErrorFailureCode(error),
+          resetAt ? { resetAt } : undefined
+        );
 
         if (shouldTerminateOnACPError(acpError, failureReason)) {
           // Expired credentials leave a healthy agent process behind, so close
@@ -5265,6 +5344,7 @@ export class SessionExecutionService {
     const { sessionId, session, sessionDoc, turnId, project } = ctx;
     const isTurnCancelled = ctx.isTurnCancelled ?? (() => false);
     const githubProject = resolveProjectGitHubRepo(project);
+    const hasObservableRemote = Boolean(resolveProjectRemoteRepo(project));
     const stopIfTurnCancelled = async (stage: string): Promise<boolean> => {
       if (!isTurnCancelled() && !ctx.abortSignal?.aborted) {
         return false;
@@ -5325,7 +5405,9 @@ export class SessionExecutionService {
       if (await stopIfTurnCancelled('PR detection')) {
         return;
       }
+    }
 
+    if (hasObservableRemote) {
       // No post-turn PR-poll hook: the reconciler's activity rule
       // (`lastMessageAt` within 10 min → high lane) already keeps this
       // session on the fast refresh cadence after a turn ends
@@ -5916,6 +5998,22 @@ export class SessionExecutionService {
                 });
               }
               yield* abortIfCancelled();
+              const origin = runtime.invocation?.inputConfig._lodyAutomation;
+              if (origin?.maintenance && origin.nativeSessionId === acpSessionId) {
+                const remaining = origin.maintenance.expiresAt - Date.now();
+                if (
+                  remaining > 0 &&
+                  agentClient.getAvailableCommandsForSession(acpSessionId) === undefined
+                ) {
+                  yield* self.tryPromise((signal) =>
+                    agentClient.waitForAvailableCommands(
+                      Math.min(remaining, ACP_MAINTENANCE_COMMANDS_WAIT_MS),
+                      signal
+                    )
+                  );
+                  yield* abortIfCancelled();
+                }
+              }
               if (!runtime.promptStarted && options.onTurnStarted) {
                 const started = yield* self.tryPromise(options.onTurnStarted).pipe(
                   Effect.mapError(
@@ -6103,11 +6201,11 @@ export class SessionExecutionService {
                               if (origin.maintenance.expiresAt <= Date.now())
                                 throw new Error('AUTOMATION_MAINTENANCE_EXPIRED');
                               if (
-                                !activeSession
-                                  .getAcpCapabilities?.()
-                                  ?.availableCommands?.some(
-                                    (command) => command.name.replace(/^\//, '') === 'compact'
-                                  )
+                                activeSession.agentClient !== agentClient ||
+                                activeSession.acpSessionId !== acpSessionId ||
+                                !supportsNativeCompact(
+                                  agentClient.getAvailableCommandsForSession(acpSessionId)
+                                )
                               )
                                 throw new Error('AUTOMATION_NATIVE_COMPACT_UNAVAILABLE');
                             }
@@ -6519,8 +6617,9 @@ export class SessionExecutionService {
         this.deps.logger.warn('Automation turn observation could not be staged', cause);
       }
     }
+    let inputWithdrawn = false;
     try {
-      const withdrawn =
+      const withdrawn = Boolean(
         inboxInput &&
         runtime.withdrawInboxExecution &&
         !runtime.promptStarted &&
@@ -6531,7 +6630,9 @@ export class SessionExecutionService {
             `[${sessionId}] Inbox withdraw failed; releasing instead: ${formatErrorMessage(cause)}`
           );
           return false;
-        }));
+        }))
+      );
+      inputWithdrawn = withdrawn;
       if (inboxInput && !withdrawn) {
         await runtime.inboxOwner!.finish(
           runtime.cancelRequested || outcome === 'cancelled'
@@ -6679,8 +6780,9 @@ export class SessionExecutionService {
         // Failure attention is independent of successful delivery. Never delay it on sync.
         const effectiveAudience = this.effectiveTurnAudience(runtime);
         const alertUser = effectiveAudience.kind !== 'agent';
-        const publishCompletion = (settlement: 'settled' | 'interrupted', at: number) =>
-          publishTurnCompletionLegacy({
+        const publishCompletion = (settlement: 'settled' | 'interrupted', at: number) => {
+          void this.wakeDelegatedRequesterCloudMachine(sessionId, sessionDoc, runtime);
+          return publishTurnCompletionLegacy({
             signal: this.completionPublicationAbort.signal,
             completedAt: at,
             alertUser,
@@ -6705,15 +6807,20 @@ export class SessionExecutionService {
               );
             })
             .finally(clearPendingSettle);
+        };
         // Agent work that outlived the Turn keeps it unfinished for its reader. The wait
         // holds no write, so only the publication after it is owned bookkeeping.
-        const nativeWork = completion ? this.watchNativeWork(sessionId) : undefined;
+        const nativeWork = completion ? this.watchNativeWork(sessionId, runtime.turnId) : undefined;
         if (nativeWork) {
           let withdrawn = false;
-          const unregisterWithdraw = this.registerNativeWorkWithdraw(sessionId, () => {
-            withdrawn = true;
-            clearPendingSettle();
-          });
+          const unregisterWithdraw = this.registerNativeWorkWithdraw(
+            sessionId,
+            runtime.turnId,
+            () => {
+              withdrawn = true;
+              clearPendingSettle();
+            }
+          );
           void awaitNativeWorkSettlementLegacy(nativeWork, this.completionPublicationAbort.signal)
             .then((settlement) => {
               if (
@@ -6746,10 +6853,94 @@ export class SessionExecutionService {
               clearPendingSettle();
             });
         } else if (completion) own(publishCompletion('settled', completedAt));
+        if (
+          !completion &&
+          outcome !== 'execution-deferred' &&
+          !inputWithdrawn &&
+          !this.completionPublicationAbort.signal.aborted
+        ) {
+          void this.wakeDelegatedRequesterCloudMachine(sessionId, sessionDoc, runtime);
+        }
         if ((fact && fact.outcome.kind !== 'succeeded') || (!fact && !completion)) {
           own(notify());
         }
       }
+    }
+  }
+
+  private async wakeDelegatedRequesterCloudMachine(
+    sessionId: SessionId,
+    sessionDoc: SessionDocument,
+    runtime: TurnRuntimeState
+  ): Promise<void> {
+    try {
+      const ensureAwake = this.deps.ensureCloudMachineAwake;
+      if (!ensureAwake) return;
+      const invocation = runtime.invocation;
+      if (
+        invocation?.standaloneCreate === true ||
+        isStandaloneCreateInputConfig(invocation?.inputConfig)
+      ) {
+        return;
+      }
+      let requesterSessionId: SessionId | undefined;
+      if (invocation?.notificationAudience?.kind === 'agent') {
+        requesterSessionId = invocation.notificationAudience.sessionId;
+      } else if (invocation?.notificationAudience?.kind === 'user') {
+        return;
+      } else if (invocation?.sourceTurnId) {
+        const backend = await createSessionBackend(sessionDoc);
+        const input = await backend.history.readTurn(invocation.sourceTurnId);
+        if (
+          input.state !== 'ready' ||
+          input.turn.role !== 'user' ||
+          isStandaloneCreateInputConfig(input.turn.inputConfig)
+        ) {
+          return;
+        }
+        const author = readMessageAuthor(input.turn.author);
+        if (author?.kind !== 'agent' || !author.sessionId) return;
+        requesterSessionId = author.sessionId as SessionId;
+      } else {
+        return;
+      }
+      const getDocMeta = this.deps.workspaceDocument?.repo?.getDocMeta?.bind(
+        this.deps.workspaceDocument.repo
+      );
+      if (!getDocMeta) return;
+      const requesterSessionRecord = await getDocMeta(getSessionRoomId(requesterSessionId));
+      if (!requesterSessionRecord?.meta || isLoroRepoDocDeleted(requesterSessionRecord)) return;
+      const requesterSessionMeta = requesterSessionRecord.meta as SessionMeta;
+      if (
+        !requesterSessionMeta.machineId ||
+        requesterSessionMeta.machineId === this.deps.machineId
+      ) {
+        return;
+      }
+      const targetMachineRecord = await getDocMeta(
+        getMachineRoomId(requesterSessionMeta.machineId)
+      );
+      if (!targetMachineRecord?.meta || isLoroRepoDocDeleted(targetMachineRecord)) return;
+      if (getMachineHostType(targetMachineRecord.meta as MachineMeta) !== 'cloud') return;
+      const presenceView =
+        typeof this.deps.workspaceDocument.getMachinePresenceView === 'function'
+          ? await this.deps.workspaceDocument.getMachinePresenceView().catch(() => undefined)
+          : undefined;
+      const callerObservedOffline = Boolean(
+        presenceView &&
+        !presenceView.online.has(requesterSessionMeta.machineId) &&
+        presenceView.synced
+      );
+      await ensureAwake({
+        workspaceId: this.deps.workspaceId,
+        machineId: requesterSessionMeta.machineId,
+        ...(invocation?.requesterUserId ? { requesterUserId: invocation.requesterUserId } : {}),
+        callerObservedOffline,
+      });
+    } catch (error) {
+      this.deps.logger.warn(
+        `[${sessionId}] Failed to wake delegated requester Cloud Machine: ${formatErrorMessage(error)}`
+      );
     }
   }
 
@@ -7624,64 +7815,7 @@ export class SessionExecutionService {
     meta: SessionMeta | undefined,
     preferredBranch?: string | null
   ): ProjectRef | undefined {
-    const rawProject = meta?.project as
-      | (
-          | { kind: 'github'; repoFullName?: unknown; branch?: unknown }
-          | {
-              kind: 'local';
-              localProjectId?: unknown;
-              branch?: unknown;
-              githubRepoFullName?: unknown;
-              useWorktree?: unknown;
-            }
-        )
-      | undefined;
-
-    if (rawProject?.kind === 'github') {
-      const repoFullName =
-        typeof rawProject.repoFullName === 'string' ? rawProject.repoFullName.trim() : '';
-      if (!repoFullName) {
-        return undefined;
-      }
-      const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
-      const projectBranch =
-        typeof rawProject.branch === 'string' && rawProject.branch.trim()
-          ? rawProject.branch.trim()
-          : branch;
-      return { kind: 'github', repoFullName, branch: projectBranch };
-    }
-
-    if (rawProject?.kind === 'local') {
-      if (typeof rawProject.localProjectId !== 'string' || !rawProject.localProjectId.trim()) {
-        return undefined;
-      }
-      const projectBranch =
-        typeof rawProject.branch === 'string' && rawProject.branch.trim()
-          ? rawProject.branch.trim()
-          : typeof preferredBranch === 'string' && preferredBranch.trim()
-            ? preferredBranch.trim()
-            : undefined;
-      const githubRepoFullName =
-        typeof rawProject.githubRepoFullName === 'string' && rawProject.githubRepoFullName.trim()
-          ? rawProject.githubRepoFullName.trim()
-          : (meta?.repoFullName?.trim() ?? undefined);
-      return {
-        kind: 'local',
-        localProjectId: rawProject.localProjectId as LocalProjectId,
-        ...(githubRepoFullName ? { githubRepoFullName } : {}),
-        ...(projectBranch ? { branch: projectBranch } : {}),
-        ...(typeof rawProject.useWorktree === 'boolean'
-          ? { useWorktree: rawProject.useWorktree }
-          : {}),
-      };
-    }
-
-    const repoFullName = meta?.repoFullName?.trim();
-    if (!repoFullName) {
-      return undefined;
-    }
-    const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
-    return { kind: 'github', repoFullName, branch };
+    return resolveProjectFromSessionMeta(meta, preferredBranch, this.deps.preferredBaseBranch);
   }
 
   private trackInboxNotificationWork(
@@ -7907,17 +8041,11 @@ export class SessionExecutionService {
         ? ((yield* self.tryPromise(() => self.resolveLocalProjectWorkdirForTurn(localProjectId))) ??
           undefined)
         : undefined;
-      if (project?.kind === 'local' && !restoreWorkdir) {
-        const missingMessage = `Local project not found in workspace: ${project.localProjectId}`;
-        self.deps.logger.warn(`[${sessionId}] ${missingMessage}`);
-        return yield* self.recordKnownChatFailureAndHaltEffect({
-          sessionId,
-          sessionDoc,
-          userTurnId: executionUserTurnId,
-          reason: 'session_init_failed',
-          message: missingMessage,
-        });
-      }
+      // A resume never stops on its repositories: the session manager warns and degrades.
+      if (project?.kind === 'local' && !restoreWorkdir)
+        self.deps.logger.warn(
+          `[${sessionId}] Local project not found in workspace: ${project.localProjectId}`
+        );
       if (meta?.isArchived) {
         self.deps.logger.warn(`[${sessionId}] Session is archived; refusing to resume chat`);
         return yield* self.recordKnownChatFailureAndHaltEffect({
@@ -7975,7 +8103,6 @@ export class SessionExecutionService {
         const storedLaunchConfig = yield* self.tryPromise(() =>
           resolveSessionLaunchConfig({
             workspaceDocument: self.deps.workspaceDocument,
-            workspaceId: self.deps.workspaceId,
             machineId: self.deps.machineId,
             sessionId,
             sessionMeta: meta ?? undefined,
@@ -8023,9 +8150,11 @@ export class SessionExecutionService {
         `[${sessionId}] Session not found in memory; restoring (project=${
           project?.kind === 'github'
             ? project.repoFullName
-            : project?.kind === 'local'
-              ? `local:${project.localProjectId}`
-              : 'none'
+            : project?.kind === 'gitlab'
+              ? `gitlab:${project.remoteRepo.repoPath}`
+              : project?.kind === 'local'
+                ? `local:${project.localProjectId}`
+                : 'none'
         } plan=${restorePlan.kind} resumeSource=${restoreSource} targetId=${restoreTargetId})`
       );
 
@@ -9071,6 +9200,7 @@ export class SessionExecutionService {
     const githubRepoFullName = resolveProjectGitHubRepo(project);
     const shouldPrepareWorktree =
       (project?.kind === 'github' && !!githubRepoFullName) ||
+      project?.kind === 'gitlab' ||
       (project?.kind === 'local' && project.useWorktree === true);
     // Shared child workspaces and restored ACP sessions retain their branch identity.
     const newWorktree =
@@ -9383,6 +9513,7 @@ export class SessionExecutionService {
             // a worktree. Failure only omits the PR-link sentence.
             const gitRepository =
               project?.kind === 'github' ||
+              project?.kind === 'gitlab' ||
               (await stat(joinPath(session.getWorkdir(), '.git')).then(
                 () => true,
                 () => false
@@ -9878,6 +10009,7 @@ export class SessionExecutionService {
     const pendingInput = options.pendingInput ?? 'preserve';
     const prePromptSession = options.prePromptSession ?? 'discard';
     const shouldPauseLegacyDrafts = options.pauseInbox !== false && message.pauseInbox !== false;
+    const interrupt = message.pauseInbox === false && !message.subagentTaskId;
     // Legacy clients cannot send trusted human receipts to resume a persistent pause.
     // Their Stop still cancels this execution, without opting into Inbox pause.
     const pauseInbox =
@@ -9915,9 +10047,15 @@ export class SessionExecutionService {
             }),
           onStopRequested: (targetSessionId, targetTurnId) =>
             Effect.sync(() => {
-              // Stop also ends the authority of work the Agent continues by itself.
-              this.releasedTurnBySession.delete(targetSessionId);
-              this.withdrawNativeWorkCompletion(targetSessionId);
+              // Unlike a session-wide Stop, an interrupt may arrive after a successor finishes.
+              const onlyTurn = shouldPauseLegacyDrafts ? undefined : targetTurnId;
+              if (
+                onlyTurn === undefined ||
+                this.releasedTurnBySession.get(targetSessionId)?.turnId === onlyTurn
+              ) {
+                this.releasedTurnBySession.delete(targetSessionId);
+              }
+              this.withdrawNativeWorkCompletion(targetSessionId, onlyTurn);
               this.deps.logger.info(`Session stop requested: ${targetSessionId}`);
               this.deps.logger.debug(
                 `[${targetSessionId}] Received stop request for turn ${targetTurnId}`
@@ -9984,6 +10122,8 @@ export class SessionExecutionService {
           applyActiveStop: (handle, phase, firstStop, reason) =>
             Effect.sync(() => {
               const runtime = handle.data;
+              if (interrupt) runtime.resumeQueueAfterInterrupt = true;
+              else if (shouldPauseLegacyDrafts) runtime.resumeQueueAfterInterrupt = false;
               this.pendingGoalTurnBySession.delete(sessionId);
               if (firstStop && !runtime.promptStarted && reason.prePromptSession !== 'keep') {
                 // Config calls already sent to ACP can outlive the owner interruption.
@@ -10082,6 +10222,9 @@ export class SessionExecutionService {
                 this.deps.logger.debug(
                   `[${targetSessionId}] Ignoring stop request for stale turn ${targetTurnId} (current=${currentTurnId ?? 'none'})`
                 );
+              }
+              if (interrupt && !this.turnControl.get(targetSessionId)) {
+                await this.deps.processMessageQueue(targetSessionId);
               }
               return { _tag: 'NotLive' };
             }),
@@ -10385,6 +10528,7 @@ export class SessionExecutionService {
               codexAuth: config.codexAuth,
               accountProfile: config.accountProfile,
               profileSharedAssets: config.profileSharedAssets,
+              sessionDefaults: config.sessionDefaults,
               // Authentication changes what the agent will advertise (models and
               // config options gated on the account), and the persisted entry was
               // stamped with the same launch inputs, so only a real probe can tell
@@ -10818,6 +10962,17 @@ export class SessionExecutionService {
           modelConfigOptions,
         }
       );
+      if (
+        isEmptyAcpCapabilityCatalog({ modes, models, configOptions }) &&
+        !isEmptyAcpCapabilityCatalog(capability)
+      ) {
+        // The write kept the earlier usable entry. Report this probe as failed, and leave
+        // the launch fingerprint unset, so the next refresh asks the agent again.
+        return await this.buildFailedAcpRefreshResponse(
+          message,
+          new Error('The agent reported no models, modes or options; kept the last known ones.')
+        );
+      }
       this.acpCapabilityLaunchInputFingerprints.set(
         message.configId,
         fingerprintAcpLaunchInputs(message)
@@ -10975,11 +11130,15 @@ export class SessionExecutionService {
     }
     try {
       if (resolved.kind === 'managed-runtime') {
-        const status = await getManagedAgentRuntimeManager().getRuntimeStatus(resolved.runtimeName);
+        const manager = getManagedAgentRuntimeManager();
+        const status = await manager.getRuntimeStatus(resolved.runtimeName);
+        const runtimeUpdate =
+          message.includeRuntimeUpdate && manager.getRuntimeUpdate(resolved.runtimeName, status);
         return {
           ...base,
           success: true,
           status: status.kind,
+          ...(runtimeUpdate && { runtimeUpdate }),
           command: status.kind === 'installed' ? status.command : undefined,
           installPath: status.kind === 'installed' ? status.command : undefined,
           platformArch: 'platformArch' in status ? status.platformArch : undefined,

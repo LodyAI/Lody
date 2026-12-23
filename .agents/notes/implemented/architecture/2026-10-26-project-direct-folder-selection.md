@@ -22,7 +22,7 @@ The user requested implementation of the direct-selection approach recorded in t
 [multi-repository Spec](../../../../specs/multi-repo-projects.md#direct-folder-selection-and-standalone-visibility).
 This completes the creation/display decision from the initial research; it does
 not approve unrelated portions of that draft Spec or the earlier
-[multi-repository proposal](../../proposed/architecture/2026-10-16-multi-repo-projects.md).
+[multi-repository proposal](2026-10-16-multi-repo-projects.md).
 
 - Reuse the directory browser, adding folders one at a time to one draft. The
   direct entry targets the current owned machine (since widened to any owned

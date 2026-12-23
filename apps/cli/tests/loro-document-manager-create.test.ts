@@ -13,7 +13,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import { InMemoryRemoteCursorStore } from '@loro-dev/streams-crdt';
+import { InMemoryRemoteCursorStore, type RemoteCursorStore } from '@loro-dev/streams-crdt';
 import { RepoSyncError, RepoTransportError, type RepoSyncReport } from 'loro-repo';
 
 import { Cause, Effect, Layer } from 'effect';
@@ -165,11 +165,7 @@ vi.mock('loro-repo/transport/streams', () => {
 vi.mock('loro-repo/storage/sqlite', () => ({
   SqliteRepoStore: class SqliteRepoStore {
     storage = {};
-    cursorStore = {
-      load: vi.fn(async () => null),
-      save: vi.fn(async () => {}),
-      delete: vi.fn(async () => {}),
-    };
+    cursorStore = new InMemoryRemoteCursorStore();
     createProcessDocumentCursorStore = () => this.cursorStore;
     close = mocks.sqliteClose;
   },
@@ -191,10 +187,7 @@ vi.mock('@/utils/http-transport', () => ({
 
 import { LoroDocumentManager } from '../src/lib/loro/doc';
 import { withWorkspaceManager } from '../src/lib/command-runtime';
-import {
-  ProcessDocumentRemoteCursorStore,
-  createCliSqliteRepoStore,
-} from '../src/lib/loro/sqlite-repo-store';
+import { createCliSqliteRepoStore } from '../src/lib/loro/sqlite-repo-store';
 import * as timeoutUtils from '../src/lib/loro/timeout-utils';
 
 const testStreamsTokens = {
@@ -734,11 +727,24 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
         decompress: expect.any(Function),
       },
     });
-    // One-shot commands do not pass a cursor scope: their LoroDoc progress must
-    // stay in this process's memory, never the daemon's shared SQLite cursors.
-    expect(mocks.transportOptions[0]).toMatchObject({
-      persistence: { documentRemoteCursorStore: expect.any(ProcessDocumentRemoteCursorStore) },
-    });
+    // The adapter may wrap the command store to report cursor misses.
+    // A save without persisted document data must still stay private.
+    const { persistence } = mocks.transportOptions[0] as {
+      persistence: { documentRemoteCursorStore: RemoteCursorStore };
+    };
+    const shared = manager['sqliteRepoStore']!.sharedDocumentRemoteCursorStore;
+    const streamUrl = mocks.streamsGatewayBaseUrl + '/ds/lody/session';
+    const original = {
+      streamUrl,
+      nextOffset: '00000000000000000001',
+      serverLowerBoundVersion: { '1': 1 },
+      updatedAtMs: 1,
+    };
+    const next = { ...original, nextOffset: '00000000000000000002' };
+    await shared.save(original);
+    await persistence.documentRemoteCursorStore.save(next);
+    expect(await persistence.documentRemoteCursorStore.load(streamUrl)).toEqual(next);
+    expect(await shared.load(streamUrl)).toEqual(original);
 
     await manager.cleanUp({ fast: true });
   });
@@ -2012,6 +2018,264 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     await manager.cleanUp({ fast: true });
   });
 
+  it('triggers outbound meta cloud sync when LocalLoroDataPlaneServer writes flock-json to meta', async () => {
+    const workspaceId = 'workspace-dp-meta-sync' as WorkspaceId;
+    const metaSub = createMetaSubscription();
+    const sync = vi.fn(async () => ({
+      ok: true,
+      transports: [{ transportId: 'streams', ok: true }],
+    }));
+    const metaListeners = new Set<(batch: { source?: string }) => void>();
+    const metaStore = new Map<string, unknown>();
+    const metaFlock = {
+      exportJson: vi.fn(async () => ({
+        version: 1,
+        entries: Object.fromEntries(
+          [...metaStore.entries()].map(([k, d]) => [k, { d, c: '1,0,meta-peer' }])
+        ),
+      })),
+      importJson: vi.fn(async (bundle: unknown) => {
+        const entries = (bundle as { entries?: Record<string, { d?: unknown }> })?.entries ?? {};
+        let changed = false;
+        for (const [k, record] of Object.entries(entries)) {
+          if (metaStore.get(k) !== record.d) {
+            metaStore.set(k, record.d);
+            changed = true;
+          }
+        }
+        if (changed) {
+          for (const listener of metaListeners) listener({ source: 'import_json' });
+        }
+      }),
+      version: vi.fn(() => ({})),
+      commit: vi.fn(),
+      subscribe: vi.fn((listener: (batch: { source?: string }) => void) => {
+        metaListeners.add(listener);
+        return () => metaListeners.delete(listener);
+      }),
+    };
+    const repo = {
+      destroy: vi.fn(async () => {}),
+      reconnect: vi.fn(async () => {}),
+      joinMetaRoom: vi.fn(async () => metaSub),
+      sync,
+      destroyed: false,
+    } as unknown as LoroDocumentManager['repo'];
+    const localServer = new LocalLoroDataPlaneServerLegacy({
+      workspaceId,
+      resolveDoc: async () => {
+        throw new Error('unused');
+      },
+      resolveFlockDoc: async () => {
+        throw new Error('unused');
+      },
+      resolveMetaFlock: async () => metaFlock,
+    });
+    const manager = new LoroDocumentManager({
+      repo,
+      workspaceId,
+      userId: 'user-1',
+      metaSub,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      initialMetaSyncPromise: Promise.resolve(true),
+      initialMetaSyncCompleted: true,
+      remoteStreamsAttached: true,
+      localLoroDataPlaneServer: localServer,
+    });
+    const connection = {
+      id: 'conn-meta-sync',
+      send: () => true,
+    };
+    const room = { scope: 'meta' as const };
+    await localServer.handleMessage(connection, {
+      type: 'join',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      requestId: 'join-meta',
+      workspaceId,
+      peerId: 'dp-client',
+      room,
+    });
+    await settle();
+
+    const bundle = {
+      version: 1,
+      entries: {
+        [JSON.stringify(['e', 'session-via-dp'])]: { d: true, c: '10,0,dp-client' },
+      },
+    };
+    await localServer.handleMessage(connection, {
+      type: 'update',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId,
+      peerId: 'dp-client',
+      room,
+      haveVersion: { 'dp-client': { physicalTime: 10, logicalCounter: 0 } },
+      payload: { kind: 'flock-json', bundle },
+    });
+    await vi.waitFor(() => {
+      expect(sync).toHaveBeenCalledWith({ scope: 'meta' });
+    });
+    expect(sync).toHaveBeenCalledTimes(1);
+
+    // Repeating an identical bundle does not trigger extra cloud syncs.
+    await localServer.handleMessage(connection, {
+      type: 'update',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId,
+      peerId: 'dp-client',
+      room,
+      haveVersion: { 'dp-client': { physicalTime: 10, logicalCounter: 0 } },
+      payload: { kind: 'flock-json', bundle },
+    });
+    await settle();
+    expect(sync).toHaveBeenCalledTimes(1);
+
+    await manager.cleanUp({ fast: true });
+  });
+
+  it('parks dirty meta state without spinning after sync failure and retries on streams-online', async () => {
+    const workspaceId = 'workspace-dp-meta-retry' as WorkspaceId;
+    type TestMetaStatus = 'connecting' | 'joined' | 'disconnected' | 'error';
+    let metaStatus: TestMetaStatus = 'joined';
+    const statusListeners: Array<(status: TestMetaStatus) => void> = [];
+    const setMetaStatus = (next: TestMetaStatus) => {
+      metaStatus = next;
+      for (const listener of statusListeners) listener(metaStatus);
+    };
+    const metaSub = {
+      unsubscribe: vi.fn(),
+      firstSyncedWithRemote: Promise.resolve(),
+      waitUntilSynced: vi.fn(async () => {}),
+      get status() {
+        return metaStatus;
+      },
+      onStatusChange: vi.fn((listener: (status: TestMetaStatus) => void) => {
+        statusListeners.push(listener);
+        listener(metaStatus);
+        return vi.fn();
+      }),
+      subscription: (transportId: string) => ({
+        transportId,
+        get status() {
+          return metaStatus;
+        },
+        firstSyncedWithRemote: Promise.resolve(),
+        waitUntilSynced: vi.fn(async () => {}),
+        rejoin: vi.fn(async () => {}),
+        onStatusChange: vi.fn((listener: (status: TestMetaStatus) => void) => {
+          statusListeners.push(listener);
+          listener(metaStatus);
+          return vi.fn();
+        }),
+      }),
+      subscriptions: () => [],
+      transportIds: () => ['streams'],
+    } as unknown as NonNullable<ConstructorParameters<typeof LoroDocumentManager>[0]['metaSub']>;
+
+    const sync = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        transports: [{ transportId: 'streams', ok: false }],
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        transports: [{ transportId: 'streams', ok: true }],
+      });
+
+    const metaListeners = new Set<(batch: { source?: string }) => void>();
+    const metaStore = new Map<string, unknown>();
+    const metaFlock = {
+      exportJson: vi.fn(async () => ({ version: 1, entries: {} })),
+      importJson: vi.fn(async (bundle: unknown) => {
+        const entries = (bundle as { entries?: Record<string, { d?: unknown }> })?.entries ?? {};
+        for (const [k, record] of Object.entries(entries)) {
+          metaStore.set(k, record.d);
+        }
+        for (const listener of metaListeners) listener({ source: 'import_json' });
+      }),
+      version: vi.fn(() => ({})),
+      commit: vi.fn(),
+      subscribe: vi.fn((listener: (batch: { source?: string }) => void) => {
+        metaListeners.add(listener);
+        return () => metaListeners.delete(listener);
+      }),
+    };
+    const repo = {
+      destroy: vi.fn(async () => {}),
+      reconnect: vi.fn(async () => {}),
+      joinMetaRoom: vi.fn(async () => metaSub),
+      sync,
+      destroyed: false,
+    } as unknown as LoroDocumentManager['repo'];
+    const localServer = new LocalLoroDataPlaneServerLegacy({
+      workspaceId,
+      resolveDoc: async () => {
+        throw new Error('unused');
+      },
+      resolveFlockDoc: async () => {
+        throw new Error('unused');
+      },
+      resolveMetaFlock: async () => metaFlock,
+    });
+    const manager = new LoroDocumentManager({
+      repo,
+      workspaceId,
+      userId: 'user-1',
+      metaSub,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      initialMetaSyncPromise: Promise.resolve(true),
+      initialMetaSyncCompleted: true,
+      remoteStreamsAttached: true,
+      localLoroDataPlaneServer: localServer,
+    });
+    const connection = { id: 'conn-meta-retry', send: () => true };
+    const room = { scope: 'meta' as const };
+    await localServer.handleMessage(connection, {
+      type: 'join',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      requestId: 'join-meta',
+      workspaceId,
+      peerId: 'dp-client',
+      room,
+    });
+    await settle();
+
+    await localServer.handleMessage(connection, {
+      type: 'update',
+      protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+      workspaceId,
+      peerId: 'dp-client',
+      room,
+      haveVersion: { 'dp-client': { physicalTime: 10, logicalCounter: 0 } },
+      payload: {
+        kind: 'flock-json',
+        bundle: {
+          version: 1,
+          entries: {
+            [JSON.stringify(['e', 'session-retry'])]: { d: true, c: '10,0,dp-client' },
+          },
+        },
+      },
+    });
+    await settle();
+    await settle();
+
+    expect(sync).toHaveBeenCalledTimes(1);
+
+    setMetaStatus('disconnected');
+    setMetaStatus('joined');
+    await vi.waitFor(() => {
+      expect(sync).toHaveBeenCalledTimes(2);
+    });
+    await settle();
+    expect(sync).toHaveBeenCalledTimes(2);
+
+    await manager.cleanUp({ fast: true });
+  });
+
   it('reconnects and notifies listeners after meta room disconnects', async () => {
     vi.useFakeTimers({
       toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
@@ -3265,5 +3529,114 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     await expect(transientPromise).rejects.toThrow(/closing/i);
     expect(readCallbackCalled).toBe(false);
     expect(roomUnsubscribed).toBe(true);
+  });
+
+  it('lets a history read wait on a room a non-waiting status read retained, until one wait expires', async () => {
+    vi.useFakeTimers();
+    try {
+      const { LoroDoc } = await import('loro-crdt');
+      const sessionId = 'sess-transient-retained' as SessionId;
+      const doc = new LoroDoc();
+      const firstSync = Promise.withResolvers<void>();
+      let joins = 0;
+      const manager = new LoroDocumentManager({
+        repo: {
+          destroy: async () => {},
+          observeDocs: () => ({ snapshot: [], unsubscribe: () => {} }),
+          listDocSync: () => [],
+          getDocMeta: async () => ({ meta: { id: sessionId, historyBackend: 'loro' } }),
+          openPersistedDoc: async () => ({
+            doc,
+            subscribe: () => () => {},
+            onChange: () => () => {},
+          }),
+          joinDocRoom: async () => {
+            joins += 1;
+            return {
+              unsubscribe: () => {},
+              subscription: () => ({
+                status: 'connecting',
+                firstSyncedWithRemote: firstSync.promise,
+                onStatusChange: () => () => {},
+                waitUntilSynced: () => firstSync.promise,
+              }),
+            };
+          },
+          unloadDoc: async () => {},
+        } as unknown as LoroDocumentManager['repo'],
+        workspaceId: 'ws-transient-retained' as WorkspaceId,
+        userId: 'user-1',
+        metaSub: null,
+        logger: createSilentLogger(),
+        remoteStreamsAttached: true,
+      });
+      const readSynced = async () => doc.getMap('remote').get('turns') ?? 'empty';
+
+      // Status does not wait; it leaves the room retained for its first sync.
+      expect(
+        await manager.readSessionDocTransiently(sessionId, readSynced, { remoteSyncTimeoutMs: 0 })
+      ).toBe('empty');
+      expect(joins).toBe(1);
+
+      // History arrives while that first sync is still pending: it must wait for it.
+      const history = manager.readSessionDocTransiently(sessionId, readSynced, {
+        remoteSyncTimeoutMs: 8_000,
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      doc.getMap('remote').set('turns', 'synced');
+      firstSync.resolve();
+      expect(await history).toBe('synced');
+      await manager.cleanUp({ fast: true });
+
+      // A first sync that one read already waited out does not delay the next read.
+      const stuckDoc = new LoroDoc();
+      const stuck = new LoroDocumentManager({
+        repo: {
+          destroy: async () => {},
+          observeDocs: () => ({ snapshot: [], unsubscribe: () => {} }),
+          listDocSync: () => [],
+          getDocMeta: async () => ({ meta: { id: sessionId, historyBackend: 'loro' } }),
+          openPersistedDoc: async () => ({
+            doc: stuckDoc,
+            subscribe: () => () => {},
+            onChange: () => () => {},
+          }),
+          joinDocRoom: async () => ({
+            unsubscribe: () => {},
+            subscription: () => ({
+              status: 'connecting',
+              firstSyncedWithRemote: new Promise<void>(() => {}),
+              onStatusChange: () => () => {},
+              waitUntilSynced: () => new Promise<void>(() => {}),
+            }),
+          }),
+          unloadDoc: async () => {},
+        } as unknown as LoroDocumentManager['repo'],
+        workspaceId: 'ws-transient-stuck' as WorkspaceId,
+        userId: 'user-1',
+        metaSub: null,
+        logger: createSilentLogger(),
+        remoteStreamsAttached: true,
+      });
+      const read = async () => 'read';
+      const waited = stuck.readSessionDocTransiently(sessionId, read, {
+        remoteSyncTimeoutMs: 8_000,
+      });
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(await waited).toBe('read');
+      let settled = false;
+      const next = stuck
+        .readSessionDocTransiently(sessionId, read, { remoteSyncTimeoutMs: 8_000 })
+        .then((value) => {
+          settled = true;
+          return value;
+        });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(true);
+      expect(await next).toBe('read');
+      await stuck.cleanUp({ fast: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

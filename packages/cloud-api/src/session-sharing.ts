@@ -11,8 +11,7 @@ export type SessionShareRequest = {
   sourceSessionId: string;
   sessionIds: string[];
   purpose: string;
-  deliveryPublicKey: string;
-  /** Present when the requesting CLI supports share delivery version 2 (X-Wing). */
+  /** Absent only on requests from CLIs that predate X-Wing delivery; those cannot be approved. */
   deliveryXWingPublicKey?: string;
   createdAt: number;
   expiresAt: number;

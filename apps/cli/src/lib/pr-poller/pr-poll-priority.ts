@@ -54,18 +54,71 @@ export function selectHighOwners(
   return new Set(candidates.slice(0, options.highOwnerCap).map((c) => c.ownerSessionId));
 }
 
-/** Entrusted CI needs observations within its admission freshness window, regardless of UI presence. */
+/**
+ * Desired refresh interval for a status target. Entrusted CI needs observations
+ * within its admission freshness window regardless of UI presence; open PRs in
+ * a merge queue or with pending CI refresh faster than idle open PRs.
+ */
 export function statusRefreshInterval(
   lane: PrPollLane,
   workflowDemand: boolean,
   config: {
     highIntervalMs: number;
+    activeStatusIntervalMs?: number;
     lowStatusIntervalMs: number;
-  }
+  },
+  activePrSignal = false
 ): number {
-  return workflowDemand
-    ? Math.min(config.highIntervalMs, config.lowStatusIntervalMs)
-    : lane === 'high'
-      ? config.highIntervalMs
-      : config.lowStatusIntervalMs;
+  if (workflowDemand) {
+    return Math.min(config.highIntervalMs, config.lowStatusIntervalMs);
+  }
+  if (lane === 'high') {
+    return config.highIntervalMs;
+  }
+  if (activePrSignal && config.activeStatusIntervalMs !== undefined) {
+    return Math.min(config.activeStatusIntervalMs, config.lowStatusIntervalMs);
+  }
+  return config.lowStatusIntervalMs;
+}
+
+export type DiscoveryRefreshOptions = {
+  lane: PrPollLane;
+  /** True when the same repository already has a status target (rides the same batch). */
+  hasRepoStatusTarget: boolean;
+  /** True when the persisted discovery checkpoint already matches repo, branch, and activity. */
+  fingerprintConfirmed: boolean;
+  /** Elapsed ms since `lastMessageAtMs`, or null when activity timestamp is absent. */
+  idleAgeMs: number | null;
+  config: {
+    highIntervalMs: number;
+    lowStatusIntervalMs: number;
+    lowDiscoveryIntervalMs: number;
+    idleDiscoveryBackoffAfterMs: number;
+    idleDiscoveryIntervalMs: number;
+    idleDiscoveryStopAfterMs: number;
+  };
+};
+
+/**
+ * Desired refresh interval for a discovery target, or `null` when a long-idle
+ * session without an open PR has already confirmed no PR for its latest
+ * activity and should pause until viewed, active again, or its context changes.
+ */
+export function discoveryRefreshInterval(options: DiscoveryRefreshOptions): number | null {
+  const { lane, hasRepoStatusTarget, fingerprintConfirmed, idleAgeMs, config } = options;
+  if (lane === 'high') {
+    return config.highIntervalMs;
+  }
+  if (hasRepoStatusTarget) {
+    return config.lowStatusIntervalMs;
+  }
+  if (fingerprintConfirmed && idleAgeMs !== null) {
+    if (idleAgeMs >= config.idleDiscoveryStopAfterMs) {
+      return null;
+    }
+    if (idleAgeMs >= config.idleDiscoveryBackoffAfterMs) {
+      return Math.max(config.lowDiscoveryIntervalMs, config.idleDiscoveryIntervalMs);
+    }
+  }
+  return config.lowDiscoveryIntervalMs;
 }

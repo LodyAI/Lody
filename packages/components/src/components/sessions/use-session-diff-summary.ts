@@ -6,7 +6,7 @@ import {
   type SessionDiffStats,
 } from '@lody/shared';
 import { useAtomValue } from 'jotai';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
   acquireConversationDerivation,
@@ -37,6 +37,11 @@ type SessionDiffSummaryState = {
   changesReady?: boolean;
   changesSynced?: boolean;
   changesUnavailableMessage?: string;
+  changesHasMore?: boolean;
+  changesLoadingMore?: boolean;
+  changesIncomplete?: boolean;
+  loadMoreChanges?: () => void;
+  refreshChangesNow?: () => void;
 };
 
 const INITIAL_STATE: SessionDiffSummaryState = {
@@ -250,6 +255,7 @@ export function useSessionDiffSummary(
     readonly fileProviderPending?: boolean;
     readonly enabled?: boolean;
     readonly refreshChanges?: boolean;
+    readonly refreshTrigger?: string | number;
   } = {}
 ): SessionDiffSummaryState {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -258,12 +264,24 @@ export function useSessionDiffSummary(
   const fileProviderPending = options.fileProviderPending ?? false;
   const providerModeActive = enabled && fileProvider !== null;
   const refreshChanges = options.refreshChanges ?? false;
+  const refreshTrigger = options.refreshTrigger;
   const [state, setState] = useState<SessionDiffSummaryState>(INITIAL_STATE);
   const [liveRead, setLiveRead] = useState<{
     provider: SessionFileProvider;
     status: 'loading' | 'ready' | 'unavailable';
     message?: string;
   } | null>(null);
+  const liveReadRef = useRef(liveRead);
+  liveReadRef.current = liveRead;
+  const activeRefreshSessionRef = useRef<{
+    provider: SessionFileProvider;
+    sessionId: SessionId;
+    refreshChanges: boolean;
+  } | null>(null);
+  const [manualRefreshSeq, setManualRefreshSeq] = useState(0);
+  const refreshChangesNow = useCallback(() => {
+    setManualRefreshSeq((seq) => seq + 1);
+  }, []);
   const [diffInputsVersion, setDiffInputsVersion] = useState(0);
   const [changedFilesRevision, setChangedFilesRevision] = useState(0);
   useEffect(() => {
@@ -278,23 +296,32 @@ export function useSessionDiffSummary(
   const fileProviderRef = useRef<SessionFileProvider | null>(fileProvider);
   const providerSummaryRetryAttemptsRef = useRef(0);
   const providerSummaryRetryTimeoutRef = useRef<number | null>(null);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    if (!enabled || !refreshChanges || fileProviderPending || !fileProvider) return;
-    const refresh = fileProvider.refreshChangedFiles?.bind(fileProvider);
-    if (!refresh) return;
+  useEffect(
+    () => () => {
+      loadMoreControllerRef.current?.abort();
+    },
+    [fileProvider, sessionId]
+  );
+
+  const loadMoreChanges = useCallback(() => {
+    if (!fileProvider?.loadMoreChangedFiles) return;
+    loadMoreControllerRef.current?.abort();
     const controller = new AbortController();
-    setLiveRead({ provider: fileProvider, status: 'loading' });
-    void (async () => {
-      try {
-        const result = await refresh(controller.signal);
+    loadMoreControllerRef.current = controller;
+    void fileProvider
+      .loadMoreChangedFiles(controller.signal)
+      .then((result) => {
         if (controller.signal.aborted) return;
-        if (result.status === 'unavailable') {
-          setLiveRead({
-            provider: fileProvider,
-            status: 'unavailable',
-            message: result.message ?? result.reason,
-          });
+        if (result.status !== 'ready') {
+          if (result.reason === 'permission-denied') {
+            setLiveRead({
+              provider: fileProvider,
+              status: 'unavailable',
+              message: result.message ?? result.reason,
+            });
+          }
           return;
         }
         const summary = buildSessionDiffSummaryFromProviderChanges(result.files, undefined);
@@ -313,17 +340,110 @@ export function useSessionDiffSummary(
         }));
         setLiveRead({ provider: fileProvider, status: 'ready' });
         setChangedFilesRevision((revision) => revision + 1);
-      } catch (error) {
-        if (controller.signal.aborted) return;
-        setLiveRead({
-          provider: fileProvider,
-          status: 'unavailable',
-          message: error instanceof Error ? error.message : String(error),
-        });
+      })
+      .catch(() => undefined);
+  }, [fileProvider]);
+
+  useEffect(() => {
+    if (!enabled || !refreshChanges || fileProviderPending || !fileProvider) {
+      activeRefreshSessionRef.current = null;
+      return;
+    }
+    const refresh = fileProvider.refreshChangedFiles?.bind(fileProvider);
+    if (!refresh) return;
+    const isContinuation =
+      activeRefreshSessionRef.current?.provider === fileProvider &&
+      activeRefreshSessionRef.current.sessionId === sessionId &&
+      activeRefreshSessionRef.current.refreshChanges === true;
+    activeRefreshSessionRef.current = { provider: fileProvider, sessionId, refreshChanges: true };
+    let active = true;
+    let controller = new AbortController();
+    const runRefresh = (preserveReadyView: boolean) => {
+      if (!active) return;
+      if (typeof document !== 'undefined' && document.hidden && preserveReadyView) return;
+      controller.abort();
+      controller = new AbortController();
+      const activeController = controller;
+      const alreadyReady =
+        preserveReadyView &&
+        liveReadRef.current?.provider === fileProvider &&
+        liveReadRef.current.status === 'ready';
+      if (!alreadyReady) {
+        setLiveRead({ provider: fileProvider, status: 'loading' });
       }
-    })();
-    return () => controller.abort();
-  }, [enabled, refreshChanges, fileProvider, fileProviderPending, sessionId]);
+      void (async () => {
+        try {
+          const result = await refresh(activeController.signal);
+          if (activeController.signal.aborted || !active) return;
+          if (result.status === 'unavailable') {
+            if (!alreadyReady || result.reason === 'permission-denied') {
+              setLiveRead({
+                provider: fileProvider,
+                status: 'unavailable',
+                message: result.message ?? result.reason,
+              });
+            }
+            return;
+          }
+          const summary = buildSessionDiffSummaryFromProviderChanges(result.files, undefined);
+          setState((previous) => ({
+            ...previous,
+            ready: true,
+            synced: true,
+            source: 'provider',
+            revision: previous.revision + 1,
+            summary: {
+              ...previous.summary,
+              changeEntries: summary.changeEntries,
+              changeFilePaths: summary.changeFilePaths,
+            },
+            unavailableMessage: undefined,
+          }));
+          setLiveRead({ provider: fileProvider, status: 'ready' });
+          setChangedFilesRevision((revision) => revision + 1);
+        } catch (error) {
+          if (activeController.signal.aborted || !active) return;
+          if (!alreadyReady) {
+            setLiveRead({
+              provider: fileProvider,
+              status: 'unavailable',
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      })();
+    };
+
+    runRefresh(isContinuation);
+    const onForeground = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      runRefresh(true);
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onForeground);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onForeground);
+    }
+    return () => {
+      active = false;
+      controller.abort();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onForeground);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onForeground);
+      }
+    };
+  }, [
+    enabled,
+    refreshChanges,
+    fileProvider,
+    fileProviderPending,
+    sessionId,
+    refreshTrigger,
+    manualRefreshSeq,
+  ]);
 
   useEffect(() => {
     fileProviderRef.current = fileProvider;
@@ -648,21 +768,37 @@ export function useSessionDiffSummary(
   }
 
   const currentLiveRead = liveRead?.provider === fileProvider ? liveRead : null;
+  const pagingState = fileProvider?.getChangedFilesPagingState?.() ?? null;
+  const pagingFields = {
+    ...(pagingState?.hasMore ? { changesHasMore: true, loadMoreChanges } : {}),
+    ...(pagingState?.loadingMore ? { changesLoadingMore: true } : {}),
+    ...(pagingState && !pagingState.isComplete ? { changesIncomplete: true } : {}),
+    ...(fileProvider?.refreshChangedFiles ? { refreshChangesNow } : {}),
+  };
+
   if (refreshChanges && fileProvider?.refreshChangedFiles && currentLiveRead?.status !== 'ready') {
     return {
       ...state,
+      ...pagingFields,
       changesReady: currentLiveRead?.status === 'unavailable',
       changesSynced: true,
       changesUnavailableMessage: currentLiveRead?.message,
     };
   }
   if (currentLiveRead?.status === 'ready') {
+    if (pagingState && !pagingState.isComplete) {
+      return {
+        ...state,
+        ...pagingFields,
+      };
+    }
     let add = 0;
     let del = 0;
     for (const entry of state.summary.changeEntries) {
       if (entry.add === undefined || entry.del === undefined)
         return {
           ...state,
+          ...pagingFields,
           liveDiffStat: { add: 0, del: 0, files: state.summary.changeEntries.length },
         };
       add += entry.add;
@@ -670,8 +806,12 @@ export function useSessionDiffSummary(
     }
     return {
       ...state,
+      ...pagingFields,
       liveDiffStat: { add, del, files: state.summary.changeEntries.length },
     };
   }
-  return state;
+  return {
+    ...state,
+    ...pagingFields,
+  };
 }

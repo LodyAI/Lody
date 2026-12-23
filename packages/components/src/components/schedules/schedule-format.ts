@@ -12,6 +12,7 @@ import {
   type ScheduleRegistryRow,
   type ScheduleRuntimeRow,
 } from '@lody/shared';
+import type { ScheduledSendTime } from './scheduled-message-repeat';
 
 /**
  * One vocabulary for every schedule surface.
@@ -63,6 +64,33 @@ function formatWeekdayList(weekdays: readonly ScheduleWeekday[], locale?: string
   return conjunction.format(list);
 }
 
+export type ScheduleDurationUnit = 'minutes' | 'hours' | 'days' | 'weeks';
+
+/** A length of time in words: "3 days". */
+export function describeDuration(count: number, unit: ScheduleDurationUnit, t: TFunction): string {
+  switch (unit) {
+    case 'minutes':
+      return t('schedules.everyMinutes', { count, defaultValue: '{{count}} minutes' });
+    case 'hours':
+      return t('schedules.everyHours', { count, defaultValue: '{{count}} hours' });
+    case 'days':
+      return t('schedules.everyDays', { count, defaultValue: '{{count}} days' });
+    case 'weeks':
+      return t('schedules.everyWeeks', { count, defaultValue: '{{count}} weeks' });
+    default: {
+      const unknown: never = unit;
+      return unknown;
+    }
+  }
+}
+
+/** Whole days and weeks are stored as hours; "every 72 hours" reads as "3 days". */
+function describeHours(hours: number, t: TFunction): string {
+  if (hours % 168 === 0) return describeDuration(hours / 168, 'weeks', t);
+  if (hours % 24 === 0) return describeDuration(hours / 24, 'days', t);
+  return describeDuration(hours, 'hours', t);
+}
+
 /** Plain-language rule; a Once summary names the zone used to display its instant. */
 export function describeRecurrence(
   recurrence: ScheduleRecurrence,
@@ -73,17 +101,11 @@ export function describeRecurrence(
   switch (recurrence.kind) {
     case 'minutes':
       return t('schedules.summary.interval', 'Every {{duration}}', {
-        duration: t('schedules.everyMinutes', {
-          count: recurrence.every,
-          defaultValue: '{{count}} minutes',
-        }),
+        duration: describeDuration(recurrence.every, 'minutes', t),
       });
     case 'hours':
       return t('schedules.summary.interval', 'Every {{duration}}', {
-        duration: t('schedules.everyHours', {
-          count: recurrence.every,
-          defaultValue: '{{count}} hours',
-        }),
+        duration: describeHours(recurrence.every, t),
       });
     case 'daily':
       return t('schedules.summary.daily', 'Every day at {{time}}', {
@@ -190,6 +212,26 @@ export function formatInstant(at: number, timeZone: string, locale?: string): st
   }).format(new Date(at));
 }
 
+/** An instant with its weekday, for choosing one; the year shows only when it differs. */
+export function formatInstantWithWeekday(
+  at: number,
+  timeZone: string,
+  now: number,
+  locale?: string
+): string {
+  const year = (value: number) =>
+    dateFormat('en-CA', { timeZone, year: 'numeric' }).format(new Date(value));
+  return dateFormat(intl(locale), {
+    ...(year(at) === year(now) ? {} : { year: 'numeric' }),
+    month: 'short',
+    day: 'numeric',
+    weekday: 'short',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZone,
+  }).format(new Date(at));
+}
+
 /** A clock time with its zone, for a compact "send at 2:31 PM UTC" action. */
 export function formatClockWithZone(at: number, timeZone: string, locale?: string): string {
   const time = dateFormat(intl(locale), {
@@ -236,6 +278,23 @@ export function formatUpcoming(at: number, timeZone: string, now: number, locale
   return `${prefix} ${time}`;
 }
 
+/** A pending send on the composer: its time, or its interval and first time. */
+export function describeScheduledSend(
+  { at, repeat }: ScheduledSendTime,
+  timeZone: string,
+  now: number,
+  t: TFunction,
+  locale?: string
+): string {
+  const time = formatUpcoming(Date.parse(at), timeZone, now, locale);
+  return repeat
+    ? t('scheduledMessage.composerRepeatAction', {
+        duration: describeDuration(repeat.every, repeat.unit, t),
+        time,
+      })
+    : t('scheduledMessage.composerAction', { time });
+}
+
 export type ScheduleStatusTone = 'normal' | 'muted' | 'progress' | 'attention';
 /** Glyph beside a status that needs a second look; the happy path has none. */
 export type ScheduleStatusIcon = 'due' | 'paused' | 'attention' | 'sent' | 'cancelled';
@@ -263,7 +322,12 @@ export type ScheduleStatus = {
 export function describeScheduleState(
   t: TFunction,
   row: Pick<ScheduleRegistryRow, 'enabled' | 'trigger' | 'scheduledMessage'>,
-  runtime: ScheduleRuntimeRow | undefined,
+  runtime:
+    | Pick<
+        ScheduleRuntimeRow,
+        'queueState' | 'blockedCode' | 'nextScheduledAt' | 'lastDispatch' | 'messageState'
+      >
+    | undefined,
   options: { timeZone: string; now: number; locale?: string }
 ): ScheduleStatus {
   const { timeZone, now, locale } = options;

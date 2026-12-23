@@ -6,6 +6,7 @@ import {
   type ScheduleProposalMeta,
   type SessionMeta,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  type MachineId,
 } from '@lody/shared';
 import { resolveScheduleProposalTarget } from '../src/components/schedules/schedule-proposal-target';
 import { diffPromptLines } from '../src/components/schedules/schedule-prompt-diff';
@@ -17,6 +18,8 @@ import {
 } from '../src/components/schedules/schedule-save-blockers';
 import { createManagedStoreCache } from '../src/providers/store-ref-tracker';
 import { waitForScheduleWriteSync, withScheduleWrite } from '../src/providers/schedule-write-sync';
+import { WorkspaceTargetRouter } from '../src/providers/workspace-target-router';
+import { isNativeRoostLocalTarget } from '../src/providers/create-workspace-runtime';
 
 describe('schedule-proposal-target', () => {
   const reviewer = {
@@ -39,6 +42,8 @@ describe('schedule-proposal-target', () => {
     id: 'role-1',
     name: 'Release manager',
     emoji: '🚀',
+    revision: 2,
+    promptPrefix: 'Follow release checklist.',
     machineId: 'studio',
     agentConfigId: 'writer',
     runConfig: { modeId: 'plan', modelId: 'sonnet', configOptionValues: { verbose: true } },
@@ -154,12 +159,33 @@ describe('schedule-proposal-target', () => {
 
       expect(resolve({ agentRoleId: 'role-1', machineId: 'studio' })).toMatchObject({
         ok: true,
-        target: { agent: { agentConfigId: 'writer', modelId: 'sonnet' } },
+        target: {
+          agent: {
+            agentConfigId: 'writer',
+            modelId: 'sonnet',
+            agentRole: {
+              id: 'role-1',
+              revision: 2,
+              snapshot: { id: 'role-1', revision: 2, name: 'Release manager', emoji: '🚀' },
+              promptPrefix: 'Follow release checklist.',
+            },
+          },
+        },
       });
       // The conversation runs on the MacBook, where the Role also runs.
       expect(resolve({ agentRoleId: 'role-1' })).toMatchObject({
         ok: true,
-        target: { agent: { agentConfigId: 'reviewer', modelId: 'haiku' } },
+        target: {
+          agent: {
+            agentConfigId: 'reviewer',
+            modelId: 'haiku',
+            agentRole: {
+              id: 'role-1',
+              revision: 2,
+              promptPrefix: 'Follow release checklist.',
+            },
+          },
+        },
       });
       const elsewhere = {
         ...conversation,
@@ -436,23 +462,55 @@ describe('schedule-save-blockers', () => {
         ...machine!,
         protocolCapabilities: { schedules: 3 },
       };
+      // The reason names what saves instead, using the menu's own labels, and
+      // never promises an update.
+      const perScheduleMcp =
+        'This machine cannot set MCP servers for a single schedule. Choosing servers or “None (disable external MCP)” both count as a per-schedule choice. To save, pick “Follow default” in the MCP menu, or run the schedule on a machine that supports per-schedule MCP selection.';
       // Inheriting defaults stays compatible with v3 machines.
       expect(
         collectScheduleSaveBlockers(ready({ machine: v3Machine, mcpServerIds: undefined }), t)
       ).toEqual([]);
-      // Explicit empty [] or non-empty selections require v4.
+      // Explicit empty [] ("None") or non-empty selections require v4.
       expect(
         collectScheduleSaveBlockers(ready({ machine: v3Machine, mcpServerIds: [] }), t)
-      ).toContain(en['schedules.mcp.upgrade']);
+      ).toContain(perScheduleMcp);
       expect(
         collectScheduleSaveBlockers(
           ready({ machine: v3Machine, mcpServerIds: ['mcp-github' as never] }),
           t
         )
-      ).toContain(en['schedules.mcp.upgrade']);
-      // Current protocol (v4) allows explicit selections.
+      ).toContain(perScheduleMcp);
+      // Current protocol (v4+) allows explicit selections.
       expect(
         collectScheduleSaveBlockers(ready({ mcpServerIds: ['mcp-github' as never] }), t)
+      ).toEqual([]);
+    });
+
+    it('requires schedules v5 only when an Agent Role is selected on the schedule', () => {
+      const v4Machine = {
+        ...machine!,
+        protocolCapabilities: { schedules: 4 },
+      };
+      // Schedules without a Role remain compatible with v4 machines.
+      expect(collectScheduleSaveBlockers(ready({ machine: v4Machine }), t)).toEqual([]);
+      // Role-bound schedules require v5.
+      expect(
+        collectScheduleSaveBlockers(
+          ready({
+            machine: v4Machine,
+            agent: { agentConfigId: 'agent' as never, agentRole: { id: 'role-1' } },
+          }),
+          t
+        )
+      ).toContain(en['schedules.agentRole.upgrade']);
+      // Current protocol (v5) allows Role-bound schedules.
+      expect(
+        collectScheduleSaveBlockers(
+          ready({
+            agent: { agentConfigId: 'agent' as never, agentRole: { id: 'role-1' } },
+          }),
+          t
+        )
       ).toEqual([]);
     });
   });
@@ -563,6 +621,54 @@ describe('schedule-write-sync', () => {
       'created'
     );
     await cache.disposeAll();
+  });
+
+  it('evicts the oldest idle stores immediately when idleCap is exceeded while keeping active stores', async () => {
+    const disposed: string[] = [];
+    const cache = createManagedStoreCache({
+      releaseDelayMs: 60_000,
+      idleCap: 2,
+      create: async (key: string) => ({
+        dispose() {
+          disposed.push(key);
+        },
+      }),
+    });
+    await cache.acquire('active');
+    await cache.acquire('s1');
+    await cache.acquire('s2');
+    await cache.acquire('s3');
+    cache.releaseRef('s1');
+    cache.releaseRef('s2');
+    expect(disposed).toEqual([]);
+    cache.releaseRef('s3');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(disposed).toEqual(['s1']);
+    expect(cache.peek('active')).toBeDefined();
+    expect(cache.peek('s2')).toBeDefined();
+    expect(cache.peek('s3')).toBeDefined();
+    await cache.disposeAll();
+  });
+
+  it('resolves native Roost local-target routing dynamically via targetRouter plane and local machine id', () => {
+    const repo = { getDocMeta: vi.fn(async () => undefined) };
+    const dualRouter = new WorkspaceTargetRouter({ repo, syncMode: 'dual' });
+    const machineLocal = 'machine-local' as MachineId;
+    const machineRemote = 'machine-remote' as MachineId;
+
+    expect(isNativeRoostLocalTarget(machineLocal, null, dualRouter)).toBe(false);
+    dualRouter.setLocalMachineId(machineLocal);
+    expect(isNativeRoostLocalTarget(machineLocal, null, dualRouter)).toBe(true);
+    expect(isNativeRoostLocalTarget(machineRemote, null, dualRouter)).toBe(false);
+
+    const localOnlyRouter = new WorkspaceTargetRouter({ repo, syncMode: 'local' });
+    expect(isNativeRoostLocalTarget(machineRemote, null, localOnlyRouter)).toBe(true);
+
+    const cloudRouter = new WorkspaceTargetRouter({ repo, syncMode: 'cloud' });
+    expect(isNativeRoostLocalTarget(machineLocal, null, cloudRouter)).toBe(false);
+    expect(isNativeRoostLocalTarget(machineLocal, machineLocal, cloudRouter)).toBe(true);
+    expect(isNativeRoostLocalTarget(machineRemote, machineLocal, cloudRouter)).toBe(false);
   });
 });
 

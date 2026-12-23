@@ -102,33 +102,32 @@ export const DelegatedMessageRow: Story = {
   render: () => <DelegatedMessageRowDemo />,
 };
 
-const ryugiFeedbackMessage: SessionHistoryParsed = {
-  id: 'ryugi-user-turn',
+const externalFeedbackMessage: SessionHistoryParsed = {
+  id: 'external-user-turn',
   role: 'user',
   timestamp: '2026-10-05T12:08:00.000Z',
   read: true,
   author: {
     v: 1,
     kind: 'external',
-    source: 'ryugi',
-    label: 'Ryugi',
+    source: 'artideck',
     artifact: 'document/design',
     eventType: 'ryugi-comments',
   },
   items: [
     {
       type: 'text',
-      text: 'Ryugi comment on document/design: tighten the empty-state spacing on mobile.',
+      text: 'Comment on document/design: tighten the empty-state spacing on mobile.',
     },
   ],
 };
 
-export const RyugiFeedbackMessageRow: Story = {
+export const ExternalFeedbackMessageRow: Story = {
   render: () => (
     <div {...stylex.props(themeStyles.glyph)}>
       <ConversationColumn>
         <MessageRowView
-          message={ryugiFeedbackMessage}
+          message={externalFeedbackMessage}
           sessionId={targetSessionId}
           showSenderIdentity={false}
         />

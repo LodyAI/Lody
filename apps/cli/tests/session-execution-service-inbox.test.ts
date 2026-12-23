@@ -14,7 +14,7 @@ import {
 } from '@lody/shared/notifications';
 import { RequestError, type ContentBlock } from '@agentclientprotocol/sdk';
 import { getSessionRoomId, type SessionId, type SessionMeta, type WorkspaceId } from '@lody/shared';
-import { pendingEventFromAgentEditEvidence } from '../src/lib/code-collab/code-collab-v2-diff-evidence';
+import { pendingEventsFromAgentEditEvidenceBatch } from '../src/lib/code-collab/code-collab-v2-diff-evidence';
 import { TurnPostProcessingService } from '../src/session/turn-post-processing-service';
 import { CodeCollabV2DiffStore } from '../src/lib/code-collab/code-collab-v2-diff-store';
 import { CodeCollabV2Service } from '../src/lib/code-collab/code-collab-v2-service';
@@ -447,6 +447,55 @@ describe('Operation Inbox execution boundary', () => {
     }
   });
 
+  it.each(['terminated', 'timed out', 'rejected'])(
+    'wakes a forced follow-up after detaching the old Agent even if its prompt never settles (termination %s)',
+    async (termination) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const started = createDeferred<void>();
+      const raw = createDeferred<void>();
+      const f = inboxExecutionFixture(async () => {
+        started.resolve();
+        await raw.promise;
+        return { stopReason: 'end_turn' };
+      });
+      f.session.terminate = async () => {
+        if (termination === 'timed out') await raw.promise;
+        if (termination === 'rejected') throw new Error('still running');
+      };
+      Object.defineProperty(f.client, 'pendingPromptCompletion', { get: () => raw.promise });
+      const wakes: boolean[] = [];
+      f.deps.processMessageQueue = async (id) => {
+        const snapshot = f.service.getExecutionSnapshot(id);
+        wakes.push(snapshot.hasActiveTurn || snapshot.hasReusableSession);
+      };
+      try {
+        await f.accept();
+        const running = f.service.continueSession(f.message);
+        await started.promise;
+        await f.service.cancelSession({
+          type: 'session/cancel',
+          sessionId: f.message.sessionId,
+          machineId: f.message.machineId,
+          workspaceId: f.message.workspaceId,
+          turnId: 'assistant:human-input',
+          pauseInbox: false,
+        });
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(wakes).toEqual([]);
+        await vi.advanceTimersByTimeAsync(termination === 'timed out' ? 5_001 : 1);
+        expect(wakes).toEqual([false]);
+        await running;
+        raw.resolve();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(wakes).toEqual([false]);
+      } finally {
+        raw.resolve();
+        await f.close();
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it('detaches a failed Agent, continues with a new ACP and reports cleanup without blocking drain', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const started = createDeferred<void>();
@@ -706,12 +755,20 @@ describe('Operation Inbox execution boundary', () => {
         if (turn === 'assistant:human-input') {
           entered.resolve();
           await finish.promise;
-          if (kind === 'edit evidence')
-            captured = await pendingEventFromAgentEditEvidence({
+          if (kind === 'edit evidence') {
+            const batch = await pendingEventsFromAgentEditEvidenceBatch({
               workspaceRoot: root,
-              edit: { path: file, changeType: 'update', contentOldText: 'BASE\n' },
-              latestText: { status: 'untracked' },
+              edits: [
+                {
+                  path: file,
+                  changeType: 'update',
+                  contentDiff: { oldText: 'BASE\n', newText: 'TURN_ONE\n' },
+                },
+              ],
+              getLatestText: async () => ({ status: 'untracked' }),
             });
+            captured = batch.ok ? (batch.events[0] ?? null) : null;
+          }
         }
         return kind === 'edit evidence';
       };

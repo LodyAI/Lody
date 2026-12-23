@@ -1,3 +1,9 @@
+import {
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+  isCodeCollabV3RemoteMethod,
+  measureCodeCollabV3MessageBytes,
+  type CodeCollabV3RemoteMethod,
+} from '@lody/shared/code-collab-v3';
 import type {
   ManagedDaemonUpgradeOptions,
   SessionHistoryPublication,
@@ -21,13 +27,23 @@ import {
 } from '@lody/shared';
 import { getAndroidEmulatorViewerSecretContext } from './rpc-secret';
 import { LoroStreamsRpcResponseSchema } from './rpc';
+import { AgentConfigExchanges } from './agent-config-exchange';
 import {
   SorbetRemoteControlOperationSchema,
   SorbetRemoteResultEnvelopeSchema,
   type SessionWithdrawInputResponse,
   type SorbetRemoteControlOperation,
 } from '@lody/shared/local-machine-rpc';
-import type { SorbetRemoteControlResponse } from '@lody/shared';
+import type {
+  AgentConfigControlOperation,
+  AgentConfigControlResult,
+  AgentConfigRpcResult,
+  MachineGitHostControlOperation,
+  MachineGitHostControlResult,
+  MachineGitHostRemoteControlResponse,
+  SorbetRemoteControlResponse,
+} from '@lody/shared';
+import { MachineGitHostControlOperationSchema } from '@lody/shared';
 import { isE2eeReadQuery, type E2eeQueryInput, type E2eeQueryResult } from '@lody/shared/e2ee-rpc';
 import {
   FileDownloadRequestSchema,
@@ -53,7 +69,9 @@ import type {
 } from '@lody/shared';
 import {
   IosSimulatorRemoteResponseSchema,
-  type AnyRpcSecretPublicKey,
+  MachineGitHostRequestSecretEnvelopeSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
+  type RpcSecretPublicKeyV2,
   type IosSimulatorRequest,
   type IosSimulatorResponse,
   type PreviewControlProof,
@@ -184,6 +202,7 @@ import {
   getAutomationResponseSecretContext,
   getMachineAcpAuthenticationInputSecretContext,
   getMachineAcpAuthorizationCodeSecretContext,
+  requireRpcSecretRequestVersion,
   type RpcSecretRecipient,
 } from './rpc-secret';
 
@@ -222,7 +241,22 @@ const CONTROL_METHODS: ReadonlySet<string> = new Set([
   'session/preview-status',
 ]);
 const REQUEST_LOOP_RETRY_DELAY_MS = 1000;
+const REQUEST_LOOP_RATE_LIMIT_INITIAL_DELAY_MS = 5_000;
+const REQUEST_LOOP_RATE_LIMIT_MAX_DELAY_MS = 120_000;
 const REQUEST_LOOP_REPEAT_WARN_INTERVAL_MS = 30_000;
+
+const isRateLimitedGatewayError = (error: unknown, message: string): boolean => {
+  if (error instanceof LoroStreamsGatewayError && error.status === 429) {
+    return true;
+  }
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('status=429') ||
+    lower.includes('status 429') ||
+    lower.includes('code=rate_limited') ||
+    lower.includes('space egress rate limited')
+  );
+};
 
 export const SESSION_HISTORY_PRECONDITION_CODES = [
   'session_metadata_pending',
@@ -276,6 +310,12 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   if (request.method === 'machine/sorbet-control') {
     return { method: request.method, params: '[REDACTED SORBET CONTROL]' };
   }
+  if (request.method === 'machine/git-host-control') {
+    return { method: request.method, params: '[REDACTED GIT HOST CONTROL]' };
+  }
+  if (request.method === 'machine/agent-config') {
+    return { method: request.method, params: '[REDACTED AGENT CONFIG]' };
+  }
   if (
     (request.method !== 'machine/acp-authenticate' &&
       request.method !== 'machine/acp-capabilities-refresh') ||
@@ -304,9 +344,17 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   };
 };
 
-const delay = async (ms: number): Promise<void> => {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-};
+const delay = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+  });
 
 const formatRpcStartupError = (error: unknown): string => {
   if (error instanceof Error) {
@@ -436,6 +484,13 @@ type RpcServerDeps = {
   /** Required for history writes; retain a refusal until the original request expires. */
   historyRequestRejections?: SessionHistoryRpcRejectionStore;
   controlSorbet?: (operation: SorbetRemoteControlOperation) => Promise<unknown>;
+  controlGitHost?: (
+    operation: MachineGitHostControlOperation
+  ) => Promise<MachineGitHostControlResult>;
+  /** Absent in an encrypted workspace, whose signed channel is the only remote route. */
+  controlAgentConfig?: (
+    operation: AgentConfigControlOperation
+  ) => Promise<AgentConfigControlResult>;
   getMachineStatus: (args?: {
     includeDisk?: boolean;
     includeDaemonUpdate?: boolean;
@@ -447,7 +502,7 @@ type RpcServerDeps = {
     requesterUserId: string;
     operation: RemoteAutomationOperation;
     proof: RemoteAutomationProof;
-    responseKey: AnyRpcSecretPublicKey;
+    responseKey: RpcSecretPublicKeyV2;
   }) => Promise<RemoteAutomationRpcResult>;
   pingMachine?: (args: { requestId: string }) => Promise<MachinePingResponse>;
   restartMachine?: (args: {
@@ -501,6 +556,7 @@ type RpcServerDeps = {
   ) => Promise<MachineAcpAuthenticateResponse>;
   getMachineAcpBinaryStatus?: (args: {
     agentType: string;
+    includeRuntimeUpdate?: true;
   }) => Promise<MachineAcpBinaryStatusResponse>;
   installMachineAcpBinary?: (args: {
     agentType: string;
@@ -605,6 +661,10 @@ type RpcServerDeps = {
     sessionId: SessionId,
     options: { signal: AbortSignal }
   ) => Promise<SessionId>;
+  serveCollabRead?: (
+    request: Extract<LoroStreamsRpcRequest, { method: CodeCollabV3RemoteMethod }>,
+    signal: AbortSignal
+  ) => Promise<{ result: unknown; beforeSend: () => Promise<void> } | null>;
   openCodeCollabText?: (args: CodeCollabV2OpenTextRequest) => Promise<CodeCollabV2OpenTextOk>;
   resolveCodeCollabOwnerSessionId?: (sessionId: SessionId) => Promise<SessionId>;
   /** File Preview v3 — a plain read; must not activate Code Collab. */
@@ -658,12 +718,12 @@ type RpcServerDeps = {
     character?: number;
   }) => Promise<CodeCollabV2LspUnsupported>;
   controlIosSimulator?: (
-    args: IosSimulatorRequest & { proof: PreviewControlProof; responseKey: AnyRpcSecretPublicKey }
+    args: IosSimulatorRequest & { proof: PreviewControlProof; responseKey: RpcSecretPublicKeyV2 }
   ) => Promise<IosSimulatorResponse>;
   controlAndroidEmulator?: (
     args: AndroidEmulatorRequest & {
       proof: PreviewControlProof;
-      responseKey: AnyRpcSecretPublicKey;
+      responseKey: RpcSecretPublicKeyV2;
     }
   ) => Promise<AndroidEmulatorResponse>;
   getSessionPreviewStatus?: (args: {
@@ -741,10 +801,11 @@ export class LoroStreamsMachineRpcServer {
   private readonly inFlightRequests = new Set<Promise<void>>();
   private readonly historyRequests = new Map<string, { identity: string; task: Promise<void> }>();
   private readonly acpAuthorizationCodeRecipients = new Map<string, RpcSecretRecipient>();
-  private readonly sorbetRecipients = new Map<
+  private readonly sealedControlRecipients = new Map<
     string,
     { recipient: RpcSecretRecipient; nonce: string; expiresAt: number }
   >();
+  private readonly agentConfigExchanges?: AgentConfigExchanges;
   private readonly acpCapabilitiesRefreshControllers = new Map<string, AbortController>();
   private requestLoopFailure: {
     message: string;
@@ -753,6 +814,7 @@ export class LoroStreamsMachineRpcServer {
     lastSeenAt: number;
     lastWarnedAt: number;
   } | null = null;
+  private requestLoopRateLimitStreak = 0;
   private loopPromise: Promise<void> | null = null;
   private stopped = false;
 
@@ -761,6 +823,13 @@ export class LoroStreamsMachineRpcServer {
     this.requestConcurrency = new Semaphore(
       deps.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS
     );
+    if (deps.controlAgentConfig)
+      this.agentConfigExchanges = new AgentConfigExchanges({
+        workspaceId: deps.workspaceId,
+        machineId: deps.machineId,
+        now: () => this.now(),
+        control: deps.controlAgentConfig,
+      });
   }
 
   async start(): Promise<void> {
@@ -801,13 +870,123 @@ export class LoroStreamsMachineRpcServer {
     this.stopped = true;
     for (const recipient of this.acpAuthorizationCodeRecipients.values()) recipient.dispose();
     this.acpAuthorizationCodeRecipients.clear();
-    for (const entry of this.sorbetRecipients.values()) entry.recipient.dispose();
-    this.sorbetRecipients.clear();
+    for (const entry of this.sealedControlRecipients.values()) entry.recipient.dispose();
+    this.sealedControlRecipients.clear();
+    this.agentConfigExchanges?.close();
     for (const controller of this.acpCapabilitiesRefreshControllers.values()) {
       controller.abort();
     }
     this.acpCapabilitiesRefreshControllers.clear();
     this.stopController.abort();
+  }
+
+  private async handleSealedControlRequest<
+    TOp,
+    TRes,
+    TResponseType extends 'machine/sorbet-control_response' | 'machine/git-host-control_response',
+  >(args: {
+    method: 'machine/sorbet-control' | 'machine/git-host-control';
+    responseType: TResponseType;
+    label: string;
+    params:
+      | { action: 'prepare'; requestId: string; rpcSecretVersion?: 2 }
+      | {
+          action: 'execute';
+          requestId: string;
+          runtimeNonce: string;
+          operationEnvelope: Parameters<RpcSecretRecipient['decrypt']>[0];
+          responseKey: Parameters<typeof encryptRpcSecret>[0];
+        };
+    parseOperation: (raw: unknown) => TOp;
+    execute: (operation: TOp) => Promise<TRes>;
+    requestEnvelopeSchema?: Parameters<RpcSecretRecipient['decrypt']>[2];
+    responseEnvelopeSchema?: Parameters<typeof encryptRpcSecret>[3];
+  }): Promise<SorbetRemoteControlResponse | MachineGitHostRemoteControlResponse> {
+    const {
+      method,
+      responseType,
+      label,
+      params,
+      parseOperation,
+      execute,
+      requestEnvelopeSchema,
+      responseEnvelopeSchema,
+    } = args;
+    const recipientKey = `${method}:${params.requestId}`;
+    if (params.action === 'prepare') {
+      for (const [id, entry] of this.sealedControlRecipients) {
+        if (entry.expiresAt <= this.now()) {
+          entry.recipient.dispose();
+          this.sealedControlRecipients.delete(id);
+        }
+      }
+      if (
+        this.sealedControlRecipients.size >= 256 ||
+        this.sealedControlRecipients.has(recipientKey)
+      ) {
+        throw new Error(`${label} remote request could not be prepared.`);
+      }
+      requireRpcSecretRequestVersion(params.rpcSecretVersion);
+      const recipient = await createRpcSecretRecipient();
+      if (this.stopped) {
+        recipient.dispose();
+        throw new Error('RPC server stopped.');
+      }
+      const runtimeNonce = crypto.randomUUID();
+      const expiresAt = this.now() + 60_000;
+      this.sealedControlRecipients.set(recipientKey, { recipient, nonce: runtimeNonce, expiresAt });
+      return {
+        type: responseType,
+        machineId: this.deps.machineId,
+        success: true,
+        action: 'prepare',
+        requestId: params.requestId,
+        runtimeNonce,
+        operationPublicKey: recipient.publicKey,
+        expiresAt,
+      };
+    }
+
+    const pending = this.sealedControlRecipients.get(recipientKey);
+    this.sealedControlRecipients.delete(recipientKey);
+    if (!pending || pending.expiresAt < this.now() || pending.nonce !== params.runtimeNonce) {
+      pending?.recipient.dispose();
+      throw new Error(`${label} remote request expired.`);
+    }
+    const context = JSON.stringify([
+      method,
+      this.deps.workspaceId,
+      this.deps.machineId,
+      params.requestId,
+      params.runtimeNonce,
+    ]);
+    let plaintext: string;
+    try {
+      plaintext = await pending.recipient.decrypt(
+        params.operationEnvelope,
+        context,
+        requestEnvelopeSchema
+      );
+    } finally {
+      pending.recipient.dispose();
+    }
+    const operation = parseOperation(JSON.parse(plaintext));
+    const result = await execute(operation);
+    const resultEnvelope = await encryptRpcSecret(
+      params.responseKey,
+      JSON.stringify({ result }),
+      context,
+      responseEnvelopeSchema
+    );
+    return {
+      type: responseType,
+      machineId: this.deps.machineId,
+      success: true,
+      action: 'execute',
+      requestId: params.requestId,
+      runtimeNonce: params.runtimeNonce,
+      resultEnvelope,
+    };
   }
 
   private async runLoop(): Promise<void> {
@@ -864,8 +1043,17 @@ export class LoroStreamsMachineRpcServer {
         }
 
         const message = failure instanceof Error ? failure.message : String(failure);
-        this.logRequestLoopError(message);
-        await delay(REQUEST_LOOP_RETRY_DELAY_MS);
+        const isRateLimited = isRateLimitedGatewayError(failure, message);
+        if (!isRateLimited) this.requestLoopRateLimitStreak = 0;
+        const retryDelayMs = isRateLimited
+          ? Math.min(
+              REQUEST_LOOP_RATE_LIMIT_MAX_DELAY_MS,
+              REQUEST_LOOP_RATE_LIMIT_INITIAL_DELAY_MS *
+                2 ** Math.min(this.requestLoopRateLimitStreak++, 5)
+            )
+          : REQUEST_LOOP_RETRY_DELAY_MS;
+        this.logRequestLoopError(message, retryDelayMs);
+        await delay(retryDelayMs, this.stopController.signal);
       }
     }
   }
@@ -875,6 +1063,7 @@ export class LoroStreamsMachineRpcServer {
   }
 
   private logRequestLoopRecovered(): void {
+    this.requestLoopRateLimitStreak = 0;
     const failure = this.requestLoopFailure;
     if (!failure) {
       return;
@@ -888,7 +1077,7 @@ export class LoroStreamsMachineRpcServer {
     );
   }
 
-  private logRequestLoopError(message: string): void {
+  private logRequestLoopError(message: string, nextRetryMs: number): void {
     const now = this.now();
     const previous = this.requestLoopFailure;
 
@@ -901,7 +1090,7 @@ export class LoroStreamsMachineRpcServer {
         lastWarnedAt: now,
       };
       this.deps.logger.warn(
-        `[rpc-server:${this.deps.machineId}] request loop error: ${message} (consecutiveFailures=1 nextRetryMs=${REQUEST_LOOP_RETRY_DELAY_MS})`
+        `[rpc-server:${this.deps.machineId}] request loop error: ${message} (consecutiveFailures=1 nextRetryMs=${nextRetryMs})`
       );
       return;
     }
@@ -916,11 +1105,12 @@ export class LoroStreamsMachineRpcServer {
     this.deps.logger.warn(
       `[rpc-server:${this.deps.machineId}] request loop error repeated: ${message} (consecutiveFailures=${previous.count} firstSeenMsAgo=${
         now - previous.firstSeenAt
-      } nextRetryMs=${REQUEST_LOOP_RETRY_DELAY_MS})`
+      } nextRetryMs=${nextRetryMs})`
     );
   }
 
   private async handleRequestBatch(batch: {
+    messageByteLengths?: readonly number[];
     messages: unknown[];
     nextOffset?: string;
     cursor?: string;
@@ -951,7 +1141,19 @@ export class LoroStreamsMachineRpcServer {
       this.deps.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS,
       this.deps.maxPendingRequests ?? 128
     );
-    for (const { raw, priority } of ordered) {
+    for (const { raw, priority, index } of ordered) {
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        'method' in raw &&
+        typeof raw.method === 'string' &&
+        isCodeCollabV3RemoteMethod(raw.method) &&
+        (raw.method === 'code-collab/v3-save' ||
+          !this.deps.serveCollabRead ||
+          (batch.messageByteLengths?.[index] ?? measureCodeCollabV3MessageBytes(raw)) >
+            CODE_COLLAB_V3_MAX_MESSAGE_BYTES)
+      )
+        continue;
       if (this.stopped) return;
       const tasks =
         priority === 0
@@ -1016,6 +1218,7 @@ export class LoroStreamsMachineRpcServer {
       const parsed = LoroStreamsRpcRequestSchema.safeParse(raw);
       if (!parsed.success) return;
       const request = parsed.data;
+      if (isCodeCollabV3RemoteMethod(request.method)) return;
       if (
         request.workspaceId !== this.deps.workspaceId ||
         request.machineId !== this.deps.machineId ||
@@ -1088,6 +1291,14 @@ export class LoroStreamsMachineRpcServer {
   private async handleRawRequest(raw: unknown): Promise<void> {
     const parsed = LoroStreamsRpcRequestSchema.safeParse(raw);
     if (!parsed.success) {
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        'method' in raw &&
+        typeof raw.method === 'string' &&
+        isCodeCollabV3RemoteMethod(raw.method)
+      )
+        return;
       this.deps.logger.warn(
         `[rpc-server:${this.deps.machineId}] ignored invalid RPC request: issues=${JSON.stringify(
           parsed.error.issues
@@ -1110,6 +1321,7 @@ export class LoroStreamsMachineRpcServer {
     }
 
     if (request.rpcVersion !== (this.deps.rpcVersion ?? LORO_STREAMS_RPC_VERSION)) {
+      if (isCodeCollabV3RemoteMethod(request.method)) return;
       await this.appendErrorResponse(request.replyTo, request.id, request.method, {
         code: LORO_STREAMS_RPC_ERROR_CODES.rpcVersionMismatch,
         message: `Expected rpcVersion=${this.deps.rpcVersion ?? LORO_STREAMS_RPC_VERSION}, got ${request.rpcVersion}`,
@@ -1117,6 +1329,32 @@ export class LoroStreamsMachineRpcServer {
       return;
     }
 
+    // Ordinary stream ingress only. Never send a bootstrap-key response or an unsigned error.
+    if (request.method === 'code-collab/v3-save') return;
+    if (
+      request.method === 'code-collab/v3-read' ||
+      request.method === 'code-collab/v3-query' ||
+      request.method === 'code-collab/v3-diff' ||
+      request.method === 'code-collab/v3-diff-read'
+    ) {
+      try {
+        const response = await this.deps.serveCollabRead?.(request, this.stopController.signal);
+        if (!response) return;
+        const payload = {
+          jsonrpc: JSON_RPC_VERSION,
+          id: request.id,
+          method: request.method,
+          rpcVersion: request.rpcVersion,
+          machineId: request.machineId,
+          result: response.result,
+        };
+        if (measureCodeCollabV3MessageBytes(payload) <= CODE_COLLAB_V3_MAX_MESSAGE_BYTES)
+          await this.appendResponse(request.replyTo, payload, response.beforeSend);
+      } catch {
+        /* Unauthenticated, expired and failed reads have no safe error channel. */
+      }
+      return;
+    }
     if (!isHistoryRequest(request)) return await this.handleRequest(request);
     const identity = JSON.stringify(request);
     const existing = this.historyRequests.get(request.id);
@@ -1314,73 +1552,42 @@ export class LoroStreamsMachineRpcServer {
       }
       switch (request.method) {
         case 'machine/sorbet-control': {
-          const params = request.params;
           if (!this.deps.controlSorbet) throw new Error('Sorbet remote control unavailable.');
-          if (params.action === 'prepare') {
-            for (const [id, entry] of this.sorbetRecipients) {
-              if (entry.expiresAt <= this.now()) {
-                entry.recipient.dispose();
-                this.sorbetRecipients.delete(id);
-              }
-            }
-            if (this.sorbetRecipients.size >= 128 || this.sorbetRecipients.has(params.requestId))
-              throw new Error('Sorbet remote request could not be prepared.');
-            const recipient = await createRpcSecretRecipient(params.rpcSecretVersion ?? 1);
-            const runtimeNonce = crypto.randomUUID();
-            const expiresAt = this.now() + 60_000;
-            this.sorbetRecipients.set(params.requestId, {
-              recipient,
-              nonce: runtimeNonce,
-              expiresAt,
-            });
-            await appendResultResponse(request.replyTo, request.id, request.method, {
-              type: 'machine/sorbet-control_response',
-              machineId: this.deps.machineId,
-              success: true,
-              action: 'prepare',
-              requestId: params.requestId,
-              runtimeNonce,
-              operationPublicKey: recipient.publicKey,
-              expiresAt,
-            });
-            return;
-          }
-          const pending = this.sorbetRecipients.get(params.requestId);
-          this.sorbetRecipients.delete(params.requestId);
-          if (!pending || pending.expiresAt < this.now() || pending.nonce !== params.runtimeNonce) {
-            pending?.recipient.dispose();
-            throw new Error('Sorbet remote request expired.');
-          }
-          const context = JSON.stringify([
-            'machine/sorbet-control',
-            this.deps.workspaceId,
-            this.deps.machineId,
-            params.requestId,
-            params.runtimeNonce,
-          ]);
-          let plaintext: string;
-          try {
-            plaintext = await pending.recipient.decrypt(params.operationEnvelope, context);
-          } finally {
-            pending.recipient.dispose();
-          }
-          const operation = SorbetRemoteControlOperationSchema.parse(JSON.parse(plaintext));
-          const result = await this.deps.controlSorbet(operation);
-          const resultEnvelope = await encryptRpcSecret(
-            params.responseKey,
-            JSON.stringify({ result }),
-            context,
-            SorbetRemoteResultEnvelopeSchema
-          );
-          await appendResultResponse(request.replyTo, request.id, request.method, {
-            type: 'machine/sorbet-control_response',
-            machineId: this.deps.machineId,
-            success: true,
-            action: 'execute',
-            requestId: params.requestId,
-            runtimeNonce: params.runtimeNonce,
-            resultEnvelope,
+          const response = await this.handleSealedControlRequest({
+            method: 'machine/sorbet-control',
+            responseType: 'machine/sorbet-control_response',
+            label: 'Sorbet',
+            params: request.params,
+            parseOperation: (raw) => SorbetRemoteControlOperationSchema.parse(raw),
+            execute: this.deps.controlSorbet,
+            responseEnvelopeSchema: SorbetRemoteResultEnvelopeSchema,
           });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/git-host-control': {
+          if (!this.deps.controlGitHost) throw new Error('Git host remote control unavailable.');
+          const response = await this.handleSealedControlRequest({
+            method: 'machine/git-host-control',
+            responseType: 'machine/git-host-control_response',
+            label: 'Git host',
+            params: request.params,
+            parseOperation: (raw) => MachineGitHostControlOperationSchema.parse(raw),
+            execute: this.deps.controlGitHost,
+            requestEnvelopeSchema: MachineGitHostRequestSecretEnvelopeSchema,
+            responseEnvelopeSchema: MachineGitHostResultSecretEnvelopeSchema,
+          });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/agent-config': {
+          if (!this.agentConfigExchanges) throw new Error('Agent configuration is unavailable.');
+          const response = await this.agentConfigExchanges
+            .handle(request.params, { requesterDevice: '', isCurrent: () => !this.stopped })
+            .catch(() => {
+              throw new Error('Agent configuration request failed.');
+            });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
         case 'machine/status': {
@@ -1548,10 +1755,11 @@ export class LoroStreamsMachineRpcServer {
             return;
           }
           const isStart = request.params.action === 'start';
+          if (request.params.action === 'start') {
+            requireRpcSecretRequestVersion(request.params.rpcSecretVersion);
+          }
           const recipient =
-            request.params.action === 'start'
-              ? await createRpcSecretRecipient(request.params.rpcSecretVersion ?? 1)
-              : undefined;
+            request.params.action === 'start' ? await createRpcSecretRecipient() : undefined;
           if (recipient) {
             this.acpAuthorizationCodeRecipients.get(request.params.requestId)?.dispose();
             this.acpAuthorizationCodeRecipients.set(request.params.requestId, recipient);
@@ -1697,9 +1905,7 @@ export class LoroStreamsMachineRpcServer {
             });
             return;
           }
-          const response = await this.deps.getMachineAcpBinaryStatus({
-            agentType: request.params.agentType,
-          });
+          const response = await this.deps.getMachineAcpBinaryStatus(request.params);
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
@@ -2886,6 +3092,8 @@ export class LoroStreamsMachineRpcServer {
       | MachineAcpAuthenticateResponse
       | MachineAcpAuthenticationProgressMessage
       | SorbetRemoteControlResponse
+      | MachineGitHostRemoteControlResponse
+      | AgentConfigRpcResult
       | MachineRestartResponse
       | MachineUpgradeResponse
       | MachineAcpBinaryStatusResponse

@@ -41,6 +41,7 @@ import {
   buildCodeCollabFileIndexState,
   CODE_COLLAB_FILE_INDEX_LIMITS,
   codeCollabFileIndexStatesEqual,
+  codeCollabFileIndexValuesEqual,
   isSafeProjectPath,
   type CodeCollabAllChangesScope,
   type CodeCollabV2AllChangesDiffEntry,
@@ -92,7 +93,6 @@ import {
   runCodeCollabTask,
   waitForCodeCollabTask,
 } from './code-collab-task';
-import { CodeCollabFileIndexChangedPublishError } from './code-collab-flock-publish';
 import type { CodeCollabV2DiffStore } from './code-collab-v2-diff-store';
 import { computeLineCountsAsync } from './diff-line-count-pool';
 import { countTextLines } from './diff-line-counts';
@@ -181,28 +181,12 @@ export type CodeCollabV2FileIndexPublication = {
   readonly memberDiffStats?: Readonly<Record<string, WorkspaceDiffSummary | null>>;
   readonly persistAllChangesDiffStats: boolean;
   readonly updatedAtMs: number;
-  readonly reconcileRemote: boolean;
   readonly resetDiffGenerations?: boolean;
   readonly bumpDiffPaths?: readonly string[];
 };
 
-export type CodeCollabV2FileIndexPublishResult = {
-  readonly generations?: CodeCollabFileGenerations;
-  readonly changed: boolean;
-};
-
 export type CodeCollabV2FileIndexPublisher = (
   state: CodeCollabV2FileIndexPublication
-) => Promise<CodeCollabV2FileIndexPublishResult | void>;
-
-export type CodeCollabV2FileIndexSignalPublication = {
-  readonly signal?: AbortSignal;
-  readonly ownerSessionId: SessionId;
-  readonly updatedAtMs: number;
-};
-
-export type CodeCollabV2FileIndexSignalPublisher = (
-  state: CodeCollabV2FileIndexSignalPublication
 ) => Promise<void>;
 
 export class CodeCollabV2ServiceError extends Error {
@@ -344,7 +328,7 @@ type QueuedSharedStateRefresh = {
   readonly resolved: ResolvedPath;
   readonly forcePublish: boolean;
   readonly persistAllChangesDiffStats: boolean;
-  /** Local IPC snapshot reads update in-memory state without awaiting Flock I/O. */
+  /** Local IPC reads can return before the diff generations are refreshed. */
   readonly publish: boolean;
 };
 
@@ -403,7 +387,6 @@ export class CodeCollabV2Service {
     OwnerSharedStateRefreshQueue
   >();
   private readonly publishChainByOwnerSessionId = new Map<SessionId, Promise<void>>();
-  private readonly pendingFileIndexSignalByOwnerSessionId = new Set<SessionId>();
   private readonly fileIndexRepairByOwnerSessionId = new Map<
     SessionId,
     OwnerFileIndexRepairState
@@ -443,8 +426,8 @@ export class CodeCollabV2Service {
         readonly workspaceRoot: string;
       }) => Promise<void>;
       readonly readOnly?: boolean;
+      readonly allowManifestPath?: (relative: string) => boolean;
       readonly publishFileIndex?: CodeCollabV2FileIndexPublisher;
-      readonly publishFileIndexSignal?: CodeCollabV2FileIndexSignalPublisher;
       readonly maxRawTextBytes?: number;
       readonly maxCompressedBytes?: number;
       readonly plainTextBytes?: number;
@@ -485,7 +468,13 @@ export class CodeCollabV2Service {
   }
 
   getPublishedDiffGeneration(ownerSessionId: SessionId, fileKey: string): string | undefined {
-    return this.publishedDiffGenerations.get(ownerSessionId)?.[fileKey];
+    const target = decodeSessionFilePath(fileKey);
+    if (!target) return undefined;
+    const source =
+      target.rootId === (this.deps.rootId ?? 'main')
+        ? this
+        : this.servicesByRoot.get(target.rootId);
+    return source?.publishedDiffGenerations.get(ownerSessionId)?.[target.relativePath];
   }
 
   getSharedSearchCache(): WorkspaceFileSearchCache {
@@ -820,13 +809,9 @@ export class CodeCollabV2Service {
         resolved,
         forcePublish: false,
         persistAllChangesDiffStats: false,
-        // This response is the local authority snapshot. Flock publication is
-        // durable replication, not a prerequisite for an Electron local view.
         publish: false,
       });
     }
-    // Keep normal watcher-driven Flock propagation alive, but do not make this
-    // local IPC read wait for subscription setup or a publication transaction.
     void this.ensureWorkspaceWatch(resolved).catch(() => undefined);
     const state = this.getOwnerState(resolved.ownerSessionId);
     const snapshot = {
@@ -840,15 +825,10 @@ export class CodeCollabV2Service {
       updatedAtMs: getServerNow(),
     };
     if (activatedLocally) {
-      // A local IPC snapshot is authoritative for first paint, but an existing
-      // durable Flock replica can be stale after the CLI was stopped. Reconcile
-      // the freshly scanned in-memory state in the background so a later local
-      // Flock join converges back to this authority instead of preserving stale
-      // rows. This intentionally does not delay the RPC response.
       void this.publishOwnerState(resolved.ownerSessionId, state, { forcePublish: true }).catch(
         (error: unknown) => {
           this.logger.debug(
-            `[code-collab] local file-index Flock repair failed ownerSessionId=${
+            `[code-collab] local diff generation refresh failed ownerSessionId=${
               resolved.ownerSessionId
             }: ${formatErrorMessage(error)}`
           );
@@ -1528,6 +1508,10 @@ export class CodeCollabV2Service {
             });
         }
       }
+      if (this.deps.allowManifestPath) {
+        const allow = this.deps.allowManifestPath;
+        paths = paths.filter((item) => allow(item.path));
+      }
       paths.sort((a, b) =>
         a.path === request.focusPath
           ? -1
@@ -2043,7 +2027,7 @@ export class CodeCollabV2Service {
       head: head.blob,
       version:
         this.deps.getPublishedDiffGeneration?.(resolved.ownerSessionId, fileKey) ??
-        this.publishedDiffGenerations.get(resolved.ownerSessionId)?.[fileKey],
+        this.getPublishedDiffGeneration(resolved.ownerSessionId, fileKey),
     };
     if (status !== 'ok') {
       if (status !== 'not_changed') {
@@ -2151,6 +2135,14 @@ export class CodeCollabV2Service {
       );
     }
     return handle;
+  }
+
+  /** Only the internal v3 adapter supplies keys from its isolated manifest registry. */
+  async readManifestSide(sessionId: string, key: CodeCollabDiffBlobKey) {
+    if (!this.deps.readOnly || !this.deps.allowManifestPath)
+      throw new Error('Read-only manifest required');
+    const root = await this.resolveRequestDirectoryPath(sessionId as SessionId, '.');
+    return this.readDiffBlobBytes(sessionId, key, root);
   }
 
   private async readDiffBlobBytes(
@@ -3688,7 +3680,7 @@ export class CodeCollabV2Service {
                 maxRawBytes: CODE_COLLAB_DIFF_BLOB_LIMITS.maxRawBytes,
               })
             : undefined;
-          // Metadata is deliberately private; only opaque generations enter Flock.
+          // Only opaque generations leave the daemon in Diff manifests.
           const base =
             stored?.status === 'ready'
               ? (stored.snapshot?.hash ?? 'missing')
@@ -3717,7 +3709,6 @@ export class CodeCollabV2Service {
   ): Promise<void> {
     const startedAtMs = metrics.startedAtMs ?? Date.now();
     const publishFileIndex = this.deps.publishFileIndex;
-    const publishFileIndexSignal = this.deps.publishFileIndexSignal;
     if (!publishFileIndex) {
       return;
     }
@@ -3764,49 +3755,36 @@ export class CodeCollabV2Service {
     this.publishedStateByOwnerSessionId.set(ownerSessionId, nextPublishedState);
     const publishStartedAtMs = Date.now();
     try {
-      let publishResult: CodeCollabV2FileIndexPublishResult | void;
-      try {
-        options.signal?.throwIfAborted();
-        publishResult = await waitForCodeCollabTask(
-          publishFileIndex({
-            signal: options.signal,
-            ownerSessionId,
-            fileIndex,
-            resetDiffGenerations,
-            bumpDiffPaths,
-            ...stats,
-            persistAllChangesDiffStats: options.persistAllChangesDiffStats === true,
-            updatedAtMs,
-            reconcileRemote: options.forcePublish === true || previous === undefined,
-          }),
-          options.signal
-        );
-        if (publishResult?.generations)
-          this.publishedDiffGenerations.set(ownerSessionId, publishResult.generations);
-      } catch (error) {
-        if (error instanceof CodeCollabFileIndexChangedPublishError || options.signal?.aborted) {
-          this.pendingFileIndexSignalByOwnerSessionId.add(ownerSessionId);
-        }
-        throw error;
-      }
       options.signal?.throwIfAborted();
-      const shouldPublishSignal =
-        publishResult?.changed !== false ||
-        sameFileIndex !== true ||
-        this.pendingFileIndexSignalByOwnerSessionId.has(ownerSessionId);
-      if (publishFileIndexSignal && shouldPublishSignal) {
-        this.pendingFileIndexSignalByOwnerSessionId.add(ownerSessionId);
-        await waitForCodeCollabTask(
-          publishFileIndexSignal({
-            ownerSessionId,
-            updatedAtMs,
-            signal: options.signal,
-          }),
-          options.signal
-        );
-        options.signal?.throwIfAborted();
-        this.pendingFileIndexSignalByOwnerSessionId.delete(ownerSessionId);
+      await waitForCodeCollabTask(
+        publishFileIndex({
+          signal: options.signal,
+          ownerSessionId,
+          fileIndex,
+          resetDiffGenerations,
+          bumpDiffPaths,
+          ...stats,
+          persistAllChangesDiffStats: options.persistAllChangesDiffStats === true,
+          updatedAtMs,
+        }),
+        options.signal
+      );
+      options.signal?.throwIfAborted();
+      const prior = this.publishedDiffGenerations.get(ownerSessionId);
+      const bumped = new Set(bumpDiffPaths);
+      const generations: Record<string, string> = Object.create(null);
+      for (const [path, row] of Object.entries(fileIndex)) {
+        if (row === true || !('change' in row) || row.change === undefined) continue;
+        generations[path] =
+          previous &&
+          !resetDiffGenerations &&
+          !bumped.has(path) &&
+          prior?.[path] &&
+          codeCollabFileIndexValuesEqual(previous.fileIndex[path], row)
+            ? prior[path]
+            : randomUUID();
       }
+      this.publishedDiffGenerations.set(ownerSessionId, generations);
       const publishMs = Date.now() - publishStartedAtMs;
       this.logger.info(
         `[code-collab] file-index publish completed ownerSessionId=${ownerSessionId} paths=${pathCount} durationMs=${
@@ -4220,7 +4198,7 @@ function decodeUtf8(bytes: Uint8Array): string {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 }
 
-function detectTextFormat(bytes: Uint8Array): CodeCollabV2TextFormat {
+export function detectTextFormat(bytes: Uint8Array): CodeCollabV2TextFormat {
   return {
     encoding: 'utf8',
     bom: bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,

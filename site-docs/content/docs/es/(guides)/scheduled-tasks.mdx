@@ -1,105 +1,141 @@
 ---
 title: "Tareas programadas"
-description: "Haz que tu máquina inicie un chat con un agente elegido según una programación o bajo demanda, o deja que un agente proponga una tarea desde la conversación."
+description: "Ejecuta tareas recurrentes o bajo demanda de agentes de programación en el daemon de tu máquina, permite que los agentes propongan o pausen programaciones de forma segura y envía mensajes programados puntuales."
 ---
 
 # Tareas programadas
 
-Una **tarea programada** envía un prompt a las horas que elijas, con el agente, modelo, modo de permisos y proyecto que hayas seleccionado. Cada ejecución es un chat normal: ábrelo, sigue conversando o deténlo cuando quieras.
+Una **Tarea programada** envía un prompt guardado según un horario —o bajo demanda— usando el [Rol de agente](/es/docs/agent-roles), proveedor, modelo, proyecto y servidores MCP que elijas. Cada ejecución crea o añade un turno a una sesión real de Lody que puedes inspeccionar, redirigir o detener en cualquier momento.
 
-Usos habituales: resumir los commits fusionados de ayer cada mañana, revisar avisos de seguridad de dependencias todos los días laborables, redactar el informe semanal los viernes o guardar una tarea manual que ejecutas con un clic cuando la necesitas.
+Entre los usos habituales se incluyen resumir cada mañana los PRs fusionados ayer, auditar avisos de dependencias cada día laborable, generar un resumen de lanzamiento los viernes o guardar un prompt manual reutilizable para lanzarlo con un clic.
 
-## Dónde se ejecuta
+## Dónde se ejecutan las programaciones
 
-Las tareas programadas no se ejecutan en la nube. **Una de tus propias máquinas** es propietaria de cada una:
+<Callout type="info" title="Propiedad y ejecución en el daemon local de tu máquina">
+  - **Sin ejecución en la nube:** cada tarea programada pertenece a **una de tus propias máquinas** con la [CLI de Lody](/es/docs/cli) (iniciada automáticamente por la app de escritorio).
+  - **Zona horaria local de la máquina:** las horas se evalúan en la zona horaria local de esa máquina (por ejemplo, *«Días laborables a las 9:00»* se ejecuta a las 9:00 en esa máquina).
+  - **Los ordenadores suspendidos no se despiertan:** si la máquina está apagada, suspendida o desconectada a la hora programada, no se ejecuta nada en ese instante. Al reconectarse, Lody ejecuta **una sola** puesta al día para la franja perdida más reciente (no una por cada franja perdida). Si una ejecución anterior sigue activa al llegar la siguiente franja, como máximo se encola una ejecución detrás.
+</Callout>
 
-- Esa máquina ejecuta la [CLI de Lody](/es/docs/cli) (la aplicación de escritorio la inicia por ti), en una versión compatible con tareas programadas.
-- Las horas se interpretan según la **zona horaria local de esa máquina**; no hay selector de zona horaria. «Todos los días a las 9:00» significa las 9:00 en esa máquina.
-- Si la máquina está apagada, en suspensión o la CLI no se está ejecutando, no se ejecutará nada a esa hora. Consulta [ejecuciones omitidas](#ejecuciones-omitidas) para saber qué ocurre después.
+Puedes ver y gestionar tus tareas programadas desde escritorio, web o [móvil](/es/docs/mobile), mientras la ejecución permanece siempre en la máquina propietaria.
 
-Puedes ver y gestionar las tareas programadas en la web, el escritorio y el teléfono, pero solo la máquina propietaria las ejecuta.
+## Crea y gestiona tareas programadas
 
-## Programar un mensaje desde una conversación
+<Steps>
+<Step>
 
-En una conversación existente, selecciona **+ → Programar envío…**, elige una fecha y hora futuras según el reloj de la máquina de destino y luego pulsa el botón de envío programado del redactor. Esta entrada envía el mensaje una sola vez y no está disponible en la página de nuevo chat.
+### 1. Abre el editor de programaciones
 
-El texto, las imágenes, los archivos y las referencias se guardan juntos una vez que los adjuntos se preparan correctamente. La barra de información conserva un icono de mensaje programado. Haz clic en él para ver la hora de envío y la píldora Editar. Editar abre los controles de fecha y hora, con preajustes de 30 minutos, 1 hora y 5 horas; Quitar hora vuelve al envío normal sin perder el borrador. Los guardados fallidos también conservan el borrador.
+Abre **Programaciones (Schedules)** en la barra lateral izquierda y haz clic en **Nueva programación** (o busca *New Schedule* en la paleta de comandos).
 
-El resumen del mensaje pendiente encima del redactor abre Detalles de programación, donde puedes editar el mensaje y la hora o cancelarlo. La cancelación espera la confirmación de la máquina propietaria; si el envío ya se confirmó, el mensaje aparece como enviado. Enviado significa que se entregó a la conversación, independientemente del resultado final del agente.
+</Step>
+<Step>
 
-Usa tu propia máquina con una CLI compatible con mensajes completos. Si está en suspensión o sin conexión a la hora solicitada, envía una única ejecución de recuperación al volver. Si la conversación está ocupada, primero termina su trabajo actual. La configuración de modelo, permisos, MCP y Rol queda congelada en el momento de la aceptación.
+### 2. Configura prompt, rol, proyecto y servidores MCP
 
-## Continuar después del restablecimiento de cuota de Claude
+- **Nombre y prompt:** qué debe hacer el agente en cada ejecución.
+- **Rol de agente o configuración de ejecución:** elige un [Rol de agente](/es/docs/agent-roles) guardado o selecciona directamente una máquina, proveedor, modelo, nivel de razonamiento y modo de permisos (en proveedores con selector de permisos como Pi, **Ask** pide aprobación mientras **Full Access** ejecuta herramientas sin supervisión).
+- **Proyecto y worktree (opcional):** vincula un repositorio de [GitHub](/es/docs/github), un proyecto de [GitLab](/es/docs/gitlab) o un [Proyecto local](/es/docs/local-project) (con aislamiento de worktree opcional), o déjalo vacío para un chat sin proyecto.
+- **Servidores MCP por programación:** selecciona qué [servidores MCP](/es/docs/mcp) se habilitan específicamente para las ejecuciones de esta tarea.
 
-Cuando Claude informa un límite de sesión y se agota su cuota de 5 horas, aparece el acceso directo **Enviar continuar tras el restablecimiento** encima del redactor si hay una hora de restablecimiento futura disponible. Haz clic una vez para programar el mensaje literal `continue` un segundo después de ese restablecimiento, en esta conversación, usando la configuración de ejecución del turno fallido. Tu borrador actual en el redactor permanece intacto.
+</Step>
+<Step>
 
-El acceso directo usa la marca de tiempo de cuota del proveedor, no el texto del reloj en el mensaje de error. No infiere fechas ni trata un límite semanal como un límite de 5 horas. Una cuota de mayor duración que siga agotada también impide que aparezca el acceso directo. Después de guardar, **Ver continuación programada** abre los detalles del mensaje existente para hacer cambios o cancelarlo. No se programa ninguna continuación hasta que hagas clic.
+### 3. Elige disparador y destino de entrega
 
-## Crear una tarea programada
+- **Disparadores:**
+  - **Con horario:** diario, días laborables, semanal (días elegidos), mensual (fechas elegidas), **cada N minutos u horas**, una vez (fecha y hora concretas) o una expresión **cron** (mediante CLI o propuesta de agente). El editor previsualiza las **Próximas ejecuciones**.
+  - **Manual:** nunca se dispara automáticamente; solo corre cuando haces clic en **Ejecutar ahora**.
+- **Destino de entrega (`Enviar a`):**
 
-Abre **Programaciones** en la barra lateral y selecciona **Nueva programación** (o busca "New Schedule" en la paleta de comandos). El editor tiene la misma forma que el redactor:
+| Destino | Comportamiento | Ideal para |
+| --- | --- | --- |
+| **Nuevo chat en cada ejecución** (predeterminado) | Inicia una sesión limpia en cada disparador | Informes diarios limpios, auditorías independientes, comprobaciones aisladas de PR |
+| **Un chat para esta tarea** | Añade cada ejecución a una sesión dedicada (haz clic en **Iniciar un chat nuevo** cuando quieras rotarla) | Registros continuos o tareas que se apoyan en el contexto de ejecuciones previas |
+| **Un chat existente** | Añade directamente a una sesión concreta que elijas (usa el agente y el proyecto de esa sesión) | Revisiones periódicas dentro de una conversación larga activa |
 
-1. **Nombre y prompt**: lo que el agente debe hacer en cada ejecución.
-2. **Agente, modelo y permisos**: los mismos controles que en la parte inferior del redactor. Una tarea nueva comienza con la máquina y el agente que usaste por última vez en la pantalla inicial del chat, junto con la configuración recordada de ese agente. Los valores predeterminados mostrados están listos para usarse; no se requiere seleccionar permisos adicionales. Proveedores como Pi, que no tienen selector de permisos, usan su propia política de ejecución.
-3. **Máquina, proyecto, worktree**: el proyecto es opcional; sin uno, cada ejecución es un chat simple con el agente y sin ningún repositorio descargado.
-4. **Enviar a** y **Disparador**: consulta los apartados siguientes.
+</Step>
+<Step>
 
-Todo lo que falte aparece marcado con un signo de exclamación junto al control que lo corrige. Al guardar vuelves a la lista.
+### 4. Gestiona las ejecuciones desde la vista de Programaciones
 
-## Disparadores
+Cada fila muestra su nombre, frecuencia, próximo disparo y configuración de destino:
 
-- **Según una programación**: elige una regla en **Repetir** y luego la hora:
-  - todos los días, todos los días laborables, todas las semanas (elige los días), todos los meses (elige las fechas)
-  - cada pocas horas, cada pocos minutos
-  - una vez (una fecha y una hora)
-- **Manual**: nunca se ejecuta por sí sola; se ejecuta únicamente cuando pulsas **Ejecutar ahora**. Útil para un prompt que reutilizas.
+- Alterna **Pausar** / **Reanudar** o haz clic en **Ejecutar ahora** directamente en la fila, o haz clic derecho para ir a la **Última ejecución** o eliminar.
+- Haz clic en una fila para desplegar a la derecha sus detalles y el **Historial de ejecuciones**.
+- Solo el creador de la programación puede editarla, pausarla o eliminarla. Pausarla detiene disparos futuros sin cancelar sesiones que ya estén corriendo.
 
-El editor muestra la lista de **Próximas ejecuciones** para que puedas comprobar la regla. Las horas y las fechas se introducen manualmente.
+</Step>
+</Steps>
 
-## A dónde van las ejecuciones
+## Permite que un agente proponga o pause programaciones
 
-- **Nuevo chat en cada ejecución** (predeterminado): cada ejecución inicia su propio chat.
-- **Un chat para esta tarea**: cada ejecución se añade al mismo chat, para tareas que se apoyan en el contexto anterior. El chat se crea en la primera ejecución; **Iniciar un chat nuevo** mueve las ejecuciones posteriores a uno nuevo.
-- **Un chat existente**: las ejecuciones se añaden a un chat que elijas. Se usa el agente de ese chat y no se elige ningún proyecto por separado.
+Pide a un agente en cualquier conversación que configure o ajuste una tarea recurrente —por ejemplo, *«resume ayer los PRs fusionados todos los días laborables a las 9:00 usando `@reviewer`»*.
 
-## Gestionar tareas programadas
+<ScheduledTaskPreview locale="es" />
 
-Cada fila de la lista muestra el nombre, la frecuencia, la próxima ejecución y con qué se ejecuta:
+Lody aplica una frontera clara de consentimiento humano para `lody_schedule`:
 
-- Las filas con horario tienen **Pausar** / **Reanudar** directamente en la fila; las filas manuales tienen **Ejecutar ahora**.
-- Haz clic derecho en una fila para abrirla, ejecutarla ahora, pausarla o reanudarla, abrir la **Última ejecución** o eliminarla (eliminar pide confirmación primero).
-- Al hacer clic en una fila se deslizan sus detalles desde la derecha: pausar, ejecutar ahora y eliminar en la parte superior, y el **Historial de ejecuciones** en la parte inferior. Arrastra el divisor para cambiar el tamaño; haz clic en un espacio vacío de la lista para cerrar.
+- **Proponer creación o edición:** los agentes pueden llamar a `lody_schedule` (`propose` o `propose_edit`) para mostrar una tarjeta de confirmación con el título exacto, diff del prompt, regla de horario, rol/agente y proyecto. Haz clic en **Editar** para retocar campos en línea y luego en **Crear** / **Aplicar** para guardar (o **Ignorar** para descartar).
+- **Pausar una programación existente:** un agente puede **`pause`** una programación existente que te pertenezca (por ejemplo, cuando termina una migración y ya no hacen falta comprobaciones nocturnas).
+- **Confirmación humana obligatoria para crear, editar o reanudar:** un agente nunca puede crear, modificar ni reanudar en silencio una programación pausada; reanudar siempre exige tu acción explícita en Lody o mediante la [CLI](/es/docs/cli-automation).
 
-Solo el creador puede editar, pausar o eliminar una tarea programada. Pausar detiene las ejecuciones futuras; los chats que ya hayan comenzado deben cancelarse por separado.
+## Mensajes puntuales programados y reanudación tras reinicio de cuota
 
-## Dejar que un agente la configure
+¿Necesitas retrasar un único mensaje dentro de una conversación existente en lugar de crear una programación recurrente?
 
-Dile al agente algo como «comprueba si hay actualizaciones de dependencias todos los días laborables a las 9:00» y redactará el nombre, el prompt y la regla, y luego mostrará una tarjeta **¿Programar esta tarea?** en el chat.
+<Tabs items={['Programar un mensaje único', 'Continuar tras el reinicio de cuota de Claude']}>
+<Tab value="Programar un mensaje único">
 
-- La tarjeta usa el agente, el modo de permisos, la máquina y el proyecto de la conversación actual, y enumera exactamente lo que se creará.
-- **Editar** te permite cambiar el nombre, el prompt y la regla horaria directamente en la tarjeta.
-- **Crear** la crea; **Ignorar** la descarta. Una vez creada, la tarjeta ya no puede editarse: modifica la tarea desde la página de Programaciones.
+En cualquier conversación existente, haz clic en **`+ → Programar envío…`**, elige una fecha y hora futuras (o escoge los accesos rápidos de **30 min**, **1 hora** o **5 horas**) y envía.
 
-Para modificar una tarea que ya tienes, pídele al agente que la cambie, por ejemplo «añade una regla al prompt de la revisión nocturna». Mostrará una tarjeta **¿Actualizar esta tarea programada?** con el nombre y la regla horaria actuales y propuestos, además de las líneas modificadas del prompt. **Aplicar** guarda el cambio e **Ignorar** lo descarta; todo lo que la tarjeta no muestra permanece tal como está. Si editas la tarea después de la propuesta, la tarjeta deja de ser aplicable: pide al agente una nueva propuesta.
+- **Borradores completos preservados:** texto, imágenes, archivos y menciones `@` se guardan juntos una vez terminada la preparación de adjuntos. Los ajustes de modelo, permisos, Rol y MCP quedan congelados al aceptarse.
+- **Edita o cancela en cualquier momento:** haz clic en el icono de mensaje programado en la barra de información o en el banner pendiente sobre el compositor para reprogramar, cambiar a envío inmediato (**Quitar hora**) o cancelar (la cancelación espera confirmación de la máquina propietaria).
+- **Entrega segura:** se pone al día una vez si la máquina estuvo desconectada a la hora objetivo y espera a que una conversación ocupada termine su turno actual en lugar de interrumpirlo.
 
-Un agente solo puede proponer una tarea programada o un cambio en una; nunca puede crear ni modificar una por sí mismo.
+</Tab>
+<Tab value="Continuar tras el reinicio de cuota de Claude">
 
-## Ejecuciones omitidas
+Cuando Claude alcanza un límite de cuota de sesión de 5 horas e informa una marca de tiempo futura verificada de reinicio (sin ninguna cuota más larga aún agotada), Lody muestra el atajo **Enviar continuar tras el reinicio** sobre el compositor.
 
-Si la máquina estaba sin conexión a la hora programada, la tarea se ejecuta **una vez** cuando vuelve a estar en línea, correspondiente a la hora omitida más reciente, no una vez por cada franja omitida.
+- Un clic programa un único mensaje `continue` un segundo después de la marca verificada de reinicio del proveedor, reutilizando los ajustes de ejecución del turno fallido y dejando intacto tu borrador actual en el compositor.
+- Nada se programa hasta que haces clic; tras guardarlo, **Ver continuación programada** te permite editarlo o cancelarlo.
+- Para recuperación totalmente automática frente a límites de cuota y sobrecarga en una sesión, activa **Recuperarse de límites de capacidad** en [Automatizaciones](/es/docs/automations).
 
-Si la ejecución anterior sigue en curso cuando llega la hora de la siguiente, la nueva ejecución espera y comienza en cuanto termina la anterior; como máximo queda una ejecución en espera.
+</Tab>
+</Tabs>
 
 ## Preguntas frecuentes
 
-### ¿Por qué una tarea muestra "Waiting for the schedule configuration to finish syncing"?
+### ¿Por qué una tarea dice «Esperando a que termine la sincronización de la configuración de programación»?
 
-La máquina propietaria aún no ha recibido la configuración más reciente; durante unos segundos después de guardar, esto es normal. Si persiste, comprueba que la máquina esté en línea y que su CLI esté actualizada.
+El daemon de la máquina propietaria aún no ha descargado la actualización más reciente. Es normal durante unos segundos tras guardar; si persiste, comprueba que la máquina esté en línea y ejecutando una versión actualizada de la [CLI de Lody](/es/docs/cli).
 
-### ¿Por qué no puedo elegir una máquina?
+### ¿Por qué no puedo seleccionar una de mis máquinas?
 
-Las tareas programadas solo se ejecutan en tus propias máquinas con una CLI compatible. Actualiza la CLI de Lody en esa máquina.
+Las tareas programadas solo se ejecutan en tus propias máquinas cuya versión de la CLI sea compatible con programaciones. Actualiza la CLI de Lody en esa máquina y vuelve a cargar.
 
-### ¿Se despertará mi ordenador para ejecutar una tarea?
+### ¿Se despertará mi portátil de la suspensión para ejecutar una programación?
 
-No. La CLI comprueba y ejecuta las tareas mientras la máquina está activa; no despierta a un ordenador en suspensión. Al despertar ejecuta una única recuperación, tal como se describe en [ejecuciones omitidas](#ejecuciones-omitidas).
+No. Las programaciones solo corren mientras la máquina está despierta y el daemon está activo. Cuando la máquina despierta, Lody ejecuta **una** puesta al día para la franja perdida más reciente.
+
+### ¿Debo usar una Tarea programada o una Automatización?
+
+Usa una **Tarea programada** para disparadores basados en el reloj (diario, semanal, cron o una fecha/hora futura concreta). Usa [Automatizaciones](/es/docs/automations) cuando quieras esperar un evento como la finalización de CI, la salida de una compilación en segundo plano o la recuperación de capacidad.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/automations" title="Automatizaciones y Auto Delivery">
+    Reacciona a comprobaciones de CI, conflictos, fallos de Merge Queue y comandos largos en segundo plano.
+  </Card>
+  <Card href="/es/docs/agent-roles" title="Roles de agente">
+    Estandariza prompts, modelos, permisos y Memory para tus tareas programadas.
+  </Card>
+  <Card href="/es/docs/cli-automation" title="CLI: Agentes, MCP, Today y Automatizaciones">
+    Gestiona `lody schedule` desde la terminal o scripts con sintaxis cron y borradores JSON.
+  </Card>
+  <Card href="/es/docs/mcp" title="Servidores MCP">
+    Configura servidores de herramientas que puedes adjuntar selectivamente por tarea programada.
+  </Card>
+</Cards>

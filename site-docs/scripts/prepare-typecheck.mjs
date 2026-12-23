@@ -5,6 +5,8 @@ import { readdir, readFile, writeFile, mkdir, rename, rm, stat } from 'node:fs/p
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { SITE_LOCALES } from './site-paths.mjs';
+
 export const GENERATED_FILES = [
   'public/sitemap.xml',
   'public/sitemap-en.xml',
@@ -16,6 +18,7 @@ export const GENERATED_FILES = [
   'public/sitemap-fr.xml',
   'public/sitemap-ru.xml',
   'public/docs-search.json',
+  ...SITE_LOCALES.map((locale) => 'public/docs-search-' + locale + '.json'),
   'public/llms.txt',
   'public/llms-full.txt',
   'public/rss.xml',
@@ -28,6 +31,7 @@ export const GENERATED_FILES = [
   'public/rss-ru.xml',
   'lib/blog-reading-time.generated.ts',
   'lib/docs-faq.generated.ts',
+  'lib/views-i18n.generated.ts',
   'src/routeTree.gen.ts',
 ];
 const generated = new Set(GENERATED_FILES);
@@ -43,6 +47,8 @@ const inputs = [
   'tsconfig.json',
   'vite.config.ts',
   'tsr.config.json',
+  '../packages/views/src',
+  '../locales',
 ];
 async function filesUnder(root, relative) {
   const info = await stat(path.join(root, relative));

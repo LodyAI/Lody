@@ -27,7 +27,9 @@ export type RendererCrashRecovery = {
  * the product renderer remains an explicit user action on that page.
  */
 export function createRendererProcessGoneHandling(
-  details: RendererProcessGoneDetails
+  details: RendererProcessGoneDetails,
+  /** Names the crash on the recovery page; the telemetry error stays English. */
+  translate: (key: string) => string = () => 'The Lody window crashed.'
 ): { report: RendererCrashReport; recovery: RendererCrashRecovery } | null {
   // Electron emits this during ordinary window teardown. It is not a crash and
   // must neither open recovery nor create a telemetry event.
@@ -44,7 +46,7 @@ export function createRendererProcessGoneHandling(
       }
     },
     recovery: {
-      message: 'The Lody window crashed.',
+      message: translate('desktop.recovery.crashed'),
       details: `Reason: ${details.reason}\nExit code: ${details.exitCode}`,
       source: 'render-process-gone'
     }

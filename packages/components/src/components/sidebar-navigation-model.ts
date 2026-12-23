@@ -19,7 +19,9 @@ import {
   sortUpdatedItems,
   SIDEBAR_UPDATED_OPENED_BY_TREE_ACCESSORS,
   updatedBucketCanFold,
+  type SidebarStatusTiers,
   type SidebarUpdatedBucketKey,
+  type SidebarUpdatedGrouping,
   type SidebarUpdatedItem,
 } from '@/components/sidebar-updated-session-list';
 
@@ -51,6 +53,12 @@ export type SidebarNavigationLocalSection = {
    */
   projectGroups?: SessionListProjectGroupState[];
   projectGroupSessions?: SessionListRow[];
+  /**
+   * Repositories whose conversations run on a machine with no registered
+   * folders, listed after its project groups.
+   */
+  repos?: SessionListRepoState[];
+  repoSessions?: SessionListRow[];
 };
 
 export type SidebarNavigationModelOptions = {
@@ -80,9 +88,14 @@ export type SidebarNavigationModelOptions = {
     chatSessions: SessionListRow[];
     chatsCollapsed: boolean;
   };
-  /** Rows of the Updated and Status organize modes, which split them differently. */
+  /**
+   * Rows of the Updated and Status organize modes, which split them differently,
+   * and of the Settled section every organize mode ends with.
+   */
   updated: {
     items: SidebarUpdatedItem[];
+    /** The shared layout's tiers, exactly as the sidebar renders them. */
+    statusTiers?: SidebarStatusTiers;
     /** Per-section collapse state; missing keys are expanded. */
     collapsedBuckets: Partial<Record<SidebarUpdatedBucketKey, boolean>>;
     /** Per-section incremental reveal; missing keys show the preview. */
@@ -138,6 +151,11 @@ function emitLocalSections(
         undefined,
         section.projectGroups
       )) {
+        emitSessionGroup(items, group, revealedRowsByGroup, collapsedOpenedBySessions);
+      }
+    }
+    if (section.repos?.length) {
+      for (const group of buildGroups(section.repoSessions ?? [], section.repos, false)) {
         emitSessionGroup(items, group, revealedRowsByGroup, collapsedOpenedBySessions);
       }
     }
@@ -227,9 +245,13 @@ export function buildSidebarNavigationItems({
     }
   }
 
-  if (organizeMode === 'updated' || organizeMode === 'status') {
-    const grouping = organizeMode === 'updated' ? 'recency' : 'status';
-    for (const bucket of buildSidebarUpdatedBuckets(updated.items, grouping)) {
+  const emitUpdatedBuckets = (grouping: SidebarUpdatedGrouping) => {
+    for (const bucket of buildSidebarUpdatedBuckets(
+      updated.items,
+      grouping,
+      undefined,
+      updated.statusTiers
+    )) {
       if (isSidebarBucketCollapsed(bucket.key, updated.collapsedBuckets)) continue;
       const groupKey = bucket.key === 'all' ? '__updated__' : `__status:${bucket.key}__`;
       for (const item of getVisibleUpdatedItems(
@@ -237,11 +259,16 @@ export function buildSidebarNavigationItems({
         updatedBucketCanFold(bucket.key),
         updated.revealedRowsByBucket[bucket.key] ?? 0,
         collapsedOpenedBySessions,
-        bucket.key === 'focus' || bucket.key === 'later'
+        // Status tiers keep the shared layout's order; only the recency list ranks.
+        bucket.key !== 'all'
       )) {
         items.push({ kind: 'session', sessionId: item.id, groupKey });
       }
     }
+  };
+
+  if (organizeMode === 'updated' || organizeMode === 'status') {
+    emitUpdatedBuckets(organizeMode === 'updated' ? 'recency' : 'status');
     return items;
   }
 
@@ -263,5 +290,6 @@ export function buildSidebarNavigationItems({
     emitSessionGroup(items, group, revealedRowsByGroup, collapsedOpenedBySessions);
   }
 
+  emitUpdatedBuckets('settled');
   return items;
 }

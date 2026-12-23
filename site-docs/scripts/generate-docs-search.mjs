@@ -74,4 +74,10 @@ const entries = SITE_LOCALES.flatMap((locale) => {
 
 mkdirSync(path.dirname(outputPath), { recursive: true });
 writeFileSync(outputPath, `${JSON.stringify(entries)}\n`, 'utf8');
+// Keep the aggregate URL for older clients. The dialog fetches just one locale.
+for (const locale of SITE_LOCALES) {
+  const local = entries.filter((entry) => entry.locale === locale);
+  const filename = path.join(packageRoot, 'public', 'docs-search-' + locale + '.json');
+  writeFileSync(filename, JSON.stringify(local) + '\n', 'utf8');
+}
 process.stdout.write(`Generated public/docs-search.json from ${entries.length} docs\n`);

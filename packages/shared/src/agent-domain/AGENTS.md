@@ -7,7 +7,7 @@ Protocol-neutral, V2-semantic domain types, flat capability ports, pure `ForkCur
 ## Boundary and type invariants
 
 - Never import `@agentclientprotocol/sdk`, `@agentclientprotocol/sdk/*`, `acp-extension-core`, or Node-only APIs inside `agent-domain/`. Keep exports curated in `index.ts` (no `export *`) and never re-export `agent-domain/` from the root `@lody/shared` barrel.
-- Enforce structural invariants in types: use branded `AgentWireSessionId` (`asAgentWireSessionId`) for wire session identifiers and discriminated unions for `SessionScope` (`root | child`), `DomainConfigOption` (`boolean | select`), `DomainMessageUpsertedEvent` (`assistant | session_message | user | thought`), `EntityStoreTransition`, and `SessionActivitySnapshot` (`stopReason` only when `idle`; `error` only when `idle` with `stopReason === 'error'`).
+- Enforce structural invariants in types: use branded `AgentWireSessionId` (`asAgentWireSessionId`) for wire session identifiers and discriminated unions for `SessionScope` (`root | child`, with `RootSessionScope` / `rootSessionScope` for root-only APIs), `DomainConfigOption` (`boolean | select`), `DomainMessageUpsertedEvent` (`assistant | session_message | user | thought`), `EntityStoreTransition`, `SessionActivitySnapshot` (`stopReason` only when `idle`; `error` only when `idle` with `stopReason === 'error'`, plus `IdleSessionActivitySnapshot`), and `DomainActivityChangedEvent` (`authority: 'protocol' | 'advisory'`, where `advisory` is `RootSessionScope`-only and forbids `stopReason`, `error`, and `usage`).
 - `AgentSessionPorts.setConfigOption` returns `readonly DomainConfigOption[] | undefined` so an explicit `[]` replacement stays distinct from an omitted `undefined` fallback.
 
 ## Non-type runtime invariants

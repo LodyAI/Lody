@@ -11,12 +11,14 @@ import {
   type AgentRoleId,
   type AgentRoleUnavailableReason,
   type AgentRoleAvailabilityContext,
+  type BoundAgentRole,
   type MachineId,
   type MachineViewMeta,
   selectAgentRoleCapability,
 } from '@lody/shared';
 import type { AcpConfigOptionValue } from '@/components/shared/acp-selector-options';
 import type { AgentSelection } from '@/components/shared/agent-selector';
+import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 
 /**
  * Agent Roles as the composer's run-config menu uses them.
@@ -30,9 +32,9 @@ import type { AgentSelection } from '@/components/shared/agent-selector';
  * toggles, which are per-turn overrides of the Role's initial value.
  */
 
-export type ComposerAgentRoleItem = {
+export type ComposerAgentRoleItem<TRole extends AgentRole = AgentRole> = {
   /** Bound to the composer's machine: its inline target is that machine's. */
-  role: AgentRole;
+  role: TRole;
   availability: AgentRoleAvailability;
   /**
    * The bound config while it still exists; its absence is itself the reason.
@@ -148,7 +150,7 @@ export function buildComposerAgentRoleItems({
   machineId: MachineId | null | undefined;
   agentConfigs: readonly AgentConfigMeta[];
   resolveAvailability: (role: AgentRole) => AgentRoleAvailability;
-}): ComposerAgentRoleItem[] {
+}): ComposerAgentRoleItem<BoundAgentRole>[] {
   if (!machineId) return [];
   const configById = new Map(agentConfigs.map((config) => [config.id, config]));
   return roles
@@ -162,6 +164,39 @@ export function buildComposerAgentRoleItems({
       availability: resolveAvailability(role),
       agentConfig: configById.get(role.agentConfigId),
     }));
+}
+
+/**
+ * Look up a single Role on `machineId`, bound to that machine's target along
+ * with its availability and matching Agent config. Returns `null` when the
+ * Role is absent or does not target `machineId`.
+ */
+export function resolveBoundAgentRoleItem({
+  roleId,
+  machineId,
+  roles,
+  agentConfigs,
+  resolveAvailability,
+}: {
+  roleId: AgentRoleId;
+  machineId: MachineId | null | undefined;
+  roles: readonly AgentRole[];
+  agentConfigs: readonly AgentConfigMeta[];
+  resolveAvailability: (role: AgentRole) => AgentRoleAvailability;
+}): ComposerAgentRoleItem<BoundAgentRole> | null {
+  if (!machineId) return null;
+  const role = roles.find((entry) => entry.id === roleId);
+  if (!role) return null;
+  const bound = bindAgentRoleTarget(role, machineId);
+  if (!bound) return null;
+  const agentConfig = agentConfigs.find(
+    (config) => config.id === bound.agentConfigId && config.machineId === machineId
+  );
+  return {
+    role: bound,
+    availability: resolveAvailability(bound),
+    agentConfig,
+  };
 }
 
 /**
@@ -185,6 +220,19 @@ export function doesAgentRolePinPermissionMode(
 }
 
 /**
+ * Resolve the agent's permission face and ask whether `role` pins that knob.
+ * Keeps every surface (chat landing, session composer, schedule controls) on
+ * the same single definition.
+ */
+export function isPermissionModePinnedByRole(
+  role: AgentRole | null | undefined,
+  faceInput: Parameters<typeof resolvePermissionModeFace>[0]
+): boolean {
+  if (!role) return false;
+  return doesAgentRolePinPermissionMode(role, resolvePermissionModeFace(faceInput).source);
+}
+
+/**
  * What to do about a Role the composer just asked to select but has not seen
  * yet — the one it created a moment ago.
  *
@@ -199,10 +247,13 @@ export type PendingAgentRoleSelection = 'wait' | 'select' | 'give-up';
 
 export function resolvePendingAgentRoleSelection({
   roleId,
+  minRevision,
   items,
   isInCatalog,
 }: {
   roleId: AgentRoleId;
+  /** Wait until the catalog reflects at least this revision (e.g. after editing a Role). */
+  minRevision?: number;
   /** The Roles the composer offers, i.e. those bound to its own machine. */
   items: readonly ComposerAgentRoleItem[];
   /** Whether the catalog knows this Role at all, on any machine. */
@@ -214,6 +265,7 @@ export function resolvePendingAgentRoleSelection({
     // following it would move the chat off the selected machine.
     return isInCatalog ? 'give-up' : 'wait';
   }
+  if (minRevision !== undefined && item.role.revision < minRevision) return 'wait';
   if (item.availability.kind === 'unknown') return 'wait';
   return item.availability.kind === 'available' ? 'select' : 'give-up';
 }
@@ -352,7 +404,7 @@ export function selectSessionAgentRoles({
   agentConfigId: AgentConfigMeta['id'] | null | undefined;
   agentConfigs: readonly AgentConfigMeta[];
   resolveAvailability: (role: AgentRole) => AgentRoleAvailability;
-}): ComposerAgentRoleItem[] {
+}): ComposerAgentRoleItem<BoundAgentRole>[] {
   if (!machineId || !agentConfigId) return [];
   const configById = new Map(agentConfigs.map((config) => [config.id, config]));
   return roles

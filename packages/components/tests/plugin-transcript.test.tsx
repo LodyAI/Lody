@@ -43,9 +43,11 @@ it('keeps the selected block and its local input alive through 20 transcript del
         <TranscriptMarkdown
           target={{ session: session as never }}
           turnId="turn"
-          ordinal={0}
+          ordinal={() => 2}
           streaming={!closed}
-          text={'```report\n' + 'x'.repeat(i) + (closed ? '\n```' : '')}
+          text={
+            '~~~unsupported\nignored\n~~~\n```report\n' + 'x'.repeat(i) + (closed ? '\n```' : '')
+          }
           render={(s) => s}
         />
       )
@@ -56,7 +58,7 @@ it('keeps the selected block and its local input alive through 20 transcript del
     act(() => button.click());
     for (let i = 1; i <= 20; i++) {
       draw(i);
-      expect(button.textContent).toBe(`turn:block:0|true|true|${'x'.repeat(i)}`);
+      expect(button.textContent).toBe(`turn:block:3|true|true|${'x'.repeat(i)}`);
     }
     draw(20, true);
     expect(container.querySelector('[data-report]')).toBe(button);
@@ -305,6 +307,585 @@ it('keeps the remote Keychain editor outside plugin event ancestry and returns o
   }
 });
 
+it('saves only the declared settings a reader changed, in the type the manifest declares', async () => {
+  const { settingsFields } = await import('../src/plugins/settings-fields');
+  const signal = new AbortController();
+  const writes: unknown[] = [];
+  const entry = {
+    workspaceId: 'ws',
+    pluginId: 'example',
+    dev: {
+      manifest: {
+        config: {
+          label: { type: 'string', label: 'Label', scope: 'machine' },
+          retries: { type: 'number', label: 'Retries', scope: 'machine' },
+        },
+      },
+    },
+  };
+  const machine = {
+    ...entry,
+    control: async (action: string, changes: unknown) => {
+      writes.push({ action, changes });
+    },
+  };
+  const { PluginConfigForm } = settingsFields(
+    entry as never,
+    signal.signal,
+    () => machine as never
+  );
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <PluginConfigForm
+          scope="machine"
+          target={{ workspaceId: 'ws', machineId: 'remote' } as never}
+        />
+      )
+    );
+    const save = container.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    // A form nobody has edited has nothing to write.
+    expect(save.disabled).toBe(true);
+
+    // Each field is named by its row's label, never by a second copy of the text.
+    const label = container.querySelector<HTMLInputElement>(
+      'input[aria-labelledby="plugin-config-example-label"]'
+    )!;
+    expect(label).not.toBeNull();
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(label, 'synthetic');
+      label.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(save.disabled).toBe(false);
+
+    await act(async () => {
+      label.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(writes).toEqual([{ action: 'configure', changes: { label: 'synthetic' } }]);
+  } finally {
+    signal.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('renders inline unavailable state instead of crashing when switching PluginConfigForm to offline or missing machines', async () => {
+  const { settingsFields } = await import('../src/plugins/settings-fields');
+  const signal = new AbortController();
+  const entry = {
+    workspaceId: 'ws',
+    pluginId: 'instabox',
+    dev: {
+      manifest: {
+        config: {
+          apiKey: { type: 'secret', label: 'API key' },
+          templateId: { type: 'string', label: 'Template', scope: 'machine', default: 'default' },
+        },
+      },
+    },
+  };
+  const onlineMachine = {
+    ...entry,
+    inspection: { preferences: { templateId: 'agent-browser' }, configured: ['apiKey'] },
+    setSecret: async () => {},
+    control: async () => {},
+  };
+  const { PluginConfigForm } = settingsFields(entry as never, signal.signal, (id) => {
+    if (id === 'online') return onlineMachine as never;
+    if (id === 'offline')
+      throw Object.assign(Error('Machine offline'), { code: 'machine_offline' });
+    throw Object.assign(Error('Extension unavailable on machine'), { code: 'not_found' });
+  });
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <PluginConfigForm
+          scope="machine"
+          target={{ workspaceId: 'ws', machineId: 'online' } as never}
+        />
+      )
+    );
+    const input = container.querySelector<HTMLInputElement>(
+      'input[aria-labelledby="plugin-config-instabox-templateId"]'
+    )!;
+    expect(input.value).toBe('agent-browser');
+
+    await act(async () =>
+      root.render(
+        <PluginConfigForm
+          scope="machine"
+          target={{ workspaceId: 'ws', machineId: 'offline' } as never}
+        />
+      )
+    );
+    expect(container.textContent).toContain('offline');
+    expect(container.querySelector('input')).toBeNull();
+
+    await act(async () =>
+      root.render(
+        <PluginConfigForm
+          scope="machine"
+          target={{ workspaceId: 'ws', machineId: 'missing' } as never}
+        />
+      )
+    );
+    expect(container.textContent).toContain('not available');
+
+    // Switching back to the online machine restores the form without needing remount.
+    await act(async () =>
+      root.render(
+        <PluginConfigForm
+          scope="machine"
+          target={{ workspaceId: 'ws', machineId: 'online' } as never}
+        />
+      )
+    );
+    expect(
+      container.querySelector<HTMLInputElement>(
+        'input[aria-labelledby="plugin-config-instabox-templateId"]'
+      )?.value
+    ).toBe('agent-browser');
+  } finally {
+    signal.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('shows a visible error fallback instead of going blank when a settings page throws during render', async () => {
+  const { scopedSlots, PluginInstallationSettings } = await import('../src/plugins/shell-surfaces');
+  const scope = new AbortController();
+  const source = JSON.stringify(['broken', 'workspace', 'v1']);
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+  scopedSlots(
+    'ws',
+    source,
+    {} as never,
+    scope.signal,
+    'workspace',
+    undefined,
+    'broken',
+    '1.0'
+  )(
+    'workspaceSettings',
+    'broken-page',
+    () => {
+      throw new Error('boom');
+    },
+    'Broken settings'
+  );
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <PluginInstallationSettings
+          entry={
+            {
+              sourceKey: 'workspace',
+              dev: { machineId: 'workspace', manifest: { version: '1.0' } },
+              workspaceId: 'ws',
+              pluginId: 'broken',
+              digest: 'v1',
+            } as never
+          }
+        />
+      )
+    );
+    expect(container.textContent).toContain('Broken settings');
+    expect(container.textContent).toContain('failed to render');
+  } finally {
+    consoleError.mockRestore();
+    scope.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('keeps the InstaBox settings page usable when switching to an offline, disabled, or unconfigured machine', async () => {
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { PluginInstallationSettings } = await import('../src/plugins/shell-surfaces');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const workspace = 'ws-instabox-switch-test';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-switch');
+  const reads = new WorkspacePluginReads(workspace);
+  const i18n = createTestI18n();
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+    .IS_REACT_ACT_ENVIRONMENT;
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const openSelectAndChoose = async (labelPart: string) => {
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Machine"]')!;
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger.click();
+    });
+    const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
+      el.textContent?.includes(labelPart)
+    );
+    expect(option, `option containing ${labelPart}`).toBeDefined();
+    await act(async () => {
+      option!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      option!.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0 }));
+      option!.click();
+    });
+  };
+  try {
+    const builtins = builtinClientCatalog(workspace, 'm-online', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    const instaboxManifest = builtins.find((item) => item.pluginId === 'instabox')!.dev.manifest;
+    const onlineMachineHalf = {
+      workspaceId: workspace,
+      sourceKey: 'machine:m-online' as const,
+      machineId: 'm-online',
+      pluginId: 'instabox',
+      digest: '',
+      enabled: true,
+      inspection: { preferences: { templateId: 'agent-browser' }, configured: ['apiKey'] },
+      setSecret: async () => {},
+      control: async () => {},
+      machinePort: {
+        call: async (_method: string, descriptorId: string) =>
+          descriptorId === 'instabox.templates'
+            ? { templates: [] }
+            : { configured: true, sandbox: null },
+      },
+      dev: {
+        workspaceId: workspace,
+        machineId: 'm-online',
+        owner: true,
+        manifest: instaboxManifest,
+      },
+      registry: () => ({}) as never,
+    };
+    const disabledMachineHalf = {
+      ...onlineMachineHalf,
+      sourceKey: 'machine:m-disabled' as const,
+      machineId: 'm-disabled',
+      enabled: false,
+      inspection: { preferences: { templateId: 'custom-tpl' }, configured: [] },
+      dev: {
+        ...onlineMachineHalf.dev,
+        machineId: 'm-disabled',
+      },
+    };
+    owner.setOnlineMachines(['m-online', 'm-disabled', 'm-no-ext', 'm-remote-local-only']);
+    owner.setLocalOnlyMachines(['m-remote-local-only']);
+    await owner.update([...builtins, onlineMachineHalf as never, disabledMachineHalf as never]);
+    reads.publish({
+      machines: [
+        {
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+          name: 'DESKTOP-ONLINE',
+          presence: 'online',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'm-disabled' } as never,
+          name: 'ONLINE-DISABLED',
+          presence: 'online',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'm-no-ext' } as never,
+          name: 'ONLINE-NO-EXT',
+          presence: 'online',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'm-remote-local-only' } as never,
+          name: 'ONLINE-REMOTE',
+          presence: 'online',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'm-offline' } as never,
+          name: 'MY-MAC',
+          presence: 'offline',
+          agentConfigs: [],
+        },
+      ],
+      plugins: [
+        {
+          pluginId: 'instabox',
+          title: 'InstaBox sandboxes',
+          version: '0.1.0',
+          enabled: true,
+          state: 'running',
+          clientDigest: '',
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+        },
+        {
+          pluginId: 'instabox',
+          title: 'InstaBox sandboxes',
+          version: '0.1.0',
+          enabled: false,
+          state: 'disabled',
+          clientDigest: '',
+          machine: { workspaceId: workspace, machineId: 'm-disabled' } as never,
+        },
+      ],
+    });
+
+    const entry = owner
+      .installations()
+      .find((item) => item.pluginId === 'instabox' && item.sourceKey === 'workspace')!;
+    await act(async () =>
+      root.render(withTestI18n(<PluginInstallationSettings entry={entry} />, i18n))
+    );
+    expect(container.textContent).toContain('DESKTOP-ONLINE');
+    const advancedToggle = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.includes('Advanced options')
+    )!;
+    expect(advancedToggle).toBeDefined();
+    await act(async () => {
+      advancedToggle.click();
+    });
+    expect(
+      container.querySelector<HTMLInputElement>(
+        'input[aria-labelledby="plugin-config-instabox-templateId"]'
+      )?.value
+    ).toBe('agent-browser');
+
+    // Switch to the offline machine: selector stays mounted and an offline warning renders.
+    await openSelectAndChoose('MY-MAC (offline)');
+    expect(container.querySelector('button[aria-label="Machine"]')).not.toBeNull();
+    expect(container.textContent).toContain('MY-MAC is offline');
+
+    // Switch to the online machine where instabox is installed but disabled: config form
+    // still renders with that machine's stored value and explains how to enable sandboxes.
+    await openSelectAndChoose('ONLINE-DISABLED');
+    expect(container.querySelector('button[aria-label="Machine"]')).not.toBeNull();
+    expect(
+      container.querySelector<HTMLInputElement>(
+        'input[aria-labelledby="plugin-config-instabox-templateId"]'
+      )?.value
+    ).toBe('custom-tpl');
+    expect(container.textContent).toContain('Enable InstaBox sandboxes on ONLINE-DISABLED');
+
+    // Switch to the online machine that does not have instabox installed: still no crash.
+    await openSelectAndChoose('ONLINE-NO-EXT');
+    expect(container.querySelector('button[aria-label="Machine"]')).not.toBeNull();
+    expect(container.textContent).toContain('not available on the selected machine');
+
+    // Switch to a remote machine in a non-E2EE workspace: tells the user to configure locally.
+    await openSelectAndChoose('ONLINE-REMOTE');
+    expect(container.querySelector('button[aria-label="Machine"]')).not.toBeNull();
+    expect(container.textContent).toContain(
+      'Configure this extension directly on the selected machine.'
+    );
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});
+
+it('deduplicates InstaBox templates and adopts m_ sandbox ids with immediate status update', async () => {
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { PluginInstallationSettings } = await import('../src/plugins/shell-surfaces');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const workspace = 'ws-instabox-ui-test';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-ui');
+  const reads = new WorkspacePluginReads(workspace);
+  const i18n = createTestI18n();
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+    .IS_REACT_ACT_ENVIRONMENT;
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const adoptInputs: unknown[] = [];
+  let adopted: { sandboxId: string; name: string; state: 'running' } | null = null;
+  try {
+    const builtins = builtinClientCatalog(workspace, 'm-online', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    const instaboxManifest = builtins.find((item) => item.pluginId === 'instabox')!.dev.manifest;
+    const onlineMachineHalf = {
+      workspaceId: workspace,
+      sourceKey: 'machine:m-online' as const,
+      machineId: 'm-online',
+      pluginId: 'instabox',
+      digest: '',
+      enabled: true,
+      inspection: { preferences: { templateId: 'agent-browser' }, configured: ['apiKey'] },
+      setSecret: async () => {},
+      control: async () => {},
+      machinePort: {
+        call: async (_method: string, descriptorId: string, _target: unknown, input: unknown) => {
+          if (descriptorId === 'templates') {
+            return {
+              configured: true,
+              configuredTemplateId: 'agent-browser',
+              templates: [
+                { id: 'agent-browser', creatable: false },
+                { id: 'agent-browser', creatable: true, default: true },
+                { id: 'agent-browser', creatable: true },
+                { id: 'android', creatable: false },
+                { id: 'android', creatable: true },
+              ],
+            };
+          }
+          if (descriptorId === 'adopt') {
+            adoptInputs.push(input);
+            adopted = {
+              sandboxId: 'm_0123456789abcdefghjkmnpqrs',
+              name: 'lody-ddd034',
+              state: 'running',
+            };
+            return { configured: true, sandbox: adopted };
+          }
+          return { configured: true, sandbox: adopted };
+        },
+      },
+      dev: {
+        workspaceId: workspace,
+        machineId: 'm-online',
+        owner: true,
+        manifest: instaboxManifest,
+      },
+      registry: () => ({}) as never,
+    };
+    owner.setOnlineMachines(['m-online']);
+    await owner.update([...builtins, onlineMachineHalf as never]);
+    reads.publish({
+      machines: [
+        {
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+          name: 'DESKTOP-ONLINE',
+          presence: 'online',
+          agentConfigs: [],
+        },
+      ],
+      plugins: [
+        {
+          pluginId: 'instabox',
+          title: 'InstaBox sandboxes',
+          version: '0.1.1',
+          enabled: true,
+          state: 'running',
+          clientDigest: '',
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+        },
+      ],
+    });
+
+    const entry = owner
+      .installations()
+      .find((item) => item.pluginId === 'instabox' && item.sourceKey === 'workspace')!;
+    await act(async () =>
+      root.render(withTestI18n(<PluginInstallationSettings entry={entry} />, i18n))
+    );
+
+    const templateTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Template"]'
+    )!;
+    expect(templateTrigger).not.toBeNull();
+    await act(async () => {
+      templateTrigger.click();
+    });
+    const optionTexts = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map((el) =>
+      el.textContent?.trim()
+    );
+    expect(optionTexts).toEqual(['agent-browser', 'android']);
+    await act(async () => {
+      templateTrigger.click();
+    });
+
+    const adoptInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="sandbox id or name"]'
+    )!;
+    expect(adoptInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(adoptInput, 'm_0123456789abcdefghjkmnpqrs');
+      adoptInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const confirmButton = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.trim() === 'Attach'
+    )!;
+    expect(confirmButton).toBeDefined();
+    await act(async () => {
+      confirmButton.click();
+    });
+    expect(adoptInputs).toEqual([{ sandboxId: 'm_0123456789abcdefghjkmnpqrs' }]);
+    expect(container.textContent).toContain('lody-ddd034');
+    expect(container.textContent).toContain('Running');
+
+    // Open the record menu and click Delete: opens a confirmation AlertDialog.
+    const menuTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="lody-ddd034"]'
+    )!;
+    expect(menuTrigger).not.toBeNull();
+    await act(async () => {
+      menuTrigger.click();
+    });
+    const deleteItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.trim() === 'Delete'
+    )!;
+    expect(deleteItem).toBeDefined();
+    await act(async () => {
+      deleteItem.click();
+    });
+    expect(document.body.textContent).toContain('Delete sandbox lody-ddd034?');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});
+
+it('surfaces a built-in extension settings page on the workspace installation that contributes it', async () => {
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { installationSettingsSlots } = await import('../src/plugins/shell-surfaces');
+
+  const workspace = 'ws-instabox-settings-test';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-settings');
+  const reads = new WorkspacePluginReads(workspace);
+  try {
+    await owner.update(
+      builtinClientCatalog(workspace, 'm', (entry) =>
+        createWorkspacePluginRegistry(entry, reads, owner)
+      )
+    );
+    const entry = owner.installations().find((item) => item.pluginId === 'instabox')!;
+    /** A workspace installation only renders workspace-bound pages, so the extension's
+     * configuration has to be reachable through this list. */
+    expect(installationSettingsSlots(entry).map((slot) => slot.id)).toContain('instabox');
+  } finally {
+    await owner.close();
+  }
+});
+
 it('mounts workspace settings without a machine and restricts machine and project settings to their targets', async () => {
   const { scopedSlots, PluginInstallationSettings, ProjectPluginSettings } =
     await import('../src/plugins/shell-surfaces');
@@ -492,6 +1073,84 @@ it('surfaces unfinished work separately from failed cleanup and wires recovery a
   }
 });
 
+it('writes a setup field the plugin has not stored, then only the fields a reader edited', async () => {
+  await import('../src/i18n');
+  const { PluginInspector } = await import('../src/components/settings/plugin-inspector');
+  const { pluginManifestSchema } = await import('@lody/shared/plugins/manifest-schema');
+  const manifest = pluginManifestSchema.parse({
+    id: 'workflow-monitor',
+    sdk: '^1.0.0',
+    version: '1.0.0',
+    title: 'Workflow Monitor',
+    machine: 'internal',
+    config: {
+      endpoint: { type: 'string', label: 'Endpoint', scope: 'client' },
+      verbose: { type: 'boolean', label: 'Verbose', scope: 'client' },
+    },
+  });
+  const writes: Array<{ action: string; changes?: Record<string, unknown> }> = [];
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const renderInspector = (overrides: {
+    configured?: string[];
+    preferences?: Record<string, string | boolean>;
+  }) =>
+    root.render(
+      <PluginInspector
+        canControl
+        perform={async (action, changes) => {
+          writes.push({ action, changes });
+        }}
+        inspection={{
+          manifest,
+          lifecycle: 'Stopped',
+          registrations: [],
+          diagnostics: [],
+          logs: [],
+          preferences: {},
+          configured: [],
+          ...overrides,
+        }}
+      />
+    );
+  const button = (text: string) =>
+    [...document.querySelectorAll('button')].find((node) => node.textContent?.trim() === text);
+  const submit = async () => {
+    const form = document.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+  };
+  try {
+    await act(async () => renderInspector({}));
+    await act(async () => button('Configure')?.click());
+    expect(document.body.textContent).toContain('Configuration');
+    // A field the machine never stored is stated, so its default reaches the plugin.
+    await submit();
+    expect(writes).toEqual([{ action: 'configure', changes: { verbose: false } }]);
+
+    writes.length = 0;
+    await act(async () =>
+      renderInspector({ configured: ['verbose'], preferences: { verbose: true } })
+    );
+    await act(async () => button('Configure')?.click());
+    const endpoint = document.querySelector<HTMLInputElement>('input[id="plugin-setup-endpoint"]')!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(endpoint, 'https://example.test');
+      endpoint.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await submit();
+    // The stored switch keeps its value: only the edited field is written.
+    expect(writes).toEqual([
+      { action: 'configure', changes: { endpoint: 'https://example.test' } },
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 it('renders plugin cards with author/stage badges, toggles host switch, and opens preferences dialog with secondary switch', async () => {
   await import('../src/i18n');
   const { Provider, createStore } = await import('jotai');
@@ -592,17 +1251,14 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     await import('../src/plugins/builtins/pulse/model');
   const { clearPulseTurnSampleCache } =
     await import('../src/plugins/builtins/pulse/use-pulse-sampler');
-  const {
-    builtinClientCatalog,
-    isBuiltinClientPluginEnabled,
-    setBuiltinClientPluginEnabled,
-  } = await import('../src/plugins/builtins/catalog');
+  const { builtinClientCatalog, isBuiltinClientPluginEnabled, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
   const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
     await import('../src/plugins/client-host-provider');
   const { createWorkspacePluginRegistry } =
     await import('../src/plugins/workspace-plugin-registry');
   const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
-  const { RoutedSurface } = await import('../src/plugins/shell-surfaces');
+  const { PluginSidebar, RoutedSurface } = await import('../src/plugins/shell-surfaces');
   const { SettingsStoryProviders, RoutedStory } =
     await import('../src/stories/settings-story-shell');
   const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
@@ -645,7 +1301,9 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
       agentType: 'codex',
       lastModel: { modelId: 'gpt-6.1-sol', name: 'gpt-6.1-sol' },
       contextWindowUsage: { usedTokens: 184_000, maxTokens: 200_000 },
-      pullRequests: [{ url: 'https://github.com/LodyAI/Lody/pull/42', state: 'merged', draft: false }],
+      pullRequests: [
+        { url: 'https://github.com/LodyAI/Lody/pull/42', state: 'merged', draft: false },
+      ],
       unpublishedChanges: true,
     },
     {
@@ -832,6 +1490,8 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
   };
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
+  // PulseScreen derives its 7d window from the clock; pin it to the fixture.
+  vi.useFakeTimers({ toFake: ['Date'], now: nowMs });
   try {
     await act(async () =>
       root.render(
@@ -848,6 +1508,11 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
                     params={{ range: '7d' }}
                   />
                 </RoutedStory>
+                <div data-testid="plugin-sidebar-probe">
+                  <PluginSidebar workspaceId={workspaceId}>
+                    <span data-testid="plugin-sidebar-body" />
+                  </PluginSidebar>
+                </div>
               </WorkspaceClientPluginsContext.Provider>
             </Provider>
           </AuthenticatedConvexContext.Provider>
@@ -865,15 +1530,26 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     await act(async () => {
       await owner.setClientPluginEnabled('pulse', true);
     });
-    for (let i = 0; i < 6; i += 1) {
-      await act(async () => {
-        await Promise.resolve();
-      });
-    }
-
     expect(container.querySelector('[data-testid="pulse-screen"]')).not.toBeNull();
+    while (!container.textContent?.includes('Inspected turn history for 3 of 3 conversations')) {
+      await act(async () => {});
+    }
     expect(container.textContent).toContain('cargo test --workspace');
     expect(container.textContent).toContain('92%');
+
+    const sidebarProbe = container.querySelector<HTMLElement>(
+      '[data-testid="plugin-sidebar-probe"]'
+    );
+    const pulseSidebarButton = Array.from(sidebarProbe?.querySelectorAll('button') ?? []).find(
+      (button) => button.textContent?.trim() === 'Pulse'
+    );
+    expect(pulseSidebarButton).not.toBeUndefined();
+    // The entry belongs to the sidebar header slot, before the native sidebar body.
+    expect(
+      pulseSidebarButton!.compareDocumentPosition(
+        sidebarProbe!.querySelector('[data-testid="plugin-sidebar-body"]')!
+      ) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
 
     const tabs = Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]'));
     const activeTabBtn = tabs.find((el) => el.textContent?.includes('Active Runs'));
@@ -900,9 +1576,122 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     });
     expect(container.querySelector('[data-testid="pulse-screen"]')).toBeNull();
   } finally {
+    vi.useRealTimers();
     setBuiltinClientPluginEnabled(workspaceId, 'pulse', false);
     await act(async () => root.unmount());
     container.remove();
     await owner.close();
+  }
+}, 15_000);
+
+it('replaces router history when opening or closing a plugin panel on the active session', async () => {
+  const {
+    createMemoryHistory,
+    createRootRoute,
+    createRoute,
+    createRouter,
+    Outlet,
+    RouterProvider,
+    useRouter,
+  } = await import('@tanstack/react-router');
+  const { buildPluginPanelCloseNavigation, usePluginNavigation } =
+    await import('../src/plugins/routed-navigation');
+
+  let openPlugin: ReturnType<typeof usePluginNavigation> | null = null;
+  let closeActivePanel: (() => void) | null = null;
+
+  const rootRoute = createRootRoute({ component: () => <Outlet /> });
+  const workspaceRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '$workspaceName',
+    component: () => <Outlet />,
+  });
+  const sessionRoute = createRoute({
+    getParentRoute: () => workspaceRoute,
+    path: 'sessions/$sessionId',
+    component: function SessionProbe() {
+      const router = useRouter();
+      openPlugin = usePluginNavigation();
+      closeActivePanel = () => {
+        const panelParams = new URLSearchParams(router.state.location.searchStr);
+        panelParams.delete('panel');
+        void router.navigate(
+          buildPluginPanelCloseNavigation(router.state.location.pathname, panelParams)
+        );
+      };
+      return <div data-testid="session-probe">{router.state.location.href}</div>;
+    },
+  });
+  const routeTree = rootRoute.addChildren([workspaceRoute.addChildren([sessionRoute])]);
+  const history = createMemoryHistory({
+    initialEntries: ['/acme/sessions/sess-1', '/acme/sessions/sess-2'],
+  });
+  const router = createRouter({ routeTree, history });
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(<RouterProvider router={router} />);
+    });
+    await act(async () => {
+      await router.load();
+    });
+
+    expect(history.length).toBe(2);
+    expect(router.state.location.href).toBe('/acme/sessions/sess-2');
+
+    // Opening a panel on the SAME session replaces history instead of pushing.
+    await act(async () => {
+      openPlugin!(
+        'demo',
+        'inspector',
+        'panel',
+        { tab: 'logs' },
+        {
+          machineId: 'm1',
+          sessionId: 'sess-2',
+        }
+      );
+      await router.load();
+    });
+    expect(history.length).toBe(2);
+    expect(router.state.location.href).toBe(
+      '/acme/sessions/sess-2?tab=logs&panel=demo%3Ainspector'
+    );
+
+    // Closing the panel replaces history and preserves non-panel search params.
+    await act(async () => {
+      closeActivePanel!();
+      await router.load();
+    });
+    expect(history.length).toBe(2);
+    expect(router.state.location.href).toBe('/acme/sessions/sess-2?tab=logs');
+
+    // Opening a panel with no extra params and closing removes the `?` cleanly.
+    await act(async () => {
+      await router.navigate({ href: '/acme/sessions/sess-2', replace: true });
+      openPlugin!('demo', 'inspector', 'panel', {}, { machineId: 'm1', sessionId: 'sess-2' });
+      await router.load();
+    });
+    expect(router.state.location.href).toBe('/acme/sessions/sess-2?panel=demo%3Ainspector');
+    await act(async () => {
+      closeActivePanel!();
+      await router.load();
+    });
+    expect(history.length).toBe(2);
+    expect(router.state.location.href).toBe('/acme/sessions/sess-2');
+
+    // Opening a panel on a DIFFERENT session pushes a new history entry as usual.
+    await act(async () => {
+      openPlugin!('demo', 'inspector', 'panel', {}, { machineId: 'm1', sessionId: 'sess-3' });
+      await router.load();
+    });
+    expect(history.length).toBe(3);
+    expect(router.state.location.href).toBe('/acme/sessions/sess-3?panel=demo%3Ainspector');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
   }
 });

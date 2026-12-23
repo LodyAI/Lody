@@ -1,10 +1,12 @@
 import { toShared } from '@/platform/process-options';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 import {
-  STATUS_VIEW_SETTLE_INACTIVITY_MS,
+  STATUS_VIEW_IDLE_AFTER_MS,
   statusViewActivityAt,
+  statusViewIdle,
   statusViewTier,
   type RepoId,
   type SessionId,
@@ -22,11 +24,31 @@ import {
   markWorktreeArtifactsCleaned,
   type WorktreeArtifactCleanResult,
 } from './worktree-artifact-cleaner';
-import { getWorktreeManager } from './worktree-manager';
+import { getWorktreeManager, type WorktreeManager } from './worktree-manager';
+import { cleanReclaimLeftovers } from './worktree-reclaim';
 
 const GIT_PROBE_TIMEOUT_MS = 30_000;
 
 export const SETTLED_ARTIFACT_CLEANUP_GRACE_MS = 24 * 60 * 60 * 1000;
+/** A settled root's worktree is reclaimed after this if nothing in it would be lost. */
+export const SETTLED_WORKTREE_RECLAIM_GRACE_MS = 3 * 24 * 60 * 60 * 1000;
+/** A worktree that has to stay is inspected again after this. */
+const RECLAIM_RECHECK_DELAY_MS = 6 * 60 * 60 * 1000;
+/** Per-sweep limits, so a backlog drains gradually instead of in one burst. */
+const RECLAIM_MAX_INSPECTIONS_PER_SWEEP = 10;
+export const RECLAIM_MAX_PER_SWEEP = 3;
+const RECLAIM_MAX_LOAD_PER_CPU = 0.7;
+
+/** Why the machine is too busy for reclaim, which can always wait; null when idle enough. */
+export function resolveReclaimBusyReason(input: {
+  activeTurns: number;
+  memoryPressure: string | null;
+}): string | null {
+  if (input.activeTurns > 0) return `${input.activeTurns} active turn(s)`;
+  const load = os.loadavg()[0] ?? 0;
+  if (load > os.cpus().length * RECLAIM_MAX_LOAD_PER_CPU) return `load average ${load.toFixed(2)}`;
+  return input.memoryPressure && `memory pressure (${input.memoryPressure})`;
+}
 
 const finiteTimestamp = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -42,39 +64,25 @@ export function resolveSettledSinceMs(meta: SessionMeta, nowMs: number): number 
   const createdAtMs = Date.parse(meta.createdAt ?? '') || 0;
   const activityAt = lastMessageAt ?? createdAtMs;
 
-  const tier = statusViewTier(
-    {
-      activityAt,
-      isWorking,
-      isWaitingPermission,
-      snoozedUntil: finiteTimestamp(meta.snoozedUntil),
-      settledAt: finiteTimestamp(meta.settledAt),
-      focusRestoredAt: finiteTimestamp(meta.focusRestoredAt),
-    },
-    nowMs
-  );
-  if (tier !== 'settled') {
-    return null;
-  }
-
-  const effectiveMessageMs = statusViewActivityAt(
+  const tierInput = {
     activityAt,
-    finiteTimestamp(meta.snoozedUntil),
-    nowMs
-  );
-  const settledAt = finiteTimestamp(meta.settledAt);
-  if (settledAt !== null && settledAt > 0 && effectiveMessageMs <= settledAt) {
-    return settledAt;
+    isWorking,
+    isWaitingPermission,
+    snoozedUntil: finiteTimestamp(meta.snoozedUntil),
+    settledAt: finiteTimestamp(meta.settledAt),
+    focusRestoredAt: finiteTimestamp(meta.focusRestoredAt),
+  };
+  const tier = statusViewTier(tierInput, nowMs);
+  const effectiveMessageMs = statusViewActivityAt(activityAt, tierInput.snoozedUntil, nowMs);
+  if (tier === 'settled') {
+    return tierInput.settledAt;
   }
 
-  const effectiveActivityMs = Math.max(
-    effectiveMessageMs,
-    finiteTimestamp(meta.focusRestoredAt) ?? 0
-  );
-  if (effectiveActivityMs <= 0) {
+  if (!statusViewIdle(tierInput, nowMs)) {
     return null;
   }
-  return effectiveActivityMs + STATUS_VIEW_SETTLE_INACTIVITY_MS;
+  const effectiveActivityMs = Math.max(effectiveMessageMs, tierInput.focusRestoredAt ?? 0);
+  return effectiveActivityMs + STATUS_VIEW_IDLE_AFTER_MS;
 }
 
 /**
@@ -82,9 +90,9 @@ export function resolveSettledSinceMs(meta: SessionMeta, nowMs: number): number 
  *
  * `unknown` is not evidence of anything: the same data directory serves every
  * workspace this machine joins, so a directory this workspace has never heard
- * of may belong to a live Session elsewhere. Only `archived` and `deleted`
- * make a directory eligible for removal; `settled` makes only its gitignored
- * code artifacts eligible for cleanup after the grace period.
+ * of may belong to a live Session elsewhere. `archived` and `deleted` make a
+ * directory eligible for removal. `settled` makes its gitignored code artifacts
+ * eligible for cleanup, and later the worktree for a reclaim the next turn undoes.
  */
 export type WorktreeOwnerState =
   | { kind: 'unknown' }
@@ -119,11 +127,11 @@ export type WorktreeGcDeps = {
     worktreePath: string;
   }) => Promise<void>;
   /**
-   * Called after an archived Session's worktree is removed when the branch git
-   * reports differs from `meta.branchName` (renamed in a terminal, never
-   * written back). Restore reads `branchName`, so the real name must be kept.
+   * Called when the branch git reports for a removed worktree differs from
+   * `meta.branchName` (renamed in a terminal, never written back). Recreation
+   * reads `branchName`, so the real name must be kept.
    */
-  recordArchivedBranch: (sessionId: SessionId, branchName: string) => Promise<void>;
+  recordWorktreeBranch: (sessionId: SessionId, branchName: string) => Promise<void>;
   archiveProjectGroup?: (input: { sessionId: SessionId; worktreePath: string }) => Promise<void>;
   cleanArtifacts?: (
     worktreePath: string,
@@ -133,6 +141,8 @@ export type WorktreeGcDeps = {
     }
   ) => Promise<WorktreeArtifactCleanResult>;
   settledArtifactGraceMs?: number;
+  /** Why reclaim should wait this sweep (`resolveReclaimBusyReason`); limits nothing else. */
+  reclaimBusyReason?: () => Promise<string | null>;
   now?: () => number;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
@@ -140,6 +150,7 @@ export type WorktreeGcDeps = {
 
 export type WorktreeGcSweepResult = {
   scanned: number;
+  /** Archived or deleted owners' directories, and reclaimed ones. */
   removed: SessionId[];
   artifactsCleaned: SessionId[];
   failed: SessionId[];
@@ -148,6 +159,13 @@ export type WorktreeGcSweepResult = {
 const DEFAULT_RETRY_BASE_DELAY_MS = 30_000;
 const DEFAULT_RETRY_MAX_DELAY_MS = 60 * 60_000;
 const SAFE_SESSION_DIR_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+type SettledWorktree = {
+  repoId: RepoId;
+  sessionId: SessionId;
+  worktreePath: string;
+  settledSinceMs: number;
+};
 
 type RepoSource =
   | { kind: 'github' }
@@ -221,6 +239,7 @@ export class WorktreeGarbageCollector {
       return result;
     }
 
+    const settledWorktrees: SettledWorktree[] = [];
     for (const { repoId, worktreesDir } of this.listRepoWorktreeDirs()) {
       for (const sessionId of this.listSessionDirs(worktreesDir)) {
         result.scanned += 1;
@@ -232,10 +251,13 @@ export class WorktreeGarbageCollector {
           this.lastActiveObservedAt.set(sessionId, this.now());
           this.settledCleanedState.delete(sessionId);
           this.retryState.delete(`settled:${sessionId}`);
+          this.retryState.delete(`reclaim:${sessionId}`);
           continue;
         }
         if (state.kind === 'settled') {
-          await this.sweepSettledArtifacts(sessionId, worktreePath, state.settledSinceMs, result);
+          const { settledSinceMs } = state;
+          await this.sweepSettledArtifacts(sessionId, worktreePath, settledSinceMs, result);
+          settledWorktrees.push({ repoId, sessionId, worktreePath, settledSinceMs });
           continue;
         }
         if (state.kind !== 'archived' && state.kind !== 'deleted') continue;
@@ -255,19 +277,11 @@ export class WorktreeGarbageCollector {
             worktreePath,
             meta: state.meta,
           });
-          if (
-            state.kind === 'archived' &&
-            branchName &&
-            branchName !== state.meta.branchName?.trim()
-          ) {
-            await this.deps.recordArchivedBranch(sessionId, branchName);
+          if (state.kind === 'archived' && branchName) {
+            await this.recordBranch(sessionId, state.meta, branchName);
           }
           await clearWorktreeArtifactsCleaned(worktreePath);
-          this.retryState.delete(sessionId);
-          this.retryState.delete(`settled:${sessionId}`);
-          this.settledCleanedState.delete(sessionId);
-          this.lastActiveObservedAt.delete(sessionId);
-          result.removed.push(sessionId);
+          this.recordRemoved(sessionId, result);
           this.deps.logger.info(
             `[worktree-gc] Removed ${state.kind} session worktree ${worktreePath} (branch preserved)`
           );
@@ -281,10 +295,130 @@ export class WorktreeGarbageCollector {
           this.inFlight.delete(sessionId);
         }
       }
+      await this.sweepReclaimLeftovers(repoId);
     }
+    await this.sweepReclaims(settledWorktrees, result);
     // Keep the existing worktree sweep ahead of chat filesystem I/O.
     await this.sweepChatWorkdirs(result);
     return result;
+  }
+
+  /** Reclaims long-settled worktrees, the longest first, while the machine is idle. */
+  private async sweepReclaims(
+    worktrees: SettledWorktree[],
+    result: WorktreeGcSweepResult
+  ): Promise<void> {
+    let inspections = 0;
+    let reclaims = 0;
+    for (const worktree of worktrees.sort((a, b) => a.settledSinceMs - b.settledSinceMs)) {
+      const { repoId, sessionId, worktreePath, settledSinceMs } = worktree;
+      // Project groups have their own archive procedure and are not reclaimed.
+      if (repoId.startsWith('project-')) continue;
+      const since = Math.max(settledSinceMs, this.lastActiveObservedAt.get(sessionId) ?? 0);
+      if (this.now() - since < SETTLED_WORKTREE_RECLAIM_GRACE_MS) continue;
+      if (!this.isRetryDue(`reclaim:${sessionId}`) || this.inFlight.has(sessionId)) continue;
+      if (this.deps.isRuntimeActive(sessionId, worktreePath)) continue;
+
+      const busyReason = await this.deps.reclaimBusyReason?.();
+      if (busyReason) {
+        this.deps.logger.debug(`[worktree-gc] Deferring worktree reclaim: ${busyReason}`);
+        return;
+      }
+      inspections += 1;
+      if (await this.reclaim(worktree, result)) reclaims += 1;
+      if (inspections >= RECLAIM_MAX_INSPECTIONS_PER_SWEEP || reclaims >= RECLAIM_MAX_PER_SWEEP) {
+        return;
+      }
+    }
+  }
+
+  private async reclaim(
+    { repoId, sessionId, worktreePath, settledSinceMs }: SettledWorktree,
+    result: WorktreeGcSweepResult
+  ): Promise<boolean> {
+    const retryKey = `reclaim:${sessionId}`;
+    this.inFlight.add(sessionId);
+    try {
+      const manager = await this.resolveManager(repoId);
+      const state = await this.deps.readOwnerState(sessionId);
+      if (!manager || state.kind !== 'settled') return false;
+      const { meta } = state;
+      const outcome = await manager.reclaimDormantWorktree(sessionId, {
+        prepareRemoval: () => this.runCleanupScript({ sessionId, meta, worktreePath }),
+        recordBranch: (branchName) => this.recordBranch(sessionId, meta, branchName),
+        isStillDormant: () => this.isStillSettled(sessionId, worktreePath, settledSinceMs),
+        isInUse: () => this.deps.isRuntimeActive(sessionId, worktreePath),
+      });
+      if (outcome.kind === 'retained') {
+        const notBeforeMs = this.now() + RECLAIM_RECHECK_DELAY_MS;
+        this.retryState.set(retryKey, { attempt: 0, notBeforeMs });
+        this.deps.logger.debug(
+          `[worktree-gc] Keeping settled worktree ${worktreePath}: ${outcome.reason}`
+        );
+        return false;
+      }
+      this.recordRemoved(sessionId, result);
+      this.deps.logger.info(
+        `[worktree-gc] Reclaimed settled worktree ${worktreePath} (branch ${outcome.branchName} preserved)`
+      );
+      return true;
+    } catch (error) {
+      this.scheduleRetry(retryKey);
+      result.failed.push(sessionId);
+      this.deps.logger.warn(
+        `[worktree-gc] Failed to reclaim settled worktree ${worktreePath}; will retry: ${formatErrorMessage(error)}`
+      );
+      return false;
+    } finally {
+      this.inFlight.delete(sessionId);
+    }
+  }
+
+  private async sweepReclaimLeftovers(repoId: RepoId): Promise<void> {
+    const repoDir = path.join(this.deps.reposDir, repoId);
+    const names = await fs.promises.readdir(path.join(repoDir, 'reclaimed')).catch(() => []);
+    // Every entry is `<sessionId>` or `<sessionId>.<suffix>`.
+    for (const sessionId of new Set(names.map((name) => name.split('.')[0] as SessionId))) {
+      if (!SAFE_SESSION_DIR_RE.test(sessionId) || this.inFlight.has(sessionId)) continue;
+      const state = await this.deps.readOwnerState(sessionId);
+      if (state.kind === 'unknown') continue;
+      const discardFiles = state.kind === 'archived' || state.kind === 'deleted';
+      try {
+        await cleanReclaimLeftovers(path.join(repoDir, 'worktrees', sessionId), { discardFiles });
+      } catch (error) {
+        this.deps.logger.warn(
+          `[worktree-gc] Failed to clean up after reclaiming ${sessionId}; will retry: ${formatErrorMessage(error)}`
+        );
+      }
+    }
+  }
+
+  private async isStillSettled(
+    sessionId: SessionId,
+    worktreePath: string,
+    settledSinceMs: number
+  ): Promise<boolean> {
+    if (this.deps.isRuntimeActive(sessionId, worktreePath)) return false;
+    const state = await this.deps.readOwnerState(sessionId);
+    return state.kind === 'settled' && state.settledSinceMs === settledSinceMs;
+  }
+
+  private async recordBranch(
+    sessionId: SessionId,
+    meta: SessionMeta,
+    branchName: string
+  ): Promise<void> {
+    if (branchName === meta.branchName?.trim()) return;
+    await this.deps.recordWorktreeBranch(sessionId, branchName);
+  }
+
+  private recordRemoved(sessionId: SessionId, result: WorktreeGcSweepResult): void {
+    this.retryState.delete(sessionId);
+    this.retryState.delete(`settled:${sessionId}`);
+    this.retryState.delete(`reclaim:${sessionId}`);
+    this.settledCleanedState.delete(sessionId);
+    this.lastActiveObservedAt.delete(sessionId);
+    result.removed.push(sessionId);
   }
 
   private async sweepSettledArtifacts(
@@ -320,11 +454,8 @@ export class WorktreeGarbageCollector {
       const clean = this.deps.cleanArtifacts ?? cleanWorktreeArtifacts;
       let markedCleaned = false;
       const cleanResult = await clean(worktreePath, {
-        shouldAbort: async () => {
-          if (this.deps.isRuntimeActive(sessionId, worktreePath)) return true;
-          const freshState = await this.deps.readOwnerState(sessionId);
-          return freshState.kind !== 'settled' || freshState.settledSinceMs !== settledSinceMs;
-        },
+        shouldAbort: async () =>
+          !(await this.isStillSettled(sessionId, worktreePath, settledSinceMs)),
         onBeforeDelete: async () => {
           if (markedCleaned) return;
           await markWorktreeArtifactsCleaned(worktreePath);
@@ -445,26 +576,35 @@ export class WorktreeGarbageCollector {
     // Resolve the owning repository BEFORE anything destructive. A worktree
     // whose repository cannot be found is preserved: the backup commit has
     // nowhere to go, and the directory may hold the only copy of the work.
-    const source = await this.resolveRepoSource(repoId);
-    if (source === null) {
+    const manager = await this.resolveManager(repoId);
+    if (manager === null) {
       throw new Error(`Repository for ${repoId} could not be resolved; preserving ${worktreePath}`);
     }
+    await this.runCleanupScript({ sessionId, meta, worktreePath });
+    const archived = await manager.archiveWorktree(sessionId);
+    return archived.branchName;
+  }
 
+  private async runCleanupScript(
+    input: Parameters<WorktreeGcDeps['runCleanupScript']>[0]
+  ): Promise<void> {
     try {
-      await this.deps.runCleanupScript({ sessionId, meta, worktreePath });
+      await this.deps.runCleanupScript(input);
     } catch (error) {
       this.deps.logger.warn(
-        `[worktree-gc] Cleanup script for ${sessionId} failed; removing worktree anyway: ${formatErrorMessage(error)}`
+        `[worktree-gc] Cleanup script for ${input.sessionId} failed; removing worktree anyway: ${formatErrorMessage(error)}`
       );
     }
+  }
 
-    const manager = getWorktreeManager({
+  private async resolveManager(repoId: RepoId): Promise<WorktreeManager | null> {
+    const source = await this.resolveRepoSource(repoId);
+    if (source === null) return null;
+    return getWorktreeManager({
       repoId,
       ...(source.kind === 'local-shared' ? { source } : {}),
       logger: this.deps.logger,
     });
-    const archived = await manager.archiveWorktree(sessionId);
-    return archived.branchName;
   }
 
   /**

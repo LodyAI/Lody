@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
-import { buildOpenedBySessionTree } from '../src/lib/session-opened-by-tree';
+import {
+  buildOpenedBySessionTree,
+  buildSidebarParentLookup,
+} from '../src/lib/session-opened-by-tree';
 import {
   buildGroups,
   getVisibleSessionGroupRows,
@@ -162,7 +165,7 @@ describe('session group opened-by tree', () => {
       {
         sessions: all,
         isRenderedLocalProject: () => false,
-        resolveOpenerRowId: (id) => id ?? null,
+        parentLookup: buildSidebarParentLookup(all),
         toTaskRows: () => [],
         latestMessageAt: (s) => s.lastMessageAt ?? 0,
       }
@@ -250,7 +253,7 @@ describe('SessionList opened-by rendering', () => {
   // A pinned section header sticks only within its parent box, so that box must hold the rows.
   it.each([
     { state: 'loaded', sessions: [makeRow({ sessionId: 'opener' })], props: {} },
-    // Folded: GitHub Worktrees hands the list no rows or repos.
+    // Folded: Repositories hands the list no rows or repos.
     { state: 'folded', sessions: [], props: { repos: [] } },
     { state: 'loading', sessions: [], props: { repos: [], isLoading: true } },
   ])('keeps its section header in the list root while $state', ({ sessions, props }) => {
@@ -515,7 +518,7 @@ describe('Workspace placement under openers across groups', () => {
     placeWorkspaceSessionsWithOpeners(natural, {
       sessions,
       isRenderedLocalProject: rendered,
-      resolveOpenerRowId: (id) => id ?? null,
+      parentLookup: buildSidebarParentLookup(sessions),
       toTaskRows,
       latestMessageAt: (session) => session.lastMessageAt ?? 0,
     });

@@ -35,10 +35,12 @@ wake tickets and retry fibers. The old coordinator class is a registered applica
 entry point, not a second reconciliation loop. Concrete Session/history/OS effects
 are in `platform/`; these upstream Promise adapters still require their own migration.
 
-Ordinary coordinator steps compose directly with `yield*`. Only deadline,
-materialization retry and best-effort progress boundaries inspect failure Causes.
-Interruption propagates instead of becoming a completed Operation or a progress
-warning; recoverable failures keep the complete Cause. Activity/epoch admission
+Ordinary coordinator steps compose directly with `yield*`. Deadline,
+materialization retry, best-effort progress, per-batch receipt projection and
+per-operation reconciliation boundaries inspect failure Causes so one unreadable
+Session document cannot block unrelated Operations or Inbox wakes.
+Interruption propagates instead of becoming a completed Operation or a warning;
+recoverable failures keep the complete Cause. Activity/epoch admission
 remains authoritative; immutable repository aliases need no replacement checks.
 
 `OrchestrationDatabase` owns one scoped SQLite connection. Disk and `:memory:` Layers
@@ -91,7 +93,7 @@ Shared SQLite `busy` failures stop the current retry/prepare pass: another recei
 Session admission locks retain waiters and holders until zero references. Projected
 receipt caches follow SQLite identities/statuses; release retries own a private receipt.
 
-`session-execution-service.ts` calls`session-execution-service.ts` calls the actual prompt primitive while holding admission.
+`session-execution-service.ts` calls the actual prompt primitive while holding admission.
 A batch is one system history item plus one model input, even when details require pages.
 Inline context intentionally previews at most 50 members and 64 KiB; batch_get reads all fixed members.
 `batch-page.ts` returns complete large members in bounded JSON fragments. The execution
@@ -190,7 +192,7 @@ shape strictly
 ## Chain depth cap
 
 Automatic receipt continuations keep
-`Math.max(current, sessionLastChainDepth, ...memberDepths)` without adding a hop, so
+`Math.max(current, sessionChainDepth, ...depths)` without adding a hop, so
 receiving a delegated target's completion receipt does not accumulate hops across
 back-and-forth exchanges while chained dispatches (`A -> B -> C -> ...`) still advance
 by one per hop and an older idle receipt cannot regress a Session below an intervening
@@ -240,7 +242,7 @@ turns and timeouts do not acquire a user-stop cause.
 When a single or batch `lody_session_create` item specifies `standalone: true`, the
 coordinator marks the item terminal (`status: 'succeeded', standalone: true`, without
 `assistantTurnId` per the XOR schema) as soon as its target input is durable, without
-waiting for an assistant reply or inserting an Inbox wake-up receipt. `OperationStore.finish`
+waiting for an assistant reply or inserting an Inbox wake-up receipt. `LodyOperationStore.finish`
 atomically persists the terminal `items_json` snapshot alongside `completion_json` so
 reconciliation stops polling, and `operation_progress` maps standalone terminal items to
 `'created'` (settled once published) rather than prematurely reporting `'succeeded'`.

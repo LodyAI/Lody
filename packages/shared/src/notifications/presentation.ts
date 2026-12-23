@@ -4,7 +4,8 @@ import { z } from 'zod';
 // not pull the loro-mirror graph (via `../schema`) into the renderer boot chunk.
 import { getSessionPullRequestLegacyFields } from '../session-pull-request-meta';
 import type { SessionMeta } from '../schema';
-import { parseGitHubPrNumber } from '../github-url';
+import { resolveProjectRepoLabel } from '../project';
+import { parsePullRequestUrl } from '../pull-request-url';
 
 /** Display context only. It never determines eligibility, identity or routing. */
 export const notificationPresentationSchema = z.object({
@@ -67,13 +68,7 @@ export function notificationProjectName(
   meta: Pick<SessionMeta, 'project' | 'repoFullName'>,
   localProjectName?: string
 ): string | undefined {
-  const project = meta.project;
-  const repo =
-    project?.kind === 'github'
-      ? project.repoFullName
-      : project?.kind === 'local'
-        ? project.githubRepoFullName
-        : meta.repoFullName;
+  const repo = resolveProjectRepoLabel(meta.project, meta.repoFullName);
   return (
     notificationLabel(localProjectName, 64) ??
     notificationLabel(typeof repo === 'string' ? repo.split('/').pop() : undefined, 64)
@@ -95,7 +90,7 @@ function notificationPullRequestNumber(
   }
   if (!latest) return undefined;
   const number =
-    parseGitHubPrNumber(latest.url) ?? getSessionPullRequestLegacyFields(latest).number;
+    parsePullRequestUrl(latest.url)?.number ?? getSessionPullRequestLegacyFields(latest).number;
   return typeof number === 'number' && Number.isSafeInteger(number) && number > 0
     ? number
     : undefined;

@@ -7,8 +7,9 @@
   regenerated. Evolve only by
   [capability declaration or a new ledger](../../specs/e2ee-foundations.md#format-compatibility).
   Ledger records carry composite ML-DSA-65 + ECDSA-P384 signatures and name devices by
-  deviceId; replay verifies them synchronously (WebAssembly ML-DSA, `@noble/curves`
-  P-384 after the shared strict pre-checks). Possession evidence stays off the ledger.
+  deviceId; replay verifies them synchronously (WebAssembly ML-DSA, Node `node:crypto`
+  OpenSSL when available or `@noble/curves` P-384 after the shared strict pre-checks).
+  Possession evidence stays off the ledger.
   Other formats are current-only: no legacy import, conversion or downgrade.
 - Enforce CBOR limits before full expansion or copying; charge shared values by
   expanded size and reject cycles without unbounded traversal.
@@ -21,7 +22,7 @@
   admission and drains HPKE and transport handoffs before wiping private bytes;
   shape-compatible objects never become valid handles.
   Epoch HPKE uses fixed Base X-Wing (`0x647A`, ML-KEM-768 + X25519) / HKDF-SHA256 /
-  ChaCha20Poly1305 (`lody-e2ee/hpke-epoch/v2\0`, outer signature `lody-e2ee/epoch-env/v2\0`)
+  ChaCha20Poly1305 (`lody-e2ee/hpke-epoch/v2\0`, outer signature `lody-e2ee/epoch-env/v3\0`)
   exclusively via `wasm/xwing-hpke` (rebuilt only by its `build.mjs`, using
   `XWingRejectNonContrib`). There is no pure-JS fallback for X-Wing private-key
   operations; without WebAssembly, X-Wing operations fail closed (`isWebAssemblyCryptoAvailable()`
@@ -35,8 +36,9 @@
   public key. Every P-384 verifier first requires a 97-byte on-curve point with coordinates
   below p and a 96-byte `r||s` with 1 ≤ r < n, 1 ≤ s ≤ (n−1)/2; signers emit low-S
   (`test/pq-signature.test.ts`).
-  Composite verification takes its own copy of key, ctx, message and signature at
-  entry; ML-DSA, P-384 and the success cache all use that copy. Only a complete
+  Asynchronous composite verification takes its own copy of key, ctx, message and
+  signature at entry; ML-DSA, P-384 and the success cache all use that copy. The
+  synchronous form reads its input without suspending and never writes the cache. Only a complete
   asynchronous verification (WebAssembly ML-DSA plus WebCrypto ECDSA after the strict
   pre-checks) adds an exact tuple to the bounded success cache that synchronous replay
   consults. A cache hit proves the mathematics only, never permission or authority.
@@ -44,21 +46,23 @@
   (cryptography + dilithium-py) written from the byte layouts; never regenerate it
   from this code.
 - Byte wrappers own copies. Epoch keys have no public byte export; private keys
-  stay with the platform. The single exception is `EngineKeyringSync`
-  (`installIntoEngineKeyring` in the native engine Spec): it copies verified epoch
+  stay with the platform. The single exception is `EngineKeyringSync`: it copies verified epoch
   keys and admitted public keys only into the local native engine connection of
   the same installation, through `EngineKeyringSink` and its binary install
   frames, and wipes every copy on every exit. The platform installs its own
-  writer seed; the library never sees it. The engine exposes content sealing and
+  derived P-384 device signing key; the library never sees it. The engine exposes content sealing and
   opening only: it never signs ledger or governance records, never returns key
   material and never becomes ledger authority. Every key copy and plaintext buffer is disposed with
   `acquireUseRelease`; native calls are uninterruptible.
 - Ledger authority starts only at caller-pinned genesis plus expected head/count,
   or a module-created view. `VerifiedLedger` is the only source of ledger state
-  for workflows; it remembers genuine views even when the pin write fails.
+  for the key workflows (install, receive, repair, distribute, publish, engine keyring);
+  it remembers genuine views even when the pin write fails. New workflows must use it too.
 - Historical attribution and epoch packets come only from verified views.
   Revocation keeps old author identity but grants no current write permission;
-  Recovery and Guest never write; active devices may seal a retained published epoch.
+  Recovery and Guest never write; active writer devices may seal a retained published,
+  non-abandoned epoch. With `writeEpoch: 'current'` the Streams binding does so only within the
+  fifteen-minute budget.
   rotationRequired only advises administrators and must not block new seals.
 - Documents: current write checks precede encryption and repeat after
   signing; historical signature evidence is neither permission nor AEAD validity.
@@ -68,25 +72,28 @@
   genuine current writer, submitting signer, resource/model/epoch and the complete
   original before forwarding. Snapshot publication keeps exact signer/offset/digest
   identities; uncertain native outcomes stay Pending; one owner serializes writes.
-- Realtime content primitives compose only existing v0 purposes 7/8/9. Their
+- Realtime content primitives compose only content purposes 7/8/9/11. Their
   resource and expected signer come from independently trusted caller context;
   opaque payload authentication grants no membership, freshness or execution
   authority. Keep application body codecs, target binding and send/rotation gates
   in the authorized integration; never expand `sealDocument` for these purposes.
-- Machine-sharing policies remain independent of ledger records. Execution requires
-  the current machine owner's historically admitted personal-device signature on the latest
-  service-accepted v4 policy (composite-signed with signer key bundle); revocation prompts review without withdrawing its grants.
+- Machine-sharing policies remain independent of ledger records. Execution by
+  another member requires the current machine owner's historically admitted personal-device signature on the latest
+  service-accepted v4 policy (composite-signed with signer key bundle);
+  the owner's own membership needs no policy. Signer revocation prompts review without withdrawing its grants.
   New seals/commits still require an active owner device. Local high-water pins reject rollback and
   same-revision forks; parent digests order server CAS writes, not client history proofs. Generation evidence qualifies
   the current machine from its verified ledger state (`generationId`); removal
   starts a new signed resource, while atomic replacement preserves its root.
   Hosts own latest-head freshness,
   resource-bound durable pins and actual local-project resolution. See the
-  [sharing proposal](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
-- An epoch key leaves a device only as an epoch envelope from `prepareEpochEnvelope`:
+  [sharing proposal](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
+- Apart from history packets, which carry the base epoch key encrypted under the new key
+  in the ledger, an epoch key leaves a device only as an epoch envelope from `prepareEpochEnvelope`:
   rotation staging (tags 7, 8, 11, 12, 16), redistribution, join and account-pairing
   deliveries all reach it, and its recipient must be a current device of a genuine
-  `LedgerView` at the current epoch. Cloud machines (tags 14–16) are never devices:
+  `LedgerView` at the current epoch (for rotation staging, the verified view that the
+  signed candidate record produces). Cloud machines (tags 14–16) are never devices:
   they receive no epoch key and sign no record, including tag 13. No genuine view (replay, snapshot or retained
   restore) contains or passes an unsupported capability declaration: each stops with
   `upgrade-required`. Therefore a device admitted after such a declaration (for
@@ -99,8 +106,9 @@
   `LedgerPinStore.upgradeRequired` halt (position and hash of the record or snapshot head
   that stopped verification) makes `VerifiedLedger.current()` refuse, even for an older
   verified view, across restarts and for every instance over the same store (each
-  authorization reads the persisted value). Only a continuous view that verified that
-  exact record at that position clears it; a different, longer history never does.
+  authorization reads the persisted value). For a continuously replayed ledger, only a view
+  that verified that exact record at that position clears it; a different, longer history
+  never does. This guarantee does not cover checkpoint joins yet.
   Clearing removes only that exact halt: a later halt recorded meanwhile is kept.
   A higher snapshot, manifest or retained-state version is `upgrade-required` too. Hosts then authorize no execution intent or schedule, serve no
   machine RPC, accept no new content frame and deliver no key. Outbound they seal or

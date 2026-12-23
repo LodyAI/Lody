@@ -1,7 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import { radius } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import type { Mention, MentionChip } from './mention-root';
 
 const styles = stylex.create({

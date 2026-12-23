@@ -12,6 +12,7 @@ import {
   settingsActionIntentAtom,
   settingsActiveTabAtom,
   settingsDialogOpenAtom,
+  settingsEncryptionSectionAtom,
   settingsLocationAtom,
   settingsMachineOwnerFilterAtom,
   settingsSelectedMachineIdAtom,
@@ -55,6 +56,16 @@ function Probe() {
         }
       />
       <button type="button" data-testid="plain" onClick={() => openSettings('agents')} />
+      <button
+        type="button"
+        data-testid="recovery"
+        onClick={() => openSettings('encryption', { encryptionSection: 'recovery' })}
+      />
+      <button
+        type="button"
+        data-testid="devices"
+        onClick={() => openSettings('encryption', { encryptionSection: 'devices' })}
+      />
       <button
         type="button"
         data-testid="owner"
@@ -157,6 +168,20 @@ describe('useOpenSettings', () => {
     const store = await renderProbe();
     await click('action-machine');
     expect(store.get(settingsSelectedMachineIdAtom)).toBe('machine-9');
+  });
+
+  it('restores the requested Encryption section when navigating within the same tab', async () => {
+    const store = await renderProbe();
+    await click('recovery');
+    await click('devices');
+    expect(store.get(settingsEncryptionSectionAtom)).toBe('devices');
+
+    store.set(moveDesktopSettingsHistoryAtom, 'back');
+    expect(store.get(settingsActiveTabAtom)).toBe('encryption');
+    expect(store.get(settingsEncryptionSectionAtom)).toBe('recovery');
+
+    store.set(moveDesktopSettingsHistoryAtom, 'forward');
+    expect(store.get(settingsEncryptionSectionAtom)).toBe('devices');
   });
 
   it('restores a destination with its context and discards forward history after a new visit', async () => {

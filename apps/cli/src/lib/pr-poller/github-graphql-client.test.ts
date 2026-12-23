@@ -95,6 +95,144 @@ describe('parsePrPollBatchResponse', () => {
     });
   });
 
+  it('sets queuedForMerge from isInMergeQueue only on open PRs', () => {
+    const body = successFixtureBody();
+    body.data.repository.p0 = prNode(101, { isInMergeQueue: true, mergeQueueEntry: null });
+    body.data.repository.p1 = prNode(102, {
+      isDraft: true,
+      isInMergeQueue: true,
+      mergeQueueEntry: { id: 'stale-entry' },
+      mergeable: null,
+      mergeStateStatus: 'DRAFT',
+    });
+    const result = parsePrPollBatchResponse(body, makeBatch());
+    expect(result.kind).toBe('success');
+    if (result.kind !== 'success') return;
+    expect(result.batch.pullRequests[0]?.pr).toMatchObject({
+      status: 'open',
+      queuedForMerge: true,
+    });
+    expect(result.batch.pullRequests[1]?.pr?.queuedForMerge).toBeUndefined();
+  });
+
+  it('surfaces merge queue check failures and conflicts while still in the merge queue', () => {
+    const body = successFixtureBody();
+    body.data.repository.p0 = prNode(101, {
+      isInMergeQueue: true,
+      mergeQueueEntry: {
+        id: 'mq-1',
+        state: 'UNMERGEABLE',
+        headCommit: {
+          oid: 'deadbeef'.repeat(5),
+          statusCheckRollup: { state: 'FAILURE' },
+        },
+      },
+    });
+    body.data.repository.p1 = prNode(102, {
+      isInMergeQueue: true,
+      mergeStateStatus: 'DIRTY',
+      mergeQueueEntry: { id: 'mq-2', state: 'UNMERGEABLE' },
+    });
+    const result = parsePrPollBatchResponse(body, makeBatch());
+    expect(result.kind).toBe('success');
+    if (result.kind !== 'success') return;
+    expect(result.batch.pullRequests[0]?.pr).toMatchObject({
+      status: 'open',
+      queuedForMerge: true,
+      ciState: 'f',
+      mergeQueueFailure: { commitSha: 'deadbeef'.repeat(5) },
+    });
+    expect(result.batch.pullRequests[1]?.pr).toMatchObject({
+      status: 'open',
+      mergeState: 'd',
+    });
+    expect(result.batch.pullRequests[1]?.pr?.queuedForMerge).toBeUndefined();
+    expect(result.batch.pullRequests[1]?.pr?.mergeQueueFailure).toBeUndefined();
+  });
+
+  it('surfaces merge queue check failures after ejection even when PR head checks succeeded', () => {
+    const body = successFixtureBody();
+    body.data.repository.p0 = prNode(101, {
+      isInMergeQueue: false,
+      mergeQueueEntry: null,
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+      timelineItems: {
+        nodes: [
+          {
+            __typename: 'RemovedFromMergeQueueEvent',
+            reason: 'failed_checks',
+            beforeCommit: {
+              oid: '492301670def7bdc5bee501d8b44f34e2bb8c30c',
+              statusCheckRollup: { state: 'FAILURE' },
+            },
+          },
+        ],
+      },
+    });
+    body.data.repository.p1 = prNode(102, {
+      isInMergeQueue: false,
+      mergeQueueEntry: null,
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+      timelineItems: {
+        nodes: [
+          {
+            __typename: 'RemovedFromMergeQueueEvent',
+            reason: 'manual',
+            beforeCommit: {
+              oid: '1111111111111111111111111111111111111111',
+              statusCheckRollup: { state: 'FAILURE' },
+            },
+          },
+        ],
+      },
+    });
+    const result = parsePrPollBatchResponse(body, makeBatch());
+    expect(result.kind).toBe('success');
+    if (result.kind !== 'success') return;
+    expect(result.batch.pullRequests[0]?.pr).toMatchObject({
+      status: 'open',
+      ciState: 'f',
+      mergeQueueFailure: { commitSha: '492301670def7bdc5bee501d8b44f34e2bb8c30c' },
+    });
+    expect(result.batch.pullRequests[0]?.pr?.queuedForMerge).toBeUndefined();
+    expect(result.batch.pullRequests[1]?.pr).toMatchObject({
+      status: 'open',
+      ciState: 's',
+    });
+    expect(result.batch.pullRequests[1]?.pr?.mergeQueueFailure).toBeUndefined();
+  });
+
+  it('clears merge queue failure once a new commit is pushed and maps conflict ejections to dirty', () => {
+    const body = successFixtureBody();
+    body.data.repository.p0 = prNode(101, {
+      isInMergeQueue: false,
+      mergeQueueEntry: null,
+      timelineItems: {
+        nodes: [{ __typename: 'PullRequestCommit' }],
+      },
+    });
+    body.data.repository.p1 = prNode(102, {
+      isInMergeQueue: false,
+      mergeQueueEntry: null,
+      timelineItems: {
+        nodes: [
+          {
+            __typename: 'RemovedFromMergeQueueEvent',
+            reason: 'merge_conflict',
+            beforeCommit: null,
+          },
+        ],
+      },
+    });
+    const result = parsePrPollBatchResponse(body, makeBatch());
+    expect(result.kind).toBe('success');
+    if (result.kind !== 'success') return;
+    expect(result.batch.pullRequests[0]?.pr?.ciState).toBe('s');
+    expect(result.batch.pullRequests[0]?.pr?.mergeQueueFailure).toBeUndefined();
+    expect(result.batch.pullRequests[1]?.pr?.mergeState).toBe('d');
+    expect(result.batch.pullRequests[1]?.pr?.mergeQueueFailure).toBeUndefined();
+  });
+
   it('a per-alias null (deleted/moved PR) is a CONFIRMED missing PR (ok: true)', () => {
     const body = successFixtureBody();
     (body.data.repository as Record<string, unknown>).p1 = null;

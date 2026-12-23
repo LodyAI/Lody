@@ -523,7 +523,7 @@ describe('turn-scoped reverse chat rejection', () => {
           } as never,
           { id: 'workspace-id', name: 'Workspace', slug: 'workspace', role: 'owner' },
           // An ordinary workspace: recovery keeps its existing, unencrypted path.
-          { isEncryptedWorkspace: () => false } as never,
+          { isEncryptedWorkspace: () => false, repo: { getMeta: () => undefined } } as never,
           'Recovered work',
           {
             workspaceMetaPrewriteSatisfied: true,

@@ -229,7 +229,7 @@ it('keeps encrypted Code Collab available while its runtime is starting', async 
 });
 
 it.each([false, true])(
-  'keeps unsupported remote provider controls fenced despite signed RPC support (%s)',
+  "keeps another owner's remote provider controls fenced despite signed RPC support (%s)",
   async (protectedRpcAvailable) => {
     const store = encryptedStore();
     store.set(runtimeAtom, {
@@ -240,19 +240,22 @@ it.each([false, true])(
       workspaceSlug: 'encrypted',
     } as unknown as WorkspaceRuntime);
     store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
-    const machine = { id: 'remote', name: 'Remote machine' };
+    const machine = { id: 'remote', name: 'Remote machine', ownerUserId: 'another-user' };
+    const config = { id: 'agent', machineId: 'remote', name: 'Release helper', env: {} };
     await act(async () =>
       root.render(
         <Provider store={store}>
           <MachineDetailPane {...({ machine, isLocal: false } as never)} />
-          <MachineProvidersSection {...({ machine } as never)} />
+          <MachineProvidersSection {...({ machine, configs: [config] } as never)} />
         </Provider>
       )
     );
     const notices = [...container.querySelectorAll('[role="status"]')];
-    expect(notices.map((item) => item.textContent)).toEqual(
-      Array(2).fill('Encrypted workspaces do not yet support remote machine operations.')
-    );
+    expect(notices.map((item) => item.textContent)).toEqual([
+      'Encrypted workspaces do not yet support remote machine operations.',
+      'Only the owner of Remote machine can add or change its Agents. Ask them, or use a machine of your own.',
+    ]);
+    expect(container.querySelector('li')?.textContent).toBe('Release helper');
     expect(container.querySelector('button')).toBeNull();
   }
 );
@@ -302,11 +305,11 @@ it('shares a scheduled draft through observer replacement and preserves it after
     return (
       <div data-observer={label}>
         <output>
-          {state.at ?? 'empty'}:{String(state.saving)}
+          {state.at ?? 'empty'}:{String(state.saving)}:{state.repeat?.every ?? 'once'}
         </output>
         <button
           onClick={() => {
-            state.apply(at);
+            state.apply({ at, repeat: { every: 3, unit: 'days' } });
             state.setSaving(true);
           }}
         >
@@ -331,18 +334,18 @@ it('shares a scheduled draft through observer replacement and preserves it after
     container.querySelector<HTMLButtonElement>('[data-observer="first"] button')!.click()
   );
   expect([...container.querySelectorAll('output')].map((node) => node.textContent)).toEqual([
-    `${at}:true`,
-    `${at}:true`,
+    `${at}:true:3`,
+    `${at}:true:3`,
   ]);
   await renderObservers(false, true);
   await renderObservers(true, true);
   expect([...container.querySelectorAll('output')].map((node) => node.textContent)).toEqual([
-    `${at}:true`,
-    `${at}:true`,
+    `${at}:true:3`,
+    `${at}:true:3`,
   ]);
   await renderObservers(false, false);
   await renderObservers(true, false);
-  expect(container.querySelector('output')!.textContent).toBe(`${at}:false`);
+  expect(container.querySelector('output')!.textContent).toBe(`${at}:false:3`);
 });
 
 it('enables scheduled messages on a hosted Cloud Machine owned by a workspace service account while blocking unowned private machines', async () => {

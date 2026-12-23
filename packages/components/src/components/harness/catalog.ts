@@ -1,15 +1,11 @@
 /* Presentation types and pairing choices. Provider availability comes from Sorbet. */
 
-/** The product the copy and shell name. */
-export const BRAND = 'Lody';
-export const CLI = 'lody';
-
 export type DeviceKind = 'laptop' | 'desktop' | 'server' | 'cloud';
 export type DeviceStatus = 'online' | 'idle' | 'offline';
 
 /**
  * The drawn machine row. `id` is the machine's `MachineId` — the harness
- * store keys selection and per-device overrides by it. `MachineViewMeta`
+ * store keys selection and setup progress by it. `MachineViewMeta`
  * carries no `arch`, so the drawn "System" fact is the OS label alone.
  */
 export interface Device {
@@ -73,6 +69,20 @@ export function providerRows(
   return [...rows.values()];
 }
 
+/**
+ * Rows whose two auth methods are really two different backends, so their
+ * method names cannot explain the choice. Absent ids keep the method summary.
+ */
+const PROVIDER_SUBTITLE_KEY: Readonly<Record<string, string | undefined>> = {
+  openai: 'harness.providers.subtitle.openai',
+  'openai-codex': 'harness.providers.subtitle.openaiCodex',
+};
+
+/** The i18n key that describes this row's sign-in choice, when one exists. */
+export function providerSubtitleKey(providerId: string): string | undefined {
+  return PROVIDER_SUBTITLE_KEY[providerId];
+}
+
 export type Autonomy = 'ask' | 'smart' | 'auto';
 
 /**
@@ -101,9 +111,6 @@ export const AUTONOMY: { id: Autonomy; title: string; body: string; example: str
   },
 ];
 
-export type FsScope = 'workspace' | 'home' | 'full';
-export type Network = 'off' | 'allowlist' | 'on';
-
 export const GUARDED_ACTIONS: { id: string; label: string }[] = [
   { id: 'push', label: 'git push' },
   { id: 'delete', label: 'Delete files' },
@@ -112,10 +119,3 @@ export const GUARDED_ACTIONS: { id: string; label: string }[] = [
   { id: 'spend', label: 'Spend money' },
   { id: 'deploy', label: 'Deploy' },
 ];
-
-/**
- * The stored effort pick. The values an agent advertises are its own
- * (`minimal`..`max` on some, `low`..`ultra` on others), so this is any option
- * value — the classic ladder stays as the type's documentation.
- */
-export type Effort = string;

@@ -3,8 +3,8 @@
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 Scoped rules live in `app/`, `components/`, `content/`, `lib/`, `public/`,
 `scripts/`, and `src/` — each has its own `AGENTS.md` and is read alongside this
-file. The directory map, component responsibilities, and the landing visual
-tuning shortcut are in [`README.md`](README.md).
+file. The directory map, component responsibilities, and the landing
+visual checks are in [`README.md`](README.md).
 
 ## Invariants
 
@@ -15,30 +15,24 @@ tuning shortcut are in [`README.md`](README.md).
 - Content SSOT for docs/blog/changelog/legal is `content/**`. Edit those MDX
   files directly. Public document images and compatibility files are tracked in
   `public/_docs-assets/` and `public/.well-known/`.
-- Ordinary site HTTPS navigation (marketing, docs, auth, invite, share, and recovery)
-  must remain in the browser. The global head owns an app-id-only iOS Smart App Banner;
-  never add an `app-argument`. `public/.well-known/apple-app-site-association` grants
-  recovery `webcredentials` and strictly conversation-scoped mobile `applinks`
-  (`/<workspaceSlug>/sessions/<sessionId>` only, excluding reserved prefixes);
-  `public/.well-known/assetlinks.json` authorizes `ai.lody.android` for the same
-  conversation-only App Links.
+- Ordinary site HTTPS links stay in the browser. Keep the iOS Smart App Banner
+  app-id-only. For conversation-only native links and recovery credentials,
+  follow [domain association policy](public/AGENTS.md#domain-association-policy).
 
-## Marketing shell (pricing / download / changelog)
+## Public pages
 
-- These pages use `marketing-shell`: ice ink, restrained aqua, **seamless nav**
-  (gradient fade — no frosted bar / hard divider), `--mkt-panel-*` frosted panels on the
-  shared ~208 navy-teal atmosphere hue. Light and dark are both supported.
-- Ambient field: `components/marketing-atmosphere.tsx` (GLSL in
-  `marketing-atmosphere-shaders.ts`) — one fixed full-screen WebGL field with `uTheme`
-  (tracks `html.dark`), mid-density caustics, dpr≤1.5, paused on hidden tab; reduced
-  motion and software rasterisers get one still frame; CSS gradient fallback until
-  ready. Texture allocation failure must retain the direct 30fps renderer. Do not fold
-  the two gradient taps feeding `ridge` into a cheaper finite difference — they carry
-  the filigree; the split sampler reads them as exact neighbour texels of the full
-  `warped()` field. Do not lower temporal texture resolution or shader quality as a
-  performance shortcut.
-- The field is **hosted once** via `MarketingAtmosphereHost` in `site-root-provider`
-  (price / download / changelog share one GL context; off-route pauses without teardown).
+- The homepage and SitePage share navigation and both theme palettes.
+  Only the homepage renders SiteFooter.
+  Docs and Blog omit the header light. Other subpages animate only
+  the light overlay while visible, once on touch screens, without WebGL.
+  The homepage shares a water shader across desktop and touch screens.
+  Keep its fallback CSS-only. Respect reduced motion, data saving and
+  constrained hardware. Avoid full-screen blur on scroll.
+- The download route embeds stable version metadata at build time when
+  available. Reserve space even when offline and revalidate in the background.
+- The changelog index uses localized frontmatter summaries. Link every
+  older release under a native month disclosure. Load the matching article
+  body only on its detail route. Preserve links without JavaScript.
 - Pricing content lives in `components/pricing-page.tsx` + `app/pricing.css` (Vue-ported table +
   plans + FAQ). Prerendered HTML keeps standard list pricing (`$8`/seat/mo (`$96`/yr),
   monthly `$10`) so static HTML never depends on a build clock; after mount,
@@ -46,11 +40,9 @@ tuning shortcut are in [`README.md`](README.md).
   `VITE_PUBLIC_PROMO_URL` / `VITE_CONVEX_SITE_URL` (`/api/billing/public-promo`) on `/price`
   and in the narrow strip below `SiteNav` on the landing page, expiring immediately at
   the server-authoritative `endsAt`. Billing toggle animates via `@number-flow/react`
-  (digit odometer) and the billing note swap.
-- Marketing pages (landing/pricing/changelog/download) must stay on `--landing-*` /
-  `--mkt-*` and reference no `fd-` token — check that before moving a component between
-  marketing and reading (blog/docs) surfaces.
-- Nightly uses standalone `/download/nightly` pages and recolors the shared atmosphere.
+  (digit odometer) and updates the billing note.
+- Nightly keeps a separate /download/nightly page, manifest and stable link.
+  SitePage owns the visual treatment in both themes.
 
 ## Content pipeline and build
 
@@ -76,12 +68,8 @@ tuning shortcut are in [`README.md`](README.md).
   on the shared `index-*.css` parse. Docs keep that sheet render-blocking.
   The deployable static build output is `site-docs/out/client`; do not publish the
   SSR server bundle.
-- `src/routeTree.gen.ts`, `public/sitemap.xml`, `public/sitemap-*.xml`, `public/docs-search.json`, `public/llms.txt`,
-  `public/llms-full.txt`, `public/rss.xml`, `public/rss-*.xml`,
-  `lib/blog-reading-time.generated.ts`, and `lib/docs-faq.generated.ts` are
-  generated and ignored. `pretypecheck` runs `tsr generate`; `generate` writes
-  the SEO files. Do not edit or format the generated route tree or generated
-  public SEO files.
+- Leave generated files alone. `pretypecheck` runs `tsr generate` for the route tree.
+  See [generators](scripts/AGENTS.md) and [public assets](public/AGENTS.md).
 
 ## SEO and routing contracts
 
@@ -113,30 +101,16 @@ tuning shortcut are in [`README.md`](README.md).
   `## Часто задаваемые вопросы`) emit FAQPage JSON-LD through `pageHead` (`lib/docs-faq.ts`);
   do not duplicate that FAQ copy in a second catalog.
 
-## Product replica boundary
+## Product previews
 
-- The landing's product demo is a site-owned, display-only replica in
-  `components/landing-replica/`: components take demo data as props and never
-  import the app (`@/*`, `@lody/components`, `@lody/shared`, `@lody/ui`), jotai, i18next,
-  Convex, platform ports, or workers. `scripts/app-boundary.mjs` (in `test`)
-  enforces it. To follow an app change, copy its markup into the replica; app
-  refactors no longer reach the landing on their own. Rationale:
-  [standalone replica note](../.agents/notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md).
-- Keep `next-themes` as a direct dependency (fumadocs re-exports `useTheme`
-  from it; bare transitive resolution fails under pnpm).
-- Docs pages follow the same boundary for previews in `components/docs-replica/`:
-  display-only, synthetic mock data plus the page locale, no app or network
-  imports, and fully rendered in the prerendered HTML. Register the component in
-  `components/mdx.tsx`; rationale:
-  [docs preview note](../.agents/notes/implemented/feature/2026-10-06-docs-embedded-product-previews.md).
-
-## Domain association policy
-
-`public/.well-known/apple-app-site-association` (relative to `site-docs`) carries
-`webcredentials.apps` for recovery passkeys plus `applinks` for
-`YTRMX32C99.ai.lody.mobile` scoped strictly to conversation session URLs
-(`/<workspaceSlug>/sessions/<sessionId>`), excluding reserved landing, locale, auth,
-and `/recovery` prefixes. Never add `appclips` or broad site-wide `applinks`.
-`public/.well-known/assetlinks.json` authorizes `ai.lody.android` with its release
-signing SHA-256 certificate fingerprint(s) for conversation-only Android App Links;
-never commit debug or placeholder fingerprints.
+- Use [synthetic screenshots](context/landing-demos.md) on the homepage.
+  Prerender localized docs previews in `components/docs-replica/` using pure
+  views and the remaining `components/landing-replica/` primitives.
+- Keep the app shell (`@/*`, `@lody/components`, `@lody/shared`), jotai, Convex,
+  Loro/Flock, platform ports and workers out. Keep `scripts/app-boundary.mjs`.
+- Compile `@lody/ui` and `@lody/views` with `@stylexjs/unplugin`. Use
+  `SiteViewsPreviewScope` in `components/views-preview-scope.tsx` for deterministic
+  translations from `lib/views-i18n.generated.ts`. The views check lives in
+  `scripts/check-views-boundary.mjs` at the repository root.
+- Keep `next-themes` as a direct dependency for pnpm resolution of Fumadocs'
+  re-exported `useTheme`.

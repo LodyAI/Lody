@@ -72,6 +72,7 @@ export const useFileWorkspaceTree = (
   const [ready, setReady] = useState(false);
   const [synced, setSynced] = useState(false);
   const [message, setMessage] = useState<string | undefined>();
+  const [treeOwner, setTreeOwner] = useState(provider);
   const [retryNonce, setRetryNonce] = useState(0);
   const retry = useCallback(() => {
     setRetryNonce((nonce) => nonce + 1);
@@ -79,8 +80,9 @@ export const useFileWorkspaceTree = (
 
   useEffect(() => {
     let cancelled = false;
+    setTreeOwner(provider);
+    setState([]);
     if (!enabled || !provider) {
-      setState([]);
       setReady(false);
       setSynced(false);
       setMessage(undefined);
@@ -144,7 +146,6 @@ export const useFileWorkspaceTree = (
     });
 
     if (!receivedFromSubscription) {
-      setState([]);
       setReady(false);
       setSynced(false);
       setMessage(undefined);
@@ -182,6 +183,7 @@ export const useFileWorkspaceTree = (
     };
   }, [enabled, provider, retryNonce]);
 
+  if (treeOwner !== provider || !enabled) return { state: [], ready: false, synced: false, retry };
   return { state, ready, synced, ...(message === undefined ? {} : { message }), retry };
 };
 

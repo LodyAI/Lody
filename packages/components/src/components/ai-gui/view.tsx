@@ -1,12 +1,15 @@
-import { cn } from '@/lib/utils';
+import { assistantItemIndex, assistantSource } from '@/lib/assistant-item-index';
+import { cn } from '@lody/views/lib/cn';
 import { SessionFileImagePreview } from '../sessions/session-file-image-preview';
 import { collectFileDownload } from '@/lib/file-download';
 import { saveBytesAsFile } from '@/lib/download-file';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
+  displayRevision,
   isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
+  normalizePermissionModeId,
   readMessageAuthor,
   type AgentSwitchedMeta,
   type SessionLocalAttachment,
@@ -37,7 +40,8 @@ import {
   themeRadius,
   themeSpace,
 } from '../../style/theme-scale.stylex';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { writePreparedTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard, usePopupWindow } from '@/lib/popup-window-context';
 import {
   type ComponentPropsWithoutRef,
   type ComponentType,
@@ -67,8 +71,10 @@ import {
 } from './message-selection';
 import {
   ZoomableImageViewer,
+  useImageExportContextMenu,
   type ImagePreviewPortalAnchorRef,
 } from '@/components/shared/zoomable-image-viewer';
+import { resolveImageFileNameFromSrc } from '@/lib/image-preview-export';
 import { useIsMessageSendingVisible } from './message-send-status-context';
 import {
   CONVERSATION_OVERSCAN,
@@ -82,6 +88,8 @@ import {
   extractTurnAttachmentMentionItems,
   getCopyTextFromMessageItems,
   getTextContentFromMessageItems,
+  hasCopyableProse,
+  collectReplyText,
   getMessageQuoteEditDraft,
   getUserTextRenderSlice,
   hasTextContentFromMessageItems,
@@ -126,6 +134,8 @@ import {
   parseAskUserQuestionPermissionMeta,
   SESSION_FILE_MAX_COUNT,
   LOCAL_WORKTREE_BASE_WARNING_SOURCES,
+  SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
+  formatGitRefLabel,
   type LocalWorktreeBaseWarningSource,
 } from '@lody/shared';
 import { AskUserQuestionCard } from '@/components/sessions/ask-user-question-card';
@@ -223,6 +233,7 @@ import {
 import {
   buildAssistantTurnRenderLayout,
   isCommandToolCall,
+  isVisibleActivity,
   type AssistantActivityRenderItem,
   type AssistantActivitySummary,
   type AssistantToolCallRenderItem,
@@ -233,6 +244,7 @@ import { isRunning as isSubagentTaskRunning } from './subagent-task-state';
 import { SubagentRunMessageList } from './subagent-run-history';
 import { styles as subagentHistoryStyles } from './subagent-run-history.stylex';
 import { SessionReadonlyContext } from './session-readonly-context';
+import { GenuiSurfaceScopeContext } from './genui/genui-surface-scope-context';
 import { PendingImageMarkupDialog } from '../sessions/pending-image-markup-dialog';
 import type { DocumentSelection } from '@/lib/document-selection';
 import { normalizeSessionLinksForExport } from '@lody/shared/session-link-export';
@@ -271,7 +283,7 @@ import {
 import { withClassName } from '@/lib/stylex';
 import { useTheme } from '@/theme-provider';
 import { conversationSurface } from './surface';
-import { conversation } from './conversation.tokens.stylex';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 import {
   isMessageActionsToggleTap,
   toggleMobileMessageActions,
@@ -282,10 +294,16 @@ import type { TurnIndexRow } from '@/lib/conversation-view';
 import { TurnPlaceholderRow, estimatePlaceholderHeight } from './turn-placeholder-row';
 import {
   CreatedSessionList,
-  getOperationProgressGroup,
   getOperationProgressGroupKind,
   summarizeOperationOutput,
 } from './created-session-list';
+import {
+  SessionSettledInlineNotice,
+  SettledSessionList,
+  isSettledSessionCardItem,
+  parseSessionSettledMeta,
+} from './settled-session-list';
+import { SessionActivityPanel, getSessionActivitySections } from './session-activity-panel';
 import { OperationReplyCard } from './operation-reply-card';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication-panel';
@@ -323,15 +341,25 @@ import {
   MessageTextWithChips,
   type MessageInlineAttachmentChipItem,
 } from '@/components/mentions/message-text-chips';
+import { getMentionKindIcon, MENTION_ICON_CLASS_NAME } from '@/components/mentions/mention-chips';
 import {
-  getMentionKindIcon,
-  MENTION_ICON_CLASS_NAME,
-} from '@/components/mentions/mention-chips';
+  applyQuoteSourceHighlight,
+  findQuoteSourceInMessages,
+  resolveQuoteSourceFromView,
+  type QuoteSourceCandidate,
+  type QuoteSourceMatch,
+} from './message-quote-navigation';
+import {
+  QuoteSourceNavigatorProvider,
+  useQuoteExpandedTarget,
+  type QuoteSourceNavigationRequest,
+} from './quote-source-context';
 import { isNativeIOSAppShell } from '@/lib/native-platform';
 import { Popover, Tooltip } from '@/ui/armed-overlays';
 import { UserAvatar } from '../user-avatar';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
+import { isToolTitleVerb, toolVerbLabel, type ToolVerbStatus } from './tool-verb';
 import { toast } from '@/lib/toast';
 import { SessionPlanBar } from '@/components/sessions/session-plan-bar';
 import { ContainerQueryProvider } from './container-query-provider';
@@ -341,7 +369,12 @@ import {
 } from '@/components/schedules/schedule-proposal-notice';
 import { SessionLimitContinueAction } from '@/components/schedules/quota-continue-action';
 import { isClaudeSessionLimitMessage } from '@/components/schedules/quota-continue';
-import { isOperationSurfaceItem, shouldRenderSystemRowItem } from './message-content-guards';
+import {
+  isOperationSurfaceItem,
+  readLocalWorktreeBaseWarningMeta,
+  shouldRenderSystemRowItem,
+  type LocalWorktreeBaseWarningMeta,
+} from './message-content-guards';
 import {
   getOperationCompletionItems,
   hasVisibleOperationContent,
@@ -363,8 +396,10 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useStableNow } from '@/hooks/use-stable-now';
 import {
   buildAssistantTurnTimingRows,
+  formatAssistantTurnOutputTpsNumber,
   formatSilenceCompact,
   formatTurnClockTime,
+  resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
   type AssistantTurnTimingRow,
@@ -394,7 +429,11 @@ import {
 } from '@/lib/session-chat-search';
 
 import { PluginSessionActions } from '../../plugins/shell-surfaces';
-import { fences, TranscriptMarkdown, TranscriptTool } from '../../plugins/transcript-surfaces';
+import {
+  fenceOrdinal,
+  TranscriptMarkdown,
+  TranscriptTool,
+} from '../../plugins/transcript-surfaces';
 import { eventRefs, toolFact } from '../../plugins/session-events';
 import type { ObservedToolCall } from '@lody/plugin-sdk';
 function useTranscriptTarget(sessionId: SessionId) {
@@ -414,7 +453,7 @@ function PluginMarkdown({
 }: React.ComponentProps<typeof MarkdownBlock> & {
   sessionId: SessionId;
   turnId: string;
-  ordinal: number;
+  ordinal: number | (() => number);
 }) {
   const target = useTranscriptTarget(sessionId);
   return (
@@ -470,7 +509,7 @@ const EMPTY_GALLERY_ENTRIES: readonly SessionImageGalleryEntry[] = [];
  * Colours read the app theme's variables; sizes keep the existing scale.
  * Opacity declarations must match the locked compiler's exact HSL or color-mix
  * expression. Legacy conversions still need per-state visual verification;
- * `style/MIGRATION.md` owns that contract.
+ * `style/README.md` owns that contract.
  *
  * Retained dark variants and child-spacing utilities preserve their current
  * theme selectors, DOM ownership and cascade until those contracts are migrated.
@@ -863,6 +902,12 @@ const viewStyles = stylex.create({
       textDecorationLine: 'underline',
     },
   },
+  noticeOriginLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
 
   retryButton: {
     position: 'relative',
@@ -1135,7 +1180,15 @@ const viewStyles = stylex.create({
     fontWeight: themeFontWeight.medium,
     color: themeColors.foreground,
   },
-  turnConfigValueText: { minWidth: 0, overflowWrap: 'break-word' },
+  /** One line, clipped: measured middle ellipsis (below) shortens long values
+      before paint; the CSS ellipsis is only the no-measure fallback. */
+  turnConfigValueText: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  turnConfigValueTooltip: { [tooltip.maxWidth]: '20rem', overflowWrap: 'anywhere' },
   /** The turn-config trigger's own box: the size the footer gives it. */
   turnConfigButtonSize: {
     height: themeSpace[7],
@@ -1321,8 +1374,9 @@ const viewStyles = stylex.create({
   },
   imageErrorBoxThumbnail: { padding: themeSpace[2] },
   imageErrorBoxFull: { minHeight: themeSpace[24] },
-  imageButtonThumbnail: { display: 'block' },
-  imageButtonFull: { display: 'inline-flex', maxWidth: '100%' },
+  imageButtonThumbnail: { display: 'block', cursor: 'zoom-in' },
+  imageButtonFull: { display: 'inline-flex', maxWidth: '100%', cursor: 'zoom-in' },
+  imageButtonInSelection: { cursor: 'default' },
   imageThumbnail: { objectFit: 'cover' },
   imageFull: {
     display: 'block',
@@ -1536,7 +1590,17 @@ const viewStyles = stylex.create({
     fontWeight: themeFontWeight.medium,
     color: themeColors.mutedForeground,
   },
+  toolImageTrigger: {
+    display: 'block',
+    width: '100%',
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    borderRadius: themeRadius.lg,
+    cursor: 'zoom-in',
+  },
   toolImage: {
+    display: 'block',
     maxHeight: 'calc(var(--spacing) * 80)',
     width: '100%',
     borderRadius: themeRadius.lg,
@@ -1761,7 +1825,7 @@ type AssistantVirtualContent =
       showThoughtLabel: boolean;
       isThinking: boolean;
     }
-  | { kind: 'subagent_tasks' }
+  | { kind: 'subagent_tasks'; tasks: ReturnType<typeof collectSubagentTasks> }
   | {
       kind: 'footer';
       showDuration: boolean;
@@ -1775,7 +1839,10 @@ type AssistantChatVirtualRow = {
   key: string;
   messageIndex: number;
   itemIndex?: number;
-  item: SessionMessageItem;
+  // Shared rows must not pin a historical 20k-item message per append.
+  item: Omit<SessionMessageItem, 'message'> & {
+    message: Pick<SessionHistoryParsed, 'id' | 'finished' | 'acpTurnId'>;
+  };
   content: AssistantVirtualContent;
   isWorkedDetail?: boolean;
   isLastRowForMessage: boolean;
@@ -1976,7 +2043,12 @@ export interface SessionChatStreamViewProps {
   assistantActions?: AssistantMessageAction[];
   assistantActionsMessageId?: string | null;
   onCopyContext?: (messageId: string) => void;
-  onForkLastAssistant?: (turnId: string, destination?: SessionForkDestination) => void;
+  forkDraftUserId?: string;
+  onForkLastAssistant?: (
+    turnId: string,
+    destination?: SessionForkDestination,
+    draft?: string
+  ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
   onForkWorktreeMenuOpen?: () => void;
   forkingAssistantMessageId?: string | null;
@@ -2014,7 +2086,9 @@ export const SessionChatActionContext = createContext<{
   openFileAttachment?: (file: SessionFilePayload, sessionId: SessionId) => boolean;
   openLocalFile?: (path: string, options?: { pathKind: 'canonical' }) => void;
   copyContext?: (messageId: string) => void;
+  forkForEdit?: SessionChatStreamViewProps['onForkLastAssistant'];
 }>({});
+const ForkDraftSourceContext = createContext<string | undefined>(undefined);
 const SessionImagePreviewContext = createContext<{
   openImagePreview: (imageKey: string) => void;
 } | null>(null);
@@ -2204,38 +2278,94 @@ const getModelProvider = (modelInfo?: { modelId?: string; name?: string }): Mode
 const formatAssistantModelBaseName = (modelInfo: { name?: string }): string =>
   stripRecommended(modelInfo.name ?? '');
 
-const humanizeConfigKey = (key: string): string => {
-  const known: Record<string, string> = {
-    reasoning_effort: 'Reasoning',
-    effort: 'Reasoning',
-    thought_level: 'Reasoning',
-    'fast-mode': 'Fast mode',
-    fast: 'Fast mode',
-    collaboration_mode: 'Plan mode',
-    mode: 'Mode',
+type ConfigRowTranslate = (key: string, defaultValue: string) => string;
+
+const humanizeConfigKey = (key: string, t: ConfigRowTranslate): string => {
+  const reasoning = () => t('chat.runConfig.reasoningLabel', 'Reasoning');
+  const fastMode = () => t('chat.runConfig.config.fastMode.label', 'Fast mode');
+  const planMode = () => t('chat.runConfig.config.planMode.label', 'Plan mode');
+  const known: Record<string, () => string> = {
+    reasoning_effort: reasoning,
+    effort: reasoning,
+    thought_level: reasoning,
+    'fast-mode': fastMode,
+    fast: fastMode,
+    collaboration_mode: planMode,
+    plan_mode: planMode,
+    'behavior:plan': planMode,
+    'behavior:prompt_suggestion': () =>
+      t('chat.runConfig.config.promptSuggestions.label', 'Prompt suggestions'),
+    permission_mode: () => t('chat.runConfig.permissionLabel', 'Permission'),
+    mode: () => t('chat.runConfig.modeLabel', 'Mode'),
   };
-  if (known[key]) return known[key];
+  const knownLabel = known[key];
+  if (knownLabel) return knownLabel();
   return key
+    .replace(/^[a-z0-9_-]+:/i, '')
     .replace(/[-_]/g, ' ')
     .replace(/([a-z])([A-Z])/g, '$1 $2')
     .replace(/\b\w/g, (c) => c.toUpperCase());
 };
 
-const formatConfigValue = (value: AcpConfigOptionValue): string => {
-  if (typeof value === 'boolean') return value ? 'On' : 'Off';
+const formatReasoningValue = (raw: string, t: ConfigRowTranslate): string => {
+  const s = raw.trim();
+  const lower = s.toLowerCase();
+  if (lower === 'xhigh') return t('chat.runConfig.effort.xhigh', 'X-High');
+  if (s !== lower) return s;
+  switch (lower) {
+    case 'minimal':
+      return t('chat.runConfig.effort.minimal', 'Minimal');
+    case 'low':
+      return t('chat.runConfig.effort.low', 'Low');
+    case 'medium':
+      return t('chat.runConfig.effort.medium', 'Medium');
+    case 'high':
+      return t('chat.runConfig.effort.high', 'High');
+    case 'max':
+      return t('chat.runConfig.effort.max', 'Max');
+    case 'ultra':
+      return t('chat.runConfig.effort.ultra', 'Ultra');
+    default:
+      return s;
+  }
+};
+
+const formatConfigValue = (
+  value: AcpConfigOptionValue,
+  t: ConfigRowTranslate,
+  configId?: string
+): string => {
+  const on = () => t('chat.runConfig.value.on', 'On');
+  const off = () => t('chat.runConfig.value.off', 'Off');
+  const fullAccess = () => t('chat.runConfig.permissionMode.fullAccess.label', 'Full access');
+  if (typeof value === 'boolean') return value ? on() : off();
   const s = String(value).trim();
   if (!s) return '—';
   const lower = s.toLowerCase();
-  if (lower === 'on' || lower === 'true') return 'On';
-  if (lower === 'off' || lower === 'false') return 'Off';
+  if (lower === 'on' || lower === 'true') return on();
+  if (lower === 'off' || lower === 'false') return off();
+  if (configId === 'permission_mode') {
+    if (s === 'agent-full-access' || s === 'full-access') return fullAccess();
+    if (s === 'agent-auto-review' || s === 'auto') {
+      return t('chat.runConfig.permissionMode.automaticReview.label', 'Automatic review');
+    }
+    if (s === 'ask') return t('chat.runConfig.permissionMode.askFirst.label', 'Ask first');
+  }
+  if (s === 'agent-full-access') return fullAccess();
+  if (s === 'agent-auto-review') {
+    return t('chat.runConfig.permissionMode.autoReview.label', 'Auto review');
+  }
   return s;
 };
 
-const humanizeModeId = (modeId: string): string => {
-  if (modeId === 'default') return 'Default';
-  if (modeId === 'plan') return 'Plan';
-  if (modeId === 'acceptEdits') return 'Accept edits';
-  return humanizeConfigKey(modeId);
+const humanizeModeId = (modeId: string, t: ConfigRowTranslate): string => {
+  const normalized = normalizePermissionModeId(modeId);
+  if (normalized === 'default') return t('chat.runConfig.value.default', 'Default');
+  if (normalized === 'plan') return t('chat.runConfig.config.plan.label', 'Plan');
+  if (normalized === 'accept-edits') {
+    return t('chat.runConfig.permissionMode.acceptEdits.label', 'Accept edits');
+  }
+  return humanizeConfigKey(modeId, t);
 };
 
 export type AssistantTurnConfigRow = { label: string; value: string };
@@ -2246,12 +2376,16 @@ export type AssistantTurnConfigRow = { label: string; value: string };
  * user turn — plus model + thought level recorded on modelInfo.
  */
 export const buildAssistantTurnConfigRows = (
-  modelInfo?: {
-    name?: string;
-    modelId?: string;
-    _meta?: Record<string, unknown> | null;
-  } | null,
-  inputConfig?: SessionTurnInputConfig | null
+  modelInfo:
+    | {
+        name?: string;
+        modelId?: string;
+        _meta?: Record<string, unknown> | null;
+      }
+    | null
+    | undefined,
+  inputConfig: SessionTurnInputConfig | null | undefined,
+  t: ConfigRowTranslate
 ): AssistantTurnConfigRow[] => {
   const rows: AssistantTurnConfigRow[] = [];
   const seen = new Set<string>();
@@ -2263,17 +2397,19 @@ export const buildAssistantTurnConfigRows = (
     seen.add(key);
     rows.push({ label, value: v });
   };
+  const reasoningLabel = t('chat.runConfig.reasoningLabel', 'Reasoning');
+  const planModeLabel = t('chat.runConfig.config.planMode.label', 'Plan mode');
 
   const modelName = modelInfo ? formatAssistantModelBaseName(modelInfo) : '';
-  push('Model', modelName || undefined);
+  push(t('chat.runConfig.modelLabel', 'Model'), modelName || undefined);
 
   if (inputConfig?.modeId) {
-    push('Mode', humanizeModeId(inputConfig.modeId));
+    push(t('chat.runConfig.modeLabel', 'Mode'), humanizeModeId(inputConfig.modeId, t));
   }
 
   const thoughtMeta = modelInfo?._meta?.[MODEL_THOUGHT_LEVEL_META_KEY];
   if (typeof thoughtMeta === 'string') {
-    push('Reasoning', thoughtMeta);
+    push(reasoningLabel, formatReasoningValue(thoughtMeta, t));
   }
 
   const cov = inputConfig?.configOptionValues;
@@ -2285,26 +2421,35 @@ export const buildAssistantTurnConfigRows = (
         configId === 'effort' ||
         configId === 'thought_level'
       ) {
-        push('Reasoning', formatConfigValue(raw as AcpConfigOptionValue));
+        push(
+          reasoningLabel,
+          formatReasoningValue(formatConfigValue(raw as AcpConfigOptionValue, t), t)
+        );
         continue;
       }
       if (isAcpFastModeConfigId(configId)) {
-        push('Fast mode', formatConfigValue(raw as AcpConfigOptionValue));
+        push(
+          t('chat.runConfig.config.fastMode.label', 'Fast mode'),
+          formatConfigValue(raw as AcpConfigOptionValue, t, configId)
+        );
         continue;
       }
       if (isAcpPlanModeConfigOption({ id: configId, category: configId })) {
-        push('Plan mode', formatConfigValue(raw as AcpConfigOptionValue));
+        push(planModeLabel, formatConfigValue(raw as AcpConfigOptionValue, t, configId));
         continue;
       }
       // Surface every other config so the popover is complete.
       if (configId === 'model' || configId.endsWith('/model')) continue;
-      push(humanizeConfigKey(configId), formatConfigValue(raw as AcpConfigOptionValue));
+      push(
+        humanizeConfigKey(configId, t),
+        formatConfigValue(raw as AcpConfigOptionValue, t, configId)
+      );
     }
   }
 
   // Plan expressed only as permission mode.
   if (inputConfig?.modeId === 'plan') {
-    push('Plan mode', 'On');
+    push(planModeLabel, t('chat.runConfig.value.on', 'On'));
   }
 
   return rows;
@@ -2391,7 +2536,11 @@ const ChatItem = memo(function ChatItem({
           conversationSurface.message,
           msg.role === 'user' && conversationSurface.userMessage,
           msg.role === 'system' &&
-            msg.items.some(isOperationSurfaceItem) &&
+            msg.items.some(
+              (entryItem) =>
+                isOperationSurfaceItem(entryItem) ||
+                isSettledSessionCardItem(entryItem, item.sessionId)
+            ) &&
             conversationSurface.operationSurface
         )}
       >
@@ -2471,7 +2620,7 @@ const shouldRenderAssistantFooter = ({
   if (message.finished !== true) return false;
   const visibleContentItems = renderEntries.map((entry) => entry.content);
   return (
-    getTextContentFromMessageItems(visibleContentItems).trim().length > 0 ||
+    hasCopyableProse(visibleContentItems) ||
     fileDiffs.length > 0 ||
     hasAssistantTurnConfigInfo(message) ||
     (typeof message.endedAt === 'number' && Number.isFinite(message.endedAt)) ||
@@ -2496,9 +2645,16 @@ const assistantTurnLayoutCache = new WeakMap<SessionHistoryParsed, AssistantTurn
 const getAssistantTurnLayout = (message: SessionHistoryParsed): AssistantTurnLayout => {
   const cached = assistantTurnLayoutCache.get(message);
   if (cached) return cached;
+  const tasks = assistantItemIndex(message.items)?.taskIndices;
   const layout: AssistantTurnLayout = {
     ...buildAssistantTurnRenderLayout(message.id, message.items, message.finished === true),
-    subagentTasks: collectSubagentTasks(message.items),
+    subagentTasks:
+      tasks?.length === 0
+        ? EMPTY_SUBAGENT_TASKS
+        : collectSubagentTasks(
+            message.items,
+            tasks?.map((i) => message.items[i]!)
+          ),
   };
   assistantTurnLayoutCache.set(message, layout);
   return layout;
@@ -2524,6 +2680,26 @@ type AssistantTurnRowsCacheEntry = {
   nextIsUser: boolean;
 };
 const assistantTurnRowsCache = new WeakMap<SessionMessageItem, AssistantTurnRowsCacheEntry>();
+
+// A tail splice can only resume at ordinary text. It cannot change the preceding
+// activity group or the position of the worked header. Rebuild that last
+// block too, since it may lose its last-row spacing on append.
+type LiveRows = {
+  rows: AssistantChatVirtualRow[];
+  tailRow: number;
+  tailBlock: number;
+  preceding?: AssistantTurnRenderBlock;
+  // Group keys and positions are stable for ordinary prose growth and
+  // same-kind tool updates. Folded groups have no mounted row to replace.
+  groupRows: Map<string, number>;
+  bodyEnd: number;
+  expansion?: BubbleExpandState;
+};
+const liveRows = new WeakMap<readonly unknown[], LiveRows>();
+const ordinaryProse = (block: AssistantTurnRenderBlock | undefined) =>
+  block?.kind === 'content' &&
+  block.entry.content.type === 'text' &&
+  block.entry.content.messagePhase !== 'commentary';
 
 // Exported for tests only (chat-virtual-rows-identity.test.ts).
 export const buildChatVirtualRows = ({
@@ -2573,14 +2749,13 @@ export const buildChatVirtualRows = ({
       continue;
     if (item.message.role !== 'assistant') {
       const groupedItems = [item];
-      const progressGroup = groupCreatedSessions ? getOperationProgressGroup(item.message) : null;
-      if (progressGroup) {
+      if (groupCreatedSessions && getSessionActivitySections(item.message, item.sessionId)) {
         while (position + 1 < items.length) {
           const next = items[position + 1];
           if (
             next?.type !== 'message' ||
             next.sessionId !== item.sessionId ||
-            getOperationProgressGroup(next.message)?.kind !== progressGroup.kind
+            !getSessionActivitySections(next.message, next.sessionId)
           )
             break;
           groupedItems.push(next);
@@ -2643,7 +2818,8 @@ export const buildChatVirtualRows = ({
       continue;
     }
 
-    const { blocks, segments, entries, subagentTasks } = getAssistantTurnLayout(message);
+    const { blocks, segments, entries, subagentTasks, changedGroups } =
+      getAssistantTurnLayout(message);
     const cachedState = selectionLayout?.expandState ?? getExpandState(message.id);
     const cachedExpansion = cachedState.expandedGroups;
     // Collapse into a "Worked for …" summary ONLY when the turn both finished and
@@ -2662,14 +2838,60 @@ export const buildChatVirtualRows = ({
     const isTurnFinished = selectionLayout?.finished ?? message.finished === true;
     // Subagent tasks are message-scoped, so they ride the LAST segment.
     const lastSegmentIndex = segments.length - 1;
-    const assistantRows: AssistantChatVirtualRow[] = [];
+    const source = assistantSource(message.items);
+    const revision =
+      isLastAssistantMessage &&
+      !isTurnFinished &&
+      !selectionLayout &&
+      !selectionSearchBlockId &&
+      !message.plan?.length &&
+      segments.length === 1 &&
+      !assistantItemIndex(message.items)?.hasPlanSurface
+        ? displayRevision(source)
+        : undefined;
+    const previous = revision?.previous?.deref();
+    const prior = previous && liveRows.get(previous);
+    const expansion = expandStateCache.get(message.id);
+    let resume: LiveRows | undefined;
+    if (
+      prior &&
+      previous &&
+      revision &&
+      prior.expansion === expansion &&
+      prior.rows[0]?.messageIndex === messageIndex &&
+      prior.rows[0].item.sessionId === item.sessionId &&
+      prior.rows[0].item.message.id === message.id &&
+      prior.rows[0].item.message.acpTurnId === message.acpTurnId &&
+      prior.rows[0].item.message.finished === message.finished
+    ) {
+      if (
+        changedGroups ||
+        (revision.unchanged >= previous.length - 1 &&
+          prior.tailBlock > 0 &&
+          blocks[prior.tailBlock - 1] === prior.preceding &&
+          blocks.length > prior.tailBlock &&
+          blocks.slice(prior.tailBlock).every(ordinaryProse))
+      )
+        resume = prior;
+    }
+    const groupRows = resume?.groupRows ?? new Map<string, number>();
+    const rowItem = cachedRows?.rows[0]?.item ??
+      resume?.rows[0]?.item ?? {
+        type: item.type,
+        sessionId: item.sessionId,
+        turnIndex: item.turnIndex,
+        message: { id: message.id, finished: message.finished, acpTurnId: message.acpTurnId },
+      };
+    const assistantRows: AssistantChatVirtualRow[] = resume
+      ? resume.rows.slice(0, changedGroups ? resume.bodyEnd : resume.tailRow)
+      : [];
 
     if ((message.plan?.length ?? 0) > 0) {
       assistantRows.push({
         type: 'assistant',
         key: `assistant:${message.id}:plan`,
         messageIndex,
-        item,
+        item: rowItem,
         content: { kind: 'plan' },
         isLastRowForMessage: false,
       });
@@ -2688,7 +2910,7 @@ export const buildChatVirtualRows = ({
           key: `assistant:${message.id}:${block.key}`,
           messageIndex,
           itemIndex: block.entry.itemIndex,
-          item,
+          item: rowItem,
           content: { kind: 'content', block },
           isWorkedDetail,
           isLastRowForMessage: false,
@@ -2711,22 +2933,21 @@ export const buildChatVirtualRows = ({
         (lastEntry.content.type === 'thought' || lastEntry.content.kind === 'think')
       );
 
-      const visibleEntries = block.entries.filter(
-        (entry) => entry.content.type === 'thought' || entry.content.kind !== 'think'
-      );
-      if (visibleEntries.length === 0) return;
+      if (!block.hasVisibleEntries) return;
+      if (revision && !resume) groupRows.set(block.key, target.length);
 
       target.push({
         type: 'assistant',
         key: `assistant:${message.id}:${block.key}:header`,
         messageIndex,
-        item,
+        item: rowItem,
         content: { kind: 'activity_group_header', block, segmentKey, expanded, isThinking },
         isWorkedDetail,
         isLastRowForMessage: false,
       });
       if (expanded) {
-        for (const entry of visibleEntries) {
+        for (const entry of block.entries) {
+          if (!isVisibleActivity(entry)) continue;
           const entrySuffix =
             entry.content.type === 'tool_call' ? entry.content.toolCallId : 'thought';
           target.push({
@@ -2734,7 +2955,7 @@ export const buildChatVirtualRows = ({
             key: `assistant:${message.id}:${block.key}:item:${entry.itemIndex}:${entrySuffix}`,
             messageIndex,
             itemIndex: entry.itemIndex,
-            item,
+            item: rowItem,
             content: {
               kind: 'activity_detail',
               entry,
@@ -2754,15 +2975,40 @@ export const buildChatVirtualRows = ({
         type: 'assistant',
         key: `assistant:${message.id}:subagent-tasks`,
         messageIndex,
-        item,
-        content: { kind: 'subagent_tasks' },
+        item: rowItem,
+        content: { kind: 'subagent_tasks', tasks: subagentTasks },
         isWorkedDetail,
         isLastRowForMessage: false,
       });
     };
 
     let anySegmentUsesWorkedGroup = false;
-    for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+    if (resume) {
+      if (changedGroups) {
+        for (const i of changedGroups) {
+          const block = blocks[i]!;
+          const start = groupRows.get(block.key);
+          if (start === undefined) continue;
+          const updated: AssistantChatVirtualRow[] = [];
+          appendBlockRows(updated, block, i, true, segments[0]!.key);
+          for (const [offset, row] of updated.entries()) assistantRows[start + offset] = row;
+        }
+        // The footer and task panel may appear or disappear. Never mutate
+        // the previous render's last row when assigning bottom spacing.
+        const last = assistantRows.at(-1);
+        if (last)
+          assistantRows[assistantRows.length - 1] = {
+            ...last,
+            isLastRowForMessage: false,
+            endsRound: undefined,
+          };
+      } else {
+        for (let i = resume.tailBlock; i < blocks.length; i++)
+          appendBlockRows(assistantRows, blocks[i]!, i, false, segments[0]!.key);
+      }
+      if (subagentTasks.length) appendSubagentTasksRow(assistantRows, false);
+    }
+    for (let segmentIndex = 0; !resume && segmentIndex < segments.length; segmentIndex += 1) {
       const segment = segments[segmentIndex];
       if (!segment) continue;
       const [segmentStart, segmentEnd] = segment.blockRange;
@@ -2771,7 +3017,11 @@ export const buildChatVirtualRows = ({
       const hasRunningSubagentTasks = segmentSubagentTasks.some(isSubagentTaskRunning);
 
       let hasVisibleFinalContent = false;
-      for (let blockIndex = segmentStart; blockIndex < segmentEnd; blockIndex += 1) {
+      for (
+        let blockIndex = segmentStart;
+        isTurnFinished && blockIndex < segmentEnd;
+        blockIndex += 1
+      ) {
         const block = blocks[blockIndex];
         if (block && !segment.workBlockKeys.has(block.key)) {
           hasVisibleFinalContent = true;
@@ -2782,28 +3032,31 @@ export const buildChatVirtualRows = ({
         (segment.workBlockKeys.size > 0 || (isTurnFinished && segmentSubagentTasks.length > 0)) &&
         (!isTurnFinished || hasVisibleFinalContent);
 
-      const workedSearchEntries: { itemIndex: number }[] = [];
-      for (let blockIndex = segmentStart; blockIndex < segmentEnd; blockIndex += 1) {
-        const block = blocks[blockIndex];
-        if (!block || !segment.workBlockKeys.has(block.key)) continue;
-        if (block.kind === 'content') {
-          workedSearchEntries.push(block.entry);
-        } else {
-          workedSearchEntries.push(...block.entries);
-        }
-      }
-      if (isLastSegment) {
-        for (let itemIndex = 0; itemIndex < message.items.length; itemIndex += 1) {
-          if (message.items[itemIndex]?.type === 'subagent_task') {
-            workedSearchEntries.push({ itemIndex });
+      let isWorkedSearchExpanded = false;
+      if (selectionSearchBlockId) {
+        const workedSearchEntries: { itemIndex: number }[] = [];
+        for (let blockIndex = segmentStart; blockIndex < segmentEnd; blockIndex += 1) {
+          const block = blocks[blockIndex];
+          if (!block || !segment.workBlockKeys.has(block.key)) continue;
+          if (block.kind === 'content') {
+            workedSearchEntries.push(block.entry);
+          } else {
+            workedSearchEntries.push(...block.entries);
           }
         }
+        if (isLastSegment) {
+          for (let itemIndex = 0; itemIndex < message.items.length; itemIndex += 1) {
+            if (message.items[itemIndex]?.type === 'subagent_task') {
+              workedSearchEntries.push({ itemIndex });
+            }
+          }
+        }
+        isWorkedSearchExpanded = assistantGroupHasActiveSearch(
+          message.id,
+          workedSearchEntries,
+          selectionSearchBlockId
+        );
       }
-      const isWorkedSearchExpanded = assistantGroupHasActiveSearch(
-        message.id,
-        workedSearchEntries,
-        selectionSearchBlockId
-      );
       const isWorkedGroupExpanded =
         shouldUseWorkedGroup &&
         (isWorkedSearchExpanded ||
@@ -2828,7 +3081,7 @@ export const buildChatVirtualRows = ({
           type: 'assistant',
           key: `assistant:${message.id}:${segment.key}:worked-header`,
           messageIndex,
-          item,
+          item: rowItem,
           content: {
             kind: 'worked_group_header',
             segmentKey: segment.key,
@@ -2875,6 +3128,18 @@ export const buildChatVirtualRows = ({
       }
     }
 
+    if (revision) {
+      const bodyEnd = assistantRows.length - (subagentTasks.length ? 1 : 0);
+      liveRows.set(source, {
+        rows: assistantRows,
+        bodyEnd,
+        groupRows,
+        tailRow: bodyEnd - 1,
+        tailBlock: ordinaryProse(blocks.at(-1)) ? blocks.length - 1 : -1,
+        preceding: blocks.at(-2),
+        expansion,
+      });
+    }
     const showDurationInFooter = !anySegmentUsesWorkedGroup;
     if (
       copyContextAvailable ||
@@ -2890,7 +3155,7 @@ export const buildChatVirtualRows = ({
         type: 'assistant',
         key: `assistant:${message.id}:footer`,
         messageIndex,
-        item,
+        item: rowItem,
         content: {
           kind: 'footer',
           showDuration: showDurationInFooter,
@@ -2901,7 +3166,8 @@ export const buildChatVirtualRows = ({
     }
 
     const lastRow = assistantRows[assistantRows.length - 1];
-    if (assistantRows[0]) assistantRows[0].isFirstRowForMessage = true;
+    if (assistantRows[0] && !assistantRows[0].isFirstRowForMessage)
+      assistantRows[0].isFirstRowForMessage = true;
     if (lastRow) {
       lastRow.isLastRowForMessage = true;
       lastRow.endsRound = nextIsUser;
@@ -3021,6 +3287,44 @@ const engineRowOf = (row: ChatVirtualRow): EngineRow => {
   return { ...base, turnId, estimate: ENGINE_ROW_ESTIMATE_PX.content };
 };
 
+// Row identity covers the turn, item position, key and size estimate.
+// Share both projections up to the first changed row without mutating
+// snapshots still used by an in-progress scroll or text selection.
+function useRowMetadata(rows: readonly ChatVirtualRow[]) {
+  const cache = useRef<{
+    rows: readonly ChatVirtualRow[];
+    engineRows: EngineRow[];
+    selectableRows: SelectableConversationRow[];
+  } | null>(null);
+  return useMemo(() => {
+    const prior = cache.current;
+    let i = 0;
+    if (prior) while (i < rows.length && rows[i] === prior.rows[i]) i++;
+    const engineRows = prior?.engineRows.slice(0, i) ?? [];
+    const selectableRows = prior?.selectableRows.slice(0, i) ?? [];
+    for (; i < rows.length; i++) {
+      const row = rows[i]!;
+      if (prior && prior.rows[i] === row) {
+        engineRows.push(prior.engineRows[i]!);
+        selectableRows.push(prior.selectableRows[i]!);
+        continue;
+      }
+      const meta = engineRowOf(row);
+      engineRows.push(meta);
+      selectableRows.push({
+        key: row.key,
+        turnId: meta.turnId ?? row.key,
+        turnIndex: row.messageIndex,
+        ready: row.type !== 'placeholder',
+        local: row.type === 'local-user',
+      });
+    }
+    const result = { rows, engineRows, selectableRows };
+    cache.current = result;
+    return result;
+  }, [rows]);
+}
+
 const LEADING_ENGINE_ROW: EngineRow = {
   key: LEADING_ROW_KEY,
   turnId: null,
@@ -3138,6 +3442,7 @@ export const SessionChatStreamView = forwardRef<
       assistantActions,
       assistantActionsMessageId = null,
       onForkLastAssistant,
+      forkDraftUserId,
       onCopyContext,
       forkWorktreeAvailability = 'hidden',
       onForkWorktreeMenuOpen,
@@ -3193,6 +3498,20 @@ export const SessionChatStreamView = forwardRef<
     );
     const [assistantExpansionVersion, setAssistantExpansionVersion] = useState(0);
     const [hoveredAssistantMessageId, setHoveredAssistantMessageId] = useState<string | null>(null);
+    const [activeQuoteJump, setActiveQuoteJump] = useState<
+      (QuoteSourceMatch & { jumpId: number; snapshot: string }) | null
+    >(null);
+    const quoteJumpCounterRef = useRef(0);
+    const quoteNavRequestRef = useRef(0);
+    const quoteMountedRef = useRef(true);
+    const quoteHighlightCleanupRef = useRef<(() => void) | null>(null);
+    const quoteHydrationLeaseRef = useRef<{ release: () => void } | null>(null);
+    const itemsRef = useRef(items);
+    itemsRef.current = items;
+    const sessionIdRef = useRef(sessionId);
+    sessionIdRef.current = sessionId;
+    const conversationViewRef = useRef(conversationView);
+    conversationViewRef.current = conversationView;
     /**
      * Every reason this component has to stop follow-output: native text
      * selection and message selection. A jump needs none: it sets the engine's
@@ -3259,6 +3578,13 @@ export const SessionChatStreamView = forwardRef<
 
     const copyContextAvailable = onCopyContext !== undefined;
     const selectionLayouts = selectionLayoutsRef.current;
+    const assistantMessages = useMemo(() => {
+      const messages = new Map<string, SessionHistoryParsed>();
+      for (const item of items)
+        if (item.type === 'message' && item.message.role === 'assistant')
+          messages.set(item.message.id, item.message);
+      return messages;
+    }, [items]);
     const virtualRows = useMemo(() => {
       // Expansion lives in the module cache so virtualized child rows retain
       // their state after unmounting; this counter is its React invalidation
@@ -3484,14 +3810,23 @@ export const SessionChatStreamView = forwardRef<
       isSticky,
       revealed: initialScrollRestored,
     } = listState;
+    const scrollViewportElementRef = useRef<HTMLDivElement | null>(null);
+    scrollViewportElementRef.current = scrollViewportElement;
     const scrollStreamToBottom = useCallback(() => listRef.current?.scrollToBottom(), []);
     const anchorToRow = useCallback((index: number) => listRef.current?.anchorToRow(index), []);
     const retargetAnchor = useCallback(
       (index: number) => listRef.current?.retargetAnchor(index),
       []
     );
+    const { engineRows, selectableRows } = useRowMetadata(virtualRows);
     const engineRowMeta = useMemo(() => {
-      const meta = virtualRows.map(engineRowOf);
+      if (
+        leadingContent == null &&
+        !(shouldShowAgentActivityRow && agentActivityLabel) &&
+        trailingContent == null
+      )
+        return engineRows;
+      const meta = engineRows.slice();
       if (leadingContent != null) meta.unshift(LEADING_ENGINE_ROW);
       if (shouldShowAgentActivityRow && agentActivityLabel) meta.push(AGENT_ACTIVITY_ENGINE_ROW);
       if (trailingContent != null) meta.push(TRAILING_ENGINE_ROW);
@@ -3501,7 +3836,7 @@ export const SessionChatStreamView = forwardRef<
       leadingContent,
       shouldShowAgentActivityRow,
       trailingContent,
-      virtualRows,
+      engineRows,
     ]);
 
     /**
@@ -3557,24 +3892,6 @@ export const SessionChatStreamView = forwardRef<
       anchoredMessageIdRef.current = null;
       scrollStreamToBottom();
     }, [scrollStreamToBottom]);
-    const selectableRows = useMemo(
-      () =>
-        virtualRows.map((row) => ({
-          key: row.key,
-          turnId:
-            row.type === 'local-user'
-              ? row.key
-              : row.type === 'placeholder'
-                ? row.item.row.id
-                : row.item.type === 'message'
-                  ? row.item.message.id
-                  : row.key,
-          turnIndex: row.messageIndex,
-          ready: row.type !== 'placeholder',
-          local: row.type === 'local-user',
-        })),
-      [virtualRows]
-    );
     const nativeTextSelection = useConversationTextSelection({
       sessionId,
       view: conversationView,
@@ -4050,6 +4367,295 @@ export const SessionChatStreamView = forwardRef<
       anchorMessage,
     ]);
 
+    const scrollRowToTopRef = useRef(scrollRowToTop);
+    scrollRowToTopRef.current = scrollRowToTop;
+
+    const ensureAssistantQuoteTargetExpanded = useCallback(
+      (message: SessionHistoryParsed, itemIndices: readonly number[]) => {
+        if (message.role !== 'assistant') return;
+        const { blocks, segments } = getAssistantTurnLayout(message);
+        const wanted = new Set(itemIndices);
+        const cached = getExpandState(message.id);
+        let nextWorked = cached.expandedWorkedGroups;
+        let nextGroups = cached.expandedGroups;
+        let changed = false;
+        for (const segment of segments) {
+          const [start, end] = segment.blockRange;
+          for (let blockIndex = start; blockIndex < end; blockIndex += 1) {
+            const block = blocks[blockIndex];
+            if (!block) continue;
+            const hit =
+              block.kind === 'content'
+                ? wanted.has(block.entry.itemIndex)
+                : block.entries.some((entry) => wanted.has(entry.itemIndex));
+            if (!hit) continue;
+            if (segment.workBlockKeys.has(block.key) && nextWorked[segment.key] !== true) {
+              nextWorked = { ...nextWorked, [segment.key]: true };
+              changed = true;
+            }
+            if (block.kind !== 'content' && nextGroups[block.key] !== true) {
+              nextGroups = { ...nextGroups, [block.key]: true };
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          setExpandState(message.id, {
+            ...cached,
+            expandedWorkedGroups: nextWorked,
+            expandedGroups: nextGroups,
+          });
+          setAssistantExpansionVersion((version) => version + 1);
+        }
+      },
+      []
+    );
+
+    const navigateToQuoteSource = useCallback(
+      ({ snapshot, fromMessageId }: QuoteSourceNavigationRequest): boolean | Promise<boolean> => {
+        const requestToken = ++quoteNavRequestRef.current;
+        const requestSessionId = sessionIdRef.current;
+
+        const commitMatch = (
+          match: QuoteSourceMatch,
+          matchedMessage: SessionHistoryParsed | undefined,
+          lease?: { release: () => void }
+        ): true => {
+          quoteHighlightCleanupRef.current?.();
+          quoteHighlightCleanupRef.current = null;
+          quoteHydrationLeaseRef.current?.release();
+          quoteHydrationLeaseRef.current = lease ?? null;
+          if (matchedMessage) {
+            ensureAssistantQuoteTargetExpanded(matchedMessage, match.itemIndices);
+          }
+          setActiveQuoteJump({
+            ...match,
+            jumpId: ++quoteJumpCounterRef.current,
+            snapshot,
+          });
+          return true;
+        };
+
+        const view = conversationViewRef.current;
+        if (!view || view.turnCount === 0) {
+          const hydratedCandidates: QuoteSourceCandidate[] = [];
+          const hydratedById = new Map<string, SessionHistoryParsed>();
+          for (const item of itemsRef.current) {
+            if (item.type !== 'message') continue;
+            hydratedById.set(item.message.id, item.message);
+            hydratedCandidates.push({
+              id: item.message.id,
+              turnIndex: item.turnIndex,
+              role: item.message.role,
+              items: item.message.items,
+            });
+          }
+          const immediate = findQuoteSourceInMessages(hydratedCandidates, snapshot, fromMessageId);
+          return immediate ? commitMatch(immediate, hydratedById.get(immediate.messageId)) : false;
+        }
+
+        const isCancelled = () =>
+          !quoteMountedRef.current ||
+          sessionIdRef.current !== requestSessionId ||
+          quoteNavRequestRef.current !== requestToken ||
+          conversationViewRef.current !== view;
+
+        const applyResolution = (
+          resolution: Awaited<ReturnType<typeof resolveQuoteSourceFromView>>
+        ): boolean => {
+          if (resolution.status === 'cancelled') return true;
+          if (resolution.status === 'not-found') return false;
+          if (isCancelled()) {
+            resolution.lease?.release();
+            return true;
+          }
+          const parsed = {
+            ...resolution.turn,
+            items: Array.isArray(resolution.turn.items) ? resolution.turn.items : [],
+            read: resolution.turn.read ?? false,
+          } as SessionHistoryParsed;
+          return commitMatch(resolution.match, parsed, resolution.lease);
+        };
+
+        const resolved = resolveQuoteSourceFromView(view, snapshot, {
+          fromMessageId,
+          isCancelled,
+        });
+        if (resolved && typeof resolved === 'object' && 'then' in resolved) {
+          return resolved.then(applyResolution);
+        }
+        return applyResolution(resolved);
+      },
+      [ensureAssistantQuoteTargetExpanded]
+    );
+
+    useEffect(() => {
+      if (!activeQuoteJump) return undefined;
+
+      let cancelled = false;
+      let attempts = 0;
+      const maxAttempts = 16;
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      let rafId: number | undefined;
+      let lastScrolledRowKey: string | null = null;
+      let highlighted = false;
+
+      const findTargetRoots = (root: HTMLElement): HTMLElement[] => {
+        const wantedIds = new Set(
+          activeQuoteJump.itemIndices.map((itemIndex) =>
+            getTextSearchBlockId(activeQuoteJump.messageId, itemIndex)
+          )
+        );
+        const byBlock = Array.from(
+          root.querySelectorAll<HTMLElement>('[data-search-block-id]')
+        ).filter((node) => {
+          const id = node.dataset.searchBlockId;
+          return id !== undefined && wantedIds.has(id);
+        });
+        if (byBlock.length > 0) return byBlock;
+        const turnNodes = Array.from(
+          root.querySelectorAll<HTMLElement>('[data-conversation-turn-id]')
+        ).filter((node) => node.dataset.conversationTurnId === activeQuoteJump.messageId);
+        return turnNodes
+          .map((node) => node.querySelector<HTMLElement>('[data-message-quote-text]'))
+          .filter((node): node is HTMLElement => node !== null);
+      };
+
+      const resolveTargetRow = (): { index: number; key: string } | null => {
+        const rows = virtualRowsRef.current;
+        const firstItemIndex = activeQuoteJump.itemIndices[0];
+        if (firstItemIndex !== undefined) {
+          const exact = rows.findIndex(
+            (row) =>
+              row.type === 'assistant' &&
+              row.messageIndex === activeQuoteJump.turnIndex &&
+              row.itemIndex === firstItemIndex
+          );
+          if (exact >= 0) return { index: exact, key: rows[exact]!.key };
+        }
+        const fallback = rows.findIndex(
+          (row) =>
+            row.messageIndex === activeQuoteJump.turnIndex ||
+            (row.type === 'standard' &&
+              row.groupedItems?.some((entry) => entry.turnIndex === activeQuoteJump.turnIndex))
+        );
+        return fallback >= 0 ? { index: fallback, key: rows[fallback]!.key } : null;
+      };
+
+      const isVisibleInViewport = (el: HTMLElement): boolean => {
+        const viewport =
+          scrollViewportElementRef.current ??
+          scrollRootRef.current?.querySelector<HTMLElement>('.chat-scrollbar');
+        if (!viewport) return true;
+        const viewportRect = viewport.getBoundingClientRect();
+        const rect = el.getBoundingClientRect();
+        if (viewportRect.height === 0 || rect.height === 0) return true;
+        return rect.top >= viewportRect.top + 16 && rect.bottom <= viewportRect.bottom - 16;
+      };
+
+      const highlightTargets = (roots: HTMLElement[]) => {
+        if (highlighted) return;
+        highlighted = true;
+        quoteHighlightCleanupRef.current?.();
+        const jumpId = activeQuoteJump.jumpId;
+        const { clear } = applyQuoteSourceHighlight(roots, activeQuoteJump.snapshot, {
+          onClear: () => {
+            if (quoteJumpCounterRef.current === jumpId) {
+              quoteHydrationLeaseRef.current?.release();
+              quoteHydrationLeaseRef.current = null;
+            }
+            if (quoteMountedRef.current) {
+              setActiveQuoteJump((current) => (current?.jumpId === jumpId ? null : current));
+            }
+          },
+        });
+        quoteHighlightCleanupRef.current = clear;
+      };
+
+      const tryReveal = () => {
+        if (cancelled) return;
+        const root = scrollRootRef.current;
+        if (!root) return;
+        const targets = findTargetRoots(root);
+        const allTargetsMounted = targets.length >= activeQuoteJump.itemIndices.length;
+
+        if (allTargetsMounted) {
+          const targetRow = resolveTargetRow();
+          if (lastScrolledRowKey === null && !isVisibleInViewport(targets[0]!) && targetRow) {
+            lastScrolledRowKey = targetRow.key;
+            scrollRowToTopRef.current(targetRow.index, true);
+          }
+          highlightTargets(targets);
+          return;
+        }
+
+        const targetRow = resolveTargetRow();
+        if (targetRow && targetRow.key !== lastScrolledRowKey) {
+          lastScrolledRowKey = targetRow.key;
+          scrollRowToTopRef.current(targetRow.index, false);
+        }
+
+        if (attempts >= maxAttempts) {
+          if (targets.length > 0) {
+            highlightTargets(targets);
+          } else {
+            quoteHydrationLeaseRef.current?.release();
+            quoteHydrationLeaseRef.current = null;
+            setActiveQuoteJump((current) =>
+              current?.jumpId === activeQuoteJump.jumpId ? null : current
+            );
+          }
+          return;
+        }
+        attempts += 1;
+        retryTimer = setTimeout(() => {
+          rafId = requestAnimationFrame(tryReveal);
+        }, 50);
+      };
+
+      tryReveal();
+
+      return () => {
+        cancelled = true;
+        if (retryTimer !== undefined) clearTimeout(retryTimer);
+        if (rafId !== undefined) cancelAnimationFrame(rafId);
+      };
+    }, [activeQuoteJump]);
+
+    useEffect(() => {
+      quoteNavRequestRef.current += 1;
+      quoteHighlightCleanupRef.current?.();
+      quoteHighlightCleanupRef.current = null;
+      quoteHydrationLeaseRef.current?.release();
+      quoteHydrationLeaseRef.current = null;
+      setActiveQuoteJump(null);
+    }, [sessionId]);
+
+    useEffect(() => {
+      quoteMountedRef.current = true;
+      return () => {
+        quoteMountedRef.current = false;
+        quoteNavRequestRef.current += 1;
+        quoteHighlightCleanupRef.current?.();
+        quoteHighlightCleanupRef.current = null;
+        quoteHydrationLeaseRef.current?.release();
+        quoteHydrationLeaseRef.current = null;
+      };
+    }, []);
+
+    const quoteExpandedTarget = useMemo(
+      () =>
+        activeQuoteJump
+          ? {
+              blockIds: activeQuoteJump.itemIndices.map((itemIndex) =>
+                getTextSearchBlockId(activeQuoteJump.messageId, itemIndex)
+              ),
+              jumpId: activeQuoteJump.jumpId,
+            }
+          : null,
+      [activeQuoteJump]
+    );
+
     const noMessagesLabel = t('sessions.noMessages');
     const galleryEntries = useMemo(
       () =>
@@ -4090,73 +4696,91 @@ export const SessionChatStreamView = forwardRef<
     const chatActionContextValue = useMemo(
       () => ({
         copyContext: onCopyContext,
+        forkForEdit: onForkLastAssistant,
         openLocalFile: onFilePathClick,
         ...(sendMessage ? { sendMessage } : {}),
         ...(onOpenHtmlFile ? { openHtmlFile: onOpenHtmlFile } : {}),
         ...(onOpenFileAttachment ? { openFileAttachment: onOpenFileAttachment } : {}),
       }),
-      [onCopyContext, onOpenFileAttachment, onOpenHtmlFile, onFilePathClick, sendMessage]
+      [
+        onCopyContext,
+        onForkLastAssistant,
+        onOpenFileAttachment,
+        onOpenHtmlFile,
+        onFilePathClick,
+        sendMessage,
+      ]
     );
     const hasOnlyEmptyItem = items.length === 1 && items[0]?.type === 'empty';
+    const genuiSurfaceScope = sessionId ? `session:${sessionId}` : undefined;
 
     // A non-null leading Fragment may render no DOM. Keep the entire empty
     // state outside Virtua even then, and mount it only with real messages.
     if ((!items.length || hasOnlyEmptyItem) && !localUserMessages?.length) {
       return (
-        <SessionChatActionContext.Provider value={chatActionContextValue}>
-          <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
-            <ContainerQueryProvider
-              ref={scrollRootRef}
-              {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
-            >
-              <div
-                {...stylex.props(viewStyles.emptyStreamScroll)}
-                data-window-session-stream-ready={initialWindowReady ? sessionId : undefined}
-                style={{ paddingTop: 'calc(var(--conversation-top-inset, 0px) + 1.5rem)' }}
+        <GenuiSurfaceScopeContext.Provider value={genuiSurfaceScope}>
+          <SessionChatActionContext.Provider value={chatActionContextValue}>
+            <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
+              <ContainerQueryProvider
+                ref={scrollRootRef}
+                {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
               >
-                {leadingContent == null ? null : (
-                  <div {...stylex.props(viewStyles.shrink0)} data-conversation-leading-content="">
-                    {leadingContent}
+                <div
+                  {...stylex.props(viewStyles.emptyStreamScroll)}
+                  data-window-session-stream-ready={initialWindowReady ? sessionId : undefined}
+                  style={{ paddingTop: 'calc(var(--conversation-top-inset, 0px) + 1.5rem)' }}
+                >
+                  {leadingContent == null ? null : (
+                    <div {...stylex.props(viewStyles.shrink0)} data-conversation-leading-content="">
+                      {leadingContent}
+                    </div>
+                  )}
+                  {agentActivityLabel && (
+                    <div {...stylex.props(viewStyles.shrink0Pt2)}>
+                      <AgentActivityRow
+                        label={agentActivityLabel}
+                        tone={agentActivityTone}
+                        shimmer={agentActivityShimmer}
+                        conversationFontSize={conversationFontSize}
+                      />
+                    </div>
+                  )}
+                  <div {...stylex.props(viewStyles.fill)}>
+                    {emptyState ?? (
+                      <div
+                        {...stylex.props(activityTypography.body, viewStyles.emptyStateCentered)}
+                      >
+                        {noMessagesLabel}
+                      </div>
+                    )}
                   </div>
-                )}
-                {agentActivityLabel && (
-                  <div {...stylex.props(viewStyles.shrink0Pt2)}>
-                    <AgentActivityRow
-                      label={agentActivityLabel}
-                      tone={agentActivityTone}
-                      shimmer={agentActivityShimmer}
-                      conversationFontSize={conversationFontSize}
-                    />
-                  </div>
-                )}
-                <div {...stylex.props(viewStyles.fill)}>
-                  {emptyState ?? (
-                    <div {...stylex.props(activityTypography.body, viewStyles.emptyStateCentered)}>
-                      {noMessagesLabel}
+                  {trailingContent == null ? null : (
+                    <div
+                      {...stylex.props(viewStyles.shrink0)}
+                      data-conversation-trailing-content=""
+                    >
+                      {trailingContent}
                     </div>
                   )}
                 </div>
-                {trailingContent == null ? null : (
-                  <div {...stylex.props(viewStyles.shrink0)} data-conversation-trailing-content="">
-                    {trailingContent}
-                  </div>
-                )}
-              </div>
-            </ContainerQueryProvider>
-          </SessionImagePreviewContext.Provider>
-        </SessionChatActionContext.Provider>
+              </ContainerQueryProvider>
+            </SessionImagePreviewContext.Provider>
+          </SessionChatActionContext.Provider>
+        </GenuiSurfaceScopeContext.Provider>
       );
     }
 
-    // Keyed rows in list order: the leading row, the conversation, the activity
-    // row, and attachment preparation/action errors.
-    const listRows = [
-      leadingContent == null ? null : (
-        <div key={LEADING_ROW_KEY} data-conversation-leading-content="">
-          {leadingContent}
-        </div>
-      ),
-      ...virtualRows.map((row, rowIndex) => {
+    // The engine requests only its viewport, overscan and selected rows.
+    const renderRow = (index: number): ReactElement | null => {
+      if (leadingContent != null && index === 0)
+        return (
+          <div key={LEADING_ROW_KEY} data-conversation-leading-content="">
+            {leadingContent}
+          </div>
+        );
+      const rowIndex = index - leadingRowCount;
+      const row = virtualRows[rowIndex];
+      if (row) {
         if (row.type === 'local-user') {
           return <div key={row.key}>{row.content}</div>;
         }
@@ -4164,22 +4788,36 @@ export const SessionChatStreamView = forwardRef<
           return <TurnPlaceholderRow key={row.key} row={row.item.row} />;
         }
         if (row.type === 'standard') {
-          // Standard rows are only ever system or user messages
-          // (assistant turns are flattened into `assistant` rows below),
-          // so they carry no per-turn file diffs or last-assistant
-          // quick actions.
+          const previous = virtualRows[rowIndex - 1];
+          // Never skip hidden turns, unhydrated history or an agent switch to infer a boundary.
+          const draftSource =
+            forkDraftUserId &&
+            !forkingAssistantMessageId &&
+            row.item.type === 'message' &&
+            row.item.message.role === 'user' &&
+            row.item.message.userId === forkDraftUserId &&
+            previous?.type === 'assistant' &&
+            previous.item.sessionId === row.item.sessionId &&
+            previous.messageIndex + 1 === row.messageIndex &&
+            previous.messageIndex > lastAgentSwitchedTurnIndex &&
+            previous.item.message.finished === true &&
+            previous.item.message.acpTurnId
+              ? previous.item.message.id
+              : undefined;
           return (
             <MessageSelectionRow
               key={row.key}
               id={row.item.type === 'message' ? row.item.message.id : undefined}
               first
             >
-              <ChatItem
-                item={row.item}
-                renderMessageRow={renderMessageRow}
-                noMessagesLabel={noMessagesLabel}
-                emptyState={emptyState}
-              />
+              <ForkDraftSourceContext.Provider value={draftSource}>
+                <ChatItem
+                  item={row.item}
+                  renderMessageRow={renderMessageRow}
+                  noMessagesLabel={noMessagesLabel}
+                  emptyState={emptyState}
+                />
+              </ForkDraftSourceContext.Provider>
             </MessageSelectionRow>
           );
         }
@@ -4200,6 +4838,7 @@ export const SessionChatStreamView = forwardRef<
             first={virtualRows[rowIndex - 1]?.messageIndex !== row.messageIndex}
           >
             <AssistantChatItem
+              message={assistantMessages.get(row.item.message.id)!}
               row={row}
               fileDiffOverride={fileDiffOverride}
               assistantActions={resolveAssistantMessageActions(
@@ -4232,219 +4871,242 @@ export const SessionChatStreamView = forwardRef<
             />
           </MessageSelectionRow>
         );
-      }),
-      shouldShowAgentActivityRow && agentActivityLabel ? (
-        <div
-          key={AGENT_ACTIVITY_ROW_KEY}
-          {...stylex.props(viewStyles.shrink0Pt1)}
-          data-agent-activity-row-spacer=""
-        >
-          <AgentActivityRow
-            label={agentActivityLabel}
-            tone={agentActivityTone}
-            shimmer={agentActivityShimmer}
-            message={liveAgentActivityMessage}
-            conversationFontSize={conversationFontSize}
-          />
-        </div>
-      ) : null,
-      trailingContent == null ? null : (
+      }
+      if (rowIndex === virtualRows.length && shouldShowAgentActivityRow && agentActivityLabel)
+        return (
+          <div
+            key={AGENT_ACTIVITY_ROW_KEY}
+            {...stylex.props(viewStyles.shrink0Pt1)}
+            data-agent-activity-row-spacer=""
+          >
+            <AgentActivityRow
+              label={agentActivityLabel}
+              tone={agentActivityTone}
+              shimmer={agentActivityShimmer}
+              message={liveAgentActivityMessage}
+              conversationFontSize={conversationFontSize}
+            />
+          </div>
+        );
+      return trailingContent == null ? null : (
         <div key={TRAILING_ROW_KEY} data-conversation-trailing-content="">
           {trailingContent}
         </div>
-      ),
-    ].filter((row): row is ReactElement => row != null);
+      );
+    };
 
     return (
-      <SessionChatActionContext.Provider value={chatActionContextValue}>
-        <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
-          <LiveTurnContext.Provider value={liveTurnContextValue}>
-            <QueuedUserTurnIdsContext.Provider value={queuedBehindActiveTurnIds}>
-              <ContainerQueryProvider
-                ref={scrollRootRef}
-                {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
-              >
-                <NativeSelectionRowsContext.Provider value={nativeSelectionRows}>
-                  <EngineConversationScroller
-                    sessionId={sessionId}
-                    rows={listRows}
-                    rowMeta={engineRowMeta}
-                    item={ConversationVirtualRow}
-                    keepMounted={nativeTextSelection.keepMounted}
-                    initialWindowReady={initialWindowReady}
-                    hidden={!isVisible}
-                    entryAnchor={entryAnchor}
-                    suppressAutoScrollRef={autoScrollSuppressedRef}
-                    onAtBottomChange={onAtBottomChange}
-                    onScroll={handleStreamScroll}
-                    onStateChange={handleListStateChange}
-                    layoutKey={String(conversationFontSize)}
-                    // Keep x overflow explicit: overflow-y:auto otherwise computes
-                    // the untouched x axis to auto too, letting any wide row pan the
-                    // entire conversation instead of its own nested scroller.
-                    // Mobile session page floats a frosted header over the list;
-                    // `--conversation-top-inset` (set by session-detail's mobile
-                    // branch) pads the scroll content so the first message clears the
-                    // header at rest while later content scrolls under it and blurs.
-                    // Unset elsewhere → falls back to py-6's 1.5rem, a no-op.
-                    viewportClassName={cn(
-                      'chat-scrollbar',
-                      stylex.props(viewStyles.conversationViewport).className
-                    )}
-                    viewportStyle={CONVERSATION_VIEWPORT_STYLE}
-                    trailing={<MessageSelectionOverlay />}
-                    // Pre-render extra items outside the viewport to reduce blank areas
-                    // during fast scrolling (especially on mobile). This is 4x Virtua's
-                    // default (200px) — generous, but deliberately not the previous 2000px:
-                    // an oversized buffer keeps a huge set of still-resizing rows mounted,
-                    // which widens the window where Virtua's offsets are mid-recompute and
-                    // rows can transiently overlap. 800 keeps ~2 viewports of headroom.
-                    bufferSize={CONVERSATION_OVERSCAN}
-                    handleRef={listRef}
-                  />
-                </NativeSelectionRowsContext.Provider>
-                {/* Top fade into the bg-background canvas above (desktop only),
-                hinting that the conversation continues past the top edge. */}
-                {!isMobile && isScrolledFromTop ? (
-                  <div {...stylex.props(viewStyles.topFade)} />
-                ) : null}
-                {activeStickyEntry ? (
-                  <div
-                    data-sticky-work-group-header=""
-                    data-sticky-work-group-kind={activeStickyEntry.row.content.kind}
-                    data-sticky-work-group-key={activeStickyEntry.group.rowKey}
-                    {...stylex.props(viewStyles.stickyWorkGroupClip)}
-                    style={scrollbarInsetPx > 0 ? { right: `${scrollbarInsetPx}px` } : undefined}
+      <GenuiSurfaceScopeContext.Provider value={genuiSurfaceScope}>
+        <SessionChatActionContext.Provider value={chatActionContextValue}>
+          <SessionImagePreviewContext.Provider value={imagePreviewContextValue}>
+            <LiveTurnContext.Provider value={liveTurnContextValue}>
+              <QueuedUserTurnIdsContext.Provider value={queuedBehindActiveTurnIds}>
+                <QuoteSourceNavigatorProvider
+                  navigator={navigateToQuoteSource}
+                  expandedTarget={quoteExpandedTarget}
+                >
+                  <ContainerQueryProvider
+                    ref={scrollRootRef}
+                    {...withClassName(stylex.props(viewStyles.streamRoot, xstyle), className)}
                   >
-                    <div ref={stickyInnerRef} {...stylex.props(viewStyles.stickyWorkGroupInner)}>
+                    <NativeSelectionRowsContext.Provider value={nativeSelectionRows}>
+                      <EngineConversationScroller
+                        sessionId={sessionId}
+                        renderRow={renderRow}
+                        rowMeta={engineRowMeta}
+                        item={ConversationVirtualRow}
+                        keepMounted={nativeTextSelection.keepMounted}
+                        initialWindowReady={initialWindowReady}
+                        hidden={!isVisible}
+                        entryAnchor={entryAnchor}
+                        suppressAutoScrollRef={autoScrollSuppressedRef}
+                        onAtBottomChange={onAtBottomChange}
+                        onScroll={handleStreamScroll}
+                        onStateChange={handleListStateChange}
+                        layoutKey={String(conversationFontSize)}
+                        // Keep x overflow explicit: overflow-y:auto otherwise computes
+                        // the untouched x axis to auto too, letting any wide row pan the
+                        // entire conversation instead of its own nested scroller.
+                        // Mobile session page floats a frosted header over the list;
+                        // `--conversation-top-inset` (set by session-detail's mobile
+                        // branch) pads the scroll content so the first message clears the
+                        // header at rest while later content scrolls under it and blurs.
+                        // Unset elsewhere → falls back to py-6's 1.5rem, a no-op.
+                        viewportClassName={cn(
+                          'chat-scrollbar',
+                          stylex.props(viewStyles.conversationViewport).className
+                        )}
+                        viewportStyle={CONVERSATION_VIEWPORT_STYLE}
+                        trailing={<MessageSelectionOverlay />}
+                        // Pre-render extra items outside the viewport to reduce blank areas
+                        // during fast scrolling (especially on mobile). This is 4x Virtua's
+                        // default (200px) — generous, but deliberately not the previous 2000px:
+                        // an oversized buffer keeps a huge set of still-resizing rows mounted,
+                        // which widens the window where Virtua's offsets are mid-recompute and
+                        // rows can transiently overlap. 800 keeps ~2 viewports of headroom.
+                        bufferSize={CONVERSATION_OVERSCAN}
+                        handleRef={listRef}
+                      />
+                    </NativeSelectionRowsContext.Provider>
+                    {/* Top fade into the bg-background canvas above (desktop only),
+                hinting that the conversation continues past the top edge. */}
+                    {!isMobile && isScrolledFromTop ? (
+                      <div {...stylex.props(viewStyles.topFade)} />
+                    ) : null}
+                    {activeStickyEntry ? (
                       <div
-                        ref={stickySurfaceRef}
-                        {...stylex.props(viewStyles.stickyWorkGroupSurface)}
+                        data-sticky-work-group-header=""
+                        data-sticky-work-group-kind={activeStickyEntry.row.content.kind}
+                        data-sticky-work-group-key={activeStickyEntry.group.rowKey}
+                        {...stylex.props(viewStyles.stickyWorkGroupClip)}
+                        style={
+                          scrollbarInsetPx > 0 ? { right: `${scrollbarInsetPx}px` } : undefined
+                        }
                       >
-                        <ConversationColumn>
-                          <div {...stylex.props(viewStyles.turnShell)}>
-                            <div
-                              {...stylex.props(viewStyles.turnProse, viewStyles.turnProseMuted)}
-                              style={conversationTextFontSizeStyle(conversationFontSize)}
-                            >
-                              {activeStickyEntry.row.content.kind === 'worked_group_header' ? (
-                                <WorkedGroupHeader
-                                  id={activeStickyEntry.headerId}
-                                  durationMs={activeStickyEntry.row.content.durationMs}
-                                  expanded
-                                  isLive={activeStickyEntry.row.content.isLive}
-                                  sticky
-                                  onExpandedChange={() =>
-                                    handleStickyCollapse(
-                                      activeStickyEntry.group,
-                                      activeStickyEntry.row,
-                                      activeStickyEntry.headerId
-                                    )
-                                  }
-                                />
-                              ) : activeStickyEntry.row.content.kind === 'activity_group_header' ? (
-                                <ActivityGroupHeader
-                                  id={activeStickyEntry.headerId}
-                                  summary={activeStickyEntry.row.content.block.summary}
-                                  expanded
-                                  sticky
-                                  onExpandedChange={() =>
-                                    handleStickyCollapse(
-                                      activeStickyEntry.group,
-                                      activeStickyEntry.row,
-                                      activeStickyEntry.headerId
-                                    )
-                                  }
-                                />
-                              ) : null}
-                            </div>
+                        <div
+                          ref={stickyInnerRef}
+                          {...stylex.props(viewStyles.stickyWorkGroupInner)}
+                        >
+                          <div
+                            ref={stickySurfaceRef}
+                            {...stylex.props(viewStyles.stickyWorkGroupSurface)}
+                          >
+                            <ConversationColumn>
+                              <div {...stylex.props(viewStyles.turnShell)}>
+                                <div
+                                  {...stylex.props(viewStyles.turnProse, viewStyles.turnProseMuted)}
+                                  style={conversationTextFontSizeStyle(conversationFontSize)}
+                                >
+                                  {activeStickyEntry.row.content.kind === 'worked_group_header' ? (
+                                    <WorkedGroupHeader
+                                      id={activeStickyEntry.headerId}
+                                      durationMs={activeStickyEntry.row.content.durationMs}
+                                      expanded
+                                      isLive={activeStickyEntry.row.content.isLive}
+                                      sticky
+                                      onExpandedChange={() =>
+                                        handleStickyCollapse(
+                                          activeStickyEntry.group,
+                                          activeStickyEntry.row,
+                                          activeStickyEntry.headerId
+                                        )
+                                      }
+                                    />
+                                  ) : activeStickyEntry.row.content.kind ===
+                                    'activity_group_header' ? (
+                                    <ActivityGroupHeader
+                                      id={activeStickyEntry.headerId}
+                                      summary={activeStickyEntry.row.content.block.summary}
+                                      expanded
+                                      sticky
+                                      onExpandedChange={() =>
+                                        handleStickyCollapse(
+                                          activeStickyEntry.group,
+                                          activeStickyEntry.row,
+                                          activeStickyEntry.headerId
+                                        )
+                                      }
+                                    />
+                                  ) : null}
+                                </div>
+                              </div>
+                            </ConversationColumn>
                           </div>
-                        </ConversationColumn>
+                          <div
+                            aria-hidden="true"
+                            {...stylex.props(viewStyles.stickyWorkGroupFade)}
+                          />
+                        </div>
                       </div>
-                      <div aria-hidden="true" {...stylex.props(viewStyles.stickyWorkGroupFade)} />
-                    </div>
-                  </div>
-                ) : null}
-                {/* Bottom fade into the same canvas over the last 40px above the
+                    ) : null}
+                    {/* Bottom fade into the same canvas over the last 40px above the
                 info bar (desktop only): more conversation below. */}
-                {!isMobile && hasContentBelow ? (
-                  <div data-conversation-bottom-fade="" {...stylex.props(viewStyles.bottomFade)} />
-                ) : null}
-                {/* Round outline. Its visual layer portals to the full-page overlay
+                    {!isMobile && hasContentBelow ? (
+                      <div
+                        data-conversation-bottom-fade=""
+                        {...stylex.props(viewStyles.bottomFade)}
+                      />
+                    ) : null}
+                    {/* Round outline. Its visual layer portals to the full-page overlay
                 when supplied, so composer growth cannot move its centre. It is
                 never a Virtua row or a child of the viewport: sticky scroll
                 takes the content element from that div's `firstElementChild`.
                 Touch has no hover, so mobile is excluded rather than shipped
                 without its preview card. */}
-                {isMobile || !showOutlineRail ? null : (
-                  <ConversationOutlineRail
-                    entries={outlineEntries}
-                    activeIndex={activeOutlineIndex}
-                    onJumpToRound={handleOutlineJump}
-                    onPreviewRound={handleOutlinePreview}
-                    overlayRoot={outlineOverlayRoot}
-                    enableArrivalIntent
-                  />
-                )}
-                {showScrollToLatest && !isSticky && (
-                  /* Full-bleed overlay; ConversationColumn carries the shared
+                    {isMobile || !showOutlineRail ? null : (
+                      <ConversationOutlineRail
+                        entries={outlineEntries}
+                        activeIndex={activeOutlineIndex}
+                        onJumpToRound={handleOutlineJump}
+                        onPreviewRound={handleOutlinePreview}
+                        overlayRoot={outlineOverlayRoot}
+                        enableArrivalIntent
+                      />
+                    )}
+                    {showScrollToLatest && !isSticky && (
+                      /* Full-bleed overlay; ConversationColumn carries the shared
                  horizontal gutter so the button lines up with the composer. */
-                  <div {...stylex.props(viewStyles.scrollToLatestOverlay)}>
-                    <ConversationColumn className={stylex.props(viewStyles.justifyEnd).className}>
-                      <Button
-                        variant="secondary"
-                        icon
-                        data-scroll-to-latest=""
-                        xstyle={[
-                          stylex.defaultMarker(),
-                          viewStyles.scrollLatest,
-                          resolvedTheme === 'dark' && viewStyles.scrollLatestDark,
-                        ]}
-                        onClick={scrollToBottom}
-                        aria-label={t('sessions.scrollToLatest')}
-                      >
-                        {agentActivityLabel && agentActivityShimmer ? (
-                          <Spinner
-                            {...stylex.props(
-                              scrollToLatestStyles.icon,
-                              scrollToLatestStyles.workingSpinner
-                            )}
-                            aria-hidden="true"
-                          />
-                        ) : null}
-                        <ArrowDown
-                          {...stylex.props(
-                            scrollToLatestStyles.icon,
-                            !!agentActivityLabel &&
-                              agentActivityShimmer &&
-                              scrollToLatestStyles.workingArrow
-                          )}
-                          aria-hidden="true"
-                        />
-                      </Button>
-                    </ConversationColumn>
-                  </div>
-                )}
-                <ImagePreviewDialog
-                  open={
-                    findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !== -1
-                  }
-                  onOpenChange={(open) => {
-                    if (!open) {
-                      setActiveImageKey(null);
-                    }
-                  }}
-                  activeImageKey={activeImageKey}
-                  onActiveImageKeyChange={setActiveImageKey}
-                  entries={activeGalleryEntries}
-                  onAnnotateImage={onAnnotateImage}
-                  portalAnchorRef={scrollRootRef}
-                />
-              </ContainerQueryProvider>
-            </QueuedUserTurnIdsContext.Provider>
-          </LiveTurnContext.Provider>
-        </SessionImagePreviewContext.Provider>
-      </SessionChatActionContext.Provider>
+                      <div {...stylex.props(viewStyles.scrollToLatestOverlay)}>
+                        <ConversationColumn
+                          className={stylex.props(viewStyles.justifyEnd).className}
+                        >
+                          <Button
+                            variant="secondary"
+                            icon
+                            data-scroll-to-latest=""
+                            xstyle={[
+                              stylex.defaultMarker(),
+                              viewStyles.scrollLatest,
+                              resolvedTheme === 'dark' && viewStyles.scrollLatestDark,
+                            ]}
+                            onClick={scrollToBottom}
+                            aria-label={t('sessions.scrollToLatest')}
+                          >
+                            {agentActivityLabel && agentActivityShimmer ? (
+                              <Spinner
+                                {...stylex.props(
+                                  scrollToLatestStyles.icon,
+                                  scrollToLatestStyles.workingSpinner
+                                )}
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            <ArrowDown
+                              {...stylex.props(
+                                scrollToLatestStyles.icon,
+                                !!agentActivityLabel &&
+                                  agentActivityShimmer &&
+                                  scrollToLatestStyles.workingArrow
+                              )}
+                              aria-hidden="true"
+                            />
+                          </Button>
+                        </ConversationColumn>
+                      </div>
+                    )}
+                    <ImagePreviewDialog
+                      open={
+                        findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !==
+                        -1
+                      }
+                      onOpenChange={(open) => {
+                        if (!open) {
+                          setActiveImageKey(null);
+                        }
+                      }}
+                      activeImageKey={activeImageKey}
+                      onActiveImageKeyChange={setActiveImageKey}
+                      entries={activeGalleryEntries}
+                      onAnnotateImage={onAnnotateImage}
+                      portalAnchorRef={scrollRootRef}
+                    />
+                  </ContainerQueryProvider>
+                </QuoteSourceNavigatorProvider>
+              </QueuedUserTurnIdsContext.Provider>
+            </LiveTurnContext.Provider>
+          </SessionImagePreviewContext.Provider>
+        </SessionChatActionContext.Provider>
+      </GenuiSurfaceScopeContext.Provider>
     );
   }
 );
@@ -4534,14 +5196,10 @@ const SystemMessageRowView = ({
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   capacityRetry?: CapacityRetryControl;
 }) => {
-  const progressGroup = getOperationProgressGroup(message);
-  if (progressGroup) {
+  const activitySections = getSessionActivitySections(message, sessionId);
+  if (activitySections) {
     return (
-      <CreatedSessionList
-        cards={progressGroup.cards}
-        kind={progressGroup.kind}
-        onNavigateSession={onNavigateSession}
-      />
+      <SessionActivityPanel sections={activitySections} onNavigateSession={onNavigateSession} />
     );
   }
   const systemItems = message.items.flatMap((item, itemIndex) =>
@@ -4570,6 +5228,7 @@ const SystemMessageRowView = ({
             sessionId={sessionId}
             entryId={message.id}
             itemIndex={itemIndex}
+            onNavigateSession={onNavigateSession}
           />
         ) : item.type === 'system_notice' && item.name === 'schedule_edit_proposal' && item.meta ? (
           <ScheduleEditProposalNotice
@@ -5038,7 +5697,7 @@ const SystemNoticeView = ({
         />
       );
     case 'agent_warning':
-      return <AgentWarningNoticeView notice={notice} inTurn={inTurn} />;
+      return <AgentWarningNoticeView notice={notice} sessionId={sessionId} inTurn={inTurn} />;
     case 'agent_switched': {
       const switchMeta = notice.meta as AgentSwitchedMeta | undefined;
       const fromLabel = switchMeta?.fromAgentName || switchMeta?.fromAgentType;
@@ -5100,6 +5759,35 @@ const SystemNoticeView = ({
         </div>
       );
     }
+    case 'session_settled': {
+      const meta = parseSessionSettledMeta(notice.meta);
+      if (!meta) return null;
+      if (meta.sourceSession) {
+        return (
+          <SessionSettledInlineNotice
+            sourceSession={meta.sourceSession}
+            onNavigateSession={onNavigateSession}
+          />
+        );
+      }
+      const otherTargets = meta.targets.filter((target) => target.sessionId !== sessionId);
+      const hasSelfTarget = meta.targets.some((target) => target.sessionId === sessionId);
+      if (otherTargets.length > 0 && hasSelfTarget) {
+        return (
+          <div {...stylex.props(viewStyles.columnGap2)}>
+            <SettledSessionList targets={otherTargets} onNavigateSession={onNavigateSession} />
+            <SessionSettledInlineNotice />
+          </div>
+        );
+      }
+      if (otherTargets.length > 0) {
+        return <SettledSessionList targets={otherTargets} onNavigateSession={onNavigateSession} />;
+      }
+      if (hasSelfTarget) {
+        return <SessionSettledInlineNotice />;
+      }
+      return null;
+    }
     default:
       return null;
   }
@@ -5123,6 +5811,49 @@ const SystemNoticeView = ({
   return <InlineNoticeDividerRow message={mainMessage} />;
 };
 
+/** Format a duration as a compact human countdown: "in 2 h 14 min" / "in 45 min" / "in 30 s". */
+const formatCountdownUntil = (targetMs: number, nowMs: number): string => {
+  const remainingSeconds = Math.max(0, Math.round((targetMs - nowMs) / 1_000));
+  if (remainingSeconds < 60) return `${remainingSeconds} s`;
+  const minutes = Math.floor(remainingSeconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const restMinutes = minutes % 60;
+  return restMinutes > 0 ? `${hours} h ${restMinutes} min` : `${hours} h`;
+};
+
+/** Absolute quota-reset time with a live countdown underneath, refreshing every 30 seconds. */
+const QuotaResetCountdown = ({ resetAtMs }: { resetAtMs: number }) => {
+  const { t } = useTranslation();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const interval = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(interval);
+  }, []);
+  const clock = new Date(resetAtMs).toLocaleTimeString(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const countdown = formatCountdownUntil(resetAtMs, nowMs);
+  return (
+    <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
+      {resetAtMs <= nowMs
+        ? t(
+            'sessions.systemNotices.chatFailed.quotaResetElapsed',
+            'Quota reset time has passed — you can retry now.'
+          )
+        : t(
+            'sessions.systemNotices.chatFailed.quotaResetsAt',
+            'Resets at {{time}} (in {{countdown}})',
+            {
+              time: clock,
+              countdown,
+            }
+          )}
+    </span>
+  );
+};
+
 /**
  * Renders a chat_failed system notice as an error message
  */
@@ -5139,6 +5870,7 @@ const ChatFailedNoticeView = ({
   capacityRetry?: CapacityRetryControl;
   inTurn?: boolean;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const sessionMeta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const agentConfig = useAtomValue(getAgentMetaByIdAtomFamily(sessionMeta?.agentConfigId));
@@ -5162,6 +5894,8 @@ const ChatFailedNoticeView = ({
         reason?: string;
         code?: ChatFailedCode;
         message?: string;
+        resetAt?: string;
+        resetAtEpochSeconds?: number;
       }
     | undefined;
 
@@ -5238,6 +5972,16 @@ const ChatFailedNoticeView = ({
           'sessions.systemNotices.chatFailed.acpProviderOverloaded',
           'Selected model is at capacity. Please try a different model.'
         );
+      case 'acp_quota_exhausted':
+        return t(
+          'sessions.systemNotices.chatFailed.acpQuotaExhausted',
+          'Provider usage quota exhausted'
+        );
+      case 'acp_billing_exhausted':
+        return t(
+          'sessions.systemNotices.chatFailed.acpBillingExhausted',
+          'Provider balance or quota exhausted'
+        );
       case 'acp_session_storage_incompatible':
         return t(
           'sessions.systemNotices.chatFailed.acpSessionStorageIncompatible',
@@ -5273,11 +6017,26 @@ const ChatFailedNoticeView = ({
 
   const reasonMessage = getReasonMessage(meta?.reason);
   const installUrl = diagnosticCopy?.installUrl;
+  const hideAuthenticationPanel = meta?.code === 'antigravity_verification_required';
+  const reasonActionMessage =
+    meta?.reason === 'acp_billing_exhausted'
+      ? t(
+          'sessions.systemNotices.chatFailed.acpBillingExhaustedAction',
+          'Top up your balance, switch API key, or choose a different model, then retry.'
+        )
+      : meta?.reason === 'acp_quota_exhausted'
+        ? t(
+            'sessions.systemNotices.chatFailed.acpQuotaExhaustedAction',
+            'Wait for the quota window to reset or choose a different model, then retry.'
+          )
+        : undefined;
   const actionMessage = diagnosticCopy
     ? t(diagnosticCopy.actionKey, diagnosticCopy.action)
-    : undefined;
+    : reasonActionMessage;
   const rawMessage = meta?.message?.trim() ? meta.message : undefined;
   const isProviderOverloaded = meta?.reason === 'acp_provider_overloaded';
+  const isQuotaExhausted = meta?.reason === 'acp_quota_exhausted';
+  const isCapacityFailure = isProviderOverloaded || isQuotaExhausted;
   // Mount the quota leaf only for a message that can carry the shortcut. The
   // leaf still proves the terminal failure and exhausted 5h reset from history
   // and provider quota before rendering; this gate only avoids a subscription
@@ -5286,6 +6045,24 @@ const ChatFailedNoticeView = ({
     sessionMeta && isClaudeSessionLimitMessage(rawMessage) ? (
       <SessionLimitContinueAction session={sessionMeta} entryId={entryId} />
     ) : null;
+  const quotaResetAtMs = isQuotaExhausted
+    ? typeof meta?.resetAt === 'string' && Number.isFinite(Date.parse(meta.resetAt))
+      ? Date.parse(meta.resetAt)
+      : typeof meta?.resetAtEpochSeconds === 'number' && meta.resetAtEpochSeconds > 0
+        ? meta.resetAtEpochSeconds * 1000
+        : null
+    : null;
+  const quotaResetRow =
+    isQuotaExhausted && quotaResetAtMs !== null ? (
+      <QuotaResetCountdown resetAtMs={quotaResetAtMs} />
+    ) : null;
+  const bannerAfterDetail = (
+    <>
+      {quotaResetRow}
+      {quotaContinue}
+    </>
+  );
+  const hasBannerAfterDetail = quotaResetRow !== null || quotaContinue !== null;
 
   const retryInSeconds = capacityRetry?.retryInSeconds ?? null;
   const isRetryCountdown = retryInSeconds !== null;
@@ -5294,7 +6071,7 @@ const ChatFailedNoticeView = ({
     'Stop auto-retry'
   );
   const retryAction =
-    isProviderOverloaded && capacityRetry ? (
+    isCapacityFailure && capacityRetry ? (
       <button
         type="button"
         aria-label={isRetryCountdown ? stopAutoRetryLabel : undefined}
@@ -5367,7 +6144,7 @@ const ChatFailedNoticeView = ({
         message: rawMessage,
       })}
       action={retryAction}
-      afterDetail={quotaContinue}
+      afterDetail={hasBannerAfterDetail ? bannerAfterDetail : undefined}
       footer={
         <>
           {installUrl ? (
@@ -5392,7 +6169,10 @@ const ChatFailedNoticeView = ({
       <div role="alert" {...stylex.props(viewStyles.noticeAlert)}>
         {noticeRow}
       </div>
-      {meta?.reason === 'acp_auth_required' && sessionMeta && canAuthenticateSessionAgent ? (
+      {meta?.reason === 'acp_auth_required' &&
+      !hideAuthenticationPanel &&
+      sessionMeta &&
+      canAuthenticateSessionAgent ? (
         <AcpAuthenticationPanel
           machineId={sessionMeta.machineId}
           configId={sessionMeta.agentConfigId}
@@ -5411,12 +6191,18 @@ const ChatFailedNoticeView = ({
 
 const AgentWarningNoticeView = ({
   notice,
+  sessionId,
   inTurn = false,
 }: {
   notice: Extract<MessageContent, { type: 'system_notice' }>;
+  sessionId: SessionId;
   inTurn?: boolean;
 }) => {
   const meta = notice.meta as { message?: string; source?: string } | undefined;
+  const worktreeBase = readLocalWorktreeBaseWarningMeta(meta);
+  if (worktreeBase) {
+    return <LocalWorktreeBaseNoticeView notice={worktreeBase} sessionId={sessionId} />;
+  }
   if (!meta?.message) {
     return null;
   }
@@ -5481,12 +6267,68 @@ const LOCAL_WORKTREE_BASE_COPY: Record<
   }),
 };
 
+/**
+ * A worktree base notice is conversation provenance, not a turn result: it opens
+ * the conversation as a quiet rule instead of a warning box above the composer.
+ */
+function LocalWorktreeBaseNoticeView({
+  notice,
+  sessionId,
+}: {
+  notice: LocalWorktreeBaseWarningMeta;
+  sessionId: SessionId;
+}) {
+  const { t } = useTranslation();
+  // Notices written before the payload carried a branch still know the session's
+  // base ref; prefer it over dropping the origin line back to a generic label.
+  const sessionMeta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
+  const copy = LOCAL_WORKTREE_BASE_COPY[notice.source](t);
+  const baseRef = notice.branch ?? sessionMeta?.baseBranch;
+  const branch = baseRef ? formatGitRefLabel(baseRef) : '';
+  const line = branch
+    ? t(
+        'sessions.systemNotices.agentWarning.localWorktreeBaseOrigin',
+        'This conversation was checked out from {{branch}}',
+        { branch }
+      )
+    : copy.label;
+  const detail = [copy.guidance, notice.message].filter(Boolean).join('\n\n');
+
+  return (
+    <div
+      data-local-worktree-base-notice=""
+      {...stylex.props(
+        activityTypography.footnote,
+        viewStyles.noticeRow,
+        viewStyles.mutedForeground75
+      )}
+    >
+      <DashedNoticeRule />
+      <span title={detail || undefined} {...stylex.props(viewStyles.noticeOriginLabel)}>
+        {line}
+      </span>
+      <DashedNoticeRule />
+    </div>
+  );
+}
+
 /** Label and optional guidance for an `agent_warning` notice, by its source. */
 function agentWarningCopy(
   source: string | undefined,
   t: TFunction
 ): { label: string; guidance?: string } {
   switch (source) {
+    case SESSION_WORKSPACE_RESUME_WARNING_SOURCE:
+      return {
+        label: t(
+          'sessions.systemNotices.agentWarning.workspaceResumeDegraded',
+          'Continued without fully preparing the workspace'
+        ),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.workspaceResumeDegradedGuidance',
+          "Lody could not prepare this conversation's repositories, so the agent continued in the directory it last used. Some repositories or branches may be missing or out of date."
+        ),
+      };
     case 'sessionCancelFailed':
       return {
         label: t('sessions.systemNotices.agentWarning.stopRequestFailed', 'Stop request failed'),
@@ -5500,7 +6342,7 @@ function agentWarningCopy(
         label: t('sessions.systemNotices.agentWarning.stopTimedOut', 'Stopping took too long'),
         guidance: t(
           'sessions.systemNotices.agentWarning.stopTimedOutGuidance',
-          'The task has not stopped yet. Lody is trying to force it to end.'
+          'When Stop times out, Lody tries to force the task to end. If the session keeps getting stuck after you resume it, check what already ran and continue in a new session.'
         ),
       };
     case 'sessionTerminationFailed':
@@ -5545,6 +6387,14 @@ function agentWarningCopy(
         guidance: t(
           'sessions.systemNotices.agentWarning.delegationChainDispatchRejectedGuidance',
           'The agent could not delegate further from this turn. Send a new message to start a fresh chain.'
+        ),
+      };
+    case 'sandboxUnavailable':
+      return {
+        label: t('sessions.systemNotices.agentWarning.sandboxUnavailable', 'Sandbox unavailable'),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.sandboxUnavailableGuidance',
+          'OS sandboxing is unavailable on this machine, so this session is running without a sandbox. Install the missing prerequisites listed below and start a new session to re-enable sandboxing.'
         ),
       };
     default:
@@ -5891,8 +6741,10 @@ const UserMessageRowView = ({
    *  surfaces that cannot resolve mentions (share page, tour). */
   editMentionContext?: UserMessageEditMentionContext;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
-  const { copyContext } = useContext(SessionChatActionContext);
+  const { copyContext, forkForEdit } = useContext(SessionChatActionContext);
+  const draftSource = useContext(ForkDraftSourceContext);
   const copyWorkspaceId = useSessionCopyWorkspaceId();
   const inlineAttachmentsPolicy = useComposerInlineAttachmentsPolicy(copyWorkspaceId);
   const isMobile = useIsMobile();
@@ -5951,6 +6803,29 @@ const UserMessageRowView = ({
     !isUndelivered &&
     !isDeliveryUnknown;
 
+  const draft = message.items.length === 1 ? message.items[0] : undefined;
+  const blocks = message.inputConfig?.inputBlocks;
+  const editInFork =
+    draftSource &&
+    forkForEdit &&
+    !onEdit &&
+    isDelivered &&
+    !isUndelivered &&
+    !isSteered &&
+    !isUpdateInterrupted &&
+    !isDeliveryUnknown &&
+    isHumanOrLegacyMessageAuthor(message.author) &&
+    !message.inputConfig?._lodyAutomation &&
+    draft?.type === 'text' &&
+    !draft.spans?.length &&
+    draft.text.trim() &&
+    (!blocks?.length ||
+      (blocks.length === 1 &&
+        blocks[0]?.type === 'text' &&
+        !blocks[0].spans?.length &&
+        blocks[0].text === draft.text))
+      ? () => forkForEdit(draftSource, 'shared', draft.text)
+      : undefined;
   const hasTextContent = hasTextContentFromMessageItems(message.items);
   const [didCopy, setDidCopy] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
@@ -5986,7 +6861,7 @@ const UserMessageRowView = ({
 
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [hasTextContent, message.items, copyWorkspaceId]);
+  }, [writeTextToClipboard, hasTextContent, message.items, copyWorkspaceId]);
 
   const handlePin = useCallback(() => {
     if (!pinCtx) return;
@@ -6119,7 +6994,13 @@ const UserMessageRowView = ({
               {!isMobile ? t('sessions.messageStatus.steered', 'Steered') : null}
             </span>
           ) : (
-            <span title={isDelivered ? 'Delivered' : 'Sending'}>
+            <span
+              title={
+                isDelivered
+                  ? t('sessions.sendStatus.delivered', 'Delivered')
+                  : t('sessions.sendStatus.sendingWithoutSize', 'Sending')
+              }
+            >
               {isDelivered ? (
                 <CheckCircle2
                   {...stylex.props(viewStyles.iconSmPlain, viewStyles.primary)}
@@ -6223,6 +7104,7 @@ const UserMessageRowView = ({
             {copyContext && (
               <AssistantForkButton
                 turnId={message.id}
+                onEditInFork={editInFork}
                 worktreeAvailability="hidden"
                 xstyle={[
                   viewStyles.userActionTransition,
@@ -6331,7 +7213,7 @@ const UserMessageRowView = ({
                       onClick={() => {
                         void handleCopy();
                       }}
-                      aria-label="Copy message"
+                      aria-label={t('sessions.copyMessage', 'Copy message')}
                     >
                       {didCopy ? (
                         <Check {...stylex.props(viewStyles.iconSmPlain)} />
@@ -6341,7 +7223,11 @@ const UserMessageRowView = ({
                     </Button>
                   }
                 />
-                <Tooltip.Content>{didCopy ? 'Copied' : 'Copy message'}</Tooltip.Content>
+                <Tooltip.Content>
+                  {didCopy
+                    ? t('common.copied', 'Copied')
+                    : t('sessions.copyMessage', 'Copy message')}
+                </Tooltip.Content>
               </Tooltip.Root>
             </Tooltip.Provider>
           </div>
@@ -6524,12 +7410,21 @@ type AssistantTurnUsageRow = {
   title?: string;
 };
 
-/** Tokens and estimated cost this turn consumed, in compact product-language units. */
-const AssistantTurnUsageRows = ({ usage }: { usage: SessionTurnTokenUsage }) => {
+/** Tokens, average output rate, and estimated cost this turn consumed. */
+const AssistantTurnUsageRows = ({
+  usage,
+  durationMs,
+}: {
+  usage: SessionTurnTokenUsage;
+  durationMs?: number | null;
+}) => {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const exact = new Intl.NumberFormat(locale);
   const costUSD = usage.costUSD;
+  const outputTps = resolveAssistantTurnOutputTps(usage, durationMs);
+  const outputTpsRate =
+    outputTps === null ? '' : formatAssistantTurnOutputTpsNumber(outputTps, locale);
   /* Per-turn costs are small enough that cents hide the number; keep two
      fraction digits and spend more only where they carry information. */
   const formatCost = (value: number): string => {
@@ -6567,6 +7462,22 @@ const AssistantTurnUsageRows = ({ usage }: { usage: SessionTurnTokenUsage }) => 
         write: exact.format(usage.cacheCreationInputTokens),
       }),
     },
+    ...(outputTps !== null && outputTpsRate
+      ? [
+          {
+            key: 'speed',
+            label: t('sessions.turnConfig.outputSpeed', 'Output speed'),
+            value: outputTps,
+            display: t('sessions.turnConfig.outputSpeedValue', '{{rate}} tok/s', {
+              rate: outputTpsRate,
+            }),
+            title: t(
+              'sessions.turnConfig.outputSpeedHint',
+              "Average output tokens per second over the turn's effective duration, including reasoning and tool calls."
+            ),
+          },
+        ]
+      : []),
     ...(typeof costUSD === 'number'
       ? [
           {
@@ -6592,6 +7503,7 @@ const AssistantTurnUsageRows = ({ usage }: { usage: SessionTurnTokenUsage }) => 
           <div
             key={row.key}
             data-turn-cost={row.key === 'cost' ? '' : undefined}
+            data-turn-speed={row.key === 'speed' ? '' : undefined}
             {...stylex.props(activityTypography.caption, viewStyles.turnMetaRow)}
           >
             <dt {...stylex.props(viewStyles.turnMetaLabel)}>{row.label}</dt>
@@ -6759,6 +7671,151 @@ const AssistantTurnTimingRows = ({
   );
 };
 
+const TURN_CONFIG_VALUE_SEPARATORS = new Set(['/', '\\', ':', '-', '_', '.', ' ']);
+
+/**
+ * Middle-ellipsis `text` to at most `keepChars` characters, preferring to end
+ * the head / start the tail at a separator so hierarchical ids read as
+ * `magpie/…deepseek-flash` instead of cutting through a segment.
+ */
+export const truncateMiddleToChars = (text: string, keepChars: number): string => {
+  if (keepChars >= text.length) return text;
+  if (keepChars < 2) return '…';
+  const budget = keepChars - 1;
+  const headBudget = Math.ceil(budget / 2);
+  let head = text.slice(0, headBudget);
+  let lastSeparator = -1;
+  for (let index = 0; index < head.length; index += 1) {
+    if (TURN_CONFIG_VALUE_SEPARATORS.has(head[index]!)) lastSeparator = index;
+  }
+  if (lastSeparator >= Math.floor(headBudget / 2)) {
+    head = text.slice(0, lastSeparator + 1);
+  }
+  let tailBudget = budget - head.length;
+  if (tailBudget < 1) {
+    head = text.slice(0, Math.max(1, budget - 1));
+    tailBudget = budget - head.length;
+  }
+  let tail = text.slice(text.length - tailBudget);
+  let firstSeparator = -1;
+  for (let index = 0; index < tail.length; index += 1) {
+    if (TURN_CONFIG_VALUE_SEPARATORS.has(tail[index]!)) {
+      firstSeparator = index;
+      break;
+    }
+  }
+  if (firstSeparator >= 0 && firstSeparator < tailBudget / 2 && firstSeparator < tail.length - 1) {
+    tail = tail.slice(firstSeparator + 1);
+  }
+  return `${head}…${tail}`;
+};
+
+let turnConfigMeasureContext: CanvasRenderingContext2D | null | undefined;
+
+const measureTurnConfigTextWidth = (element: HTMLElement, text: string): number | null => {
+  if (turnConfigMeasureContext === undefined) {
+    turnConfigMeasureContext =
+      typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
+  }
+  const context = turnConfigMeasureContext;
+  if (!context) return null;
+  const style = window.getComputedStyle(element);
+  context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  if ('letterSpacing' in context) {
+    (context as CanvasRenderingContext2D & { letterSpacing?: string }).letterSpacing =
+      style.letterSpacing;
+  }
+  return context.measureText(text).width;
+};
+
+/**
+ * A run-config value on one line. When the value is wider than the row leaves
+ * for it (row width minus label, avatar and gaps — all measured, so font or
+ * label changes re-fit), it is shortened in the middle and the full value is
+ * offered in a tooltip; a value that fits gets no tooltip. Where measurement
+ * is unavailable (no layout) the full value stays, clipped by CSS ellipsis.
+ */
+const AssistantTurnConfigValueText = ({ value }: { value: string }) => {
+  const textRef = useRef<HTMLSpanElement>(null);
+  const [displayText, setDisplayText] = useState(value);
+
+  useLayoutEffect(() => {
+    const element = textRef.current;
+    if (!element) return undefined;
+    const availableWidth = (): number => {
+      const valueCell = element.parentElement;
+      const row = valueCell?.parentElement;
+      if (!valueCell || !row) return element.clientWidth;
+      const labelWidth = row.querySelector('dt')?.clientWidth ?? 0;
+      const rowGap = Number.parseFloat(window.getComputedStyle(row).columnGap) || 0;
+      const cellGap = Number.parseFloat(window.getComputedStyle(valueCell).columnGap) || 0;
+      const siblingsWidth = [...valueCell.children]
+        .filter((child) => child !== element)
+        .reduce((sum, child) => sum + child.clientWidth, 0);
+      const innerGaps = Math.max(0, valueCell.children.length - 1) * cellGap;
+      const available = row.clientWidth - labelWidth - rowGap - siblingsWidth - innerGaps;
+      return available > 0 ? available : element.clientWidth;
+    };
+    const fit = () => {
+      const available = availableWidth();
+      if (available <= 0) return;
+      const fullWidth = measureTurnConfigTextWidth(element, value);
+      if (fullWidth === null) return;
+      if (fullWidth <= available) {
+        setDisplayText((previous) => (previous === value ? previous : value));
+        return;
+      }
+      let low = 2;
+      let high = value.length - 1;
+      let bestKeep = 2;
+      while (low <= high) {
+        const mid = Math.floor((low + high) / 2);
+        const candidateWidth = measureTurnConfigTextWidth(
+          element,
+          truncateMiddleToChars(value, mid)
+        );
+        if (candidateWidth !== null && candidateWidth <= available) {
+          bestKeep = mid;
+          low = mid + 1;
+        } else {
+          high = mid - 1;
+        }
+      }
+      const next = truncateMiddleToChars(value, bestKeep);
+      setDisplayText((previous) => (previous === next ? previous : next));
+    };
+    fit();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const row = element.parentElement?.parentElement;
+    const label = row?.querySelector('dt');
+    const observer = new ResizeObserver(fit);
+    if (row) observer.observe(row);
+    if (label) observer.observe(label);
+    return () => observer.disconnect();
+  }, [value]);
+
+  const isTruncated = displayText !== value;
+  return (
+    <span ref={textRef} {...stylex.props(viewStyles.turnConfigValueText)}>
+      {isTruncated ? (
+        <Tooltip.Provider>
+          <Tooltip.Root>
+            <Tooltip.Trigger render={<span>{displayText}</span>} />
+            <Tooltip.Content
+              side="top"
+              align="end"
+              className={stylex.props(viewStyles.turnConfigValueTooltip).className}
+            >
+              {value}
+            </Tooltip.Content>
+          </Tooltip.Root>
+        </Tooltip.Provider>
+      ) : (
+        displayText
+      )}
+    </span>
+  );
+};
 /** Hover tooltip + click popover for turn model / run-config. */
 const AssistantTurnConfigInfoButton = ({
   message,
@@ -6790,8 +7847,8 @@ const AssistantTurnConfigInfoButton = ({
     getAgentMetaByIdAtomFamily(sessionAvatarMeta.agentConfigId)
   );
   const configRows = useMemo(
-    () => buildAssistantTurnConfigRows(message.modelInfo, message.inputConfig),
-    [message.modelInfo, message.inputConfig]
+    () => buildAssistantTurnConfigRows(message.modelInfo, message.inputConfig, t),
+    [message.modelInfo, message.inputConfig, t]
   );
   const modelBaseName = message.modelInfo ? formatAssistantModelBaseName(message.modelInfo) : '';
   const tokenUsage = useMemo(
@@ -6884,7 +7941,7 @@ const AssistantTurnConfigInfoButton = ({
                     env={avatarAgentConfig?.env ?? sessionAvatarMeta.env}
                   />
                 ) : null}
-                <span {...stylex.props(viewStyles.turnConfigValueText)}>{row.value}</span>
+                <AssistantTurnConfigValueText value={row.value} />
               </dd>
             </div>
           ))}
@@ -6895,7 +7952,12 @@ const AssistantTurnConfigInfoButton = ({
           ) : null}
         </dl>
         <AssistantTurnTimingRows message={message} isLive={isLive} />
-        {tokenUsage ? <AssistantTurnUsageRows usage={tokenUsage} /> : null}
+        {tokenUsage ? (
+          <AssistantTurnUsageRows
+            usage={tokenUsage}
+            durationMs={isLive ? null : resolveSessionHistoryDurationMs(message)}
+          />
+        ) : null}
       </Popover.Content>
     </Popover.Root>
   );
@@ -7269,17 +8331,18 @@ export const SubagentRunHistory = ({
 };
 
 const AssistantSubagentTasksRow = ({
+  tasks,
   message,
   sessionId,
   fontSize,
   onFilePathClick,
 }: {
+  tasks: ReturnType<typeof collectSubagentTasks>;
   message: SessionHistoryParsed;
   sessionId: SessionId;
   fontSize: ConversationFontSize;
   onFilePathClick?: (filePath: string) => void;
 }) => {
-  const tasks = useMemo(() => collectSubagentTasks(message.items), [message.items]);
   const renderHistory = useCallback(
     (task: SubagentTask) => (
       <SubagentRunHistory task={task} fontSize={fontSize} onFilePathClick={onFilePathClick} />
@@ -7507,6 +8570,7 @@ const LiveActivityLabel = ({ label, message }: { label: string; message: LiveAct
 
 const AssistantForkButton = ({
   turnId,
+  onEditInFork,
   xstyle,
   isForking,
   worktreeAvailability,
@@ -7514,6 +8578,7 @@ const AssistantForkButton = ({
   onWorktreeMenuOpen,
 }: {
   turnId: string;
+  onEditInFork?: () => void;
   xstyle?: stylex.StyleXStyles;
   isForking?: boolean;
   worktreeAvailability: SessionForkWorktreeAvailability;
@@ -7551,6 +8616,7 @@ const AssistantForkButton = ({
       }}
       worktreeAvailability={worktreeAvailability}
       nativeForkAvailable={!!onFork && !isForking}
+      onEditInFork={onEditInFork}
       onCopyContext={copyContext ? () => copyContext(turnId) : undefined}
       onSelect={(destination) => onFork?.(turnId, destination)}
     >
@@ -7590,19 +8656,14 @@ export const AssistantTurnFooter = ({
   onForkWorktreeMenuOpen?: () => void;
   isForking?: boolean;
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t, i18n } = useTranslation();
   const { copyContext } = useContext(SessionChatActionContext);
   const isMobile = useIsMobile();
   const mobileActionsRevealed = useMobileMessageActionsRevealed(message.id);
   const [didCopy, setDidCopy] = useState(false);
-  const textContent = useMemo(
-    () =>
-      getTextContentFromMessageItems(
-        buildAssistantMessageRenderItems(message.items).map((entry) => entry.content)
-      ),
-    [message.items]
-  );
-  const hasCopyableText = textContent.trim().length > 0;
+  const ownerWindow = usePopupWindow()?.ownerWindow;
+  const hasCopyableText = useMemo(() => hasCopyableProse(message.items), [message.items]);
   const copyWorkspaceId = useSessionCopyWorkspaceId();
   const fileDiffs = fileDiffOverride ?? message.fileDiff ?? EMPTY_EDITED_FILE_ENTRIES;
   const durationUnitLabels = getDurationUnitLabels(t);
@@ -7643,13 +8704,29 @@ export const AssistantTurnFooter = ({
 
   const handleCopy = useCallback(async () => {
     if (!hasCopyableText) return;
-    const ok = await writeTextToClipboard(
-      normalizeSessionLinksForExport(textContent, copyWorkspaceId)
-    );
-    if (!ok) return;
+    const items = buildAssistantMessageRenderItems(message.items).map((entry) => entry.content);
+    const normalize = (value: string) => normalizeSessionLinksForExport(value, copyWorkspaceId);
+    const immediate = () => normalize(getTextContentFromMessageItems(items));
+    const ok =
+      message.items.length > 128 || displayRevision(message.items)
+        ? await writePreparedTextToClipboard(
+            () => collectReplyText(items).then(normalize),
+            immediate,
+            ownerWindow
+          )
+        : await writeTextToClipboard(immediate());
+    if (!ok) {
+      toast.error(
+        t(
+          'sessions.selectionCopyUnavailable',
+          'The selected text is still loading or could not be loaded. Wait and try copying again.'
+        )
+      );
+      return;
+    }
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [hasCopyableText, textContent, copyWorkspaceId]);
+  }, [writeTextToClipboard, hasCopyableText, message.items, copyWorkspaceId, ownerWindow, t]);
 
   return (
     <div {...stylex.props(viewStyles.columnGap1)}>
@@ -7866,6 +8943,7 @@ const AssistantPlanVirtualRow = ({
 };
 
 interface AssistantChatItemProps {
+  message: SessionHistoryParsed;
   row: AssistantChatVirtualRow;
   fileDiffOverride?: readonly AssistantEditedFileEntry[];
   assistantActions?: AssistantMessageAction[];
@@ -7971,6 +9049,9 @@ const areAssistantChatItemPropsEqual = (
   next: AssistantChatItemProps
 ): boolean =>
   areAssistantChatVirtualRowsEqual(prev.row, next.row) &&
+  // Only a proven unchanged prefix can share row identity across messages.
+  (prev.message === next.message ||
+    (prev.row === next.row && !next.liveStatus && !next.shimmerGroupHeader)) &&
   prev.fileDiffOverride === next.fileDiffOverride &&
   prev.assistantActions === next.assistantActions &&
   prev.onFileDiffClick === next.onFileDiffClick &&
@@ -7992,6 +9073,7 @@ const areAssistantChatItemPropsEqual = (
   prev.liveStatus?.shimmer === next.liveStatus?.shimmer;
 
 const AssistantChatItem = memo(function AssistantChatItem({
+  message,
   row,
   fileDiffOverride,
   assistantActions,
@@ -8011,7 +9093,6 @@ const AssistantChatItem = memo(function AssistantChatItem({
   liveStatus = null,
   liveStatusFollowsSurface = false,
 }: AssistantChatItemProps) {
-  const message = row.item.message;
   const { content } = row;
   const isMobile = useIsMobile();
   const handleMouseLeave = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -8049,17 +9130,16 @@ const AssistantChatItem = memo(function AssistantChatItem({
         );
       case 'content': {
         const { entry } = content.block;
+        const checkPlan = assistantItemIndex(message.items)?.hasPlanSurface !== false;
         return renderAssistantContent(entry.content, row.item.sessionId, {
           messageId: message.id,
-          ordinal: (message.items ?? [])
-            .slice(0, entry.itemIndex)
-            .reduce((n, i) => n + (i.type === 'text' ? fences(i.text).length : 0), 0),
+          ordinal: () => fenceOrdinal(message.items, entry.itemIndex),
           itemIndex: entry.itemIndex,
           isStreaming: message.finished !== true,
           onFilePathClick,
           conversationFontSize,
-          planAwaitingDecision: hasUnansweredPlanApproval(message.items),
-          planRenderedSeparately: hasSeparatePlanItem(message.items),
+          planAwaitingDecision: checkPlan && hasUnansweredPlanApproval(message.items),
+          planRenderedSeparately: checkPlan && hasSeparatePlanItem(message.items),
         });
       }
       case 'activity_group_header':
@@ -8110,6 +9190,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
               </div>
             ) : null}
             <AssistantSubagentTasksRow
+              tasks={content.tasks}
               message={message}
               sessionId={row.item.sessionId}
               fontSize={conversationFontSize}
@@ -8304,9 +9385,7 @@ const InlineSessionImageThumb = ({
   const attachmentRuntime = useAtomValue(runtimeAtom);
   const useNativeIOSShareSafeImageUrl = isNativeIOSAppShell();
   const cachedUrl =
-    !readonly &&
-    workspaceId &&
-    (authToken || entry.transport === 'local' || entry.localImageId)
+    !readonly && workspaceId && (authToken || entry.transport === 'local' || entry.localImageId)
       ? peekSessionImageUrl(
           { workspaceId, ...entry, transport: entry.transport, machineId: entry.machineId },
           useNativeIOSShareSafeImageUrl
@@ -8413,6 +9492,7 @@ export const UserChatBubble = ({
   conversationFontSize: ConversationFontSize;
   variant?: 'full' | 'attachments';
 }) => {
+  const { t } = useTranslation();
   const stableItems = useSelectionStableValue(message.items);
   message = { ...message, items: stableItems };
   const sessionImagePreview = useContext(SessionImagePreviewContext);
@@ -8522,7 +9602,7 @@ export const UserChatBubble = ({
   if (!message.items.length) {
     return variant === 'attachments' ? null : (
       <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
-        No Message
+        {t('sessions.noMessage', 'No Message')}
       </span>
     );
   }
@@ -8686,7 +9766,7 @@ const renderAssistantContent = (
   options?: {
     messageId: string;
     itemIndex: number;
-    ordinal?: number;
+    ordinal?: number | (() => number);
     isStreaming?: boolean;
     onFilePathClick?: (filePath: string) => void;
     conversationFontSize?: ConversationFontSize;
@@ -9040,6 +10120,7 @@ export const WorkspaceUserImageBlock = ({
 }) => {
   const { t } = useTranslation();
   const sessionImagePreview = useContext(SessionImagePreviewContext);
+  const readonlyPresentation = useContext(SessionReadonlyContext);
   const inMessageSelection = useContext(MessageSelectionContext) !== null;
   const previewPortalAnchorRef = useRef<HTMLDivElement>(null);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
@@ -9167,6 +10248,34 @@ export const WorkspaceUserImageBlock = ({
     retryNonce,
   ]);
 
+  const resolveOriginalImageSrc = useCallback(async () => {
+    if (!workspaceId || (!authToken && entry.transport !== 'local' && !entry.localImageId)) {
+      throw new Error(imageLoadUnavailableLabel);
+    }
+    return await getSessionImageBlobUrl({
+      workspaceId,
+      ...entry,
+      mimeType: entry.mimeType,
+      sizeBytes: entry.sizeBytes,
+      transport: entry.transport,
+      machineId: entry.machineId,
+      encryption: entry.encryption,
+      attachmentToken:
+        attachmentRuntime?.workspaceId === workspaceId
+          ? attachmentRuntime.attachmentToken
+          : undefined,
+      token: authToken ?? '',
+      variant: 'original',
+    });
+  }, [attachmentRuntime, authToken, entry, imageLoadUnavailableLabel, workspaceId]);
+
+  const handleImageContextMenu = useImageExportContextMenu({
+    resolveSrc: resolveOriginalImageSrc,
+    fileName: entry.fileName,
+    allowExport: !readonlyPresentation,
+    disabled: inMessageSelection,
+  });
+
   return (
     <div
       ref={previewPortalAnchorRef}
@@ -9222,7 +10331,8 @@ export const WorkspaceUserImageBlock = ({
               data-message-selection-pass={inMessageSelection ? '' : undefined}
               {...stylex.props(
                 isThumbnail ? viewStyles.imageButtonThumbnail : viewStyles.imageButtonFull,
-                isThumbnail && thumbnailFrameStyle
+                isThumbnail && thumbnailFrameStyle,
+                inMessageSelection && viewStyles.imageButtonInSelection
               )}
               onClick={() => {
                 if (inMessageSelection) return;
@@ -9236,6 +10346,7 @@ export const WorkspaceUserImageBlock = ({
                 }
                 setLocalActiveImageKey(entry.key);
               }}
+              onContextMenu={handleImageContextMenu}
             >
               <img
                 src={displayedThumbnailUrl}
@@ -9544,10 +10655,10 @@ export const LocalAttachmentCard = ({
               session?.parentSessionId ?? sessionId
             )
           )
-            .then(async (bytes) => {
+            .then(async (result) => {
               if (currentBinding.current !== binding) return;
-              if (!bytes) throw new Error('Attachment download unavailable');
-              await saveBytesAsFile(attachment.fileName, bytes);
+              if (result.status === 'error') throw new Error(result.code);
+              await saveBytesAsFile(attachment.fileName, result.bytes);
             })
             .catch(() => {
               if (currentBinding.current === binding)
@@ -9706,6 +10817,7 @@ const renderUserContent = (
     case 'text':
       return (
         <UserPlainTextBlock
+          messageId={options.messageId}
           text={content.text}
           spans={content.spans}
           fontSize={options.conversationFontSize}
@@ -9799,47 +10911,25 @@ const extractFilePathFromTitle = (title: string, label: string) => {
   return path.trim() || null;
 };
 
-/**
- * The action a tool title opens with, as a verb with tense: in progress while
- * the tool runs ("Searching"), done once it has ("Searched"). The verb is the
- * one word that changes as the step happens, so it is the brightened word, and
- * it shimmers while it is still going.
- */
-const TOOL_VERB_FORMS: Record<string, { running: string; done: string }> = {
-  Read: { running: 'Reading', done: 'Read' },
-  Edit: { running: 'Editing', done: 'Edited' },
-  Write: { running: 'Writing', done: 'Wrote' },
-  Delete: { running: 'Deleting', done: 'Deleted' },
-  Move: { running: 'Moving', done: 'Moved' },
-  Search: { running: 'Searching', done: 'Searched' },
-  Grep: { running: 'Searching', done: 'Searched' },
-  Find: { running: 'Finding', done: 'Found' },
-  Glob: { running: 'Finding', done: 'Found' },
-  List: { running: 'Listing', done: 'Listed' },
-  Fetch: { running: 'Fetching', done: 'Fetched' },
-  Run: { running: 'Running', done: 'Ran' },
-  Execute: { running: 'Running', done: 'Ran' },
-  Bash: { running: 'Running', done: 'Ran' },
-};
-
 const TOOL_TITLE_LEADING_WORD = /^([A-Z][a-z]+)(?=[\s:(])/;
-
-type ToolVerbStatus = 'running' | 'done';
 
 const toolVerbStatus = (status: ToolCallMessage['status']): ToolVerbStatus =>
   status === 'pending' || status === 'in_progress' ? 'running' : 'done';
 
 /** The verb, brightened, shimmering while the step runs. */
-const ToolVerb = ({ word, status }: { word: string; status: ToolVerbStatus }) => (
-  <span
-    {...withClassName(
-      stylex.props(viewStyles.toolVerb),
-      status === 'running' ? 'agent-shimmer' : undefined
-    )}
-  >
-    {TOOL_VERB_FORMS[word]?.[status] ?? word}
-  </span>
-);
+const ToolVerb = ({ word, status }: { word: string; status: ToolVerbStatus }) => {
+  const { t } = useTranslation();
+  return (
+    <span
+      {...withClassName(
+        stylex.props(viewStyles.toolVerb),
+        status === 'running' ? 'agent-shimmer' : undefined
+      )}
+    >
+      {toolVerbLabel(t, word, status)}
+    </span>
+  );
+};
 
 /**
  * A tool title whose opening verb, when it has one, follows the step's tense.
@@ -9860,7 +10950,7 @@ const ToolTitleWithHighlight = ({
   verb?: string;
 }) => {
   const match = TOOL_TITLE_LEADING_WORD.exec(title);
-  if (match && TOOL_VERB_FORMS[match[1]!]) {
+  if (match && isToolTitleVerb(match[1])) {
     const word = match[1]!;
     return (
       <span className={className} title={title}>
@@ -9869,7 +10959,7 @@ const ToolTitleWithHighlight = ({
       </span>
     );
   }
-  if (verb && TOOL_VERB_FORMS[verb] && !match) {
+  if (isToolTitleVerb(verb) && !match) {
     return (
       <span className={className} title={title}>
         <ToolVerb word={verb} status={status} /> {title}
@@ -9918,6 +11008,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
 });
 
 const UserPlainTextBlock = ({
+  messageId,
   text,
   spans,
   fontSize,
@@ -9925,6 +11016,7 @@ const UserPlainTextBlock = ({
   inlineAttachments,
   inlineAttachmentChipDetail,
 }: {
+  messageId?: string;
   text: string;
   spans?: MessageTextSpan[];
   fontSize: ConversationFontSize;
@@ -9932,6 +11024,7 @@ const UserPlainTextBlock = ({
   inlineAttachments?: readonly MessageInlineAttachmentChipItem[];
   inlineAttachmentChipDetail?: ComposerInlineAttachmentChipDetail;
 }) => {
+  const { t } = useTranslation();
   const renderSlice = useMemo(() => getUserTextRenderSlice(text, spans), [spans, text]);
   const isLong = renderSlice.isTruncated;
   const [isExpanded, setIsExpanded] = useState(false);
@@ -9939,6 +11032,17 @@ const UserPlainTextBlock = ({
   if (prevText !== text) {
     setPrevText(text);
     setIsExpanded(false);
+  }
+  const quoteExpandedTarget = useQuoteExpandedTarget();
+  const [lastQuoteJumpId, setLastQuoteJumpId] = useState(0);
+  if (
+    searchBlockId &&
+    quoteExpandedTarget &&
+    quoteExpandedTarget.blockIds.includes(searchBlockId) &&
+    quoteExpandedTarget.jumpId !== lastQuoteJumpId
+  ) {
+    setLastQuoteJumpId(quoteExpandedTarget.jumpId);
+    if (!isExpanded) setIsExpanded(true);
   }
   const searchMatch = useSessionSearchBlock(searchBlockId ?? '');
   const isSearchActive = Boolean(searchMatch?.activeResultId);
@@ -9983,6 +11087,7 @@ const UserPlainTextBlock = ({
               spans={renderedSpans}
               inlineAttachments={inlineAttachments}
               inlineAttachmentChipDetail={inlineAttachmentChipDetail}
+              messageId={messageId}
             />
           )}
         </div>
@@ -9996,7 +11101,9 @@ const UserPlainTextBlock = ({
               xstyle={[viewStyles.userTextToggleInk, viewStyles.togglePadding]}
               onClick={() => setIsExpanded((prev) => !prev)}
             >
-              {isExpanded ? 'Show less' : 'Show more'}
+              {isExpanded
+                ? t('sessions.showLess', 'Show less')
+                : t('sessions.showMore', 'Show more')}
             </Button>
           </div>
         ) : null}
@@ -10129,6 +11236,7 @@ const ThoughtCard = ({
   searchBlockId?: string;
   isStreaming?: boolean;
 }) => {
+  const { t } = useTranslation();
   const searchState = useSessionSearchBlockPrefix(searchBlockId ?? '');
   return (
     <CollapsibleCard
@@ -10144,7 +11252,7 @@ const ThoughtCard = ({
         <Fragment>
           <Sparkles {...stylex.props(viewStyles.iconSmFlexNone, viewStyles.mutedForeground)} />
           <span {...stylex.props(activityTypography.control, viewStyles.thoughtLabel)}>
-            Agent thinking
+            {t('sessions.agentThinking', 'Agent thinking')}
           </span>
         </Fragment>
       }
@@ -10168,19 +11276,22 @@ const PlanBlock = ({
 }: {
   entries: PlanEntryItem[];
   fontSize: ConversationFontSize;
-}) => (
-  <div {...stylex.props(viewStyles.planCard)}>
-    <div {...stylex.props(activityTypography.footnote, viewStyles.planHeading)}>
-      <ListChecks {...stylex.props(viewStyles.iconMdPlain)} />
-      Plan
+}) => {
+  const { t } = useTranslation();
+  return (
+    <div {...stylex.props(viewStyles.planCard)}>
+      <div {...stylex.props(activityTypography.footnote, viewStyles.planHeading)}>
+        <ListChecks {...stylex.props(viewStyles.iconMdPlain)} />
+        {t('sessions.plan.title', 'Plan')}
+      </div>
+      <div>
+        {entries.map((entry, index) => (
+          <PlanEntryRow key={`${entry.content}-${index}`} entry={entry} fontSize={fontSize} />
+        ))}
+      </div>
     </div>
-    <div>
-      {entries.map((entry, index) => (
-        <PlanEntryRow key={`${entry.content}-${index}`} entry={entry} fontSize={fontSize} />
-      ))}
-    </div>
-  </div>
-);
+  );
+};
 
 /**
  * The ONE plan surface. Every agent's plan reaches it, whatever carrier the
@@ -10214,6 +11325,8 @@ const PlanPanel = ({
   /** The plan is still being written. */
   isStreaming?: boolean;
 }) => {
+  const { t } = useTranslation();
+  const { writeTextToClipboard } = useWindowClipboard();
   const plan = { markdown, status: isStreaming ? ('delta' as const) : ('completed' as const) };
   const copyWorkspaceId = useSessionCopyWorkspaceId();
   const handleAgentFileLinkClick = useCallback(
@@ -10230,7 +11343,7 @@ const PlanPanel = ({
     if (!ok) return;
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [plan.markdown, copyWorkspaceId]);
+  }, [writeTextToClipboard, plan.markdown, copyWorkspaceId]);
 
   /* A plan is long by nature and it now sits near the TOP of its turn, above the
      work it produced — unclamped it would push everything that happened after it
@@ -10319,7 +11432,9 @@ const PlanPanel = ({
           ) : (
             <FileText {...stylex.props(viewStyles.iconSm, viewStyles.mutedForeground)} />
           )}
-          <span {...stylex.props(conversationPanelStyles.title)}>Proposed Plan</span>
+          <span {...stylex.props(conversationPanelStyles.title)}>
+            {t('sessions.plan.proposed', 'Proposed Plan')}
+          </span>
         </button>
         <Tooltip.Provider>
           <Tooltip.Root>
@@ -10339,7 +11454,7 @@ const PlanPanel = ({
                   onClick={() => {
                     void handleCopy();
                   }}
-                  aria-label="Copy plan"
+                  aria-label={t('sessions.plan.copy', 'Copy plan')}
                 >
                   {didCopy ? (
                     <Check {...stylex.props(viewStyles.iconSmPlain)} />
@@ -10349,7 +11464,9 @@ const PlanPanel = ({
                 </Button>
               }
             />
-            <Tooltip.Content>{didCopy ? 'Copied' : 'Copy plan'}</Tooltip.Content>
+            <Tooltip.Content>
+              {didCopy ? t('common.copied', 'Copied') : t('sessions.plan.copy', 'Copy plan')}
+            </Tooltip.Content>
           </Tooltip.Root>
         </Tooltip.Provider>
       </div>
@@ -10436,23 +11553,19 @@ const GoalBlock = ({ goal }: { goal: GoalMessage }) => {
 const PLAN_STATUS_META: Record<
   PlanEntryItem['status'],
   {
-    label: string;
     icon: ComponentType<{ className?: string }>;
     style: stylex.StyleXStyles;
   }
 > = {
   pending: {
-    label: 'Pending',
     icon: Circle,
     style: viewStyles.planStatusPending,
   },
   in_progress: {
-    label: 'In progress',
     icon: CarbonInProgress,
     style: viewStyles.planStatusInProgress,
   },
   completed: {
-    label: 'Completed',
     icon: CheckCircle2,
     style: viewStyles.planStatusCompleted,
   },
@@ -10462,10 +11575,13 @@ const PLAN_STATUS_META: Record<
  * How urgent a plan entry is, as one of the tones the Badge already has: the
  * three colours this table used to name by hand are those three outcomes.
  */
-const PRIORITY_META: Record<PlanEntryItem['priority'], { label: string; tone: BadgeTone }> = {
-  high: { label: 'High', tone: 'danger' },
-  medium: { label: 'Medium', tone: 'warning' },
-  low: { label: 'Low', tone: 'success' },
+const PRIORITY_META: Record<
+  PlanEntryItem['priority'],
+  { label: (t: TFunction) => string; tone: BadgeTone }
+> = {
+  high: { label: (t) => t('sessions.plan.priority.high', 'High'), tone: 'danger' },
+  medium: { label: (t) => t('sessions.plan.priority.medium', 'Medium'), tone: 'warning' },
+  low: { label: (t) => t('sessions.plan.priority.low', 'Low'), tone: 'success' },
 };
 
 const PlanEntryRow = ({
@@ -10475,6 +11591,7 @@ const PlanEntryRow = ({
   entry: PlanEntryItem;
   fontSize: ConversationFontSize;
 }) => {
+  const { t } = useTranslation();
   const statusMeta =
     PLAN_STATUS_META[String(entry.status) as keyof typeof PLAN_STATUS_META] ??
     PLAN_STATUS_META.pending;
@@ -10492,7 +11609,7 @@ const PlanEntryRow = ({
           <StatusIcon {...stylex.props(viewStyles.iconMdPlain, statusMeta.style)} />
           <span {...stylex.props(viewStyles.planEntryText)}>{entry.content}</span>
         </div>
-        <Badge tone={priorityMeta.tone}>{priorityMeta.label}</Badge>
+        <Badge tone={priorityMeta.tone}>{priorityMeta.label(t)}</Badge>
       </div>
     </div>
   );
@@ -10570,9 +11687,15 @@ const ToolCallCard = memo(function ToolCallCard({
   );
   const isShellCommand = isCommandToolCall(toolCall);
 
+  /* A kind whose label is a title verb stays English here so the title reads
+     as that verb, in the step's tense and the product language. */
   const title = toolCall.title
     ? sanitizeToolTitle(toolCall.title)
-    : (kindMeta?.label ?? 'Tool call');
+    : kindMeta
+      ? isToolTitleVerb(kindMeta.label)
+        ? kindMeta.label
+        : kindMeta.displayLabel(t)
+      : t('sessions.toolCall.fallbackTitle', 'Tool call');
 
   const isFailed = toolCall.status === 'failed';
   const isRunning = toolCall.status === 'in_progress';
@@ -10641,7 +11764,7 @@ const ToolCallCard = memo(function ToolCallCard({
       ? kindMeta?.label
       : (TOOL_TITLE_LEADING_WORD.exec(displayTitle)?.[1] ?? commandVerb);
   const runningIndicator =
-    isRunning && !(stepVerb && TOOL_VERB_FORMS[stepVerb]) ? (
+    isRunning && !isToolTitleVerb(stepVerb) ? (
       <Spinner {...stylex.props(viewStyles.iconMdPlain, viewStyles.mutedForeground)} />
     ) : null;
 
@@ -10707,7 +11830,7 @@ const ToolCallCard = memo(function ToolCallCard({
         if (hasTerminalContent) continue;
         sections.push(
           <ToolCaptionSection key={`terminal-${index}`}>
-            Terminal output is streaming in your CLI
+            {t('sessions.toolCall.terminalStreaming', 'Terminal output is streaming in your CLI')}
           </ToolCaptionSection>
         );
         continue;
@@ -10821,10 +11944,12 @@ const ToolCallCard = memo(function ToolCallCard({
                   isActivityRow ? viewStyles.toolCallFileVerbActivity : viewStyles.fontSemibold
                 )}
               >
-                {kindMeta?.label && TOOL_VERB_FORMS[kindMeta.label] ? (
+                {kindMeta && isToolTitleVerb(kindMeta.label) ? (
                   <ToolVerb word={kindMeta.label} status={toolVerbStatus(toolCall.status)} />
+                ) : kindMeta ? (
+                  kindMeta.displayLabel(t)
                 ) : (
-                  (kindMeta?.label ?? title)
+                  title
                 )}
               </span>
               <Tooltip.Provider>
@@ -10898,24 +12023,72 @@ const ToolCallCard = memo(function ToolCallCard({
   );
 });
 
+/**
+ * `label` is the English word agents open matching titles with (it finds the
+ * file path and the tense verb); `displayLabel` is what the reader sees.
+ */
 const TOOL_KIND_META: Record<
   NonNullable<ToolCallMessage['kind']>,
-  { label: string; icon: ComponentType<{ className?: string }> }
+  {
+    label: string;
+    displayLabel: (t: TFunction) => string;
+    icon: ComponentType<{ className?: string }>;
+  }
 > = {
-  read: { label: 'Read', icon: BookOpen },
-  edit: { label: 'Edit', icon: PencilLine },
-  delete: { label: 'Delete', icon: Trash2 },
-  move: { label: 'Move', icon: MoveRight },
-  search: { label: 'Search', icon: Search },
-  execute: { label: 'Execute', icon: Terminal },
-  bash: { label: 'Bash', icon: Terminal },
-  computer: { label: 'Computer', icon: Info },
-  write: { label: 'Write', icon: FileText },
-  mcp: { label: 'MCP', icon: Wrench },
-  think: { label: 'Think', icon: Brain },
-  fetch: { label: 'Fetch', icon: Globe },
-  switch_mode: { label: 'Switch mode', icon: Workflow },
-  other: { label: 'Tool', icon: Wrench },
+  read: { label: 'Read', displayLabel: (t) => t('sessions.toolKind.read', 'Read'), icon: BookOpen },
+  edit: {
+    label: 'Edit',
+    displayLabel: (t) => t('sessions.toolKind.edit', 'Edit'),
+    icon: PencilLine,
+  },
+  delete: {
+    label: 'Delete',
+    displayLabel: (t) => t('sessions.toolKind.delete', 'Delete'),
+    icon: Trash2,
+  },
+  move: {
+    label: 'Move',
+    displayLabel: (t) => t('sessions.toolKind.move', 'Move'),
+    icon: MoveRight,
+  },
+  search: {
+    label: 'Search',
+    displayLabel: (t) => t('sessions.toolKind.search', 'Search'),
+    icon: Search,
+  },
+  execute: {
+    label: 'Execute',
+    displayLabel: (t) => t('sessions.toolKind.execute', 'Execute'),
+    icon: Terminal,
+  },
+  bash: { label: 'Bash', displayLabel: () => 'Bash', icon: Terminal },
+  computer: {
+    label: 'Computer',
+    displayLabel: (t) => t('sessions.toolKind.computer', 'Computer'),
+    icon: Info,
+  },
+  write: {
+    label: 'Write',
+    displayLabel: (t) => t('sessions.toolKind.write', 'Write'),
+    icon: FileText,
+  },
+  mcp: { label: 'MCP', displayLabel: () => 'MCP', icon: Wrench },
+  think: {
+    label: 'Think',
+    displayLabel: (t) => t('sessions.toolKind.think', 'Think'),
+    icon: Brain,
+  },
+  fetch: {
+    label: 'Fetch',
+    displayLabel: (t) => t('sessions.toolKind.fetch', 'Fetch'),
+    icon: Globe,
+  },
+  switch_mode: {
+    label: 'Switch mode',
+    displayLabel: (t) => t('sessions.toolKind.switchMode', 'Switch mode'),
+    icon: Workflow,
+  },
+  other: { label: 'Tool', displayLabel: (t) => t('sessions.toolKind.other', 'Tool'), icon: Wrench },
 };
 
 type DiffBlockType = Extract<ToolCallContentBlock, { type: 'diff' }>;
@@ -10976,6 +12149,68 @@ function buildSafeBase64DataUrl(
   return `data:${mimeType};base64,${data.replace(/\s+/g, '')}`;
 }
 
+const ToolContentImage = ({
+  src,
+  alt,
+  allowExport,
+}: {
+  src: string;
+  alt: string;
+  allowExport: boolean;
+}) => {
+  const { t } = useTranslation();
+  const inMessageSelection = useContext(MessageSelectionContext) !== null;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [viewerOpen, setViewerOpen] = useState(false);
+
+  useEffect(() => {
+    setViewerOpen(false);
+  }, [src]);
+
+  const fileName = useMemo(() => resolveImageFileNameFromSrc(src), [src]);
+  const images = useMemo(() => [{ key: src, src, fileName }], [src, fileName]);
+  const handleClose = useCallback(() => setViewerOpen(false), []);
+  const handleContextMenu = useImageExportContextMenu({
+    src,
+    fileName,
+    allowExport,
+    disabled: inMessageSelection,
+  });
+
+  return (
+    <div ref={containerRef}>
+      <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>
+        {t('sessions.toolContent.image', 'Image')}
+      </div>
+      <button
+        type="button"
+        data-message-selection-pass={inMessageSelection ? '' : undefined}
+        aria-label={t('sessions.imagePreview.zoom', 'Open image in full screen')}
+        {...stylex.props(
+          viewStyles.toolImageTrigger,
+          inMessageSelection && viewStyles.imageButtonInSelection
+        )}
+        onClick={(event) => {
+          if (inMessageSelection) return;
+          event.stopPropagation();
+          setViewerOpen(true);
+        }}
+        onContextMenu={handleContextMenu}
+      >
+        <img src={src} alt={alt} {...stylex.props(viewStyles.toolImage)} />
+      </button>
+      <ZoomableImageViewer
+        open={viewerOpen}
+        onClose={handleClose}
+        images={images}
+        index={0}
+        portalAnchorRef={containerRef}
+        allowExport={allowExport}
+      />
+    </div>
+  );
+};
+
 const StandardToolContentBlock = ({
   content,
   onFilePathClick,
@@ -10985,6 +12220,7 @@ const StandardToolContentBlock = ({
   onFilePathClick?: (filePath: string) => void;
   fontSize: ConversationFontSize;
 }) => {
+  const { t } = useTranslation();
   const readonly = useContext(SessionReadonlyContext);
   switch (content.type) {
     // Text is laid out by `ToolCallCard`, which owns the verbatim/Markdown split.
@@ -10995,16 +12231,15 @@ const StandardToolContentBlock = ({
           : buildSafeBase64DataUrl(content.mimeType, content.data);
       if (!src) return null;
       return (
-        <div>
-          <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>
-            Image
-          </div>
-          <img
-            src={src}
-            alt={content.annotations?.audience ? 'Shared image' : 'Generated image'}
-            {...stylex.props(viewStyles.toolImage)}
-          />
-        </div>
+        <ToolContentImage
+          src={src}
+          alt={
+            content.annotations?.audience
+              ? t('sessions.toolContent.sharedImage', 'Shared image')
+              : t('sessions.toolContent.generatedImage', 'Generated image')
+          }
+          allowExport={!readonly}
+        />
       );
     }
     case 'audio': {
@@ -11013,7 +12248,7 @@ const StandardToolContentBlock = ({
       return (
         <div>
           <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>
-            Audio
+            {t('sessions.toolContent.audio', 'Audio')}
           </div>
           <audio controls {...stylex.props(viewStyles.toolAudio)}>
             <source src={src} />
@@ -11062,7 +12297,7 @@ const StandardToolContentBlock = ({
       return (
         <div>
           <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>
-            Resource
+            {t('sessions.toolContent.resource', 'Resource')}
           </div>
           <a
             href={href}
@@ -11071,7 +12306,7 @@ const StandardToolContentBlock = ({
             {...stylex.props(viewStyles.toolResourceDownload)}
             style={conversationTextFontSizeStyle(fontSize)}
           >
-            Download blob
+            {t('sessions.toolContent.downloadBlob', 'Download blob')}
           </a>
         </div>
       );
@@ -11135,10 +12370,11 @@ const PlanExitBlock = ({
 };
 
 /**
- * A permission request's place in the turn. While it is pending the answer is
- * given in the prompt that stands in for the composer — the one live surface —
- * so this line only says the turn is waiting there. Once answered it is the
- * record: what was chosen, on one line.
+ * A permission request's place in the turn. In editable sessions a pending
+ * request is answered in `FloatingPermissionRequest` (the one live surface), so
+ * this row only says the turn is waiting there; read-only surfaces have no
+ * composer prompt and preview pending `ask_question` cards inline as
+ * unselectable (`readonly_pending`). Once answered it renders the record.
  */
 const PermissionRequestBlock = ({ toolCall }: { toolCall: ToolCallMessage }) => {
   const readonly = useContext(SessionReadonlyContext);
@@ -11179,6 +12415,9 @@ const PermissionRequestBlock = ({ toolCall }: { toolCall: ToolCallMessage }) => 
   }
 
   if (record.kind === 'pending') {
+    if (readonly && askQuestionMeta) {
+      return <AskUserQuestionCard meta={askQuestionMeta} mode={{ kind: 'readonly_pending' }} />;
+    }
     return (
       <div
         {...withClassName(stylex.props(viewStyles.toolPermissionRow), ACTIVITY_PROCESS_TEXT_CLASS)}

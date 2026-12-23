@@ -11,6 +11,7 @@
 
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { SendRequestOptions } from '@agentclientprotocol/sdk/experimental/v2/unstable';
+import { isAbsoluteMcpCommandPath } from '@lody/shared';
 import {
   asAgentWireSessionId,
   type AgentSessionPorts,
@@ -43,7 +44,8 @@ export type V2ConnectTarget = v2.Stream | v2.AgentApp;
 
 /** Client-side callbacks implemented by the V2 host adapter. */
 export interface V2ClientHostCallbacks {
-  sessionUpdate(params: v2.UpdateSessionNotification): Promise<void>;
+  recordInboundUpdate?(kind: string, sessionId?: string): number;
+  sessionUpdate(params: v2.UpdateSessionNotification, receivedSeq?: number): Promise<void>;
   requestPermission(
     params: v2.RequestPermissionRequest,
     signal: AbortSignal
@@ -145,7 +147,7 @@ export const connectV2WireDriver = (
   target: V2ConnectTarget,
   callbacks: V2ClientHostCallbacks
 ): V2WireConnection => {
-  const enqueueUpdate = createSerialQueue();
+  const updates = createSerialQueue();
   let mcpOverAcpProvider: v2.McpOverAcpProvider | null = null;
   const getMcpProvider = (): v2.McpOverAcpProvider => {
     mcpOverAcpProvider ??= new v2.McpOverAcpProvider();
@@ -155,9 +157,13 @@ export const connectV2WireDriver = (
 
   let app = v2
     .client({ name: 'lody-cli' })
-    .onNotification(v2.methods.client.session.update, ({ params }) =>
-      enqueueUpdate(() => callbacks.sessionUpdate(params))
-    )
+    .onNotification(v2.methods.client.session.update, ({ params }) => {
+      const receivedSeq = callbacks.recordInboundUpdate?.(
+        params.update.sessionUpdate,
+        params.sessionId
+      );
+      return updates.enqueue(() => callbacks.sessionUpdate(params, receivedSeq));
+    })
     .onRequest(v2.methods.client.session.requestPermission, async ({ params, signal }) => {
       if (signal.aborted) return { outcome: { outcome: 'cancelled' } };
       return await callbacks.requestPermission(params, signal);
@@ -262,12 +268,12 @@ export const connectV2WireDriver = (
   };
 };
 
-const isAbsoluteWirePath = (candidate: string): boolean =>
-  /^(?:[\\/]|[A-Za-z]:[\\/])/.test(candidate);
-
 /**
  * Filter and encode `DomainMcpServerConfig[]` strictly against negotiated V2
- * `capabilities.mcpTransports` and absolute-path `stdio` constraints.
+ * `capabilities.mcpTransports` and absolute-path `stdio` wire constraints.
+ *
+ * Remains 100% pure: callers resolve bare `stdio` commands via `PATH` before
+ * crossing into the V2 wire driver.
  */
 export const encodeMcpServersForV2 = (
   servers: readonly DomainMcpServerConfig[],
@@ -295,12 +301,13 @@ export const encodeMcpServersForV2 = (
           : {}),
       });
     } else if (server.type === 'stdio') {
-      if (!capabilities.mcpTransports.stdio || !isAbsoluteWirePath(server.command)) continue;
+      const command = server.command.trim();
+      if (!capabilities.mcpTransports.stdio || !isAbsoluteMcpCommandPath(command)) continue;
       seenNames.add(server.name);
       out.push({
         type: 'stdio',
         name: server.name,
-        command: server.command,
+        command,
         ...(server.args.length > 0 ? { args: [...server.args] } : {}),
         ...(server.env.length > 0
           ? { env: server.env.map((e) => ({ name: e.name, value: e.value })) }

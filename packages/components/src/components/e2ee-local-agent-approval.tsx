@@ -1,3 +1,5 @@
+import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
+import { currentE2eeDeviceLabel } from '@/lib/e2ee-device-profile';
 import { E2eeIdentityRecovery } from './pages/e2ee-identity-recovery';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -7,9 +9,10 @@ import { Button } from '@lody/ui/button';
 // The product adapter mounts the window drag strip on the overlay, so the desktop
 // window stays movable while the confirmation is open.
 import { AlertDialog } from '@/ui/dialog';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
+import { Cpu } from 'lucide-react';
 
 type Pairing = Awaited<ReturnType<NonNullable<E2eeWorkspaceRuntime['prepareLocalAgent']>>>;
 type Runtime = Pick<
@@ -37,18 +40,50 @@ const withinDeadline = <T,>(work: Promise<T>) =>
       }
     );
   });
+// The same card as the other encrypted-workspace prompts above the composer.
 const styles = stylex.create({
   notice: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[4],
+    padding: space[4],
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
+    color: colors.label,
+  },
+  icon: { flexShrink: 0, color: colors.secondaryLabel },
+  body: {
+    display: 'flex',
+    flexGrow: 1,
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[3],
+    rowGap: space[2],
+    minWidth: 0,
+  },
+  copy: {
     display: 'flex',
     flexDirection: 'column',
-    alignItems: 'flex-start',
-    gap: space[2],
-    marginBottom: space[3],
-    color: colors.secondaryLabel,
+    gap: '2px',
+    flexGrow: 1,
+    flexBasis: '16rem',
+    minWidth: 0,
+  },
+  title: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 500,
+  },
+  message: {
+    margin: 0,
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
+    color: colors.secondaryLabel,
   },
-  message: { margin: 0 },
 });
 
 /** Whether the local CLI currently runs this workspace, from its reported runtime state;
@@ -183,6 +218,13 @@ function LocalAgentApproval({
   const admit = async (material: Pairing, owner = ++attempt.current) => {
     approved.current = true;
     setPhase('admitting');
+    // Same computer, so this host's own name and system describe the agent too. A machine
+    // admitted earlier keeps whatever was recorded then.
+    if (!material.admitted)
+      rememberE2eeDeviceApproval(
+        [{ workspaceId, deviceId: material.deviceId }],
+        currentE2eeDeviceLabel()
+      );
     try {
       const result = await withinDeadline(admitLocalAgent(workspaceId, material.pairingSessionId));
       if (!current(owner)) return;
@@ -229,35 +271,42 @@ function LocalAgentApproval({
   return (
     <>
       <section {...stylex.props(styles.notice)} aria-label={t('e2ee.localAgent.title')}>
-        <p {...stylex.props(styles.message)} role={phase === 'error' ? 'alert' : 'status'}>
-          {t(
-            phase === 'waiting'
-              ? admitted
-                ? 'e2ee.localAgent.waiting'
-                : 'e2ee.localAgent.preparationPending'
-              : phase === 'error'
-                ? admitted
-                  ? 'e2ee.localAgent.admittedRetry'
-                  : approved.current
-                    ? 'e2ee.localAgent.approvedRetry'
-                    : 'e2ee.localAgent.retryHelp'
-                : 'e2ee.localAgent.description'
-          )}
-        </p>
-        <Button
-          size="small"
-          variant="secondary"
-          disabled={busy}
-          onClick={() => void prepare(false)}
-        >
-          {t(
-            busy
-              ? 'e2ee.localAgent.working'
-              : phase === 'waiting' || phase === 'error'
-                ? 'common.tryAgain'
-                : 'e2ee.localAgent.enable'
-          )}
-        </Button>
+        <Cpu size={24} aria-hidden="true" {...stylex.props(styles.icon)} />
+        <div {...stylex.props(styles.body)}>
+          <div {...stylex.props(styles.copy)}>
+            <p {...stylex.props(styles.title)}>{t('e2ee.localAgent.title')}</p>
+            <p {...stylex.props(styles.message)} role={phase === 'error' ? 'alert' : 'status'}>
+              {t(
+                phase === 'waiting'
+                  ? admitted
+                    ? 'e2ee.localAgent.waiting'
+                    : 'e2ee.localAgent.preparationPending'
+                  : phase === 'error'
+                    ? admitted
+                      ? 'e2ee.localAgent.admittedRetry'
+                      : approved.current
+                        ? 'e2ee.localAgent.approvedRetry'
+                        : 'e2ee.localAgent.retryHelp'
+                    : 'e2ee.localAgent.description'
+              )}
+            </p>
+          </div>
+          <Button
+            size="small"
+            variant="secondary"
+            shape="pill"
+            disabled={busy}
+            onClick={() => void prepare(false)}
+          >
+            {t(
+              busy
+                ? 'e2ee.localAgent.working'
+                : phase === 'waiting' || phase === 'error'
+                  ? 'common.tryAgain'
+                  : 'e2ee.localAgent.enable'
+            )}
+          </Button>
+        </div>
       </section>
       {phase === 'error' && (
         <E2eeIdentityRecovery

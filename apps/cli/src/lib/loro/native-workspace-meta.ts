@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -133,73 +132,6 @@ export const usesNativeWorkspaceMeta = (encrypted: boolean) =>
     : getCliPlatformKind() === 'local' || getCliPlatformKind() === 'cloud');
 
 /**
- * Whether one workspace runs on the native engine: the switches. A cloud
- * workspace (encrypted or plaintext) switched off with rows its namespace never
- * uploaded runs legacy too: the start-up write-back
- * (`writeBackNativeWorkspaceMeta`) carries them into the legacy replica, which
- * uploads them. They stay in the namespace until then.
- */
-export async function usesNativeWorkspaceMetaFor(
-  workspaceId: string,
-  encrypted: boolean,
-  logger: Logger
-): Promise<boolean> {
-  if (usesNativeWorkspaceMeta(encrypted)) return true;
-  if (getCliPlatformKind() === 'cloud') {
-    const backlog = await nativeCloudBacklog(workspaceId, encrypted).catch(() => undefined);
-    if (backlog && backlog.pending > 0)
-      logger.warn(
-        `[${workspaceId}] Native engine switch is off with ${backlog.pending} rows not uploaded; ` +
-          `writing them back to the legacy replica (${backlog.detail})`
-      );
-  }
-  return false;
-}
-
-/** What a cloud namespace has not uploaded and why: counts, health and blocked rooms. */
-async function nativeCloudBacklog(workspaceId: string, encrypted: boolean) {
-  const dataDir = nativeRepoDataDir('cloud');
-  if (!existsSync(dataDir)) return undefined;
-  const release = acquireNativeConnectionLease(dataDir);
-  try {
-    const connect = () => connectCliNativeRepo(dataDir);
-    const pending = await (encrypted ? nativeEncryptedPendingUpload : nativeCloudPendingUpload)(
-      dataDir,
-      workspaceId,
-      connect
-    );
-    if (pending === 0) return { pending, detail: '' };
-    const { client } = await connect();
-    const statuses = await client.getRemoteStatus(workspaceId).catch(() => []);
-    const detail = statuses
-      .map((status) => {
-        const blocked = status.blockedRooms
-          .map(
-            (room) =>
-              `${room.room.kind}:${opaqueRoomId(room.room.id)} ${room.direction} ${room.kind}`
-          )
-          .join(', ');
-        return (
-          `remote ${status.remoteId}: health=${String(status.health)} pending=${status.pendingOutbox} ` +
-          `unsealed=${status.unsealedOutbox} sealed=${status.sealedOutbox}` +
-          (status.lastError ? ` lastError=${redactUrls(status.lastError).slice(0, 300)}` : '') +
-          (blocked ? ` blocked=[${blocked}]` : '')
-        );
-      })
-      .join('; ');
-    return { pending, detail };
-  } finally {
-    await release(true);
-  }
-}
-
-/** Errors may quote request URLs; their queries can carry tokens. */
-const redactUrls = (text: string) => text.replace(/\?[^\s"']*/g, '?…');
-
-/** A short stable tag for a room id in logs; ids themselves name sessions and machines. */
-const opaqueRoomId = (id: string) => createHash('sha256').update(id).digest('hex').slice(0, 12);
-
-/**
  * The bug report's native engine section for `workspaceId`, only when this
  * process runs it on the engine (none otherwise): the switch this
  * process runs with, engine and workspace state from the connection it already
@@ -232,7 +164,7 @@ const nativeConnectionLeases = new Map<string, NativeConnectionLeaseState>();
 
 /**
  * Tracks active CLI leases on the process-wide `RepoClient` per `dataDir` so
- * transient callers (`nativeCloudBacklog`, `writeBackNativeWorkspaceMeta`,
+ * transient callers (`writeBackNativeWorkspaceMeta`,
  * `finishPendingNativeWipe`, deferral recovery) close the connection when they
  * were the only users — never tearing down a shared connection held by an
  * active native workspace, concurrent fleet startup, or external
@@ -675,6 +607,10 @@ export async function mergeNativeSourceIntoLegacyRepo(
   }
 }
 
+/**
+ * Required on local-only rollback. Cloud recovery stays separate from normal
+ * startup while the native rollout is paused, even for a published replica.
+ */
 export async function writeBackNativeWorkspaceMeta(
   workspaceId: string,
   legacyRepo: LoroRepo,

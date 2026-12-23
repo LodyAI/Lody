@@ -854,6 +854,92 @@ describe('locally accepted Roost input', () => {
     expect(h.delivered).toEqual([]);
   });
 
+  it('keeps fencing this window when a cancellation fails before persisting its mark', async () => {
+    // An exclusive session lease, like Web Locks: a drain that never finishes keeps it.
+    let tail = Promise.resolve();
+    let drainLeased: (() => void) | undefined;
+    const lock = async <T>(_sessionId: SessionId, _signal: AbortSignal, work: () => Promise<T>) => {
+      const prior = tail;
+      const done = gate();
+      tail = done.promise;
+      await prior;
+      drainLeased?.();
+      try {
+        return await work();
+      } finally {
+        done.resolve();
+      }
+    };
+    const h = harness({ paused: true, lock });
+    h.owner.enqueue(send());
+    await when(h.owner, () => h.owner.getSnapshot()[0]?.persisted === true);
+    const patch = h.storage.patch;
+    h.storage.patch = async (id, value) => {
+      if (value.canceled) throw new Error('Input storage is closed');
+      return patch(id, value);
+    };
+    await expect(h.owner.cancelSessions(['input-session' as SessionId])).rejects.toThrow(
+      'Input storage is closed'
+    );
+    expect(h.owner.getSnapshot()).toEqual([]);
+    expect((await h.storage.get('input-1'))?.canceled).not.toBe(true);
+
+    // Storage recovers; this window drains the session, skips the input and
+    // releases the lease instead of relisting it forever.
+    h.storage.patch = patch;
+    const leased = new Promise<void>((resolve) => {
+      drainLeased = resolve;
+    });
+    await h.owner.resume();
+    await leased;
+    drainLeased = undefined;
+    await lock('input-session' as SessionId, new AbortController().signal, async () => {});
+    expect(h.accepted.size).toBe(0);
+    expect(h.delivered).toEqual([]);
+
+    // The next cancellation marks and removes it.
+    await h.owner.cancelSessions(['input-session' as SessionId]);
+    expect(await h.storage.list()).toEqual([]);
+  });
+
+  it('refuses a stored input of an archived conversation instead of delivering it', async () => {
+    const fixture = await workspaceHarness({
+      paused: true,
+      accept: async (entry, owner) => {
+        await owner.commands.appendTurn(entry);
+        return { status: 'accepted', turnId: entry.id, active: true };
+      },
+    });
+    const first = fixture.makeRuntime();
+    await acceptSessionUserTurn(first.runtime, fixture.sessionId, fixture.input.entry, {
+      kind: 'dispatch',
+    });
+    await when(first.pending, () =>
+      first.pending.getSnapshot().some((row) => row.id === fixture.input.id && row.persisted)
+    );
+    // Archived before any window delivered it; another window (or a reload) resumes.
+    await fixture.repo.upsertDocMeta(getSessionRoomId(fixture.sessionId), { isArchived: true });
+    const second = fixture.makeRuntime();
+    const storage = createSessionInputStorage('input-account', fixture.input.workspaceId);
+    // The refusal is persisted as a failed row; check it on each published change.
+    const refused = new Promise<void>((resolve) => {
+      const unsubscribe = second.pending.subscribe(() => {
+        void storage.get(fixture.input.id).then((row) => {
+          if (row?.state !== 'failed') return;
+          unsubscribe();
+          resolve();
+        });
+      });
+    });
+    await second.pending.resume();
+    await refused;
+    expect(await fixture.owner.history.count()).toBe(0);
+    expect(fixture.delivered).toEqual([]);
+    expect(
+      (await fixture.repo.getDocMeta(getSessionRoomId(fixture.sessionId)))?.meta?.latestUserMsgId
+    ).toBeUndefined();
+  });
+
   it('cancels shared durable work even when the other window has not received its projection', async () => {
     const factory = new IDBFactory(),
       entered = gate(),
@@ -999,6 +1085,106 @@ describe('locally accepted Roost input', () => {
     await when(h.owner, () => h.delivered.length === 2);
     expect(h.delivered).toEqual(['first', 'second']);
     expect((await h.storage.list()).map((row) => row.id)).toEqual(['first', 'second']);
+  });
+
+  it('reopens input storage after an unexpected IDBDatabase close so session cancellation and writes keep working', async () => {
+    const factory = new IDBFactory();
+    const originalOpen = factory.open.bind(factory);
+    const openedDbs: IDBDatabase[] = [];
+    vi.spyOn(factory, 'open').mockImplementation((name, version) => {
+      const req = originalOpen(name, version);
+      req.addEventListener('success', () => {
+        openedDbs.push(req.result);
+      });
+      return req;
+    });
+
+    const h = harness({ factory, paused: true });
+    await h.storage.save(send('before-close'));
+    expect(openedDbs).toHaveLength(1);
+
+    // Case 1: browser closes the connection before `onclose` fires (sync InvalidStateError on transaction()).
+    const firstDb = openedDbs[0]!;
+    firstDb.close();
+    await h.owner.cancelSessions(['input-session' as SessionId]);
+    expect(await h.storage.list()).toEqual([]);
+    expect(openedDbs).toHaveLength(2);
+
+    // Late `onclose` from the superseded connection must not evict the healthy reopened handle.
+    firstDb.onclose?.(new Event('close'));
+    await h.storage.save(send('after-reopen'));
+    expect(openedDbs).toHaveLength(2);
+
+    // Case 2: browser delivers `onclose` proactively before the next operation.
+    const secondDb = openedDbs[1]!;
+    secondDb.close();
+    secondDb.onclose?.(new Event('close'));
+    expect((await h.storage.list()).map((row) => row.id)).toEqual(['after-reopen']);
+    expect(openedDbs).toHaveLength(3);
+  });
+
+  it('bounds closing-connection retries under persistent InvalidStateError and recovers once storage stabilizes', async () => {
+    const factory = new IDBFactory();
+    const originalOpen = factory.open.bind(factory);
+    let closeOnOpenRemaining = 2;
+    vi.spyOn(factory, 'open').mockImplementation((name, version) => {
+      const req = originalOpen(name, version);
+      req.addEventListener('success', () => {
+        if (closeOnOpenRemaining > 0) {
+          closeOnOpenRemaining -= 1;
+          req.result.close();
+        }
+      });
+      return req;
+    });
+
+    const storage = createSessionInputStorage('input-account', 'input-workspace', factory);
+    cleanup.push(() => storage.close());
+
+    await expect(storage.list()).rejects.toMatchObject({ name: 'InvalidStateError' });
+    // Failure must not stay cached: the next call opens a fresh healthy connection.
+    await storage.save(send('after-transient-storm'));
+    expect((await storage.list()).map((row) => row.id)).toEqual(['after-transient-storm']);
+  });
+
+  it('reports explicit close instead of a closing-connection error when close() races an in-flight open', async () => {
+    const factory = new IDBFactory();
+    const originalOpen = factory.open.bind(factory);
+    const openReady = gate();
+    let releaseOpen!: () => void;
+    vi.spyOn(factory, 'open').mockImplementation((name, version) => {
+      const req = originalOpen(name, version);
+      const fakeReq = {
+        result: undefined as unknown as IDBDatabase,
+        error: null as DOMException | null,
+        onupgradeneeded: null as ((event: IDBVersionChangeEvent) => void) | null,
+        onsuccess: null as ((event: Event) => void) | null,
+        onerror: null as ((event: Event) => void) | null,
+        onblocked: null as ((event: Event) => void) | null,
+      };
+      req.onupgradeneeded = (event) => {
+        fakeReq.result = req.result;
+        fakeReq.onupgradeneeded?.(event);
+      };
+      req.onsuccess = (event) => {
+        fakeReq.result = req.result;
+        openReady.resolve();
+        releaseOpen = () => fakeReq.onsuccess?.(event);
+      };
+      req.onerror = (event) => {
+        fakeReq.error = req.error;
+        fakeReq.onerror?.(event);
+      };
+      return fakeReq as unknown as IDBOpenDBRequest;
+    });
+
+    const storage = createSessionInputStorage('input-account', 'input-workspace', factory);
+    const pendingList = storage.list();
+    await openReady.promise;
+    const closing = storage.close();
+    releaseOpen();
+    await closing;
+    await expect(pendingList).rejects.toThrow('Input storage is closed');
   });
 
   it('admits a new conversation before store acquisition and records its human receipt before owner history', async () => {

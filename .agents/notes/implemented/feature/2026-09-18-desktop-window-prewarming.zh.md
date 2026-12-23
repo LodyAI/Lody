@@ -45,8 +45,7 @@ IPC 绑定目标并做客户端导航，立即显示后立刻再预热一个替�
 
 ## 验证与限制
 
-- `window-warm-pool.test.mjs` 覆盖单槽状态转换、重复信号、失效备用窗口和
-  一次性占用。
+- 目前没有随仓库提交的测试覆盖单槽状态转换。
 - `@lody/shared`、Electron 主进程/preload/渲染器项目、`@lody/components`
   的类型检查通过。
 - 一次新的 Electron/CDP 验收确认：开关打开前只有一个 renderer 且没有隐藏 spare；

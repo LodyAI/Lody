@@ -63,7 +63,7 @@ Effect 迁移评估将本次保留在现有集成边界内：生命周期台账�
 对应测试位于
 [`session-execution-service.test.ts`](../../../../apps/cli/tests/session-execution-service.test.ts)、
 [`message-handler-turn-history-gate.test.ts`](../../../../apps/cli/tests/message-handler-turn-history-gate.test.ts)
-和 [`chat-failed-detail-dialog.test.tsx`](../../../../packages/components/tests/chat-failed-detail-dialog.test.tsx)。
+和 [`agent-warning-notice.test.tsx`](../../../../packages/components/tests/agent-warning-notice.test.tsx)。
 三种提示均有使用真实组件的
 [Storybook 示例](../../../../packages/components/src/stories/AgentWarningNotice.stories.tsx)。
 

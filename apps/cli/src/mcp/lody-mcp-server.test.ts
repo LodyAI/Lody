@@ -53,7 +53,11 @@ import {
   validateTurnModeAndModel,
 } from '@/commands/session';
 
-import { LODY_HELP_FIRST_COMMANDS, registeredCommandSchemas } from './tool-help';
+import {
+  LODY_HELP_FIRST_COMMANDS,
+  normalizeToolInput,
+  registeredCommandSchemas,
+} from './tool-help';
 import { allDescriptions } from './tool-signature';
 import {
   __lodyMcpServerInternals,
@@ -71,6 +75,7 @@ const {
   SessionCreateCombinedToolInputSchema,
   SessionChatToolInputSchema,
   SessionChatManyToolInputSchema,
+  SessionChatCombinedToolInputSchema,
   SessionCancelToolInputSchema,
   SessionHistoryToolInputSchema,
   SessionListToolInputSchema,
@@ -450,8 +455,22 @@ describe('Lody MCP tool catalog', () => {
 
       for (const tool of tools) {
         inspect(tool.inputSchema, tool.name);
+        expect(Array.isArray(tool.inputSchema.required), `${tool.name}.required`).toBe(true);
+        expect(tool.inputSchema, `${tool.name}.$schema`).not.toHaveProperty('$schema');
       }
       expect(violations).toEqual([]);
+
+      for (const allOptionalName of [
+        'lody_help',
+        'lody_session_chat',
+        'lody_session_create',
+        'lody_session_create_options',
+        'lody_session_history',
+        'lody_session_list',
+      ]) {
+        const entry = tools.find((tool) => tool.name === allOptionalName);
+        expect(entry?.inputSchema.required, `${allOptionalName}.required`).toEqual([]);
+      }
 
       const createTool = tools.find((tool) => tool.name === 'lody_session_create');
       const createProperties = (
@@ -490,6 +509,45 @@ describe('Lody MCP tool catalog', () => {
           wait: false,
         }).success
       ).toBe(false);
+
+      // Single/batch chat calls from clients emitting explicit nulls for optional fields must not trip mode switches.
+      const singleChatNormalized = normalizeToolInput(SessionChatCombinedToolInputSchema, {
+        operationId: 'op-chat-nulls',
+        sessionId: 'sess-1',
+        prompt: 'hello',
+        deliveryMode: null,
+        mcpServerIds: null,
+        deadlineSeconds: null,
+        quotes: null,
+        attachments: null,
+        defaults: null,
+        items: null,
+      });
+      expect(SessionChatCombinedToolInputSchema.safeParse(singleChatNormalized).success).toBe(true);
+
+      const batchChatNormalized = normalizeToolInput(SessionChatCombinedToolInputSchema, {
+        operationId: 'op-chat-batch-nulls',
+        sessionId: null,
+        prompt: null,
+        deliveryMode: null,
+        mcpServerIds: null,
+        deadlineSeconds: null,
+        quotes: null,
+        attachments: null,
+        defaults: null,
+        items: [{ sessionId: 'sess-1', prompt: 'hello', label: null, deliveryMode: null }],
+      });
+      expect(SessionChatCombinedToolInputSchema.safeParse(batchChatNormalized).success).toBe(true);
+
+      const conflictingChatNormalized = normalizeToolInput(SessionChatCombinedToolInputSchema, {
+        operationId: 'op-chat-conflict',
+        sessionId: 'sess-1',
+        prompt: 'hello',
+        items: [{ sessionId: 'sess-2', prompt: 'world' }],
+      });
+      expect(SessionChatCombinedToolInputSchema.safeParse(conflictingChatNormalized).success).toBe(
+        false
+      );
     } finally {
       await Promise.all([client.close(), server.close()]);
     }
@@ -876,6 +934,13 @@ describe('session MCP input schemas', () => {
             type: 'object',
             properties: expect.objectContaining({
               kind: expect.objectContaining({ const: 'github', type: 'string' }),
+              repo: expect.objectContaining({ type: 'string' }),
+            }),
+          }),
+          expect.objectContaining({
+            type: 'object',
+            properties: expect.objectContaining({
+              kind: expect.objectContaining({ const: 'gitlab', type: 'string' }),
               repo: expect.objectContaining({ type: 'string' }),
             }),
           }),
@@ -1305,6 +1370,70 @@ describe('session MCP input schemas', () => {
     ).input;
     expect(sameMachine.useCurrentSessionAsParent).toBe(true);
     expect(sameMachine).not.toHaveProperty('workContext');
+  });
+
+  it('inherits GitLab workContext for Role creates and maps explicit GitLab workContext into CLI options', () => {
+    const frozenInputConfig = {} as SessionTurnInputConfig;
+    const input = {
+      operationId: 'role-review-gitlab-1',
+      prompt: 'Review this MR.',
+      agentRoleId: 'reviewer',
+    } as const;
+    const requester = {
+      machineId: 'current-machine',
+      project: {
+        kind: 'gitlab' as const,
+        remoteRepo: {
+          provider: 'gitlab' as const,
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'platform/sub/api',
+        },
+        branch: 'release/1.2',
+      },
+    };
+
+    const inherited = resolveMcpSessionCreate(
+      input,
+      { chainDepth: 0, frozenInputConfig },
+      requester,
+      agentRole()
+    ).input;
+    expect(inherited.workContext).toEqual({
+      kind: 'gitlab',
+      repo: 'platform/sub/api',
+      baseUrl: 'https://git.corp.internal/gitlab',
+      branch: 'release/1.2',
+    });
+    expect(inherited).not.toHaveProperty('useCurrentSessionAsParent');
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'gitlab-roundtrip',
+        prompt: 'Review this MR.',
+        workContext: inherited.workContext,
+      }).success
+    ).toBe(true);
+    expect(
+      buildMcpCreateOptions(inherited, {
+        sessionId: 'current-session',
+        machineId: 'current-machine',
+      })
+    ).toMatchObject({
+      gitlabRepo: 'platform/sub/api',
+      gitlabBaseUrl: 'https://git.corp.internal/gitlab',
+      branch: 'release/1.2',
+      machine: 'remote-machine',
+    });
+
+    const withoutBaseUrl = buildMcpCreateOptions(
+      {
+        operationId: 'gitlab-default-host',
+        prompt: 'Inspect repo',
+        workContext: { kind: 'gitlab', repo: 'group/repo' },
+      },
+      { sessionId: 'current-session', machineId: 'current-machine' }
+    );
+    expect(withoutBaseUrl.gitlabRepo).toBe('group/repo');
+    expect(withoutBaseUrl).not.toHaveProperty('gitlabBaseUrl');
   });
 
   it('requires only that the Role id exists in the workspace catalog', () => {

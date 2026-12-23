@@ -2,8 +2,12 @@ import { readGitHubInstallError } from '@/lib/github-installation-recovery';
 import { useCallback, useEffect, useMemo } from 'react';
 import { Outlet, createFileRoute, useLocation, useNavigate } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
-import { useSetAtom } from 'jotai';
-import { navigateDesktopSettingsAtom } from '@/atoms';
+import { useAtomValue, useSetAtom } from 'jotai';
+import {
+  lodyAgentFeatureEnabledAtom,
+  navigateDesktopSettingsAtom,
+  parseEncryptionSettingsSection,
+} from '@/atoms';
 import type { MachineId } from '@lody/shared';
 import { AppThemeShell } from '@/components/app-theme-shell';
 import { isNativeAppShell } from '@/lib/native-platform';
@@ -143,12 +147,16 @@ export function SettingsLayoutComponent() {
   // anyway (deep link, Electron "About" menu, an old bookmark), open the modal at the
   // URL's tab and redirect the URL back to where settings was opened from (or chat) so
   // the workspace stays visible behind the dialog instead of a blank settings page.
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const navigateDesktopSettings = useSetAtom(navigateDesktopSettingsAtom);
   useEffect(() => {
     if (isMobile || !isSettingsPath(location.pathname, workspaceName)) return;
     const plugin = location.pathname.match(/\/settings\/plugins\/([^/]+)\/?$/)?.[1];
     navigateDesktopSettings({
-      tab: activeTabId ?? SETTINGS_DEFAULT_TAB,
+      tab:
+        activeTabId === 'lody-agent' && !lodyAgentEnabled
+          ? 'agents'
+          : (activeTabId ?? SETTINGS_DEFAULT_TAB),
       plugin: plugin
         ? {
             pluginId: decodeURIComponent(plugin),
@@ -159,6 +167,7 @@ export function SettingsLayoutComponent() {
         typeof locationSearch.machine === 'string' ? (locationSearch.machine as MachineId) : null,
       projectKey: typeof locationSearch.project === 'string' ? locationSearch.project : null,
       machineOwnerUserId: typeof locationSearch.owner === 'string' ? locationSearch.owner : null,
+      encryptionSection: parseEncryptionSettingsSection(locationSearch.section),
     });
     // OAuth returns through this route before the desktop GitHub settings modal mounts.
     const hash =
@@ -171,6 +180,7 @@ export function SettingsLayoutComponent() {
       const safe = { ...prev };
       delete safe.state;
       delete safe.page;
+      delete safe.section;
       delete safe['github-install-retry'];
       delete safe.github_install_retry;
       return { ...safe, github_install_error: githubInstallError };
@@ -190,6 +200,7 @@ export function SettingsLayoutComponent() {
   }, [
     isMobile,
     activeTabId,
+    lodyAgentEnabled,
     settingsFrom,
     navigate,
     workspaceName,
@@ -197,6 +208,7 @@ export function SettingsLayoutComponent() {
     locationSearch.machine,
     locationSearch.project,
     locationSearch.owner,
+    locationSearch.section,
     location.hash,
     location.searchStr,
     location.pathname,

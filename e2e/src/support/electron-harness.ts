@@ -306,6 +306,7 @@ export class ElectronHarness {
         ...(options.telemetry || process.env.LODY_ACCEPTANCE_ROUND_ID
           ? ['--js-flags=--expose-gc']
           : []),
+        ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
         ...(process.platform === 'linux' && process.env.CI ? ['--no-sandbox'] : []),
         ...(options.remoteDebuggingPort
           ? [`--remote-debugging-port=${options.remoteDebuggingPort}`]
@@ -760,6 +761,7 @@ declare global {
         agentConfigs: Array<{ id: string; name: string; machineId: string; cliType: string }>;
         localProjects: Array<{ id: string; name: string; rootPath: string; machineId: string }>;
       };
+      isAgentStoreReady?: () => Promise<boolean>;
       seedCustomAgent(input: {
         id?: string;
         name: string;

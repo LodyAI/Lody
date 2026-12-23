@@ -119,9 +119,15 @@ test('native selection action does not resize or scroll the conversation, and qu
   const chips = bubble.getByRole('button').filter({ hasText: 'Passage ' });
   await expect(chips).toHaveCount(2);
   await chips.first().click();
-  await expect(bubble).toContainText(first.trim());
+  await expect(
+    page.locator('[data-conversation-turn-id="quote-source-11"] [data-quote-source-highlight]')
+  ).toHaveCount(1);
+  await expect(bubble).not.toContainText('Collapse quote');
+  await expect(bubble).not.toContainText(first.trim());
   await chips.last().click();
-  await expect(bubble).toContainText(second.trim());
+  await expect(
+    page.locator('[data-conversation-turn-id="quote-source-10"] [data-quote-source-highlight]')
+  ).toHaveCount(1);
 });
 
 test('quotes insert at the saved caret and grow the composer before typing resumes', async ({
@@ -570,11 +576,92 @@ test('a continuous selection across text rows in one response is quoted in full'
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   const bubble = page.locator('[data-user-message-bubble]').last();
   await bubble.getByRole('button').filter({ hasText: 'Passage ' }).click();
-  await expect(bubble).toContainText('Passage 11:');
-  await expect(bubble).toContainText('**Critical** [guide](https://example.com/guide)');
-  await expect(bubble).toContainText('A second rendered passage in the same response.');
+  await expect(bubble).not.toContainText('**Critical**');
+  await expect(
+    page.locator('[data-conversation-turn-id="quote-source-11"] [data-quote-source-highlight]')
+  ).toHaveCount(2);
 });
 
+test('a sent quote whose origin is missing opens a read-only snapshot dialog instead of expanding inline', async ({
+  page,
+}) => {
+  await openQuoteStory(page, 'markdown-and-truncation');
+  const bubble = page.locator('[data-user-message-bubble]').last();
+  await bubble.getByRole('button').filter({ hasText: 'Feature Status' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('[data-quote-fallback-snapshot]')).toContainText(
+    'Table cell content'
+  );
+  await expect(bubble).not.toContainText('| Feature | Status |');
+});
+
+
+test('a continuous narration selection across activity rows in one live turn is quoted without the tool chrome', async ({
+  page,
+}) => {
+  // A tall viewport keeps every row of the live turn mounted at once: the quote
+  // gate rejects selections whose interval is not fully mounted, so dragging
+  // across a partially virtualized turn is not what this verifies.
+  await page.setViewportSize({ width: 1280, height: 3200 });
+  await openQuoteStory(page, 'live-narration');
+  await expect(input(page)).toBeVisible();
+  // The streaming renderer wraps prose in per-character nodes, and the
+  // selection-hold re-render normalizes a one-shot programmatic selection.
+  // Mirror a real drag instead: prime a small selection so the hold activates,
+  // wait for that render to settle, then extend across the rows.
+  await page
+    .locator('[data-conversation-turn-id="quote-source-live"] [data-message-quote-text] p')
+    .first()
+    .waitFor();
+  await page.waitForTimeout(4000);
+  await page.evaluate(() => {
+    const rows = document.querySelectorAll(
+      '[data-conversation-turn-id="quote-source-live"] [data-message-quote-text]'
+    );
+    const walker = document.createTreeWalker(rows[0]!, NodeFilter.SHOW_TEXT);
+    const start = walker.nextNode()!;
+    getSelection()!.setBaseAndExtent(start, 0, start, Math.min(5, start.textContent.length));
+  });
+  await page.waitForTimeout(900);
+  const rowsMounted = await page.evaluate(() => {
+    const rows = document.querySelectorAll(
+      '[data-conversation-turn-id="quote-source-live"] [data-message-quote-text]'
+    );
+    const first = document.createTreeWalker(rows[0]!, NodeFilter.SHOW_TEXT).nextNode()!;
+    const lastWalker = document.createTreeWalker(rows[rows.length - 1]!, NodeFilter.SHOW_TEXT);
+    let end: Node | null = null;
+    let node: Node | null;
+    while ((node = lastWalker.nextNode())) end = node;
+    getSelection()!.setBaseAndExtent(first, 0, end!, end!.textContent!.length);
+    return rows.length;
+  });
+  expect(rowsMounted).toBeGreaterThanOrEqual(3);
+  const selectedText = await page.evaluate(() => getSelection()!.toString());
+  expect(selectedText).toContain('While install runs');
+  expect(selectedText).toContain('Reproduced in the fixture');
+  // Same turn: the action offers a plain Quote, never "Quote passages separately".
+  await expect(
+    page.getByRole('button', { name: 'Quote passages separately', exact: true })
+  ).toHaveCount(0);
+  await page.getByRole('button', { name: 'Quote', exact: true }).click();
+  const chip = page
+    .locator('[data-composer-editor] [data-mention-value]')
+    .filter({ hasText: 'While install runs' })
+    .first();
+  const box = (await chip.boundingBox())!;
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  const preview = page.getByLabel('Original quote', { exact: true });
+  const expected = await preview.inputValue();
+  expect(expected).toContain('While install runs');
+  expect(expected).toContain('Rows are rendering now.');
+  expect(expected).toContain('Reproduced in the fixture');
+  // Tool titles and activity summaries are process chrome, not narration prose.
+  expect(expected).not.toContain('Read settings.ts');
+  expect(expected).not.toContain('Measure row geometry');
+  expect(expected).not.toContain('measure-rows');
+  await page.keyboard.press('Escape');
+});
 test('a selection across separate message regions explains the boundary without truncating the draft', async ({
   page,
 }) => {

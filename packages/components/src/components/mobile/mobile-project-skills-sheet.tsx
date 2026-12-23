@@ -9,6 +9,9 @@ import {
   Boxes,
   ChevronLeft,
   ChevronRight,
+  Folder,
+  Lock,
+  Package,
   PackageOpen,
   RefreshCw,
   User,
@@ -31,6 +34,8 @@ import {
 } from '@/components/mobile/mobile-settings-row';
 import { SkillDetailContent } from '@/components/settings/skill-detail';
 import {
+  SkillLockRefBadge,
+  SkillLockfileBadge,
   SkillScopeBadge,
   SkillSymlinkBadge,
   SkillVersionBadge,
@@ -48,6 +53,7 @@ export type MobileProjectSkillsSheetProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   source: ProjectSkillsSource | null;
+  onOpenWorktreeSetup?: () => void;
 };
 
 /** Tailwind's `transition-colors`: colour properties only, 150ms, standard ease. */
@@ -313,6 +319,37 @@ const styles = stylex.create({
     fontSize: '0.72rem',
     color: themeColors.mutedForeground,
   },
+  groupLockfileFooter: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-start',
+    gap: themeSpace[2],
+    paddingInline: themeSpace[4],
+    paddingTop: themeSpace[2.5],
+    paddingBottom: themeSpace[2.5],
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: 'hsl(var(--border) / 0.4)',
+    fontSize: '0.72rem',
+    lineHeight: 1.4,
+    color: themeColors.mutedForeground,
+  },
+  groupLockfileAction: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    paddingInline: themeSpace[2.5],
+    paddingTop: themeSpace[1],
+    paddingBottom: themeSpace[1],
+    borderRadius: themeRadius.full,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--border) / 0.6)',
+    fontSize: '0.72rem',
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.foreground,
+    backgroundColor: { default: null, ':active': 'hsl(var(--muted) / 0.5)' },
+    ...TRANSITION_COLORS,
+  },
 
   /** A skill's name and its badges. */
   skillLabel: {
@@ -391,6 +428,7 @@ export function MobileProjectSkillsSheet({
   open,
   onOpenChange,
   source,
+  onOpenWorktreeSetup,
 }: MobileProjectSkillsSheetProps) {
   const { t } = useTranslation();
   /* Only run the SWR hook while the sheet is open so a project with many
@@ -433,7 +471,7 @@ export function MobileProjectSkillsSheet({
             <DrawerTitle
               {...stylex.props(sheetSurface.title, sheetSurface.titleCentered, styles.title)}
             >
-              {detail ? detail.skill.name : title}
+              {detail ? (detail.skill.displayName ?? detail.skill.name) : title}
             </DrawerTitle>
             <DrawerClose asChild>
               <button
@@ -446,7 +484,7 @@ export function MobileProjectSkillsSheet({
             </DrawerClose>
           </header>
           <DrawerDescription {...stylex.props(sheetSurface.srOnly)}>
-            {detail ? detail.skill.name : title}
+            {detail ? (detail.skill.displayName ?? detail.skill.name) : title}
           </DrawerDescription>
 
           <div {...stylex.props(styles.pane)}>
@@ -459,6 +497,14 @@ export function MobileProjectSkillsSheet({
                 fetchedAt={fetchedAt}
                 onRefresh={refresh}
                 onViewDetail={(skill, scope) => setDetail({ skill, scope })}
+                onOpenWorktreeSetup={
+                  onOpenWorktreeSetup
+                    ? () => {
+                        handleOpenChange(false);
+                        onOpenWorktreeSetup();
+                      }
+                    : undefined
+                }
               />
             </div>
             <AnimatePresence>
@@ -490,7 +536,13 @@ export function MobileProjectSkillsSheet({
  * in how they build the `source`; everything below it (icon, label, sheet, open
  * state) is identical, so it lives here next to the sheet it launches.
  */
-export function MobileProjectSkillsRow({ source }: { source: ProjectSkillsSource | null }) {
+export function MobileProjectSkillsRow({
+  source,
+  onOpenWorktreeSetup,
+}: {
+  source: ProjectSkillsSource | null;
+  onOpenWorktreeSetup?: () => void;
+}) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   return (
@@ -513,7 +565,12 @@ export function MobileProjectSkillsRow({ source }: { source: ProjectSkillsSource
           trailing={<ChevronRight {...stylex.props(mobileSurface.chevron)} />}
         />
       </MobileSettingsSection>
-      <MobileProjectSkillsSheet open={open} onOpenChange={setOpen} source={source} />
+      <MobileProjectSkillsSheet
+        open={open}
+        onOpenChange={setOpen}
+        source={source}
+        onOpenWorktreeSetup={onOpenWorktreeSetup}
+      />
     </>
   );
 }
@@ -526,6 +583,7 @@ export type MobileProjectSkillsBodyProps = {
   fetchedAt?: number;
   onRefresh: () => void;
   onViewDetail?: (skill: ProjectSkill, scope: ProjectSkillScope) => void;
+  onOpenWorktreeSetup?: () => void;
 };
 
 export function MobileProjectSkillsBody({
@@ -536,6 +594,7 @@ export function MobileProjectSkillsBody({
   fetchedAt,
   onRefresh,
   onViewDetail,
+  onOpenWorktreeSetup,
 }: MobileProjectSkillsBodyProps) {
   const { t, i18n } = useTranslation();
   const locale: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
@@ -640,9 +699,10 @@ export function MobileProjectSkillsBody({
 
       {groups.map((group) => (
         <MobileSkillGroup
-          key={`${group.scope}:${group.dir}`}
+          key={`${group.scope}:${group.sourceKind ?? 'directory'}:${group.dir}`}
           group={group}
           onViewDetail={onViewDetail}
+          onOpenWorktreeSetup={onOpenWorktreeSetup}
         />
       ))}
     </div>
@@ -652,18 +712,29 @@ export function MobileProjectSkillsBody({
 function MobileSkillGroup({
   group,
   onViewDetail,
+  onOpenWorktreeSetup,
 }: {
   group: ProjectSkillResolvedGroup;
   onViewDetail?: (skill: ProjectSkill, scope: ProjectSkillScope) => void;
+  onOpenWorktreeSetup?: () => void;
 }) {
   const { t } = useTranslation();
+  const isLockfileGroup = group.sourceKind === 'lockfile';
   return (
     <section {...stylex.props(styles.group)}>
       <header {...stylex.props(styles.groupHeader)}>
         <div {...stylex.props(styles.groupHead)}>
-          <Boxes {...stylex.props(styles.groupGlyph)} />
+          {isLockfileGroup ? (
+            <Lock {...stylex.props(styles.groupGlyph)} />
+          ) : (
+            <Boxes {...stylex.props(styles.groupGlyph)} />
+          )}
           <code {...stylex.props(styles.groupDir)}>{group.dir}</code>
-          <SkillScopeBadge scope={group.scope} size="sm" />
+          {isLockfileGroup ? (
+            <SkillLockfileBadge size="sm" />
+          ) : (
+            <SkillScopeBadge scope={group.scope} size="sm" />
+          )}
         </div>
       </header>
 
@@ -692,6 +763,25 @@ function MobileSkillGroup({
             })}
           </div>
         ) : null}
+        {isLockfileGroup ? (
+          <div {...stylex.props(styles.groupLockfileFooter)}>
+            <span>
+              {t(
+                'workspace.projects.skills.lockfileWorktreeHint',
+                'Declared in skills-lock.json. Install these in Worktree setup to make them available to agents and $ mentions.'
+              )}
+            </span>
+            {onOpenWorktreeSetup ? (
+              <button
+                type="button"
+                onClick={onOpenWorktreeSetup}
+                {...stylex.props(styles.groupLockfileAction)}
+              >
+                {t('workspace.projects.skills.openWorktreeSetup', 'Worktree setup')}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </section>
   );
@@ -700,14 +790,20 @@ function MobileSkillGroup({
 function SkillLabel({ skill }: { skill: ProjectSkill }) {
   return (
     <div {...stylex.props(styles.skillLabel)}>
-      <span {...stylex.props(styles.skillName)}>{skill.name}</span>
+      <span {...stylex.props(styles.skillName)}>{skill.displayName ?? skill.name}</span>
       {skill.version ? <SkillVersionBadge version={skill.version} size="sm" /> : null}
+      {skill.lockfile ? <SkillLockRefBadge lockfile={skill.lockfile} size="sm" /> : null}
       {skill.isSymlink ? <SkillSymlinkBadge symlinkTarget={skill.symlinkTarget} size="sm" /> : null}
     </div>
   );
 }
 
 function SkillHelper({ skill }: { skill: ProjectSkill }) {
+  const lockfile = skill.lockfile;
+  const showLockSource =
+    Boolean(lockfile) &&
+    (lockfile!.sourceType !== 'local' || skill.relativePath === lockfile!.source);
+  const showRelativePath = !showLockSource || skill.relativePath !== lockfile?.source;
   return (
     <div {...stylex.props(styles.skillHelper)}>
       {skill.description ? (
@@ -720,7 +816,19 @@ function SkillHelper({ skill }: { skill: ProjectSkill }) {
             {skill.author}
           </span>
         ) : null}
-        <span {...stylex.props(styles.skillPath)}>{skill.relativePath}</span>
+        {showLockSource && lockfile ? (
+          <span {...stylex.props(styles.skillAuthor)}>
+            {lockfile.sourceType === 'local' ? (
+              <Folder {...stylex.props(styles.skillAuthorGlyph)} />
+            ) : (
+              <Package {...stylex.props(styles.skillAuthorGlyph)} />
+            )}
+            <span {...stylex.props(styles.skillPath)}>{lockfile.source}</span>
+          </span>
+        ) : null}
+        {showRelativePath ? (
+          <span {...stylex.props(styles.skillPath)}>{skill.relativePath}</span>
+        ) : null}
       </span>
     </div>
   );

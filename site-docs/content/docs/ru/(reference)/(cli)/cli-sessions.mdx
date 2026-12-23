@@ -1,0 +1,200 @@
+---
+title: "CLI: сессии, проекты и Git"
+description: "Справочник команд lody session, project, machine (включая restore-id), github, git-host и git-identity."
+---
+
+# CLI: сессии, проекты и Git
+
+Эта страница охватывает повседневный запуск сессий, регистрацию локальных проектов, просмотр машин и восстановление их ID, а также команды Git/GitHub/GitLab. Об установке, режиме демона и утилитах рабочего пространства читайте в [Справочнике CLI](/ru/docs/cli).
+
+## lody session
+
+Команды, запускающие агента локально (`create`, `chat`, `cancel`, `inbox deliver`), требуют запущенного `lody daemon start` или `lody start` на текущей машине. Команды чтения и управления жизненным циклом (`list`, `observe`, `history`, `show`, `status`, `rename`, `archive`, `restore`, `delete`) требуют только входа и доступа к рабочему пространству. `sessionId` можно передавать позиционным аргументом или через `LODY_SESSION_ID`.
+
+| Подкоманда | Назначение | Требуется локальный демон |
+| --- | --- | --- |
+| `lody session create` | Запустить новую сессию в репозитории GitHub или локальном проекте | Только при запуске на этой машине |
+| `lody session chat` | Отправить следующий ход (`queue` или `--steer`) | Только при запуске на этой машине |
+| `lody session cancel` | Отменить текущий выполняющийся ход | Только при запуске на этой машине |
+| `lody session list` | Список и фильтрация сессий рабочего пространства | Нет |
+| `lody session observe` | Вывести снимок или поток живых JSONL-событий жизненного цикла | Нет *(облачный вход)* |
+| `lody session history` | Прочитать видимые пользователю ходы переписки | Нет |
+| `lody session show` | Показать метаданные сессии, привязку к пространству и счётчики | Нет |
+| `lody session status` | Показать текущий статус выполнения сессии | Нет |
+| `lody session rename` | Переименовать сессию (`--title` рекомендуется при использовании `LODY_SESSION_ID`) | Нет |
+| `lody session archive` | Убрать сессию из активного списка в архив | Нет |
+| `lody session restore` | Восстановить архивированную сессию | Нет |
+| `lody session delete` | Безвозвратно удалить архивированную сессию и поставить очистку worktree в очередь | Нет |
+| `lody session inbox deliver` | Доставить внешнее событие хоста в Session Inbox как сообщение очереди | Да |
+
+### Создание, отправка сообщений и вложения
+
+```bash
+# Запустить сессию в привязанном репозитории GitHub
+lody session create --workspace my-team --agent-config codex \
+  --repo owner/repo --branch main "Fix the failing OAuth tests"
+
+# Запустить с ролью агента в локальном проекте с изолированным worktree
+lody session create --workspace my-team --agent-role reviewer \
+  --local-project . --worktree --attach ./error.log "Investigate this crash"
+
+# Продолжить или скорректировать существующую сессию
+lody session chat <sessionId> "Add regression tests for the fix"
+lody session chat <sessionId> --steer "Prioritize the token-refresh race first"
+lody session cancel <sessionId>
+```
+
+Ключевые флаги для `create` / `chat`:
+
+- `--agent-config <idOrName>` или `--agent-role <idOrName>` (машина, провайдер и параметры запуска из роли имеют приоритет над отдельными переопределениями).
+- `--repo <owner/repo>` или `--local-project <id|name|path>` (взаимоисключающие); добавьте `--worktree` для изолированного локального Git worktree и `--branch <name>` для базовой ветки.
+- `--mode <id>`, `--model <id>`, `--mcp-server-ids <json>` (`[]` отключает все), повторяемый `--env KEY=VALUE`.
+- Текст промпта передаётся позиционным аргументом, через `--prompt`, `--prompt-file <path|->` или из stdin.
+- Повторяемый `--attach <path>`: считывает локальные файлы перед отправкой (до **8 непустых файлов**, по **100 MiB каждый**; поддерживаемые изображения в пределах лимита сохраняют визуальный ввод).
+- Для `chat`: `--delivery-mode <queue|steer|interrupt>` (`--steer` — сокращение, несовместимое с `--wait`).
+- `--wait` и `--timeout <seconds>` ожидают завершения хода перед выходом из команды.
+
+### Просмотр, наблюдение и управление жизненным циклом
+
+```bash
+# Фильтрация сессий рабочего пространства
+lody session list --workspace my-team --query parser --agent-role-id ROLE_ID --json
+lody session list --workspace my-team --archived
+
+# Чтение видимой стенограммы (без внутренних рассуждений и шума инструментов)
+lody session history <sessionId> --limit 20 --reverse
+lody session history <sessionId> --all --jsonl
+
+# Поток живых событий жизненного цикла без отправки ввода и без изменения непрочитанного
+lody session observe <sessionId> --jsonl --follow
+lody session observe --workspace my-team --all --jsonl --follow
+
+# Метаданные, переименование, архивация, восстановление и удаление
+lody session show <sessionId> --json
+lody session status <sessionId> --json
+lody session rename <sessionId> "Fix OAuth refresh race"
+lody session archive <sessionId>
+lody session restore <sessionId>
+lody session delete <sessionId>
+```
+
+- `session observe --jsonl --follow` выводит версионированные события `snapshot`, `ready`, `session.changed`, `turn.started`, `turn.finished` и `session.removed` (`Ctrl+C` останавливает наблюдение, не отменяя агента).
+
+### Внешние события (`session inbox deliver`)
+
+Передайте внешнее событие хоста (например, из вебхука или CI-хука) в очередь входящих сессии:
+
+```bash
+echo '{"text":"CI build #412 failed on linux-x64"}' | \
+  lody session inbox deliver --session <sessionId> --source ci --label "GitHub Actions"
+```
+
+Поддерживает `--source <slug>`, `--label <text>`, `--session <id>` (подхватывается из payload или `LODY_SESSION_ID`) и `--socket <path>`.
+
+## lody project
+
+Регистрация и просмотр локальных папок проектов либо удалённый просмотр каталога проектов рабочего пространства:
+
+| Подкоманда | Назначение |
+| --- | --- |
+| `lody project add [path]` | Зарегистрировать локальную папку проекта на этой машине |
+| `lody project list` | Вывести локальные проекты через локальный демон или запросить облачный каталог пространства |
+| `lody project delete` | Удалить зарегистрированные локальные проекты |
+
+```bash
+lody project add .
+lody project list
+lody project list --workspace my-team --kind local --machine build-box --json
+lody project list --workspace my-team --kind github --all-pages --json
+```
+
+Списки рабочего пространства по умолчанию возвращают по 20 элементов на страницу; используйте `--limit` (1–100), `--query`, `--cursor` или `--all-pages`.
+
+## lody machine
+
+Просмотр машин рабочего пространства или восстановление прежнего локального ID машины офлайн:
+
+| Подкоманда | Назначение |
+| --- | --- |
+| `lody machine list` | Список машин рабочего пространства с онлайн-статусом (`--online-only`, `--online-status online\|offline\|unknown`, `--include-acp-capabilities`, `--include-agents`, `--json`) |
+| `lody machine restore-id <machineId>` | Восстановить прежний локальный ID машины офлайн после переустановки или потери локального состояния |
+
+```bash
+lody machine list --workspace my-team --online-only
+lody machine restore-id <previous-machine-id>
+# Затем перезапустите Lody Desktop или выполните `lody daemon start`, чтобы переподключиться под восстановленным ID
+```
+
+## lody github
+
+Список репозиториев GitHub, уже привязанных к рабочему пространству в **Settings → Git integrations → GitHub**:
+
+```bash
+lody github list --workspace my-team
+lody github list --workspace my-team --json
+```
+
+## lody git-host
+
+Обнаружение и управление инстансами GitLab и self-hosted GitLab на уровне машины (хранятся локально в `~/.lody/git-hosts.json` и `~/.lody/git-host-credentials.json` с правами `0600`; см. [Интеграция с GitLab](/ru/docs/gitlab)):
+
+| Подкоманда | Назначение |
+| --- | --- |
+| `lody git-host discover` | Сканировать локальные репозитории, `glab`, `~/.ssh/config` и `GITLAB_HOST` (`--no-probe`, `--json`) |
+| `lody git-host list` | Показать настроенные и обнаруженные Git-хосты на этой машине (`--probe`) |
+| `lody git-host add --url <url>` | Добавить или обновить хост GitLab (поддерживает подпути, свой CA, SSH-алиасы, токен из stdin) |
+| `lody git-host test <target>` | Проверить соединение, аккаунт, версию GitLab и режим API |
+| `lody git-host remove <instanceId>` | Удалить вручную добавленный хост и стереть его сохранённый токен |
+
+```bash
+lody git-host discover
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --auth-mode auto \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host remove gitlab:git.corp.internal/gitlab
+```
+
+Дополнительные флаги `git-host add`: `--auth-mode <auto|pat|env|cli>`, `--env-var <name>`, `--insecure-skip-verify` и `--clear-token`.
+
+## lody git-identity
+
+Настройка имени и email автора/коммиттера Git для сессий, которые вы запускаете в рабочем пространстве (также доступно в **Settings → Preferences → Advanced → Git commit identity**):
+
+```bash
+# Проверить сохранённую настройку и итоговую идентичность в текущей папке
+lody git-identity show --workspace my-team
+
+# Использовать noreply-адрес GitHub и всегда переопределять локальный Git-конфиг на своих машинах
+lody git-identity set --workspace my-team --mode github-noreply --override
+
+# Задать своё имя и email (резерв на своих машинах; всегда применяется на общих машинах)
+lody git-identity set --workspace my-team --mode custom \
+  --name "Alice Work" --email "alice@company.com" --no-override
+
+# Сбросить обратно в auto (конфиг Git машины/репо -> GitHub noreply -> аккаунт Lody)
+lody git-identity reset --workspace my-team
+```
+
+На общих машинах и машинах других участников Lody никогда не наследует локальный Git-конфиг этой машины и всегда применяет настроенную вами идентичность.
+
+## Дальше
+
+<Cards>
+  <Card href="/ru/docs/cli" title="Справочник CLI">
+    Вернуться к установке, режиму демона, обновлениям, рабочим пространствам и обзору 28 команд.
+  </Card>
+  <Card href="/ru/docs/cli-automation" title="CLI: агенты, MCP, Today и автоматизации">
+    Управляйте AI-провайдерами, ролями агентов, MCP-серверами, заметками Today, расписаниями и автоматизациями.
+  </Card>
+  <Card href="/ru/docs/session" title="Сессии и вкладки">
+    Узнайте, как в приложении работают ветвление, боковые чаты, вкладки и архивация.
+  </Card>
+  <Card href="/ru/docs/gitlab" title="Интеграция с GitLab">
+    Полное руководство по настройке GitLab.com и корпоративных self-hosted инстансов GitLab.
+  </Card>
+</Cards>

@@ -6,6 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
+  AcpCapabilityCacheEntry,
   AgentConfigId,
   AgentConfigMeta,
   ClientToServer,
@@ -23,10 +24,8 @@ import {
   type AcpModelOptionsRefreshProgress,
 } from '../src/hooks/use-refresh-machine-acp-capabilities';
 import { initI18n } from '../src/i18n';
-import {
-  createCodexResetForecastStore,
-  setCodexResetForecastStoreForTests,
-} from '../src/lib/codex-reset-forecast-store';
+import { Toast } from '@lody/ui';
+import { toastManager } from '../src/lib/toast';
 
 const machineId = 'machine-test' as MachineId;
 const machine: MachineViewMeta = {
@@ -64,7 +63,6 @@ describe('ProviderRow reauthentication', () => {
     act(() => root.unmount());
     container.remove();
     vi.restoreAllMocks();
-    setCodexResetForecastStoreForTests(null);
   });
 
   const renderConfig = async (config: AgentConfigMeta) => {
@@ -74,6 +72,18 @@ describe('ProviderRow reauthentication', () => {
       );
     });
   };
+
+  it.each([
+    ['custom-api', 'Custom API'],
+    ['isolated', 'Isolated account'],
+    ['isolated-shared', 'Isolated account · Shared host assets'],
+    ['gateway', undefined],
+    [undefined, 'Machine default'],
+  ] as const)('names the account of a published Agent (%s)', async (accountKind, label) => {
+    await renderConfig({ ...makeConfig({ cliType: 'builtin', agentType: 'codex' }), accountKind });
+    if (label) expect(container.textContent).toContain(label);
+    else expect(container.textContent).not.toContain('Machine default');
+  });
 
   it('shows quota only for a Provider that declares the capability, including custom ACP', async () => {
     const config = makeConfig({ cliType: 'custom', agentType: 'example' });
@@ -93,7 +103,7 @@ describe('ProviderRow reauthentication', () => {
             config={config}
             machine={{ ...quotaMachine }}
             onEdit={() => {}}
-            onRefresh={() => {}}
+            onRefresh={async () => ({ success: true })}
           />
         );
       });
@@ -166,33 +176,10 @@ describe('ProviderRow reauthentication', () => {
     }
   );
 
-  // Asserts on rendered text rather than a mocked panel: the row must not grow a
-  // sign-in affordance again, whichever component would provide it.
-  const hasSignInAction = () =>
-    Array.from(container.querySelectorAll('button')).some((button) =>
-      button.textContent?.includes('Sign in')
-    );
-
-  it('loads the forecast only after its direct action is selected', async () => {
-    const store = createCodexResetForecastStore({
-      fetchStatus: async () => ({
-        status: { watch: null, scheduledReset: null, latestReset: null },
-        etag: null,
-        maxAgeMs: 60_000,
-      }),
-    });
-    setCodexResetForecastStoreForTests(store);
+  it('does not render a reset forecast or quota details action for Codex providers', async () => {
     await renderConfig(makeConfig({ cliType: 'builtin', agentType: 'codex' }));
-    expect(store.getState().status).toBe('idle');
-    expect(container.textContent).toContain('Reset forecast');
+    expect(container.textContent).not.toContain('Reset forecast');
     expect(container.textContent).not.toContain('Quota details');
-    const forecast = Array.from(container.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Reset forecast'
-    );
-    expect(forecast).toBeDefined();
-    await act(async () => forecast?.click());
-    expect(store.getState().status).toBe('ready');
-    expect(document.body.textContent).toContain('No reset forecast right now.');
   });
 });
 
@@ -211,7 +198,99 @@ describe('ProviderRow model option refresh', () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    vi.useRealTimers();
   });
+
+  async function refreshModels() {
+    const button = container.querySelector<HTMLButtonElement>(
+      '[data-testid="agent-provider-refresh"]'
+    );
+    expect(button).not.toBeNull();
+    await act(async () => button?.click());
+  }
+
+  it.each([
+    ['builtin', 'sign-in', 'select'],
+    ['builtin', 'empty', 'select'],
+    ['builtin', 'timeout', 'select'],
+    ['custom', 'timeout', 'select'],
+    ['registry', 'timeout', 'models'],
+    ['builtin', 'timeout', 'empty select'],
+    ['builtin', 'timeout', 'none'],
+  ] as const)(
+    'explains a %s refresh failure (%s) and dates only a usable previous catalog (%s)',
+    async (cliType, failure, catalog) => {
+      vi.setSystemTime(new Date('2026-09-01T16:00:00Z'));
+      const agentType = cliType === 'builtin' ? 'codex' : 'example';
+      const config = makeConfig({ cliType, agentType });
+      const cached: AcpCapabilityCacheEntry = {
+        cliType,
+        agentType,
+        modes: [],
+        models: catalog === 'select' ? [] : [{ modelId: 'prior', name: 'Prior' }],
+        configOptions:
+          catalog === 'models'
+            ? undefined
+            : [
+                {
+                  id: 'model',
+                  name: 'Model',
+                  type: 'select',
+                  category: 'model',
+                  currentValue: 'prior',
+                  options: catalog === 'empty select' ? [] : [{ value: 'prior', name: 'Prior' }],
+                },
+              ],
+        fetchedAt: Date.now() - 8 * 60_000,
+      };
+      await act(async () => {
+        root.render(
+          <>
+            <ProviderRow
+              config={config}
+              machine={
+                catalog === 'none'
+                  ? machine
+                  : { ...machine, acpCapabilities: { [config.id]: cached } }
+              }
+              onEdit={vi.fn()}
+              onRefresh={async () => {
+                if (failure === 'timeout') throw new Error('Refresh timed out, please try again');
+                if (failure === 'sign-in') return { success: false, authRequired: true };
+                return {
+                  success: true,
+                  capability: {
+                    ...cached,
+                    configOptions: cached.configOptions?.map((option) => ({
+                      ...option,
+                      options: [],
+                    })),
+                  },
+                };
+              }}
+            />
+            <Toast.Provider manager={toastManager} timeout={0} />
+          </>
+        );
+      });
+      await refreshModels();
+      const message = document.body.textContent;
+      expect(message).not.toContain(`Refreshed ${agentType}`);
+      expect(message).toContain(`Failed to refresh ${agentType}`);
+      expect(message).toContain(
+        {
+          'sign-in': 'Sign in to this provider on the selected machine',
+          empty: 'no usable models',
+          timeout: 'Refresh timed out, please try again',
+        }[failure]
+      );
+      if (catalog === 'none' || catalog === 'empty select') {
+        expect(message).not.toContain('Previous model list');
+      } else {
+        expect(message).toContain('Previous model list cached 8m ago.');
+      }
+    }
+  );
 
   it('names each model while the refresh reads its options, then clears', async () => {
     let reportProgress!: (progress: {
@@ -223,30 +302,25 @@ describe('ProviderRow model option refresh', () => {
     let finish!: () => void;
     const onRefresh = vi.fn(
       (_config: AgentConfigMeta, options?: { onModelOptionsProgress?: typeof reportProgress }) =>
-        new Promise<void>((resolve) => {
+        new Promise<{ success: boolean }>((resolve) => {
           reportProgress = (progress) => options?.onModelOptionsProgress?.(progress);
-          finish = resolve;
+          finish = () => resolve({ success: true });
         })
     );
     await act(async () => {
       root.render(
-        <ProviderRow
-          config={makeConfig({ cliType: 'builtin', agentType: 'dimcode' })}
-          machine={machine}
-          onEdit={vi.fn()}
-          onRefresh={onRefresh}
-        />
+        <>
+          <ProviderRow
+            config={makeConfig({ cliType: 'builtin', agentType: 'dimcode' })}
+            machine={machine}
+            onEdit={vi.fn()}
+            onRefresh={onRefresh}
+          />
+          <Toast.Provider manager={toastManager} timeout={0} />
+        </>
       );
     });
-    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label^="Manage"]');
-    await act(async () => {
-      trigger?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
-      trigger?.click();
-    });
-    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((node) =>
-      node.textContent?.includes('Refresh models and modes')
-    );
-    await act(async () => item?.click());
+    await refreshModels();
 
     await act(async () =>
       reportProgress({
@@ -262,6 +336,7 @@ describe('ProviderRow model option refresh', () => {
 
     await act(async () => finish());
     expect(statusText()).not.toContain('Reading options');
+    expect(document.body.textContent).toContain('Refreshed dimcode');
   });
 
   it('omits readModelOptions by default and opts in only when explicitly requested', async () => {

@@ -300,6 +300,28 @@ const applyThreeStatePatch = <T>(
   return incoming;
 };
 
+const flattenTextContent = (blocks: readonly DomainContentBlock[] | undefined): string | null => {
+  if (!blocks || blocks.length === 0) return null;
+  let text = '';
+  for (const block of blocks) {
+    if (block.type !== 'text') return null;
+    text += block.text;
+  }
+  return text;
+};
+
+const isRedundantStreamedSnapshot = (
+  previous: StoredMessageEntity | undefined,
+  next: StoredMessageEntity
+): boolean => {
+  if (!previous) return false;
+  if (previous.role !== next.role || previous.phase !== next.phase) return false;
+  if (JSON.stringify(previous.meta ?? null) !== JSON.stringify(next.meta ?? null)) return false;
+  const prevText = flattenTextContent(previous.content);
+  const nextText = flattenTextContent(next.content);
+  return prevText !== null && prevText === nextText;
+};
+
 const mergeMeta = (
   previous: Record<string, unknown> | undefined,
   incoming: Record<string, unknown> | null | undefined
@@ -702,7 +724,7 @@ export const applyDomainEventToEntityStore = (
       if (event.content !== undefined && (event.content === null || event.content.length === 0)) {
         return { kind: 'none' };
       }
-      if (entity.content.length === 0) {
+      if (entity.content.length === 0 || isRedundantStreamedSnapshot(previous, entity)) {
         return { kind: 'none' };
       }
       return { kind: 'message_snapshot', scope: event.scope, entity };

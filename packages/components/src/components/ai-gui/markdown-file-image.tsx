@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -17,6 +18,13 @@ import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.st
 import type { FileWorkspaceProvider } from '@/lib/file-workspace-provider';
 import { getImageMimeTypeForPath } from '@/lib/image-file-preview';
 import { resolveMarkdownImagePath } from '@/lib/session-file-open-target';
+import {
+  ZoomableImageViewer,
+  useImageExportContextMenu,
+} from '@/components/shared/zoomable-image-viewer';
+import { getSessionFileErrorPresentation } from '@/components/sessions/session-file-error-state';
+import { MessageSelectionContext } from './message-selection';
+import { SessionReadonlyContext } from './session-readonly-context';
 
 const fadeIn = stylex.keyframes({ from: { opacity: 0 }, to: { opacity: 1 } });
 
@@ -56,6 +64,16 @@ const styles = stylex.create({
     paddingInline: space[2],
     color: colors.secondaryLabel,
   },
+  trigger: {
+    display: 'block',
+    maxWidth: '100%',
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    borderRadius: radius.small,
+    cursor: 'zoom-in',
+  },
+  triggerInSelection: { cursor: 'default' },
   image: {
     display: 'block',
     maxHeight: '32rem',
@@ -81,11 +99,16 @@ export const MarkdownFileResourcesContext = createContext<Resources | null>(null
 /** Only live file surfaces grant this capability. Chat and public shares do not. */
 export function MarkdownFileResources({
   children,
-  ...resources
-}: Resources & { children: ReactNode }) {
-  const { provider, documentPath, automatic, active } = resources;
-  const value = useMemo(
-    () => ({ provider, documentPath, automatic, active }),
+  provider,
+  documentPath,
+  automatic,
+  active,
+}: Omit<Resources, 'provider'> & {
+  provider: Resources['provider'] | null;
+  children: ReactNode;
+}) {
+  const value = useMemo<Resources | null>(
+    () => (provider ? { provider, documentPath, automatic, active } : null),
     [provider, documentPath, automatic, active]
   );
   return (
@@ -95,7 +118,15 @@ export function MarkdownFileResources({
   );
 }
 
-export function MarkdownFileImage({ src, alt }: { src: string; alt?: string }) {
+export function MarkdownFileImage({
+  src,
+  alt,
+  insideLink = false,
+}: {
+  src: string;
+  alt?: string;
+  insideLink?: boolean;
+}) {
   const resources = useContext(MarkdownFileResourcesContext)!;
   const path = resolveMarkdownImagePath(resources.documentPath, src);
   if (path === null) return null;
@@ -105,6 +136,7 @@ export function MarkdownFileImage({ src, alt }: { src: string; alt?: string }) {
       resources={resources}
       path={path}
       alt={alt}
+      insideLink={insideLink}
     />
   );
 }
@@ -114,20 +146,35 @@ type ImageState =
   | { status: 'ready'; url: string; provider: Resources['provider']; path: string }
   | { status: 'error'; message?: string };
 
-function FileImage({ resources, path, alt }: { resources: Resources; path: string; alt?: string }) {
+function FileImage({
+  resources,
+  path,
+  alt,
+  insideLink,
+}: {
+  resources: Resources;
+  path: string;
+  alt?: string;
+  insideLink: boolean;
+}) {
   const { t } = useTranslation();
   const tRef = useRef(t);
   tRef.current = t;
+  const readonly = useContext(SessionReadonlyContext);
+  const inMessageSelection = useContext(MessageSelectionContext) !== null;
+  const containerRef = useRef<HTMLSpanElement>(null);
   const { provider, automatic, active } = resources;
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<ImageState>({ status: 'idle' });
   const [decoded, setDecoded] = useState(false);
+  const [viewerOpen, setViewerOpen] = useState(false);
   const [previousProvider, setPreviousProvider] = useState(provider);
   if (previousProvider !== provider) {
     setPreviousProvider(provider);
     setAttempt(0);
     setState({ status: 'idle' });
     setDecoded(false);
+    setViewerOpen(false);
   }
 
   useEffect(() => {
@@ -140,7 +187,12 @@ function FileImage({ resources, path, alt }: { resources: Resources; path: strin
       try {
         const result = await provider.openFile(path);
         if (cancelled) return;
-        if (result.status === 'unavailable') throw new Error(result.message ?? result.reason);
+        if (result.status === 'unavailable') {
+          throw new Error(
+            getSessionFileErrorPresentation(result.message ?? '', result.reason, tRef.current)
+              .title
+          );
+        }
         const { snapshot } = result;
         const mime = getImageMimeTypeForPath(result.entry.path);
         if (!mime)
@@ -181,21 +233,68 @@ function FileImage({ resources, path, alt }: { resources: Resources; path: strin
   }, [provider, path, automatic, active, attempt]);
 
   const ready = state.status === 'ready' && state.provider === provider && state.path === path;
+  const readyUrl = ready && state.status === 'ready' ? state.url : undefined;
   const loading = state.status === 'loading' || (ready && !decoded);
   const failed = state.status === 'error';
   const fileName = path.slice(path.lastIndexOf('/') + 1) || path;
   const title = alt || fileName;
   const Glyph = failed ? ImageOff : ImageIcon;
+
+  useEffect(() => {
+    setViewerOpen(false);
+  }, [readyUrl]);
+
+  const viewerImages = useMemo(
+    () => (readyUrl ? [{ key: path, src: readyUrl, fileName }] : []),
+    [readyUrl, path, fileName]
+  );
+  const handleCloseViewer = useCallback(() => setViewerOpen(false), []);
+  const handleContextMenu = useImageExportContextMenu({
+    src: readyUrl,
+    fileName,
+    allowExport: !readonly,
+    disabled: !decoded || inMessageSelection,
+  });
+
   return (
-    <span {...stylex.props(styles.container)}>
-      {ready && state.status === 'ready' ? (
-        <img
-          src={state.url}
-          alt={alt ?? ''}
-          {...stylex.props(styles.image, !decoded && styles.pendingImage)}
-          onLoad={() => setDecoded(true)}
-          onError={() => setState({ status: 'error' })}
-        />
+    <span ref={containerRef} {...stylex.props(styles.container)}>
+      {readyUrl ? (
+        insideLink ? (
+          <img
+            src={readyUrl}
+            alt={alt ?? ''}
+            {...stylex.props(styles.image, !decoded && styles.pendingImage)}
+            onLoad={() => setDecoded(true)}
+            onError={() => setState({ status: 'error' })}
+            onContextMenu={handleContextMenu}
+          />
+        ) : (
+          <button
+            type="button"
+            hidden={!decoded}
+            data-message-selection-pass={inMessageSelection ? '' : undefined}
+            aria-label={t('sessions.imagePreview.zoom', 'Open image in full screen')}
+            {...stylex.props(
+              styles.trigger,
+              inMessageSelection && styles.triggerInSelection,
+              !decoded && styles.pendingImage
+            )}
+            onClick={(event) => {
+              if (inMessageSelection) return;
+              event.stopPropagation();
+              setViewerOpen(true);
+            }}
+            onContextMenu={handleContextMenu}
+          >
+            <img
+              src={readyUrl}
+              alt={alt ?? ''}
+              {...stylex.props(styles.image)}
+              onLoad={() => setDecoded(true)}
+              onError={() => setState({ status: 'error' })}
+            />
+          </button>
+        )
       ) : null}
       {!ready || !decoded ? (
         <span {...stylex.props(styles.slot)} aria-busy={loading}>
@@ -237,6 +336,16 @@ function FileImage({ resources, path, alt }: { resources: Resources; path: strin
           )}
         </span>
       ) : null}
+      {!insideLink && (
+        <ZoomableImageViewer
+          open={viewerOpen && decoded}
+          onClose={handleCloseViewer}
+          images={viewerImages}
+          index={0}
+          portalAnchorRef={containerRef}
+          allowExport={!readonly}
+        />
+      )}
     </span>
   );
 }

@@ -27,10 +27,10 @@ import {
 } from '@/components/ai-gui/view';
 import { runtimeAtom } from '@/atoms';
 import { conversationColumnStyles } from '@/lib/conversation-layout';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { conversation } from '../components/ai-gui/conversation.tokens.stylex';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 import { conversationFontSizeAtom } from '@/atoms/settings';
 import { InterfaceFontController } from '@/components/interface-font-controller';
 import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';

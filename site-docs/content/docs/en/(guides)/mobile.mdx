@@ -1,67 +1,85 @@
 ---
 title: Mobile Access
-description: Install the native Lody mobile app to receive coding-agent notifications, monitor progress, review diffs, and approve changes.
+description: Install Lody's 100% native iOS (Swift) and Android (Kotlin/Compose) apps for phones and tablets to run sessions, review diffs, interact with GenUI, manage PRs and Automations, edit Today notes, and configure your workspace on the go.
 ---
 
 # Mobile Access
 
-Lody ships native iOS and Android apps so you can keep coding on the go.
+Lody's **iOS** and **Android** clients are **100% native apps** — built with Swift (UIKit & SwiftUI) for iPhone and iPad, and Kotlin (Jetpack Compose) for Android phones and tablets. They bring the full active coding workflow to mobile: start and steer sessions, review diffs, interact with GenUI cards, inspect PRs and Automations, edit Today notes, and manage your workspace settings while your connected computers execute the work.
 
-## Install the App
+## Install & platform highlights
 
-### iOS
+<Tabs items={['iOS', 'Android']}>
+<Tab value="iOS">
 
-Install Lody on iPhone or iPad:
+- **Install:** [Download on the App Store](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) for iPhone and iPad, or join [TestFlight](https://testflight.apple.com/join/unptfXM3) for early builds.
+- **Live Activities & Dynamic Island:** track active agent runs on your Lock Screen and Dynamic Island, and respond to actionable permission alerts without reopening the app.
+- **Share Extension & Universal Links:** share text, URLs, screenshots, or files from any iOS app straight into Lody (even offline via the local share inbox), and tap `https://lody.ai/<workspace>/sessions/<id>` links to jump straight to the exact conversation and tab.
+- **Native iOS & iPadOS ergonomics:** Liquid Glass navigation, adaptive iPad layouts, two-finger drag selection in Archived chats, **Read-aloud** message playback (**Settings → Preferences → Read-aloud language**), and custom app icons (**Settings → Preferences**).
 
-- [Download on the App Store](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528)
+</Tab>
+<Tab value="Android">
 
-### Android
+- **Install:** [Get it on Google Play](https://play.google.com/store/apps/details?id=ai.lody.android), download the latest signed APK from the [Download page](/download), or try upcoming builds on [Lody Nightly](/download/nightly).
+- **Android 16 Live Updates & actionable alerts:** track live agent progress and approve or reject permission requests right from the notification shade.
+- **System Share Sheet & App Links:** share text, URLs, or screenshots from other apps straight into Lody, and open `https://lody.ai/<workspace>/sessions/<id>` conversation links directly in the native app.
+- **Native Compose & tablet UI:** liquid-glass menus and tab-bar lens, full-text in-conversation search, adaptive modal settings on tablets, and edge-to-edge keyboard handling.
 
-Download the latest signed APK from the [Download page](/download).
+</Tab>
+</Tabs>
 
-## Features
+## What you can do on native mobile
 
-### Live Activities on iOS
+### Run & steer conversations
 
-On iPhone, Lody can show running agent status on the Lock Screen and in Dynamic Island. You can
-track progress without reopening the app.
+- **Start sessions & add remote folders:** launch conversations against any online machine, pick a saved [Agent Role](/docs/agent-roles), or browse and add a remote local project folder directly from the new-chat project picker.
+- **Conversation Tabs, Fork & mid-session switching:** open, switch, swipe-close, and restore **Conversation Tabs**; tap the Agent icon in the composer to switch providers on the same machine mid-session; or **Fork** any assistant reply into a new tab or isolated Git worktree (with **Copy context as Markdown** fallback).
+- **Prompt suggestions & Message quotes:** tap **Apply** on ghost-text follow-up suggestions, or select text inside any agent reply and tap **Quote** to attach a quoted snippet with your inline comment.
+- **Queued messages panel:** queue follow-up prompts while an agent is busy, then expand the queue panel above the composer to **Steer / Send now**, **Edit** in the main composer, reorder, or delete items.
+- **Approve permissions & answer questions:** unblock waiting agents from anywhere with native permission and question sheets.
 
-When an agent asks for permission, Lody can also send an actionable Live Activity alert so you can
-respond quickly from iOS.
+### Review code, media, PRs & Automations
 
-### Push Notifications
+- **Diffs, line comments & project files:** inspect per-round [diffs](/docs/diff-viewer), leave line comments, or open **Projects → Files** to browse directory trees and preview code/text files without starting a session.
+- **Native GenUI cards:** interact with [GenUI](/docs/genui) estimators, charts, diagrams, and action buttons rendered natively with iOS and Android controls inside chat.
+- **Image stacks, native video & Share as image:** swipe through grouped agent images, pinch-zoom full-screen originals (Copy / Save / Share), play local videos in the native player, download large remote files, or select turns to export a styled **Share as image** PNG card.
+- **PRs, Live Previews & Automations:** inspect linked GitHub and GitLab PRs (including **Merge Queue `Queued`** status, Merge, Ready for review, comments, and unlink), open remote Quick Tunnel [Live Previews](/docs/preview), and monitor or resume [Auto Delivery & Automation](/docs/automations) waits right inside the conversation.
 
-Get notified when:
+### Manage Today, schedules & workspace settings
 
-- A task completes
-- An agent needs approval
-- A PR is ready for review
+- **Today & Scheduled Tasks:** open [Today](/docs/today) from the home top bar to browse and edit daily outlines, insert `@` mentions, and **Convert to task**; view, create, pause, or edit [Scheduled Tasks](/docs/scheduled-tasks).
+- **Desktop-parity Settings:** manage **Workspace General & Members**, **Machines** (online status, workspace sharing, on-demand latency **Ping**), **Projects** (worktree Setup/Cleanup scripts, per-project default MCP overrides, local history sync/import), **Git Integrations** (GitHub & GitLab), **AI Providers** (live quota windows, refresh models, ACP sign-in), **Agent Roles** (full multi-machine & run-config authoring), **Prompts**, and **AI Usage** directly from your phone. *(Adding or editing workspace MCP server definitions stays on Desktop, Web, or CLI, while per-conversation and per-project MCP toggles work directly on mobile.)*
+- **Team visibility, offline reading & seamless recovery:** switch between **My Tasks** and **Team Tasks** (with per-teammate filtering), batch-delete archived sessions, read cached conversations and diffs offline, and let Lody reconnect automatically when you return to the foreground.
 
-Enable notifications in Settings > Preferences.
+## Push notifications
 
-### Monitor Progress
+Enable push alerts under **Settings → Preferences → Notifications** so you hear right away when a turn finishes or an agent needs approval. See [Notifications](/docs/notification) for full alert routing rules.
 
-Watch your agents work in real-time:
+<NotificationPreview locale="en" variant="mobile" />
 
-- Live terminal output
-- File changes
-- Session diffs and review comments
-- Image previews, with long-press share and save actions
+## Diagnostics & Nightly crash reporting
 
-### Browse Project Files
+Export sanitized local logs anytime from **Settings → Diagnostics** on iOS or Android.
 
-Open a project from the mobile **Projects** tab, then switch to **Files** to browse its directory
-tree and preview text files. You do not need to create a conversation first.
+<Accordions>
+  <Accordion title="Android Nightly crash reporting">
+    On **Android Nightly** builds, if **Settings → Preferences → Share app usage data** is enabled, Lody uploads crash reports to Firebase Crashlytics after you reopen the app and verify the same account. Crash reports may include exception messages, file paths, and device details; turning the toggle off stops future submissions (though the SDK may retain prior local records). Local diagnostic exports under **Settings → Diagnostics** remain separate.
+  </Accordion>
+</Accordions>
 
-Project file browsing works for local projects and GitHub repositories when the owning machine or
-repository provider is available. Realtime file editing is available on desktop today; mobile
-editing is coming soon.
+## Next
 
-## Offline Support
-
-The Lody mobile app works offline for:
-
-- Viewing cached conversations
-- Reviewing saved diffs
-
-Changes sync automatically when you're back online.
+<Cards>
+  <Card href="/docs/notification" title="Notifications">
+    Configure desktop, browser, and mobile push alerts for completions and approvals.
+  </Card>
+  <Card href="/docs/today" title="Today (Daily Notes)">
+    Capture notes and convert outline bullets into agent tasks across desktop, web, and mobile.
+  </Card>
+  <Card href="/docs/agent-roles" title="Agent Roles">
+    Create one-tap presets so starting mobile sessions never requires configuring four menus.
+  </Card>
+  <Card href="/docs/machines" title="Machines & Connections">
+    See how desktops, remote servers, and team-shared machines execute your mobile sessions.
+  </Card>
+</Cards>

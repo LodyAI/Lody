@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
 import { observePublicBrowserInteraction } from './public-browser-interaction.ts'
-import { mergePublicBrowserState } from './public-browser-state.ts'
+import {
+  mergePublicBrowserState,
+  normalizePublicBrowserBounds,
+  shouldAllowPublicBrowserPopup
+} from './public-browser-state.ts'
 
 void test('keeps a requested URL authoritative until Chromium commits the navigation', () => {
   const previous = {
@@ -83,4 +87,75 @@ void test('native browser forwards only deliberate ownership signals and cleans 
     'keyboard',
     'pointerleave'
   ])
+})
+
+void test('popup policy allows public OAuth popups while blocking loopback/non-HTTP popups and keeping ordinary blank links in-panel', () => {
+  assert.equal(
+    shouldAllowPublicBrowserPopup({
+      url: 'https://accounts.google.com/o/oauth2/auth',
+      disposition: 'new-window'
+    }),
+    true
+  )
+  assert.equal(
+    shouldAllowPublicBrowserPopup({
+      url: 'about:blank',
+      disposition: 'foreground-tab',
+      features: 'width=500,height=650'
+    }),
+    true
+  )
+  assert.equal(
+    shouldAllowPublicBrowserPopup({
+      url: 'https://github.com/settings',
+      disposition: 'foreground-tab',
+      features: ''
+    }),
+    false
+  )
+  assert.equal(
+    shouldAllowPublicBrowserPopup({
+      url: 'http://127.0.0.1:3000/callback',
+      disposition: 'new-window'
+    }),
+    false
+  )
+  assert.equal(
+    shouldAllowPublicBrowserPopup({
+      url: 'javascript:alert(1)',
+      disposition: 'new-window'
+    }),
+    false
+  )
+})
+
+void test('normalizePublicBrowserBounds scales CSS pixels by zoomFactor, clamps edge overshoot, and rejects off-screen rects', () => {
+  assert.deepEqual(
+    normalizePublicBrowserBounds([1200, 800], { x: 600, y: 40, width: 600, height: 760 }, 1),
+    { x: 600, y: 40, width: 600, height: 760 }
+  )
+  assert.deepEqual(
+    normalizePublicBrowserBounds(
+      [1200, 800],
+      { x: 600.6, y: 40.6, width: 599.8, height: 759.9 },
+      1
+    ),
+    { x: 601, y: 41, width: 599, height: 759 }
+  )
+  assert.deepEqual(
+    normalizePublicBrowserBounds([1200, 800], { x: 667, y: 44, width: 667, height: 845 }, 0.9),
+    { x: 600, y: 40, width: 600, height: 760 }
+  )
+  assert.deepEqual(
+    normalizePublicBrowserBounds([1200, 800], { x: 480, y: 32, width: 480, height: 608 }, 1.25),
+    { x: 600, y: 40, width: 600, height: 760 }
+  )
+  assert.throws(
+    () => normalizePublicBrowserBounds([1200, 800], { x: 1200, y: 40, width: 400, height: 400 }, 1),
+    /outside the host window content area/
+  )
+  assert.throws(
+    () => normalizePublicBrowserBounds([0, 800], { x: 0, y: 0, width: 400, height: 400 }, 1),
+    /content area is empty/
+  )
 })

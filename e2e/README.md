@@ -114,7 +114,9 @@ process/resource snapshots. It writes
 `artifacts/load/<round>/load-result.json`, `seed/boot.json`,
 `reopen/boot.json`, `reopen/runtime.json`, `reopen/heavy-session.png`, and a
 Playwright `reopen/trace.zip`. The default 24-session run is a bounded baseline;
-larger counts are opt-in and do not establish a performance threshold.
+larger counts are opt-in and do not establish a performance threshold. Concurrency, soak
+and fault-injection lanes do not exist
+([decision](../.agents/notes/implemented/testing/2026-09-19-heavy-desktop-load-acceptance.md)).
 
 ## PR journey selection
 

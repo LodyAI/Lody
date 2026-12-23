@@ -1,0 +1,960 @@
+//! Remote claim routing and polling. Only locally computed confirmation fields leave this boundary.
+use super::{
+    CustodyProtection, DEFAULT_BASE_KEY_ID, E2eeMachineLifecycleController, MachineKeyProtection,
+    PREPARED_DIR_NAME, PREPARED_KEK_ID_PREFIX, SealedPreparedMaterial, generate_prepare_material,
+    identity_directory, open_device_credential, open_device_secrets, prepare_contexts_match,
+    random_32, seal_device_credential, seal_device_secrets,
+};
+use crate::convex_client::RemotePairingExpired;
+use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
+use lody_core::e2ee::machine_pairing::{
+    E2eeMachinePairingClaimRequest, E2eeMachinePairingDescribeRequest, LocalE2eePrepareRequestV2,
+    LocalE2eePrepareResponseV2, RemoteMachineCommandV2, RemoteMachineDescribeResponse,
+    RemoteMachineLocation, RemoteMachinePairingState, RemoteMachineStatusV2,
+};
+use lody_ports::{ErrorCode, PortError, PortErrorKind, PortResult};
+use loro_e2ee::loro_e2ee_core::ProtocolProfile;
+use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::{NodeDeviceKind, NodeDeviceSecrets};
+use loro_e2ee::{CustodyScope, custody_kek_aad, scoped_kek_key_id};
+use std::fs;
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+/// Maximum in-process retries when a `pairing_claim` request fails with a transient
+/// transport timeout, reusing the identical signed `claim_req` so a lost response
+/// after the server accepted the claim does not regenerate device keys and conflict.
+const PAIRING_CLAIM_TIMEOUT_RETRIES: u32 = 3;
+
+fn is_transient_pairing_timeout(err: &PortError) -> bool {
+    !RemotePairingExpired::is_error(err) && err.code == ErrorCode::Timeout
+}
+
+#[cfg(test)]
+async fn claim_with_timeout_retries<'a, R: ?Sized, T, F, Fut>(
+    claim_req: &'a R,
+    claimed: bool,
+    backoff: std::time::Duration,
+    submit: F,
+) -> PortResult<T>
+where
+    F: FnMut(&'a R) -> Fut,
+    Fut: std::future::Future<Output = PortResult<T>>,
+{
+    claim_with_timeout_retries_hook(claim_req, claimed, backoff, submit, || Ok(())).await
+}
+
+async fn claim_with_timeout_retries_hook<'a, R: ?Sized, T, F, Fut, H>(
+    claim_req: &'a R,
+    claimed: bool,
+    backoff: std::time::Duration,
+    mut submit: F,
+    mut on_retry: H,
+) -> PortResult<T>
+where
+    F: FnMut(&'a R) -> Fut,
+    Fut: std::future::Future<Output = PortResult<T>>,
+    H: FnMut() -> PortResult<()>,
+{
+    let mut retries = 0u32;
+    loop {
+        match submit(claim_req).await {
+            Ok(status) => return Ok(status),
+            Err(err)
+                if is_transient_pairing_timeout(&err)
+                    && retries < PAIRING_CLAIM_TIMEOUT_RETRIES =>
+            {
+                retries += 1;
+                on_retry()?;
+                if !backoff.is_zero() {
+                    tokio::time::sleep(backoff.saturating_mul(retries)).await;
+                }
+            }
+            Err(err) => return Err(map_remote_pairing_error(err, claimed)),
+        }
+    }
+}
+
+/// Public fields the claimant can compare with the approving device before admission.
+#[derive(Debug, Clone, Copy)]
+pub struct PairingConfirmation<'a> {
+    pub workspace_id: &'a str,
+    pub workspace_name: Option<&'a str>,
+    pub account_email: Option<&'a str>,
+    pub machine_id: &'a str,
+    pub protection: &'static str,
+    pub confirmation_summary: &'a str,
+    pub expires_at: u64,
+}
+
+/// Progressive status events emitted during remote machine pairing.
+#[derive(Debug)]
+pub enum PairingEvent<'a> {
+    /// Initial contact with Lody before the claim completes.
+    Connecting,
+    /// Pre-claim confirmation details computed locally (and enriched via best-effort describe).
+    Prepared(PairingConfirmation<'a>),
+    /// Transient transport retry during claim.
+    Retrying(PairingConfirmation<'a>),
+    /// Claim accepted by relay; waiting for approval in the authorizing Lody app.
+    Claimed {
+        confirmation: PairingConfirmation<'a>,
+        location: Option<&'a RemoteMachineLocation>,
+        expires_at: u64,
+        now_ms: u64,
+    },
+    /// Authorizing device is recording approval.
+    Admitting,
+    /// Approved by authorizing device; installing the workspace key next.
+    Admitted,
+}
+
+pub(super) struct ClaimAdmissionOutcome {
+    pub summary: String,
+    pub described: Option<RemoteMachineDescribeResponse>,
+}
+
+impl E2eeMachineLifecycleController {
+    pub(super) async fn claim_until_admitted(
+        &self,
+        command: &RemoteMachineCommandV2,
+        claim_req: &E2eeMachinePairingClaimRequest,
+        mut on_event: impl FnMut(PairingEvent<'_>) -> PortResult<()> + Send,
+    ) -> PortResult<ClaimAdmissionOutcome> {
+        let offer = &command.offer;
+        let material = &claim_req.material;
+        let control_url = self.cfg.profile.discovery.control_api_url.trim();
+        let is_loopback_http = reqwest::Url::parse(control_url).is_ok_and(|u| {
+            u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
+        });
+        let claim_base = if is_loopback_http {
+            self.cfg
+                .profile
+                .discovery
+                .blob_service_url
+                .as_deref()
+                .unwrap_or(self.machine_backend.convex_base_url())
+        } else {
+            if !matches_deployment(
+                &offer.deployment_url,
+                control_url,
+                &self.cfg.profile.server_origin,
+            ) {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_pairing_conflict_create_new_command",
+                ));
+            }
+            if offer.ingress_url.trim().is_empty() {
+                &offer.deployment_url
+            } else {
+                if !matches_ingress_origin(
+                    &offer.ingress_url,
+                    &offer.deployment_url,
+                    control_url,
+                    &self.cfg.profile.server_origin,
+                    self.cfg.profile.discovery.blob_service_url.as_deref(),
+                    self.cfg.profile.discovery.streams_sync_url.as_deref(),
+                    Some(self.cfg.profile.discovery.auth_issuer_url.as_str()),
+                ) {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "e2ee_pairing_conflict_create_new_command",
+                    ));
+                }
+                &offer.ingress_url
+            }
+        };
+        let summary = offer.summary(material)?;
+        on_event(PairingEvent::Connecting)?;
+
+        let describe_req = E2eeMachinePairingDescribeRequest {
+            workspace_id: offer.workspace_id.clone(),
+            pairing_session_id: offer.pairing_session_id,
+            token: offer.token,
+        };
+        let described = self
+            .machine_backend
+            .pairing_describe(claim_base, &describe_req)
+            .await;
+
+        let confirmation = PairingConfirmation {
+            workspace_id: &offer.workspace_id,
+            workspace_name: described.as_ref().and_then(|d| d.workspace_name.as_deref()),
+            account_email: described.as_ref().and_then(|d| d.account_email.as_deref()),
+            machine_id: &material.machine_id,
+            protection: CustodyProtection::from(material.protection).as_str(),
+            confirmation_summary: &summary,
+            expires_at: offer.expires_at,
+        };
+        on_event(PairingEvent::Prepared(confirmation))?;
+
+        // Re-submit the identical signed claim until admission, checking every reply.
+        let max_polls = self.cfg.remote_pair_max_polls.max(1);
+        let timeout_backoff =
+            std::time::Duration::from_millis(self.cfg.remote_pair_poll_interval_ms.min(500));
+        let mut claimed = false;
+        let mut emitted_admitting = false;
+        for attempt in 0..max_polls {
+            let status = claim_with_timeout_retries_hook(
+                claim_req,
+                claimed,
+                timeout_backoff,
+                |req| self.machine_backend.pairing_claim(claim_base, req),
+                || on_event(PairingEvent::Retrying(confirmation)),
+            )
+            .await?;
+            if status
+                .material
+                .as_ref()
+                .is_some_and(|echo| echo != material)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_pairing_claimed_by_another_machine",
+                ));
+            }
+            verify_claim_status_mac(&status, command.claim_secret.as_ref(), &offer.genesis_hash)?;
+            match status.status {
+                RemoteMachinePairingState::Admitted | RemoteMachinePairingState::Ready => {
+                    on_event(PairingEvent::Admitted)?;
+                    return Ok(ClaimAdmissionOutcome { summary, described });
+                }
+                RemoteMachinePairingState::Cancelled => {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_pairing_cancelled_create_new_command",
+                    ));
+                }
+                RemoteMachinePairingState::Conflict => {
+                    let code = if status.no_admission_reserved == Some(true) {
+                        "e2ee_pairing_claimed_by_another_machine"
+                    } else {
+                        "e2ee_pairing_conflict_create_new_command"
+                    };
+                    return Err(PortError::new(PortErrorKind::Conflict, code));
+                }
+                RemoteMachinePairingState::Expired => {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "e2ee_pairing_expired_create_new_command",
+                    ));
+                }
+                RemoteMachinePairingState::Pending => {
+                    if attempt + 1 < max_polls && self.cfg.remote_pair_poll_interval_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            self.cfg.remote_pair_poll_interval_ms,
+                        ))
+                        .await;
+                    }
+                }
+                RemoteMachinePairingState::Claimed => {
+                    claimed = true;
+                    on_event(PairingEvent::Claimed {
+                        confirmation,
+                        location: status.location.as_ref(),
+                        expires_at: status.expires_at,
+                        now_ms: self.cfg.clock.now_epoch_ms().as_u64(),
+                    })?;
+                    if attempt + 1 < max_polls && self.cfg.remote_pair_poll_interval_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            self.cfg.remote_pair_poll_interval_ms,
+                        ))
+                        .await;
+                    }
+                }
+                RemoteMachinePairingState::Admitting => {
+                    claimed = true;
+                    if !emitted_admitting {
+                        emitted_admitting = true;
+                        on_event(PairingEvent::Admitting)?;
+                    }
+                    if attempt + 1 < max_polls && self.cfg.remote_pair_poll_interval_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            self.cfg.remote_pair_poll_interval_ms,
+                        ))
+                        .await;
+                    }
+                }
+            }
+        }
+
+        Err(PortError::new(
+            PortErrorKind::Timeout,
+            if claimed {
+                "e2ee_pairing_conflict_create_new_command"
+            } else {
+                "e2ee_pairing_unavailable_retry_same_command"
+            },
+        ))
+    }
+
+    pub(super) async fn load_or_prepare_remote_material(
+        &self,
+        prep_req: &LocalE2eePrepareRequestV2,
+        custody: &Arc<dyn MachineKekCustody>,
+        protection: MachineKeyProtection,
+    ) -> PortResult<(
+        NodeDeviceSecrets,
+        Zeroizing<[u8; 32]>,
+        LocalE2eePrepareResponseV2,
+    )> {
+        let id_dir = identity_directory(
+            &self.cfg.data_dir,
+            &prep_req.account_id,
+            &prep_req.workspace_id,
+        )?;
+        let session_hex = hex::encode(prep_req.pairing_session_id);
+        let prep_path = id_dir
+            .join(PREPARED_DIR_NAME)
+            .join(format!("{session_hex}.json"));
+        let scope = CustodyScope {
+            server_id: self.cfg.profile.server_id.to_string(),
+            group_id: prep_req.genesis_hash,
+        };
+
+        if let Ok(raw) = fs::read(&prep_path) {
+            let sealed: SealedPreparedMaterial = serde_json::from_slice(&raw).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("e2ee_pairing_conflict: corrupt sealed prepared material: {err}"),
+                )
+            })?;
+            let existing_req: LocalE2eePrepareRequestV2 =
+                serde_json::from_value(sealed.prepare_request_json).map_err(|_| {
+                    PortError::new(PortErrorKind::Conflict, "e2ee_pairing_conflict")
+                })?;
+            if !prepare_contexts_match(&existing_req, prep_req) {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_pairing_conflict",
+                ));
+            }
+            let wrapped_dek = hex::decode(&sealed.wrapped_dek_hex)
+                .map_err(|_| PortError::new(PortErrorKind::Conflict, "e2ee_pairing_conflict"))?;
+            let encrypted_secrets_blob = hex::decode(&sealed.encrypted_secrets_blob_hex)
+                .map_err(|_| PortError::new(PortErrorKind::Conflict, "e2ee_pairing_conflict"))?;
+            let encrypted_credential_blob = hex::decode(&sealed.encrypted_credential_blob_hex)
+                .map_err(|_| PortError::new(PortErrorKind::Conflict, "e2ee_pairing_conflict"))?;
+            let kek_aad = custody_kek_aad(&scope, &sealed.prepare_response.device_id)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, format!("kek aad: {e}")))?;
+            let dek = custody
+                .unwrap_kek(
+                    &sealed.key_id,
+                    &kek_aad,
+                    &CoreWrappedKekBlob {
+                        provider_id: sealed.dek_provider_id,
+                        ciphertext: wrapped_dek,
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("unwrap prepared kek: {e}"),
+                    )
+                })?;
+            let (secrets, identity) = open_device_secrets(
+                &dek,
+                &prep_req.genesis_hash,
+                NodeDeviceKind::Personal,
+                &ProtocolProfile::LODY_V1,
+                &encrypted_secrets_blob,
+            )
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("open prepared device secrets: {e}"),
+                )
+            })?;
+            if identity.device_id != sealed.prepare_response.device_id {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_pairing_conflict",
+                ));
+            }
+            let device_credential = open_device_credential(
+                &dek,
+                &prep_req.genesis_hash,
+                &sealed.prepare_response.device_id,
+                &encrypted_credential_blob,
+            )
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("open prepared device credential: {e}"),
+                )
+            })?;
+            return Ok((secrets, device_credential, sealed.prepare_response));
+        }
+
+        let (secrets, device_credential, _cred_hash, material) =
+            generate_prepare_material(prep_req, &self.cfg.machine_id, protection)?;
+        let dek = Zeroizing::new(random_32()?);
+        let identity = secrets
+            .derive_identity(&ProtocolProfile::LODY_V1)
+            .map_err(|e| {
+                PortError::new(PortErrorKind::Internal, format!("derive identity: {e}"))
+            })?;
+        let mut rng = loro_e2ee::OsCryptoRng;
+        let (_sealed_id, encrypted_secrets_blob) = seal_device_secrets(
+            &dek,
+            &prep_req.genesis_hash,
+            NodeDeviceKind::Personal,
+            &secrets,
+            &ProtocolProfile::LODY_V1,
+            &mut rng,
+        )
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("seal secrets: {e}")))?;
+        let encrypted_credential_blob = seal_device_credential(
+            &dek,
+            &prep_req.genesis_hash,
+            &identity.device_id,
+            &device_credential,
+            &mut rng,
+        )
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("seal credential: {e}")))?;
+        let key_id = format!(
+            "{}:{}:{}",
+            PREPARED_KEK_ID_PREFIX,
+            scoped_kek_key_id(DEFAULT_BASE_KEY_ID, &scope),
+            session_hex
+        );
+        let kek_aad = custody_kek_aad(&scope, &identity.device_id)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, format!("kek aad: {e}")))?;
+        let wrapped_dek = custody
+            .wrap_kek(&key_id, &kek_aad, &dek)
+            .await
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("wrap prepared kek: {e}"),
+                )
+            })?;
+        let req_json = serde_json::to_value(prep_req).unwrap_or(serde_json::Value::Null);
+        self.persist_prepared_sealed(
+            &prep_req.account_id,
+            &prep_req.workspace_id,
+            &SealedPreparedMaterial {
+                pairing_session_hex: session_hex,
+                prepare_request_json: req_json,
+                prepare_response: material.clone(),
+                dek_provider_id: wrapped_dek.provider_id,
+                wrapped_dek_hex: hex::encode(wrapped_dek.ciphertext),
+                encrypted_secrets_blob_hex: hex::encode(encrypted_secrets_blob),
+                encrypted_credential_blob_hex: hex::encode(encrypted_credential_blob),
+                key_id,
+            },
+        )?;
+        Ok((secrets, device_credential, material))
+    }
+
+    pub(super) fn remove_prepared_sealed(
+        &self,
+        account_id: &str,
+        workspace_id: &str,
+        pairing_session_id: [u8; 16],
+    ) {
+        if let Ok(id_dir) = identity_directory(&self.cfg.data_dir, account_id, workspace_id) {
+            let path = id_dir
+                .join(PREPARED_DIR_NAME)
+                .join(format!("{}.json", hex::encode(pairing_session_id)));
+            if let Err(err) = fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id,
+                    error = %err,
+                    "failed to remove sealed prepared pairing material"
+                );
+            }
+        }
+    }
+}
+
+fn known_pairing_error_code(message: &str) -> Option<&'static str> {
+    let prefix = message
+        .split([':', ' ', '\t', '\r', '\n'])
+        .next()
+        .unwrap_or("");
+    match prefix {
+        "e2ee_waiting_for_key" => Some("e2ee_waiting_for_key"),
+        "e2ee_pairing_claimed_by_another_machine" => {
+            Some("e2ee_pairing_claimed_by_another_machine")
+        }
+        "e2ee_pairing_expired_create_new_command" => {
+            Some("e2ee_pairing_expired_create_new_command")
+        }
+        "e2ee_pairing_cancelled_create_new_command" => {
+            Some("e2ee_pairing_cancelled_create_new_command")
+        }
+        "e2ee_pairing_conflict_create_new_command" => {
+            Some("e2ee_pairing_conflict_create_new_command")
+        }
+        "e2ee_pairing_conflict" => Some("e2ee_pairing_conflict"),
+        "e2ee_pairing_superseded_create_new_command" => {
+            Some("e2ee_pairing_superseded_create_new_command")
+        }
+        "e2ee_pairing_invalid_command" => Some("e2ee_pairing_invalid_command"),
+        "e2ee_binding_conflict" => Some("e2ee_binding_conflict"),
+        "e2ee_member_removed" => Some("e2ee_member_removed"),
+        "e2ee_identity_lost" => Some("e2ee_identity_lost"),
+        "e2ee_pairing_unavailable_retry_same_command" => {
+            Some("e2ee_pairing_unavailable_retry_same_command")
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn map_remote_pairing_error(err: PortError, claimed: bool) -> PortError {
+    if RemotePairingExpired::is_error(&err) {
+        return PortError::from_source(
+            PortErrorKind::InvalidInput,
+            "e2ee_pairing_expired_create_new_command",
+            RemotePairingExpired,
+        );
+    }
+    if let Some(specific) = known_pairing_error_code(err.message()) {
+        return PortError::new(err.kind, specific);
+    }
+    match err.code {
+        ErrorCode::Timeout => {
+            // Once an offer is claimed, re-running `lody pair --offer` generates fresh
+            // device keys and conflicts; only pre-claim transport timeouts can retry.
+            let code = if claimed {
+                "e2ee_pairing_conflict_create_new_command"
+            } else {
+                "e2ee_pairing_unavailable_retry_same_command"
+            };
+            PortError::new(err.kind, code)
+        }
+        ErrorCode::Conflict => PortError::new(err.kind, "e2ee_pairing_conflict"),
+        ErrorCode::InvalidInput => PortError::new(err.kind, "e2ee_pairing_invalid_command"),
+        ErrorCode::Forbidden => PortError::new(err.kind, "e2ee_member_removed"),
+        _ => err,
+    }
+}
+
+fn verify_claim_status_mac(
+    status: &RemoteMachineStatusV2,
+    claim_secret: Option<&[u8; 32]>,
+    genesis_hash: &[u8; 32],
+) -> PortResult<()> {
+    let Some(secret) = claim_secret else {
+        return Ok(());
+    };
+    let requires_claim_mac = matches!(
+        status.status,
+        RemoteMachinePairingState::Claimed
+            | RemoteMachinePairingState::Admitting
+            | RemoteMachinePairingState::Admitted
+            | RemoteMachinePairingState::Ready
+    );
+    if requires_claim_mac || status.claim_mac.is_some() {
+        status.verify_claim_mac(secret, genesis_hash)?;
+    }
+    Ok(())
+}
+
+fn matches_ingress_origin(
+    ingress: &str,
+    deployment: &str,
+    control: &str,
+    server: &str,
+    blob: Option<&str>,
+    streams: Option<&str>,
+    auth_issuer: Option<&str>,
+) -> bool {
+    let Ok(candidate) = lody_core::normalize_server_origin(ingress) else {
+        return false;
+    };
+    let official = |origin: &str| {
+        lody_core::ServerId::from_origin(origin).is_ok_and(|id| id.is_official_cloud())
+    };
+    [
+        Some(deployment),
+        Some(control),
+        Some(server),
+        blob,
+        streams,
+        auth_issuer,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|endpoint| {
+        reqwest::Url::parse(endpoint).is_ok_and(|url| {
+            let trusted = url.origin().ascii_serialization();
+            candidate == trusted || (official(&candidate) && official(&trusted))
+        })
+    })
+}
+
+fn matches_deployment(deployment: &str, control: &str, server: &str) -> bool {
+    let Ok(candidate) = lody_core::normalize_server_origin(deployment) else {
+        return false;
+    };
+    let official = |origin: &str| {
+        lody_core::ServerId::from_origin(origin).is_ok_and(|id| id.is_official_cloud())
+    };
+    [control, server].into_iter().any(|endpoint| {
+        reqwest::Url::parse(endpoint).is_ok_and(|url| {
+            let trusted = url.origin().ascii_serialization();
+            candidate == trusted || (official(&candidate) && official(&trusted))
+        })
+    })
+}
+
+#[test]
+fn pairing_matches_only_discovered_or_official_origins() {
+    let cloud = "https://lody.ai";
+    let api = "https://api.example.org:8443/api";
+    let host = "https://app.example.org";
+    let official = |url| matches_deployment(url, cloud, cloud);
+    assert!(official("https://convex.lody.ai"));
+    assert!(official("https://backend.lody.ai:443/"));
+    assert!(!official("https://lody.ai.evil.org"));
+    assert!(!official("https://evillody.ai"));
+    assert!(!official("https://convex.lody.ai:444"));
+    assert!(!official("http://lody.ai"));
+    assert!(!official("https://evil.org@lody.ai"));
+    let discovered = |url| matches_deployment(url, api, host);
+    assert!(discovered("https://API.EXAMPLE.org:8443/"));
+    assert!(discovered(host));
+    assert!(!discovered("https://api.example.org"));
+    assert!(!discovered(cloud));
+}
+
+#[cfg(test)]
+#[test]
+fn pairing_ingress_rejects_unverified_origins_and_requires_claim_mac_after_claim() {
+    assert!(matches_ingress_origin(
+        "https://ingress.lody.ai",
+        "https://convex.lody.ai",
+        "https://lody.ai",
+        "https://lody.ai",
+        None,
+        None,
+        None,
+    ));
+    assert!(!matches_ingress_origin(
+        "https://attacker.example",
+        "https://convex.lody.ai",
+        "https://lody.ai",
+        "https://lody.ai",
+        Some("https://blob.lody.ai"),
+        Some("https://streams.lody.ai"),
+        Some("https://auth.lody.ai"),
+    ));
+    assert!(matches_ingress_origin(
+        "https://streams.example.org",
+        "https://api.example.org",
+        "https://api.example.org",
+        "https://app.example.org",
+        None,
+        Some("https://streams.example.org/ds"),
+        None,
+    ));
+
+    let secret = [0x42u8; 32];
+    let genesis = [0x11u8; 32];
+    for state in [
+        RemoteMachinePairingState::Claimed,
+        RemoteMachinePairingState::Admitting,
+        RemoteMachinePairingState::Admitted,
+        RemoteMachinePairingState::Ready,
+    ] {
+        let status = RemoteMachineStatusV2 {
+            pairing_session_id: [0x22; 16],
+            status: state,
+            expires_at: 0,
+            material: None,
+            claim_mac: None,
+            location: None,
+            no_admission_reserved: None,
+        };
+        let err = verify_claim_status_mac(&status, Some(&secret), &genesis)
+            .expect_err("omitted claim_mac must fail closed for claimed/admitted states");
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+    }
+
+    // Pending without claim_mac is allowed before any claim has been recorded.
+    let pending = RemoteMachineStatusV2 {
+        pairing_session_id: [0x22; 16],
+        status: RemoteMachinePairingState::Pending,
+        expires_at: 0,
+        material: None,
+        claim_mac: None,
+        location: None,
+        no_admission_reserved: None,
+    };
+    verify_claim_status_mac(&pending, Some(&secret), &genesis).unwrap();
+}
+
+#[cfg(test)]
+mod map_remote_pairing_error_tests {
+    use super::*;
+
+    #[test]
+    fn pre_claim_timeout_maps_to_retry_same_command() {
+        let mapped =
+            map_remote_pairing_error(PortError::new(PortErrorKind::Timeout, "timed out"), false);
+        assert_eq!(mapped.kind, PortErrorKind::Timeout);
+        assert_eq!(
+            mapped.message(),
+            "e2ee_pairing_unavailable_retry_same_command"
+        );
+    }
+
+    #[test]
+    fn post_claim_timeout_advises_new_command_instead_of_retry() {
+        let mapped =
+            map_remote_pairing_error(PortError::new(PortErrorKind::Timeout, "timed out"), true);
+        assert_eq!(mapped.kind, PortErrorKind::Timeout);
+        assert_eq!(mapped.message(), "e2ee_pairing_conflict_create_new_command");
+    }
+
+    #[test]
+    fn explicit_server_expiry_never_becomes_retry_or_invalid_command() {
+        for (kind, claimed) in [
+            (PortErrorKind::Timeout, false),
+            (PortErrorKind::Timeout, true),
+            (PortErrorKind::InvalidInput, false),
+            (PortErrorKind::InvalidInput, true),
+        ] {
+            let mapped = map_remote_pairing_error(
+                PortError::from_source(
+                    kind,
+                    "e2ee_pairing_expired_create_new_command",
+                    RemotePairingExpired,
+                ),
+                claimed,
+            );
+            assert_eq!(mapped.kind, PortErrorKind::InvalidInput);
+            assert_eq!(mapped.message(), "e2ee_pairing_expired_create_new_command");
+            assert!(RemotePairingExpired::is_error(&mapped));
+        }
+    }
+
+    #[test]
+    fn preserves_specific_pairing_error_codes() {
+        let claimed_other = map_remote_pairing_error(
+            PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_pairing_claimed_by_another_machine",
+            ),
+            true,
+        );
+        assert_eq!(
+            claimed_other.message(),
+            "e2ee_pairing_claimed_by_another_machine"
+        );
+        let cancelled = map_remote_pairing_error(
+            PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_pairing_cancelled_create_new_command",
+            ),
+            false,
+        );
+        assert_eq!(
+            cancelled.message(),
+            "e2ee_pairing_cancelled_create_new_command"
+        );
+    }
+}
+
+#[cfg(test)]
+mod custody_prepare_tests {
+    use super::super::{
+        CUSTODY_SUBDIR_NAME, E2eeMachineControllerConfig, E2eeMachineLifecycleController,
+        MachineKeyProtection, ServerProfile, identity_directory,
+    };
+    use lody_ports::{BackendNetworkPolicy, ClockPort, EpochMs, MonotonicMs, PortErrorKind};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct FixedClock(u64);
+    impl ClockPort for FixedClock {
+        fn now_epoch_ms(&self) -> EpochMs {
+            EpochMs(self.0)
+        }
+        fn now_monotonic_ms(&self) -> MonotonicMs {
+            MonotonicMs(self.0)
+        }
+        fn now_iso_utc(&self) -> String {
+            "2026-01-01T00:00:00Z".to_string()
+        }
+    }
+
+    fn test_controller(data_dir: PathBuf) -> E2eeMachineLifecycleController {
+        let origin = "http://127.0.0.1:9";
+        let doc = serde_json::json!({
+            "schemaVersion": 1,
+            "instanceId": "inst-e2ee-test",
+            "controlApiUrl": origin,
+            "authIssuerUrl": origin,
+            "blobServiceUrl": origin,
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        })
+        .to_string();
+        let profile =
+            ServerProfile::from_discovery_json(origin, &doc, BackendNetworkPolicy::default())
+                .expect("test server profile");
+        let cfg = E2eeMachineControllerConfig::new(
+            profile,
+            data_dir,
+            "machine-1",
+            Arc::new(FixedClock(1_000)),
+        );
+        E2eeMachineLifecycleController::new(cfg).expect("controller")
+    }
+
+    #[tokio::test]
+    async fn open_custody_does_not_precreate_dir_and_prepare_selects_file_protection() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctrl = test_controller(tmp.path().to_path_buf());
+        let id_dir = identity_directory(tmp.path(), "acct-1", "ws-1").expect("id dir");
+        let custody_dir = id_dir.join(CUSTODY_SUBDIR_NAME);
+
+        // B1: opening custody must leave custody directory creation to MachineCustody so first-time
+        // initialization applies owner-only directory permissions / Windows DACLs.
+        let _custody = ctrl
+            .open_custody_for("acct-1", "ws-1")
+            .expect("open custody");
+        assert!(
+            !custody_dir.exists(),
+            "controller must not pre-create custody directory before MachineCustody initializes it"
+        );
+
+        let (_custody, protection) = ctrl
+            .custody_protection_for_prepare("acct-1", "ws-1")
+            .await
+            .expect("first-time prepare protection");
+        assert_eq!(protection, MachineKeyProtection::File);
+        assert!(custody_dir.is_dir());
+    }
+
+    #[tokio::test]
+    async fn prepare_propagates_legacy_os_keystore_identity_lost_before_pairing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctrl = test_controller(tmp.path().to_path_buf());
+        let id_dir = identity_directory(tmp.path(), "acct-1", "ws-1").expect("id dir");
+        let custody_dir = id_dir.join(CUSTODY_SUBDIR_NAME);
+        std::fs::create_dir_all(&custody_dir).expect("create legacy custody dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&custody_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let protection_file = custody_dir.join("protection");
+        std::fs::write(&protection_file, "os-keystore").expect("write legacy protection");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&protection_file, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+
+        let err = match ctrl.custody_protection_for_prepare("acct-1", "ws-1").await {
+            Ok(_) => panic!("legacy os-keystore custody must fail closed during pairing prepare"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert!(
+            err.message.contains("e2ee_identity_lost"),
+            "unexpected error message: {}",
+            err.message
+        );
+        // Existing protection marker must remain untouched (fail closed, never overwrite).
+        assert_eq!(
+            std::fs::read_to_string(&protection_file).expect("read protection"),
+            "os-keystore"
+        );
+    }
+}
+
+#[cfg(test)]
+mod timeout_retry_tests {
+    use super::{PAIRING_CLAIM_TIMEOUT_RETRIES, claim_with_timeout_retries};
+    use crate::convex_client::RemotePairingExpired;
+    use lody_ports::{PortError, PortErrorKind};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SyntheticClaim<'a> {
+        device_id: &'a str,
+        token: &'a str,
+    }
+
+    #[tokio::test]
+    async fn retries_identical_claim_req_on_transient_timeout_then_succeeds() {
+        let req = SyntheticClaim {
+            device_id: "dev-1",
+            token: "tok-1",
+        };
+        let calls = Cell::new(0u32);
+        let result = claim_with_timeout_retries(&req, false, Duration::ZERO, |seen| {
+            assert!(std::ptr::eq(seen, &req));
+            let n = calls.get() + 1;
+            calls.set(n);
+            async move {
+                if n <= 2 {
+                    Err(PortError::new(PortErrorKind::Timeout, "response lost"))
+                } else {
+                    Ok("claimed")
+                }
+            }
+        })
+        .await
+        .expect("should succeed on third attempt with same claim_req");
+        assert_eq!(result, "claimed");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn stops_after_bounded_retries_and_does_not_retry_explicit_expiry() {
+        let req = SyntheticClaim {
+            device_id: "dev-1",
+            token: "tok-1",
+        };
+        let calls = Cell::new(0u32);
+        let err = claim_with_timeout_retries(&req, false, Duration::ZERO, |seen| {
+            assert!(std::ptr::eq(seen, &req));
+            calls.set(calls.get() + 1);
+            async move { Err::<(), _>(PortError::new(PortErrorKind::Timeout, "timed out")) }
+        })
+        .await
+        .expect_err("persistent timeout must fail after bounded retries");
+        assert_eq!(calls.get(), 1 + PAIRING_CLAIM_TIMEOUT_RETRIES);
+        assert_eq!(err.message(), "e2ee_pairing_unavailable_retry_same_command");
+
+        let calls = Cell::new(0u32);
+        let err = claim_with_timeout_retries(&req, true, Duration::ZERO, |seen| {
+            assert!(std::ptr::eq(seen, &req));
+            calls.set(calls.get() + 1);
+            async move { Err::<(), _>(PortError::new(PortErrorKind::Timeout, "timed out")) }
+        })
+        .await
+        .expect_err("post-claim persistent timeout must fail");
+        assert_eq!(calls.get(), 1 + PAIRING_CLAIM_TIMEOUT_RETRIES);
+        assert_eq!(err.message(), "e2ee_pairing_conflict_create_new_command");
+
+        let calls = Cell::new(0u32);
+        let err = claim_with_timeout_retries(&req, false, Duration::ZERO, |seen| {
+            assert!(std::ptr::eq(seen, &req));
+            calls.set(calls.get() + 1);
+            async move {
+                Err::<(), _>(PortError::from_source(
+                    PortErrorKind::Timeout,
+                    "e2ee_pairing_expired_create_new_command",
+                    RemotePairingExpired,
+                ))
+            }
+        })
+        .await
+        .expect_err("explicit expiry must fail immediately");
+        assert_eq!(calls.get(), 1);
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+        assert_eq!(err.message(), "e2ee_pairing_expired_create_new_command");
+    }
+}

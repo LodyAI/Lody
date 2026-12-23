@@ -2,10 +2,29 @@ import { describe, expect, it } from 'vitest';
 
 import { ONLY_CHATS_KEY, type SidebarNavItem } from '../src/atoms/focus-layer';
 import { buildSidebarNavigationItems } from '../src/components/sidebar-navigation-model';
-import type { SidebarUpdatedItem } from '../src/components/sidebar-updated-task-list';
+import {
+  toStatusViewSession,
+  type SidebarUpdatedItem,
+} from '../src/components/sidebar-updated-session-list';
 import type { SessionListRow } from '../src/components/session-list';
 import { placeProjectGroups } from '../src/lib/project-group-placement';
-import type { LocalProjectId, MachineId, ProjectMemberId, WorkspaceProject } from '@lody/shared';
+import {
+  buildStatusViewLayout,
+  type LocalProjectId,
+  type MachineId,
+  type ProjectMemberId,
+  type WorkspaceProject,
+} from '@lody/shared';
+
+function tiersOf(items: SidebarUpdatedItem[], nowMs: number) {
+  return buildStatusViewLayout({
+    sessions: items.map(toStatusViewSession),
+    sections: [],
+    sectionsLoaded: true,
+    canManageSections: true,
+    nowMs,
+  });
+}
 
 function sessionRow(
   sessionId: string,
@@ -62,6 +81,33 @@ const baseOptions = {
 };
 
 describe('sidebar navigation model', () => {
+  it("walks a machine group's repositories before the Repositories section", () => {
+    const items = buildSidebarNavigationItems({
+      ...baseOptions,
+      workspace: {
+        ...baseOptions.workspace,
+        localSections: [
+          {
+            collapsed: false,
+            projects: [],
+            repos: [{ repoFullName: 'fe/ai-canvas', collapsed: false }],
+            repoSessions: [sessionRow('cloud-repo', '2026-07-16T09:00:00Z', 'fe/ai-canvas')],
+          },
+          {
+            collapsed: true,
+            projects: [],
+            repos: [{ repoFullName: 'fe/folded', collapsed: false }],
+            repoSessions: [sessionRow('folded-repo', '2026-07-16T09:00:00Z', 'fe/folded')],
+          },
+        ],
+        repoSessions: [sessionRow('laptop-repo', '2026-07-16T10:00:00Z', 'loro-dev/lody')],
+        repos: [{ repoFullName: 'loro-dev/lody', collapsed: false }],
+      },
+    });
+
+    expect(sessionIds(items)).toEqual(['cloud-repo', 'laptop-repo']);
+  });
+
   it('follows the rendered Workspace order with Chats last', () => {
     const items = buildSidebarNavigationItems({
       ...baseOptions,
@@ -138,6 +184,7 @@ describe('sidebar navigation model', () => {
     const recent = (minutesAgo: number) => nowMs - minutesAgo * 60_000;
     const settledItems = Array.from({ length: 22 }, (_, index) => ({
       ...updatedItem(`settled-${index}`, nowMs - (10 + index) * 86_400_000),
+      settledAt: nowMs - (9 + index) * 86_400_000,
     }));
     const statusItems: SidebarUpdatedItem[] = [
       ...settledItems,
@@ -151,7 +198,12 @@ describe('sidebar navigation model', () => {
     const defaultItems = buildSidebarNavigationItems({
       ...baseOptions,
       organizeMode: 'status',
-      updated: { items: statusItems, collapsedBuckets: {}, revealedRowsByBucket: {} },
+      updated: {
+        items: statusItems,
+        statusTiers: tiersOf(statusItems, nowMs),
+        collapsedBuckets: {},
+        revealedRowsByBucket: {},
+      },
     });
     // Later and Settled are collapsed by default; Focus preserves manual orderKey then unkeyed recency.
     expect(sessionIds(defaultItems)).toEqual(['focus-first', 'focus-second', 'focus-unkeyed']);
@@ -166,6 +218,7 @@ describe('sidebar navigation model', () => {
       organizeMode: 'status',
       updated: {
         items: statusItems,
+        statusTiers: tiersOf(statusItems, nowMs),
         collapsedBuckets: { later: false, settled: false },
         revealedRowsByBucket: {},
       },
@@ -181,6 +234,44 @@ describe('sidebar navigation model', () => {
     ]);
     expect(expandedIds.slice(5)).toHaveLength(20);
     expect(expandedIds[5]).toBe('settled-0');
+  });
+
+  it('ends the Workspace and Updated walks with the Settled section once it is expanded', () => {
+    const nowMs = Date.parse('2026-07-16T12:00:00Z');
+    const items: SidebarUpdatedItem[] = [
+      updatedItem('open-chat', '2026-07-16T11:00:00Z'),
+      {
+        ...updatedItem('settled-early', '2026-07-01T09:00:00Z'),
+        settledAt: Date.parse('2026-07-02T09:00:00Z'),
+      },
+      {
+        ...updatedItem('settled-late', '2026-06-01T09:00:00Z'),
+        settledAt: Date.parse('2026-07-10T09:00:00Z'),
+      },
+    ];
+    const statusTiers = tiersOf(items, nowMs);
+    const workspace = {
+      ...baseOptions.workspace,
+      chatSessions: [sessionRow('open-chat', '2026-07-16T11:00:00Z')],
+    };
+    const walk = (organizeMode: 'workspace' | 'updated', settledCollapsed?: boolean) =>
+      sessionIds(
+        buildSidebarNavigationItems({
+          ...baseOptions,
+          organizeMode,
+          workspace,
+          updated: {
+            items,
+            statusTiers,
+            collapsedBuckets: settledCollapsed === undefined ? {} : { settled: settledCollapsed },
+            revealedRowsByBucket: {},
+          },
+        })
+      );
+    expect(walk('workspace')).toEqual(['open-chat']);
+    expect(walk('updated')).toEqual(['open-chat']);
+    expect(walk('workspace', false)).toEqual(['open-chat', 'settled-late', 'settled-early']);
+    expect(walk('updated', false)).toEqual(['open-chat', 'settled-late', 'settled-early']);
   });
 
   it('matches collapsed sections and each list preview limit', () => {

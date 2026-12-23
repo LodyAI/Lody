@@ -71,7 +71,5 @@ editor's centre were both at 710px. Sampled every frame after Escape, the editor
 kept its name input and its 606px height until its opacity reached 0, and then
 unmounted. `packages/ui/test/dialog.test.tsx` covers the measured centre, its
 update on window resize, and the window-centred fallback.
-`packages/components/tests/dialog-exit-snapshot.test.tsx` holds the exit
-animation open and asserts the body is still drawn during `data-ending-style`.
-It fails when the hook returns the live value. Narrow-window clamping was
+No checked-in test covers the exit snapshot. Narrow-window clamping was
 checked only in a standalone Chromium page, not in Electron.

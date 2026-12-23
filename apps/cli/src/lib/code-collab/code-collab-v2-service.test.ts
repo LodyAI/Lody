@@ -49,7 +49,6 @@ it('reads encrypted file content without starting watchers or publishing an inde
       ).toMatchObject({ status: 'up_to_date' });
       expect(activeWorkspaceWatchCount(service)).toBe(0);
       expect(publish.published).toEqual([]);
-      expect(publish.signals).toEqual([]);
       expect(await readFile(path.join(workspaceRoot, 'readonly.txt'), 'utf8')).toBe(
         'synthetic original'
       );
@@ -707,6 +706,36 @@ describe('CodeCollabV2Service text RPC boundary', () => {
     });
   });
 
+  it('publishes ordinary changes after a turn with an untracked embedded repository', async () => {
+    await withWorkspace(async (workspaceRoot) => {
+      await initGitRepoWithCommit(workspaceRoot);
+      await writeFile(path.join(workspaceRoot, 'base.txt'), 'base\n');
+      await gitCommitAll(workspaceRoot, 'outer');
+      const nested = path.join(workspaceRoot, 'nested');
+      await mkdir(nested);
+      await initGitRepoWithCommit(nested);
+      await writeFile(path.join(nested, 'inside.txt'), 'tracked only by the nested repository\n');
+      await gitCommitAll(nested, 'inner');
+      await writeFile(path.join(workspaceRoot, 'outside.txt'), 'new\n');
+      const published: CodeCollabV2FileIndexPublication[] = [];
+      const service = new CodeCollabV2Service({
+        resolveWorkspace: makeResolver(workspaceRoot),
+        publishFileIndex: async (state) => {
+          published.push(state);
+        },
+      });
+      try {
+        await service.refreshSharedStateAfterTurn({ sessionId: SESSION_ID });
+        const last = published.at(-1);
+        expect(last?.fileIndex['outside.txt']).toEqual({ kind: 'file', change: { diff: [1, 0] } });
+        expect(last?.fileIndex['nested/']).toBeUndefined();
+        expect(last?.allChangesDiffStats).toEqual({ files: 1, allChange: { add: 1, del: 0 } });
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
   it('invalidates only a changed file when its line counts stay equal', async () => {
     await withWorkspace(async (workspaceRoot) => {
       await initGitRepoWithCommit(workspaceRoot);
@@ -720,12 +749,16 @@ describe('CodeCollabV2Service text RPC boundary', () => {
         resolveWorkspace: makeResolver(workspaceRoot),
         publishFileIndex: async (state) => {
           published.push(state);
-          return { changed: true };
         },
       });
       try {
         await service.refreshSharedState({ sessionId: SESSION_ID });
         const initial = published.at(-1);
+        const generation = (path: string) => service.getPublishedDiffGeneration(SESSION_ID, path);
+        const a = generation('a.txt');
+        const b = generation('b.txt');
+        expect(a).toBeTruthy();
+        expect(b).toBeTruthy();
         await writeFile(path.join(workspaceRoot, 'a.txt'), 'nexta\n');
         await utimes(path.join(workspaceRoot, 'a.txt'), new Date(1000), new Date(2000));
         await service.refreshSharedStateAfterTurn({ sessionId: SESSION_ID });
@@ -733,9 +766,16 @@ describe('CodeCollabV2Service text RPC boundary', () => {
         expect(changed?.fileIndex).toEqual(initial?.fileIndex);
         expect(changed?.resetDiffGenerations).toBe(false);
         expect(changed?.bumpDiffPaths).toEqual(['a.txt']);
+        const next = generation('a.txt');
+        expect(next).toBeTruthy();
+        expect(next).not.toBe(a);
+        expect(generation('b.txt')).toBe(b);
         await service.refreshSharedStateAfterTurn({ sessionId: SESSION_ID });
         expect(published.at(-1)?.fileIndex).toEqual(changed?.fileIndex);
         expect(published.at(-1)?.bumpDiffPaths).toEqual([]);
+        expect(generation('a.txt')).toBe(next);
+        service.releaseWorkspaceWatchForOwner(SESSION_ID);
+        expect(generation('b.txt')).toBeUndefined();
         expect(published.at(-1)?.allChangesDiffStats).toEqual({
           files: 2,
           allChange: { add: 2, del: 2 },

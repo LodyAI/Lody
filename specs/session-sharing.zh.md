@@ -154,7 +154,7 @@ Agent 访问最多 24 小时，且不超过版本可读期或分享撤销/重置
 
 ## 实现状态与证据
 
-当前仍是未发布、未完全验收的破坏性切换。可移植包、导出器、客户端及管理界面已在本地实现。
+可移植包、导出器、客户端及管理界面已实现。
 匿名读取器固定部署，不订阅 Loro，展示 opened-by 树、子 Tab 和侧对话；Markdown 按需生成，
 应用和访客共享省略提示。原始远程图片不加载；类型明确的附件使用 manifest，未映射资源引用无下载权限。
 MCP 经可空 cloud port 提交意图，应用显示规范请求并在最终确认时锁定选择集合；未完成部署可见且可放弃。
@@ -169,4 +169,6 @@ MCP 经可空 cloud port 提交意图，应用显示规范请求并在最终确�
 [导出器](../packages/shared/src/session-share-export.ts)、
 [管理 DTO](../packages/cloud-api/src/session-sharing.ts)、
 [设置界面](../packages/components/src/components/settings/share-management-setting.tsx)。
+分享是静态副本，不是对源数据流的授权
+（[决策](../.agents/notes/implemented/architecture/2026-09-12-static-session-sharing.zh.md)）。
 仅凭本公开仓库无法证明服务授权和部署验收。本修订尚无已链接的人类 Spec 批准。

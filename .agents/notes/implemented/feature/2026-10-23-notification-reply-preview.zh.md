@@ -11,7 +11,7 @@ Translation: current
 
 ## 职责与取舍
 
-本变更扩展[通知设计](../../proposed/architecture/2026-10-13-agent-native-attention.zh.md)的展示能力，包括此前手机载荷仅带名称的取舍。执行事实携带可选 `assistantTurnId`，不改变资格、收件人、投递身份、取消或生命周期。MessageHandler 在执行释放后读取确切输出，沿用已有有界来源读取；输出缺失或不可读时保留原上下文。读取最新回复会与后续执行竞态；用最初输入定位会在自动汇总时读到旧输出，因此都不采用。
+本变更扩展[通知设计](../architecture/2026-10-13-agent-native-attention.zh.md)的展示能力，包括此前手机载荷仅带名称的取舍。执行事实携带可选 `assistantTurnId`，不改变资格、收件人、投递身份、取消或生命周期。MessageHandler 在执行释放后读取确切输出，沿用已有有界来源读取；输出缺失或不可读时保留原上下文。读取最新回复会与后续执行竞态；用最初输入定位会在自动汇总时读到旧输出，因此都不采用。
 
 `notificationReplyPreview` 兼容历史中的未知 item，只选 assistant 顶层 text，不读思考、工具或子 agent 输出。它折叠空白及控制字符，超长以省略号截断。可选 `presentation.replyPreview` 允许 400 个 UTF-16 单元以容纳 200 个 Unicode 码点。共享格式化在原上下文后换行追加摘录，无上下文时直接使用摘录。授权、提问和待处理通知忽略此字段。不新增模型调用、meta 载荷、历史扫描或重试。
 

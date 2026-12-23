@@ -1,4 +1,5 @@
 import { createContext, useContext, useRef, useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useAtomValue, useSetAtom } from 'jotai';
 import {
   machineSupportsProviderSetupProtocol,
@@ -41,6 +42,7 @@ export function ProviderBootstrap({ children }: { children: ReactNode }) {
   );
 }
 function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { machine, machineId } = useHarnessMachine();
   const setups = useAtomValue(getAllProviderSetupsAtom);
@@ -101,7 +103,12 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
     if (!setup && createdId.current) return;
     if (!supported || !machineId) {
       setFailed(true);
-      setError('Update Lody on the target machine to finish this provider setup.');
+      setError(
+        t(
+          'settings.agent.setup.unsupportedTarget',
+          'Update Lody on the target machine to finish this provider setup.'
+        )
+      );
       return;
     }
     // A setup is already running on this machine; the click retargeted it.
@@ -127,7 +134,11 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
       } catch (caught) {
         shared?.delete(machineId);
         setFailed(true);
-        setError(caught instanceof Error ? caught.message : 'Could not complete setup action.');
+        setError(
+          caught instanceof Error
+            ? caught.message
+            : t('harness.bootstrap.actionFailed', 'Could not complete setup action.')
+        );
         return false;
       } finally {
         setBusy(false);
@@ -150,7 +161,11 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
       await remove(setup.id);
     } catch (caught) {
       setFailed(true);
-      setError(caught instanceof Error ? caught.message : 'Could not remove setup.');
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : t('harness.bootstrap.removeFailed', 'Could not remove setup.')
+      );
       return;
     }
     createdId.current = null;

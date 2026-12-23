@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { text } from '@lody/ui/tokens/scales.stylex';
 import { sidebarSurface } from './sidebar-surface';
@@ -266,7 +266,6 @@ const taskStyles = stylex.create({
   activeGroupBorder: {
     borderColor: 'color-mix(in oklab, hsl(var(--sidebar-ring) / 1) 30%, transparent)',
   },
-  repoHeaderWeight: { fontWeight: 'var(--font-weight-medium)' },
   rowBox: { position: 'relative', width: '100%', textAlign: 'left' },
   pinGlyph: {
     width: 'calc(var(--spacing) * 3)',
@@ -386,12 +385,14 @@ import { useAtom } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Tooltip } from '@lody/ui/tooltip';
 import { ContextMenu } from '@lody/ui/context-menu';
-import type {
-  LocalProjectHistoryProvider,
-  MachineId,
-  PrStatus,
-  SessionPullRequestCiState,
-  SessionPullRequestReadiness,
+import {
+  parsePullRequestUrl,
+  type LocalProjectHistoryProvider,
+  type MachineId,
+  type PrDisplayStatus,
+  type PrStatus,
+  type SessionPullRequestCiState,
+  type SessionPullRequestReadiness,
 } from '@lody/shared';
 import { ONLY_CHATS_KEY, sidebarRevealedRowsAtom } from '@/atoms/focus-layer';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
@@ -399,7 +400,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import {
-  GitHubOwnerIcon,
+  RemoteRepoIcon,
   SessionPrIcon,
   SessionRowLeadingSlot,
   SessionRowMenuButton,
@@ -415,7 +416,7 @@ import { SessionSharingIndicator } from '@/components/session-sharing';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import { copyTextToClipboard } from '@/lib/clipboard';
 
-export type { PrStatus };
+export type { PrDisplayStatus, PrStatus };
 
 export type TaskListTaskOwner = {
   name?: string | null;
@@ -433,7 +434,7 @@ export type TaskListTask = {
   branchName: string;
   prUrl?: string | null;
   prNumber?: number | null;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   prCiState?: SessionPullRequestCiState | null;
   prReadiness?: SessionPullRequestReadiness | null;
   latestMessageAt: Date | number | string;
@@ -540,18 +541,6 @@ function normalizePrUrl(value: TaskListTask['prUrl']): string | null {
   return trimmed ? trimmed : null;
 }
 
-function parseGitHubPrNumber(url: string): number | null {
-  try {
-    const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
 function toDate(value: TaskListTask['latestMessageAt']): Date | null {
   const date = value instanceof Date ? value : new Date(value);
   return Number.isFinite(date.getTime()) ? date : null;
@@ -580,7 +569,8 @@ export function sortTasksByLatestMessage(tasks: TaskListTask[]): TaskListTask[] 
 export function buildGroups(
   tasks: TaskListTask[],
   repos: TaskListRepoState[],
-  chatsCollapsed: boolean
+  chatsCollapsed: boolean,
+  chatsLabel = 'Chats'
 ): TaskGroup[] {
   const tasksByRepo = new Map<string, TaskListTask[]>();
   const onlyChats: TaskListTask[] = [];
@@ -601,7 +591,7 @@ export function buildGroups(
   if (onlyChats.length) {
     ordered.push({
       key: ONLY_CHATS_KEY,
-      label: 'Chats',
+      label: chatsLabel,
       kind: 'chat',
       repoFullName: null,
       collapsed: chatsCollapsed,
@@ -831,7 +821,7 @@ const TaskGroupSection = memo(function TaskGroupSection({
   // shared group label.
   const isRepoHeader = group.kind === 'repo';
   const headerTypographyClass = isRepoHeader
-    ? cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(taskStyles.repoHeaderWeight).className)
+    ? cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(sidebarSurface.heading).className)
     : stylex.props(taskStyles.groupLabelType).className;
 
   return (
@@ -903,8 +893,9 @@ const TaskGroupSection = memo(function TaskGroupSection({
                   : undefined
               }
             >
-              <GitHubOwnerIcon
+              <RemoteRepoIcon
                 repoFullName={group.repoFullName}
+                provider="github"
                 className={
                   stylex.props(
                     taskStyles.groupMark,
@@ -952,7 +943,7 @@ const TaskGroupSection = memo(function TaskGroupSection({
           <button
             type="button"
             className={stylex.props(taskStyles.groupNewButton, taskStyles.groupReveal).className}
-            aria-label="New task"
+            aria-label={t('sessions.sidebar.newTaskInGroup', 'New task')}
             onClick={() => onNew?.(group.repoFullName ?? undefined)}
           >
             <Plus {...stylex.props(taskStyles.smallGlyph)} />
@@ -974,12 +965,17 @@ const TaskGroupSection = memo(function TaskGroupSection({
                 typeof task.prNumber === 'number' && Number.isFinite(task.prNumber)
                   ? task.prNumber
                   : prUrl
-                    ? parseGitHubPrNumber(prUrl)
+                    ? (parsePullRequestUrl(prUrl)?.number ?? null)
                     : null;
               const prStatus = task.prStatus ?? 'open';
               const hasPr = Boolean(prUrl);
               const hasChanges = task.addedLines !== 0 || task.deletedLines !== 0;
-              const isMergeable = hasPr && task.prReadiness === 'y';
+              const isMergeable =
+                hasPr &&
+                task.prReadiness === 'y' &&
+                prStatus !== 'merged' &&
+                prStatus !== 'closed' &&
+                prStatus !== 'queued';
               const showMergeablePill = isMergeable && !isSelected;
               const canArchive = typeof onArchiveTask === 'function';
               const showInlineArchive = canArchive && !isMobile;
@@ -1174,6 +1170,7 @@ const TaskGroupSection = memo(function TaskGroupSection({
                       isWaitingPermission={task.isWaitingPermission}
                       isWorking={task.isWorking}
                       hasUnreadMessages={task.hasUnreadMessages}
+                      prStatus={hasPr ? prStatus : null}
                       restIcon={
                         isChatTask ? (
                           <span
@@ -1362,7 +1359,9 @@ const TaskGroupSection = memo(function TaskGroupSection({
                   isWorktree={task.isWorktree}
                   latestMessageAt={task.latestMessageAt}
                   now={now}
-                  repoFullName={group.repoFullName}
+                  repo={
+                    group.repoFullName ? { fullName: group.repoFullName, provider: 'github' } : null
+                  }
                   machineName={task.machineName}
                   branchName={task.branchName}
                   prStatus={hasPr ? prStatus : undefined}
@@ -1459,6 +1458,7 @@ function SortableRepoGroupSection({
   group: TaskGroup & { kind: 'repo'; repoFullName: string };
   canReorderRepos: boolean;
 }) {
+  const { t } = useTranslation();
   const {
     attributes,
     listeners,
@@ -1488,7 +1488,7 @@ function SortableRepoGroupSection({
       type="button"
       ref={setActivatorNodeRef}
       className={stylex.props(taskStyles.dragHandle, taskStyles.groupReveal).className}
-      aria-label="Reorder repo"
+      aria-label={t('sessions.sidebar.reorderRepo', 'Reorder repo')}
       {...attributes}
       {...listeners}
     >
@@ -1563,9 +1563,10 @@ export const TaskList = memo(function TaskList({
     [t]
   );
   const isMobile = useIsMobile();
+  const chatsLabel = t('sessions.chats', 'Chats');
   const groups = useMemo(
-    () => buildGroups(tasks, repos, chatsCollapsed),
-    [tasks, repos, chatsCollapsed]
+    () => buildGroups(tasks, repos, chatsCollapsed, chatsLabel),
+    [tasks, repos, chatsCollapsed, chatsLabel]
   );
   const now = useStableNow();
   const [revealedRowsByGroup, setRevealedRowsByGroup] = useAtom(sidebarRevealedRowsAtom);

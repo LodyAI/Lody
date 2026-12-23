@@ -9,12 +9,13 @@ callback and HTTP streams. The deprecated Promise facade connects the existing
 SessionManager and local Machine RPC to this native Effect service. Shutdown stops
 sessions before closing the service.
 
-The system credential store uses `@napi-rs/keyring` (Keychain, Credential Manager,
-or Linux Secret Service), with no plaintext fallback. Discovery checks an actual
-Bearer challenge and validates protected-resource and issuer metadata before
-reporting OAuth support. Authorization opens only after a user action, uses PKCE,
-and discards state/code/verifier on completion, cancellation or ten-minute expiry.
-Provider consent and secure-store availability remain provider/host dependent.
+Local credentials are stored in owner-only private files under `<LodyDataDir>/mcp-auth`
+(`0700` directory, `0600` atomic files, non-symlink verification, Windows owner-only DACL),
+using a deterministic SHA-256 filename mapping shared between the TypeScript CLI and Rust
+daemon. Discovery checks an actual Bearer challenge and validates protected-resource and
+issuer metadata before reporting OAuth support. Authorization opens only after a user action,
+uses PKCE, and discards state/code/verifier on completion, cancellation or ten-minute expiry.
+Provider consent remains provider/host dependent.
 
 Selected HTTP servers receive per-runtime loopback connections. Agents get a local
 capability rather than upstream credentials; Linux also verifies socket ownership.
@@ -106,6 +107,16 @@ Session status, history and Operation help document observation quality, partial
 failures, truncation and pagination so agents can retrieve evidence without
 restarting work. These details stay in help rather than the discovery summaries.
 
+For a busy target, `lody_session_chat` queues by default. An explicit
+`deliveryMode: "steer"` asks the running Agent to redirect its work and can fall
+back to the queue. In a single chat or a batch item, `deliveryMode: "interrupt"`
+requests a stop only for the turn observed in another Session owned by the same
+user. Use it only with permission to stop that work. The follow-up must be durable
+and accepted by the machine first. Earlier inputs keep their position.
+`interrupt_requested` confirms a stop request. The original turn may still be
+finishing or may have ended before the request arrived. `queued` carries no stop confirmation, including on older machines
+that cannot keep the inbox running. Retrying the Operation never repeats a stop.
+
 ## Catalog size
 
 Every Lody-started Agent loads the whole `tools/list`; clients that do not defer MCP
@@ -130,7 +141,7 @@ low-frequency families are action tools
   `lody_help({command, action})` one of them. The families are `lody_session_manage`
   (rename, archive, share, `set_parent`, `settle`, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
   propose_edit, pause), `lody_agent_role` (create, update), `lody_operation` (get, batch, list) and
-  `lody_catalog` (machines, projects, mcp_servers, agent_configs, agent_roles, schedules).
+  `lody_catalog` (machines, projects, mcp_servers, agent_configs, agent_roles, schedules, members).
 - Reads never share a tool with writes, so clients that auto-approve `readOnlyHint` tools
   keep doing so: `lody_catalog`, `lody_operation` and `lody_help` are read-only, which is
   why Role and Schedule reads live in the catalog and `lody_operation_cancel` stays apart.
@@ -290,6 +301,7 @@ behavior, code bases, file visibility and context transfer before dispatch.
 | `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory.                           |
 | `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                                                    |
 | `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its base defaults to the repo default; an explicit non-`main`/`master` `branch` must exist on `origin` (otherwise `BRANCH_NOT_FOUND`). |
+| `false`, `workContext.kind=gitlab`                          | Creates a separate GitLab repository worktree on a target machine with `gitHostControl >= 2` and the host configured (`baseUrl` defaults to `https://gitlab.com`).                                   |
 | `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                                                    |
 
 Omitting `workContext` starts a plain chat for non-Role independent creation.
@@ -597,7 +609,7 @@ These metadata operations do not require machine presence or start execution.
 `SESSION_MANAGEMENT_DENIED` is nonretryable. A session-only read grant permits history
 reading, not these management operations.
 
-## Hierarchy, standalone creates, and proactive settle
+## Hierarchy, standalone creates, and explicit settle
 
 `lody_session_create` maps `standalone: true`, `parentConversationId`, and
 `useCurrentSessionAsParent: true` onto a mutually exclusive `SessionCreatePlacement`
@@ -614,8 +626,12 @@ completion while leaving `getActiveInvocationContext().sender` author-derived.
 `validateSetParentConversation`) and `settle` (single or 1–20 batch, deduplicated after
 selector resolution, writing `settledAt = max(serverNow, lastMessageAt)` and clearing
 `snoozedUntil`, plus arming `TurnHandle.settleOnCompletion` when settling a locally
-running turn). Product-owner-approved one-sentence standing guidance in
-`lody-mcp-server.ts` (`SESSION_CREATE_EFFECTS_GUIDANCE`,
-`SESSION_COLLABORATION_GUIDANCE`) notes preferring native subagents for quick read-only
-research and settling finished sub-conversations
+running turn). After `upsertDocMeta` succeeds, `settle` best-effort records a
+`system_notice` (`name: "session_settled"`) in the calling conversation's history
+(coalescing consecutive calls from the same invoking turn at the tail and recording
+`deferred: true` when a non-self target has an active local turn) and a
+`sourceSession`-attributed `session_settled` notice in each settled child
+conversation without modifying `lastMessageAt` or `unreadMessageAt`.
+MCP guidance keeps completion receipts separate from settling so users can see
+finished work in Focus
 ([decision](../../../../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md)).

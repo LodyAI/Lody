@@ -15,6 +15,7 @@ import {
 } from '@lody/shared';
 import { createConversationSession } from '../src/lib/conversation-view';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
+import { snapshotAttachmentDrafts } from '../src/lib/session-attachment-draft';
 
 import {
   clearSessionImageCache,
@@ -27,6 +28,7 @@ import type { PendingSessionSend, PendingSessionSends } from '../src/lib/session
 import type { SessionSendRuntime } from '../src/lib/session-send-delivery';
 import { encryptedDispatchSigner } from './helpers/encrypted-dispatch-signer';
 import { initI18n } from '../src/i18n';
+import * as sessionImageCompression from '../src/lib/session-image-compression';
 
 const upload = vi.hoisted(() => ({
   run: undefined as undefined | ((file: File, signal: AbortSignal) => Promise<unknown>),
@@ -40,6 +42,7 @@ const local = vi.hoisted(() => ({
   enabled: false,
   machineId: null as string | null,
   files: [] as string[],
+  sources: [] as Array<{ fileName: string; mimeType: string; hasPath: boolean; bytesLen?: number }>,
   fail: false,
 }));
 vi.mock('../src/lib/electron', () => ({ isElectronRenderer: () => local.enabled }));
@@ -59,11 +62,20 @@ beforeEach(() => {
         imageId: string;
         fileName: string;
         mimeType: string;
-        source: { bytes: ArrayBuffer };
+        source: { path: string } | { bytes: ArrayBuffer };
       }) => {
         expect(args).not.toHaveProperty('turnId');
         if (local.fail) return { ok: false, error: 'Local handoff failed' };
-        local.files.push(new TextDecoder().decode(args.source.bytes));
+        const hasPath = 'path' in args.source;
+        local.sources.push({
+          fileName: args.fileName,
+          mimeType: args.mimeType,
+          hasPath,
+          ...('bytes' in args.source ? { bytesLen: args.source.bytes.byteLength } : {}),
+        });
+        if ('bytes' in args.source) {
+          local.files.push(new TextDecoder().decode(args.source.bytes));
+        }
         return {
           ok: true,
           image: {
@@ -74,7 +86,7 @@ beforeEach(() => {
             storageSessionId: args.sessionId,
             fileName: args.fileName,
             mimeType: args.mimeType,
-            sizeBytes: args.source.bytes.byteLength,
+            sizeBytes: 'bytes' in args.source ? args.source.bytes.byteLength : 1024,
           },
         };
       },
@@ -83,7 +95,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   for (const close of cleanup.splice(0)) await close();
-  Object.assign(local, { enabled: false, machineId: null, files: [], fail: false });
+  Object.assign(local, { enabled: false, machineId: null, files: [], sources: [], fail: false });
   upload.run = undefined;
   clearSessionImageCache();
   vi.restoreAllMocks();
@@ -725,6 +737,43 @@ it('keeps an original path without host preparation or reading file bytes', asyn
   }
 });
 
+it('sends a file dropped on the desktop by its original path without reading the dropped snapshot', async () => {
+  Object.assign(local, { enabled: true, machineId: MACHINE });
+  const dropped = new File(['synthetic'], 'report.pdf', { type: 'application/pdf' });
+  // A source app that rewrites the file after the drop leaves Chromium's
+  // snapshot unreadable; the host must read the current file from its path.
+  vi.spyOn(Blob.prototype, 'arrayBuffer').mockRejectedValue(
+    new DOMException('The requested file could not be read', 'NotReadableError')
+  );
+  const host = globalThis as { window?: unknown };
+  host.window = {
+    __LODY_WEB_UTILS__: {
+      getPathForFile: (file: File) => (file === dropped ? '/synthetic/Downloads/report.pdf' : ''),
+    },
+  };
+  const attachments = snapshotAttachmentDrafts(
+    [],
+    [{ localId: 'dropped', file: dropped, status: 'draft', progress: 0 }]
+  );
+  delete host.window;
+  const f = fixture(false, null);
+  f.pending.enqueue({ ...send('dropped-original', []), attachments });
+  await f.delivered('dropped-original');
+  expect(f.turns()[0]?.inputConfig?.inputBlocks).toEqual(
+    expect.arrayContaining([
+      {
+        type: 'local_attachment',
+        machineId: MACHINE,
+        path: '/synthetic/Downloads/report.pdf',
+        kind: 'file',
+        fileName: 'report.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 9,
+      },
+    ])
+  );
+});
+
 it('admits same-machine draft attachments without cloud identity', async () => {
   Object.assign(local, { enabled: true, machineId: MACHINE });
   const remove = installAttachmentWorkspaceAccess({
@@ -896,4 +945,168 @@ it('formats attachment workspace admission errors on held sends instead of expos
   expect(held.attachments[0]?.error).not.toBe('attachment_workspace_mode_unverified');
   expect(held.error).toBeTruthy();
   expect(held.attachments[0]?.error).toBe(held.error);
+});
+
+it('uploads compressed bytes for photos and untouched bytes for skipped images', async () => {
+  const f = fixture();
+  const uploadedFiles: Array<{ name: string; type: string; size: number }> = [];
+  upload.run = async (file) => {
+    uploadedFiles.push({ name: file.name, type: file.type, size: file.size });
+    return {
+      imageId: file.name,
+      mimeType: file.type,
+      fileName: file.name,
+      sizeBytes: file.size,
+    };
+  };
+  const spy = vi
+    .spyOn(sessionImageCompression, 'compressSessionImage')
+    .mockImplementation(async (file) => {
+      if (file.type === 'image/png') {
+        return { kind: 'kept', file };
+      }
+      const smaller = new File([new Uint8Array(128)], 'photo.webp', { type: 'image/webp' });
+      return { kind: 'compressed', file: smaller, width: 2048, height: 1536 };
+    });
+
+  try {
+    const defaultDrafts = snapshotAttachmentDrafts(
+      [
+        {
+          localId: 'photo-img',
+          previewUrl: 'blob:photo',
+          file: new File([new Uint8Array(1024)], 'photo.jpg', { type: 'image/jpeg' }),
+          status: 'draft',
+          progress: 0,
+        },
+        {
+          localId: 'screenshot-img',
+          previewUrl: 'blob:screenshot',
+          file: new File([new Uint8Array(1024)], 'screenshot.png', { type: 'image/png' }),
+          status: 'draft',
+          progress: 0,
+        },
+      ],
+      []
+    );
+    f.pending.enqueue({ ...send('compressed-vs-untouched', []), attachments: defaultDrafts });
+    await f.delivered('compressed-vs-untouched');
+    expect(uploadedFiles).toEqual([
+      { name: 'photo.webp', type: 'image/webp', size: 128 },
+      { name: 'screenshot.png', type: 'image/png', size: 1024 },
+    ]);
+    expect(f.turns()[0]?.inputConfig?.inputBlocks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'image',
+          fileName: 'photo.webp',
+          mimeType: 'image/webp',
+          sizeBytes: 128,
+        }),
+        expect.objectContaining({
+          type: 'image',
+          fileName: 'screenshot.png',
+          mimeType: 'image/png',
+          sizeBytes: 1024,
+        }),
+      ])
+    );
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('sends compressed bytes instead of original disk path on Electron same-machine drop', async () => {
+  Object.assign(local, { enabled: true, machineId: MACHINE });
+  const spy = vi
+    .spyOn(sessionImageCompression, 'compressSessionImage')
+    .mockImplementation(async (file) => {
+      if (file.type === 'image/png') {
+        return { kind: 'kept', file };
+      }
+      const smaller = new File([new Uint8Array(256)], 'drop.webp', { type: 'image/webp' });
+      return { kind: 'compressed', file: smaller, width: 2048, height: 1536 };
+    });
+
+  try {
+    const f = fixture(false, null);
+    f.pending.enqueue({
+      ...send('electron-local-compress', []),
+      attachments: [
+        {
+          id: 'dropped-compress',
+          kind: 'image',
+          source: new Blob([new Uint8Array(1024)]),
+          localSourcePath: '/synthetic/drop.jpg',
+          name: 'drop.jpg',
+          mimeType: 'image/jpeg',
+          lastModified: 1,
+        },
+        {
+          id: 'dropped-untouched',
+          kind: 'image',
+          source: new Blob([new Uint8Array(1024)]),
+          localSourcePath: '/synthetic/raw.png',
+          name: 'raw.png',
+          mimeType: 'image/png',
+          lastModified: 1,
+        },
+      ],
+    });
+    await f.delivered('electron-local-compress');
+    expect(local.sources).toEqual([
+      { fileName: 'drop.webp', mimeType: 'image/webp', hasPath: false, bytesLen: 256 },
+      { fileName: 'raw.png', mimeType: 'image/png', hasPath: true },
+    ]);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('falls back to intact local file attachment when an image cannot be losslessly kept within image limits', async () => {
+  Object.assign(local, { enabled: true, machineId: MACHINE });
+  upload.run = async () => {
+    throw new Error('Must not upload as lossy image');
+  };
+  const spy = vi
+    .spyOn(sessionImageCompression, 'compressSessionImage')
+    .mockImplementation(async (file) => ({
+      kind: 'fallback-file',
+      file,
+      reason: 'screenshot-too-large',
+    }));
+
+  try {
+    const f = fixture(false, null);
+    f.pending.enqueue({
+      ...send('fallback-long-screenshot', []),
+      attachments: [
+        {
+          id: 'long-img',
+          kind: 'image',
+          source: new Blob([new Uint8Array(64)]),
+          localSourcePath: '/synthetic/long-screenshot.jpg',
+          name: 'long-screenshot.jpg',
+          mimeType: 'image/jpeg',
+          lastModified: 1,
+        },
+      ],
+    });
+    await f.delivered('fallback-long-screenshot');
+    expect(f.turns()[0]?.inputConfig?.inputBlocks).toEqual(
+      expect.arrayContaining([
+        {
+          type: 'local_attachment',
+          machineId: MACHINE,
+          path: '/synthetic/long-screenshot.jpg',
+          kind: 'file',
+          fileName: 'long-screenshot.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: 64,
+        },
+      ])
+    );
+  } finally {
+    spy.mockRestore();
+  }
 });

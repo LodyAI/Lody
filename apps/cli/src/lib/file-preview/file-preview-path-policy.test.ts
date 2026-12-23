@@ -222,6 +222,7 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
       path.join(homeDir, '.grok', 'config.toml'),
       path.join(homeDir, '.pi', 'agent', 'auth.json'),
       path.join(homeDir, '.pi', 'agent', 'models.json'),
+      path.join(homeDir, '.sorbet', 'credentials.json'),
       path.join(customPiDir, 'auth.json'),
       path.join(customPiDir, 'models.json'),
       path.join(homeDir, '.minimax', 'auth', 'auth-state.json'),
@@ -247,7 +248,10 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
       path.join(homeDir, '.lody', 'run', 'daemon.json'),
       path.join(homeDir, '.lody', 'sorbet', 'auth.json'),
       path.join(homeDir, '.lody', 'codex-profiles', 'default', 'auth.json'),
+      path.join(homeDir, '.lody', 'codex-profiles', 'credentials', 'abc.secret'),
       path.join(homeDir, '.lody', 'agent-profiles', 'claude', 'default', '.credentials.json'),
+      path.join(homeDir, '.lody', 'mcp-auth', 'abc.secret'),
+      path.join(homeDir, '.lody', 'plugin-config', 'abc.secret'),
       path.join(homeDir, '.lody', 'e2ee', 'custody', 'key'),
       path.join(homeDir, '.lody', 'logs', 'daemon.log'),
       path.join(homeDir, '.lody-oss', 'local-identity.json'),
@@ -325,6 +329,29 @@ describe('resolveFilePreviewPath against a real filesystem', () => {
         options: { allowArbitraryPaths: true, homeDir, env },
       })
     ).toMatchObject({ ok: true, resolved: { external: true } });
+
+    // Even when a session workspace root is explicitly set inside Lody's private secret
+    // directories (including custom LODY_DATA_DIR), remote preview unconditionally refuses them.
+    const customDataDir = path.join(tempDir, 'custom-lody-data');
+    for (const secretDir of ['mcp-auth', 'plugin-config']) {
+      const secretRoot = path.join(customDataDir, secretDir);
+      const secretFile = path.join(secretRoot, 'deadbeef.secret');
+      await mkdir(secretRoot, { recursive: true });
+      await writeFile(secretFile, 'synthetic-secret');
+      expect(
+        resolveFilePreviewPath({
+          workspaceRoot: secretRoot,
+          requestedPath: secretFile,
+          options: {
+            homeDir,
+            env: { ...env, LODY_DATA_DIR: customDataDir },
+          },
+        })
+      ).toEqual({
+        ok: false,
+        rejection: { code: 'path_not_allowed', message: RESTRICTED_PREVIEW_PATH_MESSAGE },
+      });
+    }
   });
 });
 

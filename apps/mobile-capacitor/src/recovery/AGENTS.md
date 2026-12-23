@@ -2,23 +2,22 @@
 
 Parent mobile and repository rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
 
-- The phone Account route is composed through the private exact Vite/TS alias.
-  Preserve all shared account controls and keep recovery UI/crypto lazy and behind
+- The phone has one recovery surface: the shared section in Settings > Encryption, which
+  Settings > Account links to. Never add a second panel. Recovery crypto stays lazy and behind
   native iOS/Android admission and `e2eeRecoveryVaultFeatureEnabledAtom`. No recovery build flag is required.
 - Bind state and every asynchronous result to account plus login session. Disabling
   the setting or leaving that owner must prevent later writes and publication;
   no React state holds a recovery file or unlocked vault.
 - Only public core workflows may interpret PRF/UV, decrypt the vault or update its
-  index. The panel owns explicit file selection, names and removal confirmation.
+  index. The shared section owns explicit file selection, names and removal confirmation.
   A failed/ambiguous removal is never success or proof of revocation. Confirmed
   add/remove completion must survive a later list-refresh failure: invalidate the
   old list, preserve success, and retry only the read with a fresh unlock.
 - Security events retain only known kind/time pairs. The client owns navigation;
   never trust a server-provided route or expose unknown kinds as a known event.
-- The encryption console's Recovery tab is the shared section over
+- Recovery in Settings > Encryption is the shared section over
   `mobileRecoveryPort`, supplied by `MobileRecoveryHostProvider` under the same native iOS/Android
-  admission and runtime setting, one port per login. Its engine loads on first use. It creates vaults with files, native passkeys or Argon2id passwords, can add an offline file to a passkey/password vault, and wires one-step/resumable whole-vault replacement through the shared engine. Account settings gate
-  `RecoveryEntry` on an encrypted workspace so E2EE recovery controls never leak into non-E2EE workspaces.
+  admission and runtime setting, one port per login. Its engine loads on first use. It creates vaults with files, native passkeys or Argon2id passwords, can add an offline file to a passkey/password vault, and wires one-step/resumable whole-vault replacement through the shared engine. Both entries exist only in an encrypted workspace.
 - Use existing shared primitives/copy and keep synthetic previews out of Git.
   [Entry, lifetime and acceptance boundary](../../e2ee-passkey.md).
 

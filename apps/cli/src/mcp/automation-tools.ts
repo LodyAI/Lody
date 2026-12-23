@@ -17,6 +17,7 @@ export function registerAutomationTools(
         'Use list/show/activities to inspect work, cancel to stop it, and settings/configure for built-in Session behavior.',
         'Use `run` only when a command must continue after the current turn ends and its exit should resume the Session; ordinary commands, builds and tests stay in the current turn. Lody owns the background process and delivers the exit code, log path and output tail in a new turn.',
         "Inside a condition program, ctx.exec takes exactly one options object — ctx.exec({ command: 'gh', args: ['pr', 'view', '12'] }) — never positional arguments and never a shell command string; a wrong shape is rejected and fails the wait. For shell syntax pass it to a shell: ctx.exec({ command: 'sh', args: ['-c', '…'] }).",
+        'Registration validates the program without evaluating it, and the first check runs immediately: a condition that already holds matches within seconds and resumes the Session as a new turn that costs one causal-chain hop.',
         'Register conditions only for future behavior requested by the user. Agent continuation uses existing Session permissions and queue.',
       ].join(' '),
       inputSchema: z.object({ command: automationCommandSchema }).strict(),

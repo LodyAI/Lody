@@ -5,11 +5,13 @@ import {
   ACP_CAPABILITY_CACHE_VERSION,
   ACP_CAPABILITY_REFRESH_CACHE_TTL_MS,
   getAcpCapabilityCacheEntryAuthority,
+  getMachineRoomId,
   getSessionRoomId,
   hasPendingUserTurnActivation,
   quotaReservationIdentity,
   SessionStatusFactory,
   type AcpCapabilityCacheEntry,
+  type AcpCommandSummary,
   type AcpConfigOptionSummary,
   type ACPSessionId,
   type AgentConfigId,
@@ -113,7 +115,13 @@ describe('SessionExecutionService', () => {
           updateAcpCapabilities: vi.fn(async () => {}),
         } as unknown as LoroDocumentManager,
       });
-      return { service: new SessionExecutionService(deps), history, upsertDocMeta, sessionDoc };
+      return {
+        service: new SessionExecutionService(deps),
+        history,
+        upsertDocMeta,
+        sessionDoc,
+        deps,
+      };
     };
 
     it('Stop closes an ordinary turn whose agent process is gone', async () => {
@@ -140,6 +148,26 @@ describe('SessionExecutionService', () => {
       });
     });
 
+    it('wakes the queue after an explicit interrupt closes an orphan', async () => {
+      const { service, history, deps } = setup('processing');
+      const released: boolean[] = [];
+      deps.processMessageQueue = async (id) => {
+        released.push(
+          history[1]?.finished === true && !service.getExecutionSnapshot(id).hasActiveTurn
+        );
+      };
+      await service.cancelSession({
+        type: 'session/cancel',
+        sessionId: 'session-dead' as SessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant:user-dead',
+        pauseInbox: false,
+      });
+      expect(history[0]?.status).toBe('canceled');
+      expect(released).toEqual([true]);
+    });
+
     it('closes automatically only after the user input settled', async () => {
       const owed = setup('processing');
       // A processing input still owes its crash-recovery run on this entry.
@@ -163,102 +191,111 @@ describe('SessionExecutionService', () => {
     });
   });
 
-  it('keeps a newer queued turn pending when cancelling the currently running turn', async () => {
-    const upsertDocMeta = vi.fn(async () => {});
-    const promptStarted = createDeferred<void>();
-    const finishPrompt = createDeferred<void>();
-    const sessionDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => ({ isArchived: false })),
-      setBaseBranch: vi.fn(async () => {}),
-      getHistory: vi.fn(() => []),
-      setStatus: vi.fn(async () => {}),
-      updateHistory: vi.fn(async () => {}),
-      waitUntilSynced: vi.fn(async () => {}),
-    });
-    const session = {
-      sessionId: 'session-queued-cancel' as SessionId,
-      acpSessionId: 'acp-queued-cancel' as ACPSessionId,
-      agentClient: {
-        isCreated: vi.fn(() => true),
-        prompt: vi.fn(async () => {
-          promptStarted.resolve();
-          await finishPrompt.promise;
-          return { stopReason: 'cancelled' };
-        }),
-        cancel: vi.fn(async () => {
-          finishPrompt.resolve();
-        }),
-      },
-      getWorkdir: () => '/tmp',
-      getHostWorkdir: () => '/tmp',
-      getGitHubCredentials: () => nativeSessionCredentials,
-      getParentSessionId: () => undefined,
-      exec: vi.fn(async () => ''),
-      terminate: vi.fn(async () => {}),
-      createAgent: vi.fn(async () => 'acp-queued-cancel'),
-      updateGitIdentity: vi.fn(),
-      applyExecutionPlaneLimits: vi.fn(async () => {}),
-    };
-    const sessionManager = {
-      getSession: vi.fn(() => session),
-      getPendingSession: vi.fn(() => null),
-      createSession: vi.fn(),
-      setSessionError: vi.fn(),
-      terminateSession: vi.fn(),
-      validateSessionCredentials: vi.fn(async () => {}),
-    } as unknown as SessionManager;
-    const deps = createBaseDeps({
-      sessionManager,
-      beginConversationTurn: vi.fn(() => 'assistant-turn-1'),
-      workspaceDocument: {
-        repo: {
-          upsertDocMeta,
-          getDocMeta: vi.fn(async () => ({
-            meta: {
-              latestUserMsgId: 'turn-queued-2',
-              processingUserMsgId: 'turn-running-1',
-            },
-          })),
+  it.each([true, false])(
+    'keeps a newer queued turn and wakes it only on interrupt (pause=%s)',
+    async (pause) => {
+      const upsertDocMeta = vi.fn(async () => {});
+      const promptStarted = createDeferred<void>();
+      const finishPrompt = createDeferred<void>();
+      const sessionDoc = withHistoryPort({
+        getMetaState: vi.fn(async () => ({ isArchived: false })),
+        setBaseBranch: vi.fn(async () => {}),
+        getHistory: vi.fn(() => []),
+        setStatus: vi.fn(async () => {}),
+        updateHistory: vi.fn(async () => {}),
+        waitUntilSynced: vi.fn(async () => {}),
+      });
+      const session = {
+        sessionId: 'session-queued-cancel' as SessionId,
+        acpSessionId: 'acp-queued-cancel' as ACPSessionId,
+        agentClient: {
+          isCreated: vi.fn(() => true),
+          prompt: vi.fn(async () => {
+            promptStarted.resolve();
+            await finishPrompt.promise;
+            return { stopReason: 'cancelled' };
+          }),
+          cancel: vi.fn(async () => {
+            finishPrompt.resolve();
+          }),
         },
-        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-        updateAcpCapabilities: vi.fn(async () => {}),
-      } as unknown as LoroDocumentManager,
-    });
+        getWorkdir: () => '/tmp',
+        getHostWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
+        getParentSessionId: () => undefined,
+        exec: vi.fn(async () => ''),
+        terminate: vi.fn(async () => {}),
+        createAgent: vi.fn(async () => 'acp-queued-cancel'),
+        updateGitIdentity: vi.fn(),
+        applyExecutionPlaneLimits: vi.fn(async () => {}),
+      };
+      const sessionManager = {
+        getSession: vi.fn(() => session),
+        getPendingSession: vi.fn(() => null),
+        createSession: vi.fn(),
+        setSessionError: vi.fn(),
+        terminateSession: vi.fn(),
+        validateSessionCredentials: vi.fn(async () => {}),
+      } as unknown as SessionManager;
+      const deps = createBaseDeps({
+        sessionManager,
+        beginConversationTurn: vi.fn(() => 'assistant-turn-1'),
+        workspaceDocument: {
+          repo: {
+            upsertDocMeta,
+            getDocMeta: vi.fn(async () => ({
+              meta: {
+                latestUserMsgId: 'turn-queued-2',
+                processingUserMsgId: 'turn-running-1',
+              },
+            })),
+          },
+          getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+          updateAcpCapabilities: vi.fn(async () => {}),
+        } as unknown as LoroDocumentManager,
+      });
 
-    const service = new SessionExecutionService(deps);
-    const running = service.continueSession({
-      type: 'session/chat',
-      sessionId: 'session-queued-cancel' as SessionId,
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
-      acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
-      userTurnId: 'turn-running-1',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-    await promptStarted.promise;
+      const service = new SessionExecutionService(deps);
+      const queueChecks: boolean[] = [];
+      deps.processMessageQueue = async (id) => {
+        queueChecks.push(service.getExecutionSnapshot(id).hasActiveTurn);
+      };
+      const running = service.continueSession({
+        type: 'session/chat',
+        sessionId: 'session-queued-cancel' as SessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+        acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
+        userTurnId: 'turn-running-1',
+        userId: 'user-1',
+        userName: 'User',
+        userEmail: 'user@example.com',
+      });
+      await promptStarted.promise;
 
-    const result = await service.cancelSession({
-      type: 'session/cancel',
-      sessionId: 'session-queued-cancel' as SessionId,
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1' as WorkspaceId,
-      turnId: 'assistant-turn-1',
-    });
-    await running;
+      const result = await service.cancelSession({
+        type: 'session/cancel',
+        sessionId: 'session-queued-cancel' as SessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant-turn-1',
+        ...(pause ? {} : { pauseInbox: false }),
+      });
+      await running;
+      expect(queueChecks).toEqual(pause ? [] : [false]);
 
-    expect(result).toEqual({ success: true });
-    expect(session.agentClient.cancel).toHaveBeenCalledWith('acp-queued-cancel');
-    expect(upsertDocMeta).toHaveBeenCalledWith('session-session-queued-cancel', {
-      lastHandledUserMsgId: 'turn-running-1',
-      processingUserMsgId: undefined,
-    });
-    expect(upsertDocMeta).toHaveBeenCalledWith('session-session-queued-cancel', {
-      lastCanceledTurn: undefined,
-    });
-  });
+      expect(result).toEqual({ success: true });
+      expect(session.agentClient.cancel).toHaveBeenCalledWith('acp-queued-cancel');
+      expect(upsertDocMeta).toHaveBeenCalledWith('session-session-queued-cancel', {
+        lastHandledUserMsgId: 'turn-running-1',
+        processingUserMsgId: undefined,
+      });
+      expect(upsertDocMeta).toHaveBeenCalledWith('session-session-queued-cancel', {
+        lastCanceledTurn: undefined,
+      });
+    }
+  );
 
   it('does not cancel a newer latestUserMsgId when cancelling a turn with no processingUserMsgId', async () => {
     let meta: Partial<SessionMeta> = {
@@ -1812,7 +1849,7 @@ describe('SessionExecutionService', () => {
     });
     const fetchAcpCapabilities = vi.fn(async () => {
       await fetched;
-      return { modes: [], models: [] };
+      return { modes: [], models: [{ modelId: 'model-a', name: 'Model A' }] };
     });
     const updateAcpCapabilities = vi.fn(async () => {});
 
@@ -1867,7 +1904,7 @@ describe('SessionExecutionService', () => {
       sharedSignal = options.signal;
       markFetchStarted();
       await fetched;
-      return { modes: [], models: [] };
+      return { modes: [], models: [{ modelId: 'model-a', name: 'Model A' }] };
     });
     const updateAcpCapabilities = vi.fn(async () => {});
     const service = new SessionExecutionService(
@@ -1987,7 +2024,7 @@ describe('SessionExecutionService', () => {
       const options = args[5] as { signal: AbortSignal };
       callCount += 1;
       if (callCount === 2) {
-        return { modes: [], models: [] };
+        return { modes: [], models: [{ modelId: 'model-a', name: 'Model A' }] };
       }
       markFirstStarted();
       await new Promise<void>((resolve) => {
@@ -2126,7 +2163,7 @@ describe('SessionExecutionService', () => {
       if (fail) {
         throw new Error('probe failed');
       }
-      return { modes: [], models: [] };
+      return { modes: [], models: [{ modelId: 'model-a', name: 'Model A' }] };
     });
     const deps = createBaseDeps({ fetchAcpCapabilities });
     const service = new SessionExecutionService(deps);
@@ -2144,6 +2181,40 @@ describe('SessionExecutionService', () => {
     const second = await service.refreshMachineAcpCapabilities(request);
     expect(second).toEqual(expect.objectContaining({ success: true }));
     expect(fetchAcpCapabilities).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports an empty probe as failed when the usable stored catalog was kept', async () => {
+    const kept = {
+      cliType: 'builtin',
+      agentType: 'claude',
+      modes: [],
+      models: [{ modelId: 'model-a', name: 'Model A' }],
+      sessionFork: false,
+      fetchedAt: 1,
+    };
+    const deps = createBaseDeps({
+      fetchAcpCapabilities: vi.fn(async () => ({ modes: [], models: [] })),
+      workspaceDocument: {
+        repo: { upsertDocMeta: vi.fn(async () => {}), getDocMeta: vi.fn(async () => undefined) },
+        getOrCreateSessionDoc: vi.fn(),
+        updateAcpCapabilities: vi.fn(async () => kept),
+      } as unknown as LoroDocumentManager,
+    });
+    const service = new SessionExecutionService(deps);
+
+    const response = await service.refreshMachineAcpCapabilities({
+      type: 'machine/acp-capabilities-refresh' as const,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      configId: capabilityConfigId,
+    });
+
+    expect(response).toEqual(
+      expect.objectContaining({
+        success: false,
+        error: 'The agent reported no models, modes or options; kept the last known ones.',
+      })
+    );
   });
 });
 
@@ -2988,6 +3059,85 @@ describe('Operation Inbox execution boundary', () => {
       await f.close();
     }
   });
+
+  it.each<{
+    atStart: boolean;
+    live?: AcpCommandSummary[];
+    later?: AcpCommandSummary[];
+    revoked?: boolean;
+    delivered: boolean;
+  }>([
+    { atStart: false, live: [{ name: 'compact' }], delivered: true },
+    { atStart: false, later: [{ name: '/compact' }], delivered: true },
+    { atStart: true, live: [], delivered: false },
+    { atStart: false, delivered: false },
+    {
+      atStart: true,
+      live: [{ name: 'compact' }, { name: 'compact', kind: 'skill' }],
+      delivered: false,
+    },
+    { atStart: true, live: [{ name: 'compact' }], revoked: true, delivered: false },
+  ])(
+    'idle compact rechecks native commands at submission (%o)',
+    async ({ atStart, live, later, revoked, delivered }) => {
+      const prompts: ContentBlock[][] = [];
+      const f = inboxExecutionFixture(async (blocks) => {
+        prompts.push(blocks);
+        return { stopReason: 'end_turn' };
+      });
+      let commands = live;
+      f.session.getAcpCapabilities = () => ({
+        modes: [],
+        models: [],
+        availableCommands: atStart ? [{ name: 'compact' }] : undefined,
+      });
+      Object.assign(f.client, {
+        getAvailableCommandsForSession: (id: string) => (id === 'acp-inbox' ? commands : undefined),
+        waitForAvailableCommands: async () => {
+          commands = later;
+          return commands;
+        },
+      });
+      f.service.setAutomationAdmission(
+        async () => true,
+        () => {
+          if (revoked) commands = [];
+          return true;
+        },
+        async () => true
+      );
+      try {
+        await f.service.continueSession({
+          ...f.message,
+          acpSessionConfig: {
+            ...f.message.acpSessionConfig,
+            prompt: '/compact',
+            inputBlocks: [{ type: 'text', text: '/compact' }],
+            _lodyAutomation: {
+              invocationId: 'compact',
+              ruleId: 'idle',
+              ruleRevision: 1,
+              eventRef: 'idle',
+              authorizationUserId: 'user-1',
+              nativeSessionId: 'acp-inbox',
+              maintenance: {
+                kind: 'compact',
+                idleTurnId: 'idle',
+                expiresAt: Number.MAX_SAFE_INTEGER,
+              },
+            },
+          },
+        });
+        const input = (await (await createSessionBackend(f.doc)).readHistory()).find(
+          (turn) => turn.id === f.message.userTurnId
+        );
+        expect(prompts).toEqual(delivered ? [[{ type: 'text', text: '/compact' }]] : []);
+        expect(input?.status).toBe(delivered ? 'handled' : 'failed');
+      } finally {
+        await f.close();
+      }
+    }
+  );
 
   it.each([true, false])(
     'checks the live private provider binding at final automation admission (match=%s)',
@@ -4274,6 +4424,215 @@ describe('Operation Inbox execution boundary', () => {
           outcome: { kind: 'failed', code: 'acp_auth_required' },
         })
       );
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('publishes turn completion immediately when only auxiliary background work remains after end_turn', async () => {
+    const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const outcomes: TurnOutcomeFact[] = [];
+    const settledOutcome = createDeferred<void>();
+    f.deps.turnFinalization.onTurnOutcome = async (fact) => {
+      outcomes.push(fact);
+      if (fact.outcome.kind === 'succeeded') settledOutcome.resolve();
+    };
+    Object.assign(f.client, {
+      getNativeWork: () => 'background',
+      hasUnsettledNativeWork: () => true,
+    });
+    try {
+      await f.service.continueSession(f.message, {
+        notificationAudience: { kind: 'user' },
+      });
+      await settledOutcome.promise;
+      expect(outcomes).toContainEqual(
+        expect.objectContaining({
+          outcome: { kind: 'succeeded' },
+        })
+      );
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('best-effort wakes a remote requester Cloud Machine on delegated turn settlement without blocking failure paths', async () => {
+    const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const requesterSessionId = 'requester-cloud-session' as SessionId;
+    const cloudMachineId = 'requester-cloud-machine' as MachineId;
+    const cloudMachine2Id = 'requester-cloud-machine-2' as MachineId;
+    const personalMachineId = 'requester-personal-machine' as MachineId;
+    let currentRequesterMachine = cloudMachineId;
+    let currentRequesterHostType: 'cloud' | 'user' = 'cloud';
+    const baseGetDocMeta = f.deps.workspaceDocument.repo.getDocMeta.bind(
+      f.deps.workspaceDocument.repo
+    );
+    f.deps.workspaceDocument.repo.getDocMeta = async (roomId: string) => {
+      if (roomId === getSessionRoomId(requesterSessionId)) {
+        return {
+          meta: {
+            id: requesterSessionId,
+            machineId: currentRequesterMachine,
+            project: { kind: 'local', localProjectId: 'proj-req-1' },
+          },
+        } as never;
+      }
+      if (roomId === getMachineRoomId(currentRequesterMachine)) {
+        return {
+          meta: {
+            id: currentRequesterMachine,
+            hostType: currentRequesterHostType,
+          },
+        } as never;
+      }
+      return baseGetDocMeta(roomId);
+    };
+    f.deps.workspaceDocument.getMachinePresenceView = async () => ({
+      online: new Set<MachineId>(),
+      synced: true,
+    });
+    const wakeCalls: Array<Record<string, unknown>> = [];
+    let shouldRejectWake = false;
+    f.deps.ensureCloudMachineAwake = async (req) => {
+      wakeCalls.push(req);
+      if (shouldRejectWake) throw new Error('Convex wake unavailable');
+    };
+
+    try {
+      await f.service.continueSession(f.message, {
+        notificationAudience: {
+          kind: 'agent',
+          sessionId: requesterSessionId,
+          turnId: 'source-turn-1',
+        },
+      });
+      await vi.waitFor(() => expect(wakeCalls).toHaveLength(1));
+      expect(wakeCalls[0]).toEqual({
+        workspaceId: 'workspace-1',
+        machineId: cloudMachineId,
+        requesterUserId: 'user-1',
+        callerObservedOffline: true,
+      });
+      expect(wakeCalls[0]).not.toHaveProperty('localProjectId');
+
+      shouldRejectWake = true;
+      await f.doc.sessionData.commands.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: {
+          id: 'agent-turn-2',
+          role: 'user',
+          userId: 'user-1',
+          status: 'pending',
+          timestamp: '2026-10-12T00:01:00Z',
+          author: {
+            v: 1,
+            kind: 'agent',
+            sessionId: requesterSessionId,
+            turnId: 'source-turn-2',
+            name: 'Coordinator',
+            cliType: 'builtin',
+            agentType: 'codex',
+          },
+          items: [{ type: 'text', text: 'Second delegated request' }],
+          inputConfig: {
+            prompt: 'Second delegated request',
+            cliType: 'builtin',
+            agentType: 'codex',
+          },
+          finished: true,
+          fileDiff: [],
+        },
+      });
+      await expect(
+        f.service.continueSession(
+          { ...f.message, userTurnId: 'agent-turn-2' },
+          { notificationAudience: { kind: 'unknown' } }
+        )
+      ).resolves.toBeUndefined();
+      await vi.waitFor(() => expect(wakeCalls).toHaveLength(2));
+      const historyAfterReject = await (await createSessionBackend(f.doc)).readHistory();
+      expect(historyAfterReject.find((turn) => turn.id === 'agent-turn-2')?.status).toBe('handled');
+
+      const upsertPendingTurn = (id: string, standalone = false) =>
+        f.doc.sessionData.commands.applyHistoryAction({
+          kind: 'upsert-turn',
+          turn: {
+            id,
+            role: 'user',
+            userId: 'user-1',
+            status: 'pending',
+            timestamp: '2026-10-12T00:02:00Z',
+            items: [{ type: 'text', text: id }],
+            inputConfig: {
+              prompt: id,
+              cliType: 'builtin',
+              agentType: 'codex',
+              ...(standalone ? { _lodyStandaloneCreate: true } : {}),
+            },
+            finished: true,
+            fileDiff: [],
+          },
+        });
+
+      shouldRejectWake = false;
+      await upsertPendingTurn('standalone-turn', true);
+      await f.service.continueSession(
+        {
+          ...f.message,
+          userTurnId: 'standalone-turn',
+          acpSessionConfig: { ...f.message.acpSessionConfig, _lodyStandaloneCreate: true },
+        },
+        {
+          notificationAudience: {
+            kind: 'agent',
+            sessionId: requesterSessionId,
+            turnId: 'source-turn-3',
+          },
+        }
+      );
+
+      currentRequesterMachine = 'machine-1' as MachineId;
+      await upsertPendingTurn('same-machine-turn');
+      await f.service.continueSession(
+        { ...f.message, userTurnId: 'same-machine-turn' },
+        {
+          notificationAudience: {
+            kind: 'agent',
+            sessionId: requesterSessionId,
+            turnId: 'source-turn-4',
+          },
+        }
+      );
+
+      currentRequesterMachine = personalMachineId;
+      currentRequesterHostType = 'user';
+      await upsertPendingTurn('personal-machine-turn');
+      await f.service.continueSession(
+        { ...f.message, userTurnId: 'personal-machine-turn' },
+        {
+          notificationAudience: {
+            kind: 'agent',
+            sessionId: requesterSessionId,
+            turnId: 'source-turn-5',
+          },
+        }
+      );
+
+      currentRequesterMachine = cloudMachine2Id;
+      currentRequesterHostType = 'cloud';
+      await upsertPendingTurn('cloud-turn-3');
+      await f.service.continueSession(
+        { ...f.message, userTurnId: 'cloud-turn-3' },
+        {
+          notificationAudience: {
+            kind: 'agent',
+            sessionId: requesterSessionId,
+            turnId: 'source-turn-6',
+          },
+        }
+      );
+      await vi.waitFor(() => expect(wakeCalls).toHaveLength(3));
+      expect(wakeCalls[2]).toMatchObject({ machineId: cloudMachine2Id });
     } finally {
       await f.close();
     }

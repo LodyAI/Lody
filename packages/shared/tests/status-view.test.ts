@@ -8,6 +8,7 @@ import {
   computeActivityWatermarkPatch,
   formatSnoozeCountdown,
   planStatusViewCommand,
+  resolveStatusViewParentRowId,
   statusViewPatchToMeta,
   statusViewSessionsFromMetas,
   type StatusViewCommand,
@@ -327,7 +328,10 @@ describe('logical parent, quiet unread, and watermark planning', () => {
 
     const settledMetas = initialMetas.map((meta) =>
       meta.id === 'pin-work'
-        ? { ...meta, ...statusViewPatchToMeta(writes[0]!.type === 'session' ? writes[0]!.patch : {}) }
+        ? {
+            ...meta,
+            ...statusViewPatchToMeta(writes[0]!.type === 'session' ? writes[0]!.patch : {}),
+          }
         : meta
     );
     const settledTarget = settledMetas.find((meta) => meta.id === 'pin-work')!;
@@ -361,5 +365,144 @@ describe('logical parent, quiet unread, and watermark planning', () => {
     expect(repliedLayout.pinned.flatMap((section) => section.rows.map((r) => r.id))).toEqual([]);
     expect(repliedLayout.settled.map((row) => row.id)).toEqual([]);
     expect(repliedLayout.focus.map((row) => row.id)).toEqual(['pin-work', 'focus-other']);
+  });
+});
+
+describe('Settled is an explicit decision', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const row = (id: string, overrides: Partial<StatusViewLayoutInput['sessions'][number]> = {}) => ({
+    id,
+    title: id,
+    lastMessageAt: NOW - 60_000,
+    lastReadAt: NOW - 60_000,
+    isPinned: false,
+    pinSectionId: null,
+    orderKey: null,
+    snoozedUntil: null,
+    settledAt: null,
+    focusRestoredAt: null,
+    openedById: null,
+    isWorking: false,
+    isWaitingPermission: false,
+    canManage: true,
+    canPrefer: true,
+    ...overrides,
+  });
+  const layoutOf = (sessions: StatusViewLayoutInput['sessions']) =>
+    buildStatusViewLayout({
+      sessions,
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: NOW,
+    });
+
+  it('keeps a conversation quiet for seven days in Focus and marks it idle instead of settling it', () => {
+    const layout = layoutOf([
+      row('quiet', { lastMessageAt: NOW - 30 * DAY, lastReadAt: NOW - 30 * DAY }),
+      row('fresh'),
+    ]);
+    expect(layout.settled).toEqual([]);
+    expect(layout.focus.map((r) => [r.id, r.idle])).toEqual([
+      ['fresh', false],
+      ['quiet', true],
+    ]);
+  });
+
+  it('does not mark a working, waiting, restored or settled conversation idle', () => {
+    const old = { lastMessageAt: NOW - 30 * DAY, lastReadAt: NOW - 30 * DAY };
+    const layout = layoutOf([
+      row('working', { ...old, isWorking: true }),
+      row('waiting', { ...old, isWaitingPermission: true }),
+      row('restored', { ...old, focusRestoredAt: NOW - DAY }),
+      row('settled', { ...old, settledAt: NOW - 20 * DAY }),
+    ]);
+    expect(layout.focus.every((r) => !r.idle)).toBe(true);
+    expect(layout.settled.map((r) => [r.id, r.idle])).toEqual([['settled', false]]);
+  });
+
+  it('schedules the next change for when a Focus row turns idle', () => {
+    const layout = layoutOf([row('soon', { lastMessageAt: NOW - 7 * DAY + 60_000 })]);
+    expect(layout.focus[0]?.idle).toBe(false);
+    expect(layout.nextChangeAt).toBe(NOW + 60_000);
+  });
+
+  it('orders Settled by when each conversation was settled, newest first', () => {
+    const layout = layoutOf([
+      row('settled-long-ago-recent-activity', {
+        lastMessageAt: NOW - DAY,
+        settledAt: NOW - DAY + 1,
+      }),
+      row('settled-just-now-old-activity', { lastMessageAt: NOW - 10 * DAY, settledAt: NOW }),
+    ]);
+    expect(layout.settled.map((r) => r.id)).toEqual([
+      'settled-just-now-old-activity',
+      'settled-long-ago-recent-activity',
+    ]);
+  });
+});
+
+describe('one parent rule for every surface', () => {
+  type Rec = {
+    id: string;
+    parentConversationId?: string | null;
+    openedBySessionId?: string | null;
+    openedByRootSessionId?: string | null;
+    parentSessionId?: string | null;
+    archived?: boolean;
+  };
+  const parentOf = (records: Rec[], id: string) => {
+    const byId = new Map(records.map((r) => [r.id, r]));
+    return resolveStatusViewParentRowId(
+      byId.get(id)!,
+      (key) => byId.get(key),
+      (r) => !r.parentSessionId && !r.archived
+    );
+  };
+
+  it('prefers a set parentConversationId, and null detaches', () => {
+    const records: Rec[] = [
+      { id: 'a' },
+      { id: 'b' },
+      { id: 'moved', openedBySessionId: 'a', parentConversationId: 'b' },
+      { id: 'detached', openedBySessionId: 'a', parentConversationId: null },
+    ];
+    expect(parentOf(records, 'moved')).toBe('b');
+    expect(parentOf(records, 'detached')).toBeNull();
+  });
+
+  it('maps a Tab opener to the conversation that owns the Tab', () => {
+    const records: Rec[] = [
+      { id: 'owner' },
+      { id: 'tab', parentSessionId: 'owner' },
+      { id: 'child', openedBySessionId: 'tab', openedByRootSessionId: 'owner' },
+    ];
+    expect(parentOf(records, 'child')).toBe('owner');
+  });
+
+  it('uses the recorded root when the Tab opener is not known locally', () => {
+    const records: Rec[] = [
+      { id: 'owner' },
+      { id: 'child', openedBySessionId: 'gone-tab', openedByRootSessionId: 'owner' },
+    ];
+    expect(parentOf(records, 'child')).toBe('owner');
+  });
+
+  it('passes over archived ancestors to the nearest kept one', () => {
+    const records: Rec[] = [
+      { id: 'root' },
+      { id: 'archived-mid', openedBySessionId: 'root', archived: true },
+      { id: 'child', openedBySessionId: 'archived-mid' },
+    ];
+    expect(parentOf(records, 'child')).toBe('root');
+  });
+
+  it('ends a cycle instead of looping', () => {
+    const records: Rec[] = [
+      { id: 'x', openedBySessionId: 'y', archived: true },
+      { id: 'y', openedBySessionId: 'x', archived: true },
+      { id: 'child', openedBySessionId: 'x' },
+    ];
+    expect(parentOf(records, 'child')).toBeNull();
   });
 });

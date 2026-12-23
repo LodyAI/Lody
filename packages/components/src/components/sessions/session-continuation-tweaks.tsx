@@ -13,7 +13,7 @@ import { AutoDeliveryOptionsFields } from './session-auto-delivery';
 import { Separator } from '@lody/ui/separator';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { SessionAutomationTweakRow } from './session-continuation-note';
 
 export type SessionContinuationTweaksValue = {
@@ -88,7 +88,7 @@ const styles = stylex.create({
   },
 });
 
-const ROWS = [
+export const SESSION_CONTINUATION_TWEAK_ROWS = [
   {
     key: 'recoverCapacity',
     icon: BatteryCharging,
@@ -160,7 +160,7 @@ export function SessionContinuationTweaks({
         </span>
       </div>
 
-      {ROWS.map((row) => {
+      {SESSION_CONTINUATION_TWEAK_ROWS.map((row) => {
         const availability = capabilities?.[row.key];
         const supported = availability?.supported ?? true;
         const Icon = row.icon;

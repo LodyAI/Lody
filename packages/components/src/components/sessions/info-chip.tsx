@@ -1,7 +1,7 @@
 import { useRef, useState, type ComponentType, type ReactNode, type SVGProps } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Popover } from '@lody/ui/popover';
 import { INFO_BAR_TEXT_CLASS } from './info-bar-type';
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -288,7 +288,11 @@ export function ClusterChip({
 }
 
 export type StageDetail =
-  | { kind: 'popover'; content: ReactNode; ariaLabel: string }
+  | {
+      kind: 'popover';
+      content: ReactNode | ((close: () => void) => ReactNode);
+      ariaLabel: string;
+    }
   | { kind: 'action'; onAction: () => void; ariaLabel: string };
 
 /**
@@ -403,7 +407,9 @@ export function StageChip({
           maxWidth="min(24rem, 90vw)"
           xstyle={styles.stagePopover}
         >
-          {detail.content}
+          {typeof detail.content === 'function'
+            ? detail.content(() => setPopoverOpen(false))
+            : detail.content}
         </Popover.Content>
       </Popover.Root>
     );

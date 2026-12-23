@@ -164,7 +164,7 @@ function SessionTraceHeaderAction({ session }: { session: SessionRef }) {
             side="end"
             inset
             closeButton
-            closeLabel="Close"
+            closeLabel={copy.close}
             xstyle={styles.drawerContent}
           >
             <Drawer.Header>
@@ -304,7 +304,7 @@ export default defineClientPlugin((lody) => {
     Component: PulseScreen,
   });
 
-  lody.sidebar.footerItems.add({
+  lody.sidebar.headerItems.add({
     id: 'pulse-sidebar-entry',
     Component: PulseSidebarEntry,
   });

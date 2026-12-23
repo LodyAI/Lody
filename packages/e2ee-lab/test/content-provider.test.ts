@@ -56,7 +56,7 @@ describe('public update provider with released CRDT SDK', () => {
               path: join(f.dir, 'content-keys.sqlite'),
               mode: 'create',
               genesis: genesis.genesis,
-              recipient: f.owner.publicKey,
+              recipient: f.owner.deviceId,
               ledger: () => Effect.succeed(view),
               protector: labSyntheticProtector,
             });
@@ -159,7 +159,7 @@ describe('public update provider with released CRDT SDK', () => {
               f.dir,
               url,
               Buffer.from(genesis.genesis.toBytes()).toString('hex'),
-              Buffer.from(f.owner.publicKey.toBytes()).toString('hex'),
+              Buffer.from(f.owner.deviceId.toBytes()).toString('hex'),
             ]);
             const recovered = JSON.parse(child.trim()) as {
               text: string;
@@ -198,7 +198,7 @@ describe('public update provider with released CRDT SDK', () => {
               path: join(f.dir, 'content-keys.sqlite'),
               mode: 'create',
               genesis: genesis.genesis,
-              recipient: f.owner.publicKey,
+              recipient: f.owner.deviceId,
               ledger: () => Effect.succeed(view),
               protector: labSyntheticProtector,
             });
@@ -288,7 +288,7 @@ describe('public update provider with released CRDT SDK', () => {
               f.dir,
               url,
               Buffer.from(genesis.genesis.toBytes()).toString('hex'),
-              Buffer.from(f.owner.publicKey.toBytes()).toString('hex'),
+              Buffer.from(f.owner.deviceId.toBytes()).toString('hex'),
               'flock',
             ]);
             const recovered = JSON.parse(child.trim()) as {
@@ -372,7 +372,7 @@ describe('public update provider with released CRDT SDK', () => {
                 f.dir,
                 url,
                 Buffer.from(genesis.genesis.toBytes()).toString('hex'),
-                Buffer.from(f.owner.publicKey.toBytes()).toString('hex'),
+                Buffer.from(f.owner.deviceId.toBytes()).toString('hex'),
                 'flock',
               ])
             );

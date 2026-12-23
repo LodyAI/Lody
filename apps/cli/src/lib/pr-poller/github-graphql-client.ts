@@ -20,56 +20,15 @@ import type { PrPollBatchQuery } from './graphql-batch-builder';
  * management, and full error bodies are available for the error taxonomy.
  */
 
-/** One PR observation: lifecycle + head CI rollup + mergeability, from one response. */
-export type PrObservation = {
-  number: number;
-  url: string;
-  status: PrStatus;
-  headRefName: string;
-  headSha?: string;
-  headRepository?: string;
-  updatedAt: string;
-  /** Rollup CI state of the head commit; null when the commit has no checks. */
-  ciState: SessionPullRequestCiState | null;
-  /** Merge/conflict state; null while GitHub is still computing it (or for drafts). */
-  mergeState: SessionPullRequestMergeState | null;
-  queuedForMerge?: true;
-};
+import type {
+  ParsedPrPollBatch,
+  PrMergeQueueFailure,
+  PrObservation,
+  PrPollErrorKind,
+  PrPollQueryOutcome,
+} from './pr-poll-provider';
 
-export type ParsedPrPollBatch = {
-  workflowRuns?: WorkflowRunObservation[];
-  workflowGap?: boolean;
-  /**
-   * One entry per requested status alias. `ok: true, pr: null` is a CONFIRMED
-   * GitHub null (deleted/moved PR); `ok: false` is a malformed/missing alias —
-   * a target-local failure that must not count as a successful refresh.
-   */
-  pullRequests: Array<{ prNumber: number; pr: PrObservation | null; ok: boolean }>;
-  /**
-   * One entry per discovered branch; newest open first, then newest
-   * merged/closed. `ok: false` means one of the branch's aliases was
-   * missing/malformed — candidates are discarded and the branch must not be
-   * treated as a confirmed empty discovery.
-   */
-  discoveries: Array<{ branch: string; prs: PrObservation[]; ok: boolean }>;
-  rateLimit: { cost: number; remaining: number; limit: number; resetAtMs: number | null } | null;
-};
-
-/**
- * Error taxonomy. No "dead until restart" outcome exists:
- * - `rate-limited`: freeze the scope until `resetAtMs` (null → caller's default freeze).
- * - `repo-not-found-or-forbidden`: cooldown 15 min → exponential backoff, cap 2 h, reset on success.
- * - `token-invalid`: invalidate the cached token, re-fetch, retry once; then same cooldown schedule.
- * - `network-error`: retry next cycle (also covers timeouts and malformed bodies).
- */
-export type PrPollQueryOutcome =
-  | { kind: 'success'; batch: ParsedPrPollBatch }
-  | { kind: 'rate-limited'; resetAtMs: number | null; message: string }
-  | { kind: 'repo-not-found-or-forbidden'; message: string }
-  | { kind: 'token-invalid'; message: string }
-  | { kind: 'network-error'; message: string };
-
-export type PrPollErrorKind = Exclude<PrPollQueryOutcome['kind'], 'success'>;
+export type { ParsedPrPollBatch, PrObservation, PrPollErrorKind, PrPollQueryOutcome };
 
 /** Identical mapping to `pr-detector.ts`: MERGED→merged, CLOSED→closed, isDraft→draft, else open. */
 export function mapPullRequestStatus(state: string, isDraft: boolean): PrStatus | null {
@@ -141,6 +100,13 @@ const RateLimitSchema = Schema.Struct({
   resetAt: Schema.String,
 });
 
+const StatusCheckRollupSchema = Schema.Struct({ state: Schema.String });
+
+const CommitCheckRollupSchema = Schema.Struct({
+  oid: Schema.optional(Schema.NullOr(Schema.String)),
+  statusCheckRollup: Schema.optional(Schema.NullOr(StatusCheckRollupSchema)),
+});
+
 const PullRequestNodeSchema = Schema.Struct({
   number: Schema.Number,
   url: Schema.String,
@@ -152,16 +118,40 @@ const PullRequestNodeSchema = Schema.Struct({
   headRepository: Schema.optional(Schema.NullOr(Schema.Struct({ nameWithOwner: Schema.String }))),
   mergeable: Schema.NullOr(Schema.String),
   mergeStateStatus: Schema.NullOr(Schema.String),
-  mergeQueueEntry: Schema.optional(Schema.NullOr(Schema.Struct({ id: Schema.String }))),
+  isInMergeQueue: Schema.optional(Schema.Boolean),
+  mergeQueueEntry: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        id: Schema.String,
+        state: Schema.optional(Schema.NullOr(Schema.String)),
+        headCommit: Schema.optional(Schema.NullOr(CommitCheckRollupSchema)),
+      })
+    )
+  ),
   commits: Schema.Struct({
     nodes: Schema.Array(
       Schema.Struct({
         commit: Schema.Struct({
-          statusCheckRollup: Schema.NullOr(Schema.Struct({ state: Schema.String })),
+          statusCheckRollup: Schema.NullOr(StatusCheckRollupSchema),
         }),
       })
     ),
   }),
+  timelineItems: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        nodes: Schema.Array(
+          Schema.NullOr(
+            Schema.Struct({
+              __typename: Schema.optional(Schema.String),
+              reason: Schema.optional(Schema.NullOr(Schema.String)),
+              beforeCommit: Schema.optional(Schema.NullOr(CommitCheckRollupSchema)),
+            })
+          )
+        ),
+      })
+    )
+  ),
 });
 
 const DiscoveryAliasSchema = Schema.Struct({
@@ -195,6 +185,97 @@ function parseResetAtMs(resetAt: string): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+const NON_FAILURE_REMOVAL_REASONS: ReadonlySet<string> = new Set([
+  'merged',
+  'manual',
+  'dequeued',
+  'removed_by_user',
+  'closed',
+  'converted_to_draft',
+  'head_ref_updated',
+  'stack_out_of_order',
+  'stack_invalidated',
+]);
+
+function classifyMergeQueueRemoval(
+  reason: string | null | undefined,
+  beforeCommitRollup: SessionPullRequestCiState | null
+): 'failed_checks' | 'conflicts' | null {
+  const normalized = reason?.trim().toLowerCase() ?? '';
+  if (NON_FAILURE_REMOVAL_REASONS.has(normalized)) return null;
+  if (normalized === 'invalid_merge_commit' || normalized.includes('conflict')) return 'conflicts';
+  if (
+    normalized === 'ci_failed' ||
+    normalized.includes('failed_check') ||
+    normalized.includes('check_fail') ||
+    normalized.includes('checks_timed_out') ||
+    normalized.includes('build_fail') ||
+    beforeCommitRollup === 'f' ||
+    beforeCommitRollup === 'e'
+  ) {
+    return 'failed_checks';
+  }
+  return null;
+}
+
+function resolveMergeQueueProjection(
+  node: Schema.Schema.Type<typeof PullRequestNodeSchema>,
+  status: PrStatus,
+  baseCiState: SessionPullRequestCiState | null,
+  baseMergeState: SessionPullRequestMergeState | null
+): {
+  ciState: SessionPullRequestCiState | null;
+  mergeState: SessionPullRequestMergeState | null;
+  queuedForMerge: boolean;
+  mergeQueueFailure?: PrMergeQueueFailure;
+} {
+  if (status !== 'open') {
+    return { ciState: baseCiState, mergeState: baseMergeState, queuedForMerge: false };
+  }
+  if (node.isInMergeQueue || node.mergeQueueEntry) {
+    // Conflicts take precedence over queued state so auto-delivery resolves them instead of waiting.
+    if (baseMergeState === 'd') {
+      return { ciState: baseCiState, mergeState: 'd', queuedForMerge: false };
+    }
+    const mqState = node.mergeQueueEntry?.state ?? null;
+    const mqRollup = mapStatusCheckRollupState(
+      node.mergeQueueEntry?.headCommit?.statusCheckRollup?.state
+    );
+    if (mqRollup === 'f' || mqRollup === 'e' || mqState === 'UNMERGEABLE') {
+      const commitSha = node.mergeQueueEntry?.headCommit?.oid ?? undefined;
+      return {
+        ciState: mqRollup === 'e' ? 'e' : 'f',
+        mergeState: baseMergeState,
+        queuedForMerge: true,
+        mergeQueueFailure: commitSha ? { commitSha } : {},
+      };
+    }
+    return { ciState: baseCiState, mergeState: baseMergeState, queuedForMerge: true };
+  }
+
+  const timelineNodes = node.timelineItems?.nodes ?? [];
+  const latestEvent = timelineNodes[timelineNodes.length - 1];
+  if (latestEvent?.__typename === 'RemovedFromMergeQueueEvent') {
+    const beforeRollup = mapStatusCheckRollupState(
+      latestEvent.beforeCommit?.statusCheckRollup?.state
+    );
+    const classification = classifyMergeQueueRemoval(latestEvent.reason, beforeRollup);
+    if (classification === 'conflicts') {
+      return { ciState: baseCiState, mergeState: 'd', queuedForMerge: false };
+    }
+    if (classification === 'failed_checks') {
+      const commitSha = latestEvent.beforeCommit?.oid ?? undefined;
+      return {
+        ciState: beforeRollup === 'e' ? 'e' : 'f',
+        mergeState: baseMergeState,
+        queuedForMerge: false,
+        mergeQueueFailure: commitSha ? { commitSha } : {},
+      };
+    }
+  }
+  return { ciState: baseCiState, mergeState: baseMergeState, queuedForMerge: false };
+}
+
 function projectPullRequestNode(
   node: Schema.Schema.Type<typeof PullRequestNodeSchema>
 ): PrObservation | null {
@@ -203,7 +284,15 @@ function projectPullRequestNode(
   if (!status || !Number.isFinite(updatedAtMs) || updatedAtMs <= 0) {
     return null;
   }
-  const rollupState = node.commits.nodes[0]?.commit.statusCheckRollup?.state;
+  const baseCiState = mapStatusCheckRollupState(
+    node.commits.nodes[0]?.commit.statusCheckRollup?.state
+  );
+  const baseMergeState = mapMergeState({
+    mergeStateStatus: node.mergeStateStatus,
+    mergeable: node.mergeable,
+  });
+  const projected = resolveMergeQueueProjection(node, status, baseCiState, baseMergeState);
+
   return {
     number: node.number,
     url: node.url,
@@ -212,12 +301,10 @@ function projectPullRequestNode(
     headSha: node.headRefOid,
     headRepository: node.headRepository?.nameWithOwner.toLowerCase(),
     updatedAt: node.updatedAt,
-    ciState: mapStatusCheckRollupState(rollupState),
-    ...(status === 'open' && node.mergeQueueEntry ? { queuedForMerge: true as const } : {}),
-    mergeState: mapMergeState({
-      mergeStateStatus: node.mergeStateStatus,
-      mergeable: node.mergeable,
-    }),
+    ciState: projected.ciState,
+    ...(projected.queuedForMerge ? { queuedForMerge: true as const } : {}),
+    ...(projected.mergeQueueFailure ? { mergeQueueFailure: projected.mergeQueueFailure } : {}),
+    mergeState: projected.mergeState,
   };
 }
 

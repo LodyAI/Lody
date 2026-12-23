@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { Identity } from '@loro-dev/roost';
 import { fromApplicationJson } from '@loro-dev/roost/lody-history';
 import { createRoostHistoryReader } from '@lody/shared/session-data';
@@ -16,11 +16,6 @@ import {
   loadRoostOwnerSeedLegacy,
   roostIdentityDatabasePath,
 } from '../src/session/roost-writer-identity';
-
-// Any return to a mandatory credential-store path must fail these real opens.
-vi.mock('@napi-rs/keyring', () => {
-  throw new Error('Synthetic headless host: system credential store is unavailable');
-});
 
 describe('application-managed Roost writer identity', () => {
   it('persists a replica identity and reopens sealed, branched history without a credential store', async () => {

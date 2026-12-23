@@ -5,7 +5,7 @@ import {
   LODY_MAX_CHAIN_DEPTH,
   normalizeSessionTurnInputConfig,
   type MachineId,
-  type AnyRpcSecretPublicKey,
+  type RpcSecretPublicKeyV2,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
@@ -35,7 +35,11 @@ import {
   sessionPolicySettings,
   sessionPullRequestOwnerMeta,
 } from '../policies/session';
-import { startDeliveryEpoch, type DeliveryCoordinator } from '../policies/delivery';
+import {
+  reconcileDeliveryProgressOnConfigure,
+  startDeliveryEpoch,
+  type DeliveryCoordinator,
+} from '../policies/delivery';
 import { readSessionMeta } from '../actions/authorization';
 import { actionActivity, publicActivity, workActivity } from './activities';
 
@@ -84,8 +88,9 @@ export function createAutomationController(deps: AutomationControlDeps) {
 
   const liveWaits = (userId: string | undefined, sessionId: string | undefined) =>
     ledger.waits(userId, sessionId).filter((wait) => {
-      if (['waiting', 'checking', 'failed'].includes(wait.state)) return true;
-      if (wait.state !== 'matched') return false;
+      if (['waiting', 'checking'].includes(wait.state)) return true;
+      if (!['matched', 'failed'].includes(wait.state)) return false;
+      // An ended wait stays visible only while its outcome continuation is undecided.
       const receipt = wait.invocationId && ledger.receipt(wait.invocationId);
       return !receipt || !TERMINAL_RECEIPT_STATES.has(receipt.state);
     });
@@ -247,12 +252,16 @@ export function createAutomationController(deps: AutomationControlDeps) {
         if (command.type === 'configure') {
           const currentTurn =
             command.settings.recoverCapacity === true ? meta.latestUserMsgId : undefined;
+          let cancelledRetunedEventId: string | undefined;
           yield* delivery.withStatusLock(async (lockedNow) => {
             const previous = sessionPolicySettings(ledger, sessionId);
             const wasRecoveryEnabled = previous.recoverCapacity === true;
             const enablesDelivery =
               typeof command.settings.autoDeliver === 'object' &&
               typeof previous.autoDeliver !== 'object';
+            const retunesDelivery =
+              typeof command.settings.autoDeliver === 'object' &&
+              typeof previous.autoDeliver === 'object';
             let policyMeta = meta;
             if (meta.parentSessionId) {
               const ownerRead = await readSessionMeta(lody.documentManager, meta.parentSessionId);
@@ -270,6 +279,14 @@ export function createAutomationController(deps: AutomationControlDeps) {
                   lockedNow,
                   policyMeta
                 );
+                if (retunesDelivery && typeof command.settings.autoDeliver === 'object') {
+                  cancelledRetunedEventId = reconcileDeliveryProgressOnConfigure(
+                    ledger,
+                    policyMeta,
+                    command.settings.autoDeliver,
+                    lockedNow
+                  );
+                }
               },
               sessionId,
               !wasRecoveryEnabled ? currentTurn : undefined,
@@ -284,6 +301,10 @@ export function createAutomationController(deps: AutomationControlDeps) {
           });
           if (command.settings.autoDeliver === false) {
             yield* delivery.cancelOutstandingStep(sessionId, (id) => runtime.cancel(id));
+          } else if (cancelledRetunedEventId) {
+            yield* delivery.cancelStepByEventId(cancelledRetunedEventId, (id) =>
+              runtime.cancel(id)
+            );
           }
         }
         yield* runtime.wake;
@@ -359,7 +380,7 @@ export function createAutomationController(deps: AutomationControlDeps) {
       requesterUserId: string;
       operation: RemoteAutomationOperation;
       proof: RemoteAutomationProof;
-      responseKey: AnyRpcSecretPublicKey;
+      responseKey: RpcSecretPublicKeyV2;
     }) =>
       deps.ownedCall(async () => {
         const verify = deps.verifyRemoteControl;

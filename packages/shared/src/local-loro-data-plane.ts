@@ -76,6 +76,35 @@ export const LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES = 32 * 1024 * 1024;
 export const LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES =
   LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES - 64 * 1024;
 
+// Fixed JSON overhead added when attaching a `payload` wrapper (including
+// `doc-update-chunk` metadata and trailing newline) to a data-plane envelope.
+const DATA_PLANE_PAYLOAD_WRAPPER_OVERHEAD_BYTES = 256;
+
+export function measureDataPlaneJsonBytes(value: unknown): number {
+  return utf8ByteLength(JSON.stringify(value));
+}
+
+export function measureDataPlaneFrameBytes(frame: Record<string, unknown>): number {
+  return measureDataPlaneJsonBytes(frame) + 1;
+}
+
+export function computeDataPlanePayloadBudget(options: {
+  maxPayloadBytes: number;
+  maxFrameBytes?: number;
+  envelope: Record<string, unknown>;
+  payloadWrapperOverheadBytes?: number;
+}): number {
+  const maxFrameBytes = options.maxFrameBytes ?? LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES;
+  const envelopeBytes = measureDataPlaneFrameBytes(options.envelope);
+  const wrapperOverhead =
+    options.payloadWrapperOverheadBytes ?? DATA_PLANE_PAYLOAD_WRAPPER_OVERHEAD_BYTES;
+  const remaining = maxFrameBytes - envelopeBytes - wrapperOverhead;
+  if (remaining <= 0) {
+    return 0;
+  }
+  return Math.min(options.maxPayloadBytes, remaining);
+}
+
 /**
  * Terminal room error code for a sync payload that exceeds the frame budget.
  * Since doc-update chunking landed this is reachable only for the pathological
@@ -229,8 +258,11 @@ const LocalLoroJoinedMessageSchema = z.object({
   // here.
   serverVersion: z.string().optional(),
   // Down-sync delta the client was missing; absent when the client is already
-  // up to date.
+  // up to date or when the catch-up is streamed in trailing `update` frames.
   payload: LocalLoroDataPlanePayloadSchema.optional(),
+  // Number of trailing catch-up `update` frames carrying `requestId` that must
+  // finish importing before the client marks this join first-synced.
+  catchUpChunks: z.number().int().nonnegative().optional(),
 });
 
 const LocalLoroServerUpdateMessageSchema = z.object({
@@ -240,6 +272,7 @@ const LocalLoroServerUpdateMessageSchema = z.object({
   // Target peer: deltas are exported per peer (from that peer's lastSentVV), so
   // updates are always addressed, never ambient.
   peerId: z.string().min(1),
+  requestId: z.string().min(1).optional(),
   room: LocalLoroDataPlaneRoomSchema,
   serverVersion: z.string().optional(),
   payload: LocalLoroDataPlanePayloadSchema,
@@ -417,16 +450,175 @@ export function isEmptyFlockBundle(bundle: unknown): boolean {
   return true;
 }
 
-/**
- * Split a flock bundle into frame-budget-sized chunks. Every flock entry is a
- * self-contained LWW record, so each chunk is an independently importable
- * bundle — chunking replaces the terminal `payload_too_large` failure mode for
- * flock rooms entirely. Returns `null` only when a SINGLE entry exceeds the
- * budget (pathological; nothing smaller than one record can be framed).
- */
+export type FlockKeyPart =
+  | string
+  | number
+  | boolean
+  | null
+  | FlockKeyPart[]
+  | { [key: string]: FlockKeyPart };
+
+export type FlockClockLike = {
+  physicalTime: number;
+  logicalCounter: number;
+  peerId: string;
+};
+
+export type FlockEntryInfoLike = {
+  data?: unknown;
+  metadata?: Record<string, unknown>;
+  clock: FlockClockLike;
+};
+
+export type FlockSubscribeBatchLike = {
+  source?: string;
+  by?: string;
+  events?: ReadonlyArray<{ key?: FlockKeyPart[] }>;
+};
+
+export type FlockPointLookupLike = {
+  getEntry?: (key: FlockKeyPart[]) => FlockEntryInfoLike | undefined;
+};
+
+export function encodeFlockKey(key: ReadonlyArray<FlockKeyPart>): string {
+  return JSON.stringify(key);
+}
+
+export function formatFlockClock(clock: FlockClockLike): string {
+  return `${clock.physicalTime},${clock.logicalCounter},${clock.peerId}`;
+}
+
+function parseFlockClockString(clockStr: string): FlockClockLike | null {
+  const firstComma = clockStr.indexOf(',');
+  if (firstComma <= 0) {
+    return null;
+  }
+  const secondComma = clockStr.indexOf(',', firstComma + 1);
+  if (secondComma <= firstComma + 1 || secondComma >= clockStr.length - 1) {
+    return null;
+  }
+  const physicalTime = Number(clockStr.slice(0, firstComma));
+  const logicalCounter = Number(clockStr.slice(firstComma + 1, secondComma));
+  const peerId = clockStr.slice(secondComma + 1);
+  if (
+    !Number.isFinite(physicalTime) ||
+    !Number.isFinite(logicalCounter) ||
+    physicalTime < 0 ||
+    logicalCounter < 0
+  ) {
+    return null;
+  }
+  return { physicalTime, logicalCounter, peerId };
+}
+
+function parseFlockRecordClock(record: unknown): FlockClockLike | null {
+  if (typeof record !== 'object' || record === null) {
+    return null;
+  }
+  const clockStr = (record as { c?: unknown }).c;
+  if (typeof clockStr !== 'string') {
+    return null;
+  }
+  return parseFlockClockString(clockStr);
+}
+
+function compareFlockClocks(a: FlockClockLike, b: FlockClockLike): number {
+  if (a.physicalTime !== b.physicalTime) {
+    return a.physicalTime - b.physicalTime;
+  }
+  if (a.logicalCounter !== b.logicalCounter) {
+    return a.logicalCounter - b.logicalCounter;
+  }
+  return a.peerId < b.peerId ? -1 : a.peerId > b.peerId ? 1 : 0;
+}
+
+function hasOwnKeys(obj: Record<string, unknown>): boolean {
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function buildFlockDirtyKeyBundle(
+  flock: FlockPointLookupLike,
+  dirtyKeys: ReadonlyMap<string, FlockKeyPart[]>
+): { version: number; entries: Record<string, Record<string, unknown>> } {
+  const entries: Record<string, Record<string, unknown>> = {};
+  if (typeof flock.getEntry !== 'function') {
+    return { version: 0, entries };
+  }
+  for (const [encodedKey, key] of dirtyKeys) {
+    const info = flock.getEntry(key);
+    if (!info || !info.clock) {
+      continue;
+    }
+    const record: Record<string, unknown> = { c: formatFlockClock(info.clock) };
+    if (Object.prototype.hasOwnProperty.call(info, 'data') && info.data !== undefined) {
+      record.d = info.data;
+    }
+    if (info.metadata && hasOwnKeys(info.metadata)) {
+      record.m = info.metadata;
+    }
+    entries[encodedKey] = record;
+  }
+  return { version: 0, entries };
+}
+
+export function extractFlockBundleEntryClocks(bundle: unknown): Map<string, string> | null {
+  if (typeof bundle !== 'object' || bundle === null) {
+    return null;
+  }
+  const entries = (bundle as FlockBundleLike).entries;
+  if (entries === undefined || entries === null || typeof entries !== 'object') {
+    return null;
+  }
+  const clocks = new Map<string, string>();
+  for (const [encodedKey, record] of Object.entries(entries)) {
+    if (typeof record !== 'object' || record === null) {
+      continue;
+    }
+    const clockStr = (record as { c?: unknown }).c;
+    if (typeof clockStr === 'string') {
+      clocks.set(encodedKey, clockStr);
+    }
+  }
+  return clocks;
+}
+
+export function extractFlockBundleVersion(bundle: unknown): FlockVersionVector | null {
+  if (typeof bundle !== 'object' || bundle === null) {
+    return null;
+  }
+  const entries = (bundle as FlockBundleLike).entries;
+  if (entries === undefined || entries === null || typeof entries !== 'object') {
+    return null;
+  }
+  const version: FlockVersionVector = {};
+  for (const record of Object.values(entries)) {
+    const parsed = parseFlockRecordClock(record);
+    if (!parsed) {
+      return null;
+    }
+    const nextClock: FlockVersionVectorEntry = {
+      physicalTime: parsed.physicalTime,
+      logicalCounter: parsed.logicalCounter,
+    };
+    const existing = version[parsed.peerId];
+    if (!existing || isNewerFlockClock(nextClock, existing)) {
+      version[parsed.peerId] = nextClock;
+    }
+  }
+  return version;
+}
+
 export function chunkFlockBundle(bundle: unknown, maxBytes: number): unknown[] | null {
+  if (maxBytes <= 0) {
+    return null;
+  }
   const json = JSON.stringify(bundle);
-  if (json.length <= maxBytes) {
+  if (utf8ByteLength(json) <= maxBytes) {
     return [bundle];
   }
   if (typeof bundle !== 'object' || bundle === null) {
@@ -436,16 +628,31 @@ export function chunkFlockBundle(bundle: unknown, maxBytes: number): unknown[] |
   if (!entries) {
     return null;
   }
-  // Envelope cost of a chunk with no entries; per-entry cost approximated by
-  // the serialized key + record + `"":,` punctuation. Approximation errs high
-  // (extra commas), so a chunk can only come in UNDER the budget.
-  const baseBytes = JSON.stringify({ ...rest, entries: {} }).length;
+  const orderedEntries = Object.entries(entries)
+    .map(([key, record]) => ({ key, record, clock: parseFlockRecordClock(record) }))
+    .sort((a, b) => {
+      if (a.clock && b.clock) {
+        return compareFlockClocks(a.clock, b.clock);
+      }
+      if (a.clock) {
+        return -1;
+      }
+      if (b.clock) {
+        return 1;
+      }
+      return 0;
+    });
+  const baseBytes = utf8ByteLength(JSON.stringify({ ...rest, entries: {} }));
+  if (baseBytes > maxBytes) {
+    return null;
+  }
   const chunks: unknown[] = [];
   let current: Record<string, unknown> = {};
   let currentBytes = baseBytes;
   let currentCount = 0;
-  for (const [key, record] of Object.entries(entries)) {
-    const entryBytes = JSON.stringify(key).length + JSON.stringify(record).length + 2;
+  for (const { key, record } of orderedEntries) {
+    const entryBytes =
+      utf8ByteLength(JSON.stringify(key)) + utf8ByteLength(JSON.stringify(record)) + 2;
     if (baseBytes + entryBytes > maxBytes) {
       return null;
     }
@@ -656,12 +863,40 @@ export function createJsonLineSplitter(options: {
 
 type GlobalWithBuffer = typeof globalThis & {
   Buffer?: {
+    byteLength(input: string, encoding?: 'utf8'): number;
     from(
       input: Uint8Array | string,
       encoding?: 'base64'
     ): Uint8Array & { toString(encoding?: 'base64'): string };
   };
 };
+
+function utf8ByteLength(text: string): number {
+  const buffer = (globalThis as GlobalWithBuffer).Buffer;
+  if (buffer) {
+    return buffer.byteLength(text, 'utf8');
+  }
+  let bytes = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 
 export function bytesToBase64(bytes: Uint8Array): string {
   const buffer = (globalThis as GlobalWithBuffer).Buffer;

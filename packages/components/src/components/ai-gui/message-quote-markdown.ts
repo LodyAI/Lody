@@ -6,6 +6,14 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import remarkParse from 'remark-parse';
 import { unified } from 'unified';
+import { isDomElement } from '@lody/ui/dom-realm';
+import {
+  expandRangeAcrossKatex,
+  MARKDOWN_DOM,
+  readCodeBlockText,
+  readKatexSource,
+  readOrderedListStart,
+} from './markdown-selection-copy';
 
 const quoteText = '[data-message-quote-text]';
 const markdownParser = unified().use(remarkParse).use(remarkGfm).use(remarkMath);
@@ -54,10 +62,14 @@ function graphemeLength(text: string): number {
   return count;
 }
 
+export function extractMarkdownPlainText(markdown: string): string {
+  const tree = markdownParser.parse(markdown.replace(/\r\n?/g, '\n')) as MdastNode;
+  return extractPlainText(tree).replace(/\s+/g, ' ').trim();
+}
+
 /** Format a quoted Markdown snapshot into a plain-text chip excerpt without cutting words. */
 export function formatMessageQuoteExcerpt(markdown: string, maxLength = 32): string {
-  const tree = markdownParser.parse(markdown) as MdastNode;
-  const plain = extractPlainText(tree).replace(/\s+/g, ' ').trim();
+  const plain = extractMarkdownPlainText(markdown);
   const text = plain || markdown.replace(/\s+/g, ' ').trim();
   if (!text || graphemeLength(text) <= maxLength) return text;
 
@@ -79,18 +91,12 @@ export function formatMessageQuoteExcerpt(markdown: string, maxLength = 32): str
 }
 
 function element(node: Node): Element | null {
-  return node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+  return isDomElement(node) ? node : node.parentElement;
 }
 
 /** Capture selected rendered prose as Markdown, retaining partially selected ancestors. */
 export function selectedMessageMarkdown(range: Range, root: HTMLElement): string {
-  const expanded = range.cloneRange();
-  // A partial visual selection of a formula represents the complete formula,
-  // matching the existing math-copy behavior.
-  const startMath = element(expanded.startContainer)?.closest('.katex-display, .katex');
-  const endMath = element(expanded.endContainer)?.closest('.katex-display, .katex');
-  if (startMath) expanded.setStartBefore(startMath.closest('.katex-display') ?? startMath);
-  if (endMath) expanded.setEndAfter(endMath.closest('.katex-display') ?? endMath);
+  const expanded = expandRangeAcrossKatex(range);
 
   const parts: string[] = [];
   for (const region of root.querySelectorAll<HTMLElement>(quoteText)) {
@@ -105,11 +111,10 @@ export function selectedMessageMarkdown(range: Range, root: HTMLElement): string
     let fragment = part.cloneContents();
     let ancestor = element(part.commonAncestorContainer);
     while (ancestor && ancestor !== region) {
-      const wrapper = ancestor.cloneNode(false);
-      if (ancestor instanceof HTMLOListElement && wrapper instanceof HTMLOListElement) {
-        let item = element(part.startContainer)?.closest('li');
-        while (item && item.parentElement !== ancestor) item = item.parentElement?.closest('li');
-        if (item) wrapper.start = ancestor.start + [...ancestor.children].indexOf(item);
+      const wrapper = ancestor.cloneNode(false) as Element;
+      if (ancestor.tagName === 'OL') {
+        const start = readOrderedListStart(ancestor, part.startContainer);
+        if (start !== 1) wrapper.setAttribute('start', String(start));
       }
       wrapper.appendChild(fragment);
       fragment = region.ownerDocument.createDocumentFragment();
@@ -119,25 +124,31 @@ export function selectedMessageMarkdown(range: Range, root: HTMLElement): string
 
     const formulas: Array<[string, string]> = [];
     for (const math of fragment.querySelectorAll('.katex')) {
-      const latex = math.querySelector('annotation[encoding="application/x-tex"]')?.textContent;
-      if (latex == null) continue;
+      const parsed = readKatexSource(math);
+      if (!parsed) continue;
       const display = math.closest('.katex-display');
       let token = `LODYQUOTEMATH${formulas.length}TOKEN`;
       while (region.textContent?.includes(token)) token += 'X';
-      formulas.push([token, display ? `$$\n${latex}\n$$` : `$${latex}$`]);
+      formulas.push([token, parsed.display ? `$$\n${parsed.tex}\n$$` : `$${parsed.tex}$`]);
       (display ?? math).replaceWith(region.ownerDocument.createTextNode(token));
     }
-    for (const toolbar of fragment.querySelectorAll(
-      '[data-streamdown="code-block-toolbar"], button, [aria-hidden="true"]'
+    for (const chrome of fragment.querySelectorAll(
+      `${MARKDOWN_DOM.chromeSelector}, [aria-hidden="true"]`
     ))
-      toolbar.remove();
+      chrome.remove();
+    // Unwrap inline file/resource chip buttons before dropping remaining UI buttons so prose keeps their labels.
+    for (const chip of fragment.querySelectorAll(
+      `[${MARKDOWN_DOM.agentFileLinkAttr}], .${MARKDOWN_DOM.referenceChipClass}:not(a)`
+    )) {
+      chip.replaceWith(...Array.from(chip.childNodes));
+    }
+    for (const button of fragment.querySelectorAll('button')) button.remove();
     for (const code of fragment.querySelectorAll('pre code')) {
       const language = code.closest<HTMLElement>('[data-language]')?.dataset.language;
       if (language) code.classList.add(`language-${language}`);
-      const lines = [...code.querySelectorAll('[data-markdown-code-line]')];
-      lines.forEach((line, index) => {
-        if (index < lines.length - 1 && !line.textContent?.endsWith('\n')) line.append('\n');
-      });
+      if (code.querySelector(MARKDOWN_DOM.codeLineSelector)) {
+        code.textContent = readCodeBlockText(code);
+      }
     }
     let markdown = toMarkdown(toMdast(fromDom(fragment)), {
       extensions: [gfmToMarkdown()],

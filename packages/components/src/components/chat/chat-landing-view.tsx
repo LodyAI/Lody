@@ -19,6 +19,7 @@ import {
   type ChatComposerImageItem,
 } from '@/components/chat/chat-composer';
 import type { AttachmentAddMenuMcp } from '@/components/chat/attachment-add-menu';
+import type { SlashHubController } from '@/components/mentions/slash-hub-types';
 import { ErrorBoundary } from '@/components/error-boundary';
 import type { MentionProjectSource } from '@/components/mentions/mention-project-file-source';
 import { ArrowUp, CornerDownLeft, Settings } from 'lucide-react';
@@ -90,6 +91,7 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
   },
   hintBody: { display: 'flex', flexGrow: 1, flexDirection: 'column', gap: themeSpace[2] },
+  hintActions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: themeSpace[2] },
   hintText: { fontSize: themeFontSize.sm, lineHeight: themeLineHeight.sm },
 
   /* The composer glyphs. */
@@ -266,6 +268,8 @@ export interface ChatLandingViewProps {
   onFileRetry?: (id: string) => void;
   /** Per-turn MCP selection, rendered inside the composer's "+" menu. */
   mcp?: AttachmentAddMenuMcp;
+  /** Desktop Composer Slash Command Hub controller. */
+  slashHub?: SlashHubController;
   /** Selector node displayed above the textarea (e.g., repo, branch) */
   topSelector?: ReactNode;
   /** Selector node displayed inside the input footer (e.g., model, mode) */
@@ -277,7 +281,7 @@ export interface ChatLandingViewProps {
   /** Inline composer status, used for validation and local context errors. */
   composerStatusMessage?: ReactNode;
   composerStatusTone?: 'error' | 'warning' | 'info';
-  /** Context switch (Local Projects / GitHub Worktrees) shown below the title */
+  /** Context switch (Local Projects / GitHub repositories) shown below the title */
   contextSwitch?: ReactNode;
   /** Shown under the desktop greeting; the mobile landing ignores it. */
   ambient?: ReactNode;
@@ -320,6 +324,8 @@ export interface ChatLandingViewProps {
   hintReportBugLabel?: string;
   /** Hint message for no agent config */
   hintNoAgentConfigMessage?: string;
+  /** Label for set up Lody Agent button */
+  hintSetupLodyAgentLabel?: string;
   /** Label for go to settings button */
   hintGoToSettingsLabel?: string;
   /** Discord help message shown in the no-machine hint */
@@ -330,6 +336,8 @@ export interface ChatLandingViewProps {
   onDownloadClient?: () => void;
   /** Callback when the report-bug button (daemon-starting hint) is clicked */
   onReportBug?: () => void;
+  /** Callback when set up Lody Agent button is clicked */
+  onSetupLodyAgent?: () => void;
   /** Callback when go to agent settings button is clicked */
   onGoToAgentSettings?: () => void;
   /** Callback when mobile drawer open button is clicked */
@@ -407,6 +415,7 @@ export function ChatLandingView({
   onFileRemove,
   onFileRetry,
   mcp,
+  slashHub,
   topSelector,
   footerSelector,
   bottomBar,
@@ -432,11 +441,13 @@ export function ChatLandingView({
   hintDaemonStartingMessage = "The local daemon doesn't seem to have finished starting yet. If you run into trouble, report a bug and we'll take a look.",
   hintReportBugLabel = 'Report a Bug',
   hintNoAgentConfigMessage = 'No agent configured. Go to settings to create one:',
+  hintSetupLodyAgentLabel = 'Set up Lody Agent',
   hintGoToSettingsLabel = 'Go to Settings',
   hintDiscordMessage = 'Have questions? Join our Discord community for help.',
   hintDiscordLabel = 'Discord',
   onDownloadClient,
   onReportBug,
+  onSetupLodyAgent,
   onGoToAgentSettings,
   onOpenMobileDrawer,
   leftSidebarExpandSlot,
@@ -518,9 +529,16 @@ export function ChatLandingView({
         <Settings {...stylex.props(styles.hintGlyph)} />
         <div {...stylex.props(styles.hintBody)}>
           <p {...stylex.props(styles.hintText)}>{hintNoAgentConfigMessage}</p>
-          <button type="button" onClick={onGoToAgentSettings} className={hintButtonClassName}>
-            <span>{hintGoToSettingsLabel}</span>
-          </button>
+          <div {...stylex.props(styles.hintActions)}>
+            {onSetupLodyAgent ? (
+              <button type="button" onClick={onSetupLodyAgent} className={hintButtonClassName}>
+                <span>{hintSetupLodyAgentLabel}</span>
+              </button>
+            ) : null}
+            <button type="button" onClick={onGoToAgentSettings} className={hintButtonClassName}>
+              <span>{hintGoToSettingsLabel}</span>
+            </button>
+          </div>
         </div>
       </div>
     ) : null;
@@ -694,6 +712,8 @@ export function ChatLandingView({
         onFileRemove={submissionPending ? undefined : onFileRemove}
         onFileRetry={submissionPending ? undefined : onFileRetry}
         mcp={mcp}
+        slashHub={isMobile ? undefined : slashHub}
+        commandsEnabled={!isDialogLayout}
         topSelector={topSelector}
         footerSelector={footerSelector}
         bottomBar={bottomBar}

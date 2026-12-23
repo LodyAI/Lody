@@ -5,7 +5,7 @@ import type { SessionId } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
-import { SessionChatStreamView } from '../src/components/ai-gui/view';
+import { SessionChatStreamView, truncateMiddleToChars } from '../src/components/ai-gui/view';
 import {
   clearRetainedHistoryLiveWindows,
   useHistoryLiveWindow,
@@ -51,6 +51,32 @@ const liveTurn = (items: unknown[], assistant: Record<string, unknown> = {}) => 
     ...assistant,
   },
 ];
+
+describe('truncateMiddleToChars', () => {
+  it('keeps a value that already fits untouched', () => {
+    expect(truncateMiddleToChars('gpt-5.6-sol', 20)).toBe('gpt-5.6-sol');
+    expect(truncateMiddleToChars('gpt-5.6-sol', 11)).toBe('gpt-5.6-sol');
+  });
+
+  it('prefers separator boundaries so the provider and variant survive', () => {
+    expect(truncateMiddleToChars('magpie/deepseek/deepseek-flash', 24)).toBe(
+      'magpie/…deepseek-flash'
+    );
+  });
+
+  it('cuts the middle when there is no separator to prefer', () => {
+    expect(truncateMiddleToChars('abcdefghijklmnopqrst', 10)).toBe('abcde…qrst');
+  });
+
+  it('never exceeds the character budget', () => {
+    const text = 'magpie/deepseek/deepseek-flash';
+    for (let keep = 2; keep < text.length; keep += 1) {
+      const result = truncateMiddleToChars(text, keep);
+      expect(result.length).toBeLessThanOrEqual(keep);
+      expect(result).toContain('…');
+    }
+  });
+});
 
 describe('live agent status', () => {
   let root: Root;
@@ -669,11 +695,105 @@ describe('live agent status', () => {
     expect(value('Output')?.getAttribute('title')).toBe('500 · Reasoning 200');
     expect(value('Cache')?.textContent).toBe('1.5M');
     expect(value('Cache')?.getAttribute('title')).toBe('1,502,000 · Read 1,500,000 · Write 2,000');
+    // Without endedAt there is no turn duration, so output speed is omitted.
+    expect(value('Output speed')).toBeUndefined();
     // The cost estimate is one more row of the same token section.
     expect(document.body.textContent).toContain('Cost estimate');
     expect(value('Cost estimate')?.textContent).toBe('$0.0182');
     expect(value('Cost estimate')?.getAttribute('title')).toContain('not an invoice');
     expect(document.body.textContent).not.toContain('No configuration recorded');
+  });
+
+  it('shows average output speed from effective duration (including reasoning, excluding permission wait) and hides it for live or sub-second turns', async () => {
+    const startMs = Date.parse('2026-09-19T00:00:01Z');
+    await render(
+      liveTurn([{ type: 'text', text: 'Done.' }], {
+        finished: true,
+        // 90s wall-clock minus 18s permission wait = 72s effective duration;
+        // (8,640 + 2,112) / 72s = 149.333... -> 149.3 tok/s.
+        endedAt: startMs + 90_000,
+        permissionWaitMs: 18_000,
+        tokenUsage: {
+          inputTokens: 1234,
+          outputTokens: 8640,
+          cacheReadInputTokens: 100_000,
+          cacheCreationInputTokens: 0,
+          reasoningOutputTokens: 2112,
+        },
+      }),
+      { label: 'Working' }
+    );
+    const openPopover = async () => {
+      const info = container.querySelector<HTMLButtonElement>('[aria-label="Turn configuration"]');
+      await act(async () => {
+        info!
+          .closest('[data-virtual-index]')!
+          .dispatchEvent(new MouseEvent('pointerover', { bubbles: true }));
+      });
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('[aria-label="Turn configuration"]')!.click()
+      );
+    };
+    const value = (label: string) =>
+      [...document.body.querySelectorAll('dt')].find((dt) => dt.textContent === label)
+        ?.nextElementSibling;
+
+    await openPopover();
+    expect(value('Output speed')?.textContent).toBe('149.3 tok/s');
+    expect(value('Output speed')?.getAttribute('title')).toContain('tool calls');
+
+    // Sub-second turns display 0s duration and omit output speed rather than inflating it.
+    await render(
+      liveTurn([{ type: 'text', text: 'Quick.' }], {
+        finished: true,
+        endedAt: startMs + 400,
+        tokenUsage: {
+          inputTokens: 100,
+          outputTokens: 500,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          reasoningOutputTokens: 0,
+        },
+      }),
+      { label: 'Working' }
+    );
+    expect(value('Output')?.textContent).toBe('500');
+    expect(value('Output speed')).toBeUndefined();
+
+    // Very slow multi-tool turns display <0.1 tok/s instead of rounding to 0 tok/s.
+    await render(
+      liveTurn([{ type: 'text', text: 'Slow.' }], {
+        finished: true,
+        endedAt: startMs + 600_000,
+        tokenUsage: {
+          inputTokens: 100,
+          outputTokens: 10,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          reasoningOutputTokens: 0,
+        },
+      }),
+      { label: 'Working' }
+    );
+    expect(value('Output speed')?.textContent).toBe('<0.1 tok/s');
+
+    // Live (unfinished) turns never show a finished output speed even if usage arrived early.
+    await render(
+      liveTurn([{ type: 'text', text: 'Still running...' }], {
+        finished: false,
+        endedAt: startMs + 20_000,
+        tokenUsage: {
+          inputTokens: 100,
+          outputTokens: 1000,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          reasoningOutputTokens: 0,
+        },
+      }),
+      { label: 'Working' }
+    );
+    expect(value('Output')?.textContent).toBe('1K');
+    expect(value('Output speed')).toBeUndefined();
   });
 
   it('keeps a live-expanded thought group open when the turn completes, without snapping the outer group shut on inner collapse', async () => {

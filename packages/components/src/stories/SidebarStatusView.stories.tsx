@@ -5,6 +5,7 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
 import type { PinSection } from '@lody/shared';
 import { LoroSidebar } from '@/components/loro-sidebar';
+import { SidebarIdleSessionsSync } from '@/components/sidebar-row-shared';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
 import type {
   SidebarUpdatedBucketKey,
@@ -99,10 +100,11 @@ const INITIAL_SESSIONS: DemoSession[] = [
     hasUnreadMessages: true,
   },
   {
+    // Quiet for ten days but never settled: stays in Focus with the idle mark.
     id: 'focus-5',
     title: 'Audit E2EE recovery key backup flow',
     subtitle: 'lodyai/lody',
-    latestMessageAt: NOW - 6 * HOUR,
+    latestMessageAt: NOW - 10 * DAY,
     isPinned: false,
     orderKey: '84',
   },
@@ -144,6 +146,7 @@ const INITIAL_SESSIONS: DemoSession[] = [
     subtitle: 'lodyai/lody',
     latestMessageAt: NOW - 9 * DAY,
     isPinned: false,
+    settledAt: NOW - 8 * DAY,
   },
   {
     id: 'settled-3',
@@ -151,6 +154,7 @@ const INITIAL_SESSIONS: DemoSession[] = [
     subtitle: 'lodyai/lody',
     latestMessageAt: NOW - 14 * DAY,
     isPinned: false,
+    settledAt: NOW - 13 * DAY,
   },
 ];
 
@@ -192,6 +196,7 @@ function StatusViewPlayground({
 
   return (
     <div {...stylex.props(themeStyles.row)}>
+      <SidebarIdleSessionsSync idleSessionIds={state.idleSessionIds} />
       <LoroSidebar
         workspaceName="Lody"
         userEmail="alex@lody.ai"
@@ -208,6 +213,7 @@ function StatusViewPlayground({
         }
         pinSectionActions={state.pinSectionActions}
         updatedItems={state.updatedItems}
+        statusTiers={state.statusTiers}
         updatedSelectedItemId={selectedId}
         updatedBucketsCollapsed={collapsedBuckets}
         onToggleUpdatedBucket={(key) =>
@@ -248,9 +254,10 @@ function StatusViewPlayground({
             <code>3d</code>). Drag a row into Focus or use the context menu to restore.
           </p>
           <p>
-            <strong>Settled (已完成)</strong>: collapsed by default; includes manually settled and
-            7+ day inactive sessions. Right-click any row to test <strong>Later</strong>,{' '}
-            <strong>Settle</strong>, and <strong>Move to Focus</strong>.
+            <strong>Settled (已完成)</strong>: collapsed by default; only explicitly settled
+            sessions, newest settle first. A Focus row quiet for 7 days shows a faint idle mark
+            instead. Right-click any row to test <strong>Later</strong>, <strong>Settle</strong>,
+            and <strong>Move to Focus</strong>.
           </p>
         </div>
       </div>

@@ -14,6 +14,9 @@ product IPC authority. Public browser views and preview frames have no product
 IPC authority. Launch requests carry only a launcher id and absolute target path;
 main resolves built-ins and natively approved, main-stored custom commands. Never
 accept command specifications from a launch or probe request.
+For ordinary remote Session control, expose only Stop and Steer to product
+windows. Keep proofs and CLI credentials out of the renderer. The authenticated
+daemon checks ownership and constructs the final [request](../../../../../.agents/docs/rpc-loro-streams-rpc.md#ordinary-session-control).
 Default-application opening accepts only known document suffixes or ordinary
 folders and opens the policy-checked real path. Unknown file types return
 `unsupported_file_type`; Reveal and configured editors remain available. On macOS,
@@ -45,6 +48,12 @@ Control-only senders receive a missing current key before distributing; failed
 key delivery retains the approved admission and its bounded retry owner. Delivery
 slots retain their login generation; starts, retries and result settlement cannot
 borrow a later same-account login.
+
+A window's open also starts `services/e2ee-open-key-round.mts`: one delayed, quiet
+background round per account and workspace on the shared schedule. It refreshes the
+verified ledger to the relay's tip before it sends, starts deliveries only to active
+devices whose mailbox slot still needs the current key, and never signs a ledger record.
+It takes no main-owned reader, so closing the last window, sign-out and quit abort it.
 
 ## E2EE access loss
 
@@ -102,4 +111,13 @@ never a Meta field. Renderers commit raw Loro updates only to replica documents
 (Schedule, Preview comment, Prompt Shortcut); a Session is written only through checked patches.
 Every request runs under the workspace's access fence: a view is registered only if
 access survived its establishment, and replies started before a loss are discarded.
+Native Roost sessions (`historyBackend === 'roost'`) follow the same session read/write
+admission (`upgradeRequired` throws `e2ee_upgrade_required` before read-only checks),
+derive `expectedUserId` in main, distinguish unpulled cloud Meta
+(`native_roost_meta_unpulled`) from confirmed non-Roost or deleted rows
+(`native_roost_session_mismatch`), enforce the workspace and sender fences with a
+per-window `roost` view bucket (limit 64) and bounded handle LRU (128), push
+`{ observationId, invalidated: true }` on invalidation, tear down cached handles and
+clients on access loss, and keep account-scoped `0o600` desktop Ed25519 author seeds
+in main.
 Design: [encrypted workspaces](../../../../../.agents/docs/native-workspace-meta.md#encrypted-workspaces).

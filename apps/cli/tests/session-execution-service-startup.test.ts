@@ -236,6 +236,31 @@ describe('SessionExecutionService', () => {
     });
   });
 
+  it('resumes a conversation whose local project is no longer registered on this machine', async () => {
+    // One registration read: the retry only waits for a late sync, which never comes here.
+    vi.stubEnv('LODY_LOCAL_PROJECT_RESOLVE_MAX_ATTEMPTS', '1');
+    try {
+      const started: SessionConfig[] = [];
+      const result = await runSilentPromptTurn({
+        sessionId: 'unregistered-project-session',
+        hasPromptEventsForTurn: true,
+        meta: { project: { kind: 'local', localProjectId: 'removed-project' } },
+        restore: started,
+      });
+      // The session manager warns and degrades; the turn is not halted before it.
+      expect(result.failureMessages.join('\n')).not.toContain('Local project not found');
+      expect(started).toEqual([
+        expect.objectContaining({
+          resume: true,
+          workdir: undefined,
+          project: expect.objectContaining({ localProjectId: 'removed-project' }),
+        }),
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('keeps a snapshot turn pending until its original signed update becomes available', async () => {
     const f = encryptedExecutionFixture();
     let originalAvailable = false;
@@ -507,20 +532,16 @@ describe('SessionExecutionService', () => {
     }
   );
 
-  it('withholds success until agent work that outlived the turn settles', async () => {
+  it('withholds success until active native running work that outlived the turn settles', async () => {
     const turn = await runSilentPromptTurn({
-      sessionId: 'background-settles',
+      sessionId: 'native-running-settles',
       hasPromptEventsForTurn: true,
-      nativeWork: { current: 'background' },
+      nativeWork: { current: 'running' },
     });
     expect(turn.notificationFacts).toEqual([]);
     expect(turn.sessionDoc.setLastMessageAt).not.toHaveBeenCalled();
 
-    turn.changeNativeWork('running');
-    await turn.service.drainInboxExecutions();
-    expect(turn.notificationFacts).toEqual([]);
-
-    turn.changeNativeWork(null);
+    turn.changeNativeWork('background');
     await vi.waitFor(() => expect(turn.notificationFacts).toHaveLength(1));
     await turn.service.drainInboxExecutions();
     expect(turn.notificationFacts[0]?.outcome).toEqual({ kind: 'succeeded' });
@@ -528,11 +549,11 @@ describe('SessionExecutionService', () => {
     expect(turn.interruptedNotices).toEqual([]);
   });
 
-  it('reports background work ended by the agent process as unknown, not success', async () => {
+  it('reports active native work ended by the agent process as unknown, not success', async () => {
     const turn = await runSilentPromptTurn({
-      sessionId: 'background-interrupted',
+      sessionId: 'native-running-interrupted',
       hasPromptEventsForTurn: true,
-      nativeWork: { current: 'background' },
+      nativeWork: { current: 'running' },
     });
     turn.endAgentProcess();
     await vi.waitFor(() => expect(turn.notificationFacts).toHaveLength(1));
@@ -548,9 +569,9 @@ describe('SessionExecutionService', () => {
 
   it('treats an ACP child crash without Session.terminate as interrupted rather than hanging', async () => {
     const turn = await runSilentPromptTurn({
-      sessionId: 'background-crashed',
+      sessionId: 'native-running-crashed',
       hasPromptEventsForTurn: true,
-      nativeWork: { current: 'background' },
+      nativeWork: { current: 'running' },
     });
     turn.crashAgentProcess();
     await vi.waitFor(() => expect(turn.notificationFacts).toHaveLength(1));
@@ -566,9 +587,9 @@ describe('SessionExecutionService', () => {
   it('writes nativeWorkInterrupted before flushing and re-acquires a live doc when GC destroys the old one', async () => {
     const events: string[] = [];
     const turn = await runSilentPromptTurn({
-      sessionId: 'background-gc-destroyed-doc',
+      sessionId: 'native-running-gc-destroyed-doc',
       hasPromptEventsForTurn: true,
-      nativeWork: { current: 'background' },
+      nativeWork: { current: 'running' },
       onLifecycleEvent: (event) => events.push(event),
     });
     turn.endAgentProcess({ destroyDoc: true });
@@ -584,14 +605,55 @@ describe('SessionExecutionService', () => {
     expect(events.slice(0, 3)).toEqual(['notice', 'flush', 'unread']);
   });
 
-  it('withdraws background completion wait on Stop and release so teardown emits no stale interruption', async () => {
-    const stopped = await runSilentPromptTurn({
-      sessionId: 'background-stopped',
+  it('a late non-pausing interrupt must preserve the newer turn’s running work and completion', async () => {
+    const sessionId = 'native-running-successor' as SessionId;
+    const published = createDeferred<TurnOutcomeFact>();
+    const turn = await runSilentPromptTurn({
+      sessionId,
       hasPromptEventsForTurn: true,
-      nativeWork: { current: 'background' },
+      nativeWork: { current: 'running' },
+      onTurnOutcome: async (fact) => published.resolve(fact),
+    });
+    expect(turn.service.getActiveInvocationContext(sessionId)?.sourceTurnId).toBe('turn-user-1');
+    await turn.service.cancelSession({
+      sessionId,
+      turnId: 'assistant:previous',
+      pauseInbox: false,
+    });
+    expect(turn.service.getActiveInvocationContext(sessionId)?.sourceTurnId).toBe('turn-user-1');
+    turn.changeNativeWork('background');
+    expect((await published.promise).outcome).toEqual({ kind: 'succeeded' });
+    await turn.service.drainInboxExecutions();
+    expect(turn.notificationFacts).toHaveLength(1);
+  });
+
+  it('a matching non-pausing interrupt still withdraws completion for its own released turn', async () => {
+    const sessionId = 'native-running-interrupt' as SessionId;
+    const turn = await runSilentPromptTurn({
+      sessionId,
+      hasPromptEventsForTurn: true,
+      nativeWork: { current: 'running' },
+    });
+    await turn.service.cancelSession({
+      sessionId,
+      turnId: 'assistant:turn-user-1',
+      pauseInbox: false,
+    });
+    expect(turn.service.getActiveInvocationContext(sessionId)).toBeUndefined();
+    turn.endAgentProcess();
+    await turn.service.drainInboxExecutions();
+    expect(turn.interruptedNotices).toEqual([]);
+    expect(turn.notificationFacts).toEqual([]);
+  });
+
+  it('withdraws active native completion wait on Stop and release so teardown emits no stale interruption', async () => {
+    const stopped = await runSilentPromptTurn({
+      sessionId: 'native-running-stopped',
+      hasPromptEventsForTurn: true,
+      nativeWork: { current: 'running' },
     });
     await stopped.service.cancelSession({
-      sessionId: 'background-stopped' as SessionId,
+      sessionId: 'native-running-stopped' as SessionId,
       turnId: 'turn-user-1',
     });
     stopped.endAgentProcess();
@@ -602,11 +664,11 @@ describe('SessionExecutionService', () => {
     expect(stopped.notificationFacts).toEqual([]);
 
     const archived = await runSilentPromptTurn({
-      sessionId: 'background-archived',
+      sessionId: 'native-running-archived',
       hasPromptEventsForTurn: true,
-      nativeWork: { current: 'background' },
+      nativeWork: { current: 'running' },
     });
-    archived.service.withdrawNativeWorkCompletion('background-archived' as SessionId);
+    archived.service.withdrawNativeWorkCompletion('native-running-archived' as SessionId);
     archived.endAgentProcess();
     await Promise.resolve();
     await archived.service.drainInboxExecutions();

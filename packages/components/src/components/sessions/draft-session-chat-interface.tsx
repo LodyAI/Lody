@@ -46,6 +46,7 @@ import {
   buildSessionTurnInputConfig,
   extractPromptPreviewFromInputBlocks,
   getMachineFlockLocalProjects,
+  isAcpPlanModeConfigOption,
   resolveSessionConversationConfig,
 } from '@lody/shared';
 
@@ -57,7 +58,6 @@ import {
 } from '@/components/mentions/issue-pr-hash-mention';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
-import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
 import { useResolvedTheme } from '../../theme-provider';
 import {
   SessionChatInputArea,
@@ -75,6 +75,7 @@ import { buildDraftSessionAgentRolePatch, type DraftSessionTab } from '@/lib/ses
 import { readAgentStartDefaults } from '@/lib/local-storage-cache';
 import {
   isThoughtLevelSelector,
+  type AcpBooleanConfigOptionSelector,
   type AcpConfigOptionSelector,
   type AcpSelectConfigOptionSelector,
 } from '@/components/shared/acp-selector-options';
@@ -214,6 +215,7 @@ export const DraftSessionChatInterface = memo(
       // A blank tab creates a new Session in the parent's project, so it starts
       // from that project's defaults; the first turn records the selection.
       const mcpSelection = useSessionMcpSelection(undefined, {
+        agent: draft,
         scopeKey: draft.id,
         defaultsTarget: { project: parentSession.project, machineId: parentSession.machineId },
       });
@@ -350,8 +352,26 @@ export const DraftSessionChatInterface = memo(
       const thinkEffortCurrent = thinkEffortSelector
         ? configOptionValues[thinkEffortSelector.configId]
         : undefined;
+      const planModeSelector = useMemo(
+        () =>
+          configOptionSelectors.find(
+            (selector): selector is AcpBooleanConfigOptionSelector =>
+              selector.type === 'boolean' &&
+              isAcpPlanModeConfigOption({ id: selector.configId, category: selector.category })
+          ),
+        [configOptionSelectors]
+      );
       useComposerCycleCommands({
         enabled: commandsEnabled,
+        plan: planModeSelector
+          ? {
+              current:
+                typeof configOptionValues[planModeSelector.configId] === 'boolean'
+                  ? (configOptionValues[planModeSelector.configId] as boolean)
+                  : planModeSelector.currentValue,
+              onSelect: (value) => selectConfigOption(planModeSelector.configId, value),
+            }
+          : null,
         mode: {
           values: modeOptions.map((option) => option.value),
           current: selectedModeId,
@@ -705,17 +725,6 @@ export const DraftSessionChatInterface = memo(
                 ? sessionMachine?.raceLimits
                 : undefined
             }
-            /* Judged here, with the resolved config: a side chat can run a
-               Codex-compatible provider whose identity `cliType`/`agentType`
-               alone would not reveal. */
-            showCodexResetForecast={
-              (!draft.agentConfigId || !!sessionAgentConfig) &&
-              canShowCodexResetForecast({
-                cliType: draft.cliType,
-                agentType: draft.agentType,
-                config: sessionAgentConfig,
-              })
-            }
             configOptionSelectors={configOptionSelectors}
             configOptionValues={configOptionValues}
             isRepoPublic={isRepoPublic}
@@ -726,6 +735,7 @@ export const DraftSessionChatInterface = memo(
             onConfigOptionChange={selectConfigOption}
             mcp={mcpSelection.menu}
             mcpSelectionReady={mcpSelection.ready}
+            mcpAttention={mcpSelection.attention}
             mcpDefaultsFailed={mcpSelection.defaultsFailed}
             onRetryMcpDefaults={mcpSelection.retryDefaults}
             onSendMessage={handleSendMessage}

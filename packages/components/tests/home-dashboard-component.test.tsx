@@ -21,11 +21,7 @@ import { initI18n } from '../src/i18n';
 import type { HomeBoard } from '../src/lib/home-board';
 import { buildHomeNow, type HomeNowRow } from '../src/lib/home-now';
 import { buildHomeWeek } from '../src/lib/home-week';
-import type {
-  HomeWeekForecast,
-  HomeWeekUsage,
-  HomeWeekUsageSource,
-} from '../src/lib/home-week-usage';
+import type { HomeWeekUsage, HomeWeekUsageSource } from '../src/lib/home-week-usage';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -128,13 +124,13 @@ describe('HomeDashboard', () => {
       usageSources?: HomeWeekUsageSource[];
       usageSourceId?: string | null;
       onUsageSourceChange?: (id: string) => void;
-      forecast?: HomeWeekForecast | null;
       onBoardChange?: (board: HomeBoard | null) => void;
+      animate?: boolean;
       /** A landing stage of this many pixels, the rest of its group taking `rest`. */
       stage?: { height: number; rest: number };
     } = {}
   ) => {
-    const { rows = [], stage, ...rest } = extra;
+    const { rows = [], stage, animate = false, ...rest } = extra;
     const dashboard = (
       <HomeDashboard
         now={buildHomeNow({ rows }, NOW_MS)}
@@ -142,7 +138,7 @@ describe('HomeDashboard', () => {
         agentLabel={label}
         nowMs={NOW_MS}
         onOpenSession={(id) => opened.push(id)}
-        animate={false}
+        animate={animate}
         {...rest}
       />
     );
@@ -354,35 +350,12 @@ describe('HomeDashboard', () => {
       expect(meters[1]).toContain('Resets in 4 days');
       expect(container.querySelectorAll('[data-usage-fill]')).toHaveLength(2);
       expect(byTestId('home-week-forecast')).toBeNull();
-      expect(byTestId('home-week-usage')?.getAttribute('data-column')).toBe('1 / span 2');
     });
 
     it('shows one meter when the provider reports one window', () => {
       render({ usage: { ...usage(), otherWindow: null } });
       expect(container.querySelectorAll('[data-usage-window]')).toHaveLength(1);
-      expect(byTestId('home-week-usage-other-window')).toBeNull();
       expect(text()).toContain('Plan usage');
-    });
-
-    it('keeps the week’s reset in a half tile as a countdown', () => {
-      render({
-        usage: usage(2, 20),
-        forecast: { title: 'Codex reset forecast', chancePercent: 65, when: 'Today 2:00 PM' },
-      });
-      // Beside the forecast the tile is half as wide: one meter, and the other window's reset in
-      // the head as a countdown rather than two columns of labels.
-      expect(container.querySelectorAll('[data-usage-window]')).toHaveLength(1);
-      expect(byTestId('home-week-usage-other-window')?.textContent).toBe('Weekly in 20h');
-    });
-
-    it('words a scheduled reset without a probability', () => {
-      render({
-        usage: usage(),
-        forecast: { title: 'Codex reset scheduled', chancePercent: null, when: 'Today 2:00 PM' },
-      });
-      expect(byTestId('home-week-forecast')?.textContent).toBe(
-        'Codex reset scheduledToday 2:00 PM'
-      );
     });
   });
 
@@ -408,6 +381,66 @@ describe('HomeDashboard', () => {
       click(fold());
       expect(byTestId('home-week')).not.toBeNull();
       expect(fold().getAttribute('aria-label')).toBe('Fold into one line');
+    });
+
+    it('waves the summary hand once on arrival when needs-you items exist and motion is enabled', () => {
+      vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+      try {
+        render({ rows: [nowRow('wait', { waiting: true })], animate: true });
+        const hand = q('[data-summary="attention"] svg')!;
+        const group = hand.querySelector('g')!;
+        const indexFinger = hand.querySelector('g path')!;
+        const restingPath = indexFinger.getAttribute('d');
+
+        // Mid-wave: fingers bend and palm tilts.
+        vi.advanceTimersByTime(420);
+        expect(group.getAttribute('transform')).toContain('rotate(');
+        expect(indexFinger.getAttribute('d')).not.toBe(restingPath);
+
+        // Live count updates and board switches do not restart the wave.
+        render({
+          rows: [nowRow('wait', { waiting: true }), nowRow('wait-2', { waiting: true })],
+          animate: true,
+        });
+        click(segment('week'));
+        click(segment('now'));
+        vi.advanceTimersByTime(650);
+        expect(group.hasAttribute('transform')).toBe(false);
+        expect(indexFinger.getAttribute('d')).toBe(restingPath);
+        expect(vi.getTimerCount()).toBe(0);
+
+        // Idle (0 needs-you), still-frame mode, and reduced motion all stay at rest.
+        const expectStill = (rows: HomeNowRow[], animate: boolean) => {
+          render({ rows, animate });
+          const svg = q('[data-summary="attention"] svg')!;
+          vi.advanceTimersByTime(420);
+          expect(svg.querySelector('g')?.hasAttribute('transform')).toBe(false);
+          expect(svg.querySelector('g path')?.getAttribute('d')).toBe(restingPath);
+          expect(vi.getTimerCount()).toBe(0);
+        };
+        expectStill([nowRow('run', { working: true })], true);
+        expectStill([nowRow('wait', { waiting: true })], false);
+        const origMatchMedia = window.matchMedia;
+        const reducedMedia = vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+          ...origMatchMedia(query),
+          matches: query === '(prefers-reduced-motion: reduce)',
+        }));
+        try {
+          expectStill([nowRow('wait', { waiting: true })], true);
+        } finally {
+          reducedMedia.mockRestore();
+        }
+
+        // Unmounting mid-wave cancels the pending animation frame cleanly.
+        render({ rows: [nowRow('run', { working: true })], animate: true });
+        render({ rows: [nowRow('wait', { waiting: true })], animate: true });
+        vi.advanceTimersByTime(250);
+        expect(vi.getTimerCount()).toBeGreaterThan(0);
+        act(() => root.unmount());
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('folds on Escape from wherever the focus sits', () => {

@@ -31,6 +31,12 @@ export type PreviewDisconnectButtonProps = {
   testId?: string;
 };
 
+const TOOLTIP_COLLISION_AVOIDANCE = {
+  side: 'shift',
+  align: 'shift',
+  fallbackAxisSide: 'none',
+} as const;
+
 export function PreviewDisconnectButton(p: PreviewDisconnectButtonProps) {
   const showMenu = Boolean(p.onDisconnectAndTerminate && p.disconnectAndTerminateLabel);
   const isIcon = p.size === 'icon';
@@ -56,7 +62,9 @@ export function PreviewDisconnectButton(p: PreviewDisconnectButtonProps) {
   const primary = isIcon ? (
     <Tooltip.Root>
       <Tooltip.Trigger render={btn} />
-      <Tooltip.Content>{p.primaryLabel}</Tooltip.Content>
+      <Tooltip.Content side="top" collisionAvoidance={TOOLTIP_COLLISION_AVOIDANCE}>
+        {p.primaryLabel}
+      </Tooltip.Content>
     </Tooltip.Root>
   ) : (
     btn

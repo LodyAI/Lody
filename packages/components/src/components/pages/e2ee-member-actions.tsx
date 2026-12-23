@@ -31,6 +31,9 @@ export interface E2eeMemberManagement {
   /** Replaces the workspace key after a removal, when this device may sign it. Explicit
    * only: the remove dialog offers it as a checked choice the person confirms. */
   rotate?(): Promise<void>;
+  /** True when `remove` already publishes the next epoch in the same record, so the
+   * remove dialog must not offer or invoke a redundant second `rotate()` call. */
+  removalRotatesKey?: boolean;
   /** Owner-only: hands ownership to this member; the current owner becomes an admin. */
   transfer?(membershipId: string): Promise<void>;
 }
@@ -40,9 +43,9 @@ export function E2eeMemberActions(props: {
   member: LedgerMemberOverview;
   name: string;
   management: E2eeMemberManagement;
-  /** Reports the key update that followed a confirmed removal. The removal reloads the
-   * list and drops this row, so the caller owns what a failed update leaves on screen. */
-  onRotationSettled: (replaced: boolean) => void;
+  /** Runs the key replacement chosen with a removal. The removal drops this row, so the
+   * caller owns its progress and what a failure leaves on screen. */
+  replaceKey: (rotate: () => Promise<void>) => Promise<void>;
   /** Lifts row-level errors (e.g. role change failures) above the list to avoid breaking row flex. */
   onError?: (message: string | undefined) => void;
 }) {
@@ -53,8 +56,6 @@ export function E2eeMemberActions(props: {
   const [failure, setFailure] = useState<string>();
   const [rotateAfter, setRotateAfter] = useState(true);
   const mountedRef = useRef(true);
-  const managementRef = useRef(props.management);
-  managementRef.current = props.management;
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -64,7 +65,12 @@ export function E2eeMemberActions(props: {
   const { member, management } = props;
   if (member.role === 'owner') return null;
   const mayRemove = management.actorRole === 'owner' || member.role !== 'admin';
-  const role = member.role === 'admin' ? 'member' : 'admin';
+  const roleChoices: readonly ('member' | 'admin')[] =
+    member.role === 'guest'
+      ? ['member', 'admin']
+      : member.role === 'admin'
+        ? ['member']
+        : ['admin'];
   const run = async (work: () => Promise<void>, inDialog = false) => {
     setPending(true);
     setFailure(undefined);
@@ -105,17 +111,27 @@ export function E2eeMemberActions(props: {
           }
         />
         <Menu.Content align="end" width="compact">
-          {management.actorRole === 'owner' && (
-            <Menu.Item
-              data-testid="e2ee-member-role"
-              data-membership-id={member.membershipId}
-              onClick={() => {
-                void run(() => management.setRole(member.membershipId, role));
-              }}
-            >
-              {t(role === 'admin' ? 'e2ee.members.promote' : 'e2ee.members.demote')}
-            </Menu.Item>
-          )}
+          {management.actorRole === 'owner' &&
+            roleChoices.map((nextRole) => (
+              <Menu.Item
+                key={nextRole}
+                data-testid={
+                  member.role === 'guest' ? `e2ee-member-role-${nextRole}` : 'e2ee-member-role'
+                }
+                data-membership-id={member.membershipId}
+                onClick={() => {
+                  void run(() => management.setRole(member.membershipId, nextRole));
+                }}
+              >
+                {t(
+                  nextRole === 'admin'
+                    ? 'e2ee.members.promote'
+                    : member.role === 'guest'
+                      ? 'e2ee.members.makeMember'
+                      : 'e2ee.members.demote'
+                )}
+              </Menu.Item>
+            ))}
           {management.actorRole === 'owner' && management.transfer && member.role !== 'guest' && (
             <Menu.Item
               data-testid="e2ee-member-transfer"
@@ -219,7 +235,7 @@ export function E2eeMemberActions(props: {
             <li>{t('e2ee.members.removeEffectFuture', { name: props.name })}</li>
             <li>{t('e2ee.members.removeEffectHistory', { name: props.name })}</li>
           </ul>
-          {management.rotate && (
+          {management.rotate && !management.removalRotatesKey && (
             <label {...stylex.props(styles.rotate)}>
               <Checkbox
                 checked={rotateAfter}
@@ -244,25 +260,10 @@ export function E2eeMemberActions(props: {
               tone="destructive"
               disabled={pending}
               onClick={() => {
-                const activeManagement = management;
                 void run(async () => {
-                  await activeManagement.remove(member.membershipId);
-                  if (
-                    !rotateAfter ||
-                    !activeManagement.rotate ||
-                    managementRef.current !== activeManagement
-                  )
-                    return;
-                  // The removal already committed; a failed key update must not
-                  // read as a failed removal. It stays a retryable key update.
-                  let replaced = true;
-                  try {
-                    await activeManagement.rotate();
-                  } catch (error) {
-                    if (error instanceof Error && error.message === 'e2ee_not_open') return;
-                    replaced = false;
-                  }
-                  if (managementRef.current === activeManagement) props.onRotationSettled(replaced);
+                  await management.remove(member.membershipId);
+                  if (rotateAfter && management.rotate && !management.removalRotatesKey)
+                    await props.replaceKey(management.rotate);
                 }, true);
               }}
             >
