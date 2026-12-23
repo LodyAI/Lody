@@ -3670,6 +3670,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     method?: RecoveryUnlockMethod
     password?: string
     label?: string
+    allowOtherDevice?: true
     /** Passkey only: also back up this workspace with the vault just opened, so the
      * person sees two passkey prompts (register, then the PRF assertion) instead of three. */
     backupWorkspaceId?: string
@@ -3688,7 +3689,7 @@ export class E2eeIpc extends ProductWindowIpcService {
             systemVersion: process.getSystemVersion()
           })
       )
-      const port = this.passkeyPort()
+      const port = this.passkeyPort(input?.allowOtherDevice === true ? 'standard' : 'preferLocal')
       const backupWorkspaceId = input?.backupWorkspaceId
       if (
         backupWorkspaceId !== undefined &&
@@ -3975,9 +3976,10 @@ export class E2eeIpc extends ProductWindowIpcService {
     )
     return { outcome: 'begun' as const, vaultId: begun.vaultId }
   }
-  private passkeyPort() {
+  private passkeyPort(registration: 'standard' | 'preferLocal' = 'standard') {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     return desktopPasskeyPort({
+      preferLocalRegistration: registration === 'preferLocal',
       packaged: app.isPackaged,
       resourcesPath: process.resourcesPath,
       appPath: app.getAppPath(),

@@ -6,6 +6,7 @@ import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-
 export interface MacosPasskeyBinding {
   available(): boolean
   register?(input: {
+    preferLocalRegistration: boolean
     window: Buffer
     rpId: string
     userHandle: Uint8Array
@@ -37,6 +38,7 @@ const dismissed = (error: unknown) =>
 
 /** The native addon is optional: without it, or below macOS 15, passkeys are unavailable. */
 export function makeMacosPasskeyPort(input: {
+  readonly preferLocalRegistration?: boolean
   readonly load: () => MacosPasskeyBinding
   readonly window: () => Buffer
 }): E2eePasskeyPort {
@@ -73,6 +75,7 @@ export function makeMacosPasskeyPort(input: {
       const native = binding()
       const created = await ceremony(() =>
         native.register!({
+          preferLocalRegistration: input.preferLocalRegistration === true,
           window: input.window(),
           rpId: request.rpId,
           userHandle: request.userHandle,
@@ -103,12 +106,14 @@ export function makeMacosPasskeyPort(input: {
 
 /** The desktop port. The packaged addon sits in Resources; see the native README. */
 export const desktopPasskeyPort = (input: {
+  readonly preferLocalRegistration: boolean
   readonly packaged: boolean
   readonly resourcesPath: string
   readonly appPath: string
   readonly window: () => Buffer
 }) =>
   makeMacosPasskeyPort({
+    preferLocalRegistration: input.preferLocalRegistration,
     load: () => {
       if (process.platform !== 'darwin') throw new Error('e2ee_passkey_unavailable')
       const path = input.packaged

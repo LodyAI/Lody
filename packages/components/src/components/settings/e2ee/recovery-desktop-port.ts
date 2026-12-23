@@ -50,9 +50,10 @@ export function desktopRecoveryPort(e2ee: IpcServices['e2ee']): RecoveryPort {
         ? { outcome: 'created', vaultId: created.vaultId }
         : { outcome: 'cancelled' };
     },
-    createWithPasskey: async (label, backupWorkspaceId) => {
+    createWithPasskey: async (label, backupWorkspaceId, options) => {
       const created = await e2ee.createRecoveryVault({
         method: 'passkey',
+        ...(options?.allowOtherDevice ? { allowOtherDevice: true as const } : {}),
         ...(label ? { label } : {}),
         ...(backupWorkspaceId ? { backupWorkspaceId } : {}),
       });

@@ -30,11 +30,13 @@ export type RecoveryPort = {
   /** Create the account's vault directly with a passkey ceremony when supported. A host
    * that can also back up `backupWorkspaceId` from the vault it just opened reports that
    * setup as `backup`, which saves the person a third passkey prompt; a host that cannot
-   * omits `backup`, and the section sets the workspace up afterwards. */
+   * omits `backup`, and the section sets the workspace up afterwards. Only a person
+   * choosing a nearby device after local creation was unavailable opts into its picker. */
   readonly createWithPasskey?:
     | ((
         label?: string,
-        backupWorkspaceId?: string
+        backupWorkspaceId?: string,
+        options?: { readonly allowOtherDevice: true }
       ) => Promise<
         | RecoveryCancelled
         | {

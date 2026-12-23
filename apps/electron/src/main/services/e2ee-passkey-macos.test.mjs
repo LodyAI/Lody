@@ -93,6 +93,7 @@ void test(
     const native = createRequire(import.meta.url)(nativeAddon)
     for (const method of ['register', 'authenticate']) {
       const valid = {
+        preferLocalRegistration: true,
         window: Buffer.alloc(0),
         rpId: 'lody.ai',
         prfInput: new Uint8Array([1]),
@@ -116,7 +117,13 @@ void test(
           [new Uint16Array([1])],
           new Array(1)
         ],
-        ...(method === 'register' ? { userName: [null, 1], userHandle: [null, {}] } : {})
+        ...(method === 'register'
+          ? {
+              userName: [null, 1],
+              userHandle: [null, {}],
+              preferLocalRegistration: [null, 1, 'true']
+            }
+          : {})
       }
       for (const [field, values] of Object.entries(fields)) {
         for (const value of values) {
