@@ -1026,10 +1026,12 @@ impl LoroEngineHub {
             return Ok(false);
         }
         let room = RoomKey::flock(format!("{}:mf:{}", ws.0, self.machine_id().0));
-        let Some(store_snapshot) = self.with_migrated_owner_store(ws, Clone::clone)? else {
-            return Ok(false);
-        };
-        self.publish_agent_store_to_flock(ws, &room, &store_snapshot)
+        match self.with_migrated_owner_store(ws, |store| {
+            self.publish_agent_store_to_flock(ws, &room, store)
+        })? {
+            Some(res) => res,
+            None => Ok(false),
+        }
     }
 }
 
