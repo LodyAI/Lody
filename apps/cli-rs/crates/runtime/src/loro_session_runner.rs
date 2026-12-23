@@ -277,6 +277,7 @@ impl LoroSessionRunner {
             is_roost,
             writer: None,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
+            pending_tool_details: Arc::new(Mutex::new(Default::default())),
         }
     }
 

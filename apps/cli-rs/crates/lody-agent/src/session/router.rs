@@ -473,12 +473,6 @@ pub(crate) fn route_session_update(
                     &tool_call_id,
                     &delta_text,
                 );
-                let display_title = title.clone().unwrap_or_else(|| "tool".to_string());
-                events.push(AcpInboundEvent::ToolStatus {
-                    tool_call_id: tool_call_id.clone(),
-                    title: display_title,
-                    status: status.clone(),
-                });
                 events.push(AcpInboundEvent::ToolCallDetail {
                     tool_call_id,
                     title,
