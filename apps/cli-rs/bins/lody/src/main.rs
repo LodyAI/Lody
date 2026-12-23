@@ -1376,6 +1376,7 @@ fn main() -> ExitCode {
                 }
                 runtime.tonbo_hold().mark_activity("daemon-start");
                 runtime.start_managed_runtime_updates();
+                runtime.start_sqlite_repo_maintenance(effective_data_dir.clone());
                 #[cfg(feature = "connected")]
                 let external_shutdown = Some(daemon_shutdown.clone());
                 #[cfg(not(feature = "connected"))]
