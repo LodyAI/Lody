@@ -184,6 +184,7 @@ fn validate_envelope_and_reply<'a>(
     Some(reply)
 }
 
+#[cfg(test)]
 fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<&'a str> {
     let method = req["method"].as_str()?;
     if !is_supported_method(method) {
