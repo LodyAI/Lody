@@ -41,7 +41,7 @@ const styles = stylex.create({
   identity: {
     display: 'flex',
     flexDirection: { default: 'column', [WIDE]: 'row' },
-    alignItems: 'stretch',
+    alignItems: 'flex-start',
     gap: space[3],
   },
   name: { flexGrow: 1, minWidth: 0 },

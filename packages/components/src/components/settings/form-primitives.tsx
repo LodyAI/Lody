@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, ChevronDown } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { withClassName } from '@/lib/stylex';
@@ -13,23 +13,56 @@ import { settingsType as type } from './type.stylex';
 import { SettingsInfo } from './settings-info';
 
 const styles = stylex.create({
-  field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
+  field: { display: 'flex', flexDirection: 'column', gap: space[1.5], minWidth: 0 },
+  fieldControl: { display: 'flex', flexDirection: 'column', minWidth: 0 },
   fieldHead: { display: 'flex', alignItems: 'center', gap: space[1.5], minWidth: 0 },
-  sectionHead: { display: 'flex', alignItems: 'center', gap: space[1.5], minWidth: 0 },
-  headLabel: { flexShrink: 0 },
-  headError: {
-    marginInlineStart: 'auto',
-    minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
+  sectionHead: { display: 'flex', alignItems: 'center', gap: space[1], minWidth: 0 },
+  fieldIcon: { display: 'inline-flex', color: colors.secondaryLabel },
+  fieldHint: {
+    margin: 0,
+    paddingTop: space[1.5],
     fontSize: '12px',
-    fontWeight: 500,
-    lineHeight: 1,
+    lineHeight: '16px',
+    color: colors.secondaryLabel,
+    transitionProperty: 'color',
+    transitionDuration: '160ms',
+    transitionTimingFunction: 'ease',
+  },
+  fieldHintError: { color: colors.destructive },
+  /**
+   * Smooth, interruptible layout reveal for inline field errors: sits directly
+   * below its control with 0px height when closed and glides open over 180ms
+   * ease-out so surrounding controls and the dialog frame move smoothly together.
+   */
+  errorReveal: {
+    display: 'grid',
+    gridTemplateRows: '0fr',
+    opacity: 0,
+    transform: 'translateY(-3px)',
+    transitionProperty: 'grid-template-rows, opacity, transform',
+    transitionDuration: '140ms, 120ms, 140ms',
+    transitionTimingFunction:
+      'cubic-bezier(0.22, 1, 0.36, 1), ease, cubic-bezier(0.22, 1, 0.36, 1)',
+    '@media (prefers-reduced-motion: reduce)': {
+      transform: 'none',
+      transitionDuration: '0ms',
+    },
+  },
+  errorRevealOpen: {
+    gridTemplateRows: '1fr',
+    opacity: 1,
+    transform: 'translateY(0)',
+    transitionDuration: '180ms, 160ms, 180ms',
+  },
+  errorInner: { minHeight: 0, overflow: 'hidden' },
+  errorText: {
+    margin: 0,
+    paddingTop: space[1.5],
+    fontSize: '12px',
+    fontWeight: 400,
+    lineHeight: '16px',
     color: colors.destructive,
   },
-  fieldIcon: { display: 'inline-flex', color: colors.secondaryLabel },
-  fieldHint: { margin: 0, fontSize: '11px', lineHeight: 1.375, color: colors.secondaryLabel },
   /**
    * A message is a tint and a mark, never a box: the tone mixed into the
    * surface at the strength `@lody/ui` gives a message, no border around it.
@@ -139,31 +172,68 @@ const styles = stylex.create({
  * look like one surface drift apart one padding value at a time.
  */
 
+export function FieldError({ message }: { message?: ReactNode }) {
+  const open = message != null && message !== false && message !== '';
+  const [rendered, setRendered] = useState<ReactNode>(open ? message : null);
+  if (open && rendered !== message) {
+    setRendered(message);
+  }
+  useEffect(() => {
+    if (open || rendered == null) return undefined;
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) {
+      setRendered(null);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setRendered(null), 170);
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
+
+  return (
+    <div
+      data-slot="field-error"
+      data-open={open ? 'true' : 'false'}
+      {...stylex.props(styles.errorReveal, open && styles.errorRevealOpen)}
+      onTransitionEnd={(event) => {
+        if (event.target === event.currentTarget && !open) {
+          setRendered(null);
+        }
+      }}
+    >
+      <div {...stylex.props(styles.errorInner)}>
+        {rendered != null ? (
+          <p
+            role={open ? 'alert' : undefined}
+            aria-hidden={open ? undefined : true}
+            {...stylex.props(styles.errorText)}
+          >
+            {rendered}
+          </p>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export function Section({
   title,
   hint,
   info,
-  error,
   children,
 }: {
   title: string;
   hint?: string;
   info?: ReactNode;
-  /** Inline validation message placed in the section header so revealing it causes no layout shift. */
-  error?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <section {...stylex.props(surface.formGroup)}>
       <header>
         <div {...stylex.props(styles.sectionHead)}>
-          <h3 {...stylex.props(surface.formGroupTitle, styles.headLabel)}>{title}</h3>
+          <h3 {...stylex.props(surface.formGroupTitle)}>{title}</h3>
           {info != null ? <SettingsInfo label={title}>{info}</SettingsInfo> : null}
-          {error != null ? (
-            <span role="alert" {...stylex.props(styles.headError)}>
-              {error}
-            </span>
-          ) : null}
         </div>
         {hint ? <p {...stylex.props(surface.formGroupHint)}>{hint}</p> : null}
       </header>
@@ -190,30 +260,33 @@ export function Field({
   hint?: ReactNode;
   info?: ReactNode;
   icon?: ReactNode;
-  /** Inline validation message placed in the label row so revealing it causes no layout shift. */
+  /** Inline validation message shown directly beneath the control, replacing any hint in place. */
   error?: ReactNode;
   children: ReactNode;
 }) {
+  const hasError = error != null && error !== false && error !== '';
   return (
     <div {...stylex.props(styles.field)}>
       <div {...stylex.props(styles.fieldHead)}>
         {icon ? <span {...stylex.props(styles.fieldIcon)}>{icon}</span> : null}
-        <UiField.Label
-          id={labelId}
-          htmlFor={htmlFor}
-          className={stylex.props(styles.headLabel).className}
-        >
+        <UiField.Label id={labelId} htmlFor={htmlFor}>
           {label}
         </UiField.Label>
         {info != null ? <SettingsInfo label={label}>{info}</SettingsInfo> : null}
-        {error != null ? (
-          <span role="alert" {...stylex.props(styles.headError)}>
-            {error}
-          </span>
-        ) : null}
       </div>
-      {children}
-      {hint ? <p {...stylex.props(styles.fieldHint)}>{hint}</p> : null}
+      <div {...stylex.props(styles.fieldControl)}>
+        {children}
+        {hint ? (
+          <p
+            role={hasError ? 'alert' : undefined}
+            {...stylex.props(styles.fieldHint, hasError && styles.fieldHintError)}
+          >
+            {hasError ? error : hint}
+          </p>
+        ) : (
+          <FieldError message={error} />
+        )}
+      </div>
     </div>
   );
 }

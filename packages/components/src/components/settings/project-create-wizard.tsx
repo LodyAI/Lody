@@ -48,7 +48,7 @@ import {
   text,
 } from '@lody/ui/tokens/scales.stylex';
 import { settingsRecordsCard } from './compact-layout';
-import { FormMessage, Section } from './form-primitives';
+import { FieldError, FormMessage, Section } from './form-primitives';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 
 export type ProjectCreateWizardStep = 'kind' | 'machine' | 'sources' | 'details';
@@ -116,6 +116,7 @@ const styles = stylex.create({
   },
   choices: { display: 'flex', flexDirection: 'column', gap: space[2] },
   stack: { display: 'flex', flexDirection: 'column', gap: space[2] },
+  fieldStack: { display: 'flex', flexDirection: 'column', minWidth: 0 },
   // An answer is a raised card that goes down when pressed, the way a
   // secondary button does: lit from above, a contact shadow, no outline.
   choice: {
@@ -1104,83 +1105,96 @@ function DetailsStep({
     t(`settings.projectGroups.memberErrors.${code}`);
   return (
     <>
-      <Section
-        title={t('settings.projectGroups.form.name')}
-        error={
-          showNameRequired
-            ? t('settings.projectGroups.wizard.details.nameRequired', 'Give this project a name.')
-            : showNameTaken
-              ? t('settings.projectGroups.wizard.details.nameTaken')
-              : undefined
-        }
-      >
-        <Input
-          ref={nameRef}
-          autoFocus
-          autoComplete="off"
-          aria-label={t('settings.projectGroups.form.name')}
-          placeholder={t('settings.projectGroups.wizard.details.namePlaceholder')}
-          aria-invalid={showNameRequired || showNameTaken || undefined}
-          value={value.name}
-          onBlur={() => setNameTouched(true)}
-          onChange={(event) => onChange({ ...value, name: event.target.value })}
-        />
+      <Section title={t('settings.projectGroups.form.name')}>
+        <div {...stylex.props(styles.fieldStack)}>
+          <Input
+            ref={nameRef}
+            autoFocus
+            autoComplete="off"
+            aria-label={t('settings.projectGroups.form.name')}
+            placeholder={t('settings.projectGroups.wizard.details.namePlaceholder')}
+            aria-invalid={showNameRequired || showNameTaken || undefined}
+            value={value.name}
+            onBlur={() => setNameTouched(true)}
+            onChange={(event) => onChange({ ...value, name: event.target.value })}
+          />
+          <FieldError
+            message={
+              showNameRequired
+                ? t(
+                    'settings.projectGroups.wizard.details.nameRequired',
+                    'Give this project a name.'
+                  )
+                : showNameTaken
+                  ? t('settings.projectGroups.wizard.details.nameTaken')
+                  : undefined
+            }
+          />
+        </div>
       </Section>
 
       <Section
         title={t('settings.projectGroups.wizard.details.members', { count: value.members.length })}
-        error={
-          showMembersRequired
-            ? t(
-                'settings.projectGroups.wizard.details.membersRequired',
-                'Add at least one folder or repository.'
-              )
-            : undefined
-        }
       >
-        <div {...stylex.props(settingsRecordsCard, styles.fullHeight)}>
-          {value.members.map((member, index) => {
-            const code = validation.memberErrors.get(member.id);
-            const usage = usageOf(member);
-            return (
-              <div
-                key={member.id}
-                {...stylex.props(
-                  surface.line,
-                  index > 0 && surface.lineRuled,
-                  styles.row,
-                  styles.rowStatic
-                )}
-              >
-                <RowIcon
-                  icon={
-                    usage === 'inPlace' ? 'folder' : usage === 'localCopy' ? 'repository' : 'github'
-                  }
-                />
-                <span {...stylex.props(styles.rowBody)}>
-                  <span {...stylex.props(styles.rowName)}>{labelOf(member)}</span>
-                  <span {...stylex.props(styles.rowDetail)} title={detailOf(member)}>
-                    {code ? errorText(code) : (detailOf(member) ?? '')}
-                  </span>
-                </span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="small"
-                  icon
-                  aria-label={t('settings.projectGroups.wizard.details.remove', {
-                    name: labelOf(member),
-                  })}
-                  onClick={() => {
-                    onChange(removeProjectGroupMember(value, member.id, labelOf));
-                    onRemoved(keyOf(member));
-                  }}
+        <div {...stylex.props(styles.fieldStack)}>
+          <div {...stylex.props(settingsRecordsCard, styles.fullHeight)}>
+            {value.members.map((member, index) => {
+              const code = validation.memberErrors.get(member.id);
+              const usage = usageOf(member);
+              return (
+                <div
+                  key={member.id}
+                  {...stylex.props(
+                    surface.line,
+                    index > 0 && surface.lineRuled,
+                    styles.row,
+                    styles.rowStatic
+                  )}
                 >
-                  <X {...stylex.props(catalog.icon)} />
-                </Button>
-              </div>
-            );
-          })}
+                  <RowIcon
+                    icon={
+                      usage === 'inPlace'
+                        ? 'folder'
+                        : usage === 'localCopy'
+                          ? 'repository'
+                          : 'github'
+                    }
+                  />
+                  <span {...stylex.props(styles.rowBody)}>
+                    <span {...stylex.props(styles.rowName)}>{labelOf(member)}</span>
+                    <span {...stylex.props(styles.rowDetail)} title={detailOf(member)}>
+                      {code ? errorText(code) : (detailOf(member) ?? '')}
+                    </span>
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="small"
+                    icon
+                    aria-label={t('settings.projectGroups.wizard.details.remove', {
+                      name: labelOf(member),
+                    })}
+                    onClick={() => {
+                      onChange(removeProjectGroupMember(value, member.id, labelOf));
+                      onRemoved(keyOf(member));
+                    }}
+                  >
+                    <X {...stylex.props(catalog.icon)} />
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+          <FieldError
+            message={
+              showMembersRequired
+                ? t(
+                    'settings.projectGroups.wizard.details.membersRequired',
+                    'Add at least one folder or repository.'
+                  )
+                : undefined
+            }
+          />
         </div>
         {notice}
         {validation.memberErrors.size > 0 ? (
