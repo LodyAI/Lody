@@ -758,7 +758,69 @@ impl LoroSessionRunner {
         }
     }
 
-    /// Idempotently removes the on-disk git worktree owned by a permanently deleted root session.
+    /// Cleans up requester-private operation rows and legacy `sessionLaunchConfig`
+    /// Flock rows at most once per `(workspace, session)` per process once both
+    /// deletions succeed; retries on the next Meta change if either failed.
+    async fn cleanup_deleted_session_rows_once(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) {
+        let key = (workspace_id.0.clone(), session_id.to_string());
+        if self.cleaned_deleted_session_rows.lock().contains(&key) {
+            return;
+        }
+        let inbox = Arc::clone(&self.deps.inbox);
+        let dp = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let mid = self.deps.machine_id.0.clone();
+        let sid = session_id.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            let ops_res = inbox.delete_requester_session_operations(&sid);
+            if let Err(ref err) = ops_res {
+                lody_telemetry::tracing::debug!(
+                    session_id = %sid,
+                    error = %err,
+                    "loro_runner.deleted_session_operations_cleanup"
+                );
+            }
+            let flock_res = dp.delete_machine_flock_session_launch_config(&ws, &mid, &sid);
+            (ops_res.is_ok(), flock_res)
+        })
+        .await;
+        if let Ok((ops_ok, flock_res)) = res {
+            match flock_res {
+                Ok(deleted_launch_cfg) => {
+                    if deleted_launch_cfg {
+                        self.notify_room(
+                            &workspace_id.0,
+                            DataPlaneRoom::FlockDoc {
+                                flock_doc_id: format!(
+                                    "{}:mf:{}",
+                                    workspace_id.0, self.deps.machine_id.0
+                                ),
+                            },
+                        );
+                    }
+                    if ops_ok {
+                        self.cleaned_deleted_session_rows.lock().insert(key);
+                    }
+                }
+                Err(err) => {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %workspace_id.0,
+                        session_id = %session_id,
+                        error = %err,
+                        "loro_runner.deleted_session_launch_config_cleanup"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Idempotently removes leftover requester operation rows, legacy
+    /// `sessionLaunchConfig` Flock rows, and the on-disk git worktree owned by
+    /// a permanently deleted session.
     async fn cleanup_deleted_session_worktree(
         &self,
         workspace_id: &WorkspaceId,
@@ -767,6 +829,8 @@ impl LoroSessionRunner {
         if info.machine_id != self.deps.machine_id.0 {
             return;
         }
+        self.cleanup_deleted_session_rows_once(workspace_id, &info.session_id)
+            .await;
         // Child sessions inherit their parent's worktree and never own one.
         if info.parent_session_id.is_some() {
             return;
@@ -974,5 +1038,247 @@ fn parse_deleted_meta_info(
         last_canceled_turn: None,
         is_archived: true,
         is_deleted: true,
+    }
+}
+
+#[cfg(test)]
+mod deleted_row_cleanup_tests {
+    use super::*;
+    use crate::DaemonDependencies;
+    use crate::attachments::LocalSessionAttachmentStore;
+    use crate::test_support::{
+        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopProjects, NoopWorktree,
+    };
+    use crate::{SystemClock, SystemIdGenerator};
+    use lody_ports::{
+        ClockPort, DataPlaneDelta, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort,
+        EpochKeyMaterial, IdGeneratorPort, InboxStorePort, MachineId, ManagedArtifactSource,
+        PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionAttachmentPort,
+        SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
+        WorkspaceSecurityMode,
+    };
+    use parking_lot::RwLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct StubEngine;
+    impl EnginePort for StubEngine {
+        fn is_connected(&self) -> bool {
+            false
+        }
+        fn read_workspace_security_mode(
+            &self,
+            _: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            Ok(WorkspaceSecurityMode::Plaintext)
+        }
+        fn read_session_meta(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<SessionMetaSnapshot>> {
+            Ok(None)
+        }
+        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+            Ok(())
+        }
+        fn promote_next_queued_draft(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<QueuedDraftItem>> {
+            Ok(None)
+        }
+        fn set_message_queue_paused(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn install_workspace_epoch_keys(
+            &self,
+            _: &WorkspaceId,
+            _: &[EpochKeyMaterial],
+        ) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct CountingInbox {
+        calls: AtomicUsize,
+        fail_next: AtomicBool,
+    }
+    impl InboxStorePort for CountingInbox {
+        fn store_name(&self) -> &'static str {
+            "counting"
+        }
+        fn admit_turn(
+            &self,
+            _: &lody_ports::AdmittedTurnInput,
+        ) -> PortResult<lody_ports::AdmissionVerdict> {
+            unreachable!()
+        }
+        fn claim_next_runnable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<lody_ports::AdmittedTurnInput>> {
+            Ok(None)
+        }
+        fn update_submission_stage(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &lody_ports::TurnId,
+            _: lody_ports::SubmissionStage,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn is_inbox_paused(&self, _: &WorkspaceId, _: &SessionId) -> PortResult<bool> {
+            Ok(false)
+        }
+        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+            Ok(())
+        }
+        fn delete_requester_session_operations(&self, _: &str) -> PortResult<usize> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(PortError::new(PortErrorKind::Unavailable, "transient"));
+            }
+            Ok(1)
+        }
+    }
+
+    struct CountingDataPlane {
+        calls: AtomicUsize,
+        fail_next: AtomicBool,
+    }
+    impl DataPlaneSyncPort for CountingDataPlane {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn delete_machine_flock_session_launch_config(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: &str,
+        ) -> PortResult<bool> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(PortError::new(PortErrorKind::Unavailable, "transient"));
+            }
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn deleted_session_row_cleanup_runs_once_per_session_and_retries_after_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let mid = MachineId("m-clean".to_string());
+        let inbox = Arc::new(CountingInbox {
+            calls: AtomicUsize::new(0),
+            fail_next: AtomicBool::new(false),
+        });
+        let dp = Arc::new(CountingDataPlane {
+            calls: AtomicUsize::new(0),
+            fail_next: AtomicBool::new(false),
+        });
+        let attachments: Arc<dyn SessionAttachmentPort> =
+            Arc::new(LocalSessionAttachmentStore::new(
+                mid.0.clone(),
+                dir.path().to_path_buf(),
+                Arc::clone(&clock),
+                Arc::clone(&ids),
+            ));
+        let deps = Arc::new(DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: dir.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(StubEngine),
+            history: Arc::new(NoopHistory),
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(NoopProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(NoopDiff),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(NoopAcp),
+            pty: Arc::new(UnavailablePtyPort),
+            worktree: Arc::new(NoopWorktree),
+            backend: None,
+            clock,
+            ids,
+        });
+        let runner = LoroSessionRunner::new(
+            deps,
+            Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
+            attachments,
+            Arc::new(RwLock::new(None)),
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let ws = WorkspaceId("ws-del".to_string());
+
+        // Succeeds on first call; second Meta change must not touch either store again.
+        runner
+            .cleanup_deleted_session_rows_once(&ws, "sess-1")
+            .await;
+        runner
+            .cleanup_deleted_session_rows_once(&ws, "sess-1")
+            .await;
+        assert_eq!(inbox.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 1);
+
+        // If one deletion fails, the next Meta change retries; once both succeed, it stops.
+        dp.fail_next.store(true, Ordering::SeqCst);
+        runner
+            .cleanup_deleted_session_rows_once(&ws, "sess-2")
+            .await;
+        assert_eq!(inbox.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 2);
+
+        runner
+            .cleanup_deleted_session_rows_once(&ws, "sess-2")
+            .await;
+        assert_eq!(inbox.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 3);
+
+        runner
+            .cleanup_deleted_session_rows_once(&ws, "sess-2")
+            .await;
+        assert_eq!(inbox.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(dp.calls.load(Ordering::SeqCst), 3);
     }
 }

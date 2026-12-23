@@ -2329,6 +2329,11 @@ impl InboxStorePort for SqliteStore {
         operations::list_active_operations(&conn)
     }
 
+    fn delete_requester_session_operations(&self, requester_session_id: &str) -> PortResult<usize> {
+        let mut conn = self.conn.lock();
+        operations::delete_requester_session_operations(&mut conn, requester_session_id)
+    }
+
     fn find_session_workspace(&self, session_id: &SessionId) -> PortResult<Option<WorkspaceId>> {
         if session_id.0.trim().is_empty() {
             return Ok(None);

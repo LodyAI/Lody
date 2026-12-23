@@ -2507,6 +2507,17 @@ pub trait DataPlaneSyncPort: Send + Sync {
     fn republish_machine_agents(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
         Ok(false)
     }
+    /// Removes a legacy `["sessionLaunchConfig", session_id]` row from this machine's
+    /// `MachineFlock` document when a session is permanently deleted. Returns `Ok(true)`
+    /// iff a row existed and was deleted.
+    fn delete_machine_flock_session_launch_config(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _session_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

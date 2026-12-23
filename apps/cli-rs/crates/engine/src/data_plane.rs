@@ -2558,6 +2558,23 @@ impl DataPlaneSyncPort for LoroEngineHub {
         LoroEngineHub::republish_machine_agents(self, workspace_id)
     }
 
+    fn delete_machine_flock_session_launch_config(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        session_id: &str,
+    ) -> PortResult<bool> {
+        let mf_room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
+        if self
+            .flock_get_optional(workspace_id, &mf_room, &["sessionLaunchConfig", session_id])?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        self.flock_delete(workspace_id, &mf_room, &["sessionLaunchConfig", session_id])?;
+        Ok(true)
+    }
+
     fn repair_user_turn_status_if_matches(
         &self,
         workspace_id: &WorkspaceId,
@@ -2838,6 +2855,48 @@ mod tests {
             hub.flock_get_optional(&ws, &RoomKey::meta(), &["e", "machine-m-restore"])
                 .expect("read after restore"),
             Some(json!(true))
+        );
+    }
+
+    #[test]
+    fn delete_machine_flock_session_launch_config_removes_only_target_row() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-del".into()));
+        let ws = WorkspaceId("ws-del".into());
+        let mf = RoomKey::flock("ws-del:mf:m-del");
+
+        hub.flock_put(
+            &ws,
+            &mf,
+            &["sessionLaunchConfig", "sess-del"],
+            &json!({ "env": {} }),
+        )
+        .expect("put del");
+        hub.flock_put(
+            &ws,
+            &mf,
+            &["sessionLaunchConfig", "sess-keep"],
+            &json!({ "env": {} }),
+        )
+        .expect("put keep");
+
+        assert!(
+            hub.delete_machine_flock_session_launch_config(&ws, "m-del", "sess-del")
+                .expect("delete")
+        );
+        // Second call is idempotent no-op.
+        assert!(
+            !hub.delete_machine_flock_session_launch_config(&ws, "m-del", "sess-del")
+                .expect("idempotent")
+        );
+        assert_eq!(
+            hub.flock_get_optional(&ws, &mf, &["sessionLaunchConfig", "sess-del"])
+                .expect("read del"),
+            None
+        );
+        assert!(
+            hub.flock_get_optional(&ws, &mf, &["sessionLaunchConfig", "sess-keep"])
+                .expect("read keep")
+                .is_some()
         );
     }
 }
