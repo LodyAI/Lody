@@ -687,7 +687,14 @@ async fn delete_local_project_unreferenced_archives_sessions_confirms_and_preser
             .state,
         "unknown"
     );
-    assert!(term_count.load(Ordering::SeqCst) >= 1);
+    // Archive retires the agent process in the background.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while term_count.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the archived session's agent is terminated");
 
     // Disk files are never deleted or cleaned up.
     assert_eq!(std::fs::read_to_string(&repo_file).unwrap(), "keep repo\n");
