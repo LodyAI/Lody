@@ -247,6 +247,18 @@ impl LoroSessionRunner {
                 if self.shutdown_token.is_cancelled() {
                     return;
                 }
+                {
+                    let dp_r = Arc::clone(&self.data_plane);
+                    let ws_r = workspace_id.clone();
+                    let mid_r = mid.clone();
+                    if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
+                        dp_r.restore_machine_document(&ws_r, &mid_r)
+                    })
+                    .await
+                    {
+                        self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
+                    }
+                }
                 if self
                     .meta_lifecycle
                     .take_legacy_discard_token(&workspace_id.0)
