@@ -598,13 +598,15 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let gl_next = gitlab_bg.maybe_start(
-                    &rt_clone,
-                    &ws_clone,
-                    &supervisor_spawner,
-                    &wake_notify,
-                    now_ms,
-                );
+                let gl_next = gitlab_bg
+                    .maybe_start(
+                        &rt_clone,
+                        &ws_clone,
+                        &supervisor_spawner,
+                        &wake_notify,
+                        now_ms,
+                    )
+                    .await;
                 let pr_targets = collect_workspace_pr_poll_targets(&rt_clone, &ws_clone).await;
                 let gh_status_next = if pr_targets.is_empty() {
                     None

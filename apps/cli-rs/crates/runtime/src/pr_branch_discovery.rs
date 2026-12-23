@@ -367,7 +367,7 @@ fn active_demand_sessions(
     active
 }
 
-async fn collect_discovery_targets(
+pub(crate) async fn collect_discovery_targets(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
     provider_filter: &str,

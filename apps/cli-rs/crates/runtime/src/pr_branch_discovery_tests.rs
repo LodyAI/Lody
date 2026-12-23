@@ -734,3 +734,119 @@ async fn http_github_client_discovery_falls_back_to_rest_and_filters_fork_prs() 
     assert_eq!(found[0].pr_number, 6);
     server.abort();
 }
+
+#[tokio::test]
+async fn gitlab_bg_poller_starts_immediately_when_new_mr_link_appears() {
+    let tmp = TempDir::new().unwrap();
+    let seen_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_h = Arc::clone(&seen_bodies);
+    let (base_url, server) = spawn_http_mock(move |method, path, body| {
+        if method == "POST" && path == "/api/graphql" {
+            seen_h.lock().push(body.to_owned());
+            return (
+                200,
+                json!({
+                    "data": {
+                        "project": {
+                            "id": "gid://gitlab/Project/7",
+                            "fullPath": "grp/app",
+                            "statusMrs": { "nodes": [] }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        (404, "{}".to_owned())
+    })
+    .await;
+
+    let gh_client = Arc::new(StubGithubClient {
+        seen_queries: Arc::new(Mutex::new(Vec::new())),
+        results: Arc::new(Mutex::new(Vec::new())),
+        on_call: None,
+    });
+    let (rt, hub, _) = make_runtime(&tmp, gh_client);
+    let data_dir = rt.project_catalog_data_dir.clone().unwrap();
+    let store = GitHostStore::new(
+        data_dir.clone(),
+        Arc::new(VirtualClock::new(1_700_000_000_000)),
+    )
+    .with_overrides(BTreeMap::new(), data_dir, true);
+    store
+        .upsert_instance(&GitHostUpsertInput {
+            id: None,
+            kind: Some(GitHostKind::Gitlab),
+            base_url: base_url.clone(),
+            display_name: None,
+            ssh_hosts: None,
+            auth_mode: Some(GitHostAuthMode::Pat),
+            env_var: None,
+            token: Some(Some("glpat-test".to_owned())),
+            tls: None,
+        })
+        .unwrap();
+
+    let ws = WorkspaceId("ws-gl-wake".to_owned());
+    let mr1 = format!("{base_url}/grp/app/-/merge_requests/1");
+    let mr2 = format!("{base_url}/grp/app/-/merge_requests/2");
+    seed_session(
+        &hub,
+        &ws,
+        "s-mr",
+        json!({
+            "machineId": "mach_disc",
+            "userId": "u1",
+            "pullRequests": [{ "url": mr1, "status": "open" }]
+        }),
+    );
+
+    let bg = crate::gitlab_mr_poller::GitLabBgPoller::default();
+    let scope = crate::TaskScope::root("gl-bg-wake-test");
+    let spawner = scope.spawner();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let now_ms = 1_700_000_000_000;
+
+    // 1. Initial pass polls MR !1.
+    assert_eq!(
+        bg.maybe_start(&rt, &ws, &spawner, &wake, now_ms).await,
+        None
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
+        .await
+        .expect("initial pass finishes");
+    assert_eq!(seen_bodies.lock().len(), 1);
+    assert!(seen_bodies.lock()[0].contains("\"1\""));
+
+    // 2. No target change before due time returns future due without starting a new pass.
+    let due = bg
+        .maybe_start(&rt, &ws, &spawner, &wake, now_ms + 1_000)
+        .await;
+    assert!(due.is_some_and(|d| d > now_ms + 1_000));
+    assert_eq!(seen_bodies.lock().len(), 1);
+
+    // 3. Linking a new MR (!2) before due time starts a pass immediately.
+    let mut patch = BTreeMap::new();
+    patch.insert(
+        "pullRequests".to_owned(),
+        json!([
+            { "url": mr1, "status": "open" },
+            { "url": mr2, "status": "open" }
+        ]),
+    );
+    hub.update_loro_session_meta_fields(&ws, "s-mr", &patch)
+        .unwrap();
+    assert_eq!(
+        bg.maybe_start(&rt, &ws, &spawner, &wake, now_ms + 2_000)
+            .await,
+        None
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
+        .await
+        .expect("new MR pass finishes");
+    assert_eq!(seen_bodies.lock().len(), 2);
+    assert!(seen_bodies.lock()[1].contains("\"2\""));
+
+    scope.shutdown(std::time::Duration::from_secs(2)).await;
+    server.abort();
+}
