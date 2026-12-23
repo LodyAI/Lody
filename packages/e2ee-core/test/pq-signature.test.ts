@@ -56,6 +56,7 @@ import {
 } from '../src/internal/crypto/pq-signature-wasm';
 import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
 import hpke from './hpke-vector.json';
+import boundary from './pq-boundary-vector.json';
 import independent from './pq-signature-vector.json';
 import rfc from './rfc10073-composite-vector.json';
 
@@ -254,6 +255,19 @@ describe('ML-DSA-65 against RFC 10073 and an independent implementation', () => 
     expect(
       ml_dsa65.verify(hedged, message, reference.publicKey, { context: COMPOSITE_LABEL })
     ).toBe(true);
+  });
+});
+
+describe('published boundary vectors (pq-boundary-vector.json)', () => {
+  it.each(boundary.mldsa65Verify)('ML-DSA-65 $name: valid = $valid', (v) => {
+    const key = fromHex(boundary.mldsa65Keys[v.pk]!);
+    expect(wasmMlDsa65Verify(key, fromHex(v.sig), fromHex(v.ctx), fromHex(v.msg))).toBe(v.valid);
+  });
+
+  it('accepts exactly the P-384 points an independent model accepts', () => {
+    const accepts = (xy: string) => p384PublicKeyValid(fromHex(`04${xy}`));
+    expect(boundary.p384PublicKeysXY.valid.filter((xy) => !accepts(xy))).toEqual([]);
+    expect(boundary.p384PublicKeysXY.invalid.filter(accepts)).toEqual([]);
   });
 });
 
