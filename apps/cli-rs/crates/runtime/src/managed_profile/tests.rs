@@ -788,6 +788,8 @@ async fn synced_turn_config_refuses_codex_auth_provider() {
         branch_name: None,
         parent_session_id: None,
         repo_full_name: None,
+        gitlab_base_url: None,
+        gitlab_repo_path: None,
         acp_session_id: None,
         history_backend: None,
         message_queue_updated_at: None,
@@ -1104,6 +1106,7 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         None,
         Arc::clone(&sink),
         false,
+        Vec::new(),
     )
     .await
     .expect("start launches");
@@ -1177,6 +1180,7 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         None,
         Arc::clone(&sink),
         true,
+        Vec::new(),
     )
     .await
     .expect("resume launches");
@@ -1195,6 +1199,7 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         },
         None,
         Arc::clone(&sink),
+        Vec::new(),
     )
     .await
     .expect("fork launches");
