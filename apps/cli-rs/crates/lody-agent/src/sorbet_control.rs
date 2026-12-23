@@ -357,6 +357,7 @@ mod tests {
     use super::*;
 
     /// Runs the port against `script` standing in for the bundled helper.
+    #[allow(clippy::disallowed_methods)] // The test needs the real `node` from PATH.
     fn control(dir: &Path, script: &str) -> NodeSorbetControl {
         std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).expect("manifest");
         std::fs::write(dir.join(HELPER_FILE), script).expect("helper");
