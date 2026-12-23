@@ -54,7 +54,7 @@ use lody_kernel::{
 use lody_ports::{
     AcpSessionPort, AgentConfigRecord, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     LoroMetaSessionInfo, LoroPendingUserTurn, McpServerMount, PortResult, SessionAttachmentPort,
-    SessionId, SessionLiveStatus, WorkspaceId,
+    SessionId, SessionLiveStatus, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, emit_parity_event, session_turn_span,
