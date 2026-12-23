@@ -104,6 +104,11 @@ export interface HostControlLike {
   stopDaemon?(params?: DaemonStopParams): Promise<DaemonStopResult>
   shutdownServer?(params: ServerShutdownParams): Promise<ServerShutdownResult>
   mintUiToken(params?: { windowLabel?: string; ttlMs?: number }): Promise<{ uiToken: string }>
+  request?<TResult = unknown>(
+    method: string,
+    params?: unknown,
+    options?: { timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<TResult>
   close(reason?: string): void
 }
 
@@ -457,6 +462,51 @@ export class AppServerRuntime {
   isE2eeCutoverActive(): boolean {
     const cutover = this.getCutoverSwitch()
     return cutover.enabled && cutover.modules.e2eeRuntime && this.isHostControlActive
+  }
+
+  /**
+   * Counts-only diagnostics matching `NativeEngineDiagnosticsSchema` for Bug Reports.
+   * Queries `daemon/debug-snapshot` on the already-active `lody-app-server` and never
+   * starts a host or exposes paths, messages, or identifiers.
+   */
+  async collectDiagnostics(_workspaceId: string) {
+    if (!this.isHostControlActive || !this.hostControl) return null
+    const cutover = this.getCutoverSwitch()
+    const snapshot = this.hostControl.request
+      ? await this.hostControl
+          .request<{ readonly version?: string }>('daemon/debug-snapshot', {}, { timeoutMs: 5_000 })
+          .catch(() => null)
+      : null
+    const rawVersion =
+      typeof snapshot?.version === 'string'
+        ? snapshot.version
+        : typeof this.runningServerVersion === 'string'
+          ? this.runningServerVersion
+          : undefined
+    const version =
+      rawVersion && /^[A-Za-z0-9._:/-]{1,64}$/.test(rawVersion) ? rawVersion : undefined
+    const source =
+      cutover.source === 'environment' ||
+      cutover.source === 'setting' ||
+      cutover.source === 'default'
+        ? cutover.source
+        : 'default'
+    return {
+      version: 1 as const,
+      switch: {
+        workspaceMeta: cutover.modules.workspaceMeta,
+        encrypted: cutover.modules.e2eeRuntime,
+        source: source as 'environment' | 'setting' | 'default'
+      },
+      ...(version ? { engine: { version, build: 'app-server', protocolVersion: 1 } } : {}),
+      connection: (snapshot ? 'connected' : 'reconnecting') as 'connected' | 'reconnecting',
+      events: {},
+      workspace: {
+        attached: Boolean(snapshot),
+        remotes: []
+      },
+      hostLog: []
+    }
   }
 
   getStatus(): AppServerBridgeStatus {
