@@ -9646,5 +9646,7 @@
   "settings.keyboardShortcuts.customRange": "Personnalisé",
   "settings.keyboardShortcuts.customRangeCount": "Personnalisés : {{count}}",
   "settings.keyboardShortcuts.resetTooltip": "Réinitialiser par défaut",
-  "settings.keyboardShortcuts.reset": "Réinitialiser"
+  "settings.keyboardShortcuts.reset": "Réinitialiser",
+  "sessions.status.settledToast": "Session clôturée",
+  "sessions.status.archivedToast": "Session archivée"
 }

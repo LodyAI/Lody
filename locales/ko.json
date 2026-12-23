@@ -9646,5 +9646,7 @@
   "settings.keyboardShortcuts.customRange": "사용자 지정",
   "settings.keyboardShortcuts.customRangeCount": "{{count}}개 사용자 지정됨",
   "settings.keyboardShortcuts.resetTooltip": "기본값으로 초기화",
-  "settings.keyboardShortcuts.reset": "초기화"
+  "settings.keyboardShortcuts.reset": "초기화",
+  "sessions.status.settledToast": "세션을 완료로 표시했습니다",
+  "sessions.status.archivedToast": "세션을 보관했습니다"
 }

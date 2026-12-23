@@ -9646,5 +9646,7 @@
   "settings.keyboardShortcuts.customRange": "カスタム",
   "settings.keyboardShortcuts.customRangeCount": "{{count}} 件カスタマイズ済み",
   "settings.keyboardShortcuts.resetTooltip": "デフォルトに戻す",
-  "settings.keyboardShortcuts.reset": "リセット"
+  "settings.keyboardShortcuts.reset": "リセット",
+  "sessions.status.settledToast": "セッションを完了にしました",
+  "sessions.status.archivedToast": "セッションをアーカイブしました"
 }

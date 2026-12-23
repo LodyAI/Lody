@@ -9792,5 +9792,7 @@
   "settings.keyboardShortcuts.customRange": "Изменено",
   "settings.keyboardShortcuts.customRangeCount": "Изменено: {{count}}",
   "settings.keyboardShortcuts.resetTooltip": "Сбросить по умолчанию",
-  "settings.keyboardShortcuts.reset": "Сбросить"
+  "settings.keyboardShortcuts.reset": "Сбросить",
+  "sessions.status.settledToast": "Сессия завершена",
+  "sessions.status.archivedToast": "Сессия архивирована"
 }

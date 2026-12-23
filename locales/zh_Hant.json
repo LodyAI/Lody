@@ -9646,5 +9646,7 @@
   "settings.keyboardShortcuts.customRange": "自訂",
   "settings.keyboardShortcuts.customRangeCount": "已自訂 {{count}} 項",
   "settings.keyboardShortcuts.resetTooltip": "重設為預設值",
-  "settings.keyboardShortcuts.reset": "重設"
+  "settings.keyboardShortcuts.reset": "重設",
+  "sessions.status.settledToast": "工作階段已完成",
+  "sessions.status.archivedToast": "工作階段已封存"
 }
