@@ -439,8 +439,9 @@ fn parse_git_patch_headers(patch_text: &str) -> Vec<TurnFileEvidenceEvent> {
         }
     };
 
-    for line in patch_text.lines() {
-        if line.starts_with("diff --git ") {
+    for line in patch_text.split('\n') {
+        let header = line.strip_suffix('\r').unwrap_or(line);
+        if header.starts_with("diff --git ") {
             flush(
                 &mut out,
                 &mut current_old,
@@ -453,13 +454,13 @@ fn parse_git_patch_headers(patch_text: &str) -> Vec<TurnFileEvidenceEvent> {
             continue;
         }
         section_lines.push(line);
-        if let Some(rest) = line.strip_prefix("rename from ") {
+        if let Some(rest) = header.strip_prefix("rename from ") {
             rename_from = normalize_patch_path(rest);
-        } else if let Some(rest) = line.strip_prefix("rename to ") {
+        } else if let Some(rest) = header.strip_prefix("rename to ") {
             rename_to = normalize_patch_path(rest);
-        } else if let Some(rest) = line.strip_prefix("--- ") {
+        } else if let Some(rest) = header.strip_prefix("--- ") {
             current_old = normalize_patch_path(rest).map(|p| strip_git_prefix(&p, "a/"));
-        } else if let Some(rest) = line.strip_prefix("+++ ") {
+        } else if let Some(rest) = header.strip_prefix("+++ ") {
             current_new = normalize_patch_path(rest).map(|p| strip_git_prefix(&p, "b/"));
         }
     }

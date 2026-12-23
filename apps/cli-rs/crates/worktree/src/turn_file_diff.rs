@@ -327,20 +327,25 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize)> {
 
 fn parse_single_file_hunks(patch_text: &str) -> Option<Vec<ParsedHunk>> {
     let mut hunks = Vec::new();
-    let mut lines = patch_text.lines().peekable();
+    let raw_lines = patch_text
+        .strip_suffix('\n')
+        .unwrap_or(patch_text)
+        .split('\n');
+    let mut lines = raw_lines.peekable();
     let mut file_headers = 0usize;
     while let Some(line) = lines.next() {
-        if line.starts_with("diff --git ") {
+        let header = line.strip_suffix('\r').unwrap_or(line);
+        if header.starts_with("diff --git ") {
             file_headers += 1;
             if file_headers > 1 {
                 return None;
             }
             continue;
         }
-        if !line.starts_with("@@ ") {
+        if !header.starts_with("@@ ") {
             continue;
         }
-        let (old_count, new_start, new_count) = parse_hunk_header(line)?;
+        let (old_count, new_start, new_count) = parse_hunk_header(header)?;
         let mut hunk_lines: Vec<(HunkOp, String)> = Vec::new();
         let mut seen_old = 0usize;
         let mut seen_new = 0usize;
@@ -350,7 +355,8 @@ fn parse_single_file_hunks(patch_text: &str) -> Option<Vec<ParsedHunk>> {
 
         while seen_old < old_count || seen_new < new_count {
             let body_line = lines.next()?;
-            if body_line.starts_with("\\ No newline at end of file") {
+            let body_meta = body_line.strip_suffix('\r').unwrap_or(body_line);
+            if body_meta.starts_with("\\ No newline at end of file") {
                 match last_op {
                     Some(HunkOp::Context) => {
                         old_has_nl = false;
@@ -379,7 +385,8 @@ fn parse_single_file_hunks(patch_text: &str) -> Option<Vec<ParsedHunk>> {
             }
         }
         while let Some(next_line) = lines.peek().copied() {
-            if next_line.starts_with("\\ No newline at end of file") {
+            let next_meta = next_line.strip_suffix('\r').unwrap_or(next_line);
+            if next_meta.starts_with("\\ No newline at end of file") {
                 lines.next();
                 match last_op {
                     Some(HunkOp::Context) => {
@@ -439,20 +446,19 @@ pub(crate) fn reconstruct_old_text_from_unified_diff(
 ) -> Option<String> {
     let hunks = parse_single_file_hunks(unified_diff)?;
     if hunks.is_empty() {
-        if is_delete
-            && unified_diff
-                .lines()
-                .any(|l| l.starts_with("deleted file mode "))
-        {
+        let header_has = |prefix: &str| {
+            unified_diff
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .any(|l| l.starts_with(prefix))
+        };
+        if is_delete && header_has("deleted file mode ") {
             return Some(String::new());
         }
         if !is_delete && allow_pure_rename {
             let pure = unified_diff.trim().is_empty()
-                || unified_diff
-                    .lines()
-                    .any(|l| l.starts_with("similarity index 100%"))
-                || (unified_diff.lines().any(|l| l.starts_with("rename from "))
-                    && unified_diff.lines().any(|l| l.starts_with("rename to ")));
+                || header_has("similarity index 100%")
+                || (header_has("rename from ") && header_has("rename to "));
             if pure {
                 return Some(current_text.to_string());
             }

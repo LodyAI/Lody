@@ -1100,3 +1100,71 @@ async fn plain_folder_mismatched_unified_diff_skips_file_without_failing_turn() 
     let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
     assert!(file_diff_map(&entry).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_folder_crlf_unified_diff_update_gives_exact_counts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let plain_dir = tmp.path().join("plain-crlf");
+    fs::create_dir_all(&plain_dir).expect("create plain");
+    fs::write(plain_dir.join("win.txt"), "alpha\r\nbeta_new\r\ngamma\r\n").expect("write crlf");
+
+    let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
+    let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
+    let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
+    let ws = WorkspaceId("ws-crlf".into());
+    let sid = "s-crlf";
+    let tid = "t-crlf";
+    let aid = "assistant-t-crlf";
+
+    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
+    let crlf_patch = concat!(
+        "--- a/win.txt\r\n",
+        "+++ b/win.txt\r\n",
+        "@@ -1,3 +1,3 @@\r\n",
+        " alpha\r\n",
+        "-beta\r\n",
+        "+beta_new\r\n",
+        " gamma\r\n",
+    );
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-crlf",
+        "completed",
+        Some("edit"),
+        None,
+        Some(json!({
+            "changes": {
+                "win.txt": { "type": "update", "unified_diff": crlf_patch },
+            }
+        })),
+        None,
+    );
+
+    runner
+        .run_settling(
+            &ws,
+            sid,
+            tid,
+            aid,
+            Generation(1),
+            TurnTerminalReason::Completed,
+            TurnOutcome::Completed,
+            completed_ctx(false),
+            None,
+            Some(plain_dir),
+            &slot,
+            &sink,
+            true,
+        )
+        .await;
+
+    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
+    let diffs = file_diff_map(&entry);
+    assert_eq!(
+        diffs.get("win.txt"),
+        Some(&(1, 1)),
+        "CRLF unified_diff must keep \\r in hunk lines: {diffs:?}"
+    );
+}
