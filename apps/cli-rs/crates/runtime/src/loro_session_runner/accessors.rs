@@ -729,6 +729,10 @@ impl LoroSessionRunner {
         *self.preview_cleanup.write() = Some(cb);
     }
 
+    pub(crate) fn set_host_instance(&self, host_instance: String) {
+        *self.host_instance.write() = Some(host_instance);
+    }
+
     pub(crate) fn close_session_preview(&self, workspace_id: &WorkspaceId, session_id: &str) {
         let Some(cb) = self.preview_cleanup.read().clone() else {
             return;

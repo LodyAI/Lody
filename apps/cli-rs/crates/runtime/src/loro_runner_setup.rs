@@ -50,6 +50,7 @@ impl DaemonRuntime {
             }
         });
         runner.set_supervisor_wake_callback(Arc::clone(&wake));
+        runner.set_host_instance(self.code_collab_v3_host_instance.clone());
         let preview_worker = Arc::downgrade(&self.preview_worker);
         let preview_ctx = crate::web_preview::LaunchContext::from_runtime(self);
         let preview_engine = Arc::clone(&self.deps.engine);

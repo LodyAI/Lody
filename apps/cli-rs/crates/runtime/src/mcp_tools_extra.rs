@@ -108,20 +108,17 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<()> {
-        self.deps.pty.close_session_terminals(session_id);
-        self.preview_worker.close_session_if_running(
-            self,
-            workspace_id,
-            session_id,
-            "session_ended",
-        );
-        crate::app_service::mcp_simulator_runtime::close_ios_simulator_session(
-            self,
-            workspace_id,
-            session_id,
-        );
-        crate::app_service::mcp_simulator_runtime::close_android_emulator_session(
-            self,
+        crate::session_cleanup::close_session_local_resources(
+            &*self.deps.pty,
+            || {
+                self.preview_worker.close_session_if_running(
+                    self,
+                    workspace_id,
+                    session_id,
+                    "session_ended",
+                );
+            },
+            Some(&self.code_collab_v3_host_instance),
             workspace_id,
             session_id,
         );
