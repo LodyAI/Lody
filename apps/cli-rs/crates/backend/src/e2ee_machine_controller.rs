@@ -2620,6 +2620,14 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
         )
     }
 
+    async fn verify_machine_registration(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+    ) -> PortResult<()> {
+        self.verify_paired_machine(workspace_id, machine_id).await
+    }
+
     async fn fetch_e2ee_content_streams_token(
         &self,
         workspace_id: &str,

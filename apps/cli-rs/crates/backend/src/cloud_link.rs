@@ -138,6 +138,17 @@ pub trait E2eeWorkspaceAccessProvider: Send + Sync {
     /// Returns `Ok(true)` only when outbound sealed writes are allowed (`Unlocked` with `!sealing_held`).
     fn allows_remote_writes(&self, workspace_id: &str) -> PortResult<bool>;
 
+    /// Check the admitted machine before publishing its encrypted workspace presence.
+    async fn verify_machine_registration(
+        &self,
+        _workspace_id: &str,
+        _machine_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "encrypted machine authorization unavailable",
+        ))
+    }
+
     /// Mints an E2EE `lody-ec` streams token via `e2eeContent:contentStreamsToken`.
     async fn fetch_e2ee_content_streams_token(
         &self,

@@ -290,6 +290,77 @@ impl E2eeMachineLifecycleController {
         ))
     }
 
+    /// Encrypted mounts have already obtained a credential-scoped Streams grant.
+    /// A remote host also needs a live service binding to this machine and genesis.
+    pub(super) async fn verify_paired_machine(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+    ) -> PortResult<()> {
+        use super::{
+            ACTIVATION_FILE, E2eeWorkspaceAccessProvider, REMOTE_BOOTSTRAP_FILE, SecretString,
+        };
+        if machine_id != self.cfg.machine_id || !self.allows_remote_pulls(workspace_id)? {
+            return Err(PortError::auth_revoked(
+                "encrypted machine binding is not active",
+            ));
+        }
+        let slot = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(|| PortError::auth_revoked("encrypted machine is not mounted"))?;
+        let (account, genesis, device, credential) = {
+            let w = slot.lock();
+            (
+                w.account_id.clone(),
+                w.genesis_hash,
+                w.device_id,
+                SecretString::new(hex::encode(*w.device_credential)),
+            )
+        };
+        let dir = identity_directory(&self.cfg.data_dir, &account, workspace_id)?;
+        if dir.join(REMOTE_BOOTSTRAP_FILE).try_exists().map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                "cannot inspect machine bootstrap",
+                e,
+            )
+        })? {
+            self.machine_backend
+                .pairing_bootstrap(workspace_id, &credential, machine_id)
+                .await?
+                .verify_workspace_scope(Some(&account), workspace_id, Some(genesis))?;
+        } else {
+            // A locally paired host has an activation receipt instead of a remote
+            // service bootstrap. Require it to match the mounted device that
+            // obtained the workspace grant, even if a bootstrap file disappeared.
+            let activation: serde_json::Value = fs::read(dir.join(ACTIVATION_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .ok_or_else(|| PortError::auth_revoked("missing machine activation"))?;
+            if activation["accountId"] != account
+                || activation["workspaceId"] != workspace_id
+                || activation["machineId"] != machine_id
+                || activation["deviceId"] != hex::encode(device)
+                || activation["genesisHash"] != hex::encode(genesis)
+            {
+                return Err(PortError::auth_revoked("machine activation mismatch"));
+            }
+        }
+        if !self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+            || !self.allows_remote_pulls(workspace_id)?
+        {
+            return Err(PortError::auth_revoked("encrypted machine binding changed"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn load_or_prepare_remote_material(
         &self,
         prep_req: &LocalE2eePrepareRequestV2,
