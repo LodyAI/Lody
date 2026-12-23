@@ -2554,6 +2554,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         Ok(true)
     }
 
+    fn republish_machine_agents(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+        LoroEngineHub::republish_machine_agents(self, workspace_id)
+    }
+
     fn repair_user_turn_status_if_matches(
         &self,
         workspace_id: &WorkspaceId,

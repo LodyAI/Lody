@@ -2500,6 +2500,13 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
+
+    /// Re-publishes this machine's authoritative private Agent configs to its
+    /// shared `MachineFlock` document whenever another client modified or
+    /// removed published rows. Returns `Ok(true)` if any row changed.
+    fn republish_machine_agents(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
