@@ -298,6 +298,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
 
     fn acp_binary_status(&self, agent_type: &str) -> PortResult<AcpBinaryStatus> {
         Ok(managed_runtime::query_acp_binary_status(
+            &self.in_flight,
             &self.install_root,
             agent_type,
         ))

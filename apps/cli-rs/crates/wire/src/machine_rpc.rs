@@ -150,6 +150,8 @@ pub struct MachineStatusParams {
 #[serde(rename_all = "camelCase")]
 pub struct MachineAcpBinaryStatusParams {
     pub agent_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_runtime_update: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
