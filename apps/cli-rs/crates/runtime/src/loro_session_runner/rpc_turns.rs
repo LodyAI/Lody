@@ -137,11 +137,15 @@ impl LoroSessionRunner {
         removed
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_mcp_turn_context(
         &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
         workspace_encrypted: bool,
         meta: &lody_ports::LoroMetaSessionInfo,
         turn: &LoroPendingUserTurn,
+        raw_entry: Option<&serde_json::Value>,
         from_verified_rpc: bool,
     ) -> crate::mcp_mounts::McpTurnContext {
         let trimmed_uid = turn
@@ -149,14 +153,47 @@ impl LoroSessionRunner {
             .as_deref()
             .map(str::trim)
             .filter(|uid| !uid.is_empty());
-        let owner_matches =
-            trimmed_uid.is_some_and(|uid| meta.owner_user_id.as_deref().is_none_or(|o| o == uid));
-        // Local encrypted desktop turns skip redundant `session/dispatch-turn` RPC and arrive via
-        // the E2EE-authenticated Loro session doc. Verified workspace trust (`mcp_workspace_trust`)
-        // plus owner verification (`SystemMcpCredentialResolver::authenticated_user_id`) still gate
-        // every encrypted mount and local credential read.
-        let turn_verified = from_verified_rpc || (workspace_encrypted && owner_matches);
-        let mcp_requester = trimmed_uid.filter(|_| from_verified_rpc || owner_matches);
+        let (turn_verified, mcp_requester) = if workspace_encrypted {
+            if from_verified_rpc {
+                (true, trimmed_uid.map(ToOwned::to_owned))
+            } else {
+                // In encrypted workspaces, a synced row's `userId` is unverified display data.
+                // Match TS `execution-intent-verification.ts` + `agent-execution.ts`: verify the
+                // cryptographic `e2eeIntent` signature over `inputConfig` against the ledger.
+                match raw_entry.and_then(|entry| {
+                    self.encrypted_turn_verifier.as_ref().and_then(|verify| {
+                        verify(
+                            workspace_id,
+                            session_id,
+                            &turn.turn_id,
+                            entry,
+                            &turn.mcp_server_ids,
+                        )
+                    })
+                }) {
+                    Some(crate::e2ee_gateway::VerifiedEncryptedTurnSigner::Owner(owner_uid)) => {
+                        (true, Some(owner_uid.0))
+                    }
+                    Some(crate::e2ee_gateway::VerifiedEncryptedTurnSigner::Member) => (true, None),
+                    Some(crate::e2ee_gateway::VerifiedEncryptedTurnSigner::MachineSelf) => {
+                        (true, trimmed_uid.map(ToOwned::to_owned))
+                    }
+                    None => (false, None),
+                }
+            }
+        } else {
+            // Plaintext workspace: match TS `session-dispatch-watcher.ts` (`entry.userId ?? meta.userId`).
+            // Local credentials are still gated by `SystemMcpCredentialResolver::verify_owner`.
+            let requester = trimmed_uid
+                .or_else(|| {
+                    meta.owner_user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|uid| !uid.is_empty())
+                })
+                .map(ToOwned::to_owned);
+            (from_verified_rpc, requester)
+        };
         crate::mcp_mounts::McpTurnContext {
             admission: Some(crate::mcp_mounts::McpTurnAdmission {
                 engine: Arc::clone(&self.deps.engine),
@@ -167,11 +204,11 @@ impl LoroSessionRunner {
             machine_account: self.deps.backend.as_ref().and_then(|backend| {
                 mcp_requester.map(|uid| crate::mcp_mounts::McpMachineAccount {
                     machine: self.deps.machine_id.clone(),
-                    requester: lody_ports::UserId(uid.to_owned()),
+                    requester: lody_ports::UserId(uid),
                     backend: Arc::clone(backend),
                     clock: Arc::clone(&self.deps.clock),
                     data_dir: self.data_dir.clone(),
-                    refresh_oauth: Some(crate::mcp_auth::build_mount_oauth_refresh_fn()),
+                    http_relay: self.mcp_http_relay.clone(),
                 })
             }),
         }
@@ -1041,5 +1078,189 @@ impl LoroSessionRunner {
         };
         let workdir = guard.warm.as_ref().map(|w| w.cwd.clone());
         Some((turn_id, uid, workdir))
+    }
+}
+
+#[cfg(test)]
+mod mcp_requester_tests {
+    use crate::e2ee_gateway::{
+        E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway, E2eeWorkspaceTrustPort,
+        E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust, VerifiedEncryptedTurnSigner,
+    };
+    use lody_core::{ExecutionIntentSubject, IntentKind, turn_execution_content};
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{
+        ClockPort, DataPlaneSyncPort, EnginePort, MachineId, UserId, VirtualClock, WorkspaceId,
+    };
+    use loro_e2ee_core::ProtocolProfile;
+    use loro_e2ee_core::pq_sig::derive_device_p384_key;
+    use parking_lot::RwLock;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    #[test]
+    fn encrypted_synced_turn_requires_valid_e2ee_intent_and_never_trusts_row_user_id() {
+        let machine_id = MachineId("m-enc".to_string());
+        let ws = WorkspaceId("ws-enc".to_string());
+        let genesis = [0x42u8; 32];
+        let owner_seed = [0x11u8; 32];
+        let member_seed = [0x22u8; 32];
+        let owner_pk = derive_device_p384_key(&owner_seed, &ProtocolProfile::LODY_V1)
+            .public_key()
+            .to_vec();
+        let member_pk = derive_device_p384_key(&member_seed, &ProtocolProfile::LODY_V1)
+            .public_key()
+            .to_vec();
+        let owner_dev = [0xA1u8; 32];
+        let member_dev = [0xB2u8; 32];
+
+        let hub = LoroEngineHub::in_memory(machine_id.clone());
+        hub.configure_workspace_e2ee(&ws, genesis, [0x09u8; 32], &[])
+            .unwrap();
+        let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+        let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
+        trust.set_workspace_trust(E2eeWorkspaceTrustState {
+            workspace_id: ws.clone(),
+            genesis,
+            owner_membership_id: hex::encode([0xAAu8; 16]),
+            generation: hex::encode([0xBBu8; 32]),
+            protocol_profile: ProtocolProfile::LODY_V1,
+        });
+        trust.insert_ledger_head(ws.clone(), 0, [0u8; 32]);
+        trust.upsert_device(
+            ws.clone(),
+            E2eeLedgerDeviceRecord {
+                device_id: owner_dev,
+                membership_id: hex::encode([0xAAu8; 16]),
+                user_id: UserId("owner-u".to_string()),
+                is_owner: true,
+                is_recovery: false,
+                revoked: false,
+                signing_public_key: owner_pk,
+            },
+        );
+        trust.upsert_device(
+            ws.clone(),
+            E2eeLedgerDeviceRecord {
+                device_id: member_dev,
+                membership_id: hex::encode([0xCCu8; 16]),
+                user_id: UserId("member-u".to_string()),
+                is_owner: false,
+                is_recovery: false,
+                revoked: false,
+                signing_public_key: member_pk,
+            },
+        );
+
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let dp = Arc::new(RwLock::new(Some(hub as Arc<dyn DataPlaneSyncPort>)));
+        let mirror = Arc::new(crate::DaemonStoreMirrorSink::new(
+            machine_id.clone(),
+            Arc::clone(&clock),
+            Arc::new(RwLock::new(Default::default())),
+            Arc::clone(&dp),
+            Arc::new(RwLock::new(None)),
+        ));
+        let gw = E2eeRemoteRpcGateway::new(
+            machine_id.clone(),
+            clock,
+            engine,
+            dp,
+            Arc::clone(&trust) as Arc<dyn E2eeWorkspaceTrustPort>,
+            Arc::new(lody_agent::UnavailableSorbetControl),
+            mirror,
+        );
+
+        let input_config = json!({
+            "prompt": "hi",
+            "mcpServerIds": ["srv-1"],
+        });
+        let canonical = turn_execution_content(&input_config, None, None).unwrap();
+        let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+        let sign = |seed: &[u8; 32], dev_id: [u8; 32]| {
+            ExecutionIntentSubject {
+                genesis,
+                workspace_id: ws.0.clone(),
+                target_machine_id: machine_id.0.clone(),
+                kind: IntentKind::MemberMessage,
+                scope: "sess-1".to_string(),
+                message_id: "turn-1".to_string(),
+                content_digest: digest,
+                ledger_position: 0,
+                ledger_head: [0u8; 32],
+            }
+            .sign_record_with_device_seed(seed, dev_id, &ProtocolProfile::LODY_V1)
+            .unwrap()
+            .encode_base64url()
+            .unwrap()
+        };
+
+        // 1. Unsigned row claiming owner-u must fail closed.
+        let unsigned_row = json!({
+            "id": "turn-1",
+            "userId": "owner-u",
+            "inputConfig": input_config,
+        });
+        assert_eq!(
+            gw.verify_encrypted_turn_requester(
+                &ws,
+                "sess-1",
+                "turn-1",
+                &unsigned_row,
+                &["srv-1".into()]
+            ),
+            None
+        );
+
+        // 2. Member-signed row spoofing userId="owner-u" resolves to Member (NOT Owner).
+        let member_row = json!({
+            "id": "turn-1",
+            "userId": "owner-u",
+            "inputConfig": input_config,
+            "e2eeIntent": sign(&member_seed, member_dev),
+        });
+        assert_eq!(
+            gw.verify_encrypted_turn_requester(
+                &ws,
+                "sess-1",
+                "turn-1",
+                &member_row,
+                &["srv-1".into()]
+            ),
+            Some(VerifiedEncryptedTurnSigner::Member)
+        );
+
+        // 3. Owner-signed row resolves to Owner("owner-u").
+        let owner_row = json!({
+            "id": "turn-1",
+            "userId": "owner-u",
+            "inputConfig": input_config,
+            "e2eeIntent": sign(&owner_seed, owner_dev),
+        });
+        assert_eq!(
+            gw.verify_encrypted_turn_requester(
+                &ws,
+                "sess-1",
+                "turn-1",
+                &owner_row,
+                &["srv-1".into()]
+            ),
+            Some(VerifiedEncryptedTurnSigner::Owner(UserId(
+                "owner-u".to_string()
+            )))
+        );
+
+        // 4. Tampered mcpServerIds fails closed.
+        assert_eq!(
+            gw.verify_encrypted_turn_requester(
+                &ws,
+                "sess-1",
+                "turn-1",
+                &owner_row,
+                &["srv-1".into(), "srv-evil".into()]
+            ),
+            None
+        );
     }
 }

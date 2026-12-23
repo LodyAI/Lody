@@ -67,6 +67,82 @@ impl LoroSessionRunner {
         Arc::clone(&self.tonbo_hold.read())
     }
 
+    pub(super) fn note_known_workspace(&self, workspace_id: &WorkspaceId) {
+        if !workspace_id.0.is_empty() && workspace_id.0 != "*" {
+            self.known_workspaces.lock().insert(workspace_id.0.clone());
+        }
+    }
+
+    pub(crate) fn set_history_sync_timeout(&self, timeout: Duration) {
+        *self.history_sync_timeout.write() = timeout;
+    }
+
+    pub(super) fn wake_history_sync_slot(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        if let Some(slot) = self
+            .slots
+            .lock()
+            .get(&(workspace_id.0.clone(), session_id.to_string()))
+            .cloned()
+        {
+            slot.lock()
+                .history_sync_tx
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
+    }
+
+    pub(super) fn current_permission_timeout_ms(&self) -> u64 {
+        u64::try_from(self.permission_timeout.read().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn is_workspace_encrypted(&self, workspace_id: &WorkspaceId) -> bool {
+        matches!(
+            self.deps.engine.read_workspace_security_mode(workspace_id),
+            Ok(lody_ports::WorkspaceSecurityMode::Encrypted { .. })
+        )
+    }
+
+    pub(super) fn slot_for(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Arc<Mutex<SessionSlot>> {
+        self.note_known_workspace(workspace_id);
+        let encrypted = self.is_workspace_encrypted(workspace_id);
+        let perm_ms = self.current_permission_timeout_ms();
+        let mut map = self.slots.lock();
+        let slot = Arc::clone(
+            map.entry((workspace_id.0.clone(), session_id.to_string()))
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(SessionSlot::new(session_id, encrypted, perm_ms)))
+                }),
+        );
+        {
+            let mut guard = slot.lock();
+            guard.set_tonbo_hold(self.current_tonbo_hold());
+            guard.state.workspace_encrypted = encrypted;
+            guard.state.permission_timeout_ms = perm_ms;
+        }
+        slot
+    }
+
+    pub(super) fn existing_targets(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Vec<(WorkspaceId, Arc<Mutex<SessionSlot>>)> {
+        let map = self.slots.lock();
+        if workspace_id.0 == "*" || workspace_id.0.is_empty() {
+            map.iter()
+                .filter(|((_, sid), _)| sid == session_id)
+                .map(|((ws, _), s)| (WorkspaceId(ws.clone()), Arc::clone(s)))
+                .collect()
+        } else {
+            map.get(&(workspace_id.0.clone(), session_id.to_string()))
+                .map(|s| vec![(workspace_id.clone(), Arc::clone(s))])
+                .unwrap_or_default()
+        }
+    }
+
     pub(crate) async fn reply_permission(
         &self,
         workspace_id: &WorkspaceId,
@@ -216,6 +292,7 @@ impl LoroSessionRunner {
         turn_id: &str,
     ) -> (
         Option<serde_json::Value>,
+        Option<serde_json::Value>,
         Option<serde_json::Map<String, serde_json::Value>>,
     ) {
         let dp = Arc::clone(&self.data_plane);
@@ -224,26 +301,26 @@ impl LoroSessionRunner {
         let tid = turn_id.to_string();
         tokio::task::spawn_blocking(move || {
             let find_in = |entries: Vec<serde_json::Value>| {
-                entries.into_iter().rev().find_map(|entry| {
-                    let matches_id = entry
+                entries.into_iter().rev().find(|entry| {
+                    entry
                         .get("id")
                         .and_then(serde_json::Value::as_str)
-                        .is_some_and(|id| id == tid);
-                    matches_id
-                        .then(|| entry.get("inputConfig").cloned())
-                        .flatten()
+                        .is_some_and(|id| id == tid)
                 })
             };
-            let raw_input_config = dp
+            let raw_entry = dp
                 .read_loro_session_history_entries(&ws, &sid)
                 .ok()
                 .and_then(find_in)
                 .or_else(|| dp.roost_read_raw_entries(&ws, &sid).ok().and_then(find_in));
+            let raw_input_config = raw_entry
+                .as_ref()
+                .and_then(|entry| entry.get("inputConfig").cloned());
             let meta_fields = dp.read_session_meta_fields_map(&ws, &sid).ok().flatten();
-            (raw_input_config, meta_fields)
+            (raw_entry, raw_input_config, meta_fields)
         })
         .await
-        .unwrap_or((None, None))
+        .unwrap_or((None, None, None))
     }
 
     pub(crate) fn data_dir(&self) -> Option<&Path> {

@@ -9,32 +9,9 @@ use zeroize::Zeroizing;
 
 pub(crate) const MCP_AUTH_DIR_NAME: &str = "mcp-auth";
 
-/// Callback for refreshing an expired OAuth credential during mount, returning updated JSON bytes.
-pub(crate) type OAuthRefreshFn = std::sync::Arc<
-    dyn Fn(
-            &std::path::Path,
-            &str,
-            &[u8],
-            &str,
-            u64,
-        ) -> Result<Zeroizing<Vec<u8>>, CredentialFailure>
-        + Send
-        + Sync,
->;
-
 /// Read-only access to the local private file store shared with the TypeScript MCP authentication service.
 pub(crate) trait LocalMcpCredentialResolver: Send + Sync {
     fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure>;
-
-    fn refresh_oauth(
-        &self,
-        _key: &str,
-        _raw: &[u8],
-        _url: &str,
-        _now_ms: u64,
-    ) -> Result<Zeroizing<Vec<u8>>, CredentialFailure> {
-        Err(CredentialFailure::Expired)
-    }
 }
 
 pub(super) struct SystemMcpCredentialResolver<'a> {
@@ -42,39 +19,29 @@ pub(super) struct SystemMcpCredentialResolver<'a> {
     pub(super) backend: &'a dyn ControlPlanePort,
     pub(super) data_dir: Option<PathBuf>,
     pub(super) verified: OnceLock<bool>,
-    pub(super) refresh_oauth_fn: Option<&'a OAuthRefreshFn>,
+}
+
+impl SystemMcpCredentialResolver<'_> {
+    pub(super) fn verify_owner(&self) -> Result<(), CredentialFailure> {
+        if *self.verified.get_or_init(|| {
+            matches!(self.backend.authenticated_user_id(), Ok(Some(owner)) if &owner == self.account)
+        }) {
+            Ok(())
+        } else {
+            Err(CredentialFailure::AccountUnverified)
+        }
+    }
 }
 
 impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
     fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
-        if !self.verified.get_or_init(|| {
-            matches!(self.backend.authenticated_user_id(), Ok(Some(owner)) if &owner == self.account)
-        }) {
-            return Err(CredentialFailure::AccountUnverified);
-        }
+        self.verify_owner()?;
         let dir = self
             .data_dir
             .as_deref()
             .ok_or(CredentialFailure::Unavailable)?
             .join(MCP_AUTH_DIR_NAME);
         file_vault::read(&dir, key)
-    }
-
-    fn refresh_oauth(
-        &self,
-        key: &str,
-        raw: &[u8],
-        url: &str,
-        now_ms: u64,
-    ) -> Result<Zeroizing<Vec<u8>>, CredentialFailure> {
-        let Some(refresher) = self.refresh_oauth_fn else {
-            return Err(CredentialFailure::Expired);
-        };
-        let data_dir = self
-            .data_dir
-            .as_deref()
-            .ok_or(CredentialFailure::Unavailable)?;
-        refresher(data_dir, key, raw, url, now_ms)
     }
 }
 
@@ -592,7 +559,7 @@ impl LocalAuth<'_> {
             .resolver
             .read(&key)?
             .ok_or(CredentialFailure::Missing)?;
-        let mut record: StoredCredential =
+        let record: StoredCredential =
             serde_json::from_slice(&raw).map_err(|_| CredentialFailure::Invalid)?;
         let mut stored_target: serde_json::Value =
             serde_json::from_str(&record.target).map_err(|_| CredentialFailure::Invalid)?;
@@ -613,21 +580,6 @@ impl LocalAuth<'_> {
             };
         }
         let now_ms = (self.now_ms)();
-        if matches!(record.settings.mode, AuthMode::OAuth)
-            && record
-                .expires_at
-                .is_some_and(|expiry| expiry <= (now_ms.saturating_add(30_000)) as f64)
-            && record
-                .tokens
-                .as_ref()
-                .and_then(|t| t.refresh_token.as_deref())
-                .is_some_and(|rt| !rt.is_empty())
-            && let Some(url) = target.get("url").and_then(serde_json::Value::as_str)
-            && let Ok(refreshed_raw) = self.resolver.refresh_oauth(&key, &raw, url, now_ms)
-            && let Ok(refreshed_record) = serde_json::from_slice::<StoredCredential>(&refreshed_raw)
-        {
-            record = refreshed_record;
-        }
         let settings = record.settings;
         let bearer_token = match settings.mode {
             AuthMode::Manual => settings.bearer_token,

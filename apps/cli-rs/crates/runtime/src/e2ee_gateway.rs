@@ -88,6 +88,14 @@ pub struct E2eeLedgerDeviceRecord {
     pub signing_public_key: Vec<u8>,
 }
 
+/// Cryptographically verified signer of a synced encrypted turn row (`entry.e2eeIntent`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VerifiedEncryptedTurnSigner {
+    Owner(UserId),
+    Member,
+    MachineSelf,
+}
+
 /// Port supplying verified E2EE ledger trust state, `rpc-secret` v2 seeds, and
 /// `MachineSharingV4` policy head/version reads to the daemon gateway.
 #[async_trait]
@@ -925,6 +933,91 @@ impl E2eeRemoteRpcGateway {
             trust.workspace_trust(workspace_id),
             Ok(Some(state)) if hex::encode(state.genesis) == genesis_hash_hex
         )
+    }
+
+    /// Cryptographically verifies a synced encrypted user turn's `e2eeIntent` against the
+    /// workspace ledger and `inputConfig` (matching TS `execution-intent-verification.ts` +
+    /// `agent-execution.ts`). A row's own `userId` is display data and never trusted on its own.
+    pub(crate) fn verify_encrypted_turn_requester(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+        raw_entry: &Value,
+        expected_mcp_server_ids: &[String],
+    ) -> Option<VerifiedEncryptedTurnSigner> {
+        let encoded_intent = raw_entry.get("e2eeIntent").and_then(Value::as_str)?;
+        let input_config = raw_entry.get("inputConfig")?;
+        let signed_mcp_ids: Vec<String> = input_config
+            .get("mcpServerIds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if signed_mcp_ids != expected_mcp_server_ids {
+            return None;
+        }
+        let derived_from = raw_entry.get("derivedFrom");
+        let schedule_run = raw_entry.get("scheduleRun");
+        let canonical =
+            lody_core::turn_execution_content(input_config, derived_from, schedule_run).ok()?;
+        let content_digest: [u8; 32] =
+            <sha2::Sha256 as sha2::Digest>::digest(canonical.as_bytes()).into();
+        let record = ExecutionIntentV2::decode_base64url(encoded_intent).ok()?;
+        if !matches!(
+            record.kind,
+            IntentKind::MemberMessage | IntentKind::MachineDerived
+        ) {
+            return None;
+        }
+        let trust = Arc::clone(&self.trust.read());
+        let state = trust.workspace_trust(workspace_id).ok()??;
+        if !trust
+            .verify_ledger_position(workspace_id, record.ledger_position, &record.ledger_head)
+            .ok()?
+        {
+            return None;
+        }
+        let device = trust
+            .resolve_device(workspace_id, &record.signer_device_id)
+            .ok()??;
+        if device.revoked || device.is_recovery {
+            return None;
+        }
+        let subject = ExecutionIntentSubject {
+            genesis: state.genesis,
+            workspace_id: workspace_id.0.clone(),
+            target_machine_id: self.machine_id.0.clone(),
+            kind: record.kind,
+            scope: session_id.to_string(),
+            message_id: turn_id.to_string(),
+            content_digest,
+            ledger_position: record.ledger_position,
+            ledger_head: record.ledger_head,
+        };
+        record.verify(&device.signing_public_key, &subject).ok()?;
+        match record.kind {
+            IntentKind::MemberMessage => {
+                if device.is_owner {
+                    Some(VerifiedEncryptedTurnSigner::Owner(device.user_id))
+                } else {
+                    Some(VerifiedEncryptedTurnSigner::Member)
+                }
+            }
+            IntentKind::MachineDerived => {
+                let is_self = trust
+                    .local_machine_device_id(workspace_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|self_id| self_id == record.signer_device_id);
+                is_self.then_some(VerifiedEncryptedTurnSigner::MachineSelf)
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn resolve_verified_device(

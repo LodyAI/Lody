@@ -67,6 +67,7 @@ pub(crate) struct WarmLoroAgent {
     pub active_generation: Arc<AtomicU64>,
     pub events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<TaggedAcpEvent>>>,
     pub exited: Arc<AtomicBool>,
+    pub _mcp_relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 pub(crate) struct IdlePumpHandle {
@@ -1491,6 +1492,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub cwd: &'a Path,
     pub fingerprint: &'a str,
     pub external_mcp_mounts: &'a [McpServerMount],
+    pub mcp_relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     pub mcp_selection_digest: &'a str,
     pub gitlab_config_entries: &'a [(String, String)],
     pub resume_session_id: Option<&'a str>,
@@ -1525,6 +1527,7 @@ pub(crate) async fn install_warm_acp_port(
                 active_generation: Arc::clone(&active_generation),
                 events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
                 exited,
+                _mcp_relay_leases: req.mcp_relay_leases.clone(),
             });
             guard
                 .native_watch_tx

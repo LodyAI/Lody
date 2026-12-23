@@ -40,6 +40,7 @@ mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;
 mod mcp_cloud_wake;
 mod mcp_mounts;
+pub(crate) mod mcp_relay;
 mod mcp_remote_dispatch;
 mod mcp_session_orchestration;
 mod mcp_session_read;
@@ -1032,6 +1033,7 @@ impl DaemonRuntime {
             Arc::clone(&self.acp_start_semaphore),
             self.data_plane.clone(),
             Some(self.mcp_workspace_trust()),
+            Some(mcp_auth::build_http_relay_preparer(&self.mcp_auth)),
             Some(Arc::clone(&self.diff_stats)),
         );
         mount.insert_session(session_id.clone(), handle.clone());

@@ -8,8 +8,8 @@ use crate::kernel_action_exec::{
 };
 use crate::loro_cancel::{CancelOutcome, execute_subagent_cancel, normalize_cancel_id_marker};
 use crate::mcp_mounts::{
-    McpMachineAccount, McpTurnAdmission, McpTurnContext, McpWorkspaceTrust,
-    build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp_for_turn,
+    HttpRelayPreparer, McpMachineAccount, McpTurnAdmission, McpTurnContext, McpWorkspaceTrust,
+    build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp_for_turn_with_leases,
 };
 use crate::session_history_sink::{
     BoundedFlushOutcome, BufferedPortTurn, PermissionPromptInput, PortHistorySink,
@@ -530,12 +530,15 @@ pub struct SessionSpawnOptions {
     pub data_dir: Option<PathBuf>,
 }
 
+type RelayLeaseHandle = Arc<dyn std::any::Any + Send + Sync>;
+
 struct LiveAgentSlot {
     instance_id: String,
     active_generation: Arc<AtomicU64>,
     prompt_in_flight: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     port: Arc<dyn AcpSessionPort>,
+    _mcp_relay_leases: Vec<RelayLeaseHandle>,
 }
 
 struct SessionActor {
@@ -546,7 +549,8 @@ struct SessionActor {
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     mcp_workspace_trust: Option<McpWorkspaceTrust>,
-    claimed_mcp_mounts: Option<(String, Vec<McpServerMount>)>,
+    mcp_http_relay: Option<HttpRelayPreparer>,
+    claimed_mcp_mounts: Option<(String, Vec<McpServerMount>, Vec<RelayLeaseHandle>)>,
     acp_start_semaphore: Arc<Semaphore>,
     state: SessionState,
     live_agent: Option<LiveAgentSlot>,
@@ -591,6 +595,7 @@ pub fn spawn_session_actor(
         data_plane,
         None,
         None,
+        None,
     )
 }
 
@@ -604,6 +609,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
     acp_start_semaphore: Arc<Semaphore>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     mcp_workspace_trust: Option<McpWorkspaceTrust>,
+    mcp_http_relay: Option<HttpRelayPreparer>,
     diff_stats: Option<Arc<crate::turn_diff_stats::DiffStatsCoordinator>>,
 ) -> SessionHandle {
     let (control_tx, control_rx) = mpsc::channel(64);
@@ -638,6 +644,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         mcp_stdio_mount_builder,
         data_plane,
         mcp_workspace_trust,
+        mcp_http_relay,
         claimed_mcp_mounts: None,
         acp_start_semaphore,
         state,
@@ -1089,12 +1096,18 @@ impl SessionActor {
                             owner_user_id: self.state.default_requester_user_id.clone(),
                             advertises_session_activity,
                         };
+                        let relay_leases = self
+                            .claimed_mcp_mounts
+                            .as_ref()
+                            .map(|(_, _, leases)| leases.clone())
+                            .unwrap_or_default();
                         self.live_agent = Some(LiveAgentSlot {
                             instance_id,
                             active_generation,
                             prompt_in_flight: Arc::new(AtomicBool::new(false)),
                             exited,
                             port: Arc::from(port),
+                            _mcp_relay_leases: relay_leases,
                         });
                         self.process_event_loop(KernelEvent::AgentPrepared {
                             generation,
@@ -1337,7 +1350,7 @@ impl SessionActor {
             &admitted.turn_id.0,
             input_cfg,
         );
-        let external_mcp_mounts = resolve_external_mcp_for_turn(
+        let external_mcp = resolve_external_mcp_for_turn_with_leases(
             self.data_plane.clone(),
             &self.opts.workspace_id,
             &self.opts.session_id,
@@ -1356,14 +1369,18 @@ impl SessionActor {
                         backend: Arc::clone(backend),
                         clock: Arc::clone(&self.deps.clock),
                         data_dir: self.opts.data_dir.clone(),
-                        refresh_oauth: Some(crate::mcp_auth::build_mount_oauth_refresh_fn()),
+                        http_relay: self.mcp_http_relay.clone(),
                     })
                 }),
             },
         )
         .await;
-        let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
-        self.claimed_mcp_mounts = Some((admitted.turn_id.0.clone(), external_mcp_mounts));
+        let mcp_selection_digest = external_mcp_digest(&external_mcp.mounts);
+        self.claimed_mcp_mounts = Some((
+            admitted.turn_id.0.clone(),
+            external_mcp.mounts,
+            external_mcp.relay_leases,
+        ));
         let invocation = FrozenTurnInvocation {
             turn_id: admitted.turn_id.0,
             requester_user_id: admitted.verified_requester.0,
@@ -2052,8 +2069,8 @@ impl SessionActor {
                 let external_mounts = self
                     .claimed_mcp_mounts
                     .as_ref()
-                    .filter(|(id, _)| id == &turn_id)
-                    .map_or(&[][..], |(_, mounts)| mounts.as_slice());
+                    .filter(|(id, _, _)| id == &turn_id)
+                    .map_or(&[][..], |(_, mounts, _)| mounts.as_slice());
                 let mcp_mounts = build_session_mcp_mounts(
                     &self.mcp_endpoint,
                     self.mcp_stdio_mount_builder.as_ref(),

@@ -26,6 +26,8 @@ impl DaemonRuntime {
         .with_local_e2ee_control(Arc::clone(&self.local_e2ee_control))
         .with_tonbo_hold(Arc::clone(&self.tonbo_hold));
         runner.mcp_workspace_trust = Some(self.mcp_workspace_trust());
+        runner.encrypted_turn_verifier = Some(self.encrypted_turn_verifier());
+        runner.mcp_http_relay = Some(crate::mcp_auth::build_http_relay_preparer(&self.mcp_auth));
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
         let dp_for_auto_title = Arc::clone(&dp_for_hook);
         let workspaces_for_wake = Arc::clone(&self.workspaces);
@@ -113,6 +115,19 @@ impl DaemonRuntime {
         })
     }
 
+    pub(super) fn encrypted_turn_verifier(
+        &self,
+    ) -> crate::loro_session_runner::EncryptedTurnVerifier {
+        let gateway = Arc::downgrade(&self.e2ee_gateway);
+        Arc::new(move |workspace, session_id, turn_id, raw_entry, mcp_ids| {
+            gateway.upgrade().and_then(|gateway| {
+                gateway.verify_encrypted_turn_requester(
+                    workspace, session_id, turn_id, raw_entry, mcp_ids,
+                )
+            })
+        })
+    }
+
     pub fn with_launch_mode(mut self, launch_mode: impl Into<String>) -> Self {
         self.launch_mode = launch_mode.into();
         self
@@ -136,7 +151,7 @@ impl DaemonRuntime {
         self.attachments.set_data_dir(data_dir.clone());
         self.workspace_bundle.set_data_dir(data_dir.clone());
         self.diff_stats.set_data_dir(Some(data_dir.clone()));
-        self.mcp_auth = Arc::new(self.mcp_auth.with_data_dir(Some(data_dir.clone())));
+        self.mcp_auth.set_data_dir(Some(data_dir.clone()));
         self.project_catalog_data_dir = Some(data_dir.clone());
         self.code_collab_v3_files
             .init_save_ledger(self.deps.worktree.code_collab_files(), &data_dir);

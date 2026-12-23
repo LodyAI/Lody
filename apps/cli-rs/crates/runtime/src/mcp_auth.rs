@@ -5,10 +5,11 @@
 //! TypeScript CLI so sign-ins survive daemon restarts and work across both engines.
 
 use crate::mcp_mounts::auth_local::{
-    AuthMode, CredentialFailure, MCP_AUTH_DIR_NAME, OAuthClientInfo, OAuthRefreshFn, OAuthToken,
-    Settings, StoredCredential, credential_key, file_vault,
+    AuthMode, MCP_AUTH_DIR_NAME, OAuthClientInfo, OAuthToken, Settings, StoredCredential,
+    credential_key, file_vault,
 };
 use crate::mcp_mounts::{contains_reserved_mcp_env_reference, reserved_mcp_env};
+use crate::mcp_relay::{McpRelayRegistry, RelayLease, RelayLeaseKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_env::HostEnv;
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -172,12 +173,15 @@ struct OAuthDiscovery {
 
 pub struct McpAuthService {
     machine_id: MachineId,
-    data_dir: Option<PathBuf>,
+    data_dir: RwLock<Option<PathBuf>>,
     clock: Arc<dyn ClockPort>,
     data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
     push_sink_slot: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     attempts: Mutex<BTreeMap<String, Arc<ActiveAttempt>>>,
     states: Mutex<BTreeMap<String, CachedAuthState>>,
+    cred_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    auth_revisions: Mutex<BTreeMap<String, u64>>,
+    relays: McpRelayRegistry,
     shutdown: CancellationToken,
 }
 
@@ -191,28 +195,26 @@ impl McpAuthService {
     ) -> Self {
         Self {
             machine_id,
-            data_dir,
+            data_dir: RwLock::new(data_dir),
             clock,
             data_plane_slot,
             push_sink_slot,
             attempts: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
+            cred_locks: Mutex::new(BTreeMap::new()),
+            auth_revisions: Mutex::new(BTreeMap::new()),
+            relays: McpRelayRegistry::default(),
             shutdown: CancellationToken::new(),
         }
     }
 
-    pub fn with_data_dir(&self, data_dir: Option<PathBuf>) -> Self {
-        Self::new(
-            self.machine_id.clone(),
-            data_dir,
-            Arc::clone(&self.clock),
-            Arc::clone(&self.data_plane_slot),
-            Arc::clone(&self.push_sink_slot),
-        )
+    pub fn set_data_dir(&self, data_dir: Option<PathBuf>) {
+        *self.data_dir.write() = data_dir;
     }
 
     pub fn shutdown(&self) {
         self.shutdown.cancel();
+        self.relays.shutdown();
         let active: Vec<Arc<ActiveAttempt>> = self.attempts.lock().values().cloned().collect();
         self.attempts.lock().clear();
         for attempt in active {
@@ -220,9 +222,36 @@ impl McpAuthService {
         }
     }
 
+    fn cred_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.cred_locks.lock();
+        Arc::clone(
+            guard
+                .entry(key.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn bump_auth_revision(&self, key: &str) -> u64 {
+        let mut guard = self.auth_revisions.lock();
+        let rev = guard.entry(key.to_string()).or_insert(0);
+        *rev = rev.saturating_add(1);
+        *rev
+    }
+
+    pub(crate) fn auth_revision(&self, key: &str) -> u64 {
+        self.auth_revisions.lock().get(key).copied().unwrap_or(0)
+    }
+
+    fn revoke_server_leases(&self, key: &str) {
+        if self.relays.revoke_by_cred_key(key) > 0 {
+            self.bump_auth_revision(key);
+        }
+    }
+
     fn vault_dir(&self) -> Result<PathBuf, &'static str> {
         let base = self
             .data_dir
+            .read()
             .clone()
             .or_else(|| HostEnv::from_process().ok().map(|env| env.data_dir))
             .ok_or("storage_unavailable")?;
@@ -238,6 +267,21 @@ impl McpAuthService {
         credential_key(&self.machine_id, ws, user, server_id).map_err(|_| "storage_unavailable")
     }
 
+    fn read_record_raw(
+        &self,
+        key: &str,
+        target_json: &str,
+    ) -> Result<Option<StoredCredential>, &'static str> {
+        let dir = self.vault_dir()?;
+        let raw = file_vault::read(&dir, key).map_err(|_| "storage_unavailable")?;
+        let Some(bytes) = raw else {
+            return Ok(None);
+        };
+        let rec: StoredCredential =
+            serde_json::from_slice(&bytes).map_err(|_| "storage_unavailable")?;
+        Ok(targets_match(&rec.target, target_json).then_some(rec))
+    }
+
     fn read_record(
         &self,
         key: &str,
@@ -246,14 +290,7 @@ impl McpAuthService {
         if !target.is_local_auth {
             return Ok(None);
         }
-        let dir = self.vault_dir()?;
-        let raw = file_vault::read(&dir, key).map_err(|_| "storage_unavailable")?;
-        let Some(bytes) = raw else {
-            return Ok(None);
-        };
-        let rec: StoredCredential =
-            serde_json::from_slice(&bytes).map_err(|_| "storage_unavailable")?;
-        Ok((rec.target == target.identity_json).then_some(rec))
+        self.read_record_raw(key, &target.identity_json)
     }
 
     fn write_record(&self, key: &str, record: &StoredCredential) -> Result<(), &'static str> {
@@ -267,15 +304,19 @@ impl McpAuthService {
         file_vault::remove(&dir, key).map_err(|_| "storage_unavailable")
     }
 
-    fn remember(&self, key: &str, target: &NormalizedTarget, value: Value) -> Value {
+    fn remember_raw(&self, key: &str, target_json: &str, value: Value) -> Value {
         self.states.lock().insert(
             key.to_string(),
             CachedAuthState {
-                target: target.identity_json.clone(),
+                target: target_json.to_string(),
                 value: value.clone(),
             },
         );
         value
+    }
+
+    fn remember(&self, key: &str, target: &NormalizedTarget, value: Value) -> Value {
+        self.remember_raw(key, &target.identity_json, value)
     }
 
     fn publish_readiness(
@@ -385,6 +426,9 @@ impl McpAuthService {
                 } else {
                     match parse_local_auth_settings(params.get("authentication")) {
                         Ok(settings) => {
+                            self.revoke_server_leases(&key);
+                            let lock = self.cred_lock(&key);
+                            let _guard = lock.lock().await;
                             self.stop_attempt(&key, None);
                             let rec = StoredCredential {
                                 target: target.identity_json.clone(),
@@ -394,6 +438,7 @@ impl McpAuthService {
                                 expires_at: None,
                             };
                             self.write_record(&key, &rec).and_then(|()| {
+                                self.bump_auth_revision(&key);
                                 self.states.lock().remove(&key);
                                 self.compute_status(&key, &target)
                             })
@@ -443,7 +488,11 @@ impl McpAuthService {
             }
             "signout" => {
                 self.stop_attempt(&key, None);
+                self.revoke_server_leases(&key);
+                let lock = self.cred_lock(&key);
+                let _guard = lock.lock().await;
                 self.remove_record(&key).map(|()| {
+                    self.bump_auth_revision(&key);
                     self.remember(&key, &target, auth_result("required", false, None, None))
                 })
             }
@@ -608,6 +657,8 @@ impl McpAuthService {
                     tokens: Some(token),
                     expires_at,
                 };
+                let lock = owner.cred_lock(&key_owned);
+                let _guard = lock.lock().await;
                 // Only commit if this attempt is still the active one.
                 let still_active = owner
                     .attempts
@@ -618,6 +669,7 @@ impl McpAuthService {
                     return Err("cancelled");
                 }
                 owner.write_record(&key_owned, &stored)?;
+                owner.bump_auth_revision(&key_owned);
                 Ok(())
             })
             .await;
@@ -821,29 +873,75 @@ impl McpAuthService {
         let http = build_oauth_http_client()
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "HTTP client unavailable"))?;
 
-        let mut local_headers = self.resolve_http_local_headers(key, target, false).await?;
+        let (local_headers, used_access_token) = match key {
+            Some(k) if target.is_local_auth => {
+                match self
+                    .resolve_http_local_headers_locked(
+                        k,
+                        &target.identity_json,
+                        url,
+                        true,
+                        false,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err("storage_unavailable") => {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "MCP local credential storage failed.",
+                        ));
+                    }
+                    Err(_) => (BTreeMap::new(), None),
+                }
+            }
+            _ => (BTreeMap::new(), None),
+        };
         let mut combined = target.resolved_headers.clone();
-        combined.extend(local_headers.clone());
+        combined.extend(local_headers);
 
         match run_http_list_tools(&http, url, &combined).await {
             Ok(tools) => Ok(tools),
             Err(HttpToolsFailure::Unauthorized { www_authenticate }) => {
                 if let Some(k) = key {
                     if let Some(ref challenge) = www_authenticate {
-                        self.observe_oauth_challenge(&http, k, target, url, challenge)
-                            .await;
+                        self.observe_oauth_challenge(
+                            &http,
+                            k,
+                            &target.identity_json,
+                            url,
+                            challenge,
+                        )
+                        .await;
                     }
                     // If local OAuth credentials exist, try one forced refresh and retry.
-                    if target.is_local_auth
-                        && let Ok(fresh) =
-                            self.resolve_http_local_headers(Some(k), target, true).await
-                        && !fresh.is_empty()
-                    {
-                        local_headers = fresh;
-                        let mut retried = target.resolved_headers.clone();
-                        retried.extend(local_headers);
-                        if let Ok(tools) = run_http_list_tools(&http, url, &retried).await {
-                            return Ok(tools);
+                    if target.is_local_auth {
+                        match self
+                            .resolve_http_local_headers_locked(
+                                k,
+                                &target.identity_json,
+                                url,
+                                true,
+                                true,
+                                used_access_token.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok((fresh, _)) if !fresh.is_empty() => {
+                                let mut retried = target.resolved_headers.clone();
+                                retried.extend(fresh);
+                                if let Ok(tools) = run_http_list_tools(&http, url, &retried).await {
+                                    return Ok(tools);
+                                }
+                            }
+                            Err("storage_unavailable") => {
+                                return Err(PortError::new(
+                                    PortErrorKind::Unavailable,
+                                    "MCP local credential storage failed.",
+                                ));
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -859,20 +957,94 @@ impl McpAuthService {
         }
     }
 
-    async fn resolve_http_local_headers(
-        &self,
-        key: Option<&str>,
-        target: &NormalizedTarget,
-        force_refresh: bool,
-    ) -> PortResult<BTreeMap<String, String>> {
-        let Some(key) = key else {
-            return Ok(BTreeMap::new());
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_http_relay(
+        self: &Arc<Self>,
+        session_owner: &str,
+        workspace_id: &WorkspaceId,
+        requester_user_id: &UserId,
+        server_id: &str,
+        target_json: &str,
+        upstream_url: &str,
+        base_headers: Vec<(String, String)>,
+    ) -> Result<Arc<RelayLease>, &'static str> {
+        let cred_key = self.key_for(workspace_id, requester_user_id, server_id)?;
+        // Validate credentials exist and refresh near expiry before mounting the relay.
+        drop(
+            self.resolve_http_local_headers_locked(
+                &cred_key,
+                target_json,
+                upstream_url,
+                true,
+                false,
+                None,
+            )
+            .await?,
+        );
+        let auth_revision = self.auth_revision(&cred_key);
+        let lease_key = RelayLeaseKey {
+            session_owner: session_owner.to_string(),
+            server_id: server_id.to_string(),
+            target_json: target_json.to_string(),
+            upstream_url: upstream_url.to_string(),
+            base_headers,
+            auth_revision,
         };
-        let Some(rec) = self
-            .read_record(key, target)
-            .map_err(|r| PortError::new(PortErrorKind::Unavailable, r))?
-        else {
-            return Ok(BTreeMap::new());
+        self.relays
+            .acquire_or_start(lease_key, cred_key, self, &self.shutdown)
+            .await
+    }
+
+    pub(crate) async fn resolve_http_local_headers_for_relay(
+        &self,
+        key: &str,
+        target_json: &str,
+        url: &str,
+        force_refresh: bool,
+        failed_access_token: Option<&str>,
+    ) -> Result<(BTreeMap<String, String>, Option<String>), &'static str> {
+        self.resolve_http_local_headers_locked(
+            key,
+            target_json,
+            url,
+            true,
+            force_refresh,
+            failed_access_token,
+        )
+        .await
+    }
+
+    pub(crate) async fn observe_oauth_challenge_for_relay(
+        &self,
+        key: &str,
+        target_json: &str,
+        url: &str,
+        www_authenticate: &str,
+    ) {
+        if let Ok(http) = build_oauth_http_client() {
+            self.observe_oauth_challenge(&http, key, target_json, url, www_authenticate)
+                .await;
+        }
+    }
+
+    async fn resolve_http_local_headers_locked(
+        &self,
+        key: &str,
+        target_json: &str,
+        url: &str,
+        is_local_auth: bool,
+        force_refresh: bool,
+        failed_access_token: Option<&str>,
+    ) -> Result<(BTreeMap<String, String>, Option<String>), &'static str> {
+        if !is_local_auth {
+            return Ok((BTreeMap::new(), None));
+        }
+        let lock = self.cred_lock(key);
+        let _guard = lock.lock().await;
+        // Always re-read inside the per-credential lock so concurrent refreshes or sign-out
+        // are observed before touching the token endpoint or writing back to disk.
+        let Some(rec) = self.read_record_raw(key, target_json)? else {
+            return Err("oauth_required");
         };
         let mut out = BTreeMap::new();
         for (k, v) in &rec.settings.headers {
@@ -885,58 +1057,62 @@ impl McpAuthService {
                 {
                     out.insert("authorization".to_string(), format!("Bearer {bearer}"));
                 }
-                Ok(out)
+                if out.is_empty() {
+                    return Err("oauth_required");
+                }
+                Ok((out, None))
             }
             AuthMode::OAuth => {
                 let Some(ref tokens) = rec.tokens else {
-                    return Ok(BTreeMap::new());
+                    return Err("oauth_required");
                 };
+                if !tokens.token_type.eq_ignore_ascii_case("bearer") {
+                    return Err("oauth_required");
+                }
                 let now_ms = self.clock.now_epoch_ms().as_u64();
-                let needs_refresh = force_refresh
-                    || rec.expires_at.is_some_and(|exp| {
-                        exp <= (now_ms.saturating_add(OAUTH_REFRESH_SKEW_MS)) as f64
-                    });
+                let near_expiry = rec.expires_at.is_some_and(|exp| {
+                    exp <= (now_ms.saturating_add(OAUTH_REFRESH_SKEW_MS)) as f64
+                });
+                let already_rotated = force_refresh
+                    && failed_access_token
+                        .is_some_and(|failed| !failed.is_empty() && tokens.access_token != failed)
+                    && !near_expiry;
+                let needs_refresh = !already_rotated && (force_refresh || near_expiry);
                 if needs_refresh {
-                    let Some(url) = target.url.as_deref() else {
-                        return Ok(BTreeMap::new());
-                    };
-                    let http = build_oauth_http_client()
-                        .map_err(|r| PortError::new(PortErrorKind::Unavailable, r))?;
-                    match refresh_oauth_record(&http, &rec, url, now_ms).await {
-                        Ok(refreshed) => {
-                            if self.write_record(key, &refreshed).is_err() {
-                                lody_telemetry::tracing::debug!(
-                                    "failed to persist refreshed MCP OAuth record"
-                                );
-                            }
-                            self.remember(
-                                key,
-                                target,
-                                auth_result("authorized", true, Some("oauth"), None),
-                            );
-                            if let Some(tok) = refreshed.tokens {
-                                out.insert(
-                                    "authorization".to_string(),
-                                    format!("Bearer {}", tok.access_token),
-                                );
-                            }
-                            Ok(out)
-                        }
+                    let http = build_oauth_http_client()?;
+                    let refreshed = match refresh_oauth_record(&http, &rec, url, now_ms).await {
+                        Ok(refreshed) => refreshed,
                         Err(_) => {
-                            self.remember(
+                            self.remember_raw(
                                 key,
-                                target,
+                                target_json,
                                 auth_result("required", false, None, Some("expired")),
                             );
-                            Ok(BTreeMap::new())
+                            return Err("expired");
                         }
-                    }
+                    };
+                    let Some(tok) = refreshed.tokens.clone() else {
+                        return Err("expired");
+                    };
+                    // Report save failures instead of swallowing them: the old rotating
+                    // refresh token may already be spent.
+                    self.write_record(key, &refreshed)?;
+                    self.remember_raw(
+                        key,
+                        target_json,
+                        auth_result("authorized", true, Some("oauth"), None),
+                    );
+                    out.insert(
+                        "authorization".to_string(),
+                        format!("Bearer {}", tok.access_token),
+                    );
+                    Ok((out, Some(tok.access_token)))
                 } else {
                     out.insert(
                         "authorization".to_string(),
                         format!("Bearer {}", tokens.access_token),
                     );
-                    Ok(out)
+                    Ok((out, Some(tokens.access_token.clone())))
                 }
             }
         }
@@ -946,7 +1122,7 @@ impl McpAuthService {
         &self,
         http: &reqwest::Client,
         key: &str,
-        target: &NormalizedTarget,
+        target_json: &str,
         url: &str,
         www_authenticate: &str,
     ) {
@@ -954,51 +1130,48 @@ impl McpAuthService {
             return;
         };
         if discover_oauth(http, url, rm_url.as_deref()).await.is_ok() {
-            self.remember(
+            self.remember_raw(
                 key,
-                target,
+                target_json,
                 auth_result("required", false, None, Some("oauth_required")),
             );
         }
     }
 }
 
-/// Blocking OAuth refresh callback injected into `mcp_mounts::McpMachineAccount` so agent
-/// session mounts can refresh expired OAuth tokens seamlessly and persist them to disk.
-pub(crate) fn build_mount_oauth_refresh_fn() -> OAuthRefreshFn {
+pub(crate) fn build_http_relay_preparer(
+    mcp_auth: &Arc<McpAuthService>,
+) -> crate::mcp_mounts::HttpRelayPreparer {
+    let svc = Arc::clone(mcp_auth);
     Arc::new(
-        |data_dir: &Path, key: &str, raw: &[u8], url: &str, now_ms: u64| {
-            let record: StoredCredential =
-                serde_json::from_slice(raw).map_err(|_| CredentialFailure::Invalid)?;
-            let refreshed = run_refresh_blocking(&record, url, now_ms)
-                .map_err(|_| CredentialFailure::Expired)?;
-            let encoded = Zeroizing::new(
-                serde_json::to_vec(&refreshed).map_err(|_| CredentialFailure::Invalid)?,
-            );
-            let dir = data_dir.join(MCP_AUTH_DIR_NAME);
-            file_vault::write(&dir, key, &encoded)?;
-            Ok(encoded)
+        move |session_owner,
+              workspace_id,
+              requester,
+              server_id,
+              target_json,
+              upstream_url,
+              base_headers| {
+            let svc = Arc::clone(&svc);
+            Box::pin(async move {
+                let lease = svc
+                    .prepare_http_relay(
+                        &session_owner,
+                        &workspace_id,
+                        &requester,
+                        &server_id,
+                        &target_json,
+                        &upstream_url,
+                        base_headers,
+                    )
+                    .await?;
+                Ok(crate::mcp_mounts::PreparedHttpRelay {
+                    url: lease.url().to_string(),
+                    capability: lease.capability().to_string(),
+                    lease,
+                })
+            })
         },
     )
-}
-
-fn run_refresh_blocking(
-    record: &StoredCredential,
-    url: &str,
-    now_ms: u64,
-) -> Result<StoredCredential, &'static str> {
-    let http = build_oauth_http_client()?;
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| {
-            handle.block_on(refresh_oauth_record(&http, record, url, now_ms))
-        })
-    } else {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| "connection_failed")?;
-        rt.block_on(refresh_oauth_record(&http, record, url, now_ms))
-    }
 }
 
 fn auth_result(
@@ -1381,14 +1554,14 @@ fn mcp_connection_fingerprint(identity: &str) -> String {
     format!("{hash:08x}")
 }
 
-fn random_url_token() -> String {
+pub(crate) fn random_url_token() -> String {
     let mut bytes = [0u8; 32];
     bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -1399,7 +1572,28 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn validate_oauth_url(raw: &str) -> Result<Url, &'static str> {
+fn targets_match(stored: &str, expected: &str) -> bool {
+    if stored == expected {
+        return true;
+    }
+    let (Ok(mut a), Ok(mut b)) = (
+        serde_json::from_str::<Value>(stored),
+        serde_json::from_str::<Value>(expected),
+    ) else {
+        return false;
+    };
+    for v in [&mut a, &mut b] {
+        if let Some(obj) = v.as_object_mut()
+            && obj.get("transport").and_then(Value::as_str) == Some("stdio")
+            && !obj.contains_key("args")
+        {
+            obj.insert("args".to_string(), Value::Array(Vec::new()));
+        }
+    }
+    a == b
+}
+
+pub(crate) fn validate_oauth_url(raw: &str) -> Result<Url, &'static str> {
     let parsed = Url::parse(raw).map_err(|_| "unsupported")?;
     let loopback = matches!(
         parsed.host_str(),
@@ -2667,27 +2861,41 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(done["status"], "authorized");
 
-        // Advance past 1s expiry and invoke build_mount_oauth_refresh_fn directly like mcp_mounts does.
-        clock.advance_ms(5_000);
+        // Advance past expiry and verify prepare_http_relay refreshes through the locked service
+        // and never exposes the OAuth access token in the relay capability.
+        clock.advance_ms(3_605_000);
+        let target_json = json!({
+            "transport": "http",
+            "url": format!("{base_url}/mcp"),
+            "authentication": "local",
+        })
+        .to_string();
+        let lease = svc
+            .prepare_http_relay(
+                "ws-1:sess-1",
+                &ws,
+                &user,
+                "http-mount-1",
+                &target_json,
+                &format!("{base_url}/mcp"),
+                vec![],
+            )
+            .await
+            .expect("prepare_http_relay must refresh expired token and start relay");
+        assert_ne!(lease.capability(), "tok-refreshed-2");
+        assert!(lease.url().starts_with("http://127.0.0.1:"));
+
         let key = credential_key(&machine, &ws, &user, "http-mount-1").unwrap();
         let raw = file_vault::read(&dir.path().join(MCP_AUTH_DIR_NAME), &key)
             .unwrap()
             .expect("credential file exists");
-        let refresher = build_mount_oauth_refresh_fn();
-        let refreshed_bytes = refresher(
-            dir.path(),
-            &key,
-            &raw,
-            &format!("{base_url}/mcp"),
-            clock.now_epoch_ms().as_u64(),
-        )
-        .expect("mount OAuth refresh must succeed");
-        let refreshed: StoredCredential = serde_json::from_slice(&refreshed_bytes).unwrap();
+        let refreshed: StoredCredential = serde_json::from_slice(&raw).unwrap();
         assert_eq!(
             refreshed.tokens.as_ref().unwrap().access_token,
             "tok-refreshed-2"
         );
 
+        drop(lease);
         srv.abort();
     }
 }
