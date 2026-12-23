@@ -4000,6 +4000,7 @@
   "settings.about.developerMode": "開発者モード",
   "settings.about.earlyAccess": "早期アクセス",
   "settings.about.developerModeHelper": "設定にローカル診断コントロールを表示します。",
+  "settings.about.runtimeDiagnostics": "ランタイム",
   "settings.about.devbar": "Lody Devbar",
   "settings.about.devbarHelper": "この Lody セッションのローカルパフォーマンス診断を開始します。",
   "settings.about.devbarStart": "Devbar を開く",

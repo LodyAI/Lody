@@ -4002,6 +4002,7 @@
   "settings.about.developerMode": "Режим разработчика",
   "settings.about.earlyAccess": "Ранний доступ",
   "settings.about.developerModeHelper": "Показывает локальные инструменты диагностики в настройках.",
+  "settings.about.runtimeDiagnostics": "Среда выполнения",
   "settings.about.devbar": "Lody Devbar",
   "settings.about.devbarHelper": "Запускает локальную диагностику производительности для этой сессии Lody.",
   "settings.about.devbarStart": "Открыть Devbar",

@@ -4170,6 +4170,7 @@
   "settings.about.developerMode": "开发者模式",
   "settings.about.earlyAccess": "抢先体验",
   "settings.about.developerModeHelper": "在设置中显示本地诊断控件。",
+  "settings.about.runtimeDiagnostics": "运行时",
   "settings.about.devbar": "Lody Devbar",
   "settings.about.devbarHelper": "为本次 Lody 运行启动本地性能诊断。",
   "settings.about.devbarStart": "打开 Devbar",

@@ -4287,6 +4287,7 @@
   "settings.about.developerMode": "開發人員模式",
   "settings.about.earlyAccess": "搶先體驗",
   "settings.about.developerModeHelper": "在設定中顯示本機診斷控制項。",
+  "settings.about.runtimeDiagnostics": "執行環境",
   "settings.about.devbar": "Lody Devbar",
   "settings.about.devbarHelper": "為此 Lody 工作階段啟動本機效能診斷。",
   "settings.about.devbarStart": "開啟 Devbar",

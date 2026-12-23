@@ -4000,6 +4000,7 @@
   "settings.about.developerMode": "개발자 모드",
   "settings.about.earlyAccess": "얼리 액세스",
   "settings.about.developerModeHelper": "설정에서 로컬 진단 컨트롤을 표시합니다.",
+  "settings.about.runtimeDiagnostics": "런타임",
   "settings.about.devbar": "Lody Devbar",
   "settings.about.devbarHelper": "이 Lody 세션의 로컬 성능 진단을 시작합니다.",
   "settings.about.devbarStart": "Devbar 열기",
