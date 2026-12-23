@@ -195,6 +195,11 @@ pub trait EntitlementControlPort: Send + Sync {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<EntitlementStatus>;
+
+    /// Returns true only when the workspace has an active, non-pending paid plan.
+    async fn allows_large_file_download(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
 /// Vendor-neutral control-plane root port consumed by `lody-client` and `lody-daemon`.

@@ -346,6 +346,11 @@ import {
   createStoredGenuiFingerprintStore,
 } from '../ai-gui/genui/genui-diagnostics';
 import { GenuiDiagnosticsContext } from '../ai-gui/genui/genui-diagnostics-context';
+import { GenuiStateContext } from '../ai-gui/genui/genui-state-context';
+import {
+  appendGenuiStateNote,
+  createGenuiStateTracker,
+} from '../ai-gui/genui/genui-state-feedback';
 import { MessageSendStatusContext } from '../ai-gui/message-send-status-context';
 import { format, formatDistanceToNow } from 'date-fns';
 import type { Locale } from 'date-fns';
@@ -3126,6 +3131,9 @@ export const SessionChatInterface = memo(
         }),
       [session.id]
     );
+    // User-modified `genui` surface state for this session; only changed slots ride
+    // the next turn's execution prompt so follow-up questions see adjusted controls.
+    const genuiStateTracker = useMemo(() => createGenuiStateTracker(), [session.id]);
     const optimisticFork = useOptimisticForkRecord(session.id);
     const isOptimisticForkRequesting = optimisticFork?.status.kind === 'requesting';
     const {
@@ -5756,7 +5764,10 @@ export const SessionChatInterface = memo(
           options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
         const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
         const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
-        const executionPrompt = appendGenuiDiagnosticsNote(prompt, genuiDiagnostics.formatNote());
+        const executionPrompt = appendGenuiStateNote(
+          appendGenuiDiagnosticsNote(prompt, genuiDiagnostics.formatNote()),
+          genuiStateTracker.formatNote()
+        );
         const issuePRMentions = prompt
           ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
           : undefined;
@@ -5793,6 +5804,7 @@ export const SessionChatInterface = memo(
             turnPlan.onAccepted();
           }
           genuiDiagnostics.clear();
+          genuiStateTracker.markSent();
         };
         const queuedInputConfig: MessageQueueItemInput['acpSessionConfig'] = {
           prompt: inputConfig.prompt,
@@ -5819,6 +5831,7 @@ export const SessionChatInterface = memo(
         captureRunConfigForSend,
         configOptionValues,
         genuiDiagnostics,
+        genuiStateTracker,
         knownIssuePrItems,
         mcpSelection.selectedIds,
         repoFullName,
@@ -9695,7 +9708,8 @@ export const SessionChatInterface = memo(
                                 canOpenManagedPreview={canOpenBrowserLoopbackUrl}
                               >
                                 <GenuiDiagnosticsContext.Provider value={genuiDiagnostics.record}>
-                                  <GenuiCapabilitiesContext.Provider value={genuiCapabilities}>
+                                  <GenuiStateContext.Provider value={genuiStateTracker.record}>
+                                    <GenuiCapabilitiesContext.Provider value={genuiCapabilities}>
                                     <SessionChatStream
                                       key={session.id}
                                       ref={chatStreamRef}
@@ -9833,7 +9847,8 @@ export const SessionChatInterface = memo(
                                       suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
                                       outlineOverlayRoot={outlineOverlayRoot}
                                     />
-                                  </GenuiCapabilitiesContext.Provider>
+                                    </GenuiCapabilitiesContext.Provider>
+                                  </GenuiStateContext.Provider>
                                 </GenuiDiagnosticsContext.Provider>
                               </ExternalLinkBrowserProvider>
                             </SessionAgentFileLinkMenuProvider>

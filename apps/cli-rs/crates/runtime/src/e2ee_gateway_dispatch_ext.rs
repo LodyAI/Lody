@@ -144,13 +144,22 @@ pub(super) fn handle_local_project_git_state(
                     summary.current_branch.as_deref(),
                     summary.default_branch.as_deref(),
                 );
-                json!({
+                let mut state = json!({
                     "git": true,
                     "branches": branches,
                     "currentBranch": summary.current_branch,
                     "defaultBranch": summary.default_branch,
                     "githubRepoFullName": summary.github_repo_full_name,
-                })
+                });
+                if let Some(map) = state.as_object_mut() {
+                    if let Some(remote) = summary.remote_repo {
+                        map.insert("remoteRepo".to_owned(), json!(remote));
+                    }
+                    if let Some(host) = summary.unmatched_remote_host {
+                        map.insert("unmatchedRemoteHost".to_owned(), json!(host));
+                    }
+                }
+                state
             } else {
                 json!({ "git": false })
             };
@@ -414,7 +423,6 @@ pub(super) fn handle_machine_acp_binary_status(
     struct AcpBinaryStatusParams {
         agent_type: String,
         #[serde(default)]
-        #[allow(dead_code)]
         include_runtime_update: Option<bool>,
     }
 
@@ -441,6 +449,11 @@ pub(super) fn handle_machine_acp_binary_status(
             if let Some(val) = v {
                 map.insert(k.to_string(), Value::String(val));
             }
+        }
+        if p.include_runtime_update == Some(true)
+            && let Some(ru) = st.runtime_update
+        {
+            map.insert("runtimeUpdate".to_string(), json!(ru));
         }
     }
     Ok(obj)

@@ -77,6 +77,7 @@ where
 /// Public fields the claimant can compare with the approving device before admission.
 #[derive(Debug, Clone, Copy)]
 pub struct PairingConfirmation<'a> {
+    pub account_id: &'a str,
     pub workspace_id: &'a str,
     pub workspace_name: Option<&'a str>,
     pub account_email: Option<&'a str>,
@@ -178,6 +179,7 @@ impl E2eeMachineLifecycleController {
             .await;
 
         let confirmation = PairingConfirmation {
+            account_id: &offer.account_id,
             workspace_id: &offer.workspace_id,
             workspace_name: described.as_ref().and_then(|d| d.workspace_name.as_deref()),
             account_email: described.as_ref().and_then(|d| d.account_email.as_deref()),
@@ -868,6 +870,47 @@ mod custody_prepare_tests {
         assert_eq!(
             std::fs::read_to_string(&protection_file).expect("read protection"),
             "os-keystore"
+        );
+    }
+
+    #[tokio::test]
+    async fn erasure_on_removal_wipes_identity_plugins_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctrl = test_controller(tmp.path().to_path_buf());
+        let id_dir = identity_directory(tmp.path(), "acct-1", "ws-wipe").expect("id dir");
+        let genesis = "a".repeat(64);
+        let signing_pk = "b".repeat(64);
+        let plugins_dir = id_dir
+            .join("content")
+            .join(&genesis)
+            .join(&signing_pk)
+            .join("plugins");
+        std::fs::create_dir_all(&plugins_dir).expect("create plugins dir");
+        std::fs::write(plugins_dir.join("catalog.json"), r#"{"v":1}"#).expect("write catalog");
+
+        ctrl.cfg
+            .wipe_fence
+            .mark_pending_wipe(
+                "acct-1",
+                "ws-wipe",
+                "member_removed",
+                Some(&genesis),
+                Some(&signing_pk),
+                None,
+                1_000,
+            )
+            .await
+            .expect("record pending wipe");
+
+        let wiped = ctrl
+            .resume_pending_wipes()
+            .await
+            .expect("resume pending wipes");
+        assert_eq!(wiped, vec!["ws-wipe".to_string()]);
+        assert!(
+            !plugins_dir.exists(),
+            "identity plugins directory must be erased on workspace removal: {}",
+            plugins_dir.display()
         );
     }
 }

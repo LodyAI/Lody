@@ -105,6 +105,7 @@ pub(crate) struct SessionSlot {
     pub state: SessionState,
     pub warm: Option<WarmLoroAgent>,
     pub idle_pump: Option<IdlePumpHandle>,
+    pub subagent_batcher: crate::subagent_batcher::SubagentEventBatcher,
     pub drain_active: bool,
     pub drain_rescan_requested: bool,
     pub doc_repair_requested: bool,
@@ -151,6 +152,7 @@ impl SessionSlot {
             state,
             warm: None,
             idle_pump: None,
+            subagent_batcher: crate::subagent_batcher::SubagentEventBatcher::default(),
             drain_active: false,
             drain_rescan_requested: false,
             doc_repair_requested: false,
@@ -806,7 +808,9 @@ pub(crate) fn translate_running_acp_event(
                 config_options: Value::Array(config_options),
             });
         }
-        AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {}
+        AcpInboundEvent::GoalUpdated { .. }
+        | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::SubagentEvent { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -1291,6 +1295,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::SubagentEvent { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }
@@ -1306,6 +1311,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
     session_config: Option<lody_ports::AcpSessionStartupConfig>,
     sink_for_spawn: Arc<dyn AcpEventSink>,
     strict_resume: bool,
+    gitlab_config_entries: Vec<(String, String)>,
 ) -> Result<Arc<dyn AcpSessionPort>, PortError> {
     let launched = tokio::task::spawn_blocking(move || {
         let mut spec = deps
@@ -1313,6 +1319,13 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
             .resolve_acp_launch_spec(&cfg_owned, &cwd_owned, mcp_mounts)?;
         let host_env = (deps.agent_env_builder)(&spec.command);
         spec.env = crate::acp_helpers::merge_agent_spawn_env(&cfg_owned, host_env, spec.env);
+        if !gitlab_config_entries.is_empty() {
+            let overlay =
+                lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
+            spec.env.extend(overlay);
+            spec.env
+                .insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+        }
         spec.resume_session_id = resume_owned;
         spec.session_config = session_config;
         if strict_resume {
@@ -1487,6 +1500,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub fingerprint: &'a str,
     pub external_mcp_mounts: &'a [McpServerMount],
     pub mcp_selection_digest: &'a str,
+    pub gitlab_config_entries: &'a [(String, String)],
     pub resume_session_id: Option<&'a str>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,

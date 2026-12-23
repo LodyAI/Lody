@@ -251,6 +251,7 @@ pub(crate) fn pending_fork_replays_on_failure(
 
 /// Launches the target's agent with native `session/fork`, mirroring
 /// `launch_loro_acp_session_port_with_policy` for the fresh/resume paths.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn launch_pending_fork_port(
     deps: Arc<crate::DaemonDependencies>,
     cfg: lody_ports::AgentConfigRecord,
@@ -259,6 +260,7 @@ pub(crate) async fn launch_pending_fork_port(
     fork: AcpForkRequest,
     session_config: Option<lody_ports::AcpSessionStartupConfig>,
     sink: Arc<dyn lody_ports::AcpEventSink>,
+    gitlab_config_entries: Vec<(String, String)>,
 ) -> PortResult<Arc<dyn lody_ports::AcpSessionPort>> {
     let launched = tokio::task::spawn_blocking(move || {
         let mut spec = deps
@@ -266,6 +268,13 @@ pub(crate) async fn launch_pending_fork_port(
             .resolve_acp_launch_spec(&cfg, &cwd, mcp_mounts)?;
         let host_env = (deps.agent_env_builder)(&spec.command);
         spec.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, host_env, spec.env);
+        if !gitlab_config_entries.is_empty() {
+            let overlay =
+                lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
+            spec.env.extend(overlay);
+            spec.env
+                .insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+        }
         spec.resume_session_id = None;
         spec.session_config = session_config;
         deps.acp.launch_session_fork(&spec, &fork, sink)
@@ -634,14 +643,24 @@ impl RuntimeSessionFork {
     ) -> ForkStep<lody_ports::WorktreeLease> {
         use SessionForkErrorCode as E;
         let not_capable = |msg: &str| ForkFailure::new(E::SourceProjectNotWorktreeCapable, msg);
-        let (Some("local"), Some(project_id), Some(project)) = (
-            source.project_kind.as_deref(),
-            source.local_project_id.clone(),
-            source_fields.get("project").and_then(Value::as_object),
-        ) else {
+        let Some(project) = source_fields.get("project").and_then(Value::as_object) else {
             return Err(not_capable(
-                "This session is not attached to a local Git worktree-capable project.",
+                "This session is not attached to a Git worktree-capable project.",
             ));
+        };
+        let is_gitlab = source.project_kind.as_deref() == Some("gitlab");
+        let is_github = source.project_kind.as_deref() == Some("github");
+        if !is_gitlab && !is_github && source.project_kind.as_deref() != Some("local") {
+            return Err(not_capable(
+                "This session is not attached to a local, GitHub, or GitLab Git worktree-capable project.",
+            ));
+        }
+        let local_project_id = if is_gitlab || is_github {
+            None
+        } else {
+            Some(source.local_project_id.clone().ok_or_else(|| {
+                not_capable("This session is not attached to a local Git worktree-capable project.")
+            })?)
         };
         let deps = &self.runtime.deps;
         if !deps.worktree.supports_git_worktree() {
@@ -688,26 +707,83 @@ impl RuntimeSessionFork {
             .current_branch
             .or_else(|| source.branch_name.clone())
             .or_else(|| source.base_branch.clone());
-        let root = match source.local_project_path.clone() {
-            Some(path) => std::path::PathBuf::from(path),
-            None => dp
-                .read_local_project_root(workspace_id, &deps.machine_id.0, &project_id)
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    not_capable("The local project root is unavailable on this machine.")
-                })?,
+        let lease = if is_gitlab {
+            let (Some(base_url), Some(repo_path)) = (
+                source.gitlab_base_url.as_deref(),
+                source.gitlab_repo_path.as_deref(),
+            ) else {
+                return Err(not_capable(
+                    "GitLab fork source is missing remoteRepo baseUrl or repoPath.",
+                ));
+            };
+            let git_host_dir = data_dir
+                .clone()
+                .ok_or_else(|| not_capable("GitLab host configuration unavailable."))?;
+            let service =
+                crate::app_service::git_host_service_for_dir(git_host_dir, Arc::clone(&deps.clock));
+            let transport = service
+                .resolve_gitlab_git_transport(base_url, repo_path)
+                .await
+                .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e))?;
+            let checkout = lody_ports::execution::GitLabCheckout {
+                repo_id: transport.repo_id,
+                clone_url: transport.clone_url,
+                environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                local_fork_source: base.clone(),
+            };
+            let wt = Arc::clone(&deps.worktree);
+            let sid = SessionId(target.to_string());
+            let base_for_wt = base.clone();
+            tokio::task::spawn_blocking(move || {
+                wt.checkout_gitlab(checkout, &sid, base_for_wt.as_deref(), None)
+            })
+            .await
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.to_string()))?
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message().to_string()))?
+        } else if is_github {
+            let repo = source.repo_full_name.as_deref().ok_or_else(|| {
+                not_capable("GitHub fork source is missing repository full name.")
+            })?;
+            let credential =
+                crate::loro_workdir::authorize_github_checkout(deps, workspace_id, source, repo)
+                    .await
+                    .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message()))?;
+            crate::loro_workdir::prepare_github_worktree_with_fork(
+                Arc::clone(&deps.worktree),
+                SessionId(target.to_string()),
+                repo,
+                base.as_deref(),
+                None,
+                credential,
+                base.as_deref(),
+            )
+            .await
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message()))?
+        } else {
+            let project_id = local_project_id.ok_or_else(|| {
+                not_capable("This session is not attached to a local Git worktree-capable project.")
+            })?;
+            let root = match source.local_project_path.clone() {
+                Some(path) => std::path::PathBuf::from(path),
+                None => dp
+                    .read_local_project_root(workspace_id, &deps.machine_id.0, &project_id)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| {
+                        not_capable("The local project root is unavailable on this machine.")
+                    })?,
+            };
+            let wt = Arc::clone(&deps.worktree);
+            let sid = SessionId(target.to_string());
+            let pid = LocalProjectId(project_id);
+            let base_for_wt = base.clone();
+            tokio::task::spawn_blocking(move || {
+                wt.acquire_or_restore_worktree(&pid, &root, &sid, base_for_wt.as_deref(), None)
+            })
+            .await
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.to_string()))?
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message().to_string()))?
         };
-        let wt = Arc::clone(&deps.worktree);
-        let sid = SessionId(target.to_string());
-        let pid = LocalProjectId(project_id);
-        let base_for_wt = base.clone();
-        let lease = tokio::task::spawn_blocking(move || {
-            wt.acquire_or_restore_worktree(&pid, &root, &sid, base_for_wt.as_deref(), None)
-        })
-        .await
-        .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.to_string()))?
-        .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message().to_string()))?;
 
         let mut project = project.clone();
         project.insert("useWorktree".to_string(), json!(true));

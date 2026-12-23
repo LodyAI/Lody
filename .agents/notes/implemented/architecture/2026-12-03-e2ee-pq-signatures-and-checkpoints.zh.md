@@ -404,7 +404,9 @@ deviceId = SHA-256("lody-e2ee/device-id/v1\0" || controlPublicKey || signingPubl
 | P-384 验签，纯 JavaScript | 2.25–3.85 ms |
 | Ed25519 验签，现有 WebAssembly | 约 0.07 ms |
 
-**WebAssembly 构建**。2026-12-04 在 M 系列 Mac 上，于 Node 26、Chrome、Firefox、Safari、Electron 和 iOS 模拟器中实测：`ml-dsa` 0.1.2 加 `p384` 0.14，`opt-level = "s"` 并经 `wasm-opt -Os` 后为 80,509 B（gzip 后 32,719 B）；与 X-Wing 模块合并则为 127,574 B。ML-DSA-65 生成密钥 0.48–0.78 ms，签名 1.60–2.72 ms，验签 0.39–0.53 ms。实际发布的模块为 116,204 B。手机硬件没有测量。
+**WebAssembly 构建**。2026-12-04 在 M 系列 Mac 上，于 Node 26、Chrome、Firefox、Safari、Electron 和 iOS 模拟器中实测：`ml-dsa` 0.1.2 加 `p384` 0.14，`opt-level = "s"` 并经 `wasm-opt -Os` 后为 80,509 B（gzip 后 32,719 B）；与 X-Wing 模块合并则为 127,574 B。ML-DSA-65 生成密钥 0.48–0.78 ms，签名 1.60–2.72 ms，验签 0.39–0.53 ms。模块最初发布时为 116,204 B。手机硬件没有测量。
+
+自 2026-12-23 起，模块改用 `opt-level = 3` 构建（191,865 B），并保留最近 8 把展开后的 ML-DSA 公钥，因为账本重放的耗时主要在验签。在负载较高的 Linux 服务器上用 Node 26 测得，验签中位数从 1.41 ms 降到 0.35 ms，签名从 3.17 ms 降到 1.46 ms。更快的构建最多使用 420 KiB 栈（原为 265 KiB），所以 `pqsig_wipe` 现在清除 512 KiB，并有测试比较两者。
 
 **iOS 密钥导入**。WebKit bug 233705 当时仍未修复。Safari 27.0.1 和 iOS 26.5 模拟器能导入含公钥的 185 字节 PKCS#8 并正常签名、验签，拒绝不含公钥的 80 字节形式，与预期一致。iOS 16.4 本身没有测试，因为当前 Xcode 已装不了 iOS 16.4 模拟器。
 

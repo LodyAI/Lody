@@ -248,6 +248,7 @@ mod suite {
                     }
                 }),
                 &[],
+                true,
             )
             .await;
         assert_eq!(upsert_res["ok"], true, "upsert failed: {upsert_res}");
@@ -286,7 +287,11 @@ mod suite {
 
         // 3. Test stored instance by ID
         let test_res = service
-            .execute_control_operation(json!({ "action": "test", "instanceId": instance_id }), &[])
+            .execute_control_operation(
+                json!({ "action": "test", "instanceId": instance_id }),
+                &[],
+                true,
+            )
             .await;
         assert_eq!(test_res["ok"], true);
         assert_eq!(test_res["testResult"]["ok"], true);
@@ -295,7 +300,7 @@ mod suite {
 
         // 4. List without token leak
         let list_res = service
-            .execute_control_operation(json!({ "action": "list" }), &[])
+            .execute_control_operation(json!({ "action": "list" }), &[], true)
             .await;
         assert_eq!(list_res["ok"], true);
         assert!(!list_res.to_string().contains(secret_token));
@@ -305,6 +310,7 @@ mod suite {
             .execute_control_operation(
                 json!({ "action": "remove", "instanceId": instance_id }),
                 &[],
+                true,
             )
             .await;
         assert_eq!(remove_res["ok"], true);
@@ -369,6 +375,7 @@ mod suite {
                     }
                 }),
                 &[],
+                true,
             )
             .await;
         assert_eq!(res["ok"], true);
@@ -387,6 +394,7 @@ mod suite {
                     name: "demo".to_owned(),
                     root_path: tmp.path().display().to_string(),
                 }],
+                true,
             )
             .await;
         assert_eq!(disc["ok"], true);
@@ -436,6 +444,7 @@ mod suite {
                     }
                 }),
                 &[],
+                true,
             )
             .await;
         assert_eq!(scope_res["ok"], true);
@@ -459,6 +468,7 @@ mod suite {
                     }
                 }),
                 &[],
+                true,
             )
             .await;
         assert_eq!(ca_res["ok"], true);
@@ -579,5 +589,327 @@ hosts:
 
         fast_task.abort();
         stall_task.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_and_v3_repos_branches_mr_review_actions_and_pr_listing_against_fake_servers() {
+        use super::super::github_prs::GhTokenHarvest;
+
+        let token = "glpat-v2-v3-secret";
+        let expected_auth = format!("Bearer {token}");
+        let (gl_url, gl_task) = spawn_fake_server(move |method, path, auth| {
+            let hdr = vec![("Content-Type", "application/json".to_owned())];
+            if auth != Some(expected_auth.as_str()) {
+                return (401, hdr, r#"{"message":"401 Unauthorized"}"#.to_owned());
+            }
+            match (method, path) {
+                ("GET", "/api/v4/version") => (200, hdr, r#"{"version":"17.7.0-ee"}"#.to_owned()),
+                ("GET", "/api/v4/user") => (200, hdr, r#"{"id":42,"username":"alice"}"#.to_owned()),
+                ("GET", "/api/v4/personal_access_tokens/self") => {
+                    (200, hdr, r#"{"scopes":["api"]}"#.to_owned())
+                }
+                ("POST", "/api/graphql") => {
+                    (200, hdr, r#"{"data":{"__typename":"Query"}}"#.to_owned())
+                }
+                ("GET", p) if p.starts_with("/api/v4/projects?") => (
+                    200,
+                    hdr,
+                    r#"[{"path_with_namespace":"team/app","name":"app","default_branch":"main","visibility":"private","last_activity_at":"2026-01-02T00:00:00Z","web_url":"https://gitlab.test/team/app"}]"#.to_owned(),
+                ),
+                ("GET", "/api/v4/projects/team%2Fapp") => (
+                    200,
+                    hdr,
+                    r#"{"default_branch":"main","merge_trains_enabled":true}"#.to_owned(),
+                ),
+                ("GET", p) if p.starts_with("/api/v4/projects/team%2Fapp/repository/branches?") => (
+                    200,
+                    hdr,
+                    r#"[{"name":"main","default":true},{"name":"feat/x","default":false}]"#.to_owned(),
+                ),
+                ("GET", "/api/v4/projects/team%2Fapp/merge_requests/7") => (
+                    200,
+                    hdr,
+                    r#"{"id":700,"iid":7,"title":"Draft: Add feature","description":"desc","state":"opened","draft":true,"web_url":"https://gitlab.test/team/app/-/merge_requests/7","source_branch":"feat/x","target_branch":"main","sha":"head123","diff_refs":{"base_sha":"base123","head_sha":"head123"},"author":{"id":42,"username":"alice","avatar_url":"/uploads/a.png","web_url":"https://gitlab.test/alice"},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","changes_count":"1","detailed_merge_status":"mergeable","head_pipeline":{"id":99,"status":"success","sha":"head123"}}"#.to_owned(),
+                ),
+                ("GET", p)
+                    if p.starts_with("/api/v4/projects/team%2Fapp/merge_requests/7/discussions") =>
+                {
+                    (
+                        200,
+                        hdr,
+                        r#"[{"id":"d1","notes":[{"id":10,"body":"Looks good","author":{"id":42,"username":"alice"},"created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"}]}]"#.to_owned(),
+                    )
+                }
+                ("GET", "/api/v4/projects/team%2Fapp/merge_requests/7/approvals") => (
+                    200,
+                    hdr,
+                    r#"{"approved_by":[{"user":{"id":42,"username":"alice"}}]}"#.to_owned(),
+                ),
+                ("GET", p)
+                    if p.starts_with("/api/v4/projects/team%2Fapp/merge_requests/7/commits") =>
+                {
+                    (
+                        200,
+                        vec![
+                            ("Content-Type", "application/json".to_owned()),
+                            ("x-total", "1".to_owned()),
+                        ],
+                        r#"[{"id":"head123","title":"feat","parent_ids":["base123"],"author_name":"alice","authored_date":"2026-01-02T00:00:00Z"}]"#.to_owned(),
+                    )
+                }
+                ("GET", p) if p.starts_with("/api/v4/projects/team%2Fapp/pipelines/99/jobs") => (
+                    200,
+                    hdr,
+                    r#"[{"id":501,"name":"test","status":"success","stage":"test","web_url":"https://gitlab.test/team/app/-/jobs/501"}]"#.to_owned(),
+                ),
+                ("GET", p) if p.starts_with("/api/v4/projects/team%2Fapp/pipelines/99/bridges") => {
+                    (200, hdr, "[]".to_owned())
+                }
+                ("GET", p)
+                    if p.starts_with(
+                        "/api/v4/projects/team%2Fapp/repository/commits/head123/statuses",
+                    ) =>
+                {
+                    (200, hdr, "[]".to_owned())
+                }
+                ("GET", p) if p.starts_with("/api/v4/projects/team%2Fapp/deployments") => {
+                    (200, hdr, "[]".to_owned())
+                }
+                ("GET", p)
+                    if p.starts_with("/api/v4/projects/team%2Fapp/merge_requests/7/diffs") =>
+                {
+                    (404, hdr, r#"{"message":"404 Not Found"}"#.to_owned())
+                }
+                ("GET", "/api/v4/projects/team%2Fapp/merge_requests/7/changes") => (
+                    200,
+                    hdr,
+                    r#"{"changes":[{"new_path":"src/lib.rs","old_path":"src/lib.rs","diff":"@@ -1 +1 @@\n-old\n+new\n"}]}"#.to_owned(),
+                ),
+                (
+                    "GET",
+                    "/api/v4/projects/team%2Fapp/repository/files/src%2Flib.rs/raw?ref=base123",
+                ) => (
+                    200,
+                    vec![("Content-Type", "text/plain".to_owned())],
+                    "old\n".to_owned(),
+                ),
+                (
+                    "GET",
+                    "/api/v4/projects/team%2Fapp/repository/files/src%2Flib.rs/raw?ref=head123",
+                ) => (
+                    200,
+                    vec![("Content-Type", "text/plain".to_owned())],
+                    "new\n".to_owned(),
+                ),
+                ("POST", "/api/v4/projects/team%2Fapp/merge_requests/7/notes")
+                | ("POST", "/api/v4/projects/team%2Fapp/merge_requests/7/approve") => {
+                    (201, hdr, r#"{"ok":true}"#.to_owned())
+                }
+                ("PUT", "/api/v4/projects/team%2Fapp/merge_requests/7") => {
+                    (200, hdr, r#"{"iid":7,"title":"Add feature"}"#.to_owned())
+                }
+                ("GET", p) if p.starts_with("/api/v4/projects/team%2Fapp/merge_requests?") => (
+                    200,
+                    hdr,
+                    r#"[{"iid":7,"title":"Add feature","state":"opened","draft":false,"source_branch":"feat/x","target_branch":"main","updated_at":"2026-01-02T00:00:00Z","created_at":"2026-01-01T00:00:00Z","detailed_merge_status":"mergeable","user_notes_count":2,"author":{"username":"alice","avatar_url":"/uploads/a.png"},"head_pipeline":{"status":"success"}}]"#.to_owned(),
+                ),
+                _ => (
+                    404,
+                    hdr,
+                    format!(r#"{{"message":"unhandled {method} {path}"}}"#),
+                ),
+            }
+        })
+        .await;
+
+        let (gh_url, gh_task) = spawn_fake_server(move |_method, _path, auth| {
+            let hdr = vec![("Content-Type", "application/json".to_owned())];
+            if auth != Some("Bearer gho-local-owner-token") {
+                return (401, hdr, r#"{"message":"Bad credentials"}"#.to_owned());
+            }
+            (
+                200,
+                hdr,
+                r#"{"data":{"repository":{"nameWithOwner":"org/repo","pullRequests":{"nodes":[{"number":12,"title":"Fix bug","url":"https://github.com/org/repo/pull/12","state":"OPEN","isDraft":false,"isInMergeQueue":false,"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","reviewDecision":"APPROVED","headRefName":"fix/bug","baseRefName":"main","updatedAt":"2026-01-02T00:00:00Z","createdAt":"2026-01-01T00:00:00Z","additions":5,"deletions":2,"comments":{"totalCount":1},"author":{"login":"octocat","avatarUrl":"https://avatars.githubusercontent.com/u/1"},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}]}}}}"#.to_owned(),
+            )
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let store = GitHostStore::new(tmp.path().to_path_buf(), clock.clone()).with_overrides(
+            BTreeMap::new(),
+            tmp.path().to_path_buf(),
+            true,
+        );
+        let service = GitHostService::with_store(store, clock).with_gh_override(
+            format!("{gh_url}/graphql"),
+            GhTokenHarvest::Token("gho-local-owner-token".to_owned()),
+        );
+
+        let upsert = service
+            .execute_control_operation(
+                json!({
+                    "action": "upsert",
+                    "input": { "kind": "gitlab", "baseUrl": gl_url, "authMode": "pat", "token": token }
+                }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(upsert["ok"], true);
+        let instance_id = upsert["host"]["id"].as_str().unwrap().to_owned();
+        let remote_repo =
+            json!({ "provider": "gitlab", "baseUrl": gl_url, "repoPath": "team/app" });
+
+        let repos = service
+            .execute_control_operation(
+                json!({ "action": "list-repos", "instanceId": instance_id }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(repos["ok"], true, "repos: {repos}");
+        assert_eq!(repos["repos"][0]["remoteRepo"]["repoPath"], "team/app");
+
+        let branches = service
+            .execute_control_operation(
+                json!({ "action": "list-branches", "remoteRepo": remote_repo }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(branches["ok"], true, "branches: {branches}");
+        assert_eq!(branches["branches"]["defaultBranch"], "main");
+        assert_eq!(branches["branches"]["branches"], json!(["main", "feat/x"]));
+
+        let details = service
+            .execute_control_operation(
+                json!({ "action": "mr-get-details", "remoteRepo": remote_repo, "mrNumber": 7 }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(details["ok"], true, "details: {details}");
+        assert_eq!(details["mrDetails"]["approvedByViewer"], true);
+        assert_eq!(details["mrDetails"]["checkRuns"]["conclusion"], "success");
+        assert_eq!(
+            details["mrDetails"]["issueComments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let changes = service
+            .execute_control_operation(
+                json!({ "action": "mr-get-changes", "remoteRepo": remote_repo, "mrNumber": 7 }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(changes["ok"], true, "changes: {changes}");
+        assert_eq!(changes["mrChanges"]["files"][0]["path"], "src/lib.rs");
+        assert_eq!(changes["mrChanges"]["files"][0]["additions"], 1);
+        assert_eq!(changes["mrChanges"]["files"][0]["deletions"], 1);
+
+        let file_content = service
+            .execute_control_operation(
+                json!({
+                    "action": "mr-get-file-content",
+                    "remoteRepo": remote_repo,
+                    "path": "src/lib.rs",
+                    "baseSha": "base123",
+                    "headSha": "head123",
+                    "status": "modified"
+                }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(file_content["ok"], true, "file_content: {file_content}");
+        assert_eq!(file_content["mrFileContent"]["status"], "ready");
+        assert_eq!(file_content["mrFileContent"]["oldText"], "old\n");
+        assert_eq!(file_content["mrFileContent"]["newText"], "new\n");
+
+        for act in [
+            json!({ "kind": "comment", "body": "LGTM" }),
+            json!({ "kind": "approve" }),
+            json!({ "kind": "mark-ready" }),
+        ] {
+            let res = service
+                .execute_control_operation(
+                    json!({
+                        "action": "mr-action",
+                        "remoteRepo": remote_repo,
+                        "mrNumber": 7,
+                        "mrAction": act
+                    }),
+                    &[],
+                    true,
+                )
+                .await;
+            assert_eq!(res["ok"], true, "mr-action {act}: {res}");
+            assert_eq!(res["mrAction"]["ok"], true);
+        }
+
+        let mrs = service
+            .execute_control_operation(
+                json!({ "action": "list-gitlab-mrs", "remoteRepo": remote_repo }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(mrs["ok"], true, "mrs: {mrs}");
+        assert_eq!(mrs["pullRequests"][0]["number"], 7);
+        assert_eq!(mrs["pullRequests"][0]["ci"], "s");
+        assert_eq!(mrs["pullRequests"][0]["merge"], "c");
+
+        let gh_denied = service
+            .execute_control_operation(
+                json!({ "action": "list-github-prs", "repoFullName": "org/repo" }),
+                &[],
+                false,
+            )
+            .await;
+        assert_eq!(gh_denied["ok"], false);
+        assert_eq!(gh_denied["error"], "Verified machine owner required");
+
+        let gh_ok = service
+            .execute_control_operation(
+                json!({ "action": "list-github-prs", "repoFullName": "org/repo" }),
+                &[],
+                true,
+            )
+            .await;
+        assert_eq!(gh_ok["ok"], true, "gh_ok: {gh_ok}");
+        assert_eq!(gh_ok["pullRequests"][0]["number"], 12);
+        assert_eq!(gh_ok["pullRequests"][0]["ci"], "s");
+        assert_eq!(gh_ok["pullRequests"][0]["merge"], "c");
+
+        gl_task.abort();
+        gh_task.abort();
+    }
+
+    #[test]
+    fn sniff_looks_like_text_accepts_multibyte_utf8_across_8192_boundary() {
+        use crate::app_service::git_hosts::protocol::sniff_looks_like_text;
+        // 8191 ASCII bytes + 3-byte UTF-8 '中' straddles byte 8192.
+        let mut buf = vec![b'a'; 8191];
+        buf.extend_from_slice("中文测试".as_bytes());
+        assert!(
+            sniff_looks_like_text(&buf),
+            "valid UTF-8 with multi-byte char across byte 8192 must be detected as text"
+        );
+
+        // Invalid UTF-8 inside the sample is still rejected as binary.
+        let mut invalid = vec![b'a'; 100];
+        invalid.extend_from_slice(&[0xff, 0xfe]);
+        assert!(!sniff_looks_like_text(&invalid));
+
+        // Uncut short buffer ending in an incomplete UTF-8 sequence is still rejected.
+        let mut short_truncated = vec![b'a'; 10];
+        short_truncated.push(0xe4);
+        assert!(!sniff_looks_like_text(&short_truncated));
     }
 }
