@@ -1739,7 +1739,7 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             self.controller
                 .observe_authenticated_server_time_ms(auth_ms);
         }
-        let seal_response = move |exec_res: PortResult<Value>| -> PortResult<Vec<u8>> {
+        let seal_response = Arc::new(move |exec_res: PortResult<Value>| -> PortResult<Vec<u8>> {
             let body = if feature {
                 encode_feature_response(&req_id_arr, &request_digest, exec_res, is_code_collab_v3)?
             } else {
@@ -1832,10 +1832,11 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
                 ));
             }
             Ok(sealed)
-        };
+        });
 
         // Spec §3: Code Collab v3 reads never claim the execution journal; writes and legacy
         // methods continue through `authorize_and_execute_idempotent_async`.
+        let seal_response_err = Arc::clone(&seal_response);
         let sealed_result = if is_v3_read {
             let latest = local_now_ms.saturating_add(60_000 + 2 * REALTIME_CLOCK_SKEW_LIMIT_MS);
             if req_body.expires_at_ms <= local_now_ms || req_body.expires_at_ms > latest {
@@ -1893,6 +1894,13 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
 
         let sealed_response = match sealed_result {
             Ok(bytes) => bytes,
+            Err(err)
+                if feature
+                    && err.kind == PortErrorKind::Forbidden
+                    && err.message == "e2ee_machine_not_owned" =>
+            {
+                seal_response_err(Err(err))?
+            }
             Err(err)
                 if is_rejected_rpc_request_error(&err)
                     && self
@@ -2088,7 +2096,16 @@ fn encode_feature_response(
 ) -> PortResult<Vec<u8>> {
     let outcome = match result {
         Ok(value) => json!({"ok":true,"result":value}),
-        Err(error) => json!({"ok":false,"code":error.code.as_str(),"error":error.message}),
+        Err(error) => {
+            let code = if error.kind == PortErrorKind::Forbidden
+                && error.message == "e2ee_machine_not_owned"
+            {
+                "e2ee_machine_not_owned"
+            } else {
+                error.code.as_str()
+            };
+            json!({"ok":false,"code":code,"error":error.message})
+        }
     };
     let mut bytes = serde_json::to_vec(&outcome)
         .map_err(|_| PortError::new(PortErrorKind::Internal, "encode feature response"))?;

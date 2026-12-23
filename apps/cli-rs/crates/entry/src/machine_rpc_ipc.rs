@@ -408,6 +408,19 @@ async fn dispatch_local_machine_rpc_payload(
             )
             .await
         }
+        "machine/git-host-control" => {
+            let service = Arc::clone(&st.service);
+            let params_owned = params.clone();
+            match tokio::task::spawn_blocking(move || {
+                service.control_machine_git_host(&caller, &workspace_id, params_owned)
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
         "machine/memory" => {
             let service = Arc::clone(&st.service);
             let params_owned = params.clone();

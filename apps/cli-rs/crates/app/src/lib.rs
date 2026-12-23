@@ -1734,6 +1734,16 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineAgentConfig"))
     }
 
+    /// Executes machine-scoped Git host control operations (`machine/git-host-control`).
+    fn control_machine_git_host(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("gitHostControl"))
+    }
+
     /// Reads, lists, or searches workspace Today outline notes for MCP `lody_today`.
     fn today_read(
         &self,
@@ -1780,7 +1790,6 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("pluginHost"))
     }
-
     /// Dispatches a local CLI `POST /plugin/control` request through the lazy plugin worker.
     fn plugin_control_http(
         &self,
