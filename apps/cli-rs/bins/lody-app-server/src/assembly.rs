@@ -943,6 +943,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             }
         };
         runtime.start_managed_runtime_updates();
+        runtime.start_sqlite_repo_maintenance(self.config.data_dir.clone());
 
         let cloud_sync_active = Arc::new(AtomicBool::new(false));
         let ipc_handle = if self.config.enable_local_ipc {
