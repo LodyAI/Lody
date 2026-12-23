@@ -612,7 +612,10 @@ pub(crate) fn is_session_finished_for_backend(
         return Ok(false);
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    if dp.has_ready_loro_mq_entry(workspace_id, &session_id.0)? {
+    if !dp
+        .read_loro_session_mq_entries(workspace_id, &session_id.0)?
+        .is_empty()
+    {
         return Ok(false);
     }
     let history = if is_roost {
@@ -878,6 +881,48 @@ mod row56_tests {
                 is_session_finished_for_backend(&runtime, &*hub, &ws, &sid, &turn_id).unwrap(),
                 "is_roost={is_roost}: drained queue after withdraw must count as finished"
             );
+
+            // Paused and editing queue entries also keep the session unfinished, matching TS getMessageQueue().length.
+            for (label, flag_key) in [("paused", "paused"), ("editing", "isEditing")] {
+                let op_id = format!("op-queued-{label}");
+                let mq_turn_id = format!("u-queued-{label}");
+                let mut item = json!({
+                    "userTurnId": mq_turn_id,
+                    "operationId": op_id,
+                    "task": label,
+                    "userId": uid.0,
+                });
+                item[flag_key] = json!(true);
+                DataPlaneSyncPort::mutate_loro_session_doc(
+                    &*hub,
+                    &ws,
+                    &sid.0,
+                    is_roost,
+                    &LoroSessionDocMutation::EnqueueMqMessage { item },
+                )
+                .unwrap()
+                .expect("enqueue flagged mq");
+                assert!(
+                    !is_session_finished_for_backend(&runtime, &*hub, &ws, &sid, &turn_id).unwrap(),
+                    "is_roost={is_roost}: {label} queue entry must keep session unfinished"
+                );
+                DataPlaneSyncPort::mutate_loro_session_doc(
+                    &*hub,
+                    &ws,
+                    &sid.0,
+                    is_roost,
+                    &LoroSessionDocMutation::WithdrawMqMessage {
+                        operation_id: op_id,
+                        turn_id: mq_turn_id,
+                    },
+                )
+                .unwrap()
+                .expect("withdraw flagged mq");
+                assert!(
+                    is_session_finished_for_backend(&runtime, &*hub, &ws, &sid, &turn_id).unwrap(),
+                    "is_roost={is_roost}: drained queue after withdrawing {label} entry must count as finished"
+                );
+            }
         }
 
         // Queue read errors must propagate instead of returning Ok(true).
@@ -908,7 +953,11 @@ mod row56_tests {
             ) -> PortResult<Option<LoroMetaSessionInfo>> {
                 self.inner.read_session_meta_entry(ws, sid)
             }
-            fn has_ready_loro_mq_entry(&self, _ws: &WorkspaceId, _sid: &str) -> PortResult<bool> {
+            fn read_loro_session_mq_entries(
+                &self,
+                _ws: &WorkspaceId,
+                _sid: &str,
+            ) -> PortResult<Vec<serde_json::Value>> {
                 Err(PortError::new(PortErrorKind::Unavailable, "mq read failed"))
             }
         }
