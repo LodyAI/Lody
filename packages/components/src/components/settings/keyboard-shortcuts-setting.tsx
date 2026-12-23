@@ -1,6 +1,6 @@
 import { type ReactNode, useCallback, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown, Trash2 } from 'lucide-react';
+import { ChevronRight, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { SettingsPageActions, SettingsPageLead } from './settings-page-header';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -97,9 +97,9 @@ const styles = stylex.create({
   },
   rowShellRecording: {
     backgroundColor: {
-      default: `color-mix(in oklab, transparent, ${colors.label} 3.5%)`,
+      default: `color-mix(in oklab, transparent, ${colors.label} 2.5%)`,
       [FINE_HOVER]: {
-        ':hover': `color-mix(in oklab, transparent, ${colors.label} 3.5%)`,
+        ':hover': `color-mix(in oklab, transparent, ${colors.label} 2.5%)`,
       },
     },
   },
@@ -181,6 +181,11 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1],
+  },
+  rangeLabelLine: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1.5],
   },
   tabular: {
     fontVariantNumeric: 'tabular-nums',
@@ -272,67 +277,35 @@ const styles = stylex.create({
     transitionTimingFunction: ease.standard,
   },
   /**
-   * Empty shortcut slot (`Unbound`): matches `<Kbd>`'s exact 20px height and
-   * 5px radius (`radius.mini`) using `@lody/ui`'s flat recessed well grammar
-   * (`RULES.md` → Fields: upright placeholder in `tertiaryLabel`, quiet 1px
-   * inset hairline at rest, filling gently to `wellBackground` on hover).
+   * Mutes `<Kbd>` for an empty/unbound key slot so it belongs natively to the
+   * keycap column (same 20px borderless chip material, zero button chrome) while
+   * reading quietly one step below bound shortcuts.
    */
-  unboundTrigger: {
-    boxSizing: 'border-box',
+  unboundKeycap: {
     display: 'inline-flex',
     alignItems: 'center',
-    justifyContent: 'center',
-    height: '20px',
-    margin: 0,
-    paddingInline: '7px',
-    paddingBlock: 0,
-    borderWidth: 0,
-    borderStyle: 'none',
-    borderRadius: radius.mini,
-    cornerShape: corner.round,
-    backgroundColor: {
-      default: 'transparent',
-      [stylex.when.ancestor(':hover')]: colors.wellBackground,
-      ':hover': colors.wellBackground,
+    opacity: {
+      default: 0.52,
+      [stylex.when.ancestor(':hover')]: 0.85,
+      [stylex.when.ancestor(':focus-within')]: 0.85,
     },
-    boxShadow: {
-      default: `inset 0 0 0 1px color-mix(in oklab, ${colors.label} 10%, transparent)`,
-      [stylex.when.ancestor(':hover')]:
-        `inset 0 0 0 1px color-mix(in oklab, ${colors.label} 16%, transparent)`,
-      ':hover': `inset 0 0 0 1px color-mix(in oklab, ${colors.label} 22%, transparent)`,
-      ':focus-visible': `inset 0 0 0 1px color-mix(in oklab, ${colors.label} 34%, transparent)`,
-    },
-    color: {
-      default: colors.tertiaryLabel,
-      [stylex.when.ancestor(':hover')]: colors.secondaryLabel,
-      ':hover': colors.label,
-    },
-    fontFamily: 'inherit',
-    fontSize: uiText.footnoteSize,
-    lineHeight: uiText.footnoteLeading,
-    fontWeight: 400,
-    letterSpacing: uiText.controlTracking,
-    whiteSpace: 'nowrap',
-    cursor: 'pointer',
-    outlineStyle: 'none',
-    touchAction: 'manipulation',
-    transitionProperty: 'background-color, box-shadow, color',
+    transitionProperty: 'opacity',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
   },
   /**
-   * Active keycap capture well (`RULES.md` → Elevation ladder → `well` + Fields):
-   * sunken `wellBackground` with a crisp 1px neutral focus edge (`field.ring`),
-   * zero raised button shadow or sheen, tightly framing `20px` keycaps at `24px`
-   * height and `radius.mini` corners.
+   * Active keycap capture chip: same compact geometry and `radius.mini` corners as
+   * `<Kbd>` (22px idle, 24px with live keycaps), lit by a crisp 1.5px `accent` ring
+   * over a clean surface tint (`RULES.md`: `accent` marks the active state the eye
+   * should find). Zero button shadow or muddy gray border.
    */
-  recordingWell: {
+  recordingSlot: {
     boxSizing: 'border-box',
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     gap: space[1.5],
-    height: '24px',
+    height: '22px',
     margin: 0,
     paddingInline: space[2],
     paddingBlock: 0,
@@ -341,49 +314,29 @@ const styles = stylex.create({
     borderRadius: radius.mini,
     cornerShape: corner.round,
     backgroundColor: {
-      default: colors.wellBackground,
+      default: `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.accent} 6%)`,
       [FINE_HOVER]: {
-        ':hover': `color-mix(in oklab, ${colors.wellBackground}, ${colors.label} 3%)`,
+        ':hover': `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.accent} 10%)`,
       },
     },
-    boxShadow: {
-      default: `inset 0 0 0 1px color-mix(in oklab, ${colors.label} 34%, transparent)`,
-      [FINE_HOVER]: {
-        ':hover': `inset 0 0 0 1px color-mix(in oklab, ${colors.label} 48%, transparent)`,
-      },
-      ':focus-visible': `inset 0 0 0 1px color-mix(in oklab, ${colors.label} 48%, transparent)`,
-    },
-    color: colors.secondaryLabel,
+    boxShadow: `inset 0 0 0 1.5px ${colors.accent}`,
+    color: colors.label,
     fontFamily: 'inherit',
     fontSize: uiText.footnoteSize,
     lineHeight: uiText.footnoteLeading,
-    fontWeight: 400,
+    fontWeight: 500,
     letterSpacing: uiText.controlTracking,
     whiteSpace: 'nowrap',
     cursor: 'pointer',
     outlineStyle: 'none',
     touchAction: 'manipulation',
-    transitionProperty: 'background-color, box-shadow, color',
+    transitionProperty: 'background-color, box-shadow',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
   },
-  /** Non-interactive unbound chip inside the collapsed range summary when all 9 are unbound. */
-  unboundChip: {
-    boxSizing: 'border-box',
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    height: '20px',
-    paddingInline: '7px',
-    borderRadius: radius.mini,
-    cornerShape: corner.round,
-    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${colors.label} 10%, transparent)`,
-    fontSize: uiText.footnoteSize,
-    lineHeight: uiText.footnoteLeading,
-    fontWeight: 400,
-    letterSpacing: uiText.controlTracking,
-    color: colors.tertiaryLabel,
-    whiteSpace: 'nowrap',
+  recordingSlotWithPreview: {
+    height: '24px',
+    paddingInline: space[1],
   },
   /** Compact summary text on the collapsed range row when individual 1–9 slots are customized. */
   customRangeSummary: {
@@ -452,7 +405,7 @@ const styles = stylex.create({
   },
   expandChevronOpen: {
     color: colors.secondaryLabel,
-    transform: 'rotate(180deg)',
+    transform: 'rotate(90deg)',
   },
   /**
    * Unbinding is the row's secondary action, so it waits for pointer or keyboard
@@ -802,8 +755,12 @@ function SessionSwitchRangeRow({
           )}
         >
           <span {...stylex.props(surface.rowText, hasHelper && surface.rowTextCapped)}>
-            <span {...stylex.props(surface.rowLabel, styles.tabular, styles.block)}>
-              {rangeTitle}
+            <span {...stylex.props(styles.rangeLabelLine)}>
+              <span {...stylex.props(surface.rowLabel, styles.tabular)}>{rangeTitle}</span>
+              <ChevronRight
+                aria-hidden="true"
+                {...stylex.props(styles.expandChevron, expanded && styles.expandChevronOpen)}
+              />
             </span>
             {hasHelper ? (
               <span {...stylex.props(surface.rowHelper, styles.tabular, styles.block)}>
@@ -826,8 +783,10 @@ function SessionSwitchRangeRow({
                 ) : customCountLabel ? (
                   <span {...stylex.props(styles.customRangeSummary)}>{customCountLabel}</span>
                 ) : allUnbound ? (
-                  <span {...stylex.props(styles.unboundChip)}>
-                    {t('settings.keyboardShortcuts.unbound')}
+                  <span {...stylex.props(styles.unboundKeycap)}>
+                    <KbdPrimitive size="medium">
+                      {t('settings.keyboardShortcuts.unbound')}
+                    </KbdPrimitive>
                   </span>
                 ) : (
                   <span {...stylex.props(styles.customRangeSummary)}>
@@ -835,12 +794,7 @@ function SessionSwitchRangeRow({
                   </span>
                 )}
               </span>
-              <span {...stylex.props(styles.actionSlot)}>
-                <ChevronDown
-                  aria-hidden="true"
-                  {...stylex.props(styles.expandChevron, expanded && styles.expandChevronOpen)}
-                />
-              </span>
+              <span aria-hidden="true" {...stylex.props(styles.actionSlot)} />
             </span>
           </span>
         </button>
@@ -1158,27 +1112,20 @@ function UnbindButton({ onUnbind }: { onUnbind: () => void }) {
 
 function ShortcutTrigger({ primary, onClick }: { primary: string | null; onClick: () => void }) {
   const { t } = useTranslation();
-  const editTooltip = t('settings.keyboardShortcuts.editTooltip');
-  if (!primary) {
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        title={editTooltip}
-        {...stylex.props(styles.unboundTrigger)}
-      >
-        {t('settings.keyboardShortcuts.unbound')}
-      </button>
-    );
-  }
   return (
     <button
       type="button"
       onClick={onClick}
-      title={editTooltip}
+      title={t('settings.keyboardShortcuts.editTooltip')}
       {...stylex.props(styles.keyTrigger)}
     >
-      <Kbd binding={primary} size="medium" />
+      {primary ? (
+        <Kbd binding={primary} size="medium" />
+      ) : (
+        <span {...stylex.props(styles.unboundKeycap)}>
+          <KbdPrimitive size="medium">{t('settings.keyboardShortcuts.unbound')}</KbdPrimitive>
+        </span>
+      )}
     </button>
   );
 }
@@ -1190,7 +1137,7 @@ function RecordingSlot({ preview, onCancel }: { preview: string | null; onCancel
       type="button"
       onClick={onCancel}
       title={t('settings.keyboardShortcuts.recordingCancelTooltip')}
-      {...stylex.props(styles.recordingWell)}
+      {...stylex.props(styles.recordingSlot, preview != null && styles.recordingSlotWithPreview)}
     >
       <span aria-hidden="true" {...stylex.props(styles.recordingDot)} />
       {preview ? (
