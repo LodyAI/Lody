@@ -350,7 +350,8 @@ fn build_desktop_host_profile_from_env(host_env: &HostEnv) -> Option<ServerProfi
                     "multiWorkspace",
                     "teamSharing",
                     "scmIntegration",
-                    "notifications"
+                    "notifications",
+                    "billing"
                 ]
             },
             "rpcSecretV2": false

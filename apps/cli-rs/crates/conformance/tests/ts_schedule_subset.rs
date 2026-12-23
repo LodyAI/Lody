@@ -32,6 +32,24 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+/// Reopens a data directory whose previous engine was just dropped. The directory lock is released
+/// only once the engine's background tasks have let go of it, which happens when the runtime next
+/// schedules them.
+async fn reopen_hub(data_dir: impl AsRef<Path>, machine_id: MachineId) -> Arc<LoroEngineHub> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match LoroEngineHub::open_dir(data_dir.as_ref(), machine_id.clone()) {
+                Err(err) if err.message().contains("in use by another engine") => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                opened => return opened.expect("open engine"),
+            }
+        }
+    })
+    .await
+    .expect("data directory lock released")
+}
+
 fn scripted_acp_binary() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -437,8 +455,8 @@ impl FixtureEnv {
         .unwrap();
     }
 
-    fn open_hub(&self) -> Arc<LoroEngineHub> {
-        let hub = LoroEngineHub::open_dir(&self.data_dir, self.mid.clone()).unwrap();
+    async fn open_hub(&self) -> Arc<LoroEngineHub> {
+        let hub = reopen_hub(&self.data_dir, self.mid.clone()).await;
         let machine_key = format!("machine-{}", self.mid.0);
         import_flock_entries(
             &hub,
@@ -783,7 +801,7 @@ async fn wait_for_run_state(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ts_subset_positive_executes_once_with_prepared_loro_and_restart_idempotent() {
     let env = FixtureEnv::new("lw_local_ts_1", "local:owner-1");
-    let hub = env.open_hub();
+    let hub = env.open_hub().await;
     env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
     let prompt = "Run strict subset ping [MARK:ts-subset-1] [SCRIPTED:REPLY:subset-ok]";
@@ -1027,7 +1045,7 @@ async fn ts_subset_positive_executes_once_with_prepared_loro_and_restart_idempot
 
     // Restart with a fresh hub/runtime against the same data_dir before next slot fires.
     let restarted_clock = Arc::new(VirtualClock::new((start_ms + 5_000) as u64));
-    let restarted_hub = env.open_hub();
+    let restarted_hub = env.open_hub().await;
     let (restarted_runtime, _restarted_ledger, _restarted_repo, restarted_acp) =
         env.open_runtime(&restarted_hub, Arc::clone(&restarted_clock), None);
     tick_schedules(&restarted_runtime, &env.ws, &env.owner, start_ms + 5_000).await;
@@ -1047,7 +1065,7 @@ async fn ts_subset_positive_executes_once_with_prepared_loro_and_restart_idempot
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ts_subset_preexisting_prepared_run_recovers_without_duplicate_dispatch() {
     let env = FixtureEnv::new("lw_local_recover", "local:owner-1");
-    let hub = env.open_hub();
+    let hub = env.open_hub().await;
     env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
     let prompt = "Already prepared TS run";
@@ -1242,7 +1260,7 @@ async fn ts_subset_pause_revoke_and_missing_agent_config_never_launch() {
     // 1. Pause before tick -> 0 launches
     {
         let env = FixtureEnv::new("lw_pause", "local:owner-1");
-        let hub = env.open_hub();
+        let hub = env.open_hub().await;
         env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
         let def = make_ts_interval_definition(
             "sched-pause",
@@ -1290,7 +1308,7 @@ async fn ts_subset_pause_revoke_and_missing_agent_config_never_launch() {
         ("needs_review_cfg", true, "m_host", true),
     ] {
         let env = FixtureEnv::new("lw_agent_gate", "local:owner-1");
-        let hub = env.open_hub();
+        let hub = env.open_hub().await;
         if cfg_present {
             env.seed_agent_config(&hub, "cfg-ts-local-1", cfg_mid, needs_review);
         }
@@ -1334,7 +1352,7 @@ async fn ts_subset_pause_revoke_and_missing_agent_config_never_launch() {
     // 3. Revocation between planning (SessionPrepared) and handoff -> Skipped, 0 launches
     {
         let env = FixtureEnv::new("lw_revoke", "local:owner-1");
-        let hub = env.open_hub();
+        let hub = env.open_hub().await;
         env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
         let prompt = "revocation check";
         let def = make_ts_interval_definition(
@@ -1568,7 +1586,7 @@ async fn ts_subset_negative_gates_never_dispatch() {
             _ => "lw_neg_case",
         };
         let env = FixtureEnv::new(ws_id, "local:owner-1");
-        let hub = env.open_hub();
+        let hub = env.open_hub().await;
         env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
         match mutation {
@@ -2083,7 +2101,7 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
     // 1. Start Rust W4 with zero manual import, tick repeatedly & across restart:
     //    no TS run may be overwritten or dispatched, and no 5s wake loop may be scheduled.
     for round in 0..2 {
-        let hub = env.open_hub();
+        let hub = env.open_hub().await;
         let clock = Arc::new(VirtualClock::new(now_past_max_age as u64));
         let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, clock, None);
 
@@ -2123,7 +2141,7 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
     //    `sched-ts-prep-ptr` (with pointer + history already imported into `data/loro`) reconciles without duplicate launch.
     let dispatch_now: i64 = slot_ms + 30_000;
     {
-        let hub = env.open_hub();
+        let hub = env.open_hub().await;
         env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
         // Make `sched-ts-prep-only` definition fresh (`plannedAt` kept at slot_ms; `dispatch_now = slot_ms + 30s < maxAge`).
@@ -2238,7 +2256,7 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
     // 3. Authoritative controls on the same workspace & shared ledger:
     //    real tombstone delete, real pause, real edit, and real expiration MUST still mark Skipped.
     {
-        let hub = env.open_hub();
+        let hub = env.open_hub().await;
         let expire_now = now_past_max_age;
 
         // 3a. Import tombstone for `sched-ts-pending-other` -> Skipped (DEFINITION_CHANGED_OR_DISABLED).
@@ -2585,7 +2603,7 @@ fn run_state(ledger: &SqliteScheduleLedgerStore, rk: &str) -> ScheduleRunState {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ts_subset_create_pause_resume_executes_without_missed_replay_or_duplicates() {
     let env = FixtureEnv::new("lw_local_cpr_1", "local:owner-1");
-    let hub = env.open_hub();
+    let hub = env.open_hub().await;
     env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
     let (ws, ow, create_ms) = (&env.ws, &env.owner, 1_776_000_030_000_i64);
@@ -2695,7 +2713,7 @@ async fn ts_subset_create_pause_resume_executes_without_missed_replay_or_duplica
     drop(rt);
     drop(repo);
     drop(hub);
-    let hub2 = env.open_hub();
+    let hub2 = env.open_hub().await;
     let now2 = s3 + 5_000;
     let (rt2, _l2, _r2, acp2) =
         env.open_runtime(&hub2, Arc::new(VirtualClock::new(now2 as u64)), None);
@@ -2710,7 +2728,7 @@ async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with
     // 1) Connected backend (`backend: Some`) must reject create and paused resume with zero writes.
     {
         let env = FixtureEnv::new("lw_neg_backend", "local:owner-1");
-        let hub = env.open_hub();
+        let hub = env.open_hub().await;
         env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
         let paused = make_ts_interval_definition(
             "sched-paused-backend",
@@ -2761,7 +2779,7 @@ async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with
     // 2) Encrypted workspace, AgentSession principal, and unsupported fields fail closed.
     {
         let env = FixtureEnv::new("lw_neg_rt", "local:owner-1");
-        let hub = env.open_hub();
+        let hub = env.open_hub().await;
         env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
         let enc_ws = WorkspaceId("lw_neg_enc".to_string());
         hub.configure_workspace_e2ee(&enc_ws, [5u8; 32], [6u8; 32], &[])
@@ -2827,9 +2845,13 @@ struct HrRuntimeFixture {
     resume_ms: i64,
 }
 
-fn open_half_written_e2e(tag: &str, sched_id: &str, start_offset_ms: i64) -> HrRuntimeFixture {
+async fn open_half_written_e2e(
+    tag: &str,
+    sched_id: &str,
+    start_offset_ms: i64,
+) -> HrRuntimeFixture {
     let env = FixtureEnv::new(tag, "local:owner-1");
-    let hub = env.open_hub();
+    let hub = env.open_hub().await;
     env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
     let (create_ms, pause_ms, resume_ms): (i64, i64, i64) =
@@ -2944,7 +2966,7 @@ async fn ts_subset_half_written_resume_recovers_across_resume_pause_and_delete()
 
     // 1) New requestId ResumeSchedule recovers Flock row and runs once only under `req-hr-resume`.
     {
-        let c = open_half_written_e2e("lw_local_half_res", "sched-hr-e2e", 0);
+        let c = open_half_written_e2e("lw_local_half_res", "sched-hr-e2e", 0).await;
         assert_mutated(
             c.act("sched-hr-e2e", "req-hr-resume-new", 0).await.unwrap(),
             "sched-hr-e2e",
@@ -2973,7 +2995,7 @@ async fn ts_subset_half_written_resume_recovers_across_resume_pause_and_delete()
 
     // 2) PauseSchedule succeeds even if agentConfig needsReview; skips old run & blocks resume.
     {
-        let c = open_half_written_e2e("lw_local_half_pause", "sched-hr-pause", 1_000);
+        let c = open_half_written_e2e("lw_local_half_pause", "sched-hr-pause", 1_000).await;
         c.revoke_cfg();
         assert_eq!(
             c.act("sched-hr-pause", "req-hr-denied", 0)
@@ -3000,7 +3022,7 @@ async fn ts_subset_half_written_resume_recovers_across_resume_pause_and_delete()
 
     // 3) DeleteSchedule writes tombstone even if agentConfig needsReview and executes zero runs.
     {
-        let c = open_half_written_e2e("lw_local_half_del", "sched-hr-del", 1_000);
+        let c = open_half_written_e2e("lw_local_half_del", "sched-hr-del", 1_000).await;
         c.revoke_cfg();
         assert_mutated(c.act("sched-hr-del", "", 2).await.unwrap(), "sched-hr-del");
         assert_eq!(sched_enabled(&c.repo, &c.env.ws, "sched-hr-del"), None);
@@ -3118,7 +3140,7 @@ async fn ts_connected_plaintext_sync_gate_requires_sr_and_doc_current_connection
     }
 
     let env = setup_connected_env("ws_cloud_ts_1", "user_cloud_1");
-    let hub = env.open_hub();
+    let hub = env.open_hub().await;
     env.seed_agent_config(&hub, "cfg-ts-cloud-1", &env.mid.0, false);
 
     let prompt = "Connected subset [MARK:ts-conn-1] [SCRIPTED:REPLY:conn-ok]";
@@ -3366,7 +3388,7 @@ async fn ts_connected_plaintext_rejects_e2ee_wrong_author_wrong_machine_and_inva
     )
     .unwrap();
 
-    let hub = env.open_hub();
+    let hub = env.open_hub().await;
     env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
     let sr_room = DataPlaneRoom::FlockDoc {
@@ -3671,7 +3693,7 @@ async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_acros
     )
     .unwrap();
 
-    let hub = env.open_hub();
+    let hub = env.open_hub().await;
     env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
     let active_from: i64 = 1_776_000_000_000;
@@ -3949,7 +3971,7 @@ fn seed_existing_session(hub: &LoroEngineHub, ws: &WorkspaceId, spec: ExistingSe
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ts_own_session_multi_run_reuses_same_session_and_rejects_deleted_tombstone() {
     let env = FixtureEnv::new("lw_own_sess_1", "local:owner-1");
-    let hub = env.open_hub();
+    let hub = env.open_hub().await;
     env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
     let anchor_ms: i64 = 1_775_988_000_000;
@@ -4105,7 +4127,7 @@ async fn ts_own_session_multi_run_reuses_same_session_and_rejects_deleted_tombst
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ts_scheduled_message_existing_session_loro_and_roost_attachment_busy_and_restart_dedup() {
     let env = FixtureEnv::new("lw_msg_exec_1", "local:owner-1");
-    let hub = env.open_hub();
+    let hub = env.open_hub().await;
     env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
     // 1) Loro existing_session with inherited MCP IDs and initially busy turn.
@@ -4336,7 +4358,7 @@ async fn ts_scheduled_message_existing_session_loro_and_roost_attachment_busy_an
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ts_manual_trigger_enabled_and_paused_restart_dedup_and_cancel_on_pause_edit_delete() {
     let env = FixtureEnv::new("lw_manual_1", "local:owner-1");
-    let hub = env.open_hub();
+    let hub = env.open_hub().await;
     env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
 
     let now_0: i64 = 1_776_000_070_000;

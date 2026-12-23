@@ -3,6 +3,27 @@ mod cases {
     use super::super::*;
     use std::path::PathBuf;
 
+    /// Reopens a data directory whose previous engine was just released, waiting for the directory
+    /// lock. A dropped engine keeps it until its background tasks let go, and a child that a parallel
+    /// test is spawning holds a copy of the descriptor until it execs. Neither can signal the test.
+    async fn reopen_hub(
+        data_dir: impl AsRef<std::path::Path>,
+        machine_id: lody_ports::MachineId,
+    ) -> Arc<lody_engine::LoroEngineHub> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match lody_engine::LoroEngineHub::open_dir(data_dir.as_ref(), machine_id.clone()) {
+                    Err(err) if err.message().contains("in use by another engine") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    opened => return opened.expect("open engine"),
+                }
+            }
+        })
+        .await
+        .expect("data directory lock released")
+    }
+
     fn test_meta(mid: &str, cfg_id: Option<&str>, cli: &str, agent: &str) -> LoroMetaSessionInfo {
         LoroMetaSessionInfo {
             session_id: "s1".to_string(),
@@ -59,17 +80,16 @@ mod cases {
     #[tokio::test]
     async fn resolve_loro_turn_config_uses_ts_or_rust_private_store_and_migrates_meta_without_resurrection()
      {
-        use lody_engine::LoroEngineHub;
         use lody_ports::{ErrorCode, MachineId};
         use sha2::{Digest, Sha256};
 
         let temp = tempfile::tempdir().expect("temp dir");
         let ws = WorkspaceId("ws_d13".to_string());
         let mid = MachineId("m_d13".to_string());
-        let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+        let open = || reopen_hub(temp.path(), mid.clone());
 
         // 1. Pre-existing legacy Meta cfg-alternate survives first control_machine_agents save("cfg-parity-v2") + reopen.
-        let hub = open();
+        let hub = open().await;
         hub.flock_put_batch(
             &ws,
             &DataPlaneRoom::Meta,
@@ -213,7 +233,7 @@ mod cases {
         hub.suspend_storage().await.expect("suspend hub");
         drop(hub);
 
-        let reopened = open();
+        let reopened = open().await;
         let dp: Arc<dyn DataPlaneSyncPort> = reopened.clone();
 
         // Both migrated cfg-alternate and newly saved cfg-parity-v2 launch after reopen.
@@ -391,7 +411,7 @@ mod cases {
         )
         .unwrap();
 
-        let ts_hub = open();
+        let ts_hub = open().await;
         ts_hub
             .flock_put_batch(
                 &ws,
@@ -459,7 +479,7 @@ mod cases {
         drop(ts_dp);
         ts_hub.suspend_storage().await.expect("suspend ts_hub");
         drop(ts_hub);
-        let ts_reopened_hub = open();
+        let ts_reopened_hub = open().await;
         let ts_reopened: Arc<dyn DataPlaneSyncPort> = ts_reopened_hub.clone();
         let post_mig = resolve_loro_turn_config(
             &ts_reopened,
@@ -483,7 +503,7 @@ mod cases {
             .expect("suspend ts_reopened");
         drop(ts_reopened_hub);
         std::fs::write(&ts_store_path, b"{not-json").unwrap();
-        let damaged_dp: Arc<dyn DataPlaneSyncPort> = open();
+        let damaged_dp: Arc<dyn DataPlaneSyncPort> = open().await;
         let damaged_err = resolve_loro_turn_config(
             &damaged_dp,
             &mid.0,
@@ -679,7 +699,6 @@ mod cases {
 
     #[tokio::test]
     async fn resolve_loro_turn_config_unmigrated_v1_enumeration_matrix() {
-        use lody_engine::LoroEngineHub;
         use lody_ports::{ErrorCode, MachineId};
         use sha2::{Digest, Sha256};
 
@@ -694,7 +713,7 @@ mod cases {
             hex::encode(Sha256::digest(json!([ws.0, mid.0]).to_string().as_bytes()))
         ));
         std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
-        let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+        let open = || reopen_hub(temp.path(), mid.clone());
 
         let write_unmigrated = |rows: Value, deleted: Value, pending_review: Value| {
             std::fs::write(
@@ -718,7 +737,7 @@ mod cases {
 
         // Case 1: Legal empty v1 (migrated:false, rows:[]) with no shared Flock -> NotFound.
         write_unmigrated(json!([]), json!([]), json!([]));
-        let hub_empty = open();
+        let hub_empty = open().await;
         let dp_empty: Arc<dyn DataPlaneSyncPort> = hub_empty.clone();
         assert_eq!(
             resolve_loro_turn_config(
@@ -770,7 +789,7 @@ mod cases {
             json!([]),
             json!([]),
         );
-        let hub_a = open();
+        let hub_a = open().await;
         let dp_a: Arc<dyn DataPlaneSyncPort> = hub_a.clone();
         let explicit_a = resolve_loro_turn_config(
             &dp_a,
@@ -805,7 +824,7 @@ mod cases {
         drop(hub_a);
 
         // Case 3: Private A + Shared B (same type) -> explicit A & B work; default is Conflict (ambiguous) and never migrates!
-        let hub = open();
+        let hub = open().await;
         hub.flock_put_batch(
             &ws,
             &mf_room,
@@ -903,7 +922,7 @@ mod cases {
         drop(dp_ab);
         hub.suspend_storage().await.unwrap();
         drop(hub);
-        let hub_collision = open();
+        let hub_collision = open().await;
         let dp_collision: Arc<dyn DataPlaneSyncPort> = hub_collision.clone();
         assert_eq!(
             resolve_loro_turn_config(
@@ -942,13 +961,13 @@ mod cases {
             json!([]),
             json!([]),
         );
-        let hub_before_mig = open();
+        let hub_before_mig = open().await;
         hub_before_mig
             .control_machine_agents(&ws, json!({ "action": "list" }))
             .unwrap();
         hub_before_mig.suspend_storage().await.unwrap();
         drop(hub_before_mig);
-        let dp_after_mig: Arc<dyn DataPlaneSyncPort> = open();
+        let dp_after_mig: Arc<dyn DataPlaneSyncPort> = open().await;
         assert_eq!(
             resolve_loro_turn_config(
                 &dp_after_mig,

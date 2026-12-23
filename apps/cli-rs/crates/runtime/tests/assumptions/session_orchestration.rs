@@ -2528,7 +2528,7 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
     hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
-    let reopened = lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub");
+    let reopened = reopen_hub(temp.path(), mid).await;
     let acp = Arc::new(RecordingAcpState::default());
     let (runtime, _, _) = build_recording_runtime(
         Arc::clone(&acp),
@@ -2840,8 +2840,7 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         .expect("suspend hub before reopen");
     drop(hub);
 
-    let reopened =
-        lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub after migrate");
+    let reopened = reopen_hub(temp.path(), mid).await;
     let acp_reopen = Arc::new(RecordingAcpState::default());
     let (runtime_reopen, _, _) = build_recording_runtime(
         Arc::clone(&acp_reopen),

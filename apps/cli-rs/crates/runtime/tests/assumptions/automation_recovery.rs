@@ -355,7 +355,9 @@ impl AutomationStorePort for ParityAutomationStore {
         comp: &AutomationWaitCompletion,
         next_at: i64,
     ) -> PortResult<()> {
-        if let Some(w) = self.waits.lock().unwrap().get_mut(&comp.wait_id) {
+        if let Some(w) = self.waits.lock().unwrap().get_mut(&comp.wait_id)
+            && !w.state.is_terminal()
+        {
             w.state = AutomationWaitState::Waiting;
             w.next_check_at = if w.run.as_ref().is_some_and(|r| r.exit.is_some()) {
                 w.next_check_at.min(comp.now_ms)
@@ -378,6 +380,9 @@ impl AutomationStorePort for ParityAutomationStore {
         let Some(w) = g.get_mut(&comp.wait_id) else {
             return Ok(None);
         };
+        if w.state.is_terminal() && w.state != AutomationWaitState::Matched {
+            return Ok(None);
+        }
         let rcpt_id = format!("rcpt_{}", w.id);
         w.state = AutomationWaitState::Matched;
         w.result = Some(res.clone());
@@ -427,6 +432,9 @@ impl AutomationStorePort for ParityAutomationStore {
         let Some(w) = g.get_mut(wait_id) else {
             return Ok(());
         };
+        if w.state.is_terminal() {
+            return Ok(());
+        }
         w.consecutive_errors += 1;
         w.last_error = Some(error_msg.to_string());
         w.next_check_at = next_at;
@@ -930,6 +938,18 @@ fn seed_meta(
         .unwrap();
 }
 
+/// A finished run also wakes the background scheduler. While it is still delivering the result,
+/// an explicit tick skips that wait and returns early.
+async fn wait_for_admissions(inbox: &MemoryInbox, count: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while inbox.admitted_log.lock().unwrap().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {count} admitted run results"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_run_fast_exit_delivers_once_cancel_kills_process_and_restart_interrupts() {
     let temp = tempfile::tempdir().unwrap();
@@ -1055,6 +1075,7 @@ async fn managed_run_fast_exit_delivers_once_cancel_kills_process_and_restart_in
         )
         .await
         .unwrap();
+    wait_for_admissions(&inbox, 1).await;
     let final_wait = auto_store.get_wait(&scope, &fast_wait_id).unwrap().unwrap();
     assert_eq!(final_wait.state, AutomationWaitState::Matched);
     let admitted = inbox.admitted_log.lock().unwrap().clone();
@@ -1141,6 +1162,9 @@ async fn managed_run_fast_exit_delivers_once_cancel_kills_process_and_restart_in
     }
 
     // 3) Restart interruption: started_at set with no live registry entry finishes as interrupted without relaunch.
+    // Due far ahead, so only the explicit tick below sees it and the background scheduler cannot
+    // start the run before the test marks it as started.
+    let later = now2 + 3_600_000;
     let restart_wait = auto_store
         .register_run(
             &scope,
@@ -1153,15 +1177,15 @@ async fn managed_run_fast_exit_delivers_once_cancel_kills_process_and_restart_in
                 env: None,
                 reason: Some("restarted".to_string()),
             },
-            now2 + 10,
+            later,
         )
         .unwrap();
     auto_store
-        .claim_wait(&scope, &restart_wait.id, now2 + 10)
+        .claim_wait(&scope, &restart_wait.id, later)
         .unwrap();
     assert!(
         auto_store
-            .claim_run_start(&scope, &restart_wait.id, now2 + 10)
+            .claim_run_start(&scope, &restart_wait.id, later)
             .unwrap()
     );
     runtime
@@ -1169,11 +1193,12 @@ async fn managed_run_fast_exit_delivers_once_cancel_kills_process_and_restart_in
             &local_caller(),
             AppCommand::TickWorkspaceSchedulers {
                 workspace_id: ws.clone(),
-                now_ms: Some(now2 + 20),
+                now_ms: Some(later + 10),
             },
         )
         .await
         .unwrap();
+    wait_for_admissions(&inbox, 2).await;
     let restart_after = auto_store
         .get_wait(&scope, &restart_wait.id)
         .unwrap()
@@ -2774,12 +2799,21 @@ async fn github_poller_offline_fixtures_preserve_unchanged_revision_track_rerun_
         )
         .await
         .unwrap();
-    let pushed_next = auto_store
-        .get_wait(&scope, &wait_up.id)
-        .unwrap()
-        .unwrap()
-        .next_check_at;
-    assert_eq!(pushed_next, 1_120_000);
+    // The poll also wakes the background scheduler. While it is evaluating this wait the explicit
+    // tick skips it, and the new check time lands when that evaluation finishes.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while auto_store
+            .get_wait(&scope, &wait_up.id)
+            .unwrap()
+            .unwrap()
+            .next_check_at
+            != 1_120_000
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("woken wait was not re-evaluated");
 
     let p_unchanged = poll_github_targets(&runtime, std::slice::from_ref(&target_up), 1_020_000)
         .await

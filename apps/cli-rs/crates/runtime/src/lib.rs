@@ -157,7 +157,8 @@ use lody_app::{
     DaemonStatusView, ErrorCode, HistoryTurnRecord, LocalE2eeControlPort, LocalProjectId,
     MachineId, McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId,
     ScheduleEditPatch, SessionId, SessionRuntimeStatus, StorageLeaseMode, TurnId, UserId,
-    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_query_policy,
+    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
+    enforce_query_policy,
 };
 use lody_kernel::SessionPhase;
 use lody_ports::{
@@ -1434,7 +1435,7 @@ impl DaemonRuntime {
             }
             other => other,
         };
-        self.enforce_command_policy_for_workspace(caller, &cmd)?;
+        enforce_command_policy(caller, &cmd)?;
 
         match cmd {
             AppCommand::ConfigureBackendProfile { profile } => Ok(AppResponse::ProfileConfigured {

@@ -1101,6 +1101,19 @@ async fn embedded_agent_subsystem_publishes_daemon_json_control_terminal_and_dat
     drop(data_dir_lock);
 }
 
+/// Stopping the subsystem only requests the end of its background tasks, which release their
+/// runtime handles when they are next scheduled. A leak never releases, so the wait is bounded.
+#[cfg(all(unix, feature = "connected"))]
+async fn assert_runtime_released<T>(runtime: &std::sync::Weak<T>, what: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while runtime.upgrade().is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} must be dropped (Arc cycle leak detected)"));
+}
+
 #[cfg(all(unix, feature = "connected"))]
 #[tokio::test]
 async fn embedded_agent_subsystem_connected_cloud_sync_drops_old_runtime_after_disable_and_relogin()
@@ -1223,12 +1236,7 @@ async fn embedded_agent_subsystem_connected_cloud_sync_drops_old_runtime_after_d
         .disable(AgentSubsystemDisableParams::default(), 1)
         .await
         .expect("disable first runtime");
-    // Allow any background runtime tasks to unwind after shutdown.
-    tokio::task::yield_now().await;
-    assert!(
-        weak_rt1.upgrade().is_none(),
-        "old DaemonRuntime must be dropped after disable (Arc cycle leak detected)"
-    );
+    assert_runtime_released(&weak_rt1, "old DaemonRuntime after disable").await;
 
     // Re-enable (simulating re-login), capture Weak ref, disable and shut down.
     state
@@ -1243,11 +1251,7 @@ async fn embedded_agent_subsystem_connected_cloud_sync_drops_old_runtime_after_d
             .expect("second runtime must be active"),
     );
     state.agent_subsystem.shutdown().await;
-    tokio::task::yield_now().await;
-    assert!(
-        weak_rt2.upgrade().is_none(),
-        "second DaemonRuntime must be dropped after shutdown (Arc cycle leak detected)"
-    );
+    assert_runtime_released(&weak_rt2, "second DaemonRuntime after shutdown").await;
 
     state.shutdown_storage().await;
     drop(state);

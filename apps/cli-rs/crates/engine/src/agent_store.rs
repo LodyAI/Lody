@@ -925,6 +925,16 @@ impl LoroEngineHub {
         let file = self.owner_path(ws)?;
         let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
         let mut stores = self.agents.lock();
+        // The job probe runs on workspace attach. A store it created before the
+        // first Machine Flock sync would record an empty migration and hide every
+        // config that the sync then delivers.
+        if op["action"] == "_jobs"
+            && !stores.contains_key(ws)
+            && !self.is_remote_room_bootstrapped(ws, &room)
+            && !file.try_exists().map_err(|_| unavailable())?
+        {
+            return Ok(json!([]));
+        }
         self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, keep_all)?;
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         let now = op["_now"].as_u64().unwrap_or(0);

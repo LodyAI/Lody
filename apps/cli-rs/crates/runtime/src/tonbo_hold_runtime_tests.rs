@@ -1015,6 +1015,8 @@ async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_
         .with_data_dir(dir.path().to_path_buf())
         .with_data_plane(Arc::clone(&dp))
         .with_tonbo_hold(Arc::clone(&hold));
+    // The turns here are offered without a synced message.
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
 
     let ws = WorkspaceId("ws-tonbo-out-of-turn".to_string());
     let sid_native = SessionId("sess-tonbo-native".to_string());

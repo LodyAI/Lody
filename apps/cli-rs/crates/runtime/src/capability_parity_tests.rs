@@ -338,10 +338,13 @@ fn machine_protocol_capabilities_advertise_verified_parity_and_e2ee_fork_only_wh
         "encrypted must advertise e2eeSessionFork=1"
     );
 
-    assert!(
-        plain_caps.get("magpieImport").is_none() && e2ee_caps.get("magpieImport").is_none(),
-        "magpieImport must remain unadvertised while setup=true / setup-retry are unsupported"
-    );
+    for cap in ["providerSetup", "magpieImport"] {
+        assert_eq!(plain_caps[cap], 1, "plaintext must advertise {cap}=1");
+        assert!(
+            e2ee_caps.get(cap).is_none(),
+            "encrypted must not advertise {cap}"
+        );
+    }
 }
 
 #[test]
