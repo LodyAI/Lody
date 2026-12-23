@@ -3070,10 +3070,7 @@ export const SessionChatInterface = memo(
     );
 
     const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-    const { run: runPlaintextCopy, confirmation: plaintextCopyConfirmation } = usePlaintextCopy(
-      runtime,
-      session.id
-    );
+    const { run: runPlaintextCopy } = usePlaintextCopy(runtime, session.id);
     const localMachineId = useAtomValue(localMachineIdAtom);
     const lastKnownLocalMachineId = useAtomValue(lastKnownLocalMachineIdAtom);
     const localHomeDir = useAtomValue(localHomeDirAtom);
@@ -9504,7 +9501,6 @@ export const SessionChatInterface = memo(
     return (
       <PrLinkProvider onOpenPrTab={markdownPrLinkHandler} canOpenPrTab={canOpenTargetInApp}>
         <SessionLinkProvider enabled={!!onNavigateSession}>
-          {plaintextCopyConfirmation}
           {autoDeliveryOn ? (
             <AutoDeliveryDialog
               open={autoDeliveryDialogOpen}
