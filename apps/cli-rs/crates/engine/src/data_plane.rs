@@ -442,6 +442,7 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["subagentEvents"] = json!(1);
     caps["acpAuthenticationInteractions"] = json!(2);
     crate::sorbet_capabilities::advertise(&mut caps);
+    caps["managedRuntimeUpdates"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))

@@ -39,6 +39,15 @@ pub struct InstalledArtifact {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpRuntimeUpdate {
+    pub target_version: String,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpBinaryStatus {
     pub agent_type: String,
     pub status: String,
@@ -46,6 +55,8 @@ pub struct AcpBinaryStatus {
     pub install_path: Option<String>,
     pub platform_arch: Option<String>,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_update: Option<AcpRuntimeUpdate>,
     pub current: Option<String>,
     pub required: Option<String>,
     pub error: Option<String>,
@@ -355,6 +366,7 @@ pub trait ArtifactRegistryPort: Send + Sync {
             install_path: None,
             platform_arch: None,
             version: None,
+            runtime_update: None,
             current: None,
             required: None,
             error: Some("managed runtime artifacts unavailable".to_string()),

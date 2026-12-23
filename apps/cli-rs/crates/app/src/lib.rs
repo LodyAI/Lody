@@ -1384,6 +1384,7 @@ pub trait ApplicationService: Send + Sync {
             install_path: None,
             platform_arch: None,
             version: None,
+            runtime_update: None,
             current: None,
             required: None,
             error: Some("managed runtime artifacts unavailable".to_string()),
