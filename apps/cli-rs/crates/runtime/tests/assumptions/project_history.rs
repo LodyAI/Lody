@@ -173,3 +173,26 @@ async fn a_conversation_is_imported_once_follows_its_source_and_can_be_continued
     agent_holds(&fx, "changed again more other", "2026-05-05T00:00:00Z");
     assert_eq!(import(&fx).await, "conflicted");
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_with_its_own_account_never_lists_the_default_accounts_conversations() {
+    let fx = Fixture::new();
+    agent_holds(&fx, "private", "2026-05-01T00:00:00Z");
+    let room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{MID}", fx.ws.0),
+    };
+    let config = json!({
+        "id": "cfg-other", "machineId": MID, "name": "Other account",
+        "cliType": "custom", "agentType": "ok", "env": {},
+        "accountProfile": { "mode": "oauth", "profileId": "other" },
+    });
+    fx.hub
+        .flock_put_batch(&fx.ws, &room, &[(&["agentConfig", "cfg-other"], &config)])
+        .expect("seed agent config");
+    let provider = json!({ "cliType": "custom", "agentType": "ok", "agentConfigId": "cfg-other" });
+    let error = request(&fx, "sync-history", json!({ "provider": provider }))
+        .await
+        .expect_err("refused");
+    assert!(error.message().contains("its own account"), "{error:?}");
+}

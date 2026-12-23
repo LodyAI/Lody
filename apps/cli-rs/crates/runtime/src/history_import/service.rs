@@ -175,6 +175,20 @@ impl ProjectHistoryPort for RuntimeProjectHistory {
     }
 }
 
+/// A Provider with its own account needs a separate agent home, which this engine cannot open
+/// yet. Starting it anyway would show the machine's default account's conversations.
+fn launchable(id: &str, config: &Value) -> PortResult<AgentConfigRecord> {
+    if ["codexAuth", "accountProfile"]
+        .iter()
+        .any(|key| !config[key].is_null())
+    {
+        return Err(failed(
+            "Conversations of a Provider with its own account cannot be imported yet.",
+        ));
+    }
+    Ok(parse_agent_config_record(id, config))
+}
+
 fn provider_config(
     store: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
@@ -191,19 +205,20 @@ fn provider_config(
         return store
             .read_agent_config(workspace_id, machine_id, id)?
             .filter(|config| config["id"] == id && matching(config))
-            .map(|config| Some(parse_agent_config_record(id, &config)))
             .ok_or_else(|| {
                 failed("The selected history Provider is unavailable or does not match this machine and agent.")
-            });
+            })
+            .and_then(|config| launchable(id, &config).map(Some));
     }
     let mut configs = store.list_machine_agent_configs(workspace_id, machine_id)?;
     configs.retain(matching);
-    Ok(match configs.as_slice() {
+    match configs.as_slice() {
         [only] => only["id"]
             .as_str()
-            .map(|id| parse_agent_config_record(id, only)),
-        _ => None,
-    })
+            .map(|id| launchable(id, only))
+            .transpose(),
+        _ => Ok(None),
+    }
 }
 
 impl Import<'_> {
@@ -633,10 +648,10 @@ impl Import<'_> {
         };
         self.store
             .read_agent_config(self.workspace_id, &self.runtime.deps.machine_id.0, id)?
-            .map(|config| Some(parse_agent_config_record(id, &config)))
             .ok_or_else(|| {
                 failed("The session’s bound provider is unavailable; history replay cannot use another account")
             })
+            .and_then(|config| launchable(id, &config).map(Some))
     }
 
     fn turns(&self, existing: &Existing) -> PortResult<Vec<Value>> {

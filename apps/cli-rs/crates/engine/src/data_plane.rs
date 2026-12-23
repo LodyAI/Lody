@@ -2985,5 +2985,6 @@ mod tests {
         assert_eq!(caps["projectRepositoryMembers"], 1);
         assert_eq!(caps["bugReportClientLog"], 1);
         assert_eq!(caps["piExtensions"], 1);
+        assert_eq!(caps["localProjectHistoryProvider"], 1);
     }
 }
