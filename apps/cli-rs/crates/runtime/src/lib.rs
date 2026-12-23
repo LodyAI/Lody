@@ -49,6 +49,7 @@ mod mcp_session_read_helpers;
 mod mcp_tools_extra;
 pub(crate) mod memory_providers;
 mod plugin_worker;
+mod session_inbox_deliver;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;
@@ -1492,6 +1493,10 @@ impl DaemonRuntime {
                 self.archive_single_session(&workspace_id, &session_id)
                     .await?;
                 Ok(AppResponse::SessionArchived { session_id })
+            }
+            AppCommand::DeliverSessionInbox { req } => {
+                let outcome = self.deliver_session_inbox_async(caller, req).await?;
+                Ok(AppResponse::SessionInboxDelivered(outcome))
             }
             AppCommand::ProposeSchedule {
                 workspace_id,
