@@ -505,6 +505,30 @@ async fn run_shared_script(encrypted: bool) -> Fixture {
         json!({ "kind": "github", "repoFullName": "acme/app", "branch": "main", "useWorktree": true }),
         vec![("branchName", json!("saved"))],
     );
+    if encrypted {
+        // There an Agent comes from this machine's private store, never from the shared rows.
+        let saved = fx
+            .hub
+            .control_machine_agents(
+                &fx.ws,
+                json!({
+                    "action": "save",
+                    "expectedRevision": Value::Null,
+                    "operationId": "11111111-1111-4111-8111-111111111111",
+                    "config": {
+                        "id": "cfg-codex",
+                        "machineId": MACHINE,
+                        "name": "Codex Test",
+                        "cliType": "custom",
+                        "agentType": "ok",
+                        "customAcp": { "command": "/bin/sh", "args": [] },
+                        "env": {},
+                    },
+                }),
+            )
+            .expect("save agent");
+        assert_eq!(saved["ok"], true, "{saved}");
+    }
     let backend = SharedScriptBackend {
         profile: BackendProfile {
             profile_id: ProfileId("shared-script".to_string()),
