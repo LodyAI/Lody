@@ -2032,4 +2032,5 @@ impl lody_ports::CloudNotificationPort for ControlBackendPortAdapter {
 }
 
 #[cfg(test)]
+#[path = "control_backend/tests.rs"]
 mod tests;
