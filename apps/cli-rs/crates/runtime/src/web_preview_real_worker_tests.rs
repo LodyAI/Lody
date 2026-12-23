@@ -1342,7 +1342,6 @@ async fn real_worker_full_lifecycle_local_http_ws_teammate_stop_tunnel_recovery_
                 ),
             ],
             env: BTreeMap::new(),
-            env_remove: Vec::new(),
             cols: 80,
             rows: 24,
         })
@@ -2520,7 +2519,6 @@ async fn real_worker_e2ee_preview_create_status_revoke_cross_member_and_no_plain
                 ),
             ],
             env: BTreeMap::new(),
-            env_remove: Vec::new(),
             cols: 80,
             rows: 24,
         })

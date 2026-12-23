@@ -2697,7 +2697,6 @@ rl.on('line', (line) => {{
                 shell_program: "/bin/sh".to_string(),
                 shell_args: vec!["-c".to_string(), "sleep 30".to_string()],
                 env: BTreeMap::new(),
-                env_remove: Vec::new(),
                 cols: 80,
                 rows: 24,
             })

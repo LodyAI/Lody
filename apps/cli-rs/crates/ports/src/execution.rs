@@ -1434,7 +1434,6 @@ pub struct TerminalOpenSpec {
     pub shell_program: String,
     pub shell_args: Vec<String>,
     pub env: BTreeMap<String, String>,
-    pub env_remove: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

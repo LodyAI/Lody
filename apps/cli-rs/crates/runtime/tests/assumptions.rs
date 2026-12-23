@@ -1303,7 +1303,6 @@ fn pty_cap_never_exceeds_max_per_session() {
             shell_program: "/bin/sh".to_string(),
             shell_args: vec!["-c".to_string(), "read _line".to_string()],
             env: std::collections::BTreeMap::new(),
-            env_remove: Vec::new(),
         })
         .expect("within per-session PTY bound");
     }
@@ -1317,7 +1316,6 @@ fn pty_cap_never_exceeds_max_per_session() {
             shell_program: "/bin/sh".to_string(),
             shell_args: vec!["-c".to_string(), "read _line".to_string()],
             env: std::collections::BTreeMap::new(),
-            env_remove: Vec::new(),
         })
         .unwrap_err();
     assert_eq!(ninth.kind, PortErrorKind::Conflict);

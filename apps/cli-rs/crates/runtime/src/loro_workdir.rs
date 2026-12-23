@@ -1014,29 +1014,6 @@ pub(crate) async fn resolve_loro_terminal_target_from_data_plane(
     Some(res.map(|resolved| (ws, meta, resolved.cwd)))
 }
 
-#[allow(dead_code)]
-pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
-    deps: &Arc<DaemonDependencies>,
-    data_plane: &Arc<dyn DataPlaneSyncPort>,
-    data_dir: Option<&Path>,
-    candidates: &[WorkspaceId],
-    session_id: &SessionId,
-    is_loro_archived: impl Fn(&WorkspaceId) -> bool,
-    is_runtime_archived: impl Fn(&WorkspaceId) -> bool,
-) -> Option<PortResult<PathBuf>> {
-    resolve_loro_terminal_target_from_data_plane(
-        deps,
-        data_plane,
-        data_dir,
-        candidates,
-        session_id,
-        is_loro_archived,
-        is_runtime_archived,
-    )
-    .await
-    .map(|res| res.map(|(_, _, cwd)| cwd))
-}
-
 pub(crate) async fn resolve_engine_terminal_cwd(
     deps: &Arc<DaemonDependencies>,
     data_dir: Option<&Path>,

@@ -2013,11 +2013,14 @@ impl DaemonRuntime {
                 let (cwd, target_meta) = self.resolve_terminal_target(&session_id).await?;
                 let (shell_program, shell_args) = self.deps.shell_command.clone();
                 let mut env = (self.deps.terminal_env_builder)(&session_id.0);
-                let mut env_remove = Vec::new();
                 let patch = match self.git_identity_cache.session_patch(&session_id.0) {
                     Some(cached) => cached,
                     None => match (target_meta, &self.data_plane) {
                         (Some((ws, meta)), Some(dp)) => {
+                            let workspace_encrypted = !matches!(
+                                self.deps.engine.read_workspace_security_mode(&ws),
+                                Ok(WorkspaceSecurityMode::Plaintext)
+                            );
                             let patch = git_identity::resolve_session_git_identity_patch(
                                 &self.git_identity_cache,
                                 &self.deps.clock,
@@ -2026,6 +2029,7 @@ impl DaemonRuntime {
                                 self.project_catalog_data_dir.as_deref(),
                                 &ws,
                                 meta.owner_user_id.as_deref(),
+                                workspace_encrypted,
                                 Some(&cwd),
                             )
                             .await;
@@ -2038,7 +2042,7 @@ impl DaemonRuntime {
                         ),
                     },
                 };
-                patch.apply_to_terminal(&mut env, &mut env_remove);
+                patch.apply_to_map(&mut env);
                 let out = self.deps.pty.open_terminal(TerminalOpenSpec {
                     session_id,
                     cwd,
@@ -2047,7 +2051,6 @@ impl DaemonRuntime {
                     shell_program,
                     shell_args,
                     env,
-                    env_remove,
                 })?;
                 Ok(AppResponse::TerminalOpened(out))
             }

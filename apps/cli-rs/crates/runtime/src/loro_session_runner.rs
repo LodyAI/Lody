@@ -1735,6 +1735,7 @@ impl LoroSessionRunner {
             self.data_dir.as_deref(),
             workspace_id,
             turn.user_id.as_deref().or(meta.owner_user_id.as_deref()),
+            workspace_encrypted,
             Some(cwd),
         )
         .await;

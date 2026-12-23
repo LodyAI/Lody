@@ -757,6 +757,17 @@ impl AuthAndAccessPort for ConvexControlBackend {
                 .and_then(parse_jwt_sub)
                 .map(UserId);
         }
+        if let Some(uid) = self
+            .current_convex()
+            .config()
+            .credentials
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(UserId(uid.to_string()));
+        }
         self.optional_token()
             .as_deref()
             .and_then(parse_jwt_sub)
@@ -1549,6 +1560,10 @@ impl ControlPlanePort for ControlBackendPortAdapter {
 
     fn has_authenticated_session(&self) -> Option<bool> {
         self.control.auth_and_access().has_local_auth_credential()
+    }
+
+    fn cached_authenticated_user_id(&self) -> Option<UserId> {
+        self.control.auth_and_access().cached_user_id()
     }
 
     fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
@@ -2787,5 +2802,30 @@ mod tests {
         assert!(missing.is_none());
 
         server.abort();
+    }
+
+    #[test]
+    fn cached_user_id_returns_stored_account_id_for_opaque_cli_token_without_network() {
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let session = CloudSessionConfig {
+            auth_base_url: "http://127.0.0.1:1".to_string(),
+            convex_base_url: "http://127.0.0.1:1".to_string(),
+            api_base_url: "http://127.0.0.1:1".to_string(),
+            ws_enabled: false,
+            credentials: crate::cloud_config::CloudCredentials {
+                token: "opaque-non-jwt-cli-token".to_string(),
+                user_id: Some("user_stored_owner".to_string()),
+                machine_id: None,
+                machine_name: None,
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let profile = build_cloud_env_server_profile(&session).unwrap();
+        let backend = Arc::new(ConvexControlBackend::new(profile, session, clock).unwrap());
+        let adapter = ControlBackendPortAdapter::new(backend);
+        assert_eq!(
+            adapter.control_plane().cached_authenticated_user_id(),
+            Some(UserId("user_stored_owner".to_string()))
+        );
     }
 }

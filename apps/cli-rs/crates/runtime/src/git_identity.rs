@@ -115,28 +115,6 @@ impl GitIdentityEnvPatch {
         }
     }
 
-    pub fn apply_to_terminal(
-        &self,
-        env: &mut BTreeMap<String, String>,
-        env_remove: &mut Vec<String>,
-    ) {
-        match self {
-            Self::Export { name, email } => {
-                env.insert("GIT_AUTHOR_NAME".to_string(), name.clone());
-                env.insert("GIT_COMMITTER_NAME".to_string(), name.clone());
-                env.insert("GIT_AUTHOR_EMAIL".to_string(), email.clone());
-                env.insert("GIT_COMMITTER_EMAIL".to_string(), email.clone());
-            }
-            Self::Clear => {
-                for key in GIT_IDENTITY_ENV_KEYS {
-                    env.remove(key);
-                    env_remove.push(key.to_string());
-                }
-            }
-            Self::PreserveProcessEnv => {}
-        }
-    }
-
     pub fn from_identity(identity: &SessionGitIdentity) -> Self {
         if identity.inject {
             Self::Export {
@@ -891,28 +869,33 @@ async fn resolve_account_profile_bounded(
     }
 }
 
-async fn resolve_owner_user_id_bounded(
+fn should_prefer_machine_identity(
+    workspace_id: &WorkspaceId,
     backend: Option<&Arc<dyn lody_ports::BackendPort>>,
-) -> Option<String> {
-    let backend = Arc::clone(backend?);
-    if backend.control_plane().has_authenticated_session() == Some(false) {
-        return None;
+    requester: Option<&str>,
+) -> bool {
+    // Local workspace sessions run only for the local machine user, even when signed in.
+    // Never extend local-host/local:* trust to cloud workspaces.
+    if workspace_id.0 == "local" {
+        return true;
     }
-    tokio::time::timeout(
-        Duration::from_millis(GIT_IDENTITY_PROFILE_TIMEOUT_MS),
-        tokio::task::spawn_blocking(move || backend.control_plane().authenticated_user_id()),
-    )
-    .await
-    .ok()?
-    .ok()?
-    .ok()?
-    .map(|u| u.0)
+    let Some(requester) = requester.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(backend) = backend else {
+        return false;
+    };
+    backend
+        .control_plane()
+        .cached_authenticated_user_id()
+        .is_some_and(|owner| owner.0.trim() == requester)
 }
 
 /// Resolves the Git commit identity env patch for a turn or terminal session.
 ///
-/// Unknown caller identity fails closed to `prefer_machine_identity = false`
-/// (neutral `LodyAI <agent@lody.ai>` unless the member preference provides a custom identity).
+/// Uses only locally stored account identity (`cached_authenticated_user_id`), never a
+/// per-turn network lookup. Unknown caller identity on non-local workspaces fails closed to
+/// `prefer_machine_identity = false`. Encrypted workspaces never query the server for profile.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_session_git_identity_patch(
     cache: &GitIdentityCache,
@@ -922,34 +905,31 @@ pub async fn resolve_session_git_identity_patch(
     data_dir: Option<&Path>,
     workspace_id: &WorkspaceId,
     requester_user_id: Option<&str>,
+    workspace_encrypted: bool,
     workdir: Option<&Path>,
 ) -> GitIdentityEnvPatch {
-    let Some(requester) = requester_user_id.map(str::trim).filter(|s| !s.is_empty()) else {
+    let requester = requester_user_id.map(str::trim).filter(|s| !s.is_empty());
+    let prefer_machine_identity = should_prefer_machine_identity(workspace_id, backend, requester);
+
+    if requester.is_none() && !prefer_machine_identity {
         return GitIdentityEnvPatch::from_identity(&resolve_session_git_identity(
             None, false, None, None,
         ));
-    };
+    }
 
-    let prefer_machine_identity = if backend.is_none() {
-        requester == "local-host" || requester.starts_with("local:")
+    let preference = if let Some(req) = requester {
+        let dp = Arc::clone(data_plane);
+        let ws = workspace_id.clone();
+        let req_owned = req.to_string();
+        tokio::task::spawn_blocking(move || {
+            read_workspace_member_git_identity(dp.as_ref(), &ws, &req_owned)
+        })
+        .await
+        .ok()
+        .flatten()
     } else {
-        resolve_owner_user_id_bounded(backend)
-            .await
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some_and(|owner| owner == requester)
+        None
     };
-
-    let dp = Arc::clone(data_plane);
-    let ws = workspace_id.clone();
-    let req_owned = requester.to_string();
-    let preference = tokio::task::spawn_blocking(move || {
-        read_workspace_member_git_identity(dp.as_ref(), &ws, &req_owned)
-    })
-    .await
-    .ok()
-    .flatten();
 
     let default_pref = MemberGitIdentityPreference::default();
     let effective_pref = preference.as_ref().unwrap_or(&default_pref);
@@ -986,8 +966,13 @@ pub async fn resolve_session_git_identity_patch(
         }
     }
 
-    let profile =
-        resolve_account_profile_bounded(cache, clock, backend, workspace_id, requester).await;
+    let profile = if workspace_encrypted {
+        None
+    } else if let Some(req) = requester {
+        resolve_account_profile_bounded(cache, clock, backend, workspace_id, req).await
+    } else {
+        None
+    };
     let identity = resolve_session_git_identity(
         profile.as_ref(),
         prefer_machine_identity,
@@ -1318,11 +1303,241 @@ mod tests {
             Some("alice@example.com")
         );
 
-        let mut remove = Vec::new();
-        GitIdentityEnvPatch::Clear.apply_to_terminal(&mut env, &mut remove);
+        GitIdentityEnvPatch::Clear.apply_to_map(&mut env);
         assert!(!env.contains_key("GIT_AUTHOR_NAME"));
         assert!(!env.contains_key("GIT_COMMITTER_EMAIL"));
         assert_eq!(env.get("KEEP").map(String::as_str), Some("1"));
-        assert_eq!(remove.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn offline_owner_local_workspace_and_encrypted_workspace_rules() {
+        use lody_ports::{
+            BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
+            MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind,
+            PortResult, SessionId, StreamsSyncToken, WellKnownDiscoveryDocument,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct OfflineControlPlane {
+            cached_owner: Option<UserId>,
+            auth_calls: Arc<AtomicUsize>,
+            profile_calls: Arc<AtomicUsize>,
+        }
+
+        impl ControlPlanePort for OfflineControlPlane {
+            fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Err(PortError::new(PortErrorKind::Unavailable, "offline"))
+            }
+            fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Err(PortError::new(PortErrorKind::Unavailable, "offline"))
+            }
+            fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+                Err(PortError::new(PortErrorKind::Unavailable, "offline"))
+            }
+            fn verify_session_history_read(
+                &self,
+                _: &WorkspaceId,
+                _: &MachineId,
+                _: &SessionId,
+                _: &str,
+            ) -> PortResult<bool> {
+                Err(PortError::new(PortErrorKind::Unavailable, "offline"))
+            }
+            fn cached_authenticated_user_id(&self) -> Option<UserId> {
+                self.cached_owner.clone()
+            }
+            fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+                self.auth_calls.fetch_add(1, Ordering::SeqCst);
+                Err(PortError::new(PortErrorKind::Unavailable, "offline"))
+            }
+            fn resolve_workspace_user_profile(
+                &self,
+                _: &WorkspaceId,
+                _: &UserId,
+            ) -> PortResult<Option<WorkspaceUserProfile>> {
+                self.profile_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(WorkspaceUserProfile {
+                    id: "u_other".to_string(),
+                    name: Some("Server Name".to_string()),
+                    email: Some("server@example.com".to_string()),
+                    github_login: None,
+                    github_account_id: None,
+                }))
+            }
+        }
+
+        struct OfflineBackend {
+            profile: BackendProfile,
+            cp: OfflineControlPlane,
+        }
+
+        impl BackendPort for OfflineBackend {
+            fn profile(&self) -> &BackendProfile {
+                &self.profile
+            }
+            fn control_plane(&self) -> &dyn ControlPlanePort {
+                &self.cp
+            }
+        }
+
+        struct EmptyDataPlane;
+        impl DataPlaneSyncPort for EmptyDataPlane {
+            fn export_room_delta(
+                &self,
+                _: &WorkspaceId,
+                _: &DataPlaneRoom,
+                _: Option<&str>,
+            ) -> PortResult<lody_ports::DataPlaneSyncResult> {
+                Ok(lody_ports::DataPlaneSyncResult {
+                    server_version: None,
+                    payload: None,
+                })
+            }
+            fn import_room_delta(
+                &self,
+                _: &WorkspaceId,
+                _: &DataPlaneRoom,
+                _: lody_ports::DataPlaneDelta,
+            ) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let profile_calls = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn BackendPort> = Arc::new(OfflineBackend {
+            profile: BackendProfile {
+                profile_id: lody_ports::ProfileId("test".to_string()),
+                server_origin: "http://127.0.0.1:1".to_string(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "test".to_string(),
+                    control_api_url: "http://127.0.0.1:1".to_string(),
+                    auth_issuer_url: "http://127.0.0.1:1".to_string(),
+                    site_origin: None,
+                    auth_methods: vec![],
+                    streams_sync_url: None,
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::default(),
+                },
+                network: BackendNetworkPolicy::default(),
+            },
+            cp: OfflineControlPlane {
+                cached_owner: Some(UserId("user_owner".to_string())),
+                auth_calls: Arc::clone(&auth_calls),
+                profile_calls: Arc::clone(&profile_calls),
+            },
+        });
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
+        let cache = GitIdentityCache::default();
+        let dp: Arc<dyn DataPlaneSyncPort> = Arc::new(EmptyDataPlane);
+
+        // Create an isolated git repo with local owner config.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .arg("init")
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["config", "user.name", "Machine Owner"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["config", "user.email", "owner@machine.example"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // 1. Offline owner uses local cached_authenticated_user_id with zero network calls.
+        let owner_patch = resolve_session_git_identity_patch(
+            &cache,
+            &clock,
+            &dp,
+            Some(&backend),
+            None,
+            &WorkspaceId("ws_cloud".to_string()),
+            Some("user_owner"),
+            false,
+            Some(&repo),
+        )
+        .await;
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(profile_calls.load(Ordering::SeqCst), 0);
+        assert_ne!(
+            owner_patch,
+            GitIdentityEnvPatch::Export {
+                name: DEFAULT_AI_GIT_AUTHOR_NAME.to_string(),
+                email: DEFAULT_AI_GIT_AUTHOR_EMAIL.to_string(),
+            }
+        );
+
+        // 2. Local workspace while signed in always uses machine identity,
+        //    whereas cloud workspace with requester "local-host" does NOT.
+        assert!(should_prefer_machine_identity(
+            &WorkspaceId("local".to_string()),
+            Some(&backend),
+            Some("local-host"),
+        ));
+        assert!(should_prefer_machine_identity(
+            &WorkspaceId("local".to_string()),
+            Some(&backend),
+            Some("local:machine-1"),
+        ));
+        assert!(should_prefer_machine_identity(
+            &WorkspaceId("local".to_string()),
+            Some(&backend),
+            None,
+        ));
+        assert!(!should_prefer_machine_identity(
+            &WorkspaceId("ws_cloud".to_string()),
+            Some(&backend),
+            Some("local-host"),
+        ));
+        assert!(!should_prefer_machine_identity(
+            &WorkspaceId("ws_cloud".to_string()),
+            Some(&backend),
+            Some("local:machine-1"),
+        ));
+
+        // 3. Encrypted workspace must never query the server for profile.
+        let enc_patch = resolve_session_git_identity_patch(
+            &cache,
+            &clock,
+            &dp,
+            Some(&backend),
+            None,
+            &WorkspaceId("ws_enc".to_string()),
+            Some("user_non_owner"),
+            true,
+            Some(&repo),
+        )
+        .await;
+        assert_eq!(profile_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            enc_patch,
+            GitIdentityEnvPatch::Export {
+                name: DEFAULT_AI_GIT_AUTHOR_NAME.to_string(),
+                email: DEFAULT_AI_GIT_AUTHOR_EMAIL.to_string(),
+            }
+        );
     }
 }

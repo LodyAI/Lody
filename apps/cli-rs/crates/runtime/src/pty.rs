@@ -282,9 +282,6 @@ impl PtyPort for PortablePtyManager {
         for blocked in lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST {
             cmd.env_remove(blocked);
         }
-        for key in &spec.env_remove {
-            cmd.env_remove(key);
-        }
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -599,7 +596,6 @@ mod tests {
                 shell_program: "/bin/sh".to_string(),
                 shell_args: vec!["-c".to_string(), script],
                 env: BTreeMap::new(),
-                env_remove: Vec::new(),
                 cols: 80,
                 rows: 24,
             })
