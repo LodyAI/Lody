@@ -542,6 +542,7 @@ pub(crate) fn spawn_workspace_supervisor(
             let mut startup_reconciled = false;
             let mut startup_loro_notified = false;
             let mut remote_trigger = RemoteSyncWakeReason::Timer;
+            let gitlab_bg = crate::gitlab_mr_poller::GitLabBgPoller::default();
             loop {
                 if cancel.is_cancelled() {
                     break;
@@ -597,8 +598,15 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
+                let gl_next = gitlab_bg.maybe_start(
+                    &rt_clone,
+                    &ws_clone,
+                    &supervisor_spawner,
+                    &wake_notify,
+                    now_ms,
+                );
                 let pr_targets = collect_workspace_pr_poll_targets(&rt_clone, &ws_clone).await;
-                let pr_next = if pr_targets.is_empty() {
+                let gh_next = if pr_targets.is_empty() {
                     None
                 } else {
                     poll_github_targets(&rt_clone, &pr_targets, now_ms)
@@ -606,6 +614,7 @@ pub(crate) fn spawn_workspace_supervisor(
                         .ok()
                         .and_then(|s| s.next_due_at_ms)
                 };
+                let pr_next = [gh_next, gl_next].into_iter().flatten().min();
                 if cancel.is_cancelled() {
                     break;
                 }

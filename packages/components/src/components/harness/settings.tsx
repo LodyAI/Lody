@@ -68,6 +68,7 @@ import { parts } from './parts';
 import { useHarnessMachine } from './sorbet';
 import { harness } from './store';
 import { settingsStyles } from './settings.styles';
+import { useHarnessSavingToast } from './toast';
 
 export type HarnessPage =
   | 'devices'
@@ -232,6 +233,7 @@ function SupportPanel() {
   const host = useHostSettings();
   const { machine } = useHarnessMachine();
   const [failed, setFailed] = useState(false);
+  useHarnessSavingToast(host.saving, failed);
   const label = t('harness.support.feedback', 'Lody Agent tool feedback');
   const languageLabel = t('harness.support.language', 'Agent language');
   const isLoading = host.status === 'loading';
@@ -279,7 +281,7 @@ function SupportPanel() {
               'Allow Lody Agent to report tool or runtime issues from conversations to Lody engineering.'
             )}
           >
-            {isLoading || host.saving ? <Spinner size={12} /> : null}
+            {isLoading ? <Spinner size={12} /> : null}
             <Switch
               label={label}
               checked={host.settings?.harnessFeedback?.enabled === true}

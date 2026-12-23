@@ -403,7 +403,7 @@ describe('machine E2EE local runtime', () => {
         expect(existsSync(namespaceFile)).toBe(true);
         const marker = nativePendingWipeMarker(dataDir, 'workspace');
         const identities = nativeLocalIdentities(dataDir, 'workspace');
-        const report = snapshotNativeNamespace(dataDir, 'workspace');
+        const expectWiped = snapshotNativeNamespace(dataDir, 'workspace');
         if (removal !== 'member') {
           /** Desktop main's identity on this installation: the Owner's current personal device, or one the ledger does not hold. */
           const personal =
@@ -415,9 +415,8 @@ describe('machine E2EE local runtime', () => {
           await host.refresh();
           await host.removalCleanup().catch(() => undefined);
           expect(await identities.list()).toEqual(removal === 'revoked-shared' ? [personal] : []);
-          expect(existsSync(namespaceFile), removal === 'revoked-shared' ? '' : report()).toBe(
-            removal === 'revoked-shared'
-          );
+          if (removal === 'revoked-shared') expect(existsSync(namespaceFile)).toBe(true);
+          else expectWiped();
           expect(await marker.read()).toBe(false);
           return;
         }
@@ -450,7 +449,7 @@ describe('machine E2EE local runtime', () => {
           await host.removalCleanup();
           expect(existsSync(join(root, 'custody'))).toBe(false);
         }
-        expect(existsSync(namespaceFile), report()).toBe(false);
+        expectWiped();
         expect(await marker.read()).toBe(false);
         if (hostDown) return;
 
