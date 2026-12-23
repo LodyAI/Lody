@@ -2780,7 +2780,11 @@ impl DaemonRuntime {
                     self.wake_workspace_supervisor(workspace_id);
                 }
             }
-            DataPlaneRoom::FlockDoc { .. } => {}
+            DataPlaneRoom::FlockDoc { flock_doc_id } => {
+                if flock_doc_id == &format!("{}:mf:{}", workspace_id.0, self.deps.machine_id.0) {
+                    crate::machine_agent_config::resume_pending_provider_setups(self, workspace_id);
+                }
+            }
         }
     }
 }

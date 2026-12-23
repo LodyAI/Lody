@@ -25,6 +25,10 @@ pub(crate) struct SubagentTracker {
 }
 
 impl SubagentTracker {
+    pub(crate) fn snapshot_for(&self, run_id: &str) -> Option<&Value> {
+        self.snapshots.get(run_id)
+    }
+
     /// Validates an inbound `_lody/subagents/event` notification and updates
     /// tracked snapshot state. Returns the accepted event JSON if valid.
     pub(crate) fn accept(&mut self, params: &Value, expected_session_id: &str) -> Option<Value> {
