@@ -26,13 +26,15 @@ import {
 } from '@loro-dev/streams-crdt/effect';
 import type { BatchReceiptEntry, ExplicitSync } from '@loro-dev/roost/sync';
 import {
-  ROOST_STREAM_PROGRESS_VERSION,
   LORO_STREAMS_BUCKET_ID,
+  ROOST_STREAM_PROGRESS_VERSION,
   ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
   RoostCloudHistoryRequestError,
   RoostCloudHistoryTransportError,
   createLoroStreamUrl,
   createLoroStreamsWebSocketAuth,
+  decodeRoostDownloadCursor,
+  encodeRoostDownloadCursor,
   getLoroStreamsShardUrls,
   loroStreamsWebSocketOptions,
   type RoostCloudSyncState,
@@ -57,9 +59,9 @@ import {
   MAX_PREFIX_BACKFILL_PAGES,
   MAX_TAIL_JOIN_PAGES,
   PAGE_SIZE,
-  decodeStoredCursor,
   hasSameTurnSequenceGaps,
   readBackwardState,
+  readDownloadRecovery,
   readIndexJson,
   saveBackwardState,
   writeIndexJson,
@@ -589,22 +591,23 @@ export function createLeaderOperations(core: ReplicaCore) {
       initialAccess.shardHostSuffix
     );
 
+    const recovery = await readDownloadRecovery(local, streamUrl);
     const persistence: ExplicitDurablePersistence = {
       load: (io) =>
         io.fromPromise(async () =>
-          decodeStoredCursor(
+          decodeRoostDownloadCursor(
             await readIndexJson<unknown>(local.stream, EXPLICIT_CURSOR_TABLE, local.remoteId),
             streamUrl
           )
         ),
       checkpoint: ({ cursor }, io) =>
         io.fromPromise(async () => {
-          await writeIndexJson(local.stream, EXPLICIT_CURSOR_TABLE, local.remoteId, {
-            version: ROOST_STREAM_PROGRESS_VERSION,
-            streamUrl: cursor.streamUrl,
-            nextOffset: cursor.nextOffset,
-            updatedAtMs: cursor.updatedAtMs,
-          });
+          await writeIndexJson(
+            local.stream,
+            EXPLICIT_CURSOR_TABLE,
+            local.remoteId,
+            encodeRoostDownloadCursor(cursor)
+          );
           core.options.onSyncState?.({ checkpoint: cursor.nextOffset });
         }),
     };
@@ -690,7 +693,7 @@ export function createLeaderOperations(core: ReplicaCore) {
               stopBackward = true;
             }
           } else {
-            if (!prevBackward.initialized) {
+            if (!prevBackward.initialized && !recovery.recovering) {
               await saveBackwardState(local, {
                 version: ROOST_STREAM_PROGRESS_VERSION,
                 streamUrl,
@@ -752,8 +755,8 @@ export function createLeaderOperations(core: ReplicaCore) {
       const durableStream = await runtime.runPromise(
         makeDurableStream<BatchReceiptEntry[]>({
           mode: 'explicit',
-          initialReadStrategy: 'tail-join',
-          allowMissingStream: true,
+          initialReadStrategy: recovery.recovering ? 'full' : 'tail-join',
+          allowMissingStream: !recovery.streamExisted,
           streamUrl,
           ...(shardUrls ? { shardUrls } : {}),
           ...(wsOptions ? { webSocket: wsOptions } : {}),
@@ -879,13 +882,15 @@ export function createLeaderOperations(core: ReplicaCore) {
       if (core.refusedError) throw core.refusedError;
       if (initialHealthFailure) throw initialHealthFailure;
       const backState = await readBackwardState(local, streamUrl);
-      if (!backState.initialized) {
+      if (recovery.recovering || !backState.initialized) {
         await saveBackwardState(local, {
           version: ROOST_STREAM_PROGRESS_VERSION,
           streamUrl,
           initialized: true,
-          reachedStart: !subscription.health.streamExists,
-          ...(backState.beforeOffset ? { beforeOffset: backState.beforeOffset } : {}),
+          reachedStart: recovery.recovering || !subscription.health.streamExists,
+          ...(!recovery.recovering && backState.beforeOffset
+            ? { beforeOffset: backState.beforeOffset }
+            : {}),
         });
       }
       if (runSignal.aborted) {
