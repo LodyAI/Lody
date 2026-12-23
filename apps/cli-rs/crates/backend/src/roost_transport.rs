@@ -517,6 +517,16 @@ impl RoostTransportCoordinator {
     }
 
     pub fn remove_workspace(self: &Arc<Self>, workspace_id: &str) {
+        self.teardown_workspace_internal(workspace_id, false);
+    }
+
+    /// Detaches remote Roost streams for `workspace_id` during a control-plane outage while
+    /// preserving any dirty/queued sessions in `pending_offline_sessions` so they flush on re-attach.
+    pub fn detach_workspace_for_outage(self: &Arc<Self>, workspace_id: &str) {
+        self.teardown_workspace_internal(workspace_id, true);
+    }
+
+    fn teardown_workspace_internal(self: &Arc<Self>, workspace_id: &str, preserve_dirty: bool) {
         let (removed, to_spawn) = {
             let mut pool = self.sse_watchers.lock();
             pool.purge_stale();
@@ -538,9 +548,37 @@ impl RoostTransportCoordinator {
             let to_spawn = self.promote_deferred_locked(&mut pool, now_mono);
             (out, to_spawn)
         };
-        self.finish_pool_side_effects(removed, "roost workspace removed", to_spawn);
-        self.sessions.lock().retain(|(ws, _), _| ws != workspace_id);
-        self.pending_offline_sessions.lock().remove(workspace_id);
+        let reason = if preserve_dirty {
+            "roost workspace detached for outage"
+        } else {
+            "roost workspace removed"
+        };
+        self.finish_pool_side_effects(removed, reason, to_spawn);
+        let dirty_sessions: Vec<String> = {
+            let mut sessions = self.sessions.lock();
+            let dirty = if preserve_dirty {
+                sessions
+                    .iter()
+                    .filter(|((ws, _), entry)| {
+                        ws == workspace_id
+                            && (entry.dirty.load(Ordering::SeqCst)
+                                || entry.push_queued.load(Ordering::SeqCst))
+                    })
+                    .map(|((_, sid), _)| sid.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            sessions.retain(|(ws, _), _| ws != workspace_id);
+            dirty
+        };
+        if preserve_dirty {
+            for sid in dirty_sessions {
+                self.queue_offline_session(workspace_id, &sid);
+            }
+        } else {
+            self.pending_offline_sessions.lock().remove(workspace_id);
+        }
     }
 
     fn queue_offline_session(&self, workspace_id: &str, session_id: &str) {
@@ -551,7 +589,7 @@ impl RoostTransportCoordinator {
             .insert(session_id.to_string());
     }
 
-    fn take_offline_sessions(&self, workspace_id: &str) -> Vec<String> {
+    pub(crate) fn take_offline_sessions(&self, workspace_id: &str) -> Vec<String> {
         self.pending_offline_sessions
             .lock()
             .remove(workspace_id)

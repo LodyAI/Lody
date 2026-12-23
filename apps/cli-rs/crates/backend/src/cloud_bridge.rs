@@ -391,52 +391,6 @@ impl CloudCoordinator {
         .ok()
     }
 
-    fn remove_workspace(&self, workspace_id: &str) {
-        if let Some(link) = self.workspace_links.lock().remove(workspace_id) {
-            link.shutdown();
-        }
-        self.roost.remove_workspace(workspace_id);
-        {
-            let mut gens = self.room_sync_generations.lock();
-            gens.retain(|(ws, _), _| ws != workspace_id);
-            self.ctx
-                .sync_port
-                .clear_remote_workspace_bootstrap(&WorkspaceId(workspace_id.to_string()))
-                .log_debug_if_err("cloud_bridge.clear_remote_workspace_bootstrap");
-        }
-        self.sync_machines.lock().remove(workspace_id);
-        self.rooms.lock().retain(|(ws, _), _| ws != workspace_id);
-        self.synced_schedules
-            .lock()
-            .retain(|(ws, _)| ws != workspace_id);
-        self.synced_remote_flocks
-            .lock()
-            .retain(|(ws, _)| ws != workspace_id);
-        let removed_watchers: Vec<Arc<SessionWatcherState>> = {
-            let mut watchers = self.session_watchers.lock();
-            let keys: Vec<(String, String)> = watchers
-                .keys()
-                .filter(|(ws, _)| ws == workspace_id)
-                .cloned()
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| watchers.remove(&k))
-                .collect()
-        };
-        for watcher in removed_watchers {
-            watcher.cancel.cancel();
-            watcher.transient_wake.notify_one();
-        }
-        self.pending_offline_rooms.lock().remove(workspace_id);
-        self.clear_workspace_today_pending(workspace_id);
-        self.active_session_presence
-            .lock()
-            .retain(|(ws, _), _| ws != workspace_id);
-        self.presence_states.lock().remove(workspace_id);
-        self.registration.on_workspace_removed(workspace_id);
-        self.notify_link_state_changed();
-    }
-
     async fn reconcile_cloud_catalog(self: &Arc<Self>, bootstrap: RemoteCatalogBootstrap) -> bool {
         {
             let mut current_user = self.cloud_user_id.lock();
