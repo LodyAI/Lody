@@ -103,7 +103,7 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
     pub(crate) local_e2ee_control: Arc<RwLock<Option<Arc<dyn crate::LocalE2eeControlPort>>>>,
     tonbo_hold: Arc<RwLock<Arc<crate::tonbo_hold::TonboHoldManager>>>,
-    data_dir: Option<PathBuf>,
+    pub(crate) data_dir: Option<PathBuf>,
     settling_timeout: Duration,
     permission_timeout: Arc<RwLock<Duration>>,
     history_sync_timeout: Arc<RwLock<Duration>>,
@@ -130,6 +130,7 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) remote_sync: Arc<RwLock<Option<Arc<dyn lody_ports::RemoteSyncHandle>>>>,
     pub(crate) notifications: Arc<crate::notifications::NotificationDispatcher>,
     pub(crate) usage: Arc<crate::session_usage::SessionUsageCoordinator>,
+    pub(crate) native_archive: Arc<crate::native_session_archive::NativeArchiveSyncState>,
     pub(crate) shutdown_token: CancellationToken,
 }
 
@@ -211,6 +212,9 @@ impl LoroSessionRunner {
             remote_sync,
             notifications,
             usage: Arc::new(crate::session_usage::SessionUsageCoordinator::new()),
+            native_archive: Arc::new(
+                crate::native_session_archive::NativeArchiveSyncState::default(),
+            ),
             shutdown_token,
         }
     }

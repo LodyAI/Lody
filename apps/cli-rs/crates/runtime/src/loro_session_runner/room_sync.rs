@@ -30,6 +30,7 @@ impl LoroSessionRunner {
             self.reschedule_if_owned_in_meta(workspace_id, session_id)
                 .await;
         }
+        self.schedule_native_session_archive(workspace_id, session_id, true);
     }
 
     /// Cancels this Session's turn, stops its agent process and drops its runtime slot.
@@ -205,7 +206,7 @@ impl LoroSessionRunner {
             .retain(|(ws, sid, _)| !(ws == workspace_id && sid == session_id));
     }
 
-    pub(super) async fn handle_room_changed(&self, workspace_id: WorkspaceId, room: DataPlaneRoom) {
+    pub(crate) async fn handle_room_changed(&self, workspace_id: WorkspaceId, room: DataPlaneRoom) {
         if self.shutdown_token.is_cancelled() {
             return;
         }
@@ -369,9 +370,16 @@ impl LoroSessionRunner {
                     if info.is_archived {
                         if self.has_local_session_runtime_state(&workspace_id.0, &info.session_id) {
                             self.archive_session(&workspace_id, &info.session_id).await;
+                        } else {
+                            self.observe_native_archive_state(
+                                &workspace_id,
+                                &info.session_id,
+                                true,
+                            );
                         }
                         continue;
                     }
+                    self.observe_native_archive_state(&workspace_id, &info.session_id, false);
                     if let Some(tombstones) = self.archived_sessions.read().as_ref() {
                         clear_archive_tombstone(tombstones, &workspace_id, &info.session_id);
                     }

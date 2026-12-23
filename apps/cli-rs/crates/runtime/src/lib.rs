@@ -49,6 +49,9 @@ mod mcp_session_read;
 mod mcp_session_read_helpers;
 mod mcp_tools_extra;
 pub(crate) mod memory_providers;
+mod native_session_archive;
+#[cfg(test)]
+mod native_session_archive_tests;
 mod notifications;
 mod plugin_worker;
 pub(crate) mod subagent_batcher;
