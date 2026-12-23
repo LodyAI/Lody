@@ -135,3 +135,26 @@ export const FilesMany: Story = {
     changeFilePaths: heavyChangeEntries.map((entry) => entry.filePath),
   },
 };
+
+const largeCountChangeEntries: SessionDiffChangeEntry[] = Array.from({ length: 128 }, (_, i) => ({
+  filePath: `packages/components/src/modules/feature-${String(i + 1).padStart(3, '0')}.ts`,
+  add: i === 0 ? 1113 : 1,
+  del: i === 0 ? 765 : 1,
+}));
+
+export const LargeCount: Story = {
+  args: {
+    changeEntries: largeCountChangeEntries,
+    changeFilePaths: largeCountChangeEntries.map((entry) => entry.filePath),
+  },
+};
+
+const hundredPlusChangeEntries: SessionDiffChangeEntry[] = largeCountChangeEntries.slice(0, 100);
+
+export const HundredPlus: Story = {
+  args: {
+    hasMoreChanges: true,
+    changeEntries: hundredPlusChangeEntries,
+    changeFilePaths: hundredPlusChangeEntries.map((entry) => entry.filePath),
+  },
+};

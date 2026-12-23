@@ -85,11 +85,16 @@ const styles = stylex.create({
   },
   headerTitleGroup: {
     display: 'flex',
+    minWidth: 0,
     alignItems: 'baseline',
     gap: space[1.5],
-    flexShrink: 0,
+    overflow: 'hidden',
+    whiteSpace: 'nowrap',
   },
   heading: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
     color: 'hsl(var(--muted-foreground))',
     fontSize: '11px',
     fontWeight: 600,
@@ -97,6 +102,7 @@ const styles = stylex.create({
     letterSpacing: '0.05em',
   },
   count: {
+    flexShrink: 0,
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 70%, transparent)',
     fontSize: '11px',
     fontVariantNumeric: 'tabular-nums',
@@ -525,14 +531,6 @@ export function SessionChangesSidebar({
   return (
     <FocusScope id={scopeId} {...stylex.props(styles.scope)}>
       <div {...stylex.props(styles.header)}>
-        <span {...stylex.props(styles.headerTitleGroup)}>
-          <span {...stylex.props(styles.heading)}>{t('sessions.changes.title', 'Changes')}</span>
-          {statusMessage === null ? (
-            <span {...stylex.props(styles.count)}>
-              {hasMoreChanges ? `${totals.count}+` : totals.count}
-            </span>
-          ) : null}
-        </span>
         <Tabs.Root
           value={viewMode}
           onValueChange={(value) => {
@@ -555,6 +553,14 @@ export function SessionChangesSidebar({
             </Tabs.Tab>
           </Tabs.List>
         </Tabs.Root>
+        <span {...stylex.props(styles.headerTitleGroup)}>
+          <span {...stylex.props(styles.heading)}>{t('sessions.changes.title', 'Changes')}</span>
+          {statusMessage === null ? (
+            <span {...stylex.props(styles.count)}>
+              {hasMoreChanges ? `${totals.count}+` : totals.count}
+            </span>
+          ) : null}
+        </span>
         {onRefreshChanges ? (
           <button
             type="button"

@@ -523,4 +523,37 @@ describe('SessionChangesSidebar metric deduplication and diff opening', () => {
     expect(countOccurrences(multiCatText, '+24')).toBe(1);
     expect(countOccurrences(multiCatText, '+7')).toBe(1);
   });
+
+  it('anchors Types | Files ahead of the Changes count so large counts never shift the tabs', async () => {
+    const entries = Array.from({ length: 128 }, (_, i) => ({
+      filePath: `src/file-${i + 1}.ts`,
+      add: i === 0 ? 1113 : 1,
+      del: i === 0 ? 765 : 1,
+    }));
+    await act(async () => {
+      root.render(
+        <SessionChangesSidebar
+          ready
+          synced
+          hasMoreChanges
+          changeEntries={entries}
+          changeFilePaths={entries.map((entry) => entry.filePath)}
+          onOpenChangesDiff={() => undefined}
+        />
+      );
+    });
+
+    const viewModeList = container.querySelector('[role="tablist"][aria-label="View mode"]');
+    expect(viewModeList).not.toBeNull();
+    const header = viewModeList!.parentElement!.parentElement!;
+    const children = [...header.children];
+    const tabsRootIndex = children.findIndex((child) => child.contains(viewModeList));
+    const titleGroupIndex = children.findIndex(
+      (child) => child.textContent?.includes('Changes') && child.textContent?.includes('128+')
+    );
+    expect(tabsRootIndex).toBe(0);
+    expect(titleGroupIndex).toBeGreaterThan(tabsRootIndex);
+    expect(header.textContent).toContain('+1240');
+    expect(header.textContent).toContain('−892');
+  });
 });
