@@ -374,20 +374,9 @@ pub(crate) async fn run_finalization_pipeline<'a>(
             }
             FinalizationStage::SyncGitState => {
                 if let Some(dir) = input.workdir.clone() {
-                    let fut = tokio::task::spawn_blocking(move || {
-                        let out = std::process::Command::new("git")
-                            .args(["status", "--porcelain"])
-                            .current_dir(&dir)
-                            .output();
-                        if let Err(err) = out {
-                            lody_telemetry::tracing::debug!(error = %err, "finalize_runner.git_status");
-                        }
-                    });
-                    tokio::time::timeout(budget, async move {
-                        fut.await.log_debug_if_err("finalize_runner.sync_git_join");
-                    })
-                    .await
-                    .map_err(|_| "stage_timeout")
+                    tokio::time::timeout(budget, input.sink.sync_workspace_git_state(&dir))
+                        .await
+                        .map_err(|_| "stage_timeout")
                 } else {
                     Ok(())
                 }
