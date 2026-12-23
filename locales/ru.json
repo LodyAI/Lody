@@ -1052,6 +1052,11 @@
   "billing.redeemPlaceholder": "Введите код",
   "billing.redeemPlusSuccess": "Подарочный период Plus добавлен до {{date}}.",
   "billing.redeemSubscriptionNotEligible": "К текущему графику этой подписки сейчас нельзя применить подарочный код. Проверьте статус биллинга или обратитесь в поддержку.",
+  "billing.redeemConflictYearlyEarlyBird": "У этого рабочего пространства уже есть постоянная годовая цена Early Bird ($60/место/год), которая не суммируется со скидкой 30 % на ежемесячную оплату.",
+  "billing.redeemConflictFounder": "У этого рабочего пространства уже есть тариф Founder, который не суммируется со скидкой 30 % на ежемесячную оплату.",
+  "billing.redeemConflictMonthlyActive": "Для этого рабочего пространства уже действует постоянная скидка 30 % на ежемесячную оплату.",
+  "billing.redeemConflictGift": "Рабочие пространства с подарочным графиком Plus сейчас не могут активировать код на скидку 30 % при ежемесячной оплате.",
+  "billing.redeemConflictExistingDiscount": "У этого рабочего пространства уже есть действующая регулярная скидка, которую нельзя совместить с этим кодом.",
   "billing.redeemWorkspaceAlreadyPlus": "В этом рабочем пространстве уже активен план Plus. Код не был использован.",
   "billing.redeemTitle": "Применить код Plus",
   "billing.monthly70": "Скидка 30 % при ежемесячной оплате",
@@ -3945,6 +3950,7 @@
   "sessions.tabs.viewersGroup": "Средства просмотра",
   "sessions.terminal.hide": "Скрыть панель терминала",
   "sessions.terminal.close": "Закрыть терминал",
+  "sessions.terminal.title": "Терминал",
   "sessions.terminal.new": "Новый терминал",
   "sessions.terminal.limit": "Не более {{max}} терминалов на сессию",
   "sessions.terminal.hidePanel": "Скрыть панель",
@@ -9769,5 +9775,10 @@
   "commands.palette.recentSessions": "Недавние чаты",
   "commands.palette.emptyTitle": "Ничего не найдено",
   "commands.palette.emptyForQuery": "Нет команд или чатов по запросу «{{query}}».",
-  "commands.palette.clearSearch": "Очистить поиск"
+  "commands.palette.clearSearch": "Очистить поиск",
+  "settings.agentRoles.errors.agentConfigRequired": "Выберите конфигурацию агента.",
+  "settings.agentRoles.errors.nameRequired": "Укажите название роли.",
+  "settings.mcp.errors.nameRequired": "Укажите название сервера.",
+  "settings.projectGroups.wizard.details.membersRequired": "Добавьте хотя бы одну папку или репозиторий.",
+  "settings.projectGroups.wizard.details.nameRequired": "Укажите название проекта."
 }

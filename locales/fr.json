@@ -1052,6 +1052,11 @@
   "billing.redeemPlaceholder": "Saisir le code",
   "billing.redeemPlusSuccess": "Du temps Plus offert a été ajouté jusqu'au {{date}}.",
   "billing.redeemSubscriptionNotEligible": "Ce calendrier d'abonnement ne peut pas accepter de code cadeau pour le moment. Vérifiez son statut de facturation ou contactez le support.",
+  "billing.redeemConflictYearlyEarlyBird": "Cet espace de travail bénéficie déjà du tarif annuel Early Bird permanent (60 $/siège/an), non cumulable avec la réduction mensuelle de 30 %.",
+  "billing.redeemConflictFounder": "Cet espace de travail bénéficie déjà du tarif Founder, non cumulable avec la réduction mensuelle de 30 %.",
+  "billing.redeemConflictMonthlyActive": "Cet espace de travail dispose déjà de la réduction mensuelle de 30 % par siège.",
+  "billing.redeemConflictGift": "Les espaces de travail ayant un calendrier cadeau Plus ne peuvent pas utiliser de code de réduction mensuelle de 30 % pour le moment.",
+  "billing.redeemConflictExistingDiscount": "Cet espace de travail dispose déjà d'une réduction récurrente active et ne peut pas la cumuler avec ce code.",
   "billing.redeemWorkspaceAlreadyPlus": "Cet espace de travail dispose déjà de Plus. Le code n'a pas été utilisé.",
   "billing.redeemTitle": "Utiliser un code Plus",
   "billing.monthly70": "30 % de réduction mensuelle par siège",
@@ -3943,6 +3948,7 @@
   "sessions.tabs.viewersGroup": "Visionneuses",
   "sessions.terminal.hide": "Masquer le panneau du terminal",
   "sessions.terminal.close": "Fermer le terminal",
+  "sessions.terminal.title": "Terminal",
   "sessions.terminal.new": "Nouveau terminal",
   "sessions.terminal.limit": "{{max}} terminaux maximum par session",
   "sessions.terminal.hidePanel": "Masquer le panneau",
@@ -9623,5 +9629,10 @@
   "commands.palette.recentSessions": "Discussions récentes",
   "commands.palette.emptyTitle": "Aucun résultat",
   "commands.palette.emptyForQuery": "Aucune commande ni discussion ne correspond à « {{query}} ».",
-  "commands.palette.clearSearch": "Effacer la recherche"
+  "commands.palette.clearSearch": "Effacer la recherche",
+  "settings.agentRoles.errors.agentConfigRequired": "Sélectionnez une configuration d’agent.",
+  "settings.agentRoles.errors.nameRequired": "Donnez un nom à ce rôle.",
+  "settings.mcp.errors.nameRequired": "Donnez un nom à ce serveur.",
+  "settings.projectGroups.wizard.details.membersRequired": "Ajoutez au moins un dossier ou un dépôt.",
+  "settings.projectGroups.wizard.details.nameRequired": "Donnez un nom à ce projet."
 }

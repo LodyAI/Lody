@@ -916,8 +916,11 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
                 ));
                 if let Some(frame) = self.remote_frame_to_deliver.lock().expect("frame").take() {
                     let ws = WorkspaceId(workspace_id.to_string());
-                    self.hub
-                        .roost_import_remote_frames(&ws, &session_id, &[frame])?;
+                    self.hub.roost_import_remote_frames(
+                        lody_ports::RoostSyncScope::Plaintext(&ws),
+                        &session_id,
+                        &[frame],
+                    )?;
                 }
             }
             Ok(())
@@ -950,7 +953,12 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
         )
         .unwrap();
     let exported = peer_hub
-        .roost_export_local_frames(&ws_cloud, "sess-roost-remote-1", 0, 256 * 1024)
+        .roost_export_local_frames(
+            lody_ports::RoostSyncScope::Plaintext(&ws_cloud),
+            "sess-roost-remote-1",
+            0,
+            256 * 1024,
+        )
         .unwrap();
     assert_eq!(exported.frames.len(), 1);
 

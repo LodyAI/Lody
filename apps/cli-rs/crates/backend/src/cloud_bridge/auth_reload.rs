@@ -24,6 +24,7 @@ pub(super) struct RemoteLifecycleState {
     pub launch_mode: String,
     pub on_restart: Option<RemoteRestartHook>,
     pub pending_restart: Arc<AtomicBool>,
+    pub automation: super::automation_rpc::RemoteAutomationState,
     pub prepare_upgrade: Option<PrepareManagedUpgradeHook>,
     pub read_upgrade_status: Option<ReadDaemonUpdateStatusHook>,
     pub record_upgrade_phase: Option<RecordUpgradePhaseHook>,
@@ -39,6 +40,7 @@ impl Default for RemoteLifecycleState {
             launch_mode: "unknown".to_string(),
             on_restart: None,
             pending_restart: Arc::new(AtomicBool::new(false)),
+            automation: super::automation_rpc::RemoteAutomationState::default(),
             prepare_upgrade: None,
             read_upgrade_status: None,
             record_upgrade_phase: None,
@@ -226,6 +228,54 @@ impl CloudSessionRuntime {
         let mut guard = self.remote_lifecycle.write();
         guard.launch_mode = launch_mode.into();
         guard.on_restart = on_restart;
+    }
+
+    pub(super) fn remote_automation_handshake(&self) -> (bool, String) {
+        let guard = self.remote_lifecycle.read();
+        (
+            guard.automation.hook.is_some(),
+            guard.automation.runtime_nonce.clone(),
+        )
+    }
+
+    pub(super) fn remote_automation_hook_and_nonce(
+        &self,
+    ) -> Option<(super::automation_rpc::RemoteAutomationControlHook, String)> {
+        let guard = self.remote_lifecycle.read();
+        let hook = guard.automation.hook.clone()?;
+        Some((hook, guard.automation.runtime_nonce.clone()))
+    }
+
+    pub(super) fn automation_request_consumed(&self, request_id: &str, now_ms: u64) -> bool {
+        let mut guard = self.remote_lifecycle.write();
+        guard.automation.consumed.retain(|_, exp| *exp > now_ms);
+        guard.automation.consumed.contains_key(request_id)
+    }
+
+    pub(super) fn consume_automation_request(
+        &self,
+        request_id: &str,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> bool {
+        let mut guard = self.remote_lifecycle.write();
+        guard.automation.consumed.retain(|_, exp| *exp > now_ms);
+        if guard.automation.consumed.contains_key(request_id) {
+            return false;
+        }
+        guard
+            .automation
+            .consumed
+            .insert(request_id.to_string(), expires_at_ms);
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remote_automation_hook_for_test(
+        &self,
+        hook: Option<super::automation_rpc::RemoteAutomationControlHook>,
+    ) {
+        self.remote_lifecycle.write().automation.hook = hook;
     }
 
     pub(super) fn current_convex(&self) -> Arc<ConvexAsyncClient> {

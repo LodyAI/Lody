@@ -295,6 +295,10 @@ fn dispatch(
             params.clone(),
             lody_app::DevicePreviewCallerPath::EncryptedRemote,
         ),
+        "machine/automation-control" | "session/automation-control" => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "e2ee_feature_unavailable",
+        )),
         "android-emulator/control" => context.service.android_emulator_control(
             principal,
             workspace_id,
@@ -1779,6 +1783,48 @@ mod tests {
         .expect("nowledge-mem must be allowed on encrypted ingress");
         assert_eq!(allowed["status"], "ready");
         assert_eq!(allowed["providerId"], "nowledge-mem");
+    }
+
+    #[test]
+    fn encrypted_automation_control_is_refused_with_e2ee_feature_unavailable() {
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_1".to_string());
+        let ctx = DispatchContext {
+            service: Arc::new(MemoryOnlyService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+        };
+        for method in ["machine/automation-control", "session/automation-control"] {
+            let err = dispatch(
+                DispatchContext {
+                    service: Arc::clone(&ctx.service),
+                    code_collab: None,
+                    local_project_control: None,
+                    agent_config_exchanges: Arc::clone(&ctx.agent_config_exchanges),
+                    trust: None,
+                    machine_id: ctx.machine_id.clone(),
+                    data_dir: None,
+                },
+                &principal,
+                CodeCollabAccess::Owner,
+                None,
+                &ws,
+                method,
+                &json!({}),
+            )
+            .expect_err("encrypted automation control must be refused");
+            assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
+            assert_eq!(err.message(), "e2ee_feature_unavailable");
+        }
     }
 
     #[test]

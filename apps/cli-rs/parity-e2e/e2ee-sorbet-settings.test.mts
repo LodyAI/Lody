@@ -65,8 +65,13 @@ test(
           return found?.sorbetProvidersRemote ? found : null;
         });
         assert.deepEqual(
-          [caps.sorbetCredentialsRemote, caps.sorbetProvidersRemote, caps.sorbetHostSettingsRemote],
-          [2, 3, 5]
+          [
+            caps.sorbetCredentialsRemote,
+            caps.sorbetProvidersRemote,
+            caps.sorbetHostSettingsRemote,
+            caps.sorbetPluginsRemote,
+          ],
+          [2, 3, 5, 1]
         );
         assert.equal(caps.sorbetRemoteRpc, undefined);
         const room = {
@@ -123,6 +128,11 @@ test(
         patch: { permissionModeCeiling: 'ask' },
       });
       assert.equal(settings.payload.settings.permissionModeCeiling, 'ask');
+      const patch = { discovery: { piUser: false } };
+      const plugins = await rpc('sorbet/plugins-config-update', { patch });
+      assert.deepEqual(plugins.payload?.config, patch, JSON.stringify(plugins));
+      const scanned = await rpc('sorbet/plugins-scan', { skipPiPreflight: true });
+      assert.deepEqual(scanned.payload?.scan?.config, patch);
       await journeyDeps.assertZeroLeaks(rig, [], 'sorbet settings');
     } finally {
       await rig.sandbox.close();

@@ -880,6 +880,14 @@ pub enum DataPlaneRoom {
     },
 }
 
+/// Selects the engine boundary for local frames. Encrypted frames are opened
+/// before import and must be sealed after export by the connected transport.
+#[derive(Debug, Clone, Copy)]
+pub enum RoostSyncScope<'a> {
+    Plaintext(&'a WorkspaceId),
+    Encrypted(&'a WorkspaceId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoostExportFramesBatch {
     pub frames: Vec<Vec<u8>>,
@@ -1003,6 +1011,18 @@ pub struct MachineSessionLifecycleScan {
     pub tombstoned: Vec<LoroMetaSessionInfo>,
 }
 
+/// Repository + runtime branch eligible for PR/MR branch discovery.
+/// `branch` is ALWAYS the session's `branchName` (or member `branch` for Project groups), never `baseBranch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePrDiscoveryRepo {
+    #[serde(default)]
+    pub member_id: Option<String>,
+    pub provider: String,
+    pub base_url: String,
+    pub repo_path: String,
+    pub branch: String,
+}
+
 /// Slim PR-polling projection for one active, non-archived, machine-owned session in Meta.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinePrPollSessionMeta {
@@ -1013,6 +1033,14 @@ pub struct MachinePrPollSessionMeta {
     pub linked_pull_requests: Vec<SessionPullRequestLink>,
     pub unlinked_pr_keys: std::collections::BTreeSet<String>,
     pub pr_link_raw_keys: Vec<String>,
+    #[serde(default)]
+    pub discovery_branch: Option<String>,
+    #[serde(default)]
+    pub local_project_id: Option<String>,
+    #[serde(default)]
+    pub discovery_repos: Vec<MachinePrDiscoveryRepo>,
+    #[serde(default)]
+    pub last_message_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2065,7 +2093,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_read_sync_index(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         _index_name: &str,
         _key: &[u8],
@@ -2075,7 +2103,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_cas_sync_index(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         _index_name: &str,
         _key: &[u8],
@@ -2087,7 +2115,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_export_local_frames(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         after_cursor: u64,
         _max_bytes: usize,
@@ -2101,7 +2129,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_import_remote_frames(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         _frames: &[Vec<u8>],
     ) -> PortResult<RoostImportFramesOutcome> {

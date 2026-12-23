@@ -588,8 +588,17 @@ fn strip_secret_and_config_keys(val: &Value) -> Value {
     Value::Object(clean)
 }
 
+/// Plugin settings are not part of the published store mirror, so none of these refresh it.
+fn plugin_command(method: &str, params: &Value) -> PortResult<SorbetControlCommand> {
+    let mut command = params.as_object().cloned().unwrap_or_default();
+    command.insert("method".into(), method.into());
+    // The decode error may quote plugin configuration, so it stays out of the message.
+    serde_json::from_value(Value::Object(command))
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "invalid Sorbet plugin request"))
+}
+
 /// Constructs a pure machine-level, `config_id`-free [`SorbetControlCommand`] across all
-/// 10 closed `sorbet/*` variants, returning `(command, is_mutating)`.
+/// 14 closed `sorbet/*` variants, returning `(command, is_mutating)`.
 pub fn build_sorbet_control_command(
     method: &str,
     params: &Value,
@@ -694,6 +703,10 @@ pub fn build_sorbet_control_command(
                 true,
             )
         }
+        "sorbet/plugins-scan"
+        | "sorbet/plugins-config-get"
+        | "sorbet/plugins-config-update"
+        | "sorbet/plugins-entry-configure" => (plugin_command(method, params)?, false),
         other => {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,

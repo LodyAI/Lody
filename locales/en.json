@@ -1221,6 +1221,11 @@
   "billing.redeemPlaceholder": "Enter code",
   "billing.redeemPlusSuccess": "Gift Plus time was added through {{date}}.",
   "billing.redeemSubscriptionNotEligible": "This workspace can't use this code right now. Check its billing status or contact support.",
+  "billing.redeemConflictYearlyEarlyBird": "This workspace already has the permanent yearly early-bird price ($60/seat/year), which can't be combined with the 30% monthly discount.",
+  "billing.redeemConflictFounder": "This workspace already has Founder pricing, which can't be combined with the 30% monthly discount.",
+  "billing.redeemConflictMonthlyActive": "This workspace already has the 30% monthly seat discount.",
+  "billing.redeemConflictGift": "Workspaces with a gifted Plus schedule can't redeem a 30% monthly discount code right now.",
+  "billing.redeemConflictExistingDiscount": "This workspace already has an active recurring discount and can't combine it with this code.",
   "billing.redeemWorkspaceAlreadyPlus": "This workspace already has Plus. The code was not consumed.",
   "billing.redeemTitle": "Apply a Plus code",
   "billing.monthly70": "30% off monthly seats",
@@ -4113,6 +4118,7 @@
   "sessions.tabs.viewersGroup": "Viewers",
   "sessions.terminal.hide": "Hide terminal panel",
   "sessions.terminal.close": "Close terminal",
+  "sessions.terminal.title": "Terminal",
   "sessions.terminal.new": "New terminal",
   "sessions.terminal.limit": "Limit {{max}} terminals per session",
   "sessions.terminal.hidePanel": "Hide panel",
@@ -9620,5 +9626,10 @@
   "commands.palette.recentSessions": "Recent chats",
   "commands.palette.emptyTitle": "No matching results",
   "commands.palette.emptyForQuery": "No commands or chats match “{{query}}”.",
-  "commands.palette.clearSearch": "Clear search"
+  "commands.palette.clearSearch": "Clear search",
+  "settings.agentRoles.errors.agentConfigRequired": "Select an agent config.",
+  "settings.agentRoles.errors.nameRequired": "Give this role a name.",
+  "settings.mcp.errors.nameRequired": "Give this server a name.",
+  "settings.projectGroups.wizard.details.membersRequired": "Add at least one folder or repository.",
+  "settings.projectGroups.wizard.details.nameRequired": "Give this project a name."
 }

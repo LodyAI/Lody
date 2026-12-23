@@ -1052,6 +1052,11 @@
   "billing.redeemPlaceholder": "코드 입력",
   "billing.redeemPlusSuccess": "{{date}}까지 기프트 Plus 이용 기간이 추가되었습니다.",
   "billing.redeemSubscriptionNotEligible": "현재 구독 상태에서는 기프트 코드를 등록할 수 없습니다. 결제 상태를 확인하거나 지원팀에 문의하세요.",
+  "billing.redeemConflictYearlyEarlyBird": "이 워크스페이스에는 이미 영구 연간 얼리버드 가격($60/좌석/년)이 적용되어 있어 월간 30% 할인과 중복 사용할 수 없습니다.",
+  "billing.redeemConflictFounder": "이 워크스페이스에는 이미 파운더 가격이 적용되어 있어 월간 30% 할인과 중복 사용할 수 없습니다.",
+  "billing.redeemConflictMonthlyActive": "이 워크스페이스에는 이미 월간 좌석 30% 상시 할인이 적용되어 있습니다.",
+  "billing.redeemConflictGift": "기프트 Plus 일정이 있는 워크스페이스에서는 현재 월간 30% 할인 코드를 사용할 수 없습니다.",
+  "billing.redeemConflictExistingDiscount": "이 워크스페이스에는 이미 다른 정기 할인이 적용되어 있어 이 코드와 중복 사용할 수 없습니다.",
   "billing.redeemWorkspaceAlreadyPlus": "이 워크스페이스는 이미 Plus 플랜을 이용 중입니다. 코드는 사용되지 않았습니다.",
   "billing.redeemTitle": "Plus 코드 사용",
   "billing.monthly70": "월간 좌석 30% 상시 할인",
@@ -3943,6 +3948,7 @@
   "sessions.tabs.viewersGroup": "뷰어",
   "sessions.terminal.hide": "터미널 패널 숨기기",
   "sessions.terminal.close": "터미널 닫기",
+  "sessions.terminal.title": "터미널",
   "sessions.terminal.new": "새 터미널",
   "sessions.terminal.limit": "세션당 최대 {{max}}개의 터미널",
   "sessions.terminal.hidePanel": "패널 숨기기",
@@ -9623,5 +9629,10 @@
   "commands.palette.recentSessions": "최근 채팅",
   "commands.palette.emptyTitle": "일치하는 결과 없음",
   "commands.palette.emptyForQuery": "“{{query}}”과(와) 일치하는 명령이나 채팅이 없습니다.",
-  "commands.palette.clearSearch": "검색 지우기"
+  "commands.palette.clearSearch": "검색 지우기",
+  "settings.agentRoles.errors.agentConfigRequired": "에이전트 구성을 선택해 주세요.",
+  "settings.agentRoles.errors.nameRequired": "역할 이름을 입력해 주세요.",
+  "settings.mcp.errors.nameRequired": "서버 이름을 입력해 주세요.",
+  "settings.projectGroups.wizard.details.membersRequired": "폴더 또는 저장소를 하나 이상 추가해 주세요.",
+  "settings.projectGroups.wizard.details.nameRequired": "프로젝트 이름을 입력해 주세요."
 }
