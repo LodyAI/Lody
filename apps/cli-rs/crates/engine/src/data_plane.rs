@@ -103,7 +103,14 @@ impl LoroEngineHub {
 
         let mut active = self.active_v3_contexts.lock();
         active.retain(|_, value| value.strong_count() > 0);
-        let protocol_caps = e2ee_capabilities(snapshot, remote_control);
+        let mut protocol_caps = e2ee_capabilities(snapshot, remote_control);
+        if self
+            .preview_control_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            protocol_caps["previewControl"] = json!(2);
+            protocol_caps["previewStopProcess"] = json!(1);
+        }
         let ops = vec![
             FlockOp::Put {
                 key: flock_key(&["m", &machine_room_id, "codeCollabV3E2eeContext"]),
@@ -1512,6 +1519,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
             None if encrypted => encrypted_machine_protocol_capabilities(),
             None => default_machine_protocol_capabilities(),
         };
+        if self
+            .preview_control_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            protocol_capabilities["previewControl"] = json!(2);
+            protocol_capabilities["previewStopProcess"] = json!(1);
+        }
         if !encrypted
             && self
                 .managed_daemon_updates

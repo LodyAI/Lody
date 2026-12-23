@@ -474,6 +474,9 @@ macro_rules! open_standard_daemon_host {
 
             let runtime = ::std::sync::Arc::new(runtime);
             runtime.enable_default_provider_setup();
+            engine_hub.set_preview_control_enabled(
+                lody_app::ApplicationService::has_web_preview(runtime.as_ref()),
+            );
             let service = ::std::sync::Arc::clone(&runtime)
                 as ::std::sync::Arc<dyn lody_app::ApplicationService>;
             ::std::result::Result::Ok((machine_id_str, runtime, service, engine_hub))

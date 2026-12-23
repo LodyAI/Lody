@@ -208,6 +208,8 @@ pub struct LoroEngineHub {
     pub(crate) cold_export_lock: Mutex<()>,
     /// True only when this host is a standalone supervised Rust daemon on a supported platform.
     pub(crate) managed_daemon_updates: std::sync::atomic::AtomicBool,
+    /// True when the daemon can serve web preview control (`has_web_preview()`).
+    pub(crate) preview_control_enabled: std::sync::atomic::AtomicBool,
 }
 
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
@@ -376,6 +378,7 @@ impl LoroEngineHub {
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
             cold_export_lock: Mutex::new(()),
             managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
+            preview_control_enabled: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -408,11 +411,17 @@ impl LoroEngineHub {
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
             cold_export_lock: Mutex::new(()),
             managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
+            preview_control_enabled: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     pub fn set_managed_daemon_updates(&self, enabled: bool) {
         self.managed_daemon_updates
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn set_preview_control_enabled(&self, enabled: bool) {
+        self.preview_control_enabled
             .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
@@ -1701,5 +1710,62 @@ mod managed_daemon_updates_tests {
             .expect("read caps")
             .expect("caps exist");
         assert!(caps_enc.get("managedDaemonUpdates").is_none());
+    }
+
+    #[test]
+    fn preview_control_capabilities_advertised_for_local_and_encrypted_when_enabled() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-prev".to_string()));
+        let ws_local = WorkspaceId("local".to_string());
+        let ws_enc = WorkspaceId("ws-enc".to_string());
+        let reg = lody_ports::LocalMachineRegistration {
+            machine_id: "m-prev".to_string(),
+            owner_user_id: "u-owner".to_string(),
+            host_type: lody_ports::MachineHostType::User,
+            cli_version: "0.125.0-nightly.1".to_string(),
+            os: "darwin".to_string(),
+            machine_name: "Test".to_string(),
+        };
+
+        // Default (preview disabled) omits previewControl and previewStopProcess.
+        hub.register_local_machine(&ws_local, &reg).expect("reg");
+        let caps_off = hub
+            .flock_get_optional(
+                &ws_local,
+                &RoomKey::meta(),
+                &["m", "machine-m-prev", "protocolCapabilities"],
+            )
+            .expect("read")
+            .expect("caps");
+        assert!(caps_off.get("previewControl").is_none());
+        assert!(caps_off.get("previewStopProcess").is_none());
+
+        // When enabled, both local and encrypted workspaces advertise previewControl: 2 and previewStopProcess: 1.
+        hub.set_preview_control_enabled(true);
+        hub.register_local_machine(&ws_local, &reg)
+            .expect("reg local");
+        let caps_local = hub
+            .flock_get_optional(
+                &ws_local,
+                &RoomKey::meta(),
+                &["m", "machine-m-prev", "protocolCapabilities"],
+            )
+            .expect("read")
+            .expect("caps");
+        assert_eq!(caps_local["previewControl"], 2);
+        assert_eq!(caps_local["previewStopProcess"], 1);
+
+        hub.configure_workspace_e2ee(&ws_enc, [7u8; 32], [9u8; 32], &[])
+            .expect("configure e2ee");
+        hub.register_local_machine(&ws_enc, &reg).expect("reg enc");
+        let caps_enc = hub
+            .flock_get_optional(
+                &ws_enc,
+                &RoomKey::meta(),
+                &["m", "machine-m-prev", "protocolCapabilities"],
+            )
+            .expect("read")
+            .expect("caps");
+        assert_eq!(caps_enc["previewControl"], 2);
+        assert_eq!(caps_enc["previewStopProcess"], 1);
     }
 }
