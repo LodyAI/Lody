@@ -937,7 +937,10 @@ async fn active_loro_parent_create_reaches_mock_acp_writes_history_and_settles_o
     let prompts = h.acp_state.prompts();
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[1].adapter_id, "parity-mock");
-    assert_eq!(prompts[1].prompt, "do child work");
+    assert_eq!(
+        prompts[1].prompt,
+        "[Lody] This message was sent by another agent, not by a human.\nSource Session: \"Session sess_parent\" (sess_parent), Session sess_parent\n\ndo child work"
+    );
     assert!(
         h.runtime
             .session_handle(&h.ws, &SessionId(child_sid.clone()))
@@ -1077,7 +1080,10 @@ async fn existing_finished_loro_session_chat_uses_target_config_resume_history_a
     let prompts = h.acp_state.prompts();
     assert_eq!(prompts.len(), 3);
     assert_eq!(prompts[2].adapter_id, "parity-mock");
-    assert_eq!(prompts[2].prompt, "follow up round 2");
+    assert_eq!(
+        prompts[2].prompt,
+        "[Lody] This message was sent by another agent, not by a human.\nSource Session: \"Session sess_parent2\" (sess_parent2), Session sess_parent2\n\nfollow up round 2"
+    );
     assert_eq!(
         prompts[2].resume_session_id.as_deref(),
         Some("acp-resume-xyz")
@@ -1445,7 +1451,7 @@ async fn busy_target_queue_earlier_priority_steer_and_scoped_interrupt() {
         .expect("earlier ran");
     let idx_later = prompts_order
         .iter()
-        .position(|p| p == "later chat input")
+        .position(|p| p.ends_with("later chat input"))
         .expect("later ran");
     assert!(
         idx_earlier < idx_later,
@@ -1796,7 +1802,7 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
         h.acp_state
             .prompts()
             .iter()
-            .any(|p| p.prompt == "work in project b" && p.cwd == dir_b),
+            .any(|p| p.prompt.ends_with("work in project b") && p.cwd == dir_b),
         "expected ACP cwd {} (dir_b), got {:?}",
         dir_b.display(),
         h.acp_state.prompts()
@@ -1839,7 +1845,7 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
         h.acp_state
             .prompts()
             .iter()
-            .any(|p| p.prompt == "exact id lookup" && p.cwd == dir_c)
+            .any(|p| p.prompt.ends_with("exact id lookup") && p.cwd == dir_c)
     );
 
     // 3) Default workContext chat: no parentSessionId, cwd == data_dir/chats/<child_sid>.
@@ -1875,7 +1881,7 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
         h.acp_state
             .prompts()
             .iter()
-            .any(|p| p.prompt == "independent chat" && p.cwd == expected_chat_cwd),
+            .any(|p| p.prompt.ends_with("independent chat") && p.cwd == expected_chat_cwd),
         "expected chat cwd {}, got {:?}",
         expected_chat_cwd.display(),
         h.acp_state.prompts()
@@ -1919,7 +1925,7 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
         h.acp_state
             .prompts()
             .iter()
-            .any(|p| p.prompt == "share parent dir" && p.cwd == dir_a)
+            .any(|p| p.prompt.ends_with("share parent dir") && p.cwd == dir_a)
     );
 
     // Reject useCurrentSessionAsParent=true combined with local projectId, and reject nested child.
@@ -2004,7 +2010,7 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
         h.acp_state
             .prompts()
             .iter()
-            .any(|p| p.prompt == "isolated worktree task" && p.cwd == expected_wt_cwd),
+            .any(|p| p.prompt.ends_with("isolated worktree task") && p.cwd == expected_wt_cwd),
         "expected worktree cwd {}, got {:?}",
         expected_wt_cwd.display(),
         h.acp_state.prompts()

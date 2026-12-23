@@ -713,22 +713,22 @@ pub(crate) fn require_owner_approval(
     workspace_id: &WorkspaceId,
     item: &lody_core::execution_approval::ExecutionApprovalItem,
 ) -> Result<(), String> {
-    let approved = serde_json::to_value(item)
-        .map_err(|err| err.to_string())
-        .and_then(|item| {
-            data_plane
-                .check_shared_execution_approved(workspace_id, item)
-                .map_err(|err| err.to_string())
-        });
-    if let Err(reason) = &approved {
+    let withhold = |reason: &dyn std::fmt::Display| {
         lody_telemetry::tracing::warn!(
             workspace_id = %workspace_id.0,
             server_id = %item.id,
             reason = %reason,
             "execution approval store unavailable; withholding stdio MCP server"
         );
-    }
-    if approved == Ok(true) {
+        false
+    };
+    let approved = match serde_json::to_value(item) {
+        Ok(item) => data_plane
+            .check_shared_execution_approved(workspace_id, item)
+            .unwrap_or_else(|err| withhold(&err)),
+        Err(err) => withhold(&err),
+    };
+    if approved {
         Ok(())
     } else {
         Err(lody_core::execution_approval::needs_owner_approval(
