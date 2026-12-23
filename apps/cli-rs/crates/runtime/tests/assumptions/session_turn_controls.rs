@@ -358,6 +358,8 @@ async fn d04_loro_runner_rpc_meta_and_doc_cancel_target_id_dedup_pause_inbox_and
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,

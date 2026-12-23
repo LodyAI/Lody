@@ -460,4 +460,70 @@ rl.on('line', (line) => {{
             "expected exactly one worker spawn, got: {spawned_pids:?}"
         );
     }
+
+    #[test]
+    fn encrypted_plugin_worker_rejects_plaintext_root_and_erases_identity_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        let (node, worker_script) = bundle_real_plugin_worker(dir.path());
+
+        let sup = PluginWorkerSupervisor::default();
+        sup.set_worker_override_for_test(node, worker_script);
+        let ctx = test_ctx(&data_dir);
+        let ws = WorkspaceId("ws-enc-rust".to_string());
+
+        // Plaintext plugin directory must be refused before spawning.
+        let plaintext_root = data_dir.join("plugins").join("ws-enc-rust");
+        let err = sup
+            .call_encrypted_machine_rpc(
+                &ctx,
+                &ws,
+                "m-enc",
+                "u-1",
+                true,
+                &plaintext_root,
+                None,
+                "plugin/catalog",
+                &json!({}),
+            )
+            .expect_err("plaintext root must be refused");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert!(
+            !sup.is_running(),
+            "refused plaintext root must not spawn worker"
+        );
+
+        // Encrypted identity root succeeds and writes inside content/<gen>/<pk>/plugins only.
+        let enc_root = data_dir
+            .join("e2ee")
+            .join("a".repeat(64))
+            .join("ws-enc-rust")
+            .join("content")
+            .join("b".repeat(64))
+            .join("c".repeat(64))
+            .join("plugins");
+        let enable = sup
+            .call_encrypted_machine_rpc(
+                &ctx,
+                &ws,
+                "m-enc",
+                "u-1",
+                true,
+                &enc_root,
+                None,
+                "plugin/control",
+                &json!({ "action": "enable", "pluginId": "instabox" }),
+            )
+            .expect("encrypted enable succeeds");
+        assert_eq!(enable["type"], "plugin/control");
+        assert!(!plaintext_root.exists());
+        assert!(enc_root.join("catalog.json").is_file());
+
+        // Erasure stops the workspace runtime and removes the encrypted plugin root.
+        sup.erase_identity_plugins(&ctx, &ws, "u-1", &enc_root)
+            .expect("erase identity plugins");
+        assert!(!enc_root.exists());
+        sup.shutdown();
+    }
 }

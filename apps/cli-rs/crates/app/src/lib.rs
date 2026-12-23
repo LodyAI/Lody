@@ -1790,6 +1790,18 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("pluginHost"))
     }
 
+    /// Dispatches an encrypted-workspace `plugin/*` machine RPC through the lazy plugin worker.
+    fn plugin_machine_rpc_encrypted(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _machine_owner: bool,
+        _scope_grant: Option<Value>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
     /// Dispatches a local CLI `POST /plugin/control` request through the lazy plugin worker.
     fn plugin_control_http(
         &self,
