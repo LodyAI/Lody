@@ -511,6 +511,7 @@ pub(crate) async fn forward_loro_permission_reply(
     selected_option_id: Option<String>,
     cancelled: bool,
     notes: Option<String>,
+    meta: Option<Value>,
     now_ms: u64,
 ) -> bool {
     // A history reply is already durable. Replacing it would erase client metadata.
@@ -536,6 +537,7 @@ pub(crate) async fn forward_loro_permission_reply(
         selected_option_id: selected_option_id.clone(),
         cancelled,
         notes,
+        meta,
     };
     let ok = matches!(
         tokio::task::spawn_blocking(move || p_owned.reply_permission(&dec)).await,
@@ -706,6 +708,7 @@ pub(crate) enum RunningAcpEventStep {
         tool_call_id: String,
         title: String,
         options: Vec<Value>,
+        meta: Option<Value>,
     },
     Events {
         flush_text: bool,
@@ -802,12 +805,14 @@ pub(crate) fn translate_running_acp_event(
             tool_call_id,
             title,
             options,
+            meta,
         } => {
             return RunningAcpEventStep::Permission {
                 request_id,
                 tool_call_id,
                 title,
                 options,
+                meta,
             };
         }
         AcpInboundEvent::SessionActivity { activity } => {
@@ -1419,6 +1424,7 @@ pub(crate) async fn cancel_pending_permissions_for_settling(
                         selected_option_id: None,
                         cancelled: true,
                         notes: None,
+                        meta: None,
                     })
                 })
                 .await,

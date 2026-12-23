@@ -1286,6 +1286,7 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
         tool_call_id: "tc-child-1".to_string(),
         title: "Child perm?".to_string(),
         options: vec![json!({"optionId":"allow","kind":"allow_once","name":"Allow"})],
+        meta: None,
     });
     wait_until_live_state(&runtime, &caller, &ws, &child_sid, "waiting", &push_sink).await;
 
@@ -1434,6 +1435,7 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
         tool_call_id: "tc-p3".to_string(),
         title: "Run tool on restored worktree?".to_string(),
         options: options.clone(),
+        meta: None,
     });
     wait_until_live_state(&runtime, &caller, &ws, &parent_sid, "waiting", &push_sink).await;
     hub.mutate_loro_session_doc(

@@ -581,6 +581,7 @@ async fn handle_session_control(
                     selected_option_id,
                     cancelled,
                     notes: None,
+                    meta: outcome_obj.and_then(|o| o.get("_meta")).cloned(),
                 },
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;

@@ -1058,6 +1058,7 @@ rl.on("line", (line) => {
             selected_option_id: None,
             cancelled: false,
             notes: None,
+            meta: None,
         };
         assert_eq!(
             AcpSessionPort::reply_permission(&session2, &bad)

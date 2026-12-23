@@ -69,6 +69,10 @@ pub(crate) struct ProviderQuirks {
 }
 
 impl ProviderQuirks {
+    pub(crate) fn provider_id(&self) -> ProviderId {
+        self.provider_id
+    }
+
     pub(crate) fn from_adapter_id(adapter_id: &str) -> Self {
         let (cli_type, agent_type) = adapter_id.split_once(':').unwrap_or(("custom", adapter_id));
         let provider_id = ProviderId::resolve(cli_type, agent_type, None);
