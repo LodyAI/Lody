@@ -10,9 +10,8 @@
 //! run reports every broken contract rather than only the first.
 //! `LODY_SELFHOST_NODE` overrides `node`; `LODY_PARITY_RUST_BIN` and
 //! `LODY_SCRIPTED_ACP_BIN` select prebuilt binaries.
-//! For encrypted Roost, first run `LODY_PLATFORM=cloud pnpm --filter lody run dev:build`.
-//! Set `LODY_SCRIPTED_ACP_BIN` to an absolute path, then run this test target
-//! with `-- --ignored --exact selfhost_e2e_encrypted_roost`.
+//! Run the encrypted Roost cases explicitly with each peer. The crate README
+//! lists the distinct build requirements for the TypeScript and Rust daemons.
 #![allow(clippy::disallowed_methods)]
 
 use lody_core::{ExecutionIntentV2, IntentKind};
@@ -120,6 +119,12 @@ fn selfhost_e2e_chat_turns() {
 #[ignore = "requires a cloud CLI dev build and LODY_SCRIPTED_ACP_BIN"]
 fn selfhost_e2e_encrypted_roost() {
     run_with_server("encrypted-roost");
+}
+
+#[test]
+#[ignore = "requires connected dev-custody lody and LODY_SCRIPTED_ACP_BIN"]
+fn selfhost_e2e_rust_encrypted_roost() {
+    run_with_server("rust-encrypted-roost");
 }
 
 fn run_with_server(journey: &str) {
@@ -560,7 +565,8 @@ fn chat_turns_journey() {
         )
         .expect("start client");
 
-    if std::env::var("LODY_SELFHOST_CHAT_JOURNEY").as_deref() == Ok("encrypted-roost") {
+    let journey = std::env::var("LODY_SELFHOST_CHAT_JOURNEY").unwrap();
+    if matches!(journey.as_str(), "encrypted-roost" | "rust-encrypted-roost") {
         client.set_active(true).expect("active");
         let control = url("convexUrl");
         for (label, text) in ROOST_CANARIES {
@@ -573,7 +579,8 @@ fn chat_turns_journey() {
                 .expect("register canary");
             assert_eq!(registered.status().as_u16(), 201);
         }
-        let (ws, sid) = encrypted_roost(&client, &events, &ready);
+        let (ws, sid) =
+            encrypted_roost(&client, &events, &ready, journey == "rust-encrypted-roost");
         client.stop().expect("stop");
         drop(client);
         reopen_encrypted_offline(config, &ws, sid);
@@ -1176,6 +1183,7 @@ fn encrypted_roost(
     client: &MobileLodyClient,
     events: &Events,
     ready: &Value,
+    rust: bool,
 ) -> (String, &'static str) {
     let created = must(client, "e2eeCreateWorkspace", json!({"name":"Roost Vault"}));
     let ws = created["workspaceId"].as_str().unwrap();
@@ -1196,8 +1204,28 @@ fn encrypted_roost(
     std::fs::create_dir(&data).unwrap();
     let node = std::env::var_os("LODY_SELFHOST_NODE").unwrap_or_else(|| "node".into());
     let root = repo_root();
+    let mut child = Command::new(node);
+    child.env_clear();
+    if rust {
+        // Match the native signed-in machine setup with the isolated server's synthetic account.
+        let account = Path::new(ready["daemonControl"]["workdir"].as_str().unwrap())
+            .join("d/credentials.json");
+        let mut credentials: Value =
+            serde_json::from_slice(&std::fs::read(account).unwrap()).unwrap();
+        assert_eq!(credentials["user"]["id"], ready["testAccount"]["userId"]);
+        credentials["machine"] = json!({"machineId":mid, "machineName":"Rust Roost"});
+        std::fs::write(
+            data.join("credentials.json"),
+            serde_json::to_vec(&credentials).unwrap(),
+        )
+        .unwrap();
+        child.env(
+            "LODY_PARITY_RUST_BIN",
+            std::env::var_os("LODY_PARITY_RUST_BIN").expect("path to connected Rust daemon"),
+        );
+    }
     let mut peer = Peer(
-        Command::new(node)
+        child
             .current_dir(&root)
             .args([
                 "--no-use-env-proxy",
@@ -1205,7 +1233,6 @@ fn encrypted_roost(
                 "./apps/electron/scripts/node-test-ts-resolve.mjs",
                 "apps/cli-rs/parity-e2e/mobile-roost-daemon.mts",
             ])
-            .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", home.path())
             .env("LODY_DATA_DIR", &data)

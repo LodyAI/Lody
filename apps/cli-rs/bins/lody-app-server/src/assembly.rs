@@ -2415,39 +2415,29 @@ struct LocalClientRuntimeConfig {
 fn build_local_client_runtime(
     cfg: LocalClientRuntimeConfig,
 ) -> (Arc<LodyClientRuntime>, Arc<LoroE2eeRuntimeEngine>) {
-    let LocalClientRuntimeConfig {
-        repo_client,
-        control_backend,
-        host_bridge,
-        e2ee_store,
-        e2ee_blind_backend,
-        e2ee_verifier,
-        at_rest_keys,
-        clock,
-    } = cfg;
     let mut engine = LoroE2eeRuntimeEngine::new(
-        Arc::clone(&repo_client),
-        Arc::clone(&control_backend),
-        Arc::clone(&host_bridge),
-        e2ee_store,
-        Arc::clone(&clock),
+        Arc::clone(&cfg.repo_client),
+        Arc::clone(&cfg.control_backend),
+        Arc::clone(&cfg.host_bridge),
+        cfg.e2ee_store,
+        Arc::clone(&cfg.clock),
     );
-    if let Some(blind) = e2ee_blind_backend {
+    if let Some(blind) = cfg.e2ee_blind_backend {
         engine = engine.with_blind_backend(blind);
     }
-    if let Some(verifier) = e2ee_verifier {
+    if let Some(verifier) = cfg.e2ee_verifier {
         engine = engine.with_verifier(verifier);
     }
-    if let Some(ring) = at_rest_keys {
+    if let Some(ring) = cfg.at_rest_keys {
         engine = engine.with_at_rest_key_ring(ring);
     }
     let engine = Arc::new(engine);
     let runtime = Arc::new(LodyClientRuntime::new(
-        repo_client,
-        control_backend,
-        host_bridge,
+        cfg.repo_client,
+        cfg.control_backend,
+        cfg.host_bridge,
         Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
-        clock,
+        cfg.clock,
     ));
     (runtime, engine)
 }
