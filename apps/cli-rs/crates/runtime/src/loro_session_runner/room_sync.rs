@@ -230,6 +230,25 @@ impl LoroSessionRunner {
                         );
                     }
                     process_delete_local_project_commands(self, &workspace_id).await;
+                    {
+                        let deps_p = Arc::clone(&self.deps);
+                        let dp_p = Arc::clone(&self.data_plane);
+                        let data_dir_p = self.data_dir.clone();
+                        let push_p = self.push_sink.read().clone();
+                        let ws_p = workspace_id.clone();
+                        let verify_identity = self.is_workspace_encrypted(&workspace_id);
+                        drop(tokio::task::spawn_blocking(move || {
+                            let _updated =
+                                crate::project_ops::reconcile_missing_local_project_git_summaries(
+                                    &deps_p,
+                                    dp_p.as_ref(),
+                                    data_dir_p.as_deref(),
+                                    push_p.as_deref(),
+                                    &ws_p,
+                                    verify_identity,
+                                );
+                        }));
+                    }
                     crate::managed_profile::schedule_workspace_profile_reconcile_parts(
                         Arc::clone(&self.data_plane),
                         Arc::clone(&self.deps),
