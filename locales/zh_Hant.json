@@ -3170,6 +3170,7 @@
   "sessions.toolContent.downloadBlob": "下載檔案",
   "sessions.toolContent.sharedImage": "分享的圖片",
   "sessions.toolContent.generatedImage": "生成的圖片",
+  "sessions.toolContent.imageNotSaved": "圖片未儲存",
   "sessions.toolKind.read": "讀取",
   "sessions.toolKind.edit": "編輯",
   "sessions.toolKind.delete": "刪除",

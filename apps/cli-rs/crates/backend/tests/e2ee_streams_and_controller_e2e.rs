@@ -1050,6 +1050,16 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
             ..
         }
     ));
+    controller
+        .verify_machine_registration(ws_id, machine_id)
+        .await
+        .unwrap();
+    assert!(
+        controller
+            .verify_machine_registration(ws_id, "other-host")
+            .await
+            .is_err()
+    );
     let retained = read_retained_binding(tmp.path(), account_id, ws_id)
         .unwrap()
         .expect("binding.json persisted");
@@ -1131,6 +1141,12 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
         E2eeWorkspaceMountState::LocalDataIncompatible { .. }
     ));
     assert!(!controller.allows_remote_pulls(ws_id).unwrap());
+    assert!(
+        controller
+            .verify_machine_registration(ws_id, machine_id)
+            .await
+            .is_err()
+    );
 
     let reset_id = "11111111-2222-4333-8444-555566667777";
     let reset_res = controller

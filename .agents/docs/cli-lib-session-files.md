@@ -125,6 +125,10 @@ Agent-to-human ACP `image`, `resource` and `resource_link` output is materialize
 injected image/file capability, then append `image_group` / `file` history blocks. A
 `resource_link file://...` accepts any readable regular non-symlink file, omitting
 `sourcePath` when the path lies outside the session roots.
+Images inside tool results are saved in the same flush by `acp-tool-images.ts`:
+uploaded in cloud workspaces, stored on the host in local-only workspaces, and replaced
+in the tool block by a session image reference or a not-saved marker
+([decision](../notes/implemented/bug-fix/2026-10-11-drop-tool-images-from-history.md#revision-show-saved-tool-images)).
 
 ## CLI and MCP input
 

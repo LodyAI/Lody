@@ -2883,6 +2883,7 @@
   "sessions.toolContent.downloadBlob": "파일 다운로드",
   "sessions.toolContent.sharedImage": "공유된 이미지",
   "sessions.toolContent.generatedImage": "생성된 이미지",
+  "sessions.toolContent.imageNotSaved": "이미지가 저장되지 않음",
   "sessions.toolKind.read": "읽기",
   "sessions.toolKind.edit": "편집",
   "sessions.toolKind.delete": "삭제",
