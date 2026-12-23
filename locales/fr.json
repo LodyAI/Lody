@@ -7222,6 +7222,7 @@
   "e2ee.recovery.replaceFinish": "Terminer le remplacement…",
   "e2ee.recovery.replaceBegun": "Nouveau fichier de récupération enregistré. Votre ancien fichier fonctionne toujours jusqu’à la fin du remplacement.",
   "e2ee.recovery.replaceAbandoned": "Remplacement abandonné. Votre ancien fichier fonctionne toujours pour chaque espace de travail indiqué comme sauvegardé.",
+  "e2ee.recovery.replaceAbandonedUnconfirmed": "Remplacement abandonné, mais cet appareil n’a pas pu confirmer que la nouvelle méthode de récupération est désactivée. Si vous avez commencé le remplacement sur un autre appareil, remplacez de nouveau votre sauvegarde ici. Une fois terminé, toutes les méthodes précédentes sont désactivées.",
   "e2ee.recovery.replacingElsewhere": "Un remplacement est déjà en cours pour ce compte.",
   "e2ee.recovery.replacingOtherDevice": "Un remplacement du fichier de récupération est en cours. Terminez-le ou abandonnez-le sur l’appareil qui l’a lancé.",
   "e2ee.recovery.replaceFinished": "Fichier de récupération remplacé. Conservez le nouveau fichier ; l’ancien ne permet plus d’ajouter d’appareils aux espaces de travail remplacés.",

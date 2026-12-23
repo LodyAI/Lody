@@ -7221,6 +7221,7 @@
   "e2ee.recovery.replaceFinish": "置き換えを完了…",
   "e2ee.recovery.replaceBegun": "新しいリカバリファイルを保存しました。置き換えが完了するまで、古いファイルも引き続き機能します。",
   "e2ee.recovery.replaceAbandoned": "置き換えを中止しました。「バックアップ済み」と表示されているワークスペースでは、古いファイルが引き続き使えます。",
+  "e2ee.recovery.replaceAbandonedUnconfirmed": "置き換えを中止しましたが、新しいリカバリ方法が無効になったことをこのデバイスでは確認できませんでした。別のデバイスで置き換えを始めた場合は、ここでもう一度バックアップを置き換えてください。完了すると、以前の方法はすべて無効になります。",
   "e2ee.recovery.replacingElsewhere": "このアカウントではすでに置き換えが実行中です。",
   "e2ee.recovery.replacingOtherDevice": "リカバリファイルの置き換えが進行中です。開始したデバイスで完了するか中止してください。",
   "e2ee.recovery.replaceFinished": "リカバリファイルを置き換えました。新しいファイルを保管してください。古いファイルでは、置き換えられたワークスペースにデバイスを追加できなくなりました。",

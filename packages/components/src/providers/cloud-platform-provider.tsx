@@ -272,8 +272,8 @@ export function CloudPlatformProvider({
               cancelPendingMemberJoin: (workspaceId, expectedRequestId) =>
                 native.cancelPendingMemberJoin(workspaceId, expectedRequestId),
               memberJoinRequests: (workspaceId) => native.memberJoinRequests(workspaceId),
-              approveMemberJoin: (workspaceId, requestId, mode) =>
-                native.approveMemberJoin(workspaceId, requestId, mode),
+              approveMemberJoin: (workspaceId, requestId, mode, keyPackageHex) =>
+                native.approveMemberJoin(workspaceId, requestId, mode, keyPackageHex),
               memberKeyDeliveries: (workspaceId) => native.memberKeyDeliveries(workspaceId),
               retryMemberKeyDelivery: (workspaceId, requestId) =>
                 native.retryMemberKeyDelivery(workspaceId, requestId),

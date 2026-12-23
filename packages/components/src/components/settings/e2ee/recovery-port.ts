@@ -165,8 +165,9 @@ export type RecoveryReplacementPort = {
     readonly compromised: boolean;
     readonly options?: RecoveryUnlockOptions;
   }) => Promise<RecoveryCancelled | RecoveryReplacementResult>;
-  /** Give up an unfinished replacement. */
-  readonly abandon: () => Promise<RecoveryReplacementResult>;
+  /** Give up an unfinished replacement. `unconfirmed`: this device could not tell whether
+   * the new vault's recovery access was cut off, as when another device started it. */
+  readonly abandon: () => Promise<RecoveryReplacementResult & { readonly unconfirmed?: true }>;
 };
 
 export type RecoveryUnlockMethod = 'file' | 'passkey' | 'password';
