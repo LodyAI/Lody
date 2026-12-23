@@ -165,6 +165,26 @@ async fn terminate_stops_only_that_agent_and_the_next_message_resumes_it() {
     fx.runtime.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminating_a_running_turn_does_not_continue_it() {
+    let fx = builtin_fixture();
+    let sid = "sess-term-running";
+    seed(&fx, sid, "loro");
+    fx.acp.hold_prompts.store(true, Ordering::SeqCst);
+    post(&fx, sid, "loro", "u1", "keep working");
+    fx.wait_until("the prompt", || {
+        !fx.acp.prompts.lock().expect("prompts").is_empty()
+    })
+    .await;
+
+    control(&fx, "session/terminate", json!({ "sessionId": sid })).await;
+    fx.runtime.shutdown().await;
+
+    assert_eq!(user_turns(&fx, sid, "loro"), ["u1"]);
+    assert_eq!(history(&fx, sid, "loro")[0]["status"], "canceled");
+    assert_eq!(fx.acp.prompts.lock().expect("prompts").len(), 1);
+}
+
 /// The machine page lists the agent processes of one Workspace and offers to end them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_monitor_lists_a_workspaces_agents_until_they_are_terminated() {

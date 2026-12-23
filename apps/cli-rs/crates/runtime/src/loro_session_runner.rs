@@ -870,7 +870,7 @@ impl LoroSessionRunner {
             .get(&(workspace_id.0.clone(), session_id.clone()))
             .and_then(|slot| {
                 let mut guard = slot.lock();
-                if guard.ownership_lost {
+                if guard.ownership_lost || guard.stopping {
                     guard.drain_rescan_requested = true;
                     return Some(true);
                 }
@@ -979,30 +979,6 @@ impl LoroSessionRunner {
         }
     }
 
-    pub(super) async fn reschedule_if_owned_in_meta(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-    ) {
-        if self.shutdown_token.is_cancelled() {
-            return;
-        }
-        let restored = dp_read_session_meta_entry(
-            Arc::clone(&self.data_plane),
-            workspace_id.clone(),
-            session_id.to_string(),
-        )
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|info| {
-            info.machine_id == self.deps.machine_id.0 && !info.is_archived && !info.is_deleted
-        });
-        if restored {
-            self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
-        }
-    }
-
     async fn finish_archived_drain_and_reschedule(
         &self,
         workspace_id: &WorkspaceId,
@@ -1063,7 +1039,7 @@ impl LoroSessionRunner {
         loop {
             {
                 let mut guard = slot.lock();
-                if self.shutdown_token.is_cancelled() || guard.ownership_lost {
+                if self.shutdown_token.is_cancelled() || guard.ownership_lost || guard.stopping {
                     break;
                 }
                 guard.drain_rescan_requested = false;
@@ -1241,7 +1217,11 @@ impl LoroSessionRunner {
             // Atomically verify no new work landed and clear `drain_active` while holding `slot`.
             let (should_continue, exited_archived, rescan_req) = {
                 let mut guard = slot.lock();
-                if self.shutdown_token.is_cancelled()
+                if guard.stopping {
+                    guard.set_drain_active(false);
+                    drain_guard.armed = false;
+                    (false, false, false)
+                } else if self.shutdown_token.is_cancelled()
                     || guard.state.is_archived()
                     || guard.ownership_lost
                 {
@@ -1290,6 +1270,12 @@ impl LoroSessionRunner {
         }
         let (exited_archived, rescan_req) = {
             let mut guard = slot.lock();
+            if guard.stopping {
+                // The stopper evicts this slot and honours a pending rescan.
+                guard.set_drain_active(false);
+                drain_guard.armed = false;
+                return;
+            }
             let archived = guard.state.is_archived() || guard.ownership_lost;
             let rescan = if guard.ownership_lost {
                 false
