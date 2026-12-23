@@ -11,6 +11,7 @@ use crate::loro_session_lifecycle::{
     workspace_slot_session_ids,
 };
 use crate::loro_workdir::ts_local_repo_keys;
+use crate::session_history_sink::active_turn_id;
 use lody_kernel::{KernelEvent, SessionPhase};
 use lody_ports::{
     DataPlaneRoom, LocalProjectId, LoroMetaSessionInfo, SessionId, WorkspaceId, WorktreeLease,
@@ -25,6 +26,12 @@ use std::time::Duration;
 impl LoroSessionRunner {
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
         self.close_session_preview(workspace_id, session_id);
+        self.stop_session_runtime(workspace_id, session_id).await;
+    }
+
+    /// Cancels this Session's turn, stops its agent process and drops its runtime slot.
+    /// The next message starts them again.
+    pub(crate) async fn stop_session_runtime(&self, workspace_id: &WorkspaceId, session_id: &str) {
         self.clear_all_rpc_pending_turns(&workspace_id.0, session_id);
         self.clear_startup_recovery_for_session(&workspace_id.0, session_id);
         let slot_opt = self
@@ -33,8 +40,9 @@ impl LoroSessionRunner {
             .get(&(workspace_id.0.clone(), session_id.to_string()))
             .cloned();
         if let Some(slot) = slot_opt {
-            let (is_roost, port) = {
+            let (is_roost, port, turn_id) = {
                 let mut guard = slot.lock();
+                let turn_id = active_turn_id(&guard.state).map(ToOwned::to_owned);
                 guard.turn_cancel.cancel();
                 guard.resolve_cancel_waiters();
                 guard.drain_wake.notify_one();
@@ -42,8 +50,18 @@ impl LoroSessionRunner {
                 (
                     guard.is_roost,
                     guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
+                    turn_id,
                 )
             };
+            // The agent is retired before the interrupted reply settles: keep its boundary.
+            if let (Some(turn_id), Some(acp_turn_id)) = (
+                turn_id,
+                port.as_ref().and_then(|port| port.last_adapter_turn_id()),
+            ) {
+                self.history_sink_for(workspace_id, session_id, is_roost)
+                    .record_adapter_turn_id(&format!("assistant-{turn_id}"), &acp_turn_id)
+                    .await;
+            }
             let actions = self.step_slot(
                 &slot,
                 session_id,

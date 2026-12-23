@@ -57,7 +57,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { DEFAULT_CONVERSATION_FONT_SIZE, inlineMathEnabledAtom } from '@/atoms/settings';
 import { MonochromeFileIcon } from '@/components/icons/file-icons';
-import { useWindowClipboard } from '@/lib/popup-window-context';
+import { useOwnerDocument, useWindowClipboard } from '@/lib/popup-window-context';
 import { openExternalUrl } from '@/lib/native-browser';
 import { toast } from '@/lib/toast';
 import { AgentFileLinkIndexContext, useAgentFileLinkMatch } from './agent-file-link-context';
@@ -122,11 +122,13 @@ import { remarkGenuiInline, type InlineGenuiTree } from './genui/remark-genui-in
 import { MarkdownDiffBlock } from './markdown-diff-block';
 import { MarkdownMermaidBlock } from './markdown-mermaid-block';
 import {
-  GitHubReferenceChip,
+  type GitHubReference,
   isGitHubReferenceLabel,
   markdownLinkText,
   parseGitHubReferenceUrl,
+  useGitHubReferenceChip,
 } from './github-reference-link';
+import { acquireMarkdownSelectionCopy, MARKDOWN_DOM } from './markdown-selection-copy';
 import { MarkdownTable } from './markdown-table';
 import { MermaidDiagramViewer } from './mermaid-diagram-viewer';
 import { MermaidFullscreenButton, useMermaidDiagramCanvas } from './use-mermaid-diagram-canvas';
@@ -833,7 +835,40 @@ function MarkdownExternalLink(props: MarkdownExternalLinkProps) {
   return <MarkdownExternalLinkInner {...props} sameWorkspaceSession={null} />;
 }
 
-const SESSION_LINK_CHIP_CLASS_NAME = 'markdown-reference-chip';
+function MarkdownGitHubReferenceLink({
+  reference,
+  href,
+  rel,
+  partStyles,
+  ...rest
+}: MarkdownExternalLinkProps & {
+  readonly reference: GitHubReference;
+  readonly partStyles?: MarkdownPartStyles;
+}) {
+  const { ariaLabel, content } = useGitHubReferenceChip(reference);
+  return (
+    <MarkdownExternalLink
+      href={href}
+      rel={rel}
+      aria-label={ariaLabel}
+      {...rest}
+      style={{ ...stylex.props(partStyles?.referenceChip).style, ...rest.style }}
+      className={cn(
+        rest.className,
+        MARKDOWN_DOM.referenceChipClass,
+        stylex.props(
+          markdownStyles.githubReference,
+          markdownStyles.referenceLeading,
+          partStyles?.referenceChip
+        ).className
+      )}
+    >
+      {content}
+    </MarkdownExternalLink>
+  );
+}
+
+const SESSION_LINK_CHIP_CLASS_NAME = MARKDOWN_DOM.referenceChipClass;
 
 /**
  * A session resource link as a conversation chip, using in-app navigation
@@ -1574,6 +1609,7 @@ const AgentFileLink = ({
   ) : (
     <button
       type="button"
+      {...{ [MARKDOWN_DOM.agentFileLinkAttr]: '' }}
       onClick={() => {
         void handleClick();
       }}
@@ -1602,10 +1638,14 @@ const AgentFileLink = ({
       {!hasOpenAction ? (
         didCopy ? (
           <Check
+            aria-hidden="true"
             {...stylex.props(markdownStyles.emActionGlyph, markdownStyles.fileActionInTable)}
           />
         ) : (
-          <Copy {...stylex.props(markdownStyles.emActionGlyph, markdownStyles.fileActionInTable)} />
+          <Copy
+            aria-hidden="true"
+            {...stylex.props(markdownStyles.emActionGlyph, markdownStyles.fileActionInTable)}
+          />
         )
       ) : null}
     </button>
@@ -1972,23 +2012,13 @@ const createMarkdownComponents = ({
     const githubReference = parseGitHubReferenceUrl(href);
     if (githubReference && isGitHubReferenceLabel(markdownLinkText(children), githubReference)) {
       return (
-        <MarkdownExternalLink
+        <MarkdownGitHubReferenceLink
+          reference={githubReference}
           href={href}
           rel={rel}
+          partStyles={partStyles}
           {...rest}
-          style={{ ...stylex.props(partStyles?.referenceChip).style, ...rest.style }}
-          className={cn(
-            rest.className,
-            'markdown-reference-chip',
-            stylex.props(
-              markdownStyles.githubReference,
-              markdownStyles.referenceLeading,
-              partStyles?.referenceChip
-            ).className
-          )}
-        >
-          <GitHubReferenceChip reference={githubReference} />
-        </MarkdownExternalLink>
+        />
       );
     }
 
@@ -2212,6 +2242,7 @@ function SizedMarkdownImage(
       <button
         ref={triggerRef}
         type="button"
+        {...{ [MARKDOWN_DOM.imageTriggerAttr]: '' }}
         data-message-selection-pass={inMessageSelection ? '' : undefined}
         aria-label={t('sessions.imagePreview.zoom', 'Open image in full screen')}
         {...stylex.props(
@@ -2308,9 +2339,11 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   const genuiScope = surfaceScope ? `${surfaceScope}/${blockScope}` : blockScope;
   const getAgentFileLinkContextMenuItems = useContext(AgentFileLinkContextMenuItemsContext);
   const containerRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    void import('./markdown-math-copy');
-  }, []);
+  const ownerDocument = useOwnerDocument();
+  useEffect(
+    () => acquireMarkdownSelectionCopy(containerRef.current?.ownerDocument ?? ownerDocument),
+    [ownerDocument]
+  );
   /** Text nodes split for search marks in this block, with what to undo. */
   const searchSplitsRef = useRef<SearchTextSplit[]>([]);
   const search = useSelectionStableValue(useSessionSearch());
@@ -2569,7 +2602,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
             markdownDescendants.content,
             (compact || muted) && markdownStyles.muted
           ),
-          cn('markdown-renderer', className)
+          cn(MARKDOWN_DOM.rootClass, className)
         )}
         style={markdownFontSizeStyle(normalizedSize, compact)}
         onClick={handleContainerClick}

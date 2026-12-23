@@ -95,6 +95,8 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
             | "session/cancel"
             | "session/steer"
             | "session/withdraw-input"
+            | "session/terminate"
+            | "session/edit-and-resend"
             | "machine/status"
             | "machine/ping"
             | "machine/acp-binary-status"
@@ -725,7 +727,11 @@ impl CloudCoordinator {
                     });
                     None
                 }
-                "session/cancel" | "session/steer" | "session/withdraw-input" => {
+                "session/cancel"
+                | "session/steer"
+                | "session/withdraw-input"
+                | "session/terminate"
+                | "session/edit-and-resend" => {
                     if self.ctx.session_control.is_some()
                         && let Ok(slot) = preview_slots.clone().try_acquire_owned()
                     {
@@ -1207,7 +1213,7 @@ mod tests {
                                 }
                                 4 => {
                                     assert_eq!(cur_off, "1");
-                                    let requests = ["session/cancel", "session/steer", "session/withdraw-input"].map(|method| json!({
+                                    let requests = ["session/cancel", "session/steer", "session/withdraw-input", "session/terminate", "session/edit-and-resend"].map(|method| json!({
                                         "id": method, "method": method,
                                         "jsonrpc":"2.0", "rpcVersion":"1", "machineId":"m_test", "workspaceId":"ws_test",
                                         "params":{"sessionId":"sess_1", "userId":"u_test", "requesterSessionId":"sess_1"},
@@ -1448,8 +1454,14 @@ mod tests {
             AgentPollOutcome::Ok
         ));
         let responses = gw.replies.lock().clone();
-        assert_eq!(responses.len(), 4);
-        for method in ["session/cancel", "session/steer", "session/withdraw-input"] {
+        assert_eq!(responses.len(), 6);
+        for method in [
+            "session/cancel",
+            "session/steer",
+            "session/withdraw-input",
+            "session/terminate",
+            "session/edit-and-resend",
+        ] {
             let reply = responses.iter().find(|r| r["id"] == method).unwrap();
             assert_eq!(reply["error"]["code"], "method_unavailable");
             assert!(reply.get("result").is_none());

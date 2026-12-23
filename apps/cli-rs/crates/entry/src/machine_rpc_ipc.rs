@@ -271,6 +271,8 @@ pub(crate) async fn handle_machine_rpc(
         | "session/dispatch-turn"
         | "session/cancel"
         | "session/steer"
+        | "session/terminate"
+        | "session/edit-and-resend"
         | "session/get-active-invocation-context"
         | "machine/ping"
         | "machine/acp-binary-status" => {

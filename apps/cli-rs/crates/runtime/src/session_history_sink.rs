@@ -495,6 +495,36 @@ impl LoroHistorySink {
     }
 }
 
+impl LoroHistorySink {
+    /// Writes an edit-and-resend: the rewritten history, then the Session Meta that
+    /// dispatches its new last turn.
+    pub(crate) async fn replace_editable_tail(
+        &self,
+        mutation: LoroSessionDocMutation,
+        meta: BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        self.mutate_doc_result(mutation).await?;
+        if !self.update_meta_checked(meta).await {
+            return Err("Session metadata could not be saved.".to_string());
+        }
+        self.notify_doc_room();
+        self.notify_meta_room();
+        Ok(())
+    }
+
+    /// Persists the adapter's boundary of this reply, which a later fork or edit forks at.
+    pub(crate) async fn record_adapter_turn_id(&self, assistant_id: &str, acp_turn_id: &str) {
+        self.mutate_output_doc(
+            "record_adapter_turn_id",
+            LoroSessionDocMutation::SetAssistantAcpTurnId {
+                assistant_id: assistant_id.to_string(),
+                acp_turn_id: acp_turn_id.to_string(),
+            },
+        )
+        .await;
+    }
+}
+
 #[async_trait]
 impl SessionHistorySink for LoroHistorySink {
     async fn mark_turn_processing(

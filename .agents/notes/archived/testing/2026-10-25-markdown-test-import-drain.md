@@ -1,6 +1,7 @@
 # Finish Markdown imports before jsdom teardown
 
 Status: implemented
+Archived: 2026-12-22
 Translation: current
 PR: [#1879](https://github.com/LodyAI/Lody/pull/1879)
 
@@ -18,7 +19,7 @@ initialization finishes inside the test environment's lifetime.
 
 The [Markdown suite](../../../../packages/components/tests/session-share-markdown.test.tsx)
 mounts the real renderer, whose effect imports the
-[browser-only entry](../../../../packages/components/src/components/ai-gui/markdown-math-copy.ts).
+browser-only entry (`markdown-math-copy.ts`).
 Copy-tex registers a document listener during module evaluation, as recorded in
 the [math copy decision](../feature/2026-10-16-math-selection-copy.md).
 `vi.dynamicImportSettled()` joins that work before the suite releases jsdom;

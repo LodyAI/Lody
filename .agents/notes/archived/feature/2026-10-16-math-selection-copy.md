@@ -1,6 +1,7 @@
 # Copy selected rendered formulas as LaTeX
 
 Status: implemented
+Archived: 2026-12-22
 Translation: current
 
 [中文](2026-10-16-math-selection-copy.zh.md)
@@ -11,9 +12,9 @@ Selecting rendered formulas previously copied their typeset text rather than reu
 
 ## Decision and ownership
 
-The [shared renderer](../../../../packages/components/src/components/ai-gui/markdown-renderer.tsx) loads the browser-only [Copy-tex entry](../../../../packages/components/src/components/ai-gui/markdown-math-copy.ts) in a mount effect. Copy-tex registers a document listener during module evaluation, so importing it eagerly breaks Node consumers with `document is not defined`; CI exposed this in five existing suites. Delaying the import until mount preserves DOM-free imports, while module caching registers the extension once for the page lifetime. This uses the existing KaTeX dependency and covers static and streaming Markdown surfaces without a new setting, dependency, or custom formula serializer. The extension changes native selection copying; message-copy actions continue using their existing source text.
+The [shared renderer](../../../../packages/components/src/components/ai-gui/markdown-renderer.tsx) loads the browser-only Copy-tex entry (`markdown-math-copy.ts`) in a mount effect. Copy-tex registers a document listener during module evaluation, so importing it eagerly breaks Node consumers with `document is not defined`; CI exposed this in five existing suites. Delaying the import until mount preserves DOM-free imports, while module caching registers the extension once for the page lifetime. This uses the existing KaTeX dependency and covers static and streaming Markdown surfaces without a new setting, dependency, or custom formula serializer. The extension changes native selection copying; message-copy actions continue using their existing source text.
 
-The [native selection guard](../../../../packages/components/src/hooks/use-conversation-text-selection.ts) remains responsible for mounted and hydrated conversation ranges. Its capture listener now calls `stopImmediatePropagation()` as well as `preventDefault()` for incomplete selections, preventing the extension's document listener from writing partial clipboard data. This extends the protection described in the [selection retention decision](../bug-fix/2026-09-20-conversation-text-selection.md); range retention and hydration ownership are unchanged. Inline rendering still follows the [existing preference](2026-09-28-inline-math-preference.md).
+The [native selection guard](../../../../packages/components/src/hooks/use-conversation-text-selection.ts) remains responsible for mounted and hydrated conversation ranges. Its capture listener now calls `stopImmediatePropagation()` as well as `preventDefault()` for incomplete selections, preventing the extension's document listener from writing partial clipboard data. This extends the protection described in the [selection retention decision](../../implemented/bug-fix/2026-09-20-conversation-text-selection.md); range retention and hydration ownership are unchanged. Inline rendering still follows the [existing preference](../../implemented/feature/2026-09-28-inline-math-preference.md).
 
 The official extension was chosen over maintaining a custom copy handler because the installed KaTeX package already includes source extraction, formula-boundary expansion, and both clipboard formats. Importing it alone would bypass incomplete-selection cancellation, so stopping downstream handlers is part of this integration. Copy-tex serializes plain text from the selected fragment's `textContent`; this does not add Markdown serialization or preserve every visual block separator.
 

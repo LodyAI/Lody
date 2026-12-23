@@ -13,6 +13,7 @@ import {
   themeRadius,
   themeSpace,
 } from '../../style/theme-scale.stylex';
+import { cleanMarkdownElementHtml, MARKDOWN_DOM } from './markdown-selection-copy';
 
 const typography = stylex.create({
   table: {
@@ -108,9 +109,10 @@ async function copyTable(table: HTMLTableElement): Promise<boolean> {
   const { navigator, ClipboardItem, Blob } = ownerWindow;
   if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
     try {
+      const html = cleanMarkdownElementHtml(table) || table.outerHTML;
       await navigator.clipboard.write([
         new ClipboardItem({
-          'text/html': new Blob([table.outerHTML], { type: 'text/html' }),
+          'text/html': new Blob([html], { type: 'text/html' }),
           'text/plain': new Blob([markdown], { type: 'text/plain' }),
         }),
       ]);
@@ -285,6 +287,7 @@ export function MarkdownTable({ node, children, ...props }: MarkdownTableProps) 
       </div>
       <button
         type="button"
+        {...{ [MARKDOWN_DOM.copyChromeAttr]: '' }}
         aria-label={label}
         title={label}
         onClick={() => {

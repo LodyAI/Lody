@@ -2595,6 +2595,13 @@ impl LoroSessionRunner {
         let cancel_drain_timeout = self.cancel_drain_timeout;
 
         let port_for_cancel = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
+        if let Some(acp_turn_id) = port_for_cancel
+            .as_ref()
+            .and_then(|port| port.last_adapter_turn_id())
+        {
+            sink.record_adapter_turn_id(assistant_id, &acp_turn_id)
+                .await;
+        }
         let pending_perms: Vec<(String, Option<PendingPermMeta>)> = {
             let mut guard = slot.lock();
             if let SessionPhase::Settling { .. } = &guard.state.phase {

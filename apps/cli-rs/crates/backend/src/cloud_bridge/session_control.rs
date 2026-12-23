@@ -88,7 +88,7 @@ impl CloudCoordinator {
 
     /// Plaintext Streams control without a session-control token, authorized like the
     /// TS CLI's session/machine access check: only the machine owner's own live
-    /// sessions on this machine. A `userId` naming anyone else is refused.
+    /// sessions on this machine. A requester naming anyone else is refused.
     pub(super) async fn run_owner_session_control(
         self: &Arc<Self>,
         link: &Arc<WorkspaceCloudLink>,
@@ -109,7 +109,9 @@ impl CloudCoordinator {
                 && *self.cloud_user_id.lock() == owner
         };
         if !active()
-            || params.get("userId").is_some_and(|v| v != owner.as_str())
+            || ["userId", "requestedByUserId"]
+                .iter()
+                .any(|key| params.get(*key).is_some_and(|v| v != owner.as_str()))
             || self.owned_local_session(&ws, &sid, &owner).is_none()
         {
             return None;
