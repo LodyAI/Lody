@@ -21,6 +21,7 @@ const DEFAULT_MR_DIFFS_PER_PAGE: u32 = 100;
 const FALLBACK_MR_DIFFS_PER_PAGE: u32 = 20;
 const MAX_MR_DIFF_PAGES: usize = 20;
 const MAX_MR_COMMIT_PAGES: usize = 5;
+const MAX_MR_DEPLOYMENT_PAGES: usize = 2;
 const MAX_MR_ENVIRONMENTS: usize = 5;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -837,54 +838,72 @@ pub async fn fetch_gitlab_mr_details(
         .or_else(|| json_nonempty_str(&mr, "sha"))
         .unwrap_or_default();
 
-    let (check_runs, head_job_ids) = {
-        let fallback_status = head_pipeline.and_then(|hp| json_str(hp, "status"));
-        let jobs_and_bridges = if let Some(ref pid) = head_pipeline_id {
-            let jobs_url = format!("{base}/pipelines/{}/jobs", encode_uri_component(pid));
-            let bridges_url = format!(
-                "{base}/pipelines/{}/bridges?per_page=50",
-                encode_uri_component(pid)
-            );
-            let (jobs_res, bridges_res) = tokio::join!(
-                fetch_paginated_rest_array(
-                    transport,
-                    instance,
-                    token,
-                    &jobs_url,
-                    DEFAULT_MR_DIFFS_PER_PAGE,
-                    MAX_PIPELINE_JOB_PAGES,
-                    true,
-                ),
-                optional_rest_json(
-                    transport,
-                    instance,
-                    token,
-                    &bridges_url,
-                    Value::Array(Vec::new())
-                ),
-            );
-            let (jobs, _) = jobs_res?;
-            let (bridges_val, _) = bridges_res?;
-            let bridges = bridges_val.as_array().cloned().unwrap_or_default();
-            jobs.into_iter()
-                .chain(bridges)
-                .filter_map(|item| map_job_to_check_run(&item))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+    let head_pid = positive_project_id(head_pipeline.and_then(|hp| hp.get("project_id")));
+    let target_pid = positive_project_id(mr.get("target_project_id"));
+    let deployments_base = match (head_pid, target_pid) {
+        (Some(hp), Some(tp)) if hp != tp => format!("{}/api/v4/projects/{hp}", instance.base_url),
+        _ => base.clone(),
+    };
+    let deployments_page1_url = format!(
+        "{deployments_base}/deployments?order_by=id&sort=desc&per_page={DEFAULT_MR_DIFFS_PER_PAGE}"
+    );
 
-        let ext_statuses = if !commit_sha.is_empty() {
-            let url = format!(
-                "{base}/repository/commits/{}/statuses?per_page=100",
-                encode_uri_component(&commit_sha)
-            );
-            optional_rest_json(transport, instance, token, &url, Value::Array(Vec::new()))
-                .await?
-                .0
-        } else {
-            Value::Array(Vec::new())
+    let checks_fut = async {
+        let fallback_status = head_pipeline.and_then(|hp| json_str(hp, "status"));
+        let jobs_and_bridges_fut = async {
+            if let Some(ref pid) = head_pipeline_id {
+                let jobs_url = format!("{base}/pipelines/{}/jobs", encode_uri_component(pid));
+                let bridges_url = format!(
+                    "{base}/pipelines/{}/bridges?per_page=50",
+                    encode_uri_component(pid)
+                );
+                let (jobs_res, bridges_res) = tokio::join!(
+                    fetch_paginated_rest_array(
+                        transport,
+                        instance,
+                        token,
+                        &jobs_url,
+                        DEFAULT_MR_DIFFS_PER_PAGE,
+                        MAX_PIPELINE_JOB_PAGES,
+                        true,
+                    ),
+                    optional_rest_json(
+                        transport,
+                        instance,
+                        token,
+                        &bridges_url,
+                        Value::Array(Vec::new())
+                    ),
+                );
+                let (jobs, _) = jobs_res?;
+                let (bridges_val, _) = bridges_res?;
+                let bridges = bridges_val.as_array().cloned().unwrap_or_default();
+                Ok::<_, GitLabHttpError>(
+                    jobs.into_iter()
+                        .chain(bridges)
+                        .filter_map(|item| map_job_to_check_run(&item))
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                Ok(Vec::new())
+            }
         };
+        let ext_statuses_fut = async {
+            if !commit_sha.is_empty() {
+                let url = format!(
+                    "{base}/repository/commits/{}/statuses?per_page=100",
+                    encode_uri_component(&commit_sha)
+                );
+                optional_rest_json(transport, instance, token, &url, Value::Array(Vec::new()))
+                    .await
+                    .map(|(v, _)| v)
+            } else {
+                Ok(Value::Array(Vec::new()))
+            }
+        };
+        let (jobs_res, ext_res) = tokio::join!(jobs_and_bridges_fut, ext_statuses_fut);
+        let jobs_and_bridges = jobs_res?;
+        let ext_statuses = ext_res?;
 
         let mut head_ids = HashSet::new();
         let mut seen_names = HashSet::new();
@@ -904,38 +923,53 @@ pub async fn fetch_gitlab_mr_details(
                 }
             }
         }
-        (summarize_check_runs(runs, fallback_status), head_ids)
+        Ok::<_, GitLabHttpError>((summarize_check_runs(runs, fallback_status), head_ids))
     };
 
-    let branch_exists: Option<bool> = if merged && !head_ref.is_empty() {
-        match resolve_source_project_api_base(
-            instance,
-            &base,
-            mr.get("source_project_id"),
-            mr.get("target_project_id"),
-        ) {
-            None => Some(false),
-            Some(source_base) => {
-                let url = format!(
-                    "{source_base}/repository/branches/{}",
-                    encode_uri_component(&head_ref)
-                );
-                match transport.rest_raw(instance, token, Method::GET, &url).await {
-                    Ok(res) if res.status().as_u16() == 200 => Some(true),
-                    Ok(res) if res.status().as_u16() == 404 => Some(false),
-                    _ => None,
+    let branch_exists_fut = async {
+        if merged && !head_ref.is_empty() {
+            match resolve_source_project_api_base(
+                instance,
+                &base,
+                mr.get("source_project_id"),
+                mr.get("target_project_id"),
+            ) {
+                None => Some(false),
+                Some(source_base) => {
+                    let url = format!(
+                        "{source_base}/repository/branches/{}",
+                        encode_uri_component(&head_ref)
+                    );
+                    match transport.rest_raw(instance, token, Method::GET, &url).await {
+                        Ok(res) if res.status().as_u16() == 200 => Some(true),
+                        Ok(res) if res.status().as_u16() == 404 => Some(false),
+                        _ => None,
+                    }
                 }
             }
+        } else {
+            None
         }
-    } else {
-        None
     };
+
+    let deployments_p1_fut = optional_rest_json(
+        transport,
+        instance,
+        token,
+        &deployments_page1_url,
+        Value::Array(Vec::new()),
+    );
+
+    let (checks_res, branch_exists, deployments_p1_res) =
+        tokio::join!(checks_fut, branch_exists_fut, deployments_p1_fut);
+    let (check_runs, head_job_ids) = checks_res?;
+    let (deployments_p1_val, deployments_p1_headers) = deployments_p1_res?;
 
     let environments = fetch_mr_environments(
         transport,
         instance,
         token,
-        &base,
+        &deployments_base,
         &mr,
         head_pipeline,
         head_pipeline_id.as_deref(),
@@ -945,6 +979,8 @@ pub async fn fetch_gitlab_mr_details(
         &target_ref,
         mr_number,
         merged,
+        &deployments_p1_val,
+        &deployments_p1_headers,
     )
     .await?;
 
@@ -1081,12 +1117,76 @@ pub async fn fetch_gitlab_mr_details(
     Ok(Value::Object(out))
 }
 
+type DeploymentCandidate = (i64, String, Option<String>, Option<String>, Option<String>);
+
+fn extract_mr_deployment_candidates(
+    deployments_val: &Value,
+    head_pipeline_id: Option<&str>,
+    head_job_ids: &HashSet<i64>,
+    matching_shas: &HashSet<String>,
+    matching_refs: &HashSet<String>,
+) -> Vec<DeploymentCandidate> {
+    let mut seen_env_ids = HashSet::new();
+    let mut candidates = Vec::new();
+    let Some(arr) = deployments_val.as_array() else {
+        return candidates;
+    };
+    for d in arr {
+        if candidates.len() >= MAX_MR_ENVIRONMENTS {
+            break;
+        }
+        let Some(env) = d.get("environment").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(env_id) = positive_project_id(env.get("id")) else {
+            continue;
+        };
+        let Some(name) = json_nonempty_str(env, "name") else {
+            continue;
+        };
+        if seen_env_ids.contains(&env_id) {
+            continue;
+        }
+        let status = json_str(d, "status").map(|s| s.trim().to_ascii_lowercase());
+        if matches!(status.as_deref(), Some("canceled" | "skipped")) {
+            continue;
+        }
+        let deployable = d.get("deployable").filter(|v| v.is_object());
+        let deployable_id = deployable.and_then(|dep| json_i64(dep, "id"));
+        let deployable_pid = deployable
+            .and_then(|dep| dep.get("pipeline"))
+            .and_then(|p| match p.get("id") {
+                Some(Value::Number(n)) => Some(n.to_string()),
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => None,
+            });
+        let sha = json_str(d, "sha").unwrap_or("");
+        let git_ref = json_str(d, "ref").unwrap_or("");
+        let matched = (head_pipeline_id.is_some() && deployable_pid.as_deref() == head_pipeline_id)
+            || deployable_id.is_some_and(|id| head_job_ids.contains(&id))
+            || (!sha.is_empty() && matching_shas.contains(sha))
+            || (!git_ref.is_empty() && matching_refs.contains(git_ref));
+        if !matched {
+            continue;
+        }
+        seen_env_ids.insert(env_id);
+        candidates.push((
+            env_id,
+            name,
+            sanitize_http_url(json_str(env, "external_url")),
+            status,
+            json_nonempty_str(d, "updated_at").or_else(|| json_nonempty_str(d, "created_at")),
+        ));
+    }
+    candidates
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_mr_environments(
     transport: &GitLabTransport,
     instance: &GitLabInstanceConfig,
     token: &str,
-    base: &str,
+    deployments_base: &str,
     mr: &Value,
     head_pipeline: Option<&Value>,
     head_pipeline_id: Option<&str>,
@@ -1096,13 +1196,9 @@ async fn fetch_mr_environments(
     target_ref: &str,
     mr_number: u64,
     merged: bool,
+    deployments_page1_val: &Value,
+    deployments_page1_headers: &HeaderMap,
 ) -> Result<Vec<Value>, GitLabHttpError> {
-    let head_pid = positive_project_id(head_pipeline.and_then(|hp| hp.get("project_id")));
-    let target_pid = positive_project_id(mr.get("target_project_id"));
-    let deployments_base = match (head_pid, target_pid) {
-        (Some(hp), Some(tp)) if hp != tp => format!("{}/api/v4/projects/{hp}", instance.base_url),
-        _ => base.to_owned(),
-    };
     let mut matching_shas = HashSet::new();
     if !commit_sha.is_empty() {
         matching_shas.insert(commit_sha.to_owned());
@@ -1128,85 +1224,77 @@ async fn fetch_mr_environments(
         matching_refs.insert(head_ref.to_owned());
     }
 
-    let url = format!(
-        "{deployments_base}/deployments?order_by=id&sort=desc&per_page={DEFAULT_MR_DIFFS_PER_PAGE}"
+    let mut candidates = extract_mr_deployment_candidates(
+        deployments_page1_val,
+        head_pipeline_id,
+        head_job_ids,
+        &matching_shas,
+        &matching_refs,
     );
-    let (deployments_val, _) =
-        optional_rest_json(transport, instance, token, &url, Value::Array(Vec::new())).await?;
-    let mut seen_env_ids = HashSet::new();
-    let mut candidates = Vec::new();
-    if let Some(arr) = deployments_val.as_array() {
-        for d in arr {
-            if candidates.len() >= MAX_MR_ENVIRONMENTS {
+    if candidates.is_empty() && MAX_MR_DEPLOYMENT_PAGES > 1 {
+        let mut next_page = parse_next_page_header(deployments_page1_headers, 1);
+        let mut fetched = 1usize;
+        while let Some(page) = next_page {
+            if fetched >= MAX_MR_DEPLOYMENT_PAGES {
                 break;
             }
-            let Some(env) = d.get("environment").filter(|v| v.is_object()) else {
-                continue;
-            };
-            let Some(env_id) = positive_project_id(env.get("id")) else {
-                continue;
-            };
-            let Some(name) = json_nonempty_str(env, "name") else {
-                continue;
-            };
-            if seen_env_ids.contains(&env_id) {
-                continue;
+            fetched += 1;
+            let next_url = format!(
+                "{deployments_base}/deployments?order_by=id&sort=desc&per_page={DEFAULT_MR_DIFFS_PER_PAGE}&page={page}"
+            );
+            let (next_val, next_headers) = optional_rest_json(
+                transport,
+                instance,
+                token,
+                &next_url,
+                Value::Array(Vec::new()),
+            )
+            .await?;
+            if next_val.as_array().is_none_or(Vec::is_empty) {
+                break;
             }
-            let status = json_str(d, "status").map(|s| s.trim().to_ascii_lowercase());
-            if matches!(status.as_deref(), Some("canceled" | "skipped")) {
-                continue;
+            candidates = extract_mr_deployment_candidates(
+                &next_val,
+                head_pipeline_id,
+                head_job_ids,
+                &matching_shas,
+                &matching_refs,
+            );
+            if !candidates.is_empty() {
+                break;
             }
-            let deployable = d.get("deployable").filter(|v| v.is_object());
-            let deployable_id = deployable.and_then(|dep| json_i64(dep, "id"));
-            let deployable_pid =
-                deployable
-                    .and_then(|dep| dep.get("pipeline"))
-                    .and_then(|p| match p.get("id") {
-                        Some(Value::Number(n)) => Some(n.to_string()),
-                        Some(Value::String(s)) => Some(s.clone()),
-                        _ => None,
-                    });
-            let sha = json_str(d, "sha").unwrap_or("");
-            let git_ref = json_str(d, "ref").unwrap_or("");
-            let matched = (head_pipeline_id.is_some()
-                && deployable_pid.as_deref() == head_pipeline_id)
-                || deployable_id.is_some_and(|id| head_job_ids.contains(&id))
-                || (!sha.is_empty() && matching_shas.contains(sha))
-                || (!git_ref.is_empty() && matching_refs.contains(git_ref));
-            if !matched {
-                continue;
-            }
-            seen_env_ids.insert(env_id);
-            candidates.push((
-                env_id,
-                name,
-                sanitize_http_url(json_str(env, "external_url")),
-                status,
-                json_nonempty_str(d, "updated_at").or_else(|| json_nonempty_str(d, "created_at")),
-            ));
+            next_page = parse_next_page_header(&next_headers, page);
         }
     }
 
+    let env_futs = candidates.into_iter().map(
+        |(env_id, name, fallback_url, status, updated_at)| async move {
+            let env_url = format!("{deployments_base}/environments/{env_id}");
+            let (detail, _) =
+                optional_rest_json(transport, instance, token, &env_url, Value::Null).await?;
+            if json_str(&detail, "state").is_some_and(|s| s.eq_ignore_ascii_case("stopped")) {
+                return Ok::<_, GitLabHttpError>(None);
+            }
+            let Some(url) = sanitize_http_url(json_str(&detail, "external_url")).or(fallback_url)
+            else {
+                return Ok(None);
+            };
+            let final_name = json_nonempty_str(&detail, "name").unwrap_or(name);
+            Ok(Some(json!({
+                "id": env_id,
+                "name": final_name,
+                "url": url,
+                "status": status,
+                "updatedAt": updated_at,
+            })))
+        },
+    );
+
     let mut envs = Vec::new();
-    for (env_id, name, fallback_url, status, updated_at) in candidates {
-        let env_url = format!("{deployments_base}/environments/{env_id}");
-        let (detail, _) =
-            optional_rest_json(transport, instance, token, &env_url, Value::Null).await?;
-        if json_str(&detail, "state").is_some_and(|s| s.eq_ignore_ascii_case("stopped")) {
-            continue;
+    for res in futures_util::future::join_all(env_futs).await {
+        if let Some(env_val) = res? {
+            envs.push(env_val);
         }
-        let Some(url) = sanitize_http_url(json_str(&detail, "external_url")).or(fallback_url)
-        else {
-            continue;
-        };
-        let final_name = json_nonempty_str(&detail, "name").unwrap_or(name);
-        envs.push(json!({
-            "id": env_id,
-            "name": final_name,
-            "url": url,
-            "status": status,
-            "updatedAt": updated_at,
-        }));
     }
     Ok(envs)
 }
@@ -1402,7 +1490,7 @@ async fn fetch_raw_file_at_sha(
     if !sniff_looks_like_text(&bytes) {
         return Err("binary");
     }
-    String::from_utf8(bytes.to_vec()).map_err(|_| "binary")
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[allow(clippy::too_many_arguments)]

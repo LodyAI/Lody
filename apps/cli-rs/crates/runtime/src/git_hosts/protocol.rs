@@ -465,11 +465,15 @@ pub fn sniff_looks_like_text(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
+    let truncated = bytes.len() > 8192;
     let sample = &bytes[..bytes.len().min(8192)];
     if sample.contains(&0) {
         return false;
     }
-    std::str::from_utf8(sample).is_ok()
+    match std::str::from_utf8(sample) {
+        Ok(_) => true,
+        Err(err) => truncated && err.error_len().is_none(),
+    }
 }
 
 pub fn parse_iso_timestamp_ms(raw: Option<&str>) -> Option<u64> {

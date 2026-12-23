@@ -890,4 +890,26 @@ hosts:
         gl_task.abort();
         gh_task.abort();
     }
+
+    #[test]
+    fn sniff_looks_like_text_accepts_multibyte_utf8_across_8192_boundary() {
+        use crate::app_service::git_hosts::protocol::sniff_looks_like_text;
+        // 8191 ASCII bytes + 3-byte UTF-8 '中' straddles byte 8192.
+        let mut buf = vec![b'a'; 8191];
+        buf.extend_from_slice("中文测试".as_bytes());
+        assert!(
+            sniff_looks_like_text(&buf),
+            "valid UTF-8 with multi-byte char across byte 8192 must be detected as text"
+        );
+
+        // Invalid UTF-8 inside the sample is still rejected as binary.
+        let mut invalid = vec![b'a'; 100];
+        invalid.extend_from_slice(&[0xff, 0xfe]);
+        assert!(!sniff_looks_like_text(&invalid));
+
+        // Uncut short buffer ending in an incomplete UTF-8 sequence is still rejected.
+        let mut short_truncated = vec![b'a'; 10];
+        short_truncated.push(0xe4);
+        assert!(!sniff_looks_like_text(&short_truncated));
+    }
 }
