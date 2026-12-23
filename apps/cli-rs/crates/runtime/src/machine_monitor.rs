@@ -324,7 +324,7 @@ mod tests {
         assert!(res.cpu_usage_percent >= 0.0 && res.cpu_usage_percent <= 100.0);
         assert!(without_disk.disk.is_none());
         assert_eq!(without_disk.lifecycle.launch_mode, "daemon");
-        assert!(!without_disk.lifecycle.can_remote_restart);
+        assert!(without_disk.lifecycle.can_remote_restart);
         assert!(!without_disk.lifecycle.can_remote_upgrade);
         assert_eq!(
             without_disk.lifecycle.reason.as_deref(),
