@@ -44,7 +44,7 @@ mod suite {
             workspace_id: ws.clone(),
             machine_id: "m-1".to_string(),
             session_id: "sess-1".to_string(),
-            owner_user_id: Some("u-1".to_string()),
+            daemon_account_id: Some("u-1".to_string()),
             requester_user_id: "u-1".to_string(),
             project_id: None,
             agent_role_id: None,
@@ -158,7 +158,7 @@ rl.on('line', (line) => {{
                     workspace_id: ws.clone(),
                     machine_id: "m-1".to_string(),
                     session_id: "sess-1".to_string(),
-                    owner_user_id: Some("u-1".to_string()),
+                    daemon_account_id: Some("u-1".to_string()),
                     requester_user_id: "u-1".to_string(),
                     project_id: None,
                     agent_role_id: None,
@@ -187,7 +187,7 @@ rl.on('line', (line) => {{
                     workspace_id: ws.clone(),
                     machine_id: "m-1".to_string(),
                     session_id: "sess-2".to_string(),
-                    owner_user_id: Some("u-1".to_string()),
+                    daemon_account_id: Some("u-1".to_string()),
                     requester_user_id: "u-1".to_string(),
                     project_id: None,
                     agent_role_id: Some("plugin:demo:reviewer".to_string()),
@@ -212,6 +212,59 @@ rl.on('line', (line) => {{
                 "sess-2".to_string()
             )
         );
+        sup.shutdown();
+    }
+
+    #[test]
+    fn teammate_session_creator_is_refused_workflow_provider_without_grant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        let script = dir.path().join("mock-provider-owner-worker.mjs");
+        fs::write(
+            &script,
+            r#"
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.kind === 'workflow-provider-acquire') {
+    if (!msg.machineOwner) {
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: false, code: 'forbidden', error: 'Workflow child forbidden' }) + '\n');
+    } else {
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: true, result: { leaseId: 'l1', providerId: msg.agentConfigId, managedAgent: 'claude' } }) + '\n');
+    }
+  } else if (msg.kind === 'shutdown') {
+    process.stdout.write(JSON.stringify({ id: msg.id, ok: true, result: { stopped: true } }) + '\n');
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .expect("write mock worker");
+
+        let sup = PluginWorkerSupervisor::default();
+        sup.set_worker_override_for_test(PathBuf::from("node"), script);
+        let ctx = test_ctx(&data_dir);
+        let err = sup
+            .acquire_workflow_provider(
+                &ctx,
+                &WorkflowProviderAcquireRequest {
+                    workspace_id: WorkspaceId("ws-shared".to_string()),
+                    machine_id: "m-1".to_string(),
+                    session_id: "sess-teammate".to_string(),
+                    daemon_account_id: Some("machine-owner-1".to_string()),
+                    requester_user_id: "teammate-1".to_string(),
+                    project_id: Some("proj-1".to_string()),
+                    agent_role_id: Some("plugin:demo:role".to_string()),
+                    agent_config_id: Some("plugin:demo:claude".to_string()),
+                    cli_type: "builtin".to_string(),
+                    agent_type: "claude".to_string(),
+                },
+                None,
+            )
+            .expect_err("teammate must be refused workflow provider without grant");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
         sup.shutdown();
     }
 }

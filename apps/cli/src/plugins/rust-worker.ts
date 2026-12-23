@@ -122,7 +122,6 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
 
   const send = (value: unknown) => outStream.write(JSON.stringify(value) + '\n');
   const runtimes = new Map<string, Promise<PluginRuntime>>();
-  const sessionMcp = createSessionMcpManager();
   const inFlight = new Set<Promise<void>>();
   const pendingHostRpc = new Map<
     string,
@@ -161,6 +160,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     if (resolved === plaintextBase || resolved.startsWith(plaintextBase + path.sep)) return null;
     return resolved;
   };
+  const sessionMcp = createSessionMcpManager(callHost);
   const workflowProviders = createWorkflowProviderManager(callHost);
 
   const getRuntime = (

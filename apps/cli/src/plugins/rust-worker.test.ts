@@ -444,4 +444,208 @@ describe('createRustPluginWorker', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it('refuses mismatched role/project/device grants, enforces withdrawal on reuse, and retries after failed start', async () => {
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const { Effect, Layer, ManagedRuntime } = await import('effect');
+    const { Registry } = await import('./workflow/plugin-registry');
+    const { SessionCreateReceipts } = await import('./session-create-receipts');
+    const { authorizeWorkflowChild } = await import('./rust-worker-workflow-auth');
+    const { createSessionMcpManager } = await import('./rust-worker-mcp');
+
+    const root = mkdtempSync(join(tmpdir(), 'lody-wf-auth-test-'));
+    try {
+      const receiptsPath = join(root, 'receipts.sqlite');
+      const receipts = new SessionCreateReceipts(receiptsPath);
+      const pluginId = 'demo';
+      const installationId = 'inst-1';
+      const callerUserId = `plugin-workflow:${pluginId}:${installationId}`;
+      const roleId = 'plugin:demo:reviewer';
+      const mcpId = 'plugin:demo:mcp';
+      const projectId = 'proj-1';
+      const machineId = 'm-1';
+      const workspaceId = 'ws-enc';
+      const sessionId = receipts.reserve(
+        {
+          workspaceId,
+          callerUserId,
+          canonicalTargetKey: JSON.stringify([machineId, projectId]),
+          pluginId,
+        },
+        'req-1',
+        null,
+        {},
+        {
+          snapshot: {
+            id: roleId,
+            name: 'Reviewer',
+            revision: 1,
+            emoji: '🤖',
+            mcpServers: [mcpId],
+          },
+        }
+      );
+      receipts.close();
+
+      let leaseCurrent = true;
+      let grantApproved = true;
+      const allowedGrant = {
+        roleId,
+        projectId,
+        device: 'dev-expected',
+      };
+      let startAttempts = 0;
+      const fakeMcpScript = join(root, 'fake-mcp.mjs');
+      writeFileSync(fakeMcpScript, 'setInterval(() => {}, 1000);\n');
+
+      const registryService = {
+        workflowLease: (id: string) =>
+          id === pluginId
+            ? {
+                signature: 'ab'.repeat(32),
+                installationId,
+                machineDigest: 'cd'.repeat(32),
+                isCurrent: () => leaseCurrent,
+              }
+            : undefined,
+        sessionTools: () => [],
+        workflow: {
+          catalog: () => [
+            {
+              pluginId,
+              roles: new Map([
+                [roleId, { mcpServers: [mcpId], defaultProvider: 'plugin:demo:claude' }],
+              ]),
+              mcpServers: new Map([[mcpId, { id: mcpId }]]),
+              acpProviders: new Map([['plugin:demo:claude', { managedAgent: 'claude' }]]),
+            },
+          ],
+          start: (_id: string, admit?: () => void) =>
+            Effect.tryPromise({
+              try: async () => {
+                admit?.();
+                startAttempts += 1;
+                if (startAttempts === 1) {
+                  throw new Error('transient spawn failure');
+                }
+                const { spawn } = await import('node:child_process');
+                const child = spawn(process.execPath, [fakeMcpScript], {
+                  stdio: ['pipe', 'pipe', 'pipe'],
+                });
+                return {
+                  processHandle: { child },
+                  socketPath: undefined,
+                };
+              },
+              catch: (e) => (e instanceof Error ? e : new Error(String(e))),
+            }),
+        },
+      };
+      const runtime = ManagedRuntime.make(
+        Layer.succeed(Registry, registryService as unknown as typeof Registry.Service)
+      );
+
+      let activeDevice = 'dev-expected';
+      const callHost = async (method: string, params: Record<string, unknown>) => {
+        if (method !== 'verify-workflow-grant') throw new Error('unexpected host-rpc');
+        if (
+          !grantApproved ||
+          params.roleId !== allowedGrant.roleId ||
+          params.projectId !== allowedGrant.projectId ||
+          activeDevice !== allowedGrant.device
+        ) {
+          return { approved: false };
+        }
+        return { approved: true };
+      };
+
+      const baseFrame = {
+        id: 1,
+        kind: 'bind-session-mcp' as const,
+        workspaceId,
+        machineId,
+        sessionId,
+        userId: 'owner-1',
+        machineOwner: false,
+        requesterUserId: callerUserId,
+        projectId,
+        agentRoleId: roleId,
+        mcpServerIds: [mcpId],
+        encrypted: true,
+      };
+
+      // 1. Grant for another role, project, or device is refused.
+      await expect(
+        authorizeWorkflowChild(
+          runtime as unknown as import('./plugin-runtime').PluginRuntime,
+          callHost,
+          { ...baseFrame, agentRoleId: 'plugin:demo:other-role' },
+          root,
+          'mcpServers',
+          mcpId
+        )
+      ).rejects.toThrow();
+      await expect(
+        authorizeWorkflowChild(
+          runtime as unknown as import('./plugin-runtime').PluginRuntime,
+          callHost,
+          { ...baseFrame, projectId: 'proj-other' },
+          root,
+          'mcpServers',
+          mcpId
+        )
+      ).rejects.toThrow();
+      activeDevice = 'dev-other';
+      await expect(
+        authorizeWorkflowChild(
+          runtime as unknown as import('./plugin-runtime').PluginRuntime,
+          callHost,
+          baseFrame,
+          root,
+          'mcpServers',
+          mcpId
+        )
+      ).rejects.toThrow(/Workflow approval mismatch/);
+      activeDevice = 'dev-expected';
+
+      // 2. First start fails -> second attempt retries and succeeds (failure not cached).
+      const manager = createSessionMcpManager(callHost);
+      await expect(
+        manager.bindSessionMcp(
+          runtime as unknown as import('./plugin-runtime').PluginRuntime,
+          root,
+          baseFrame,
+          () => false
+        )
+      ).rejects.toThrow(/transient spawn failure/);
+      expect(startAttempts).toBe(1);
+
+      const bound = await manager.bindSessionMcp(
+        runtime as unknown as import('./plugin-runtime').PluginRuntime,
+        root,
+        baseFrame,
+        () => false
+      );
+      expect(startAttempts).toBe(2);
+      expect(bound).toHaveLength(1);
+      expect(bound[0]?.name).toBe(mcpId);
+
+      // 3. Withdrawn grant stops the next use even though binding was already cached.
+      leaseCurrent = false;
+      grantApproved = false;
+      await expect(
+        manager.bindSessionMcp(
+          runtime as unknown as import('./plugin-runtime').PluginRuntime,
+          root,
+          baseFrame,
+          () => false
+        )
+      ).rejects.toThrow(/Workflow approval withdrawn/);
+
+      await manager.releaseAllMcp();
+      await runtime.dispose();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

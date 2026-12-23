@@ -150,7 +150,7 @@ createRustPluginWorker({ approvePluginAction: async () => true });
             workspace_id: ws.clone(),
             machine_id: "m-1".to_string(),
             session_id: "sess-1".to_string(),
-            owner_user_id: Some("u-1".to_string()),
+            daemon_account_id: Some("u-1".to_string()),
             requester_user_id: "u-1".to_string(),
             project_id: None,
             agent_role_id: None,
@@ -218,7 +218,7 @@ createRustPluginWorker({ approvePluginAction: async () => true });
             workspace_id: ws.clone(),
             machine_id: machine_id.to_string(),
             session_id: "sess-1".to_string(),
-            owner_user_id: Some("u-1".to_string()),
+            daemon_account_id: Some("u-1".to_string()),
             requester_user_id: "u-1".to_string(),
             project_id: Some("proj-1".to_string()),
             agent_role_id: None,
@@ -347,6 +347,80 @@ createRustPluginWorker({ approvePluginAction: async () => true });
             err.message
         );
 
+        sup.shutdown();
+    }
+
+    #[test]
+    fn teammate_session_creator_is_not_machine_owner_and_unknown_account_is_not_owner() {
+        let shared_ws = WorkspaceId("ws-shared".to_string());
+        let local_ws = WorkspaceId("local".to_string());
+
+        // Teammate who created a session on a shared machine is NOT the machine owner.
+        assert!(!is_machine_owner(
+            &shared_ws,
+            "teammate-1",
+            Some("machine-owner-1")
+        ));
+        // Unknown daemon account is NEVER owner on a non-local workspace.
+        assert!(!is_machine_owner(&shared_ws, "local-host", None));
+        assert!(!is_machine_owner(&shared_ws, "teammate-1", None));
+        // Daemon's own verified account IS owner.
+        assert!(is_machine_owner(
+            &shared_ws,
+            "machine-owner-1",
+            Some("machine-owner-1")
+        ));
+        // Local workspace treats local-host as owner.
+        assert!(is_machine_owner(&local_ws, "local-host", None));
+
+        // Verify bind_session_mcp_mounts sends machineOwner=false for a teammate requester
+        // even when the teammate created the session, and worker refuses without a grant.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        let script = dir.path().join("mock-owner-check-worker.mjs");
+        fs::write(
+            &script,
+            r#"
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.kind === 'bind-session-mcp') {
+    if (!msg.machineOwner) {
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: false, code: 'forbidden', error: 'Workflow child forbidden' }) + '\n');
+    } else {
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: true, result: { servers: [] } }) + '\n');
+    }
+  } else if (msg.kind === 'shutdown') {
+    process.stdout.write(JSON.stringify({ id: msg.id, ok: true, result: { stopped: true } }) + '\n');
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .expect("write mock worker");
+
+        let sup = PluginWorkerSupervisor::default();
+        sup.set_worker_override_for_test(PathBuf::from("node"), script);
+        let ctx = test_ctx(&data_dir);
+        let teammate_req = PluginMcpTurnBindingRequest {
+            workspace_id: shared_ws,
+            machine_id: "m-1".to_string(),
+            session_id: "sess-teammate".to_string(),
+            daemon_account_id: Some("machine-owner-1".to_string()),
+            requester_user_id: "teammate-1".to_string(),
+            project_id: Some("proj-1".to_string()),
+            agent_role_id: Some("plugin:demo:role".to_string()),
+            mcp_server_ids: vec!["plugin:demo:mcp".to_string()],
+            turn_id: "asst-1".to_string(),
+            source_turn_id: "turn-1".to_string(),
+            is_child_session: false,
+        };
+        let err = sup
+            .bind_session_mcp_mounts(&ctx, &teammate_req, None)
+            .expect_err("teammate must be refused without grant");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
         sup.shutdown();
     }
 }

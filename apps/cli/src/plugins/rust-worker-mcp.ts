@@ -1,9 +1,5 @@
-import { existsSync } from 'node:fs';
-import path from 'node:path';
 import { Effect } from 'effect';
-import { pluginInitialRole } from '@lody/shared/plugins/machine-rpc';
 import type { ResolvedMcpServer } from '@lody/shared';
-import { SessionCreateReceipts } from './session-create-receipts';
 import type { PluginRuntime } from './plugin-runtime';
 import { Registry } from './workflow/plugin-registry';
 import {
@@ -13,6 +9,10 @@ import {
 } from './workflow/plugin-mcp-session';
 import { bindPluginToolMcp } from './workflow/plugin-tool-mcp';
 import type { SessionBackend } from '../session/session-backend';
+import {
+  authorizeWorkflowChild,
+  type WorkflowChildAuthorization,
+} from './rust-worker-workflow-auth';
 
 export type BindSessionMcpFrame = {
   id: number;
@@ -47,9 +47,12 @@ export type ReleaseSessionMcpFrame = {
 type McpBinding = {
   entry: ResolvedMcpServer;
   release: () => Promise<void>;
+  auth?: WorkflowChildAuthorization;
 };
 
-export function createSessionMcpManager() {
+export function createSessionMcpManager(
+  callHost: (method: string, params: Record<string, unknown>) => Promise<unknown>
+) {
   const sessionBindings = new Map<string, Map<string, Promise<McpBinding>>>();
   const activeTurnKeys = new Map<string, string>();
 
@@ -63,69 +66,6 @@ export function createSessionMcpManager() {
       sessionBindings.set(key, map);
     }
     return map;
-  };
-
-  const authorizeWorkflowChild = async (
-    runtime: PluginRuntime,
-    frame: BindSessionMcpFrame,
-    root: string,
-    kind: 'acpProviders' | 'mcpServers',
-    descriptorId: string
-  ) => {
-    if (frame.machineOwner) return undefined;
-    const pluginId = descriptorId.split(':')[1];
-    const prefix = `plugin-workflow:${pluginId}:`;
-    const receiptsPath = path.join(root, 'receipts.sqlite');
-    if (
-      !frame.encrypted ||
-      !frame.requesterUserId.startsWith(prefix) ||
-      !frame.projectId ||
-      !frame.agentRoleId ||
-      !pluginId ||
-      !existsSync(receiptsPath)
-    ) {
-      throw Object.assign(new Error('Workflow child forbidden'), { code: 'forbidden' });
-    }
-    const receipts = new SessionCreateReceipts(receiptsPath);
-    try {
-      if (
-        !receipts.matchesScope(frame.sessionId, {
-          workspaceId: frame.workspaceId,
-          callerUserId: frame.requesterUserId,
-          canonicalTargetKey: JSON.stringify([frame.machineId, frame.projectId]),
-          pluginId,
-        })
-      ) {
-        throw Object.assign(new Error('Workflow session receipt mismatch'), { code: 'forbidden' });
-      }
-      if (pluginInitialRole.parse(receipts.initialRole(frame.sessionId)).snapshot.id !== frame.agentRoleId) {
-        throw Object.assign(new Error('Workflow role mismatch'), { code: 'forbidden' });
-      }
-    } finally {
-      receipts.close();
-    }
-    const lease = await runtime.runPromise(
-      Effect.map(Registry, (r) => r.workflowLease(pluginId))
-    );
-    const installationId = frame.requesterUserId.slice(prefix.length);
-    if (!lease || lease.installationId !== installationId) {
-      throw Object.assign(new Error('Workflow grant unavailable'), { code: 'forbidden' });
-    }
-    const rows = await runtime.runPromise(Effect.map(Registry, (r) => r.workflow.catalog()));
-    const role = rows.find((g) => g.pluginId === pluginId)?.roles.get(frame.agentRoleId);
-    if (
-      !role ||
-      !(kind === 'acpProviders'
-        ? role.defaultProvider === descriptorId
-        : role.mcpServers.includes(descriptorId))
-    ) {
-      throw Object.assign(new Error('Workflow child not bound to approved role'), {
-        code: 'forbidden',
-      });
-    }
-    return () => {
-      if (!lease) throw new Error('Workflow grant revoked');
-    };
   };
 
   const makeWorkerTurnHistory = (
@@ -207,7 +147,7 @@ export function createSessionMcpManager() {
         const turn = frame.turn;
         const isCurrent = () => activeTurnKeys.get(sKey) === turnKey && !isShuttingDown();
         const history = makeWorkerTurnHistory(frame.sessionId, turn.turnId, isCurrent);
-        binding = bindPluginToolMcp(
+        const created: Promise<McpBinding> = bindPluginToolMcp(
           runtime,
           {
             turnId: turn.turnId,
@@ -228,8 +168,12 @@ export function createSessionMcpManager() {
               if (!isCurrent()) throw new Error('Plugin turn ended');
             },
           })
-        );
-        bindings.set(turnKey, binding);
+        ).catch((err) => {
+          if (bindings.get(turnKey) === created) bindings.delete(turnKey);
+          throw err;
+        });
+        bindings.set(turnKey, created);
+        binding = created;
       }
       servers.push((await binding).entry);
     }
@@ -240,16 +184,43 @@ export function createSessionMcpManager() {
         throw Object.assign(new Error('Workflow MCP unavailable'), { code: 'unavailable' });
       }
       let binding = bindings.get(id);
-      if (!binding) {
-        const admit = await authorizeWorkflowChild(runtime, frame, root, 'mcpServers', id);
-        binding = spawnWorkflowMcp(runtime, id, undefined, admit).then(async (child) =>
-          child.socketPath
-            ? await bindWorkflowHttp(id, child, child.socketPath)
-            : await bindWorkflowStdio(id, child)
-        );
-        bindings.set(id, binding);
+      if (binding) {
+        const resolved = await binding;
+        if (!frame.machineOwner) {
+          try {
+            if (resolved.auth) {
+              await resolved.auth.verifyStillCurrent();
+            } else {
+              await authorizeWorkflowChild(runtime, callHost, frame, root, 'mcpServers', id);
+            }
+          } catch (err) {
+            if (bindings.get(id) === binding) bindings.delete(id);
+            await resolved.release().catch(() => {});
+            throw err;
+          }
+        }
+        servers.push(resolved.entry);
+        continue;
       }
-      servers.push((await binding).entry);
+      const auth = await authorizeWorkflowChild(runtime, callHost, frame, root, 'mcpServers', id);
+      const created: Promise<McpBinding> = spawnWorkflowMcp(
+        runtime,
+        id,
+        undefined,
+        auth?.admitSync
+      )
+        .then(async (child) => {
+          const bound = child.socketPath
+            ? await bindWorkflowHttp(id, child, child.socketPath)
+            : await bindWorkflowStdio(id, child);
+          return { ...bound, auth };
+        })
+        .catch((err) => {
+          if (bindings.get(id) === created) bindings.delete(id);
+          throw err;
+        });
+      bindings.set(id, created);
+      servers.push((await created).entry);
     }
 
     return servers;

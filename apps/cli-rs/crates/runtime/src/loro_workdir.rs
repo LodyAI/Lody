@@ -982,11 +982,16 @@ pub(crate) async fn prepare_loro_turn_start(
             .filter(|s| !s.is_empty())
             .unwrap_or(&meta.agent_type)
             .to_string();
+        let daemon_account_id = deps
+            .backend
+            .as_ref()
+            .and_then(|b| b.control_plane().cached_authenticated_user_id())
+            .map(|u| u.0);
         let req = crate::plugin_workflow_provider::WorkflowProviderAcquireRequest {
             workspace_id: workspace_id.clone(),
             machine_id: deps.machine_id.0.clone(),
             session_id: meta.session_id.clone(),
-            owner_user_id: meta.owner_user_id.clone(),
+            daemon_account_id,
             requester_user_id: turn
                 .user_id
                 .clone()

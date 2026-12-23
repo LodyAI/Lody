@@ -1,12 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import path from 'node:path';
 import { Effect } from 'effect';
-import { pluginInitialRole } from '@lody/shared/plugins/machine-rpc';
-import { SessionCreateReceipts } from './session-create-receipts';
 import type { PluginRuntime } from './plugin-runtime';
 import { Registry } from './workflow/plugin-registry';
 import type { SessionProcessHandle } from '../session/session-sandbox';
+import { authorizeWorkflowChild } from './rust-worker-workflow-auth';
 
 export type AcquireWorkflowProviderFrame = {
   id: number;
@@ -37,66 +34,6 @@ export function createWorkflowProviderManager(
 ) {
   const activeLeases = new Map<string, { workspaceId: string; close: () => void }>();
 
-  const authorizeWorkflowChild = async (
-    runtime: PluginRuntime,
-    frame: AcquireWorkflowProviderFrame,
-    root: string,
-    descriptorId: string
-  ) => {
-    if (frame.machineOwner) return undefined;
-    const pluginId = descriptorId.split(':')[1];
-    const prefix = `plugin-workflow:${pluginId}:`;
-    const receiptsPath = path.join(root, 'receipts.sqlite');
-    if (
-      !frame.encrypted ||
-      !frame.requesterUserId.startsWith(prefix) ||
-      !frame.projectId ||
-      !frame.agentRoleId ||
-      !pluginId ||
-      !existsSync(receiptsPath)
-    ) {
-      throw Object.assign(new Error('Workflow child forbidden'), { code: 'forbidden' });
-    }
-    const receipts = new SessionCreateReceipts(receiptsPath);
-    try {
-      if (
-        !receipts.matchesScope(frame.sessionId, {
-          workspaceId: frame.workspaceId,
-          callerUserId: frame.requesterUserId,
-          canonicalTargetKey: JSON.stringify([frame.machineId, frame.projectId]),
-          pluginId,
-        })
-      ) {
-        throw Object.assign(new Error('Workflow session receipt mismatch'), { code: 'forbidden' });
-      }
-      if (
-        pluginInitialRole.parse(receipts.initialRole(frame.sessionId)).snapshot.id !==
-        frame.agentRoleId
-      ) {
-        throw Object.assign(new Error('Workflow role mismatch'), { code: 'forbidden' });
-      }
-    } finally {
-      receipts.close();
-    }
-    const lease = await runtime.runPromise(
-      Effect.map(Registry, (r) => r.workflowLease(pluginId))
-    );
-    const installationId = frame.requesterUserId.slice(prefix.length);
-    if (!lease || lease.installationId !== installationId) {
-      throw Object.assign(new Error('Workflow grant unavailable'), { code: 'forbidden' });
-    }
-    const rows = await runtime.runPromise(Effect.map(Registry, (r) => r.workflow.catalog()));
-    const role = rows.find((g) => g.pluginId === pluginId)?.roles.get(frame.agentRoleId);
-    if (!role || role.defaultProvider !== descriptorId) {
-      throw Object.assign(new Error('Workflow child not bound to approved role'), {
-        code: 'forbidden',
-      });
-    }
-    return () => {
-      if (!lease) throw new Error('Workflow grant revoked');
-    };
-  };
-
   const acquireProvider = async (
     runtime: PluginRuntime,
     root: string,
@@ -106,9 +43,7 @@ export function createWorkflowProviderManager(
       throw Object.assign(new Error('Workflow provider unavailable'), { code: 'unavailable' });
     }
     const rows = await runtime.runPromise(Effect.map(Registry, (r) => r.workflow.catalog()));
-    let providerId = frame.agentConfigId?.startsWith('plugin:')
-      ? frame.agentConfigId
-      : undefined;
+    let providerId = frame.agentConfigId?.startsWith('plugin:') ? frame.agentConfigId : undefined;
     if (!providerId && frame.agentRoleId?.startsWith('plugin:')) {
       for (const row of rows) {
         const role = row.roles.get(frame.agentRoleId);
@@ -131,8 +66,15 @@ export function createWorkflowProviderManager(
     const bind = await runtime.runPromise(
       Effect.map(Registry, (r) => r.workflow.provider(providerId, managedAgent))
     );
-    const admit = await authorizeWorkflowChild(runtime, frame, root, providerId);
-    admit?.();
+    const auth = await authorizeWorkflowChild(
+      runtime,
+      callHost,
+      frame,
+      root,
+      'acpProviders',
+      providerId
+    );
+    auth?.admitSync();
 
     const leaseId = randomUUID();
     const closeListeners = new Set<() => void>();

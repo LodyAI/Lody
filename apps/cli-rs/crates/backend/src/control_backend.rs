@@ -1539,6 +1539,10 @@ impl ControlPlanePort for ControlBackendPortAdapter {
         self.control.auth_and_access().has_local_auth_credential()
     }
 
+    fn cached_authenticated_user_id(&self) -> Option<UserId> {
+        self.control.auth_and_access().cached_user_id()
+    }
+
     fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
         if self.control.auth_and_access().has_local_auth_credential() == Some(false) {
             return Ok(None);

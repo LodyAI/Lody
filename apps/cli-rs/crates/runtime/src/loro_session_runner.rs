@@ -1612,14 +1612,17 @@ impl LoroSessionRunner {
         .await;
         let resolve_plugin_mcp = self.plugin_mcp_resolve.read().clone();
         if let Some(resolve_plugin_mcp) = resolve_plugin_mcp {
+            let daemon_account_id = self
+                .deps
+                .backend
+                .as_ref()
+                .and_then(|b| b.control_plane().cached_authenticated_user_id())
+                .map(|u| u.0);
             let plugin_req = crate::plugin_mcp::PluginMcpTurnBindingRequest {
                 workspace_id: workspace_id.clone(),
                 machine_id: self.deps.machine_id.0.clone(),
                 session_id: session_id.to_owned(),
-                owner_user_id: meta_fields
-                    .as_ref()
-                    .and_then(|m| m.get("userId").and_then(Value::as_str))
-                    .map(ToOwned::to_owned),
+                daemon_account_id,
                 requester_user_id: turn
                     .user_id
                     .clone()

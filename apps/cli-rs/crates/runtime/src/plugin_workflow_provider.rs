@@ -28,7 +28,8 @@ pub(crate) struct WorkflowProviderAcquireRequest {
     pub workspace_id: WorkspaceId,
     pub machine_id: String,
     pub session_id: String,
-    pub owner_user_id: Option<String>,
+    /// Verified account ID the daemon runs as (never synced session Meta `userId`).
+    pub daemon_account_id: Option<String>,
     pub requester_user_id: String,
     pub project_id: Option<String>,
     pub agent_role_id: Option<String>,
@@ -82,16 +83,19 @@ impl PluginWorkerSupervisor {
             None => (false, None),
         };
 
-        let owner_user_id = req.owner_user_id.as_deref().unwrap_or("local-host");
-        let machine_owner = req.requester_user_id == owner_user_id
-            || (req.owner_user_id.is_none() && req.requester_user_id == "local-host");
+        let worker_user_id = req.daemon_account_id.as_deref().unwrap_or("local-host");
+        let machine_owner = crate::plugin_mcp::is_machine_owner(
+            &req.workspace_id,
+            &req.requester_user_id,
+            req.daemon_account_id.as_deref(),
+        );
 
         let mut frame = json!({
             "kind": "workflow-provider-acquire",
             "workspaceId": req.workspace_id.0,
             "machineId": req.machine_id,
             "sessionId": req.session_id,
-            "userId": owner_user_id,
+            "userId": worker_user_id,
             "machineOwner": machine_owner,
             "requesterUserId": req.requester_user_id,
             "cliType": req.cli_type,
@@ -119,7 +123,7 @@ impl PluginWorkerSupervisor {
             }
         }
 
-        let res = self.send_and_wait(ctx, owner_user_id, frame, ACQUIRE_PROVIDER_TIMEOUT)?;
+        let res = self.send_and_wait(ctx, worker_user_id, frame, ACQUIRE_PROVIDER_TIMEOUT)?;
         let lease_id = res
             .get("leaseId")
             .and_then(Value::as_str)
@@ -193,23 +197,28 @@ pub(crate) fn resolve_workflow_provider_for_runner_turn(
     encrypted_root_resolver: &Arc<RwLock<Option<Arc<dyn EncryptedPluginRootResolver>>>>,
     req: &WorkflowProviderAcquireRequest,
 ) -> PortResult<WorkflowProviderLease> {
-    let is_encrypted = matches!(
-        e2ee_gateway.workspace_security_mode(&req.workspace_id),
-        Ok(WorkspaceSecurityMode::Encrypted { .. })
-    );
-    let encrypted_root: Option<PathBuf> = if is_encrypted {
-        let resolver = encrypted_root_resolver.read().clone();
-        match resolver.and_then(|r| r.encrypted_plugin_root(&req.workspace_id).ok().flatten()) {
-            Some(root) => Some(root),
-            None => {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "Encrypted plugin root unavailable for workflow provider",
-                ));
+    let encrypted_root: Option<PathBuf> = match e2ee_gateway
+        .workspace_security_mode(&req.workspace_id)
+    {
+        Ok(WorkspaceSecurityMode::Plaintext) => None,
+        Ok(WorkspaceSecurityMode::Encrypted { .. }) => {
+            let resolver = encrypted_root_resolver.read().clone();
+            match resolver.and_then(|r| r.encrypted_plugin_root(&req.workspace_id).ok().flatten()) {
+                Some(root) => Some(root),
+                None => {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Encrypted plugin root unavailable for workflow provider",
+                    ));
+                }
             }
         }
-    } else {
-        None
+        Ok(WorkspaceSecurityMode::Unknown) | Err(_) => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "Workspace security mode unavailable for workflow provider",
+            ));
+        }
     };
 
     worker.acquire_workflow_provider(ctx, req, encrypted_root.as_deref())

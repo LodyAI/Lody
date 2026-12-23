@@ -23,7 +23,8 @@ pub(crate) struct PluginMcpTurnBindingRequest {
     pub workspace_id: WorkspaceId,
     pub machine_id: String,
     pub session_id: String,
-    pub owner_user_id: Option<String>,
+    /// Verified account ID the daemon runs as (never synced session Meta `userId`).
+    pub daemon_account_id: Option<String>,
     pub requester_user_id: String,
     pub project_id: Option<String>,
     pub agent_role_id: Option<String>,
@@ -31,6 +32,24 @@ pub(crate) struct PluginMcpTurnBindingRequest {
     pub turn_id: String,
     pub source_turn_id: String,
     pub is_child_session: bool,
+}
+
+/// Determines whether `requester_user_id` is the daemon's own verified machine owner.
+///
+/// Never uses synced session Meta `userId` (the session creator). For the `"local"` workspace
+/// the local host is the owner; for every other workspace, the requester must match the
+/// daemon's own verified account ID, and an unknown account is never treated as owner.
+pub(crate) fn is_machine_owner(
+    workspace_id: &WorkspaceId,
+    requester_user_id: &str,
+    daemon_account_id: Option<&str>,
+) -> bool {
+    let known_account = daemon_account_id.filter(|id| !id.is_empty());
+    if workspace_id.0 == "local" {
+        return requester_user_id == "local-host"
+            || known_account.is_some_and(|id| requester_user_id == id);
+    }
+    known_account.is_some_and(|id| requester_user_id == id)
 }
 
 fn has_plugin_catalog_file(plugin_root: &Path) -> bool {
@@ -181,16 +200,19 @@ impl PluginWorkerSupervisor {
             return Ok(Vec::new());
         }
 
-        let owner_user_id = req.owner_user_id.as_deref().unwrap_or("local-host");
-        let machine_owner = req.requester_user_id == owner_user_id
-            || (req.owner_user_id.is_none() && req.requester_user_id == "local-host");
+        let worker_user_id = req.daemon_account_id.as_deref().unwrap_or("local-host");
+        let machine_owner = is_machine_owner(
+            &req.workspace_id,
+            &req.requester_user_id,
+            req.daemon_account_id.as_deref(),
+        );
 
         let mut frame = json!({
             "kind": "bind-session-mcp",
             "workspaceId": req.workspace_id.0,
             "machineId": req.machine_id,
             "sessionId": req.session_id,
-            "userId": owner_user_id,
+            "userId": worker_user_id,
             "machineOwner": machine_owner,
             "requesterUserId": req.requester_user_id,
             "mcpServerIds": plugin_mcp_ids,
@@ -216,7 +238,7 @@ impl PluginWorkerSupervisor {
             }
         }
 
-        match self.send_and_wait(ctx, owner_user_id, frame, BIND_MCP_TIMEOUT) {
+        match self.send_and_wait(ctx, worker_user_id, frame, BIND_MCP_TIMEOUT) {
             Ok(val) => parse_worker_mcp_mounts(&val),
             Err(err) => {
                 if workflow_selected || err.kind != PortErrorKind::Unavailable {
@@ -279,29 +301,37 @@ pub(crate) fn resolve_plugin_mcp_for_runner_turn(
             .agent_role_id
             .as_deref()
             .is_some_and(|r| r.starts_with("plugin:"));
-    let is_encrypted = matches!(
-        e2ee_gateway.workspace_security_mode(&req.workspace_id),
-        Ok(WorkspaceSecurityMode::Encrypted { .. })
-    );
-    let encrypted_root: Option<PathBuf> = if is_encrypted {
-        if req.is_child_session && !workflow_selected {
-            return Ok(Vec::new());
-        }
-        let resolver = encrypted_root_resolver.read().clone();
-        match resolver.and_then(|r| r.encrypted_plugin_root(&req.workspace_id).ok().flatten()) {
-            Some(root) => Some(root),
-            None => {
-                if workflow_selected {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "Encrypted plugin root unavailable for workflow MCP server",
-                    ));
-                }
+    let encrypted_root: Option<PathBuf> = match e2ee_gateway
+        .workspace_security_mode(&req.workspace_id)
+    {
+        Ok(WorkspaceSecurityMode::Plaintext) => None,
+        Ok(WorkspaceSecurityMode::Encrypted { .. }) => {
+            if req.is_child_session && !workflow_selected {
                 return Ok(Vec::new());
             }
+            let resolver = encrypted_root_resolver.read().clone();
+            match resolver.and_then(|r| r.encrypted_plugin_root(&req.workspace_id).ok().flatten()) {
+                Some(root) => Some(root),
+                None => {
+                    if workflow_selected {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Encrypted plugin root unavailable for workflow MCP server",
+                        ));
+                    }
+                    return Ok(Vec::new());
+                }
+            }
         }
-    } else {
-        None
+        Ok(WorkspaceSecurityMode::Unknown) | Err(_) => {
+            if workflow_selected {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Workspace security mode unavailable for workflow MCP server",
+                ));
+            }
+            return Ok(Vec::new());
+        }
     };
 
     worker.bind_session_mcp_mounts(ctx, req, encrypted_root.as_deref())
