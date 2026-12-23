@@ -31,7 +31,7 @@ movement.
 - A mouse drag on the title always starts the row's drag, because dragging a
   conversation into a composer mentions it. An earlier mouse swipe here took the
   sideways pull a mention drag starts with, so most such drags slid the title
-  instead.
+  instead ([LodyAI/Lody#5092](https://github.com/LodyAI/Lody/pull/5092)).
 - Enable automatic movement on desktop rows. Reduced-motion users see a
   stationary title but can still swipe it manually.
 - Keep the implementation in the shared session row so Workspace and chat
