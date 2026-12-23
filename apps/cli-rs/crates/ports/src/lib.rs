@@ -17,6 +17,7 @@ pub mod identity;
 pub mod machine_monitor;
 pub mod monitor_lease;
 pub mod operations;
+pub mod project_history;
 pub mod session_fork;
 pub mod session_history;
 pub mod session_title_goal;
@@ -157,26 +158,26 @@ pub use execution::{
     AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
     AcpConfigOptionChoice, AcpConfigOptionSummary, AcpEventSink, AcpForkRequest, AcpInboundEvent,
     AcpLauncherPort, AcpModeSummary, AcpModelSummary, AcpNativeActivity,
-    AcpObservedSessionCapabilities, AcpPromptBlock, AcpProtocolVersion, AcpSessionArchiveMode,
-    AcpSessionArchiveOutcome, AcpSessionPort, AcpSessionStartupConfig, AcpSpawnSpec,
-    ActiveInvocationContext, AgentConfigRecord, ArtifactRegistryPort, AutomationHostOps,
-    AutomationProgramContext, AutomationProgramEvaluation, AutomationSandboxPort, BranchListPage,
-    BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery,
-    BrowseEntryHints, BrowseRootsInfo, CHILD_CREDENTIAL_ENV_BLOCKLIST, CheckoutBranchOutcome,
-    CustomCommandSpec, DirectoryChildEntry, DirectoryListPage, FileSearchResult,
-    GitHostInstanceDescriptor, GithubMergeQueueFailure, GithubPollError, GithubPollerClientPort,
-    GithubPullRequestSnapshot, GithubWorkflowRunItem, GithubWorkflowRunsSnapshot,
-    InstalledArtifact, LocalProjectGitSummary, LocalProjectRemovalPreflight,
-    LocalProjectWorktreeCleanupItem, ManagedArtifactSource, McpEnvVar, McpHttpHeader,
-    McpServerMount, McpServerTransport, PermissionDecision, PiExtensionDiscovery, PiExtensionEntry,
-    PreparedProjectAdd, PreviewCandidateRecord, ProjectFileReadResult, ProjectLocalMemberProbe,
-    ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
-    PtyPort, RemoteRepoRef, ScannedFileEntry, ScannedFileIndex, SteerVerdict,
-    TERMINAL_MAX_PER_SESSION, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
-    TerminalOpenSpec, TerminalOutboundEvent, TerminalSnapshot, UnavailableAutomationSandbox,
-    UnavailableGithubPollerClient, UnavailablePtyPort, WorkspaceDiffGitResult,
-    WorkspaceDiffLineCounts, WorkspaceDiffSummary, WorkspaceDiffSummaryScope, WorktreeLease,
-    WorktreePort,
+    AcpObservedSessionCapabilities, AcpPromptBlock, AcpProtocolVersion, AcpRuntimeUpdate,
+    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort, AcpSessionStartupConfig,
+    AcpSpawnSpec, ActiveInvocationContext, AgentConfigRecord, ArtifactRegistryPort,
+    AutomationHostOps, AutomationProgramContext, AutomationProgramEvaluation,
+    AutomationSandboxPort, BranchListPage, BranchListQuery, BrowseDirectoryEntry,
+    BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo,
+    CHILD_CREDENTIAL_ENV_BLOCKLIST, CheckoutBranchOutcome, CustomCommandSpec, DirectoryChildEntry,
+    DirectoryListPage, FileSearchResult, GitHostInstanceDescriptor, GithubMergeQueueFailure,
+    GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot, GithubWorkflowRunItem,
+    GithubWorkflowRunsSnapshot, InstalledArtifact, LocalProjectGitSummary,
+    LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, ManagedArtifactSource,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision,
+    PiExtensionDiscovery, PiExtensionEntry, PreparedProjectAdd, PreviewCandidateRecord,
+    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
+    ProjectSkillsListing, ProjectSubmoduleProbe, PtyPort, RemoteRepoRef, ScannedFileEntry,
+    ScannedFileIndex, SteerVerdict, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
+    TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec, TerminalOutboundEvent,
+    TerminalSnapshot, UnavailableAutomationSandbox, UnavailableGithubPollerClient,
+    UnavailablePtyPort, WorkspaceDiffGitResult, WorkspaceDiffLineCounts, WorkspaceDiffSummary,
+    WorkspaceDiffSummaryScope, WorktreeLease, WorktreePort,
 };
 pub use identity::{
     AnchorSyncStatus, CapabilitySet, LocalProjectId, MAX_MACHINE_ID_LENGTH, MachineId,
@@ -200,6 +201,9 @@ pub use operations::{
     OperationItemError, OperationItemRecord, OperationItemStatus, OperationKind, OperationState,
     SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
     extract_frozen_source_turn_id, format_iso_millis, operation_retry_identity_matches,
+};
+pub use project_history::{
+    ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider, ProjectHistoryRequest,
 };
 pub use session_fork::{
     SessionForkDisposition, SessionForkError, SessionForkErrorCode, SessionForkPort,

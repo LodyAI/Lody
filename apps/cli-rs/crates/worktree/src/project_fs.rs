@@ -1247,40 +1247,15 @@ fn add_skill_from_dir(
     Ok("added")
 }
 
-fn scan_skill_group(
-    root_real: &Path,
+fn scan_skill_group_at(
+    boundary_root: &Path,
     scope: &str,
-    skill_dir: &str,
+    group_dir: String,
+    group_real: PathBuf,
+    group_symlink: bool,
     fp_parts: &mut Vec<SkillFingerprintPart>,
 ) -> PortResult<Option<ScannedSkillGroup>> {
-    let group_dir = normalize_skill_scan_dir(skill_dir)?;
-    if has_blocked_git_segment(&group_dir) {
-        return Ok(None);
-    }
-    let Some(group_path) = resolve_safe_lexical_subpath(root_real, &group_dir, false) else {
-        return Ok(None);
-    };
-    let Some(resolved_group) = resolve_entry_within_root(root_real, &group_path)? else {
-        return Ok(None);
-    };
-    let ResolvedEntry::Inside {
-        real_path: group_real,
-        meta: group_meta,
-        is_symlink: group_symlink,
-    } = resolved_group
-    else {
-        return Ok(Some(ScannedSkillGroup {
-            scope: scope.to_string(),
-            dir: group_dir,
-            candidates: Vec::new(),
-            truncated: false,
-            skipped_external_symlinks: 1,
-        }));
-    };
-    if !group_meta.is_dir() {
-        return Ok(None);
-    }
-    if let Some(rel) = to_project_relative_string(root_real, &group_real)
+    if let Some(rel) = to_project_relative_string(boundary_root, &group_real)
         && has_blocked_git_segment(&rel)
     {
         return Ok(None);
@@ -1290,7 +1265,7 @@ fn scan_skill_group(
     let mut skipped_external = 0usize;
 
     if add_skill_from_dir(
-        root_real,
+        boundary_root,
         scope,
         &group_dir,
         &group_dir,
@@ -1323,7 +1298,8 @@ fn scan_skill_group(
         if has_blocked_git_segment(&display_dir) {
             continue;
         }
-        let Some(resolved_child) = resolve_entry_within_root(root_real, &group_real.join(&name))?
+        let Some(resolved_child) =
+            resolve_entry_within_root(boundary_root, &group_real.join(&name))?
         else {
             continue;
         };
@@ -1339,14 +1315,14 @@ fn scan_skill_group(
         if !child_meta.is_dir() {
             continue;
         }
-        if let Some(rel) = to_project_relative_string(root_real, &child_real)
+        if let Some(rel) = to_project_relative_string(boundary_root, &child_real)
             && has_blocked_git_segment(&rel)
         {
             continue;
         }
 
         let add_res = add_skill_from_dir(
-            root_real,
+            boundary_root,
             scope,
             &group_dir,
             &display_dir,
@@ -1389,7 +1365,7 @@ fn scan_skill_group(
                 continue;
             }
             let Some(resolved_nested) =
-                resolve_entry_within_root(root_real, &child_real.join(&nested_name))?
+                resolve_entry_within_root(boundary_root, &child_real.join(&nested_name))?
             else {
                 continue;
             };
@@ -1405,13 +1381,13 @@ fn scan_skill_group(
             if !nested_meta.is_dir() {
                 continue;
             }
-            if let Some(rel) = to_project_relative_string(root_real, &nested_real)
+            if let Some(rel) = to_project_relative_string(boundary_root, &nested_real)
                 && has_blocked_git_segment(&rel)
             {
                 continue;
             }
             if add_skill_from_dir(
-                root_real,
+                boundary_root,
                 scope,
                 &group_dir,
                 &nested_display,
@@ -1437,6 +1413,83 @@ fn scan_skill_group(
         truncated,
         skipped_external_symlinks: skipped_external,
     }))
+}
+
+fn scan_skill_group(
+    root_real: &Path,
+    scope: &str,
+    skill_dir: &str,
+    fp_parts: &mut Vec<SkillFingerprintPart>,
+) -> PortResult<Option<ScannedSkillGroup>> {
+    let group_dir = normalize_skill_scan_dir(skill_dir)?;
+    if has_blocked_git_segment(&group_dir) {
+        return Ok(None);
+    }
+    let Some(group_path) = resolve_safe_lexical_subpath(root_real, &group_dir, false) else {
+        return Ok(None);
+    };
+    let Some(resolved_group) = resolve_entry_within_root(root_real, &group_path)? else {
+        return Ok(None);
+    };
+    let ResolvedEntry::Inside {
+        real_path: group_real,
+        meta: group_meta,
+        is_symlink: group_symlink,
+    } = resolved_group
+    else {
+        return Ok(Some(ScannedSkillGroup {
+            scope: scope.to_string(),
+            dir: group_dir,
+            candidates: Vec::new(),
+            truncated: false,
+            skipped_external_symlinks: 1,
+        }));
+    };
+    if !group_meta.is_dir() {
+        return Ok(None);
+    }
+    scan_skill_group_at(
+        root_real,
+        scope,
+        group_dir,
+        group_real,
+        group_symlink,
+        fp_parts,
+    )
+}
+
+fn scan_override_skill_group(
+    scope: &str,
+    rel_dir: &str,
+    override_path: &Path,
+    fp_parts: &mut Vec<SkillFingerprintPart>,
+) -> PortResult<Option<(PathBuf, ScannedSkillGroup)>> {
+    let group_dir = normalize_skill_scan_dir(rel_dir)?;
+    let Ok(sym_meta) = fs::symlink_metadata(override_path) else {
+        return Ok(None);
+    };
+    let is_symlink = sym_meta.file_type().is_symlink();
+    let Ok(group_real) = fs::canonicalize(override_path) else {
+        return Ok(None);
+    };
+    let Ok(real_meta) = fs::metadata(&group_real) else {
+        return Ok(None);
+    };
+    if !real_meta.is_dir() {
+        return Ok(None);
+    }
+    let Some(group) = scan_skill_group_at(
+        &group_real,
+        scope,
+        group_dir,
+        group_real.clone(),
+        is_symlink,
+        fp_parts,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((group_real, group)))
 }
 
 fn unquote_frontmatter_scalar(raw: &str) -> String {
@@ -1860,6 +1913,8 @@ pub fn list_project_skills(
 pub fn list_global_skills(
     home_dir: &Path,
     known_fingerprint: Option<&str>,
+    data_dir: Option<&Path>,
+    magpie_gateway_url: Option<&str>,
 ) -> PortResult<ProjectSkillsListing> {
     let home_real = fs::canonicalize(home_dir)
         .map_err(|e| PortError::new(PortErrorKind::NotFound, e.to_string()))?;
@@ -1887,6 +1942,33 @@ pub fn list_global_skills(
                 Ok(None) => {}
                 Err(err) => outcomes.push(ScannedGroupOutcome::Error(ProjectSkillGroupEntry {
                     scope: scope.to_string(),
+                    dir: display_dir,
+                    skills: Vec::new(),
+                    truncated: false,
+                    skipped_external_symlinks: None,
+                    error: Some(err.message),
+                })),
+            }
+        }
+    }
+
+    if let Some(gateway) = magpie_gateway_url {
+        let resolved_data_dir = data_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home_real.join(".lody"));
+        for (rel_dir, target_path) in crate::magpie_skills::magpie_codex_skill_targets(
+            &home_real,
+            &resolved_data_dir,
+            gateway,
+        )? {
+            let display_dir = format!("~/{rel_dir}");
+            match scan_override_skill_group("global", &rel_dir, &target_path, &mut fp_parts) {
+                Ok(Some((root_real, group))) => {
+                    outcomes.push(ScannedGroupOutcome::Scanned { root_real, group })
+                }
+                Ok(None) => {}
+                Err(err) => outcomes.push(ScannedGroupOutcome::Error(ProjectSkillGroupEntry {
+                    scope: "global".to_string(),
                     dir: display_dir,
                     skills: Vec::new(),
                     truncated: false,
@@ -1981,4 +2063,89 @@ pub fn resolve_session_worktree_path(
         .join(repo_id)
         .join("worktrees")
         .join(sanitized_sid))
+}
+
+#[cfg(test)]
+mod magpie_skills_tests {
+    use super::*;
+
+    #[test]
+    fn list_global_skills_scans_magpie_codex_entries_with_profile_precedence_and_loopback_check() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home_dir = fs::canonicalize(temp.path()).expect("canonicalize");
+        let data_dir = home_dir.join(".lody-test");
+        let gateway = "http://127.0.0.1:3425";
+
+        for name in ["magpie-skills", "magpie-setup", "personal"] {
+            let dir = home_dir.join(".codex/skills").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\n---\nSynthetic."),
+            )
+            .unwrap();
+        }
+
+        // Without magpieGatewayUrl, none of ~/.codex/skills/* are returned.
+        let normal = list_global_skills(&home_dir, None, None, None).expect("normal");
+        assert!(normal.groups.is_empty());
+
+        // With magpieGatewayUrl, only magpie-setup and magpie-skills are returned (not personal).
+        let scoped = list_global_skills(
+            &home_dir,
+            normal.content_fingerprint.as_deref(),
+            Some(&data_dir),
+            Some(gateway),
+        )
+        .expect("scoped");
+        let abs_paths: Vec<String> = scoped
+            .groups
+            .iter()
+            .flat_map(|g| g.skills.iter().filter_map(|s| s.absolute_path.clone()))
+            .collect();
+        assert_eq!(
+            abs_paths,
+            vec![
+                home_dir
+                    .join(".codex/skills/magpie-setup/SKILL.md")
+                    .to_string_lossy()
+                    .into_owned(),
+                home_dir
+                    .join(".codex/skills/magpie-skills/SKILL.md")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]
+        );
+
+        // Profile-local override takes precedence over native ~/.codex/skills.
+        let key = &sha256_hex(gateway.as_bytes())[..24];
+        let local_setup = data_dir
+            .join("magpie")
+            .join(key)
+            .join("codex/skills/magpie-setup");
+        fs::create_dir_all(&local_setup).unwrap();
+        fs::write(local_setup.join("SKILL.md"), "Profile-specific setup.").unwrap();
+
+        let changed = list_global_skills(
+            &home_dir,
+            scoped.content_fingerprint.as_deref(),
+            Some(&data_dir),
+            Some(gateway),
+        )
+        .expect("changed");
+        assert_eq!(
+            changed.groups[0].skills[0].absolute_path.as_deref(),
+            Some(local_setup.join("SKILL.md").to_string_lossy().as_ref())
+        );
+
+        // Non-loopback gateway URL is rejected.
+        let err = list_global_skills(
+            &home_dir,
+            None,
+            Some(&data_dir),
+            Some("https://evil.example.com"),
+        )
+        .expect_err("non-loopback must fail");
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+    }
 }

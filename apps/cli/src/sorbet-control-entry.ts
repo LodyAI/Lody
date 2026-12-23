@@ -1,0 +1,96 @@
+/*
+ * One-shot bridge from the Rust daemon to `@sorbetai/control`: one JSON command on
+ * stdin, one JSON reply on stdout. Sorbet owns its store's format, locking and
+ * migration, so the Rust daemon asks Sorbet's own library instead of parsing files.
+ *
+ * The caller has already authorized the request and resolved the Agent config.
+ * Custom Provider writes never arrive here: they go to the shared Sorbet service.
+ */
+import { realpathSync } from 'node:fs';
+import { text } from 'node:stream/consumers';
+import { fileURLToPath } from 'node:url';
+import type { AgentConfigId, MachineId } from '@lody/shared';
+import { SorbetRemoteControlOperationSchema } from '@lody/shared/local-machine-rpc';
+import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
+import { getSorbetDataDirectory, readSorbetStore } from '@/lib/sorbet-store-mirror';
+
+export const SORBET_STORE_MIRROR_METHOD = 'store-mirror';
+
+const configId = 'sorbet-control' as AgentConfigId;
+const machineId = 'local' as MachineId;
+
+export async function runSorbetControlCommand(raw: {
+  method: string;
+  params?: Record<string, unknown>;
+}): Promise<unknown> {
+  if (raw.method === SORBET_STORE_MIRROR_METHOD) {
+    return await readSorbetStore(getSorbetDataDirectory());
+  }
+  const machineWide = raw.method.startsWith('sorbet/host-settings-');
+  const operation = SorbetRemoteControlOperationSchema.parse({
+    method: raw.method,
+    params: { ...raw.params, ...(machineWide ? {} : { configId }) },
+  });
+  const sorbet = createSorbetCredentialsHandler(
+    {
+      getAgentConfigForMachineLaunch: async () =>
+        ({ id: configId, machineId, cliType: 'builtin', agentType: 'sorbet' }) as never,
+    },
+    machineId
+  );
+  const type = operation.method;
+  switch (operation.method) {
+    case 'sorbet/credentials-list':
+      return { type, ...(await sorbet.listWithCatalog(configId)) };
+    case 'sorbet/credentials-logout':
+      await sorbet.logout(configId, operation.params.providerId);
+      return { type };
+    case 'sorbet/providers-list':
+      return { type, providers: await sorbet.listProviders(configId) };
+    case 'sorbet/providers-refresh':
+      await sorbet.refreshProviders(configId, operation.params.providerId);
+      return { type };
+    case 'sorbet/models-list':
+      return { type, models: await sorbet.listModels(configId, operation.params.providerId) };
+    case 'sorbet/host-settings-get':
+      return {
+        type,
+        settings: await sorbet.getHostSettings({
+          includeHarnessFeedback: operation.params.includeHarnessFeedback === true,
+          includeLocale: operation.params.includeLocale === true,
+          includeTools: operation.params.includeTools === true,
+        }),
+      };
+    case 'sorbet/host-settings-update':
+      return {
+        type,
+        settings: await sorbet.updateHostSettings(operation.params.patch, undefined, {
+          includeLocale: operation.params.includeLocale === true,
+          includeTools: operation.params.includeTools === true,
+        }),
+      };
+    default:
+      throw new Error(`Unsupported Sorbet control method: ${type}`);
+  }
+}
+
+async function main() {
+  // stdout carries only the reply.
+  console.log = console.error;
+  console.info = console.error;
+  let reply: { ok: true; result: unknown } | { ok: false; error: string };
+  try {
+    reply = {
+      ok: true,
+      result: await runSorbetControlCommand(JSON.parse(await text(process.stdin))),
+    };
+  } catch (error) {
+    reply = { ok: false, error: error instanceof Error ? error.name : 'Error' };
+  }
+  // Provider clients may leave timers behind; the reply is the end of this process.
+  process.stdout.write(`${JSON.stringify(reply)}\n`, () => process.exit(0));
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
+}

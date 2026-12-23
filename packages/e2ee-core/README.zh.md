@@ -171,7 +171,7 @@ pnpm --filter @lody/e2ee-core test        # 包含公开文档测试
 pnpm --filter @lody/e2ee-core check:docs  # 公开导出、命名空间与 service 成员
 ```
 
-测试使用固定的合成向量、真实 SQLite、真实 P-384、ML-DSA-65、X-Wing HPKE 和子进程。`test/generate-*.py` 用于重新生成合成向量，但[账本冻结](INVARIANTS.md)后绝不重新生成 `ledger-v2-vector.json`。
+测试使用固定的合成向量、真实 SQLite、真实 P-384、ML-DSA-65、X-Wing HPKE 和子进程。`test/generate-*.py` 用于重新生成合成向量，但[账本冻结](INVARIANTS.md)后绝不重新生成 `ledger-v2-vector.json`。`ledger-rejections-v1-vector.json` 在该链之后追加记录，每条只违反 formats-v1 §2–§4 的一条规则；新增账本规则时在此补用例。`pq-boundary-vector.json` 收录公开的 ML-DSA-65、ML-KEM-768 与 P-384 边界用例，由 `test/select-pq-boundary-vectors.py` 选取。
 
 
 Streams 适配器与 Lab 使用当前 workspace catalog 版本。Node 宿主可共用

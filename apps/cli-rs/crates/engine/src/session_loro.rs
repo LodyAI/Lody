@@ -337,7 +337,7 @@ pub(crate) fn parse_meta_session_info(
         .flatten();
     let gitlab_base_url = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("baseUrl")));
     let gitlab_repo_path = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("repoPath")));
-    let acp_session_id = non_empty_trimmed_str(fields.get("acpSessionId"));
+    let acp_session_id = external_history::resumable_acp_session_id(fields);
     let history_backend = non_empty_trimmed_str(fields.get("historyBackend"));
     let message_queue_updated_at = fields
         .get("messageQueueUpdatedAt")
@@ -553,12 +553,14 @@ use roost::{
 };
 
 mod admission;
+pub(crate) mod external_history;
 mod late_repair;
 mod meta_scan;
 pub(crate) use meta_scan::LifecycleScans;
 pub(crate) use meta_scan::visit_active_sessions_once;
 mod prepared_history;
 mod queue;
+mod subagent_events;
 mod system_notice;
 mod write;
 
@@ -1176,6 +1178,48 @@ fn mutate_roost_session_entries_locked(
             )?;
             Ok(None)
         }
+        LoroSessionDocMutation::ApplySubagentEvent {
+            assistant_id,
+            event,
+            now_ms,
+        } => {
+            let mut entries: Vec<Value> = roost_read_stored_entries(hub, workspace_id, session_id)?
+                .into_iter()
+                .map(|stored| stored.entry)
+                .collect();
+            if let Some((target_idx, _)) = subagent_events::apply_subagent_event_to_entries(
+                &mut entries,
+                assistant_id.as_deref(),
+                event,
+                *now_ms,
+            ) && let Some(target_id) = entries
+                .get(target_idx)
+                .and_then(|e| e.get("id"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                && let Some(updated_items) = entries
+                    .get(target_idx)
+                    .and_then(|e| e.get("items"))
+                    .cloned()
+            {
+                let _updated = roost_update_entry_by_id_locked(
+                    hub,
+                    workspace_id,
+                    session_id,
+                    &target_id,
+                    |found| {
+                        if let Some(obj) = found.as_object_mut() {
+                            obj.insert("items".to_string(), updated_items.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    doc_guard,
+                )?;
+            }
+            Ok(None)
+        }
         LoroSessionDocMutation::FinishAssistantTurn {
             assistant_id,
             ended_at,
@@ -1371,6 +1415,11 @@ fn mutate_roost_session_entries_locked(
                 doc_guard,
             )
         }
+        // Imports always create Loro histories, in both engines.
+        LoroSessionDocMutation::ImportExternalHistory { .. } => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "History import needs a Loro session.",
+        )),
     }
 }
 
@@ -1430,6 +1479,7 @@ pub(crate) fn mutate_loro_session_doc(
     if matches!(
         mutation,
         LoroSessionDocMutation::EnsurePreparedHistoryEntries { .. }
+            | LoroSessionDocMutation::ImportExternalHistory { .. }
     ) {
         hub.ensure_room(
             workspace_id,
@@ -1729,6 +1779,44 @@ pub(crate) fn mutate_loro_session_doc(
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
         }
+        LoroSessionDocMutation::ApplySubagentEvent {
+            assistant_id,
+            event,
+            now_ms,
+        } => {
+            let mut entries: Vec<Value> = (0..history.len())
+                .filter_map(|idx| history.get(idx))
+                .map(|val| loro_to_json(&val.get_deep_value()))
+                .collect();
+            if let Some((target_idx, item_idx)) = subagent_events::apply_subagent_event_to_entries(
+                &mut entries,
+                assistant_id.as_deref(),
+                event,
+                *now_ms,
+            ) && let Some(updated_item) = entries
+                .get(target_idx)
+                .and_then(|e| e.get("items"))
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(item_idx))
+                && let Some(ValueOrContainer::Container(c)) = history.get(target_idx)
+                && let Ok(map) = c.into_map()
+            {
+                let items = get_or_create_items_list(&map)?;
+                let val = json_to_loro_value(updated_item);
+                if item_idx < items.len() {
+                    items
+                        .delete(item_idx, 1)
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    items
+                        .insert(item_idx, val)
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                } else {
+                    items
+                        .push(val)
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+            }
+        }
         LoroSessionDocMutation::SetAssistantAcpTurnId {
             assistant_id,
             acp_turn_id,
@@ -1947,6 +2035,22 @@ pub(crate) fn mutate_loro_session_doc(
                     returned_id = Some(id.to_string());
                 }
             }
+        }
+        LoroSessionDocMutation::ImportExternalHistory {
+            expected_turns,
+            replace,
+            turns,
+            cursor,
+            runtime_config,
+        } => {
+            external_history::write(
+                &doc,
+                *expected_turns,
+                *replace,
+                turns,
+                cursor,
+                runtime_config.as_ref(),
+            )?;
         }
     }
 

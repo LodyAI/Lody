@@ -596,8 +596,18 @@ pub(crate) fn run_authenticate_acp(
             .artifacts
             .authenticate_acp(cfg.as_ref(), request, on_progress)?;
     if outcome.disposition == "authenticated"
-        && let lody_ports::AcpAuthenticateAction::Start { config_id, .. } = &request.action
+        && let lody_ports::AcpAuthenticateAction::Start {
+            config_id,
+            method_id,
+        } = &request.action
     {
+        if outcome.agent_type == "sorbet" {
+            crate::sorbet_rpc::after_sorbet_sign_in(
+                runtime,
+                &request.workspace_id,
+                method_id.as_deref(),
+            );
+        }
         let refresh_req = lody_ports::AcpCapabilityRefreshRequest {
             workspace_id: request.workspace_id.clone(),
             config_id: config_id.clone(),

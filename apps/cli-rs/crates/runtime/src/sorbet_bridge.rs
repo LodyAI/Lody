@@ -594,6 +594,7 @@ pub fn build_sorbet_control_command(
     method: &str,
     params: &Value,
 ) -> PortResult<(SorbetControlCommand, bool)> {
+    let flag = |key: &str| params.get(key).and_then(Value::as_bool).unwrap_or(false);
     let (cmd, mutating) = match method {
         "sorbet/credentials-list" => (SorbetControlCommand::CredentialsList, false),
         "sorbet/credentials-logout" => (
@@ -664,10 +665,9 @@ pub fn build_sorbet_control_command(
         ),
         "sorbet/host-settings-get" => (
             SorbetControlCommand::HostSettingsGet {
-                include_harness_feedback: params
-                    .get("includeHarnessFeedback")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                include_harness_feedback: flag("includeHarnessFeedback"),
+                include_locale: flag("includeLocale"),
+                include_tools: flag("includeTools"),
             },
             false,
         ),
@@ -685,7 +685,14 @@ pub fn build_sorbet_control_command(
                         format!("invalid sorbet host settings patch: {err}"),
                     )
                 })?;
-            (SorbetControlCommand::HostSettingsUpdate { patch }, true)
+            (
+                SorbetControlCommand::HostSettingsUpdate {
+                    patch,
+                    include_locale: flag("includeLocale"),
+                    include_tools: flag("includeTools"),
+                },
+                true,
+            )
         }
         other => {
             return Err(PortError::new(
@@ -709,7 +716,14 @@ pub async fn execute_sorbet_control_command(
     unsealed_secrets: BTreeMap<String, Zeroizing<String>>,
 ) -> PortResult<Value> {
     let (cmd, is_mutating) = build_sorbet_control_command(method, params)?;
-    let result: SorbetControlResult = sorbet.execute_with_secrets(cmd, unsealed_secrets).await?;
+    let mut result: SorbetControlResult =
+        sorbet.execute_with_secrets(cmd, unsealed_secrets).await?;
+    // Before a config exists the caller may read the sign-in catalog, not stored credentials.
+    if params.get("configId").is_none()
+        && let SorbetControlResult::CredentialsList { credentials, .. } = &mut result
+    {
+        credentials.clear();
+    }
     if is_mutating && let Ok(Some(mirror)) = sorbet.read_store_mirror().await {
         mirror_sink
             .sync_workspace_mirror(workspace_id, &mirror)

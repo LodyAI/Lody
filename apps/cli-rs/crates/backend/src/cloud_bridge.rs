@@ -3,12 +3,15 @@ mod auth_reload;
 mod bug_report;
 mod code_collab_envelope;
 mod code_collab_v3_streams;
+pub mod daemon_upgrade;
 mod e2ee_routing;
+mod git_host_rpc;
 mod provider;
 mod registration;
 mod remote_dispatch;
 mod schedule_sync;
 mod session_control;
+mod sorbet_rpc;
 mod sync_bridge;
 mod today_pending;
 use crate::cloud_link::{
@@ -22,9 +25,13 @@ use crate::loro_streams::{
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use auth_reload::CloudSessionRuntime;
-pub use auth_reload::InMemoryCredentialReloader;
+pub use auth_reload::{
+    InMemoryCredentialReloader, PrepareManagedUpgradeHook, ReadDaemonUpdateStatusHook,
+    RecordUpgradePhaseHook,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+pub use daemon_upgrade::{PreparedManagedUpgrade, current_rust_daemon_platform};
 use lody_ports::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, ErrorDisposition,
     LoroMetaSessionInfo, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,

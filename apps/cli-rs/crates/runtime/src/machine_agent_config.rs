@@ -43,6 +43,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
+#[path = "capability_parity_tests.rs"]
+mod capability_parity_tests;
 
 const LOCAL_WORKSPACE_ID: &str = "local";
 const LOCAL_AGENT_CONFIG_CAPABILITIES: &[&str] = &["machineAgentConfig"];
@@ -51,6 +54,50 @@ const LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES: &[&str] =
 const PROVIDER_SETUP_UNSUPPORTED_MSG: &str =
     "Provider setup is not supported on local machine RPC.";
 const PROVIDER_SETUP_JOB_TIMEOUT: Duration = Duration::from_secs(310);
+pub(crate) fn list_dsh_providers(
+    runtime: &DaemonRuntime,
+    workspace_id: Option<&WorkspaceId>,
+) -> PortResult<Vec<(String, String)>> {
+    let Some(dp) = runtime.data_plane.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let mut workspace_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    workspace_ids.insert(LOCAL_WORKSPACE_ID.to_string());
+    if let Some(ws) = workspace_id
+        && !ws.0.trim().is_empty()
+        && ws.0.trim() != "*"
+    {
+        workspace_ids.insert(ws.0.clone());
+    }
+    if let Some(runner) = &runtime.loro_runner {
+        for ws in runner.known_workspace_ids() {
+            if !ws.trim().is_empty() && ws.trim() != "*" {
+                workspace_ids.insert(ws);
+            }
+        }
+    }
+
+    let machine_id = runtime.deps.machine_id.0.as_str();
+    let mut providers = std::collections::BTreeMap::<String, String>::new();
+    for ws_id in workspace_ids {
+        let Ok(configs) = dp.list_machine_agent_configs(&WorkspaceId(ws_id), machine_id) else {
+            continue;
+        };
+        for cfg in configs {
+            if cfg.get("machineId").and_then(Value::as_str) == Some(machine_id)
+                && cfg.get("cliType").and_then(Value::as_str) == Some("builtin")
+                && cfg.get("agentType").and_then(Value::as_str) == Some("deepseek")
+                && let Some(id) = cfg.get("id").and_then(Value::as_str)
+                && let Some(name) = cfg.get("name").and_then(Value::as_str)
+            {
+                providers.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = providers.into_iter().collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(out)
+}
 
 pub(crate) fn control_machine_agent_config(
     runtime: &DaemonRuntime,
@@ -316,7 +363,6 @@ impl DaemonRuntime {
     pub fn set_default_builtin_cli_types(&self, cli_types: Vec<String>) {
         *self.default_builtin_cli_types.write() = Some(cli_types);
     }
-
     /// Triggers encrypted private agent store migration and resumes any pending
     /// provider setup jobs once the workspace is unlocked (gated on first Machine Flock sync).
     pub fn notify_e2ee_workspace_unlocked(&self, workspace_id: &WorkspaceId) {
@@ -405,7 +451,6 @@ fn ensure_default_builtin_agents(
         notify_agent_config_rooms_changed(runtime, workspace_id);
     }
 }
-
 pub(crate) fn resume_pending_provider_setups(runtime: &DaemonRuntime, workspace_id: &WorkspaceId) {
     if runtime.root_cancel.is_cancelled() {
         return;

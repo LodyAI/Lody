@@ -351,7 +351,8 @@ fn assets() -> &'static [(&'static str, &'static [u8])] {
         "deepseek-agent-presets/ptc.yml",
         "deepseek-agent-presets/minimal.yml",
         "deepseek-agent-presets/cordis.yml",
-        "minimax-acp.js"
+        "minimax-acp.js",
+        "sorbet-control.js"
     )
 }
 #[cfg(not(feature = "embedded-js"))]

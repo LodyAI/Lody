@@ -206,6 +206,8 @@ pub struct LoroEngineHub {
     /// Serializes cold full-room Flock exports across workspaces/rooms so two
     /// `FlockExportRaw` + `Flock::from_file` buffers never stack in RAM concurrently.
     pub(crate) cold_export_lock: Mutex<()>,
+    /// True only when this host is a standalone supervised Rust daemon on a supported platform.
+    pub(crate) managed_daemon_updates: std::sync::atomic::AtomicBool,
 }
 
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
@@ -373,6 +375,7 @@ impl LoroEngineHub {
             lifecycle_scans: Default::default(),
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
             cold_export_lock: Mutex::new(()),
+            managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -404,7 +407,17 @@ impl LoroEngineHub {
             lifecycle_scans: Default::default(),
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
             cold_export_lock: Mutex::new(()),
+            managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    pub fn set_managed_daemon_updates(&self, enabled: bool) {
+        self.managed_daemon_updates
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn hosts_any_encrypted_workspace(&self) -> bool {
+        !self.workspace_e2ee.read().is_empty()
     }
 
     pub fn set_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
@@ -1431,7 +1444,6 @@ impl LoroEngineHub {
         let key = (workspace_id.0.clone(), room.kind, room.id.clone());
         self.remote_sync_pending_rooms.read().contains(&key)
     }
-
     pub(crate) fn is_remote_room_bootstrapped(
         &self,
         workspace_id: &WorkspaceId,
@@ -1626,5 +1638,68 @@ impl LoroEngineHub {
 
     pub fn drop_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         self.drop_workspace_fail_closed(workspace_id)
+    }
+}
+
+#[cfg(test)]
+mod managed_daemon_updates_tests {
+    use super::*;
+    use lody_ports::DataPlaneSyncPort;
+
+    #[test]
+    fn managed_daemon_updates_capability_requires_opt_in_and_no_encrypted_workspace() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-upd".to_string()));
+        let ws_plain = WorkspaceId("ws-plain".to_string());
+        let ws_enc = WorkspaceId("ws-enc".to_string());
+        let reg = lody_ports::LocalMachineRegistration {
+            machine_id: "m-upd".to_string(),
+            owner_user_id: "u-owner".to_string(),
+            host_type: lody_ports::MachineHostType::User,
+            cli_version: "0.125.0-nightly.1".to_string(),
+            os: "linux".to_string(),
+            machine_name: "Test".to_string(),
+        };
+
+        // Default (desktop / unsupervised) omits managedDaemonUpdates.
+        hub.register_local_machine(&ws_plain, &reg)
+            .expect("reg default");
+        let caps_default = hub
+            .flock_get_optional(
+                &ws_plain,
+                &RoomKey::meta(),
+                &["m", "machine-m-upd", "protocolCapabilities"],
+            )
+            .expect("read caps")
+            .expect("caps exist");
+        assert!(caps_default.get("managedDaemonUpdates").is_none());
+
+        // Opted-in standalone supervised daemon with only plaintext workspaces advertises it.
+        hub.set_managed_daemon_updates(true);
+        hub.register_local_machine(&ws_plain, &reg)
+            .expect("reg opted in");
+        let caps_on = hub
+            .flock_get_optional(
+                &ws_plain,
+                &RoomKey::meta(),
+                &["m", "machine-m-upd", "protocolCapabilities"],
+            )
+            .expect("read caps")
+            .expect("caps exist");
+        assert_eq!(caps_on["managedDaemonUpdates"], 1);
+
+        // Once any encrypted workspace is mounted on the hub, managedDaemonUpdates is withdrawn.
+        hub.configure_workspace_e2ee(&ws_enc, [7u8; 32], [9u8; 32], &[])
+            .expect("configure e2ee");
+        hub.register_local_machine(&ws_plain, &reg)
+            .expect("reg with encrypted workspace");
+        let caps_enc = hub
+            .flock_get_optional(
+                &ws_plain,
+                &RoomKey::meta(),
+                &["m", "machine-m-upd", "protocolCapabilities"],
+            )
+            .expect("read caps")
+            .expect("caps exist");
+        assert!(caps_enc.get("managedDaemonUpdates").is_none());
     }
 }
