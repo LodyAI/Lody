@@ -596,11 +596,19 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
             let root_sid = active_sid.or(update_sid).unwrap_or("").to_string();
             let translation = if is_other_session {
                 let child_sid = update_sid.unwrap_or("").trim();
-                if child_sid.is_empty() {
+                // Mirror TS `isAcceptedV2SessionId`: drop updates from unannounced sessions
+                // so unknown sessions never create subagent cards or gain permission trust.
+                if child_sid.is_empty() || !st.v2_child_session_ids.contains(child_sid) {
                     return;
                 }
+                let super::ConnState {
+                    ref subagent_tracker,
+                    ref mut router_obs,
+                    ..
+                } = *st;
                 crate::v2_subagents::translate_v2_child_session_update(
-                    &st.subagent_tracker,
+                    subagent_tracker,
+                    &mut router_obs.v2_streamed_messages,
                     &root_sid,
                     child_sid,
                     update,
@@ -2164,6 +2172,364 @@ rl.on("line", (line) => {
                 if msg["id"] == json!(78)
                     && msg["result"]["outcome"]["optionId"] == "allow_once"
         ));
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_child_whole_agent_message_without_chunks_appears_once() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-whole",
+                        "title": "Whole reply worker",
+                        "state": { "state": "running" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-whole",
+                    "update": {
+                        "sessionUpdate": "agent_message",
+                        "messageId": "msg-whole-1",
+                        "content": [{ "type": "text", "text": "Final answer in one message" }]
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        let texts: Vec<String> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::SubagentEvent { event }
+                    if event["type"] == "output"
+                        && event["update"]["sessionUpdate"] == "agent_message_chunk" =>
+                {
+                    event["update"]["content"]["text"]
+                        .as_str()
+                        .map(ToOwned::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["Final answer in one message".to_string()]);
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_child_streamed_chunks_then_agent_message_same_id_does_not_duplicate() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-stream",
+                        "title": "Streaming worker",
+                        "state": { "state": "running" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-stream",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-stream-1",
+                        "content": { "type": "text", "text": "Hello " }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-stream",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-stream-1",
+                        "content": { "type": "text", "text": "world" }
+                    }
+                }
+            }),
+            // Redundant final snapshot with same messageId and identical concatenated text
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-stream",
+                    "update": {
+                        "sessionUpdate": "agent_message",
+                        "messageId": "msg-stream-1",
+                        "content": [{ "type": "text", "text": "Hello world" }]
+                    }
+                }
+            }),
+            // Non-redundant whole message with a new messageId must still be emitted
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-stream",
+                    "update": {
+                        "sessionUpdate": "agent_message",
+                        "messageId": "msg-stream-2",
+                        "content": [{ "type": "text", "text": "Second message" }]
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        let texts: Vec<String> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::SubagentEvent { event }
+                    if event["type"] == "output"
+                        && event["update"]["sessionUpdate"] == "agent_message_chunk" =>
+                {
+                    event["update"]["content"]["text"]
+                        .as_str()
+                        .map(ToOwned::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Hello ".to_string(),
+                "world".to_string(),
+                "Second message".to_string()
+            ]
+        );
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_unannounced_session_update_creates_no_card_and_cancels_permission() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            // Update from an unannounced foreign session must be dropped (not registered).
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "unannounced-sess",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "should not create card" }
+                    }
+                }
+            }),
+            // Subsequent permission request from that same unannounced session must be cancelled.
+            json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "unannounced-sess",
+                    "subject": { "toolCall": { "toolCallId": "tc-rogue", "title": "Rogue" } },
+                    "options": [{ "optionId": "allow", "kind": "allow_once" }]
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        assert!(
+            !rpc.state
+                .lock()
+                .v2_child_session_ids
+                .contains("unannounced-sess"),
+            "unannounced session must not be registered as a child"
+        );
+        assert!(
+            sink.events.lock().is_empty(),
+            "unannounced session must neither emit subagent card nor surface permission request"
+        );
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_root_whole_agent_message_and_streamed_dedup() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            // Whole main reply with no prior chunks
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "agent_message",
+                        "messageId": "root-msg-1",
+                        "content": [{ "type": "text", "text": "Whole main reply" }]
+                    }
+                }
+            }),
+            // Streamed chunks followed by redundant agent_message snapshot with same messageId
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "root-msg-2",
+                        "content": { "type": "text", "text": "Part A + " }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "root-msg-2",
+                        "content": { "type": "text", "text": "Part B" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "agent_message",
+                        "messageId": "root-msg-2",
+                        "content": [{ "type": "text", "text": "Part A + Part B" }]
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        let texts: Vec<String> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::MessageChunk { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Whole main reply".to_string(),
+                "Part A + ".to_string(),
+                "Part B".to_string()
+            ]
+        );
         rpc.shutdown();
     }
 }

@@ -5,6 +5,56 @@
 
 use crate::subagent_events::SubagentTracker;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+/// Tracks streamed text per `(session_id, role, message_id)` so a final
+/// whole-message `agent_message` / `agent_thought` snapshot that matches the
+/// already-streamed chunks is suppressed (mirroring TS `isRedundantStreamedSnapshot`),
+/// while whole messages sent without prior chunks are emitted once.
+#[derive(Debug, Default)]
+pub(crate) struct V2StreamedMessageTracker {
+    streamed: BTreeMap<(String, String, String), String>,
+}
+
+impl V2StreamedMessageTracker {
+    pub(crate) fn record_chunk(
+        &mut self,
+        session_id: &str,
+        role: &str,
+        message_id: Option<&str>,
+        text: &str,
+    ) {
+        let Some(mid) = message_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let key = (session_id.to_string(), role.to_string(), mid.to_string());
+        self.streamed.entry(key).or_default().push_str(text);
+    }
+
+    /// Returns `true` if the whole message should be emitted, or `false` if an
+    /// identical message was already streamed/emitted for `(session_id, role, message_id)`.
+    pub(crate) fn accept_whole_message(
+        &mut self,
+        session_id: &str,
+        role: &str,
+        message_id: Option<&str>,
+        flattened_text: &str,
+    ) -> bool {
+        let Some(mid) = message_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let key = (session_id.to_string(), role.to_string(), mid.to_string());
+        if self
+            .streamed
+            .get(&key)
+            .is_some_and(|prev| prev == flattened_text)
+        {
+            return false;
+        }
+        self.streamed.insert(key, flattened_text.to_string());
+        true
+    }
+}
 
 /// Maps an ACP v2 state object (`state_update` or `subagent_update.state`) into
 /// `(legacy_state, optional_reason)`.
@@ -211,10 +261,11 @@ pub(crate) fn translate_v2_subagent_update(
     }
 }
 
-/// Translates an ACP v2 `session/update` whose `sessionId` is a child session
-/// (`child_sid != root_sid`) into canonical `LodySubagentEvent` payloads.
+/// Translates an ACP v2 `session/update` whose `sessionId` is an already-announced
+/// child session (`child_sid != root_sid`) into canonical `LodySubagentEvent` payloads.
 pub(crate) fn translate_v2_child_session_update(
     tracker: &SubagentTracker,
+    msg_tracker: &mut V2StreamedMessageTracker,
     root_sid: &str,
     child_sid: &str,
     update: &Value,
@@ -247,40 +298,29 @@ pub(crate) fn translate_v2_child_session_update(
             None,
         ));
         return V2SubagentTranslation {
-            child_session_id: Some(child_sid.to_string()),
+            child_session_id: None,
             events,
         };
     }
 
-    let ensure_seeded = |events: &mut Vec<Value>| {
-        if tracker.snapshot_for(child_sid).is_none() {
-            events.push(build_snapshot_event(
-                root_sid,
-                child_sid,
-                None,
-                Some(Value::Null),
-                Some("running"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ));
-        }
-    };
-
     match kind {
         "agent_message_chunk" | "agent_thought_chunk" => {
             if let Some(content) = update.get("content") {
-                ensure_seeded(&mut events);
+                let role = if kind == "agent_thought_chunk" {
+                    "thought"
+                } else {
+                    "assistant"
+                };
+                let message_id = update.get("messageId").and_then(Value::as_str);
+                if let Some(text) = content.get("text").and_then(Value::as_str) {
+                    msg_tracker.record_chunk(child_sid, role, message_id, text);
+                }
                 let mut payload = Map::new();
                 payload.insert("sessionUpdate".to_string(), json!(kind));
                 payload.insert("content".to_string(), content.clone());
                 if let Some(meta) = update.get("_meta") {
                     payload.insert("_meta".to_string(), meta.clone());
                 }
-                let message_id = update.get("messageId").and_then(Value::as_str);
                 events.push(wrap_output_event(
                     root_sid,
                     child_sid,
@@ -289,34 +329,39 @@ pub(crate) fn translate_v2_child_session_update(
                 ));
             }
         }
-        "message_update" => {
-            let role = update.get("role").and_then(Value::as_str).unwrap_or("");
-            let chunk_tag = match role {
-                "assistant" => Some("agent_message_chunk"),
-                "thought" => Some("agent_thought_chunk"),
-                _ => None,
+        "agent_message" | "agent_thought" => {
+            let (role, chunk_tag) = if kind == "agent_thought" {
+                ("thought", "agent_thought_chunk")
+            } else {
+                ("assistant", "agent_message_chunk")
             };
-            if let (Some(tag), Some(blocks)) =
-                (chunk_tag, update.get("content").and_then(Value::as_array))
-            {
+            if let Some(blocks) = update.get("content").and_then(Value::as_array) {
+                let text_blocks: Vec<&Value> = blocks
+                    .iter()
+                    .filter(|b| b.get("text").and_then(Value::as_str).is_some())
+                    .collect();
+                let flattened: String = text_blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect();
                 let message_id = update.get("messageId").and_then(Value::as_str);
-                for block in blocks {
-                    if block.get("text").and_then(Value::as_str).is_none() {
-                        continue;
+                if !flattened.is_empty()
+                    && msg_tracker.accept_whole_message(child_sid, role, message_id, &flattened)
+                {
+                    for block in text_blocks {
+                        let mut payload = Map::new();
+                        payload.insert("sessionUpdate".to_string(), json!(chunk_tag));
+                        payload.insert("content".to_string(), block.clone());
+                        if let Some(meta) = update.get("_meta") {
+                            payload.insert("_meta".to_string(), meta.clone());
+                        }
+                        events.push(wrap_output_event(
+                            root_sid,
+                            child_sid,
+                            Value::Object(payload),
+                            message_id,
+                        ));
                     }
-                    ensure_seeded(&mut events);
-                    let mut payload = Map::new();
-                    payload.insert("sessionUpdate".to_string(), json!(tag));
-                    payload.insert("content".to_string(), block.clone());
-                    if let Some(meta) = update.get("_meta") {
-                        payload.insert("_meta".to_string(), meta.clone());
-                    }
-                    events.push(wrap_output_event(
-                        root_sid,
-                        child_sid,
-                        Value::Object(payload),
-                        message_id,
-                    ));
                 }
             }
         }
@@ -326,13 +371,11 @@ pub(crate) fn translate_v2_child_session_update(
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                ensure_seeded(&mut events);
                 events.push(wrap_output_event(root_sid, child_sid, update.clone(), None));
             }
         }
         "plan" => {
             if let Some(entries) = update.get("entries").and_then(Value::as_array) {
-                ensure_seeded(&mut events);
                 events.push(wrap_output_event(
                     root_sid,
                     child_sid,
@@ -348,7 +391,6 @@ pub(crate) fn translate_v2_child_session_update(
             if update.pointer("/plan/type").and_then(Value::as_str) == Some("items")
                 && let Some(entries) = update.pointer("/plan/entries").and_then(Value::as_array)
             {
-                ensure_seeded(&mut events);
                 events.push(wrap_output_event(
                     root_sid,
                     child_sid,
@@ -364,7 +406,7 @@ pub(crate) fn translate_v2_child_session_update(
     }
 
     V2SubagentTranslation {
-        child_session_id: Some(child_sid.to_string()),
+        child_session_id: None,
         events,
     }
 }
