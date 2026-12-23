@@ -346,7 +346,9 @@ fn seed_loro_session_with_agent(
         "machineId": mid.0,
         "cliType": "custom",
         "agentType": "ok",
-        "name": "Ok"
+        "name": "Ok",
+        "customAcp": { "command": "/bin/ok-acp", "args": [] },
+        "env": {}
     });
     hub.flock_put_batch(ws, &mf_room, &[(&["agentConfig", "cfg-1"], &cfg_val)])
         .expect("seed agentConfig");
