@@ -103,6 +103,57 @@ pub(crate) fn is_disk_full_storage_message(msg: &str) -> bool {
         || lower.contains("not enough space on the disk")
 }
 
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn node_version_at_least(current: &str, required: &str) -> bool {
+    match (parse_semver_triple(current), parse_semver_triple(required)) {
+        (Some(c), Some(r)) => c >= r,
+        _ => false,
+    }
+}
+
+pub(crate) fn apply_builtin_pi_capabilities(
+    caps: &mut Value,
+    os: &str,
+    arch: &str,
+    host_node_version: Option<&str>,
+) {
+    if !matches!(os, "macos" | "linux" | "windows") || !matches!(arch, "aarch64" | "x86_64") {
+        if let Some(map) = caps.as_object_mut() {
+            map.remove("builtinPi");
+            map.remove("piExtensions");
+        }
+        return;
+    }
+    let Ok(manifest) = serde_json::from_str::<Value>(include_str!(
+        "../../../../cli/src/agent/pi-runtime-manifest.json"
+    )) else {
+        return;
+    };
+    let Some(min_node) = manifest["minNodeVersion"].as_str() else {
+        return;
+    };
+    if !host_node_version.is_some_and(|v| node_version_at_least(v, min_node)) {
+        if let Some(map) = caps.as_object_mut() {
+            map.remove("builtinPi");
+            map.remove("piExtensions");
+        }
+        return;
+    }
+    caps["builtinPi"] = serde_json::json!(1);
+    if manifest["piExtensionsProtocolVersion"].as_u64() == Some(1) {
+        caps["piExtensions"] = serde_json::json!(1);
+    }
+}
+
 pub(crate) fn value_to_wire(val: &Value) -> PortResult<WireValue> {
     let jv = serde_to_json_value(val, JsonCodecOptions::default())
         .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
@@ -223,6 +274,10 @@ pub struct LoroEngineHub {
     pub(crate) storage_write_failure: Mutex<Option<lody_ports::StorageWriteFailureSnapshot>>,
     /// Injected clock used to timestamp storage write failures without direct `SystemTime::now()`.
     pub(crate) clock: RwLock<Option<Arc<dyn lody_ports::ClockPort>>>,
+    /// Host Node version injected by the daemon host (including login-shell PATH resolution).
+    pub(crate) host_node_version: RwLock<Option<String>>,
+    /// Workspaces/machines registered via `register_local_machine`, for capability republication.
+    pub(crate) registered_machines: RwLock<BTreeSet<(WorkspaceId, String)>>,
 }
 
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
@@ -394,6 +449,8 @@ impl LoroEngineHub {
             preview_control_enabled: std::sync::atomic::AtomicBool::new(false),
             storage_write_failure: Mutex::new(None),
             clock: RwLock::new(None),
+            host_node_version: RwLock::new(None),
+            registered_machines: RwLock::new(BTreeSet::new()),
         }))
     }
 
@@ -429,11 +486,52 @@ impl LoroEngineHub {
             preview_control_enabled: std::sync::atomic::AtomicBool::new(false),
             storage_write_failure: Mutex::new(None),
             clock: RwLock::new(None),
+            host_node_version: RwLock::new(None),
+            registered_machines: RwLock::new(BTreeSet::new()),
         })
     }
 
     pub fn set_clock(&self, clock: Arc<dyn lody_ports::ClockPort>) {
         *self.clock.write() = Some(clock);
+    }
+
+    pub fn set_host_node_version(&self, version: Option<String>) {
+        let changed = {
+            let mut guard = self.host_node_version.write();
+            if *guard == version {
+                false
+            } else {
+                *guard = version.clone();
+                true
+            }
+        };
+        if changed {
+            self.republish_builtin_pi_capabilities(version.as_deref());
+        }
+    }
+
+    fn republish_builtin_pi_capabilities(&self, host_node_version: Option<&str>) {
+        let targets: Vec<(WorkspaceId, String)> =
+            self.registered_machines.read().iter().cloned().collect();
+        let meta = RoomKey::meta();
+        for (ws, mid) in targets {
+            let machine = format!("machine-{mid}");
+            let key = ["m", &machine, "protocolCapabilities"];
+            if let Ok(Some(mut caps)) = self.flock_get_optional(&ws, &meta, &key)
+                && caps.is_object()
+            {
+                let orig = caps.clone();
+                apply_builtin_pi_capabilities(
+                    &mut caps,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    host_node_version,
+                );
+                if orig != caps && self.flock_put(&ws, &meta, &key, &caps).is_ok() {
+                    self.notify_push_sink(&ws.0, DataPlaneRoom::Meta);
+                }
+            }
+        }
     }
 
     pub fn set_managed_daemon_updates(&self, enabled: bool) {
@@ -1855,5 +1953,45 @@ mod managed_daemon_updates_tests {
         assert_eq!(second.first_seen_at_ms, 2_000);
         assert_eq!(second.last_seen_at_ms, 3_500);
         assert_eq!(second.count, 2);
+    }
+
+    #[test]
+    fn host_node_version_update_republishes_builtin_pi_and_pi_extensions() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-node".to_string()));
+        let ws = WorkspaceId("local".to_string());
+        let reg = lody_ports::LocalMachineRegistration {
+            machine_id: "m-node".to_string(),
+            owner_user_id: "u-owner".to_string(),
+            host_type: lody_ports::MachineHostType::User,
+            cli_version: "0.125.0-nightly.1".to_string(),
+            os: "darwin".to_string(),
+            machine_name: "Test".to_string(),
+        };
+
+        // Registered before login-shell Node is known: omits builtinPi and piExtensions.
+        hub.register_local_machine(&ws, &reg).expect("reg");
+        let caps_before = hub
+            .flock_get_optional(
+                &ws,
+                &RoomKey::meta(),
+                &["m", "machine-m-node", "protocolCapabilities"],
+            )
+            .expect("read")
+            .expect("caps");
+        assert!(caps_before.get("builtinPi").is_none());
+        assert!(caps_before.get("piExtensions").is_none());
+
+        // Later, login-shell probe resolves Node 22.19.0 -> republishes both capabilities.
+        hub.set_host_node_version(Some("22.19.0".to_string()));
+        let caps_after = hub
+            .flock_get_optional(
+                &ws,
+                &RoomKey::meta(),
+                &["m", "machine-m-node", "protocolCapabilities"],
+            )
+            .expect("read")
+            .expect("caps");
+        assert_eq!(caps_after["builtinPi"], 1);
+        assert_eq!(caps_after["piExtensions"], 1);
     }
 }

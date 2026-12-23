@@ -104,6 +104,13 @@ impl LoroEngineHub {
         let mut active = self.active_v3_contexts.lock();
         active.retain(|_, value| value.strong_count() > 0);
         let mut protocol_caps = e2ee_capabilities(snapshot, remote_control);
+        let node_ver = self.host_node_version.read().clone();
+        crate::hub::apply_builtin_pi_capabilities(
+            &mut protocol_caps,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            node_ver.as_deref(),
+        );
         if self
             .preview_control_enabled
             .load(std::sync::atomic::Ordering::Acquire)
@@ -455,74 +462,7 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["managedRuntimeUpdates"] = json!(1);
     caps["agentAccountProfiles"] = json!(1);
     caps["codexAuthProfiles"] = json!(1);
-    apply_builtin_pi_capabilities(
-        &mut caps,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        detected_host_node_version(),
-    );
     caps
-}
-
-fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches('v');
-    let core = trimmed.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    Some((major, minor, patch))
-}
-
-fn node_version_at_least(current: &str, required: &str) -> bool {
-    match (parse_semver_triple(current), parse_semver_triple(required)) {
-        (Some(c), Some(r)) => c >= r,
-        _ => false,
-    }
-}
-
-fn detected_host_node_version() -> Option<&'static str> {
-    static HOST_NODE_VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    HOST_NODE_VERSION
-        .get_or_init(|| {
-            let output = std::process::Command::new("node")
-                .arg("--version")
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let normalized = text.trim_start_matches('v').to_string();
-            parse_semver_triple(&normalized).map(|_| normalized)
-        })
-        .as_deref()
-}
-
-fn apply_builtin_pi_capabilities(
-    caps: &mut Value,
-    os: &str,
-    arch: &str,
-    host_node_version: Option<&str>,
-) {
-    if !matches!(os, "macos" | "linux" | "windows") || !matches!(arch, "aarch64" | "x86_64") {
-        return;
-    }
-    let Ok(manifest) = serde_json::from_str::<Value>(include_str!(
-        "../../../../cli/src/agent/pi-runtime-manifest.json"
-    )) else {
-        return;
-    };
-    let Some(min_node) = manifest["minNodeVersion"].as_str() else {
-        return;
-    };
-    if !host_node_version.is_some_and(|v| node_version_at_least(v, min_node)) {
-        return;
-    }
-    caps["builtinPi"] = json!(1);
-    if manifest["piExtensionsProtocolVersion"].as_u64() == Some(1) {
-        caps["piExtensions"] = json!(1);
-    }
 }
 
 #[path = "data_plane_flock.rs"]
@@ -1523,6 +1463,16 @@ impl DataPlaneSyncPort for LoroEngineHub {
             None if encrypted => encrypted_machine_protocol_capabilities(),
             None => default_machine_protocol_capabilities(),
         };
+        let node_ver = self.host_node_version.read().clone();
+        crate::hub::apply_builtin_pi_capabilities(
+            &mut protocol_capabilities,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            node_ver.as_deref(),
+        );
+        self.registered_machines
+            .write()
+            .insert((workspace_id.clone(), registration.machine_id.clone()));
         if self
             .preview_control_enabled
             .load(std::sync::atomic::Ordering::Acquire)
@@ -2893,22 +2843,37 @@ mod tests {
         assert_eq!(caps["multiRepoProject"], 1);
 
         let mut supported = json!({});
-        apply_builtin_pi_capabilities(&mut supported, "macos", "aarch64", Some("22.19.0"));
+        crate::hub::apply_builtin_pi_capabilities(
+            &mut supported,
+            "macos",
+            "aarch64",
+            Some("22.19.0"),
+        );
         assert_eq!(supported["builtinPi"], 1);
         assert_eq!(supported["piExtensions"], 1);
 
         let mut old_node = json!({});
-        apply_builtin_pi_capabilities(&mut old_node, "macos", "aarch64", Some("22.18.9"));
+        crate::hub::apply_builtin_pi_capabilities(
+            &mut old_node,
+            "macos",
+            "aarch64",
+            Some("22.18.9"),
+        );
         assert_eq!(old_node.get("builtinPi"), None);
         assert_eq!(old_node.get("piExtensions"), None);
 
         let mut missing_node = json!({});
-        apply_builtin_pi_capabilities(&mut missing_node, "linux", "x86_64", None);
+        crate::hub::apply_builtin_pi_capabilities(&mut missing_node, "linux", "x86_64", None);
         assert_eq!(missing_node.get("builtinPi"), None);
         assert_eq!(missing_node.get("piExtensions"), None);
 
         let mut unsupported_arch = json!({});
-        apply_builtin_pi_capabilities(&mut unsupported_arch, "linux", "riscv64", Some("24.0.0"));
+        crate::hub::apply_builtin_pi_capabilities(
+            &mut unsupported_arch,
+            "linux",
+            "riscv64",
+            Some("24.0.0"),
+        );
         assert_eq!(unsupported_arch.get("builtinPi"), None);
         assert_eq!(unsupported_arch.get("piExtensions"), None);
     }
