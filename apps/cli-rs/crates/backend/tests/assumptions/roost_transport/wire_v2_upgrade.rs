@@ -35,7 +35,7 @@ impl DataPlaneSyncPort for UpgradeSyncPort {
 
     fn roost_export_local_frames(
         &self,
-        _: &WorkspaceId,
+        _: lody_ports::RoostSyncScope<'_>,
         _: &str,
         after_cursor: u64,
         _: usize,
@@ -50,7 +50,7 @@ impl DataPlaneSyncPort for UpgradeSyncPort {
 
     fn roost_import_remote_frames(
         &self,
-        _: &WorkspaceId,
+        _: lody_ports::RoostSyncScope<'_>,
         _: &str,
         frames: &[Vec<u8>],
     ) -> PortResult<RoostImportFramesOutcome> {
@@ -236,7 +236,7 @@ async fn upgraded_daemon_downloads_a_stream_once_more_and_survives_a_crash_halfw
     });
     let inbound_offset = || {
         port.roost_read_sync_index(
-            &WorkspaceId(WS.to_string()),
+            lody_ports::RoostSyncScope::Plaintext(&WorkspaceId(WS.to_string())),
             SID,
             ROOST_INBOUND_OFFSET_INDEX_TABLE,
             &roost_inbound_offset_key(STREAM_ID),
