@@ -870,11 +870,30 @@ impl LoroSessionRunner {
         }
     }
 
+    pub(crate) fn unpause_session_inbox(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        let key = (workspace_id.0.clone(), session_id.to_owned());
+        if let Some(slot) = self.slots.lock().get(&key).cloned() {
+            slot.lock().state.inbox.paused = false;
+        }
+        crate::loro_cancel::clear_pause_inbox_and_mq(&self.deps, workspace_id, session_id);
+        crate::loro_session_lifecycle::notify_supervisor_wake(&self.supervisor_wake, workspace_id);
+    }
+
     pub(crate) fn offer_rpc_turn(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         turn: LoroPendingUserTurn,
+    ) -> PortResult<String> {
+        self.offer_rpc_turn_with_origin(workspace_id, session_id, turn, None)
+    }
+
+    pub(crate) fn offer_rpc_turn_with_origin(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn: LoroPendingUserTurn,
+        input_origin: Option<&str>,
     ) -> PortResult<String> {
         self.note_known_workspace(workspace_id);
         if self.shutdown_token.is_cancelled() {
@@ -938,6 +957,9 @@ impl LoroSessionRunner {
                     }
                 }
             };
+        if input_origin == Some("human") && matches!(disposition, "accepted" | "duplicate") {
+            self.unpause_session_inbox(workspace_id, session_id);
+        }
         self.schedule_session_drain(workspace_id.clone(), session_id.to_owned());
         if disposition == "accepted" {
             self.current_tonbo_hold().mark_activity("rpc-user-turn");

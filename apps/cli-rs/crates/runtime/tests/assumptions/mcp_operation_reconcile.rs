@@ -27,6 +27,7 @@ struct ReconcileTestInbox {
     ops: Mutex<BTreeMap<(String, String), StoredOperationRecord>>,
     get_overrides: Mutex<VecDeque<PortResult<Option<StoredOperationRecord>>>>,
     acked: Mutex<BTreeSet<(String, String)>>,
+    paused_sessions: Mutex<BTreeSet<(String, String)>>,
     receipt_delivered: tokio::sync::Notify,
     receipts: Mutex<BTreeSet<(String, String)>>,
 }
@@ -108,7 +109,22 @@ impl InboxStorePort for ReconcileTestInbox {
     }
 
     fn set_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId, paused: bool) -> PortResult<()> {
+        let mut set = self.paused_sessions.lock().expect("paused_sessions");
+        let key = (ws.0.clone(), sid.0.clone());
+        if paused {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
         self.inner.set_inbox_paused(ws, sid, paused)
+    }
+
+    fn is_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId) -> PortResult<bool> {
+        Ok(self
+            .paused_sessions
+            .lock()
+            .expect("paused_sessions")
+            .contains(&(ws.0.clone(), sid.0.clone())))
     }
 
     fn erase_workspace_inbox(&self, ws: &WorkspaceId) -> PortResult<()> {
@@ -3878,5 +3894,268 @@ async fn offline_remote_completion_signaled_in_meta_reconciles_and_wakes_parent_
             })
             .count();
     assert_eq!(inbox_turns, 1);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_then_human_message_unpauses_and_delivers_pending_receipt_once() {
+    let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
+    let ws = WorkspaceId("ws-inbox-human-resume".into());
+    seed_session_meta(&hub, &ws, "sess-caller", "loro");
+
+    // Stop the session while a delegated result is pending.
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("user-1".into())),
+    };
+    runtime
+        .execute(
+            &caller,
+            lody_app::AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId("sess-caller".into()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: Some("00000000-0000-4000-8000-000000000101".into()),
+                pause_inbox: true,
+            },
+        )
+        .unwrap();
+
+    seed_op(
+        &inbox,
+        &ws,
+        "resume-human-op",
+        "child-h",
+        "child-turn-h",
+        false,
+        true,
+    );
+    inbox
+        .settle_operation_direct(
+            "sess-caller",
+            "resume-human-op",
+            OperationItemStatus::Succeeded,
+            Some("child-h"),
+            Some("child-turn-h"),
+            Some("ans-h"),
+            Some("delegated reply after stop"),
+            None,
+            false,
+            false,
+            clock.now_epoch_ms().as_i64(),
+        )
+        .unwrap();
+
+    runtime.attach_workspace(&ws, None).unwrap();
+    // Send a human message via RPC with inputOrigin = "human".
+    let human_turn = lody_ports::LoroPendingUserTurn {
+        turn_id: "human-turn-1".to_string(),
+        user_id: Some("user-1".to_string()),
+        prompt: "please continue".to_string(),
+        input_blocks: vec![json!({"type": "text", "text": "please continue"})],
+        mcp_server_ids: Vec::new(),
+        agent_config_id: None,
+        cli_type: None,
+        agent_type: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    };
+    let disp = runtime
+        .dispatch_session_turn_with_origin(
+            &caller,
+            &ws,
+            &SessionId("sess-caller".into()),
+            human_turn,
+            Some("human"),
+        )
+        .unwrap();
+    assert_eq!(disp, "accepted");
+
+    // Pending receipt must now be delivered once after the human message unpauses the inbox.
+    tokio::time::timeout(Duration::from_secs(5), inbox.receipt_delivered.notified())
+        .await
+        .expect("human message must unpause inbox and deliver pending receipt");
+    assert!(
+        !inbox
+            .is_inbox_paused(&ws, &SessionId("sess-caller".into()))
+            .unwrap(),
+        "SQLite inbox pause must be cleared"
+    );
+    let meta_fields = hub
+        .list_workspace_session_meta_fields(&ws)
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| id == "sess-caller")
+        .unwrap()
+        .1;
+    assert_eq!(
+        meta_fields.get("queuePaused").and_then(Value::as_bool),
+        Some(false),
+        "SessionMeta.queuePaused must be cleared"
+    );
+    assert!(
+        inbox
+            .pending_operation_receipts(&ws, "m-reconcile-1")
+            .unwrap()
+            .is_empty()
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_then_agent_message_keeps_pending_receipt_held() {
+    let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
+    let ws = WorkspaceId("ws-inbox-agent-stays-paused".into());
+    seed_session_meta(&hub, &ws, "sess-caller", "loro");
+
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("user-1".into())),
+    };
+    runtime
+        .execute(
+            &caller,
+            lody_app::AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId("sess-caller".into()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: Some("00000000-0000-4000-8000-000000000102".into()),
+                pause_inbox: true,
+            },
+        )
+        .unwrap();
+    // Simulate SQLite pause even if Meta queuePaused was cleared externally.
+    hub.update_loro_session_meta_fields(
+        &ws,
+        "sess-caller",
+        &BTreeMap::from([("queuePaused".to_string(), json!(false))]),
+    )
+    .unwrap();
+    inbox
+        .set_inbox_paused(&ws, &SessionId("sess-caller".into()), true)
+        .unwrap();
+
+    seed_op(
+        &inbox,
+        &ws,
+        "agent-held-op",
+        "child-a",
+        "child-turn-a",
+        false,
+        true,
+    );
+    inbox
+        .settle_operation_direct(
+            "sess-caller",
+            "agent-held-op",
+            OperationItemStatus::Succeeded,
+            Some("child-a"),
+            Some("child-turn-a"),
+            Some("ans-a"),
+            Some("held reply"),
+            None,
+            false,
+            false,
+            clock.now_epoch_ms().as_i64(),
+        )
+        .unwrap();
+
+    runtime.attach_workspace(&ws, None).unwrap();
+    let agent_turn = lody_ports::LoroPendingUserTurn {
+        turn_id: "agent-turn-1".to_string(),
+        user_id: Some("user-1".to_string()),
+        prompt: "agent ping".to_string(),
+        input_blocks: vec![json!({"type": "text", "text": "agent ping"})],
+        mcp_server_ids: Vec::new(),
+        agent_config_id: None,
+        cli_type: None,
+        agent_type: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    };
+    let disp = runtime
+        .dispatch_session_turn_with_origin(
+            &caller,
+            &ws,
+            &SessionId("sess-caller".into()),
+            agent_turn,
+            Some("agent"),
+        )
+        .unwrap();
+    assert_eq!(disp, "accepted");
+
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        inbox
+            .is_inbox_paused(&ws, &SessionId("sess-caller".into()))
+            .unwrap(),
+        "agent message must not clear SQLite inbox pause"
+    );
+    assert!(
+        !inbox
+            .pending_operation_receipts(&ws, "m-reconcile-1")
+            .unwrap()
+            .is_empty(),
+        "pending receipt must stay held when SQLite inbox is paused and only an agent message arrived"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_with_only_pending_operation_receipt_bootstraps_supervisor_and_delivers_once() {
+    let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
+    let ws = WorkspaceId("ws-restart-pending-receipt".into());
+    seed_session_meta(&hub, &ws, "sess-caller", "loro");
+
+    seed_op(
+        &inbox,
+        &ws,
+        "restart-op-1",
+        "child-r",
+        "child-turn-r",
+        false,
+        true,
+    );
+    inbox
+        .settle_operation_direct(
+            "sess-caller",
+            "restart-op-1",
+            OperationItemStatus::Succeeded,
+            Some("child-r"),
+            Some("child-turn-r"),
+            Some("ans-r"),
+            Some("post-restart reply"),
+            None,
+            false,
+            false,
+            clock.now_epoch_ms().as_i64(),
+        )
+        .unwrap();
+
+    // Cold-start supervisor bootstrap (no automations, no schedules — only pending receipt).
+    let started = runtime
+        .bootstrap_trusted_local_workspace_supervisor(&ws, &UserId("user-1".into()))
+        .unwrap();
+    assert!(
+        started,
+        "cold-start bootstrap must attach supervisor when pending operation receipts exist"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), inbox.receipt_delivered.notified())
+        .await
+        .expect("restarted supervisor must deliver pending receipt once");
+    assert!(
+        inbox
+            .pending_operation_receipts(&ws, "m-reconcile-1")
+            .unwrap()
+            .is_empty()
+    );
     runtime.shutdown().await;
 }

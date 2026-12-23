@@ -191,6 +191,13 @@ pub trait InboxStorePort: Send + Sync {
         session_id: &SessionId,
         paused: bool,
     ) -> PortResult<()>;
+    fn is_inbox_paused(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
     fn is_input_ended(
         &self,
         _workspace_id: &WorkspaceId,

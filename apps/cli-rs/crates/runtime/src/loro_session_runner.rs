@@ -1178,14 +1178,14 @@ impl LoroSessionRunner {
                 break;
             }
 
-            let next_turn = if selected_pending.is_some() {
-                selected_pending
+            let (next_turn, from_history) = if let Some(turn) = selected_pending {
+                (Some(turn), true)
             } else {
                 match self
                     .take_next_rpc_pending_turn(&workspace_id, &session_id)
                     .await
                 {
-                    Ok(turn) => turn,
+                    Ok(turn) => (turn, false),
                     Err(err) => {
                         lody_telemetry::tracing::warn!(error = %err, "RPC history check failed");
                         break;
@@ -1196,6 +1196,16 @@ impl LoroSessionRunner {
             if let Some(turn) = next_turn {
                 if self.shutdown_token.is_cancelled() {
                     break;
+                }
+                if from_history
+                    && let Ok(Some(entry)) = self.data_plane.read_loro_session_history_entry(
+                        &workspace_id,
+                        &session_id,
+                        &turn.turn_id,
+                    )
+                    && crate::loro_cancel::is_human_history_entry(&entry)
+                {
+                    self.unpause_session_inbox(&workspace_id, &session_id);
                 }
                 wake_guard.ran_any_turn = true;
                 self.execute_turn(&workspace_id, &session_id, &meta, turn, &slot)

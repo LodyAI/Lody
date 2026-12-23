@@ -999,6 +999,18 @@ pub async fn dispatch_machine_rpc_value(
             }
         }
         "session/dispatch-turn" => {
+            let input_origin = match params.get("inputOrigin") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if matches!(s.as_str(), "human" | "agent") => {
+                    Some(s.clone())
+                }
+                Some(_) => {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "params.inputOrigin must be 'human' or 'agent'",
+                    ));
+                }
+            };
             let (sid_str, turn) =
                 match parse_dispatch_turn_payload_with_hint(params, session_id_hint) {
                     Ok(parsed) => parsed,
@@ -1009,7 +1021,13 @@ pub async fn dispatch_machine_rpc_value(
             let user_turn_id = turn.turn_id.clone();
             let session_id = SessionId(sid_str.clone());
             let res = tokio::task::spawn_blocking(move || {
-                service.dispatch_session_turn(&caller, &workspace_id, &session_id, turn)
+                service.dispatch_session_turn_with_origin(
+                    &caller,
+                    &workspace_id,
+                    &session_id,
+                    turn,
+                    input_origin.as_deref(),
+                )
             })
             .await;
             let resp = match res {
