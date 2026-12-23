@@ -49,6 +49,10 @@ pub(crate) fn is_sorbet_rpc_method(method: &str) -> bool {
             | "sorbet/models-list"
             | "sorbet/host-settings-get"
             | "sorbet/host-settings-update"
+            | "sorbet/plugins-scan"
+            | "sorbet/plugins-config-get"
+            | "sorbet/plugins-config-update"
+            | "sorbet/plugins-entry-configure"
     )
 }
 
