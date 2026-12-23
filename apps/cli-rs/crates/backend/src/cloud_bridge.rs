@@ -2197,16 +2197,7 @@ impl CloudCoordinator {
                 online: true,
             });
         }
-        if mode == WorkspaceStreamMode::Encrypted {
-            return Ok(());
-        }
-        let active_sessions: Vec<(String, Value)> = {
-            let map = self.active_session_presence.lock();
-            map.iter()
-                .filter(|((ws, _), _)| ws == workspace_id)
-                .map(|((_, sid), st)| (sid.clone(), st.clone()))
-                .collect()
-        };
+        let active_sessions = self.active_session_presence_for_heartbeat(workspace_id, mode);
         for (sid, status) in active_sessions {
             if let Ok(Some(b64)) = self.ctx.sync_port.encode_session_presence(
                 &self.ctx.machine_id,
@@ -2722,48 +2713,8 @@ impl DataPlanePushSink for CloudSyncHandle {
     }
 
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
-        if self.coordinator.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Encrypted {
-            return;
-        }
-        {
-            let mut active = self.coordinator.active_session_presence.lock();
-            let key = (workspace_id.to_string(), session_id.to_string());
-            match &status {
-                Some(v) => {
-                    active.insert(key, v.clone());
-                }
-                None => {
-                    active.remove(&key);
-                }
-            }
-        }
-        let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
-            return;
-        };
-        let Ok(snap) = link.auth.current() else {
-            return;
-        };
-        let now_ms = self.coordinator.ctx.clock.now_epoch_ms().as_u64();
-        let Ok(Some(b64)) = self.coordinator.ctx.sync_port.encode_session_presence(
-            &self.coordinator.ctx.machine_id,
-            &self.coordinator.presence_instance_id,
-            session_id,
-            status.as_ref(),
-            now_ms,
-        ) else {
-            return;
-        };
-        let Ok(raw) = STANDARD.decode(&b64) else {
-            return;
-        };
-        let url = presence_stream_url(&snap.gateway_base_url, workspace_id);
-        let coord = Arc::clone(&self.coordinator);
-        self.rt.spawn(async move {
-            coord
-                .post_with_auth_retry(&link, &url, raw)
-                .await
-                .log_warn_if_err("cloud_bridge.push_session_presence");
-        });
+        self.coordinator
+            .push_session_presence_inner(&self.rt, workspace_id, session_id, status);
     }
 
     fn retain_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {

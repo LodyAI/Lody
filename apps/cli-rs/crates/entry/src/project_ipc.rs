@@ -237,11 +237,11 @@ fn delete_worktree_script_dir(data_dir: &Path, local_project_id: &str) {
 }
 
 #[derive(Clone)]
-pub(crate) struct ProjectControlHost {
-    pub(crate) service: Arc<dyn ApplicationService>,
-    pub(crate) data_dir: PathBuf,
-    pub(crate) home_dir: String,
-    pub(crate) machine_id: String,
+pub struct ProjectControlHost {
+    pub service: Arc<dyn ApplicationService>,
+    pub data_dir: PathBuf,
+    pub home_dir: String,
+    pub machine_id: String,
 }
 
 impl From<&ServerState> for ProjectControlHost {
@@ -305,6 +305,32 @@ pub(crate) async fn execute_remote_project_control(
             "e2ee_feature_unavailable",
         ));
     }
+    execute_scoped_project_control(host, local_user_id, workspace_id, payload).await
+}
+
+/// Executes `local-project/control` for an already owner-verified encrypted RPC caller.
+pub async fn execute_encrypted_project_control(
+    host: ProjectControlHost,
+    caller: VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    payload: &Value,
+) -> PortResult<Value> {
+    let caller_account_id = match &caller {
+        VerifiedPrincipal::EncryptedMember { account_id, .. } => account_id.0.as_str(),
+        other => other
+            .effective_user_id()
+            .map(|u| u.0.as_str())
+            .unwrap_or(""),
+    };
+    execute_scoped_project_control(host, caller_account_id, workspace_id, payload).await
+}
+
+async fn execute_scoped_project_control(
+    host: ProjectControlHost,
+    verified_account_id: &str,
+    workspace_id: &WorkspaceId,
+    payload: &Value,
+) -> PortResult<Value> {
     let mut request = payload
         .get("request")
         .filter(|v| v.is_object())
@@ -328,12 +354,12 @@ pub(crate) async fn execute_remote_project_control(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && req_user != local_user_id
+        && req_user != verified_account_id
     {
         return remote_project_err_value(
             &kind,
             "access_denied",
-            "requestedByUserId does not match local machine user",
+            "requestedByUserId does not match verified account",
         );
     }
     if obj.get("requestedByUserId").is_some()
@@ -366,7 +392,6 @@ pub(crate) async fn execute_remote_project_control(
             }
         }
     }
-    // Pin workspace scope strictly to the verified Streams workspace.
     obj.insert(
         "workspaceId".to_string(),
         Value::String(workspace_id.0.clone()),
@@ -377,11 +402,10 @@ pub(crate) async fn execute_remote_project_control(
             Value::String(workspace_id.0.clone()),
         );
     }
-    // Safe workspace-scoped LocalHost after verifying workspace membership, non-E2EE,
-    // machineId match (checked below), pinned workspaceId, and non-spoofed requestedByUserId.
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: Some(lody_app::UserId(local_user_id.to_string())),
+        account_id: (!verified_account_id.is_empty())
+            .then(|| lody_app::UserId(verified_account_id.to_string())),
     };
     match handle_project_control_inner(host, caller, request).await {
         Ok(Json(value)) => Ok(value),
@@ -1215,18 +1239,45 @@ async fn handle_project_control_inner(
         "local-project/git-state" => {
             let (workspace_id, local_project_id, root_path) = extract_project_scope(&payload);
             let q = AppQuery::InspectProjectGitSummary {
-                workspace_id,
-                local_project_id,
-                root_path,
+                workspace_id: workspace_id.clone(),
+                local_project_id: local_project_id.clone(),
+                root_path: root_path.clone(),
             };
-            let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
-                .await
-                .map_err(|e| internal_error(e.to_string()))?;
+            let resp = tokio::task::spawn_blocking(move || {
+                let summary = service.query(&caller, q)?;
+                let branches = match &summary {
+                    AppResponse::ProjectGitSummary(s) if s.git => {
+                        match service.query(
+                            &caller,
+                            AppQuery::ListProjectBranches {
+                                workspace_id,
+                                local_project_id,
+                                root_path,
+                                branch_query: BranchListQuery {
+                                    query: None,
+                                    limit: 10_000,
+                                    cursor: None,
+                                },
+                            },
+                        ) {
+                            Ok(AppResponse::ProjectBranchesListed(page)) if page.git => {
+                                page.branches
+                            }
+                            _ => Vec::new(),
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                Ok::<_, PortError>((summary, branches))
+            })
+            .await
+            .map_err(|e| internal_error(e.to_string()))?;
             match resp {
-                Ok(AppResponse::ProjectGitSummary(summary)) => {
+                Ok((AppResponse::ProjectGitSummary(summary), mut branches)) => {
                     let result = if summary.git {
-                        let mut branches = Vec::new();
-                        if let Some(ref cur) = summary.current_branch {
+                        if let Some(ref cur) = summary.current_branch
+                            && !branches.contains(cur)
+                        {
                             branches.push(cur.clone());
                         }
                         if let Some(ref def) = summary.default_branch

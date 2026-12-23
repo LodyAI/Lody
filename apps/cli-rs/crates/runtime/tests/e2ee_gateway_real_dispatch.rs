@@ -1,7 +1,13 @@
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, ApplicationService, CodeCollabEncodedTextPayload,
-    CodeCollabFileIndexSnapshot, CodeCollabListDirOk, CodeCollabOpenTextOk, CodeCollabRpcPort,
-    CodeCollabRpcResult, CodeCollabSearchFilesOk, PortError, PortErrorKind, PortResult,
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AppCommand, AppQuery, AppResponse,
+    ApplicationService, BranchListPage, CodeCollabEncodedTextPayload, CodeCollabFileIndexSnapshot,
+    CodeCollabListDirOk, CodeCollabOpenTextOk, CodeCollabRpcPort, CodeCollabRpcResult,
+    CodeCollabSearchFilesOk, LocalProjectGitSummary, PortError, PortErrorKind, PortResult,
+    SessionGoalDisposition, SessionGoalOutcome, SessionGoalRequest, SessionTitleGoalPort,
+};
+use lody_core::e2ee::rpc_secret::{
+    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RpcSecretEnvelopeV2, RpcSecretPublicKeyV2,
+    RpcSecretRecipientV2, agent_config_exchange_context, encrypt_rpc_secret_v2_with_max_chars,
 };
 use lody_ports::{
     MachineDiskInfo, MachineId, MachineLifecycleCapability, MachineMonitorSampler,
@@ -19,6 +25,27 @@ struct RecordedCalls {
     code_collab: Option<(VerifiedPrincipal, String, String, String)>,
     cancel: Option<(VerifiedPrincipal, String, String, Option<String>)>,
     pi_config_id: Option<Option<String>>,
+    goal: Option<SessionGoalRequest>,
+    agent_config_ops: Vec<(WorkspaceId, serde_json::Value)>,
+    installed_agent_types: Vec<String>,
+}
+
+struct RecordingTitleGoal {
+    calls: Arc<Mutex<RecordedCalls>>,
+}
+
+impl SessionTitleGoalPort for RecordingTitleGoal {
+    fn control_session_goal(&self, request: SessionGoalRequest) -> PortResult<SessionGoalOutcome> {
+        let sid = request.session_id.0.clone();
+        let action = request.action.clone();
+        self.calls.lock().goal = Some(request);
+        Ok(SessionGoalOutcome::with_disposition(
+            sid,
+            action,
+            SessionGoalDisposition::Applied,
+            None,
+        ))
+    }
 }
 
 struct FixedMonitor;
@@ -102,6 +129,66 @@ impl ApplicationService for RecordingService {
                     },
                 ))
             }
+            AppQuery::InspectProjectGitSummary {
+                local_project_id, ..
+            } => {
+                if local_project_id.as_ref().map(|p| p.0.as_str()) == Some("proj-non-git") {
+                    Ok(AppResponse::ProjectGitSummary(
+                        LocalProjectGitSummary::non_git(),
+                    ))
+                } else {
+                    Ok(AppResponse::ProjectGitSummary(LocalProjectGitSummary {
+                        git: true,
+                        current_branch: Some("feature-a".to_string()),
+                        default_branch: Some("main".to_string()),
+                        github_repo_full_name: None,
+                    }))
+                }
+            }
+            AppQuery::ListProjectBranches {
+                local_project_id,
+                branch_query,
+                ..
+            } => {
+                if local_project_id.as_ref().map(|p| p.0.as_str()) == Some("proj-non-git") {
+                    Ok(AppResponse::ProjectBranchesListed(BranchListPage {
+                        git: false,
+                        current_branch: None,
+                        default_branch: None,
+                        pinned_branches: Vec::new(),
+                        branches: Vec::new(),
+                        truncated: false,
+                        next_cursor: None,
+                        total_count: 0,
+                    }))
+                } else {
+                    let all = vec![
+                        "main".to_string(),
+                        "feature-a".to_string(),
+                        "feature-b".to_string(),
+                        "release/1.0".to_string(),
+                    ];
+                    let filtered: Vec<String> = match branch_query.query.as_deref() {
+                        Some(q) if !q.is_empty() => {
+                            all.into_iter().filter(|b| b.contains(q)).collect()
+                        }
+                        _ => all,
+                    };
+                    let total = filtered.len();
+                    let truncated = filtered.len() > branch_query.limit;
+                    let page: Vec<String> = filtered.into_iter().take(branch_query.limit).collect();
+                    Ok(AppResponse::ProjectBranchesListed(BranchListPage {
+                        git: true,
+                        current_branch: Some("feature-a".to_string()),
+                        default_branch: Some("main".to_string()),
+                        pinned_branches: vec!["feature-a".to_string(), "main".to_string()],
+                        branches: page,
+                        truncated,
+                        next_cursor: None,
+                        total_count: total,
+                    }))
+                }
+            }
             _ => Err(PortError::capability_unavailable("test query")),
         }
     }
@@ -136,6 +223,63 @@ impl ApplicationService for RecordingService {
 
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
         Some(Arc::new(FixedMonitor))
+    }
+
+    fn session_title_goal(&self) -> Option<Arc<dyn SessionTitleGoalPort>> {
+        Some(Arc::new(RecordingTitleGoal {
+            calls: Arc::clone(&self.calls),
+        }))
+    }
+
+    fn acp_binary_status(
+        &self,
+        _caller: &VerifiedPrincipal,
+        agent_type: &str,
+    ) -> PortResult<AcpBinaryStatus> {
+        Ok(AcpBinaryStatus {
+            agent_type: agent_type.to_string(),
+            status: "ready".to_string(),
+            command: Some("/usr/local/bin/claude-acp".to_string()),
+            install_path: Some("/usr/local/bin/claude-acp".to_string()),
+            platform_arch: Some("darwin-arm64".to_string()),
+            version: Some("1.2.3".to_string()),
+            current: Some("1.2.3".to_string()),
+            required: Some("1.2.3".to_string()),
+            error: None,
+        })
+    }
+
+    fn install_acp_binary(
+        &self,
+        _caller: &VerifiedPrincipal,
+        agent_type: &str,
+        _on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpBinaryInstallOutcome> {
+        self.calls
+            .lock()
+            .installed_agent_types
+            .push(agent_type.to_string());
+        Ok(AcpBinaryInstallOutcome {
+            agent_type: agent_type.to_string(),
+            success: true,
+            command: Some("/usr/local/bin/claude-acp".to_string()),
+            install_path: Some("/usr/local/bin/claude-acp".to_string()),
+            version: Some("1.2.3".to_string()),
+            error: None,
+        })
+    }
+
+    fn control_machine_agent_config(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        self.calls
+            .lock()
+            .agent_config_ops
+            .push((workspace_id.clone(), params));
+        Ok(json!({ "ok": true, "revision": 1, "configs": [] }))
     }
 }
 
@@ -343,4 +487,223 @@ async fn wired_executor_dispatches_code_collab_machine_status_and_session_cancel
         .await
         .expect_err("non-owner machine/pi-extensions must be denied");
     assert_eq!(denied_pi.kind, PortErrorKind::Forbidden);
+}
+
+#[tokio::test]
+async fn wired_executor_dispatches_a2_encrypted_methods_with_parity_and_sealed_agent_config() {
+    let calls = Arc::new(Mutex::new(RecordedCalls::default()));
+    let service = Arc::new(RecordingService {
+        calls: Arc::clone(&calls),
+    });
+    let executor = DaemonE2eeBusinessRpcExecutor::new(
+        service,
+        None,
+        MachineId("machine-auth".to_string()),
+        Some(Path::new("/tmp/lody-test-data").to_path_buf()),
+    );
+    let principal = encrypted_principal();
+    let workspace = WorkspaceId("workspace-auth".to_string());
+
+    // 1. local-project/git-state returns all branches and explicit githubRepoFullName: null.
+    let git_state = executor
+        .execute(
+            &principal,
+            &workspace,
+            "local-project/git-state",
+            &json!({
+                "localProjectId": "proj-1",
+                "requestedByUserId": "ledger-account"
+            }),
+        )
+        .await
+        .expect("local-project/git-state dispatch");
+    assert_eq!(git_state["type"], "local-project/git-state_response");
+    assert_eq!(git_state["success"], true);
+    assert_eq!(git_state["state"]["git"], true);
+    assert!(
+        git_state["state"]
+            .as_object()
+            .expect("state object")
+            .contains_key("githubRepoFullName"),
+        "githubRepoFullName must be explicitly serialized even when null"
+    );
+    assert_eq!(
+        git_state["state"]["githubRepoFullName"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        git_state["state"]["branches"],
+        json!(["main", "feature-a", "feature-b", "release/1.0"])
+    );
+
+    // 2. local-project/list-branches
+    let branches = executor
+        .execute(
+            &principal,
+            &workspace,
+            "local-project/list-branches",
+            &json!({
+                "localProjectId": "proj-1",
+                "requestedByUserId": "ledger-account",
+                "query": "feature",
+                "limit": 10
+            }),
+        )
+        .await
+        .expect("local-project/list-branches dispatch");
+    assert_eq!(branches["type"], "local-project/list-branches_response");
+    assert_eq!(branches["success"], true);
+    assert_eq!(
+        branches["result"]["branches"],
+        json!(["feature-a", "feature-b"])
+    );
+
+    // 3. session/goal
+    let goal = executor
+        .execute(
+            &principal,
+            &workspace,
+            "session/goal",
+            &json!({
+                "sessionId": "session-1",
+                "action": "set",
+                "objective": "Ship A2",
+                "userId": "ledger-account"
+            }),
+        )
+        .await
+        .expect("session/goal dispatch");
+    assert_eq!(goal["type"], "session/goal_response");
+    assert_eq!(goal["accepted"], true);
+    assert_eq!(goal["disposition"], "applied");
+    let recorded_goal = calls.lock().goal.clone().expect("goal recorded");
+    assert_eq!(recorded_goal.objective.as_deref(), Some("Ship A2"));
+
+    // Spoofed userId on session/goal must be rejected.
+    let spoofed_goal = executor
+        .execute(
+            &principal,
+            &workspace,
+            "session/goal",
+            &json!({
+                "sessionId": "session-1",
+                "action": "clear",
+                "userId": "other-user"
+            }),
+        )
+        .await
+        .expect_err("spoofed userId must fail");
+    assert_eq!(spoofed_goal.kind, PortErrorKind::Forbidden);
+
+    // 4. machine/acp-binary-status
+    let bin_status = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/acp-binary-status",
+            &json!({ "agentType": "claude" }),
+        )
+        .await
+        .expect("machine/acp-binary-status dispatch");
+    assert_eq!(bin_status["type"], "machine/acp-binary-status_response");
+    assert_eq!(bin_status["success"], true);
+    assert_eq!(bin_status["status"], "ready");
+
+    // 5. machine/acp-binary-install
+    let bin_install = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/acp-binary-install",
+            &json!({ "agentType": "claude" }),
+        )
+        .await
+        .expect("machine/acp-binary-install dispatch");
+    assert_eq!(bin_install["type"], "machine/acp-binary-install_response");
+    assert_eq!(bin_install["success"], true);
+    assert_eq!(calls.lock().installed_agent_types, vec!["claude"]);
+
+    // 6. machine/agent-config sealed prepare + execute round-trip
+    let exchange_id = "11111111-1111-4111-8111-111111111111";
+    let prepared = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/agent-config",
+            &json!({ "action": "prepare", "exchangeId": exchange_id }),
+        )
+        .await
+        .expect("agent-config prepare");
+    assert_eq!(prepared["type"], "machine/agent-config");
+    assert_eq!(prepared["action"], "prepare");
+    assert_eq!(prepared["exchangeId"], exchange_id);
+    let op_key: RpcSecretPublicKeyV2 =
+        serde_json::from_value(prepared["operationKey"].clone()).expect("operationKey v2");
+
+    let requester_device = "ab".repeat(32);
+    let op_ctx = agent_config_exchange_context(
+        "operation",
+        &workspace.0,
+        "machine-auth",
+        &requester_device,
+        exchange_id,
+    )
+    .expect("op ctx");
+    let op_env = encrypt_rpc_secret_v2_with_max_chars(
+        &op_key,
+        &json!({ "action": "list" }).to_string(),
+        &op_ctx,
+        RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
+    )
+    .expect("seal operation");
+    let resp_recipient = RpcSecretRecipientV2::generate().expect("client recipient");
+    let executed = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/agent-config",
+            &json!({
+                "action": "execute",
+                "exchangeId": exchange_id,
+                "operationEnvelope": op_env,
+                "responseKey": resp_recipient.public_key(),
+            }),
+        )
+        .await
+        .expect("agent-config execute");
+    assert_eq!(executed["type"], "machine/agent-config");
+    assert_eq!(executed["action"], "execute");
+    assert_eq!(executed["exchangeId"], exchange_id);
+    let outcome_env: RpcSecretEnvelopeV2 =
+        serde_json::from_value(executed["outcomeEnvelope"].clone()).expect("outcomeEnvelope");
+    let out_ctx = agent_config_exchange_context(
+        "outcome",
+        &workspace.0,
+        "machine-auth",
+        &requester_device,
+        exchange_id,
+    )
+    .expect("out ctx");
+    let outcome_raw = resp_recipient
+        .decrypt_with_max_chars(
+            &outcome_env,
+            &out_ctx,
+            RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
+        )
+        .expect("decrypt outcome");
+    let outcome: serde_json::Value = serde_json::from_str(&outcome_raw).expect("outcome json");
+    assert_eq!(outcome["ok"], true);
+    assert_eq!(calls.lock().agent_config_ops.len(), 1);
+
+    // Unencrypted agent-config operation must be refused on E2EE route.
+    let plain_err = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/agent-config",
+            &json!({ "action": "list" }),
+        )
+        .await
+        .expect_err("unencrypted agent-config op must be rejected");
+    assert_eq!(plain_err.kind, PortErrorKind::InvalidInput);
 }

@@ -73,6 +73,7 @@ pub use pair_cli::{
     PairingLocationView, list_paired_workspaces, resolve_paired_workspace,
     should_use_pairing_color,
 };
+pub use project_ipc::{ProjectControlHost, execute_encrypted_project_control};
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
     UpgradeOutcomeKind, UpgradeOutcomeRecord, compute_file_sha256_hex,

@@ -1,3 +1,8 @@
+#[path = "e2ee_gateway_dispatch_ext.rs"]
+mod ext;
+
+pub use ext::E2eeLocalProjectControlPort;
+
 use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor};
 use async_trait::async_trait;
 use lody_app::{
@@ -32,6 +37,8 @@ const MAX_CHECK_PATH_LEN: usize = 4096;
 pub struct DaemonE2eeBusinessRpcExecutor {
     service: Arc<dyn ApplicationService>,
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
+    local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
+    agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
 }
@@ -39,6 +46,8 @@ pub struct DaemonE2eeBusinessRpcExecutor {
 struct DispatchContext {
     service: Arc<dyn ApplicationService>,
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
+    local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
+    agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
 }
@@ -54,9 +63,21 @@ impl DaemonE2eeBusinessRpcExecutor {
         Self {
             service,
             code_collab,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
             machine_id,
             data_dir,
         }
+    }
+
+    /// Attaches the encrypted `local-project/control` executor from the L3 assembly root.
+    #[must_use]
+    pub fn with_local_project_control(
+        mut self,
+        local_project_control: Arc<dyn E2eeLocalProjectControlPort>,
+    ) -> Self {
+        self.local_project_control = Some(local_project_control);
+        self
     }
 }
 
@@ -125,6 +146,8 @@ impl DaemonE2eeBusinessRpcExecutor {
     ) -> PortResult<Value> {
         let service = Arc::clone(&self.service);
         let code_collab = self.code_collab.as_ref().map(Arc::clone);
+        let local_project_control = self.local_project_control.as_ref().map(Arc::clone);
+        let agent_config_exchanges = Arc::clone(&self.agent_config_exchanges);
         let machine_id = self.machine_id.clone();
         let data_dir = self.data_dir.clone();
         let principal = principal.clone();
@@ -136,6 +159,8 @@ impl DaemonE2eeBusinessRpcExecutor {
                 DispatchContext {
                     service,
                     code_collab,
+                    local_project_control,
+                    agent_config_exchanges,
                     machine_id,
                     data_dir,
                 },
@@ -291,6 +316,49 @@ fn dispatch(
                 .service
                 .list_machine_pi_extensions(principal, workspace_id, config_id)
         }
+        "session/goal" => {
+            ext::handle_session_goal(&context.service, principal, workspace_id, params)
+        }
+        "local-project/git-state" => ext::handle_local_project_git_state(
+            &context.service,
+            principal,
+            workspace_id,
+            &context.machine_id,
+            params,
+        ),
+        "local-project/list-branches" => ext::handle_local_project_list_branches(
+            &context.service,
+            principal,
+            workspace_id,
+            &context.machine_id,
+            params,
+        ),
+        "local-project/control" => ext::handle_local_project_control(
+            context.local_project_control.as_ref(),
+            principal,
+            workspace_id,
+            params,
+        ),
+        "machine/acp-binary-status" => ext::handle_machine_acp_binary_status(
+            &context.service,
+            principal,
+            &context.machine_id,
+            params,
+        ),
+        "machine/acp-binary-install" => ext::handle_machine_acp_binary_install(
+            &context.service,
+            principal,
+            &context.machine_id,
+            params,
+        ),
+        "machine/agent-config" => ext::handle_machine_agent_config(
+            &context.service,
+            context.agent_config_exchanges.as_ref(),
+            principal,
+            workspace_id,
+            &context.machine_id,
+            params,
+        ),
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
         "file/preview"
         | "file/download-chunk"
@@ -692,7 +760,7 @@ pub(crate) fn session_withdraw_input(
     let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
     let requester_session_id = session_id_field(params.requester_session_id, "requesterSessionId")?;
     let expected_uid = require_non_empty(params.user_id, "userId")?;
-    let caller_uid = verified_user_id(principal)?;
+    let caller_uid = ext::verified_account_id(principal)?;
     if expected_uid != caller_uid {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
