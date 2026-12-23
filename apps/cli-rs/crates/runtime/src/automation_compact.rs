@@ -254,6 +254,8 @@ fn make_patch(
 }
 
 /// Executes a `session.compact` receipt by enqueueing `/compact` through the normal Loro MQ path.
+/// An outcome that no retry can change ends the receipt: an unfinished one keeps the session from
+/// being archived after its pull request merges.
 pub(crate) async fn execute_compact_receipt(
     runtime: &DaemonRuntime,
     scope: &AutomationWorkspaceScope,
@@ -270,7 +272,7 @@ pub(crate) async fn execute_compact_receipt(
             receipt,
             make_patch(
                 receipt,
-                AutomationReceiptState::Blocked,
+                AutomationReceiptState::Cancelled,
                 "workspace_mode_unsupported",
                 receipt.turn_id.clone(),
                 None,
@@ -387,7 +389,7 @@ pub(crate) async fn execute_compact_receipt(
             .find(|r| r.get("id").and_then(Value::as_str) == rule_id)
         else {
             return Ok(CompactOutcome::Patch {
-                state: AutomationReceiptState::Blocked,
+                state: AutomationReceiptState::Cancelled,
                 reason: "authorization_revoked",
                 retry_at: None,
             });
@@ -400,7 +402,7 @@ pub(crate) async fn execute_compact_receipt(
             &scope_c.workspace_id.0,
         ) {
             return Ok(CompactOutcome::Patch {
-                state: AutomationReceiptState::Blocked,
+                state: AutomationReceiptState::Cancelled,
                 reason: "authorization_revoked",
                 retry_at: None,
             });
@@ -420,14 +422,14 @@ pub(crate) async fn execute_compact_receipt(
         };
         if meta.deleted || meta.status == SessionRunStatus::Archived {
             return Ok(CompactOutcome::Patch {
-                state: AutomationReceiptState::Blocked,
+                state: AutomationReceiptState::Cancelled,
                 reason: "target_archived",
                 retry_at: None,
             });
         }
         if meta.owner_machine_id != rt_c.deps.machine_id {
             return Ok(CompactOutcome::Patch {
-                state: AutomationReceiptState::Blocked,
+                state: AutomationReceiptState::Cancelled,
                 reason: "target_owner_unavailable",
                 retry_at: None,
             });
@@ -503,7 +505,7 @@ pub(crate) async fn execute_compact_receipt(
         let (Some(acp_session_id), Some(agent_config_id)) = (acp_session_id, agent_config_id)
         else {
             return Ok(CompactOutcome::Patch {
-                state: AutomationReceiptState::Blocked,
+                state: AutomationReceiptState::Cancelled,
                 reason: "native_session_unavailable",
                 retry_at: None,
             });
@@ -528,7 +530,7 @@ pub(crate) async fn execute_compact_receipt(
             .unwrap_or_default();
         if !supports_native_compact(&commands) {
             return Ok(CompactOutcome::Patch {
-                state: AutomationReceiptState::Blocked,
+                state: AutomationReceiptState::Cancelled,
                 reason: "native_compact_unavailable",
                 retry_at: None,
             });

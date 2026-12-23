@@ -297,8 +297,8 @@ fn capacity_snapshots_isolate_models_and_defer_schedule_runs() {
 #[test]
 fn quota_and_overload_settlements_emit_recovery_receipts_and_wake_on_capacity() {
     use crate::automation_capacity::{
-        activate_current_capacity_failure_if_enabled, check_capacity_recovery_guard,
-        maybe_handle_turn_settlement_for_capacity,
+        activate_current_capacity_failure_if_enabled, capacity_recovery_superseded,
+        check_capacity_recovery_guard, maybe_handle_turn_settlement_for_capacity,
     };
     use crate::loro_session_runner::LoroTurnSettlement;
     use lody_ports::{
@@ -442,8 +442,17 @@ fn quota_and_overload_settlements_emit_recovery_receipts_and_wake_on_capacity() 
     // A newer turn completing supersedes the old quota work so claim_capacity_work refuses it.
     let mut user_next_patch = BTreeMap::new();
     user_next_patch.insert("latestUserMsgId".to_string(), json!("turn-user-next"));
+    assert_eq!(
+        capacity_recovery_superseded(&deps, &scope, &woken).unwrap(),
+        None
+    );
     DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &user_next_patch)
         .unwrap();
+    assert_eq!(
+        capacity_recovery_superseded(&deps, &scope, &woken).unwrap(),
+        Some("pending_work_superseded"),
+        "a newer message stops the recovery prompt while its turn is still running"
+    );
     let user_done = LoroTurnSettlement {
         workspace_id: ws.clone(),
         session_id: sid.0.clone(),
@@ -611,6 +620,11 @@ fn quota_and_overload_settlements_emit_recovery_receipts_and_wake_on_capacity() 
             now_ms + 2_000,
         )
         .unwrap();
+    assert_eq!(
+        capacity_recovery_superseded(&deps, &scope, &woken).unwrap(),
+        Some("authorization_revoked"),
+        "turning recovery off stops a pending recovery prompt"
+    );
     let late_turn = "turn-late-enable".to_string();
     let mut late_patch = BTreeMap::new();
     late_patch.insert("latestUserMsgId".to_string(), json!(&late_turn));

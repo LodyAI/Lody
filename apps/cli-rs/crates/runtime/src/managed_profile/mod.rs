@@ -738,6 +738,12 @@ impl lody_ports::AcpSessionPort for LeasedAcpSessionPort {
     fn observed_capabilities(&self) -> Option<lody_ports::AcpObservedSessionCapabilities> {
         self.inner.observed_capabilities()
     }
+    fn latest_usage(&self) -> Option<Value> {
+        self.inner.latest_usage()
+    }
+    fn delete_session(&self) -> PortResult<bool> {
+        self.inner.delete_session()
+    }
 }
 
 /// Single spawn helper matching TS `prepareProfileSpawn`: resolves launch spec,
