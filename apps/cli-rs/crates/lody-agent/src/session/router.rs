@@ -73,6 +73,10 @@ pub(crate) enum ParsedSessionUpdate {
     },
     ToolCall(ParsedToolCallUpdate),
     ToolCallUpdate(ParsedToolCallUpdate),
+    ToolCallContentChunk {
+        tool_call_id: String,
+        delta_text: String,
+    },
     UsageUpdate {
         payload: Value,
     },
@@ -265,6 +269,26 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 ParsedSessionUpdate::ToolCallUpdate(parsed)
             }
         }
+        "tool_call_content_chunk" => {
+            if let Some(tool_call_id) = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(delta_text) =
+                    crate::v2_subagents::extract_v2_tool_content_chunk_text(update)
+            {
+                ParsedSessionUpdate::ToolCallContentChunk {
+                    tool_call_id: tool_call_id.to_string(),
+                    delta_text: delta_text.to_string(),
+                }
+            } else {
+                ParsedSessionUpdate::Other {
+                    kind: kind.to_string(),
+                    raw: update.clone(),
+                }
+            }
+        }
         "usage_update" => ParsedSessionUpdate::UsageUpdate {
             payload: update.clone(),
         },
@@ -311,6 +335,7 @@ pub(crate) struct RouterObservationState {
     pub latest_session_info: Option<Value>,
     pub last_tool_meta: Option<Value>,
     pub v2_streamed_messages: crate::v2_subagents::V2StreamedMessageTracker,
+    pub v2_tool_call_content: crate::v2_subagents::V2ToolCallContentTracker,
 }
 
 pub(crate) struct RoutedUpdateResult {
@@ -408,6 +433,15 @@ pub(crate) fn route_session_update(
                 events.push(AcpInboundEvent::PlanUpdated { entries });
             }
             ParsedSessionUpdate::ToolCall(tc) | ParsedSessionUpdate::ToolCallUpdate(tc) => {
+                if is_v2 {
+                    obs.v2_tool_call_content.on_tool_call_update(
+                        session_id,
+                        &tc.tool_call_id,
+                        Some(&tc.status),
+                        tc.title.as_deref(),
+                        tc.content.as_ref(),
+                    );
+                }
                 if tc.meta.is_some() {
                     obs.last_tool_meta = tc.meta.clone();
                 }
@@ -428,6 +462,34 @@ pub(crate) fn route_session_update(
                     meta: tc.meta,
                     locations: tc.locations,
                     tool_name: tc.tool_name,
+                });
+            }
+            ParsedSessionUpdate::ToolCallContentChunk {
+                tool_call_id,
+                delta_text,
+            } => {
+                let (content, status, title) = obs.v2_tool_call_content.on_content_chunk(
+                    session_id,
+                    &tool_call_id,
+                    &delta_text,
+                );
+                let display_title = title.clone().unwrap_or_else(|| "tool".to_string());
+                events.push(AcpInboundEvent::ToolStatus {
+                    tool_call_id: tool_call_id.clone(),
+                    title: display_title,
+                    status: status.clone(),
+                });
+                events.push(AcpInboundEvent::ToolCallDetail {
+                    tool_call_id,
+                    title,
+                    status,
+                    kind: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: Some(content),
+                    meta: None,
+                    locations: Vec::new(),
+                    tool_name: None,
                 });
             }
             ParsedSessionUpdate::UsageUpdate { payload } => {
