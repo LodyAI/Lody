@@ -1556,7 +1556,10 @@ const SessionGroupRow = memo(function SessionGroupRow({
         }
       }}
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        // A mouse drag belongs to the row: dragging a conversation into a
+        // composer mentions it. Mouse users read long titles by hovering or
+        // with the wheel; touch and pen have no row drag, so they slide it.
+        if (event.button !== 0 || event.pointerType === 'mouse') return;
         const rowElement = event.currentTarget;
         const clip = rowElement.querySelector<HTMLElement>('[data-sidebar-title-clip]');
         const title = rowElement.querySelector<HTMLElement>('[data-sidebar-session-title]');

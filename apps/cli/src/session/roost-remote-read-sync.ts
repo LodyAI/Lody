@@ -44,6 +44,7 @@ import {
   stateTargetTurnId,
 } from '@loro-dev/roost/lody-history';
 import {
+  ROOST_STREAM_PROGRESS_VERSION,
   LORO_STREAMS_BUCKET_ID,
   ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
   RoostCloudHistoryRequestError,
@@ -84,7 +85,7 @@ const DEFAULT_SYNC_TIMEOUT_MS = 15_000;
 const DEFAULT_REFUSAL_COOLDOWN_MS = 30_000;
 const DEFAULT_REMOTE_WRITE_COHERENCE_MS = 60_000;
 const MAX_RECENT_REMOTE_WRITE_SESSIONS = 256;
-const READ_ONLY_CLIENT_SEED = new Uint8Array(32).fill(1);
+const READ_ONLY_CLIENT_OWNER = new Uint8Array(32).fill(1);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -95,7 +96,7 @@ export type RoostRemoteReadClientLease = {
 };
 
 export type BackwardReplicaState = {
-  readonly version: 1;
+  readonly version: typeof ROOST_STREAM_PROGRESS_VERSION;
   readonly streamUrl: string;
   readonly initialized: boolean;
   readonly reachedStart: boolean;
@@ -212,7 +213,7 @@ export async function acquireRoostRemoteReadClient(
       await mkdir(dirname(key), { recursive: true });
       const client = new RoostNativeClient({
         dbPath: key,
-        seed: READ_ONLY_CLIENT_SEED,
+        owner: READ_ONLY_CLIENT_OWNER,
         allowedOwners: 'any',
         maxQueuedRequests: 32,
         maxQueuedBytes: 40 * 1024 * 1024,
@@ -394,7 +395,7 @@ function decodeStoredCursor(
       updatedAtMs?: number;
     };
     if (
-      parsed.version !== 1 ||
+      parsed.version !== ROOST_STREAM_PROGRESS_VERSION ||
       parsed.streamUrl !== expectedStreamUrl ||
       typeof parsed.nextOffset !== 'string' ||
       parsed.nextOffset.length === 0 ||
@@ -418,7 +419,7 @@ function decodeBackwardState(
   expectedStreamUrl: string
 ): BackwardReplicaState {
   const empty: BackwardReplicaState = {
-    version: 1,
+    version: ROOST_STREAM_PROGRESS_VERSION,
     streamUrl: expectedStreamUrl,
     initialized: false,
     reachedStart: false,
@@ -427,7 +428,7 @@ function decodeBackwardState(
   try {
     const parsed = JSON.parse(textDecoder.decode(raw)) as Partial<BackwardReplicaState>;
     if (
-      parsed.version !== 1 ||
+      parsed.version !== ROOST_STREAM_PROGRESS_VERSION ||
       parsed.streamUrl !== expectedStreamUrl ||
       typeof parsed.initialized !== 'boolean' ||
       typeof parsed.reachedStart !== 'boolean'
@@ -435,7 +436,7 @@ function decodeBackwardState(
       return empty;
     }
     return {
-      version: 1,
+      version: ROOST_STREAM_PROGRESS_VERSION,
       streamUrl: expectedStreamUrl,
       initialized: parsed.initialized,
       reachedStart: parsed.reachedStart,
@@ -1340,7 +1341,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
               room.localStream,
               room.remoteId,
               {
-                version: 1,
+                version: ROOST_STREAM_PROGRESS_VERSION,
                 streamUrl: room.streamUrl,
                 initialized: true,
                 reachedStart,
@@ -1541,7 +1542,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                   remoteId,
                   textEncoder.encode(
                     JSON.stringify({
-                      version: 1,
+                      version: ROOST_STREAM_PROGRESS_VERSION,
                       streamUrl: cursor.streamUrl,
                       nextOffset: cursor.nextOffset,
                       updatedAtMs: cursor.updatedAtMs,
@@ -1596,7 +1597,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                     localStream,
                     remoteId,
                     {
-                      version: 1,
+                      version: ROOST_STREAM_PROGRESS_VERSION,
                       streamUrl,
                       initialized: true,
                       reachedStart,
@@ -1622,7 +1623,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                       localStream,
                       remoteId,
                       {
-                        version: 1,
+                        version: ROOST_STREAM_PROGRESS_VERSION,
                         streamUrl,
                         initialized: true,
                         reachedStart: prevBackward.reachedStart || context.atStart === true,
@@ -2072,7 +2073,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                       room.localStream,
                       room.remoteId,
                       {
-                        version: 1,
+                        version: ROOST_STREAM_PROGRESS_VERSION,
                         streamUrl: room.streamUrl,
                         initialized: true,
                         reachedStart: !room.subscription.health.streamExists,

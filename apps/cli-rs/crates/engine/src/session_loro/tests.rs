@@ -789,12 +789,12 @@ mod cases {
         )
         .expect("seed canonical meta");
 
-        let foreign_seed_b64 = STANDARD.encode([0x42u8; 32]);
-        roost_test_create_turn_with_seed(
+        let foreign_owner_b64 = STANDARD.encode([0x42u8; 32]);
+        roost_test_create_turn_with_owner(
             &hub,
             &ws,
             canon_sid,
-            &foreign_seed_b64,
+            &foreign_owner_b64,
             &json!({
                 "id": "t_foreign_open",
                 "role": "user",
@@ -911,7 +911,7 @@ mod cases {
         .expect("append unsealed race turn");
         let seq_before = roost_test_turn_next_seq(&hub, &ws, sid, &stored.roost_turn_id)
             .expect("read seq_before");
-        let foreign_seed_b64 = STANDARD.encode([0x43u8; 32]);
+        let foreign_owner_b64 = STANDARD.encode([0x43u8; 32]);
         let request = lody_ports::LoroUserTurnStatusRepair {
             turn_id: "t_race_cancel".to_string(),
             target_status: "handled".to_string(),
@@ -928,11 +928,11 @@ mod cases {
         // the initial projection read so `t_race_cancel`'s primary `next_seq` is unchanged
         // while the room event cursor advances.
         let outcome = roost_test_repair_with_after_read_hook(&hub, &ws, sid, &request, &mut || {
-            roost_test_append_cancel_state_with_seed(
+            roost_test_append_cancel_state_with_owner(
                 &hub,
                 &ws,
                 sid,
-                &foreign_seed_b64,
+                &foreign_owner_b64,
                 "t_race_cancel",
                 &json!({
                     "id": "t_race_cancel",
@@ -996,7 +996,7 @@ mod cases {
         )
         .expect("append turn");
 
-        let foreign_seed_b64 = STANDARD.encode([0x44u8; 32]);
+        let foreign_owner_b64 = STANDARD.encode([0x44u8; 32]);
         let request = lody_ports::LoroUserTurnStatusRepair {
             turn_id: "t_err_turn".to_string(),
             target_status: "handled".to_string(),
@@ -1017,11 +1017,11 @@ mod cases {
             sid,
             &request,
             &mut || {
-                roost_test_append_cancel_state_with_seed(
+                roost_test_append_cancel_state_with_owner(
                     &hub,
                     &ws,
                     sid,
-                    &foreign_seed_b64,
+                    &foreign_owner_b64,
                     "t_err_turn",
                     &json!({
                         "id": "t_err_turn",
@@ -1545,7 +1545,7 @@ mod cases {
                     let _res = hub.execute(loro_repo_engine::ClientRequest::RoostWriteBatch {
                         namespace: ws.0.clone(),
                         room,
-                        writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+                        owner_b64: hub.roost_owner_b64().to_string(),
                         writes: vec![loro_repo_types::RoostBatchWrite::Seal {
                             turn_id_hex,
                             expected_next_seq: next_seq,
@@ -1572,12 +1572,12 @@ mod cases {
 
         // 3. Foreign-owner primary with concurrent foreign state update between read and write.
         let sid_foreign = "sess-cas-foreign";
-        let foreign_seed_b64 = STANDARD.encode([0x55u8; 32]);
-        roost_test_create_turn_with_seed(
+        let foreign_owner_b64 = STANDARD.encode([0x55u8; 32]);
+        roost_test_create_turn_with_owner(
             &hub,
             &ws,
             sid_foreign,
-            &foreign_seed_b64,
+            &foreign_owner_b64,
             &json!({
                 "id": "u-foreign",
                 "role": "user",
@@ -1604,11 +1604,11 @@ mod cases {
             &mut |attempt| {
                 foreign_attempts += 1;
                 if attempt == 0 {
-                    let _state_tid = roost_test_append_cancel_state_with_seed(
+                    let _state_tid = roost_test_append_cancel_state_with_owner(
                         &hub,
                         &ws,
                         sid_foreign,
-                        &foreign_seed_b64,
+                        &foreign_owner_b64,
                         "u-foreign",
                         &json!({
                             "id": "u-foreign",

@@ -6078,6 +6078,7 @@
   "sessions.fileActions.missingHelp": "Es posible que el archivo se haya movido o eliminado. Actualiza la vista previa y comprueba su ubicación.",
   "sessions.fileActions.permissionHelp": "Lody no puede acceder a este archivo. Revisa los permisos del archivo y la configuración de privacidad del sistema.",
   "sessions.fileActions.editorHelp": "Comprueba que el editor seleccionado esté instalado y que su comando sea correcto en Configuración. También puedes mostrar el archivo en tu administrador de archivos.",
+  "sessions.fileActions.runnableHelp": "Abrir programas, instaladores y scripts con su aplicación predeterminada los ejecutaría, así que Lody no lo hace. Muestra el archivo en tu administrador de archivos.",
   "sessions.fileActions.systemOpenHelp": "Intenta abrir el archivo desde tu administrador de archivos. Copia los detalles a continuación para inspeccionar el error del sistema.",
   "sessions.fileActions.copyErrorDetails": "Copiar detalles del error",
   "sessions.fileActions.revealFailed": "No se pudo mostrar ese archivo.",

@@ -141,7 +141,7 @@ fn roost_transport_preserves_room_key_routes_and_plaintext_isolation() {
         hub.execute(ClientRequest::RoostWriteBatch {
             namespace: ws.0.clone(),
             room: legacy_room.clone(),
-            writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+            owner_b64: hub.roost_owner_b64().to_string(),
             writes: vec![RoostBatchWrite::Create {
                 parents: Vec::new(),
                 content_json: json!({
@@ -368,7 +368,7 @@ fn roost_import_detects_incomplete_turn_hole_and_clears_after_replay() {
         .execute(ClientRequest::RoostWriteBatch {
             namespace: ws.0.clone(),
             room: canon.clone(),
-            writer_seed_b64: peer.roost_writer_seed_b64().to_string(),
+            owner_b64: peer.roost_owner_b64().to_string(),
             writes: vec![RoostBatchWrite::Create {
                 parents: Vec::new(),
                 content_json: json!({
@@ -396,7 +396,7 @@ fn roost_import_detects_incomplete_turn_hole_and_clears_after_replay() {
         peer.execute(ClientRequest::RoostWriteBatch {
             namespace: ws.0.clone(),
             room: canon,
-            writer_seed_b64: peer.roost_writer_seed_b64().to_string(),
+            owner_b64: peer.roost_owner_b64().to_string(),
             writes: vec![RoostBatchWrite::Edit {
                 turn_id_hex,
                 expected_next_seq: 1,
@@ -760,7 +760,7 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
             .execute(ClientRequest::RoostWriteBatch {
                 namespace: ws.0.clone(),
                 room: legacy_room.clone(),
-                writer_seed_b64: hub_pre.roost_writer_seed_b64().to_string(),
+                owner_b64: hub_pre.roost_owner_b64().to_string(),
                 writes: vec![RoostBatchWrite::Create {
                     parents: Vec::new(),
                     content_json: json!({
@@ -891,7 +891,7 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
         .execute(ClientRequest::RoostWriteBatch {
             namespace: ws.0.clone(),
             room: canonical_legacy.clone(),
-            writer_seed_b64: hub_peer.roost_writer_seed_b64().to_string(),
+            owner_b64: hub_peer.roost_owner_b64().to_string(),
             writes: vec![RoostBatchWrite::Create {
                 parents: Vec::new(),
                 content_json: json!({
@@ -921,7 +921,7 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
             .execute(ClientRequest::RoostWriteBatch {
                 namespace: ws.0.clone(),
                 room: canonical_legacy.clone(),
-                writer_seed_b64: hub_peer.roost_writer_seed_b64().to_string(),
+                owner_b64: hub_peer.roost_owner_b64().to_string(),
                 writes: vec![RoostBatchWrite::Edit {
                     turn_id_hex: hole_turn_hex,
                     expected_next_seq: 1,

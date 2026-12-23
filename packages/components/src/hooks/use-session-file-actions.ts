@@ -272,20 +272,25 @@ export function useSessionFileActions({
                   'sessions.fileActions.missingHelp',
                   'The file may have moved or been deleted. Refresh the preview and check its location.'
                 )
-              : errorText === 'EACCES' || errorText === 'EPERM'
+              : errorText === 'unsupported_file_type'
                 ? t(
-                    'sessions.fileActions.permissionHelp',
-                    'Lody cannot access this file. Check file permissions and system privacy settings.'
+                    'sessions.fileActions.runnableHelp',
+                    'Opening programs, installers and scripts with their default app would run them, so Lody does not. Reveal the file in your file manager instead.'
                   )
-                : action === 'editor'
+                : errorText === 'EACCES' || errorText === 'EPERM'
                   ? t(
-                      'sessions.fileActions.editorHelp',
-                      'Check that the selected editor is installed and its command is correct in Settings. You can also reveal the file in your file manager.'
+                      'sessions.fileActions.permissionHelp',
+                      'Lody cannot access this file. Check file permissions and system privacy settings.'
                     )
-                  : t(
-                      'sessions.fileActions.systemOpenHelp',
-                      'Try opening the file from your file manager. Copy the details below to inspect the system error.'
-                    );
+                  : action === 'editor'
+                    ? t(
+                        'sessions.fileActions.editorHelp',
+                        'Check that the selected editor is installed and its command is correct in Settings. You can also reveal the file in your file manager.'
+                      )
+                    : t(
+                        'sessions.fileActions.systemOpenHelp',
+                        'Try opening the file from your file manager. Copy the details below to inspect the system error.'
+                      );
       const title =
         action === 'reveal'
           ? t('sessions.fileActions.revealFailed', 'Could not reveal that file.')
