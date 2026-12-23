@@ -9635,5 +9635,12 @@
   "settings.projectGroups.wizard.details.nameRequired": "请为该项目填写名称。",
   "sessions.fileDiff.viewModeLabel": "视图模式",
   "sessions.fileDiff.viewModeDiff": "差异",
-  "sessions.fileDiff.viewModeFile": "文件"
+  "sessions.fileDiff.viewModeFile": "文件",
+  "settings.keyboardShortcuts.collapseSessionRange": "收起单个会话快捷键",
+  "settings.keyboardShortcuts.expandSessionRange": "展开单个会话快捷键",
+  "settings.keyboardShortcuts.switchToSessionRange": "切换到会话 {{range}}",
+  "settings.keyboardShortcuts.customRange": "自定义",
+  "settings.keyboardShortcuts.customRangeCount": "已自定义 {{count}} 项",
+  "settings.keyboardShortcuts.resetTooltip": "恢复默认",
+  "settings.keyboardShortcuts.reset": "恢复默认"
 }

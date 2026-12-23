@@ -9639,5 +9639,12 @@
   "settings.projectGroups.wizard.details.nameRequired": "請為此專案輸入名稱。",
   "sessions.fileDiff.viewModeLabel": "檢視模式",
   "sessions.fileDiff.viewModeDiff": "差異",
-  "sessions.fileDiff.viewModeFile": "檔案"
+  "sessions.fileDiff.viewModeFile": "檔案",
+  "settings.keyboardShortcuts.collapseSessionRange": "收合個別工作階段快捷鍵",
+  "settings.keyboardShortcuts.expandSessionRange": "展開個別工作階段快捷鍵",
+  "settings.keyboardShortcuts.switchToSessionRange": "切換到工作階段 {{range}}",
+  "settings.keyboardShortcuts.customRange": "自訂",
+  "settings.keyboardShortcuts.customRangeCount": "已自訂 {{count}} 項",
+  "settings.keyboardShortcuts.resetTooltip": "重設為預設值",
+  "settings.keyboardShortcuts.reset": "重設"
 }

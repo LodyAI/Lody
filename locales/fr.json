@@ -9639,5 +9639,12 @@
   "settings.projectGroups.wizard.details.nameRequired": "Donnez un nom à ce projet.",
   "sessions.fileDiff.viewModeLabel": "Mode d’affichage",
   "sessions.fileDiff.viewModeDiff": "Diff",
-  "sessions.fileDiff.viewModeFile": "Fichier"
+  "sessions.fileDiff.viewModeFile": "Fichier",
+  "settings.keyboardShortcuts.collapseSessionRange": "Masquer les raccourcis individuels de session",
+  "settings.keyboardShortcuts.expandSessionRange": "Afficher les raccourcis individuels de session",
+  "settings.keyboardShortcuts.switchToSessionRange": "Passer aux sessions {{range}}",
+  "settings.keyboardShortcuts.customRange": "Personnalisé",
+  "settings.keyboardShortcuts.customRangeCount": "Personnalisés : {{count}}",
+  "settings.keyboardShortcuts.resetTooltip": "Réinitialiser par défaut",
+  "settings.keyboardShortcuts.reset": "Réinitialiser"
 }

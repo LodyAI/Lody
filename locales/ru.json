@@ -9785,5 +9785,12 @@
   "settings.projectGroups.wizard.details.nameRequired": "Укажите название проекта.",
   "sessions.fileDiff.viewModeLabel": "Режим просмотра",
   "sessions.fileDiff.viewModeDiff": "Diff",
-  "sessions.fileDiff.viewModeFile": "Файл"
+  "sessions.fileDiff.viewModeFile": "Файл",
+  "settings.keyboardShortcuts.collapseSessionRange": "Скрыть сочетания для отдельных сессий",
+  "settings.keyboardShortcuts.expandSessionRange": "Показать сочетания для отдельных сессий",
+  "settings.keyboardShortcuts.switchToSessionRange": "Переключиться на сессию {{range}}",
+  "settings.keyboardShortcuts.customRange": "Изменено",
+  "settings.keyboardShortcuts.customRangeCount": "Изменено: {{count}}",
+  "settings.keyboardShortcuts.resetTooltip": "Сбросить по умолчанию",
+  "settings.keyboardShortcuts.reset": "Сбросить"
 }
