@@ -521,7 +521,6 @@ mod tests {
             _catalog_wakeup_rx,
             link_ready_tx,
             _link_ready_rx,
-            on_working_presence_heartbeat: Arc::new(parking_lot::RwLock::new(None)),
         });
         let link = WorkspaceCloudLink::new(
             "ws_1",
