@@ -346,6 +346,7 @@ pub const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION: u32 = 1;
 fn encrypted_machine_protocol_capabilities() -> Value {
     let mut caps = default_machine_protocol_capabilities();
     caps["e2eeSessionEditAndResend"] = json!(1);
+    caps["e2eeSessionFork"] = json!(1);
     caps
 }
 
@@ -413,6 +414,14 @@ fn default_machine_protocol_capabilities() -> Value {
         "bugReportClientLog": 1,
         "machineIdentityRestore": 1,
     });
+    caps["antigravitySkipPermissions"] = json!(1);
+    caps["dshProviderIsolation"] = json!(1);
+    caps["inlineAttachments"] = json!(1);
+    caps["messageQuotes"] = json!(1);
+    caps["preparedSessionInput"] = json!(1);
+    caps["sessionInputAttachments"] = json!(1);
+    caps["subagentCancellation"] = json!(1);
+    caps["sessionAutomations"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))

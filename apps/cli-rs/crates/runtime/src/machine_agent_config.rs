@@ -14,10 +14,59 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+#[cfg(test)]
+#[path = "capability_parity_tests.rs"]
+mod capability_parity_tests;
+
 const LOCAL_WORKSPACE_ID: &str = "local";
 const LOCAL_AGENT_CONFIG_CAPABILITIES: &[&str] = &["machineAgentConfig"];
 const PROVIDER_SETUP_UNSUPPORTED_MSG: &str =
     "Provider setup is not supported on local machine RPC.";
+
+pub(crate) fn list_dsh_providers(
+    runtime: &DaemonRuntime,
+    workspace_id: Option<&WorkspaceId>,
+) -> PortResult<Vec<(String, String)>> {
+    let Some(dp) = runtime.data_plane.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let mut workspace_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    workspace_ids.insert(LOCAL_WORKSPACE_ID.to_string());
+    if let Some(ws) = workspace_id
+        && !ws.0.trim().is_empty()
+        && ws.0.trim() != "*"
+    {
+        workspace_ids.insert(ws.0.clone());
+    }
+    if let Some(runner) = &runtime.loro_runner {
+        for ws in runner.known_workspace_ids() {
+            if !ws.trim().is_empty() && ws.trim() != "*" {
+                workspace_ids.insert(ws);
+            }
+        }
+    }
+
+    let machine_id = runtime.deps.machine_id.0.as_str();
+    let mut providers = std::collections::BTreeMap::<String, String>::new();
+    for ws_id in workspace_ids {
+        let Ok(configs) = dp.list_machine_agent_configs(&WorkspaceId(ws_id), machine_id) else {
+            continue;
+        };
+        for cfg in configs {
+            if cfg.get("machineId").and_then(Value::as_str) == Some(machine_id)
+                && cfg.get("cliType").and_then(Value::as_str) == Some("builtin")
+                && cfg.get("agentType").and_then(Value::as_str) == Some("deepseek")
+                && let Some(id) = cfg.get("id").and_then(Value::as_str)
+                && let Some(name) = cfg.get("name").and_then(Value::as_str)
+            {
+                providers.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = providers.into_iter().collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(out)
+}
 
 pub(crate) fn control_machine_agent_config(
     runtime: &DaemonRuntime,

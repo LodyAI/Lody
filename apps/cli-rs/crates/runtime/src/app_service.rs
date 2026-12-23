@@ -920,6 +920,14 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn list_dsh_providers(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> PortResult<Vec<(String, String)>> {
+        crate::machine_agent_config::list_dsh_providers(self, workspace_id)
+    }
+
     fn code_collab_extended_rpc(
         &self,
         caller: &VerifiedPrincipal,

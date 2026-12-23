@@ -1130,3 +1130,26 @@ pub(crate) fn build_remote_provider_check(
         )
     })
 }
+
+pub(crate) async fn handle_dsh_providers_response(
+    service: Arc<dyn lody_app::ApplicationService>,
+    caller: VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+) -> Value {
+    let ws_hint =
+        (!workspace_id.0.trim().is_empty() && workspace_id.0.trim() != "*").then_some(workspace_id);
+    let providers =
+        tokio::task::spawn_blocking(move || service.list_dsh_providers(&caller, ws_hint.as_ref()))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, name)| lody_wire::DshProviderItemWire { id, name })
+            .collect();
+    serde_json::to_value(lody_wire::MachineDshProvidersResponse {
+        kind: "machine/dsh-providers_response".to_string(),
+        providers,
+    })
+    .unwrap_or(Value::Null)
+}

@@ -807,11 +807,12 @@ async fn handle_session_control(
             }
         }
         "machine/dsh-providers" => {
-            let resp = serde_json::to_value(lody_wire::MachineDshProvidersResponse {
-                kind: "machine/dsh-providers_response".to_string(),
-                providers: Vec::new(),
-            })
-            .unwrap_or(Value::Null);
+            let resp = crate::machine_rpc_ops::handle_dsh_providers_response(
+                service,
+                caller,
+                workspace_id,
+            )
+            .await;
             session_control_ok(&headers, &[resp])
         }
         "machine/provider-rate-limits-refresh" => {
