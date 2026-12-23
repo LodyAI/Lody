@@ -321,6 +321,23 @@ pub struct AcpAuthenticateOutcome {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiExtensionEntry {
+    pub path: String,
+    pub name: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiExtensionDiscovery {
+    pub version: u32,
+    pub agent_dir: String,
+    pub extensions: Vec<PiExtensionEntry>,
+    pub warnings: Vec<String>,
+}
+
 pub trait ArtifactRegistryPort: Send + Sync {
     /// Only accept remote launches present in the bundled launch catalog.
     fn is_builtin(&self, _agent: &str) -> bool {
@@ -383,6 +400,17 @@ pub trait ArtifactRegistryPort: Send + Sync {
         _mcp_mounts: Vec<McpServerMount>,
     ) -> PortResult<AcpSpawnSpec> {
         Err(PortError::capability_unavailable("acpLaunchResolver"))
+    }
+
+    fn pi_extensions_supported(&self) -> bool {
+        false
+    }
+
+    fn discover_pi_extensions(
+        &self,
+        _provider_env: Option<&BTreeMap<String, String>>,
+    ) -> PortResult<PiExtensionDiscovery> {
+        Err(PortError::capability_unavailable("piExtensions"))
     }
 }
 

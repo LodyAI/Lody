@@ -405,7 +405,12 @@ function collectSorbetEntryPoints(sorbetDir, sorbetPkg) {
     if (typeof target !== 'string') return
     if (!target.startsWith('./dist/') || !target.endsWith('.js')) return
     const relFromDist = target.slice('./dist/'.length)
-    if (relFromDist === 'filesystem-worker.js' || relFromDist.startsWith('plugin/')) return
+    if (
+      relFromDist === 'filesystem-worker.js' ||
+      relFromDist === 'image-worker.js' ||
+      relFromDist.startsWith('plugin/')
+    )
+      return
     const fullPath = path.join(sorbetDir, target)
     if (fs.existsSync(fullPath)) {
       entryPoints[relFromDist.replace(/\.js$/u, '')] = fullPath
@@ -605,12 +610,18 @@ export async function stageSorbetRuntimePackage(
 
   copyFileIfPresent(path.join(srcDistDir, 'build-id'), path.join(outDistDir, 'build-id'))
 
-  // Standalone `node:*` worker with a dead chunk dynamic import (`./execa-*.js`) that fails bundling.
+  // Standalone workers copied from sibling packages in @sorbetai/acp dist.
   const fsWorkerSrc = path.join(srcDistDir, 'filesystem-worker.js')
   if (!fs.existsSync(fsWorkerSrc)) {
     throw new Error(`@sorbetai/acp filesystem-worker is missing: ${fsWorkerSrc}`)
   }
   fs.copyFileSync(fsWorkerSrc, path.join(outDistDir, 'filesystem-worker.js'))
+
+  const imageWorkerSrc = path.join(srcDistDir, 'image-worker.js')
+  if (!fs.existsSync(imageWorkerSrc)) {
+    throw new Error(`@sorbetai/acp image-worker is missing: ${imageWorkerSrc}`)
+  }
+  fs.copyFileSync(imageWorkerSrc, path.join(outDistDir, 'image-worker.js'))
 
   const isolateWorkerSrc = path.join(srcDistDir, 'isolate-worker.mjs')
   if (!fs.existsSync(isolateWorkerSrc)) {

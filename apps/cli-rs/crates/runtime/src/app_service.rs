@@ -16,9 +16,9 @@ use crate::{
     ts_schedule_sync_gate,
 };
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, McpHttpEndpointConfig,
-    PortError, PortErrorKind, PortResult, SessionId, TerminalEventSink, UserId, VerifiedPrincipal,
-    WorkspaceId,
+    AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, LocalProjectId,
+    McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, SessionId, TerminalEventSink,
+    UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
@@ -28,6 +28,7 @@ use lody_ports::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 fn e2ee_pairing_unavailable() -> PortError {
@@ -237,6 +238,72 @@ impl ApplicationService for DaemonRuntime {
         })
     }
 
+    fn list_machine_pi_extensions(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        config_id: Option<&str>,
+    ) -> PortResult<Value> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot scan Pi extensions",
+            ));
+        }
+        let provider_env = if let Some(cid) = config_id {
+            let dp = self
+                .data_plane
+                .clone()
+                .or_else(|| self.data_plane_slot.read().clone())
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        "Provider config is not a builtin Pi provider on this machine.",
+                    )
+                })?;
+            let Some(cfg) = dp.read_agent_config(workspace_id, &self.deps.machine_id.0, cid)?
+            else {
+                return Ok(serde_json::json!({
+                    "success": false,
+                    "error": "Provider config is not a builtin Pi provider on this machine.",
+                }));
+            };
+            if cfg["cliType"].as_str() != Some("builtin") || cfg["agentType"].as_str() != Some("pi")
+            {
+                return Ok(serde_json::json!({
+                    "success": false,
+                    "error": "Provider config is not a builtin Pi provider on this machine.",
+                }));
+            }
+            let env_map: std::collections::BTreeMap<String, String> = cfg
+                .get("env")
+                .and_then(|v| v.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(env_map)
+        } else {
+            None
+        };
+        match self
+            .deps
+            .artifacts
+            .discover_pi_extensions(provider_env.as_ref())
+        {
+            Ok(discovery) => Ok(serde_json::json!({
+                "success": true,
+                "discovery": discovery,
+            })),
+            Err(err) => Ok(serde_json::json!({
+                "success": false,
+                "error": err.message,
+            })),
+        }
+    }
+
     fn refresh_acp_capabilities(
         &self,
         caller: &VerifiedPrincipal,
@@ -277,6 +344,19 @@ impl ApplicationService for DaemonRuntime {
     fn trigger_cloud_recheck(&self) -> bool {
         self.remote_sync_handle_cloned()
             .is_some_and(|rh| rh.trigger_cloud_recheck())
+    }
+
+    fn proxy_remote_machine_rpc(
+        &self,
+        input: lody_ports::RemoteMachineRpcProxyInput,
+    ) -> PortResult<Value> {
+        let Some(rh) = self.remote_sync_handle_cloned() else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "remote_rpc_unavailable",
+            ));
+        };
+        rh.proxy_remote_machine_rpc(input)
     }
 
     fn notify_data_plane_room_changed(
@@ -732,5 +812,68 @@ impl DaemonRuntime {
         } else {
             Err(PortError::new(PortErrorKind::Internal, unavailable_msg))
         }
+    }
+
+    pub(crate) fn resolve_project_root_for_query(
+        &self,
+        workspace_id: &WorkspaceId,
+        local_project_id: Option<&LocalProjectId>,
+        explicit_root: Option<PathBuf>,
+    ) -> PortResult<PathBuf> {
+        if let Some(root) = explicit_root {
+            return Ok(root);
+        }
+        if let Some(pid) = local_project_id {
+            match crate::project_ops::with_project_store(&self.deps, workspace_id, |store| {
+                store.get_project(pid)
+            }) {
+                Ok(Some(rec)) => return Ok(rec.root_path),
+                Ok(None) => {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("local project '{}' not found", pid.0),
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "missing localProjectId or rootPath",
+        ))
+    }
+
+    pub(crate) fn probe_local_project_member_query(
+        &self,
+        workspace_id: &WorkspaceId,
+        local_project_id: &LocalProjectId,
+    ) -> PortResult<AppResponse> {
+        let resolved_root =
+            self.resolve_project_root_for_query(workspace_id, Some(local_project_id), None)?;
+        if matches!(
+            self.resolve_workspace_mode(workspace_id)?,
+            WorkspaceSecurityMode::Encrypted { .. }
+        ) {
+            let canonical =
+                std::fs::canonicalize(&resolved_root).unwrap_or_else(|_| resolved_root.clone());
+            let raw = canonical.to_string_lossy();
+            let normalized = if cfg!(windows) && raw.len() == 3 && raw.ends_with(":\\") {
+                raw.into_owned()
+            } else {
+                raw.trim_end_matches(['/', '\\']).to_string()
+            };
+            let digest = <sha2::Sha256 as sha2::Digest>::digest(normalized.as_bytes());
+            if format!("local-project-{}", &hex::encode(digest)[..24]) != local_project_id.0 {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "Project group member is unavailable",
+                ));
+            }
+        }
+        Ok(AppResponse::ProjectLocalMemberProbe(
+            self.deps
+                .worktree
+                .probe_local_project_member(&resolved_root),
+        ))
     }
 }

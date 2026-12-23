@@ -565,35 +565,6 @@ impl DaemonRuntime {
         }
     }
 
-    fn resolve_project_root_for_query(
-        &self,
-        workspace_id: &WorkspaceId,
-        local_project_id: Option<&LocalProjectId>,
-        explicit_root: Option<PathBuf>,
-    ) -> PortResult<PathBuf> {
-        if let Some(root) = explicit_root {
-            return Ok(root);
-        }
-        if let Some(pid) = local_project_id {
-            match project_ops::with_project_store(&self.deps, workspace_id, |store| {
-                store.get_project(pid)
-            }) {
-                Ok(Some(rec)) => return Ok(rec.root_path),
-                Ok(None) => {
-                    return Err(PortError::new(
-                        PortErrorKind::NotFound,
-                        format!("local project '{}' not found", pid.0),
-                    ));
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "missing localProjectId or rootPath",
-        ))
-    }
-
     pub(crate) fn resolve_workspace_mode(
         &self,
         workspace_id: &WorkspaceId,
@@ -2458,6 +2429,9 @@ impl DaemonRuntime {
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
         *self.push_sink_slot.write() = None;
+        *self.remote_sync_handle.write() = None;
+        *self.local_e2ee_control.write() = None;
+        *self.data_plane_slot.write() = None;
         self.roost_history.clear_push_sink();
         self.e2ee_gateway.stop_machine_sharing();
         if let Some(runner) = &self.loro_runner {
@@ -2599,14 +2573,19 @@ impl DaemonRuntime {
                 root_path,
                 ..
             } => {
-                let resolved_root = self.resolve_project_root_for_query(
+                let root = self.resolve_project_root_for_query(
                     &workspace_id,
                     local_project_id.as_ref(),
                     root_path,
                 )?;
-                let summary = self.deps.worktree.inspect_git_summary(&resolved_root);
-                Ok(AppResponse::ProjectGitSummary(summary))
+                Ok(AppResponse::ProjectGitSummary(
+                    self.deps.worktree.inspect_git_summary(&root),
+                ))
             }
+            AppQuery::ProbeLocalProjectMember {
+                workspace_id,
+                local_project_id,
+            } => self.probe_local_project_member_query(&workspace_id, &local_project_id),
             AppQuery::ListProjectBranches {
                 workspace_id,
                 local_project_id,

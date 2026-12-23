@@ -9,8 +9,26 @@ use lody_core::ServerProfile;
 use lody_ports::{ErrorDisposition, MachineAccessDecision, PortError, PortErrorKind, PortResult};
 use parking_lot::{Mutex, RwLock};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+
+pub(super) type RemoteRestartHook = Arc<dyn Fn() + Send + Sync>;
+
+pub(super) struct RemoteLifecycleState {
+    pub launch_mode: String,
+    pub on_restart: Option<RemoteRestartHook>,
+    pub pending_restart: Arc<AtomicBool>,
+}
+
+impl Default for RemoteLifecycleState {
+    fn default() -> Self {
+        Self {
+            launch_mode: "unknown".to_string(),
+            on_restart: None,
+            pending_restart: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
 
 /// Host-supplied credential refresher for DesktopHost-managed in-memory sessions so background
 /// auth reload never reads standalone CLI `credentials.json` from disk.
@@ -29,6 +47,7 @@ pub(super) struct CloudSessionRuntime {
     reload_lock: Arc<Mutex<()>>,
     in_memory_credentials: bool,
     in_memory_reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+    remote_lifecycle: Arc<RwLock<RemoteLifecycleState>>,
 }
 
 impl CloudSessionRuntime {
@@ -49,6 +68,7 @@ impl CloudSessionRuntime {
             reload_lock: Arc::new(Mutex::new(())),
             in_memory_credentials: false,
             in_memory_reloader: None,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         }
     }
 
@@ -70,6 +90,7 @@ impl CloudSessionRuntime {
             reload_lock: Arc::new(Mutex::new(())),
             in_memory_credentials: true,
             in_memory_reloader: reloader,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         }
     }
 
@@ -83,6 +104,7 @@ impl CloudSessionRuntime {
         data_dir: PathBuf,
         in_memory_credentials: bool,
         in_memory_reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+        remote_lifecycle: Arc<RwLock<RemoteLifecycleState>>,
     ) -> Self {
         Self {
             convex,
@@ -93,7 +115,28 @@ impl CloudSessionRuntime {
             reload_lock,
             in_memory_credentials,
             in_memory_reloader,
+            remote_lifecycle,
         }
+    }
+
+    pub(super) fn remote_lifecycle(&self) -> (String, Option<RemoteRestartHook>, Arc<AtomicBool>) {
+        let guard = self.remote_lifecycle.read();
+        (
+            guard.launch_mode.clone(),
+            guard.on_restart.clone(),
+            Arc::clone(&guard.pending_restart),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remote_lifecycle(
+        &self,
+        launch_mode: impl Into<String>,
+        on_restart: Option<RemoteRestartHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.launch_mode = launch_mode.into();
+        guard.on_restart = on_restart;
     }
 
     pub(super) fn current_convex(&self) -> Arc<ConvexAsyncClient> {
