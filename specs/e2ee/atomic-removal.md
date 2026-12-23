@@ -59,8 +59,9 @@ long-poll, rechecks after buffering/retry, and storage-side commit deadlines are
 deferred upstream work, not launch blockers. The MVP does not actively revoke
 issued JWTs or disconnect a connection when a member is removed. Honest
 clients stop sync/remote execution and delete this encrypted workspace's local
-data when removal is learned on the next open. For keys, this is implemented on
-[desktop](desktop-custody.md); do not assume it on other clients. This does not
+data when removal is learned on the next open. For keys,
+[client custody](client-custody.md#after-confirmed-removal-or-revocation) lists what
+each client deletes. This does not
 erase maliciously retained copies. Readmission requires a new invitation, membership
 instance and device keys; retired credentials never revive.
 

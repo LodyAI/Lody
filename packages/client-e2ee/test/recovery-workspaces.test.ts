@@ -87,6 +87,9 @@ it('restores a revoked device as a replacement identity instead of reusing its r
     .devices.map((row) => row.id);
   expect(devices).toContain((after as { signingPublicKey: string }).signingPublicKey);
   expect(devices).not.toContain(revoked[0]);
+  // Only the replacement's key is left here; the other workspaces keep theirs.
+  expect(await f.protectionKeys('A')).toBe(1);
+  expect(await f.protectionKeys('B')).toBe(1);
 }, 60_000);
 
 const signingKey = (status: Awaited<ReturnType<Fixture['openStatus']>>) =>
@@ -152,6 +155,8 @@ it('replaces a partially restored identity that is revoked before its restore fi
   expect(after).toMatchObject({ hasCurrentKey: true });
   expect(signingKey(after)).not.toBe(revoked);
   expect(await f.pinPhase('A')).toBe('ready');
+  // The restore itself found the signed revocation, so it also removed the old key.
+  expect(await f.protectionKeys('A')).toBe(1);
 }, 60_000);
 
 it('retires a revoked pending ordinary pin during recovery instead of failing with conflict', async () => {
