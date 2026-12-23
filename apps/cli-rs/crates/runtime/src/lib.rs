@@ -44,6 +44,7 @@ mod mcp_session_orchestration;
 mod mcp_session_read;
 mod mcp_session_read_helpers;
 mod mcp_tools_extra;
+pub(crate) mod memory_providers;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
@@ -236,6 +237,7 @@ pub struct DaemonRuntime {
     code_collab_v3_browse: Arc<code_collab_rpc::BrowseV3Registry>,
     code_collab_v3_files: Arc<code_collab_rpc::FilesV3Registry>,
     pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
+    memory_providers: Arc<std::sync::OnceLock<Arc<memory_providers::MemoryProviderRegistry>>>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -364,6 +366,7 @@ impl DaemonRuntime {
             code_collab_v3_browse: Arc::new(code_collab_rpc::BrowseV3Registry::default()),
             code_collab_v3_files: Arc::new(code_collab_rpc::FilesV3Registry::default()),
             diff_stats,
+            memory_providers: Arc::new(std::sync::OnceLock::new()),
             owned_tokio,
         }
     }
@@ -2954,27 +2957,5 @@ impl DaemonRuntime {
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
         let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
         self.probe_config(request, on_progress, cfg, None)
-    }
-    pub(crate) fn block_on_sync<T>(
-        &self,
-        unavailable_msg: &str,
-        fut: impl std::future::Future<Output = PortResult<T>>,
-    ) -> PortResult<T> {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| handle.block_on(fut))
-            } else if let Some(rt) = &self.owned_tokio {
-                rt.block_on(fut)
-            } else {
-                Err(PortError::new(
-                    PortErrorKind::Internal,
-                    "single-threaded tokio runtime cannot block_in_place",
-                ))
-            }
-        } else if let Some(rt) = &self.owned_tokio {
-            rt.block_on(fut)
-        } else {
-            Err(PortError::new(PortErrorKind::Internal, unavailable_msg))
-        }
     }
 }
