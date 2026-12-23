@@ -449,44 +449,119 @@ fn local_attachment_download_chunks_and_enforces_machine_size_and_revision() {
     let payload: Vec<u8> = (0..(512 * 1024 + 137)).map(|i| (i % 251) as u8).collect();
     fs::write(&outside_file, &payload).unwrap();
 
-    // LocalHost and ConnectedMember can download a valid local attachment in chunks.
-    for caller in [h.local_caller(), h.remote_member()] {
-        let att = attachment_json(&h.machine_id.0, &outside_file, "report.bin", payload.len());
-        let first = h.call(
-            &caller,
+    // Only LocalHost can download an owner-local attachment outside the workspace root.
+    let local = h.local_caller();
+    let att = attachment_json(&h.machine_id.0, &outside_file, "report.bin", payload.len());
+    let first = h.call(
+        &local,
+        "file/download-chunk",
+        json!({
+            "sessionId": h.sid.0,
+            "path": "report.bin",
+            "attachment": att,
+            "offset": 0,
+        }),
+    );
+    assert_eq!(first["status"], "ok", "{first}");
+    assert_eq!(first["path"], "report.bin");
+    assert_eq!(first["sizeBytes"], payload.len());
+    let rev = first["revision"].as_str().unwrap().to_string();
+    let mut collected = STANDARD.decode(first["data"].as_str().unwrap()).unwrap();
+    let next_offset = collected.len();
+
+    let second = h.call(
+        &local,
+        "file/download-chunk",
+        json!({
+            "sessionId": h.sid.0,
+            "path": "report.bin",
+            "attachment": att,
+            "offset": next_offset,
+            "revision": rev,
+        }),
+    );
+    assert_eq!(second["status"], "ok", "{second}");
+    collected.extend(STANDARD.decode(second["data"].as_str().unwrap()).unwrap());
+    assert_eq!(collected, payload);
+
+    // ConnectedMember (plaintext remote over Streams) is restricted to workspace-contained,
+    // plan-gated downloads even when supplying a local_attachment object.
+    let remote = h.remote_member();
+    let remote_outside = h.call(
+        &remote,
+        "file/download-chunk",
+        json!({
+            "sessionId": h.sid.0,
+            "path": "report.bin",
+            "attachment": att,
+            "offset": 0,
+        }),
+    );
+    assert_eq!(remote_outside["status"], "error", "{remote_outside}");
+    assert_eq!(remote_outside["code"], "invalid_path", "{remote_outside}");
+
+    let inside_file = h.repo_root.join("inside-report.bin");
+    fs::write(&inside_file, &payload).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_file, h.repo_root.join("escape-att.bin")).unwrap();
+    let inside_att = attachment_json(
+        &h.machine_id.0,
+        &inside_file,
+        "inside-report.bin",
+        payload.len(),
+    );
+    #[cfg(unix)]
+    {
+        let remote_escape = h.call(
+            &remote,
             "file/download-chunk",
             json!({
                 "sessionId": h.sid.0,
-                "path": "report.bin",
-                "attachment": att,
+                "path": "escape-att.bin",
+                "attachment": attachment_json(
+                    &h.machine_id.0,
+                    &h.repo_root.join("escape-att.bin"),
+                    "escape-att.bin",
+                    payload.len(),
+                ),
                 "offset": 0,
             }),
         );
-        assert_eq!(first["status"], "ok", "{first}");
-        assert_eq!(first["path"], "report.bin");
-        assert_eq!(first["sizeBytes"], payload.len());
-        let rev = first["revision"].as_str().unwrap().to_string();
-        let mut collected = STANDARD.decode(first["data"].as_str().unwrap()).unwrap();
-        let next_offset = collected.len();
-
-        let second = h.call(
-            &caller,
-            "file/download-chunk",
-            json!({
-                "sessionId": h.sid.0,
-                "path": "report.bin",
-                "attachment": att,
-                "offset": next_offset,
-                "revision": rev,
-            }),
-        );
-        assert_eq!(second["status"], "ok", "{second}");
-        collected.extend(STANDARD.decode(second["data"].as_str().unwrap()).unwrap());
-        assert_eq!(collected, payload);
+        assert_eq!(remote_escape["status"], "error", "{remote_escape}");
+        assert_eq!(remote_escape["code"], "path_not_allowed", "{remote_escape}");
     }
+    h.paid_plan.store(false, Ordering::SeqCst);
+    let remote_unpaid = h.call(
+        &remote,
+        "file/download-chunk",
+        json!({
+            "sessionId": h.sid.0,
+            "path": "inside-report.bin",
+            "attachment": inside_att,
+            "offset": 0,
+        }),
+    );
+    assert_eq!(remote_unpaid["status"], "error", "{remote_unpaid}");
+    assert_eq!(
+        remote_unpaid["code"], "paid_plan_required",
+        "{remote_unpaid}"
+    );
+
+    h.paid_plan.store(true, Ordering::SeqCst);
+    let remote_inside = h.call(
+        &remote,
+        "file/download-chunk",
+        json!({
+            "sessionId": h.sid.0,
+            "path": "inside-report.bin",
+            "attachment": inside_att,
+            "offset": 0,
+        }),
+    );
+    assert_eq!(remote_inside["status"], "ok", "{remote_inside}");
+    assert_eq!(remote_inside["sizeBytes"], payload.len());
 
     // Wrong machineId, relative path, malformed attachment, missing file, directory, stale rev, offset > size.
-    let local = h.local_caller();
     assert_eq!(
         h.call(
             &local,

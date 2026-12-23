@@ -133,7 +133,12 @@ fn attachment_revision(meta: &Metadata) -> String {
 
 #[cfg(not(unix))]
 fn attachment_revision(meta: &Metadata) -> String {
-    let payload = json!([0u64, 0u64, meta.len(), 0i64, 0i64]);
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    let payload = json!([0u64, 0u64, meta.len(), mtime_ns.to_string(), 0i64]);
     hex::encode(Sha256::digest(payload.to_string().as_bytes()))
 }
 
@@ -158,8 +163,13 @@ fn workspace_file_revision(canonical_path: &Path, meta: &Metadata) -> String {
 
 #[cfg(not(unix))]
 fn workspace_file_revision(canonical_path: &Path, meta: &Metadata) -> String {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
     let key = format!(
-        "{}:0:0:{}:0:0",
+        "{}:0:0:{}:{mtime_ns}:0",
         canonical_path.to_string_lossy(),
         meta.len()
     );

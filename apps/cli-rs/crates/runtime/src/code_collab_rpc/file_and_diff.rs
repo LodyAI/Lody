@@ -751,10 +751,10 @@ impl RuntimeCodeCollabRpc {
             }
         };
         if let Some(ref raw_attachment) = p.attachment {
-            if matches!(
-                caller,
-                VerifiedPrincipal::EncryptedMember { .. } | VerifiedPrincipal::AgentSession { .. }
-            ) {
+            // Only authenticated local IPC callers may read owner-local attachments outside
+            // the session workspace. All remote principals (and any future variant) stay
+            // workspace-contained and plan-gated.
+            if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
                 let Some(attachment) = parse_local_attachment(raw_attachment) else {
                     return Ok(json!({ "status": "error", "code": "invalid_path" }));
                 };
