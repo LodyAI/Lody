@@ -23,7 +23,10 @@ use crate::loro_streams::{
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use auth_reload::CloudSessionRuntime;
-pub use auth_reload::{InMemoryCredentialReloader, PrepareManagedUpgradeHook};
+pub use auth_reload::{
+    InMemoryCredentialReloader, PrepareManagedUpgradeHook, ReadDaemonUpdateStatusHook,
+    RecordUpgradePhaseHook,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 pub use daemon_upgrade::{PreparedManagedUpgrade, current_rust_daemon_platform};

@@ -61,15 +61,65 @@ pub(super) struct PreparedUpgradeTrigger {
 }
 
 impl CloudCoordinator {
+    pub(super) async fn handle_machine_status(
+        self: &Arc<Self>,
+        link: &WorkspaceCloudLink,
+        params: &Value,
+    ) -> Value {
+        let mid = &self.ctx.machine_id;
+        let lifecycle = self.machine_lifecycle_capability(Some(&link.workspace_id));
+        let mut status = json!({
+            "type": "machine/status_response",
+            "machineId": mid,
+            "success": true,
+            "lifecycle": lifecycle,
+        });
+        if let Some(mut r) = self.machine_resources().await {
+            status["resources"] = r["resources"].take();
+            if params["includeDisk"] == true && r.get("disk").is_some() {
+                status["disk"] = r["disk"].take();
+            }
+        }
+        // Match TS `readMachineStatus`: omit `daemonUpdate` unless requested and plaintext.
+        if params["includeDaemonUpdate"] == true
+            && !self.hosts_encrypted_workspace(Some(&link.workspace_id))
+        {
+            let (read_status, _, cli_version) = self.session.remote_upgrade_status_hooks();
+            if let Some(read_status) = read_status {
+                let version = cli_version.as_deref().unwrap_or(&self.ctx.cli_version);
+                if let Some(daemon_update) = read_status(mid, version) {
+                    status["daemonUpdate"] = daemon_update.unwrap_or(Value::Null);
+                }
+            }
+        }
+        status
+    }
+
     pub(super) async fn execute_prepared_upgrade_trigger(
         self: &Arc<Self>,
         cancel: &tokio_util::sync::CancellationToken,
         trigger: PreparedUpgradeTrigger,
         poll_interval: Duration,
     ) {
+        let (_, record_phase, _) = self.session.remote_upgrade_status_hooks();
+        let op_id = trigger.upgrade.operation_id.clone();
+        let target_ver = trigger.upgrade.version.clone();
+        let record = |phase: &str, reason: Option<String>| {
+            if let Some(ref cb) = record_phase {
+                lody_telemetry::ResultObserveExt::log_debug_if_err(
+                    cb(&op_id, phase, &target_ver, reason),
+                    "daemon_upgrade.record_phase",
+                );
+            }
+        };
         if trigger.upgrade.switch_policy != "immediate" {
+            record("waiting", None);
             loop {
                 if cancel.is_cancelled() {
+                    record(
+                        "failed",
+                        Some("Upgrade cancelled before switching.".to_string()),
+                    );
                     trigger
                         .pending_restart
                         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -77,8 +127,15 @@ impl CloudCoordinator {
                 }
                 if self.ctx.clock.now_epoch_ms().as_u64() >= trigger.expires_at_ms {
                     lody_telemetry::tracing::warn!(
-                        operation_id = %trigger.upgrade.operation_id,
+                        operation_id = %op_id,
                         "prepared daemon upgrade expired while waiting for active sessions; old daemon remains running"
+                    );
+                    record(
+                        "failed",
+                        Some(
+                            "Prepared upgrade expired while waiting for active sessions."
+                                .to_string(),
+                        ),
                     );
                     trigger
                         .pending_restart
@@ -90,6 +147,7 @@ impl CloudCoordinator {
                 }
                 tokio::select! {
                     () = cancel.cancelled() => {
+                        record("failed", Some("Upgrade cancelled before switching.".to_string()));
                         trigger
                             .pending_restart
                             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -99,8 +157,11 @@ impl CloudCoordinator {
                 }
             }
         }
-        let op_id = trigger.upgrade.operation_id.clone();
         if let Err(err) = (trigger.prepare_upgrade)(trigger.upgrade) {
+            record(
+                "failed",
+                Some(format!("Could not persist upgrade intent: {err}")),
+            );
             trigger
                 .pending_restart
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -551,6 +612,14 @@ impl CloudCoordinator {
         let expected_channel = upgrade_opts
             .and_then(|u| u.get("channel"))
             .and_then(Value::as_str);
+        let confirm_channel_change = upgrade_opts
+            .and_then(|u| u.get("confirmChannelChange"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let confirm_downgrade = upgrade_opts
+            .and_then(|u| u.get("confirmDowngrade"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let switch_policy = upgrade_opts
             .and_then(|u| u.get("switchPolicy"))
             .and_then(Value::as_str)
@@ -628,12 +697,20 @@ impl CloudCoordinator {
             );
         }
         let releases_dir = self.ctx.data_dir.join("rust").join("releases");
+        let policy = super::daemon_upgrade::UpgradePolicy {
+            current_version: cli_version
+                .clone()
+                .or_else(|| Some(self.ctx.cli_version.clone())),
+            authorized_channel: expected_channel.map(ToOwned::to_owned),
+            confirm_channel_change,
+            confirm_downgrade,
+        };
         let staged = match super::daemon_upgrade::resolve_and_stage_rust_daemon_release_inner(
             &base_url,
             &releases_dir,
             platform,
             &target_version,
-            expected_channel,
+            &policy,
             allow_insecure,
         )
         .await
@@ -1347,6 +1424,9 @@ mod tests {
             super::super::daemon_upgrade::PreparedManagedUpgrade,
         >::new()));
         let queued_cb = Arc::clone(&queued);
+        let phase_log = Arc::new(Mutex::new(None::<Value>));
+        let phase_read = Arc::clone(&phase_log);
+        let phase_write = Arc::clone(&phase_log);
         coord.session.set_remote_lifecycle("daemon", None);
         coord.session.set_remote_upgrade_hook_for_test(
             Some(Arc::new(move |prep| {
@@ -1357,11 +1437,28 @@ mod tests {
             Some(origin),
             true,
         );
+        coord.session.set_remote_upgrade_status_hooks_for_test(
+            Some(Arc::new(move |_mid, _ver| Some(phase_read.lock().clone()))),
+            Some(Arc::new(move |op_id, phase, target_ver, _reason| {
+                *phase_write.lock() = Some(json!({
+                    "serviceInstanceId": "m_1",
+                    "requestId": op_id,
+                    "phase": phase,
+                    "targetVersion": target_ver,
+                    "previousVersion": "0.124.0-nightly.1",
+                }));
+                Ok(())
+            })),
+        );
 
-        // Hosting any encrypted workspace disables remote upgrade machine-wide.
+        // Hosting any encrypted workspace disables remote upgrade machine-wide and omits daemonUpdate.
         let enc_cap = coord.machine_lifecycle_capability(Some("ws_plain"));
         assert!(!enc_cap.can_remote_upgrade);
         assert_eq!(enc_cap.reason.as_deref(), Some("unsupported_install"));
+        let enc_status = coord
+            .handle_machine_status(&link, &json!({ "includeDaemonUpdate": true }))
+            .await;
+        assert!(enc_status.get("daemonUpdate").is_none());
         let (enc_res, enc_trigger) = coord
             .handle_machine_upgrade(
                 &link,
@@ -1369,7 +1466,8 @@ mod tests {
                     "requestId": "u_enc",
                     "requesterUserId": "u_owner",
                     "requestToken": "rt_enc",
-                    "targetVersion": "nightly",
+                    "targetVersion": "latest",
+                    "upgrade": { "channel": "nightly" },
                 }),
             )
             .await;
@@ -1377,11 +1475,18 @@ mod tests {
         assert!(enc_trigger.is_none());
         assert!(queued.lock().is_empty());
 
-        // Plaintext-only machine advertises capability, enforces verify 403, then stages + accepts.
+        // Plaintext-only machine advertises capability, omits daemonUpdate when unrequested,
+        // enforces verify 403, then stages + accepts.
         coord.known_cloud_workspaces.lock().clear();
         let plain_cap = coord.machine_lifecycle_capability(Some("ws_plain"));
         assert!(plain_cap.can_remote_upgrade);
         assert!(plain_cap.reason.is_none());
+        let unreq_status = coord.handle_machine_status(&link, &json!({})).await;
+        assert!(unreq_status.get("daemonUpdate").is_none());
+        let null_status = coord
+            .handle_machine_status(&link, &json!({ "includeDaemonUpdate": true }))
+            .await;
+        assert_eq!(null_status.get("daemonUpdate"), Some(&Value::Null));
 
         let (denied, denied_trigger) = coord
             .handle_machine_upgrade(
@@ -1390,7 +1495,8 @@ mod tests {
                     "requestId": "u_403",
                     "requesterUserId": "u_owner",
                     "requestToken": "rt_bad",
-                    "targetVersion": "nightly",
+                    "targetVersion": "latest",
+                    "upgrade": { "channel": "nightly" },
                 }),
             )
             .await;
@@ -1410,7 +1516,7 @@ mod tests {
                     "requestId": "u_ok",
                     "requesterUserId": "u_owner",
                     "requestToken": "rt_ok",
-                    "targetVersion": "nightly",
+                    "targetVersion": "latest",
                     "upgrade": { "switchPolicy": "immediate", "channel": "nightly" }
                 }),
             )
@@ -1433,7 +1539,8 @@ mod tests {
                     "requestId": "u_dup",
                     "requesterUserId": "u_owner",
                     "requestToken": "rt_dup",
-                    "targetVersion": "nightly",
+                    "targetVersion": "latest",
+                    "upgrade": { "channel": "nightly" },
                 }),
             )
             .await;
@@ -1457,7 +1564,7 @@ mod tests {
             .4
             .store(false, Ordering::SeqCst);
 
-        // 2. When-idle upgrade waits while an active session runs, and abandons on expiry.
+        // 2. When-idle upgrade records `waiting`, then `failed` on expiry, visible via machine/status.
         let (idle_exp_res, idle_exp_trigger) = coord
             .handle_machine_upgrade(
                 &link,
@@ -1465,7 +1572,7 @@ mod tests {
                     "requestId": "u_idle_exp",
                     "requesterUserId": "u_owner",
                     "requestToken": "rt_idle_exp",
-                    "targetVersion": "nightly",
+                    "targetVersion": "latest",
                     "upgrade": { "switchPolicy": "when-idle", "channel": "nightly" }
                 }),
             )
@@ -1489,8 +1596,13 @@ mod tests {
                 .load(Ordering::SeqCst),
             "expired when-idle must clear pending_restart"
         );
+        let failed_status = coord
+            .handle_machine_status(&link, &json!({ "includeDaemonUpdate": true }))
+            .await;
+        assert_eq!(failed_status["daemonUpdate"]["phase"], "failed");
+        assert_eq!(failed_status["daemonUpdate"]["requestId"], "u_idle_exp");
 
-        // 3. When-idle upgrade proceeds once the active session clears.
+        // 3. When-idle upgrade exposes `waiting` while busy, then proceeds once idle.
         let (idle_res, idle_trigger) = coord
             .handle_machine_upgrade(
                 &link,
@@ -1498,7 +1610,7 @@ mod tests {
                     "requestId": "u_idle_ok",
                     "requesterUserId": "u_owner",
                     "requestToken": "rt_idle_ok",
-                    "targetVersion": "nightly",
+                    "targetVersion": "latest",
                     "upgrade": { "switchPolicy": "when-idle", "channel": "nightly" }
                 }),
             )
@@ -1521,10 +1633,30 @@ mod tests {
             1,
             "when-idle must wait while session is active"
         );
+        let waiting_status = coord
+            .handle_machine_status(&link, &json!({ "includeDaemonUpdate": true }))
+            .await;
+        assert_eq!(waiting_status["daemonUpdate"]["phase"], "waiting");
+        assert_eq!(waiting_status["daemonUpdate"]["requestId"], "u_idle_ok");
         coord.active_session_presence.lock().clear();
         waiter.await.unwrap();
         assert_eq!(queued.lock().len(), 2);
         assert_eq!(queued.lock()[1].operation_id, "u_idle_ok");
+
+        // 4. Streams machine/status surfaces `rolled-back` and `applied` from runner status hook.
+        for phase in ["rolled-back", "applied"] {
+            *phase_log.lock() = Some(json!({
+                "serviceInstanceId": "m_1",
+                "requestId": "u_idle_ok",
+                "phase": phase,
+                "targetVersion": "0.125.0-nightly.1",
+                "previousVersion": "0.124.0-nightly.1",
+            }));
+            let st = coord
+                .handle_machine_status(&link, &json!({ "includeDaemonUpdate": true }))
+                .await;
+            assert_eq!(st["daemonUpdate"]["phase"], phase);
+        }
 
         root_cancel.cancel();
         server.abort();

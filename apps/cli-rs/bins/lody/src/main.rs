@@ -1271,6 +1271,9 @@ fn main() -> ExitCode {
                         && lody_backend::current_rust_daemon_platform().is_some()
                     {
                         let upgrade_data_dir = effective_data_dir.clone();
+                        let status_data_dir = effective_data_dir.clone();
+                        let phase_data_dir = effective_data_dir.clone();
+                        let phase_clock = Arc::clone(&clock);
                         engine_hub.set_managed_daemon_updates(true);
                         bridge.set_remote_upgrade_hook(
                             Some(Arc::new(
@@ -1296,6 +1299,36 @@ fn main() -> ExitCode {
                                 },
                             )),
                             Some(daemon_version().to_string()),
+                        );
+                        bridge.set_remote_upgrade_status_hooks(
+                            Some(Arc::new(move |mid: &str, ver: &str| {
+                                lody_entry::read_daemon_update_status(&status_data_dir, mid, ver)
+                                    .and_then(|opt| match opt {
+                                        Some(status) => serde_json::to_value(status).ok().map(Some),
+                                        None => Some(None),
+                                    })
+                            })),
+                            Some(Arc::new(
+                                move |op_id: &str,
+                                      phase: &str,
+                                      target_ver: &str,
+                                      reason: Option<String>| {
+                                    let kind = if phase == "waiting" {
+                                        lody_entry::UpgradeOutcomeKind::Waiting
+                                    } else {
+                                        lody_entry::UpgradeOutcomeKind::PreparationFailed
+                                    };
+                                    lody_entry::record_upgrade_wait_outcome(
+                                        &phase_data_dir,
+                                        op_id,
+                                        kind,
+                                        target_ver,
+                                        reason,
+                                        phase_clock.now_epoch_ms().as_i64(),
+                                    )
+                                    .map_err(|e| e.message)
+                                },
+                            )),
                         );
                     }
                 }
@@ -1368,6 +1401,7 @@ fn main() -> ExitCode {
                         bridge.set_e2ee_provider(None);
                         bridge.set_remote_lifecycle("daemon", None);
                         bridge.set_remote_upgrade_hook(None, None);
+                        bridge.set_remote_upgrade_status_hooks(None, None);
                         drop(bridge);
                     }
                     drop(e2ee_bundle);

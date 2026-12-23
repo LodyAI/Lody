@@ -15,12 +15,18 @@ use std::sync::{Arc, Weak};
 pub(super) type RemoteRestartHook = Arc<dyn Fn() + Send + Sync>;
 pub type PrepareManagedUpgradeHook =
     Arc<dyn Fn(super::daemon_upgrade::PreparedManagedUpgrade) -> Result<(), String> + Send + Sync>;
+pub type ReadDaemonUpdateStatusHook =
+    Arc<dyn Fn(&str, &str) -> Option<Option<serde_json::Value>> + Send + Sync>;
+pub type RecordUpgradePhaseHook =
+    Arc<dyn Fn(&str, &str, &str, Option<String>) -> Result<(), String> + Send + Sync>;
 
 pub(super) struct RemoteLifecycleState {
     pub launch_mode: String,
     pub on_restart: Option<RemoteRestartHook>,
     pub pending_restart: Arc<AtomicBool>,
     pub prepare_upgrade: Option<PrepareManagedUpgradeHook>,
+    pub read_upgrade_status: Option<ReadDaemonUpdateStatusHook>,
+    pub record_upgrade_phase: Option<RecordUpgradePhaseHook>,
     pub cli_version: Option<String>,
     pub upgrade_base_url: Option<String>,
     #[cfg(test)]
@@ -34,6 +40,8 @@ impl Default for RemoteLifecycleState {
             on_restart: None,
             pending_restart: Arc::new(AtomicBool::new(false)),
             prepare_upgrade: None,
+            read_upgrade_status: None,
+            record_upgrade_phase: None,
             cli_version: None,
             upgrade_base_url: None,
             #[cfg(test)]
@@ -166,6 +174,32 @@ impl CloudSessionRuntime {
             Arc::clone(&guard.pending_restart),
             allow_insecure,
         )
+    }
+
+    pub(super) fn remote_upgrade_status_hooks(
+        &self,
+    ) -> (
+        Option<ReadDaemonUpdateStatusHook>,
+        Option<RecordUpgradePhaseHook>,
+        Option<String>,
+    ) {
+        let guard = self.remote_lifecycle.read();
+        (
+            guard.read_upgrade_status.clone(),
+            guard.record_upgrade_phase.clone(),
+            guard.cli_version.clone(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remote_upgrade_status_hooks_for_test(
+        &self,
+        read_status: Option<ReadDaemonUpdateStatusHook>,
+        record_phase: Option<RecordUpgradePhaseHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.read_upgrade_status = read_status;
+        guard.record_upgrade_phase = record_phase;
     }
 
     #[cfg(test)]

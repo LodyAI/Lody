@@ -48,7 +48,7 @@ pub use data_plane::{
 };
 pub use host::{
     DaemonHost, DaemonHostConfig, DaemonHostContext, PUBLIC_RUNTIME_ARTIFACTS_URL,
-    dispatch_machine_rpc_value, prepare_daemon_host_context,
+    dispatch_machine_rpc_value, prepare_daemon_host_context, read_daemon_update_status,
 };
 pub use ipc::{
     DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncResolver,
@@ -79,7 +79,8 @@ pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
     UpgradeOutcomeKind, UpgradeOutcomeRecord, compute_file_sha256_hex,
     execute_managed_upgrade_step, live_runner_pid, load_runner_state, queue_pending_upgrade,
-    run_daemon_runner_foreground, save_runner_state, verify_release_binary,
+    record_upgrade_wait_outcome, run_daemon_runner_foreground, save_runner_state,
+    verify_release_binary,
 };
 use serde_json::{Value, json};
 pub use session_call_tool::{

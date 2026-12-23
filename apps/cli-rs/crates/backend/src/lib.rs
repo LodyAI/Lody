@@ -34,7 +34,7 @@ pub use cloud_auth::{
 };
 pub use cloud_bridge::{
     CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook, PreparedManagedUpgrade,
-    current_rust_daemon_platform,
+    ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook, current_rust_daemon_platform,
 };
 pub use cloud_config::{
     CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,

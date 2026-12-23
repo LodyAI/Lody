@@ -20,6 +20,7 @@ const CLI_EXIT_CODE_RETRYABLE_STARTUP: i32 = 44;
 const DEFAULT_MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const DEFAULT_HEALTHY_RUN_DURATION: Duration = Duration::from_secs(60);
+const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const DEFAULT_CRASH_WINDOW: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_CRASH_THRESHOLD: usize = 10;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -50,6 +51,7 @@ pub struct PendingUpgradeOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpgradeOutcomeKind {
+    Waiting,
     Applied,
     PreparationFailed,
     DrainFailed,
@@ -307,6 +309,32 @@ pub fn queue_pending_upgrade(data_dir: &Path, op: PendingUpgradeOp) -> PortResul
     save_runner_state(data_dir, &state)
 }
 
+/// Records `waiting` or `failed` phase for an upgrade that has not yet been queued to the runner
+/// (e.g. while waiting for active sessions on `when-idle`, or after expiry/cancellation).
+pub fn record_upgrade_wait_outcome(
+    data_dir: &Path,
+    operation_id: &str,
+    outcome: UpgradeOutcomeKind,
+    target_version: &str,
+    reason: Option<String>,
+    recorded_at_ms: i64,
+) -> PortResult<()> {
+    let mut state = load_runner_state(data_dir)?.ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            "runner state missing; daemon is not managed by lody daemon runner",
+        )
+    })?;
+    state.last_outcome = Some(UpgradeOutcomeRecord {
+        operation_id: operation_id.to_string(),
+        outcome,
+        running_version: target_version.to_string(),
+        reason,
+        recorded_at_ms,
+    });
+    save_runner_state(data_dir, &state)
+}
+
 fn atomically_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     let parent = dst.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -441,19 +469,44 @@ fn wait_for_healthy_release(
     clock: &dyn ClockPort,
 ) -> bool {
     let expected_pid = child.id();
+    wait_for_healthy_with(
+        expected_version,
+        health_timeout,
+        clock,
+        || matches!(child.try_wait(), Ok(Some(_))),
+        || probe_live_daemon(data_dir).map(|m| (m.pid, m.version)),
+        expected_pid,
+        || std::thread::sleep(Duration::from_millis(20)),
+    )
+}
+
+fn wait_for_healthy_with<ExitedFn, ProbeFn, SleepFn>(
+    expected_version: &str,
+    health_timeout: Duration,
+    clock: &dyn ClockPort,
+    mut child_exited: ExitedFn,
+    mut probe: ProbeFn,
+    expected_pid: u32,
+    mut sleep: SleepFn,
+) -> bool
+where
+    ExitedFn: FnMut() -> bool,
+    ProbeFn: FnMut() -> Option<(u32, String)>,
+    SleepFn: FnMut(),
+{
     let timeout_ms = u64::try_from(health_timeout.as_millis()).unwrap_or(u64::MAX);
     let started = clock.now_monotonic_ms();
     while clock.now_monotonic_ms().elapsed_since(started) < timeout_ms {
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        if child_exited() {
             return false;
         }
-        if let Some(meta) = probe_live_daemon(data_dir)
-            && meta.pid == expected_pid
-            && meta.version == expected_version
+        if let Some((pid, version)) = probe()
+            && pid == expected_pid
+            && version == expected_version
         {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        sleep();
     }
     false
 }
@@ -1059,7 +1112,7 @@ pub fn run_daemon_runner_foreground(
             ("LODY_SUPERVISOR_TOKEN".to_string(), token),
         ],
         drain_timeout: Duration::from_secs(10),
-        health_timeout: Duration::from_secs(10),
+        health_timeout: DEFAULT_HEALTH_TIMEOUT,
         stable_bin_path,
         releases_dir,
     };
@@ -1418,6 +1471,41 @@ mod tests {
         );
         // Each RemoteRestart respawns on the very next poll tick (100ms), never waiting 10s backoff.
         assert_eq!(spawn_times, vec![100, 300, 500]);
+    }
+
+    #[test]
+    fn health_timeout_allows_slow_candidate_past_10s_and_fails_fast_on_exit() {
+        assert_eq!(DEFAULT_HEALTH_TIMEOUT, Duration::from_secs(180));
+        let clock = VirtualClock::new(1_760_000_000_000);
+        // Candidate takes 45 seconds (> 10s old timeout, < 3m new timeout) to become healthy.
+        let healthy = wait_for_healthy_with(
+            "0.125.0-nightly.1",
+            DEFAULT_HEALTH_TIMEOUT,
+            &clock,
+            || false,
+            || {
+                (clock.now_monotonic_ms().as_u64() >= 45_000)
+                    .then(|| (4242, "0.125.0-nightly.1".to_string()))
+            },
+            4242,
+            || clock.advance_ms(5_000),
+        );
+        assert!(healthy, "slow candidate healthy at 45s must not roll back");
+        assert_eq!(clock.now_monotonic_ms().as_u64(), 45_000);
+
+        // Child exiting early fails immediately without waiting out 3 minutes.
+        let clock2 = VirtualClock::new(1_760_000_000_000);
+        let exited = wait_for_healthy_with(
+            "0.125.0-nightly.1",
+            DEFAULT_HEALTH_TIMEOUT,
+            &clock2,
+            || true,
+            || None,
+            4242,
+            || clock2.advance_ms(5_000),
+        );
+        assert!(!exited, "early child exit must fail immediately");
+        assert_eq!(clock2.now_monotonic_ms().as_u64(), 0);
     }
 
     #[test]

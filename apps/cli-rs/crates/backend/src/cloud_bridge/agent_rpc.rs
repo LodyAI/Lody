@@ -901,22 +901,7 @@ impl CloudCoordinator {
                     });
                     None
                 }
-                "machine/status" => {
-                    let lifecycle = self.machine_lifecycle_capability(Some(&link.workspace_id));
-                    let mut status = json!({
-                        "type": "machine/status_response",
-                        "machineId": mid,
-                        "success": true,
-                        "lifecycle": lifecycle,
-                    });
-                    if let Some(mut r) = self.machine_resources().await {
-                        status["resources"] = r["resources"].take();
-                        if req["params"]["includeDisk"] == true && r.get("disk").is_some() {
-                            status["disk"] = r["disk"].take();
-                        }
-                    }
-                    Some(status)
-                }
+                "machine/status" => Some(self.handle_machine_status(link, &req["params"]).await),
                 m if is_safe_machine_rpc_method(m) => {
                     self.start_safe_machine_rpc(
                         link,

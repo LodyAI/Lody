@@ -14,6 +14,17 @@ const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CONTENT_BYTES: u64 = 1024 * 1024 * 1024;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const PROBE_MAX_POLLS: usize = 500; // 10s hard limit
+
+/// Policy options bound into a remote `machine/upgrade` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpgradePolicy {
+    pub current_version: Option<String>,
+    pub authorized_channel: Option<String>,
+    pub confirm_channel_change: bool,
+    pub confirm_downgrade: bool,
+}
 
 /// Payload passed from `CloudCoordinator` to the daemon's runner-queue hook once a remote
 /// upgrade release has been downloaded, verified, extracted, and `--version` probed.
@@ -111,17 +122,116 @@ fn is_valid_semver(value: &str) -> bool {
     true
 }
 
-/// Validates and normalizes `machine/upgrade`'s `targetVersion` field.
+/// Validates and normalizes `machine/upgrade`'s `targetVersion` field, matching TS:
+/// only `"latest"` or an exact semver version is accepted.
 pub fn normalize_upgrade_target_version(target_version: Option<&str>) -> Result<String, String> {
     let target = target_version.map(str::trim).unwrap_or("");
     let target = if target.is_empty() { "latest" } else { target };
-    if matches!(target, "latest" | "next" | "nightly") || is_valid_semver(target) {
+    if target == "latest" || is_valid_semver(target) {
         return Ok(target.to_string());
     }
-    Err(
-        "Upgrade target must be \"latest\", \"next\", \"nightly\", or an exact semver version."
-            .to_string(),
-    )
+    Err("Upgrade target must be \"latest\" or an exact semver version.".to_string())
+}
+
+fn parse_semver_parts(value: &str) -> Result<([u64; 3], Option<Vec<&str>>), String> {
+    let core_and_pre = value.split_once('+').map_or(value, |(c, _)| c);
+    let (core, pre) = match core_and_pre.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (core_and_pre, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(|| "Invalid daemon release version.".to_string())?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(|| "Invalid daemon release version.".to_string())?;
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(|| "Invalid daemon release version.".to_string())?;
+    if parts.next().is_some() {
+        return Err("Invalid daemon release version.".to_string());
+    }
+    Ok(([major, minor, patch], pre.map(|p| p.split('.').collect())))
+}
+
+/// Semver downgrade comparison matching `isDaemonVersionDowngrade` in `packages/shared/src/daemon-update.ts`.
+pub fn is_daemon_version_downgrade(current: &str, target: &str) -> Result<bool, String> {
+    let (a_core, a_pre) = parse_semver_parts(current)?;
+    let (b_core, b_pre) = parse_semver_parts(target)?;
+    for i in 0..3 {
+        if a_core[i] != b_core[i] {
+            return Ok(b_core[i] < a_core[i]);
+        }
+    }
+    match (a_pre, b_pre) {
+        (None, Some(_)) => Ok(true),
+        (None, None) | (Some(_), None) => Ok(false),
+        (Some(a), Some(b)) => {
+            for i in 0..a.len().max(b.len()) {
+                match (a.get(i), b.get(i)) {
+                    (Some(x), Some(y)) if x == y => continue,
+                    (None, _) => return Ok(false),
+                    (_, None) => return Ok(true),
+                    (Some(x), Some(y)) => {
+                        let nx = !x.is_empty() && x.bytes().all(|ch| ch.is_ascii_digit());
+                        let ny = !y.is_empty() && y.bytes().all(|ch| ch.is_ascii_digit());
+                        if nx && ny {
+                            let xv = x.parse::<u64>().unwrap_or(0);
+                            let yv = y.parse::<u64>().unwrap_or(0);
+                            return Ok(yv < xv);
+                        }
+                        if nx != ny {
+                            return Ok(ny);
+                        }
+                        return Ok(y < x);
+                    }
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn inferred_channel_from_version(version: &str) -> Option<&'static str> {
+    let (_, pre) = version.split_once('-')?;
+    let first = pre.split(['.', '+']).next()?;
+    match first {
+        "nightly" => Some("nightly"),
+        "next" => Some("next"),
+        _ => None,
+    }
+}
+
+/// Checks authorized channel match, channel change confirmation, and downgrade confirmation
+/// matching `apps/cli/src/commands/daemon-runner.ts` lines 622-635.
+pub fn check_upgrade_policy(
+    release: &RustDaemonRelease,
+    policy: &UpgradePolicy,
+) -> Result<(), String> {
+    if let Some(auth_ch) = policy.authorized_channel.as_deref()
+        && auth_ch != release.channel
+    {
+        return Err("Authorized channel differs from release.".to_string());
+    }
+    if let Some(cur_ver) = policy.current_version.as_deref() {
+        let cur_channel = inferred_channel_from_version(cur_ver).unwrap_or("stable");
+        if release.channel != cur_channel && !policy.confirm_channel_change {
+            return Err("Channel change requires explicit confirmation.".to_string());
+        }
+        if is_valid_semver(cur_ver)
+            && is_daemon_version_downgrade(cur_ver, &release.version)?
+            && !policy.confirm_downgrade
+        {
+            return Err(
+                "Downgrade requires explicit confirmation and compatible data.".to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Validates a strict `lody-rs-daemon` release manifest against host platform and requested target.
@@ -213,17 +323,25 @@ fn sha256_file_and_size(path: &Path) -> Result<(u64, String), String> {
 }
 
 fn probe_staged_executable(path: &Path) -> Result<(), String> {
+    probe_staged_executable_bounded(path, PROBE_POLL_INTERVAL, PROBE_MAX_POLLS)
+}
+
+fn probe_staged_executable_bounded(
+    path: &Path,
+    poll_interval: Duration,
+    max_polls: usize,
+) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe_dir =
-        std::env::temp_dir().join(format!("lody-rs-probe-{}-{seq}", std::process::id(),));
+        std::env::temp_dir().join(format!("lody-rs-probe-{}-{seq}", std::process::id()));
     fs::create_dir_all(&probe_dir).map_err(|e| format!("create probe dir: {e}"))?;
     // `lody-backend` has no `lody-env` dependency; read `PATH` solely to run the isolated
     // `<staged> --version` probe.
     #[allow(clippy::disallowed_methods)]
     let path_env = std::env::var_os("PATH").unwrap_or_default();
-    let status = Command::new(path)
+    let spawn_res = Command::new(path)
         .arg("--version")
         .env_clear()
         .env("PATH", path_env)
@@ -232,34 +350,67 @@ fn probe_staged_executable(path: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .status();
+        .spawn();
+    let result = match spawn_res {
+        Ok(mut child) => {
+            let mut outcome = None;
+            for _ in 0..max_polls {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        outcome = Some(if status.success() {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "Staged daemon --version probe exited with {status}"
+                            ))
+                        });
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(poll_interval),
+                    Err(e) => {
+                        outcome = Some(Err(format!("Failed to poll daemon --version probe: {e}")));
+                        break;
+                    }
+                }
+            }
+            outcome.unwrap_or_else(|| {
+                lody_telemetry::ResultObserveExt::log_debug_if_err(
+                    child.kill(),
+                    "daemon_upgrade.kill_hung_probe",
+                );
+                lody_telemetry::ResultObserveExt::log_debug_if_err(
+                    child.wait(),
+                    "daemon_upgrade.wait_hung_probe",
+                );
+                Err("Staged daemon --version probe timed out.".to_string())
+            })
+        }
+        Err(e) => Err(format!("Failed to run staged daemon --version probe: {e}")),
+    };
     lody_telemetry::ResultObserveExt::log_debug_if_err(
         fs::remove_dir_all(&probe_dir),
         "daemon_upgrade.cleanup_probe_dir",
     );
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("Staged daemon --version probe exited with {s}")),
-        Err(e) => Err(format!("Failed to run staged daemon --version probe: {e}")),
-    }
+    result
 }
 
-/// Fetches the strict `lody-rs-daemon` manifest, downloads `lody.gz` over HTTPS with no
-/// redirects, verifies compressed and decompressed SHA-256 and exact byte sizes, atomically
-/// stages `<releases_dir>/<contentSha256>/lody`, and runs `<staged> --version`.
+/// Fetches the strict `lody-rs-daemon` manifest, validates upgrade policy (authorized channel,
+/// channel change, downgrade), downloads `lody.gz` over HTTPS with no redirects, verifies
+/// compressed and decompressed SHA-256 and exact byte sizes on a blocking thread, atomically
+/// stages `<releases_dir>/<contentSha256>/lody`, and runs a bounded `<staged> --version` probe.
 pub async fn resolve_and_stage_rust_daemon_release(
     base_url: &str,
     releases_dir: &Path,
     expected_platform: &str,
     target: &str,
-    expected_channel: Option<&str>,
+    policy: &UpgradePolicy,
 ) -> Result<StagedRustDaemonRelease, String> {
     resolve_and_stage_rust_daemon_release_inner(
         base_url,
         releases_dir,
         expected_platform,
         target,
-        expected_channel,
+        policy,
         false,
     )
     .await
@@ -270,19 +421,17 @@ pub(super) async fn resolve_and_stage_rust_daemon_release_inner(
     releases_dir: &Path,
     expected_platform: &str,
     target: &str,
-    expected_channel: Option<&str>,
+    policy: &UpgradePolicy,
     allow_insecure_loopback: bool,
 ) -> Result<StagedRustDaemonRelease, String> {
     let base = base_url.trim_end_matches('/');
     let prefix = format!("{base}/api/runtimes/{RUST_DAEMON_DISTRIBUTION}");
-    let floating_channel = match target {
-        "latest" => Some(expected_channel.unwrap_or("stable")),
-        "next" | "nightly" | "stable" => Some(target),
-        _ => None,
-    };
-    let manifest_url = match floating_channel {
-        Some(ch) => format!("{prefix}/channels/{expected_platform}/{ch}.json"),
-        None => format!("{prefix}/{target}/{expected_platform}/manifest.json"),
+    let expected_channel = policy.authorized_channel.as_deref();
+    let manifest_url = if target == "latest" {
+        let ch = expected_channel.unwrap_or("stable");
+        format!("{prefix}/channels/{expected_platform}/{ch}.json")
+    } else {
+        format!("{prefix}/{target}/{expected_platform}/manifest.json")
     };
     require_allowed_url(&manifest_url, allow_insecure_loopback)?;
 
@@ -315,20 +464,29 @@ pub(super) async fn resolve_and_stage_rust_daemon_release_inner(
         .map_err(|_| "Daemon manifest is not UTF-8.".to_string())?;
     let release =
         validate_rust_daemon_release(&manifest_raw, expected_platform, target, expected_channel)?;
+    // Enforce authorized-channel, channel-change, and downgrade checks before downloading.
+    check_upgrade_policy(&release, policy)?;
 
     let release_dir = releases_dir.join(&release.binary.content_sha256);
     let destination = release_dir.join("lody");
     if destination.exists() {
-        let (size, sha) = sha256_file_and_size(&destination)?;
-        if size == release.binary.content_size && sha == release.binary.content_sha256 {
-            probe_staged_executable(&destination)?;
-            return Ok(StagedRustDaemonRelease {
-                version: release.version,
-                executable_path: destination,
-                sha256_hex: release.binary.content_sha256,
-            });
-        }
-        return Err("Existing staged daemon artifact is corrupt.".to_string());
+        let dest_check = destination.clone();
+        let expected_size = release.binary.content_size;
+        let expected_sha = release.binary.content_sha256.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let (size, sha) = sha256_file_and_size(&dest_check)?;
+            if size != expected_size || sha != expected_sha {
+                return Err("Existing staged daemon artifact is corrupt.".to_string());
+            }
+            probe_staged_executable(&dest_check)
+        })
+        .await
+        .map_err(|e| format!("Staged artifact check task failed: {e}"))??;
+        return Ok(StagedRustDaemonRelease {
+            version: release.version,
+            executable_path: destination,
+            sha256_hex: release.binary.content_sha256,
+        });
     }
 
     let archive_url = format!(
@@ -372,63 +530,76 @@ pub(super) async fn resolve_and_stage_rust_daemon_release_inner(
                 .map_err(|e| format!("write partial: {e}"))?;
             hasher.update(&chunk);
         }
-        partial
-            .sync_all()
-            .map_err(|e| format!("sync partial: {e}"))?;
-        drop(partial);
         let actual_sha = hex::encode(hasher.finalize());
         if total != release.binary.size || actual_sha != release.binary.sha256 {
             return Err("Downloaded archive failed SHA-256/size verification.".to_string());
         }
 
-        // Decompress with a strict output cap matching `contentSize` + 1 to detect trailing bytes.
-        let compressed_file =
-            File::open(&partial_path).map_err(|e| format!("open partial for gunzip: {e}"))?;
-        let mut decoder = GzDecoder::new(compressed_file).take(release.binary.content_size + 1);
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o755);
-        }
-        let mut out = opts
-            .open(&tmp_bin_path)
-            .map_err(|e| format!("create staged binary: {e}"))?;
-        let mut out_hasher = Sha256::new();
-        let mut out_total = 0u64;
-        let mut buf = [0u8; 32 * 1024];
-        loop {
-            let n = decoder
-                .read(&mut buf)
-                .map_err(|e| format!("decompress daemon archive: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            out_total = out_total.saturating_add(n as u64);
-            if out_total > release.binary.content_size {
-                return Err("Decompressed daemon binary exceeded declared contentSize.".to_string());
-            }
-            out.write_all(&buf[..n])
-                .map_err(|e| format!("write staged binary: {e}"))?;
-            out_hasher.update(&buf[..n]);
-        }
-        out.sync_all()
-            .map_err(|e| format!("sync staged binary: {e}"))?;
-        drop(out);
-        let content_sha = hex::encode(out_hasher.finalize());
-        if out_total != release.binary.content_size || content_sha != release.binary.content_sha256
-        {
-            return Err("Executable failed SHA-256/size verification.".to_string());
-        }
+        // Run fsync, gunzip, content hashing, atomic rename, and --version probe off the async worker.
+        let partial_for_block = partial_path.clone();
+        let tmp_for_block = tmp_bin_path.clone();
+        let dest_for_block = destination.clone();
+        let expected_content_size = release.binary.content_size;
+        let expected_content_sha = release.binary.content_sha256.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            partial
+                .sync_all()
+                .map_err(|e| format!("sync partial: {e}"))?;
+            drop(partial);
 
-        probe_staged_executable(&tmp_bin_path)?;
-        fs::rename(&tmp_bin_path, &destination)
-            .map_err(|e| format!("rename staged binary: {e}"))?;
-        lody_telemetry::ResultObserveExt::log_debug_if_err(
-            fs::remove_file(&partial_path),
-            "daemon_upgrade.cleanup_partial",
-        );
+            let compressed_file = File::open(&partial_for_block)
+                .map_err(|e| format!("open partial for gunzip: {e}"))?;
+            let mut decoder = GzDecoder::new(compressed_file).take(expected_content_size + 1);
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o755);
+            }
+            let mut out = opts
+                .open(&tmp_for_block)
+                .map_err(|e| format!("create staged binary: {e}"))?;
+            let mut out_hasher = Sha256::new();
+            let mut out_total = 0u64;
+            let mut buf = [0u8; 32 * 1024];
+            loop {
+                let n = decoder
+                    .read(&mut buf)
+                    .map_err(|e| format!("decompress daemon archive: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                out_total = out_total.saturating_add(n as u64);
+                if out_total > expected_content_size {
+                    return Err(
+                        "Decompressed daemon binary exceeded declared contentSize.".to_string()
+                    );
+                }
+                out.write_all(&buf[..n])
+                    .map_err(|e| format!("write staged binary: {e}"))?;
+                out_hasher.update(&buf[..n]);
+            }
+            out.sync_all()
+                .map_err(|e| format!("sync staged binary: {e}"))?;
+            drop(out);
+            let content_sha = hex::encode(out_hasher.finalize());
+            if out_total != expected_content_size || content_sha != expected_content_sha {
+                return Err("Executable failed SHA-256/size verification.".to_string());
+            }
+
+            probe_staged_executable(&tmp_for_block)?;
+            fs::rename(&tmp_for_block, &dest_for_block)
+                .map_err(|e| format!("rename staged binary: {e}"))?;
+            lody_telemetry::ResultObserveExt::log_debug_if_err(
+                fs::remove_file(&partial_for_block),
+                "daemon_upgrade.cleanup_partial",
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Staged daemon verification task failed: {e}"))??;
+
         Ok(StagedRustDaemonRelease {
             version: release.version,
             executable_path: destination,
@@ -669,14 +840,20 @@ mod tests {
         let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let releases_dir = tmp.path().join("rust/releases");
+        let nightly_policy = UpgradePolicy {
+            current_version: Some("0.124.0-nightly.1".to_string()),
+            authorized_channel: Some("nightly".to_string()),
+            confirm_channel_change: false,
+            confirm_downgrade: false,
+        };
         // Production helper refuses HTTP.
         assert!(
             resolve_and_stage_rust_daemon_release(
                 &origin,
                 &releases_dir,
                 "linux-x64",
-                "nightly",
-                None
+                "latest",
+                &nightly_policy,
             )
             .await
             .is_err()
@@ -686,8 +863,8 @@ mod tests {
             &origin,
             &releases_dir,
             "linux-x64",
-            "nightly",
-            None,
+            "latest",
+            &nightly_policy,
             true,
         )
         .await
@@ -697,14 +874,19 @@ mod tests {
         assert!(staged.executable_path.is_file());
 
         // Redirects are refused.
+        let next_policy = UpgradePolicy {
+            current_version: Some("0.124.0-next.1".to_string()),
+            authorized_channel: Some("next".to_string()),
+            ..Default::default()
+        };
         assert!(
             resolve_and_stage_rust_daemon_release_inner(
                 &origin,
                 &releases_dir,
                 "linux-x64",
-                "next",
-                None,
-                true
+                "latest",
+                &next_policy,
+                true,
             )
             .await
             .is_err()
@@ -716,8 +898,8 @@ mod tests {
                 &releases_dir,
                 "linux-x64",
                 "0.125.0-nightly.2",
-                None,
-                true
+                &nightly_policy,
+                true,
             )
             .await
             .is_err()
@@ -729,8 +911,8 @@ mod tests {
                 &releases_dir,
                 "linux-x64",
                 "0.125.0-nightly.3",
-                None,
-                true
+                &nightly_policy,
+                true,
             )
             .await
             .is_err()
@@ -742,8 +924,8 @@ mod tests {
                 &releases_dir,
                 "linux-x64",
                 "0.125.0-nightly.5",
-                None,
-                true
+                &nightly_policy,
+                true,
             )
             .await
             .is_err()
@@ -752,6 +934,151 @@ mod tests {
         assert!(!truncated_dir.join("lody").exists());
         assert!(!truncated_dir.join("lody.gz.partial").exists());
 
+        // Downgrade & channel-change policies are enforced before downloading.
+        let downgrade_policy = UpgradePolicy {
+            current_version: Some("0.126.0-nightly.1".to_string()),
+            authorized_channel: Some("nightly".to_string()),
+            confirm_channel_change: false,
+            confirm_downgrade: false,
+        };
+        assert!(
+            resolve_and_stage_rust_daemon_release_inner(
+                &origin,
+                &releases_dir,
+                "linux-x64",
+                "latest",
+                &downgrade_policy,
+                true,
+            )
+            .await
+            .is_err(),
+            "unconfirmed downgrade must fail"
+        );
+        let channel_change_policy = UpgradePolicy {
+            current_version: Some("0.124.0-next.1".to_string()),
+            authorized_channel: Some("nightly".to_string()),
+            confirm_channel_change: false,
+            confirm_downgrade: false,
+        };
+        assert!(
+            resolve_and_stage_rust_daemon_release_inner(
+                &origin,
+                &releases_dir,
+                "linux-x64",
+                "latest",
+                &channel_change_policy,
+                true,
+            )
+            .await
+            .is_err(),
+            "unconfirmed channel change must fail"
+        );
+
         srv.abort();
+    }
+
+    #[test]
+    fn target_validation_policy_checks_and_probe_timeout() {
+        assert_eq!(normalize_upgrade_target_version(None).unwrap(), "latest");
+        assert_eq!(
+            normalize_upgrade_target_version(Some("0.125.0-nightly.1")).unwrap(),
+            "0.125.0-nightly.1"
+        );
+        assert!(normalize_upgrade_target_version(Some("next")).is_err());
+        assert!(normalize_upgrade_target_version(Some("nightly")).is_err());
+
+        let release: RustDaemonRelease = serde_json::from_value(json!({
+            "format": 1,
+            "product": "lody-cloud",
+            "distribution": "lody-rs-daemon",
+            "version": "0.125.0-nightly.2",
+            "channel": "nightly",
+            "platform": "linux-x64",
+            "source": "a".repeat(40),
+            "binary": {
+                "file": "lody.gz",
+                "sha256": "b".repeat(64),
+                "size": 100,
+                "contentSha256": "c".repeat(64),
+                "contentSize": 200
+            }
+        }))
+        .unwrap();
+        assert!(
+            check_upgrade_policy(
+                &release,
+                &UpgradePolicy {
+                    authorized_channel: Some("next".to_string()),
+                    ..Default::default()
+                }
+            )
+            .is_err(),
+            "authorized channel mismatch must fail"
+        );
+        assert!(
+            check_upgrade_policy(
+                &release,
+                &UpgradePolicy {
+                    current_version: Some("0.125.0-nightly.10".to_string()),
+                    authorized_channel: Some("nightly".to_string()),
+                    confirm_downgrade: false,
+                    confirm_channel_change: false,
+                }
+            )
+            .is_err(),
+            "numeric prerelease downgrade (10 -> 2) must fail without confirmDowngrade"
+        );
+        assert!(
+            check_upgrade_policy(
+                &release,
+                &UpgradePolicy {
+                    current_version: Some("0.125.0-nightly.10".to_string()),
+                    authorized_channel: Some("nightly".to_string()),
+                    confirm_downgrade: true,
+                    confirm_channel_change: false,
+                }
+            )
+            .is_ok(),
+            "confirmed downgrade must succeed"
+        );
+        assert!(
+            check_upgrade_policy(
+                &release,
+                &UpgradePolicy {
+                    current_version: Some("0.124.0".to_string()),
+                    authorized_channel: Some("nightly".to_string()),
+                    confirm_channel_change: false,
+                    confirm_downgrade: false,
+                }
+            )
+            .is_err(),
+            "stable -> nightly must fail without confirmChannelChange"
+        );
+        assert!(
+            check_upgrade_policy(
+                &release,
+                &UpgradePolicy {
+                    current_version: Some("0.124.0".to_string()),
+                    authorized_channel: Some("nightly".to_string()),
+                    confirm_channel_change: true,
+                    confirm_downgrade: false,
+                }
+            )
+            .is_ok(),
+            "confirmed channel change must succeed"
+        );
+
+        // Hung --version probe is killed and returns Err on timeout.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let hang = tmp.path().join("hang-lody");
+            std::fs::write(&hang, b"#!/bin/sh\nsleep 30\n").unwrap();
+            std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = probe_staged_executable_bounded(&hang, Duration::from_millis(10), 5)
+                .expect_err("hung probe must time out");
+            assert!(err.contains("timed out"), "unexpected error: {err}");
+        }
     }
 }
