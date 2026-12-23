@@ -67,11 +67,32 @@ type HostRpcResponse = {
   error?: string;
 };
 
+type SessionEventFrame = {
+  kind: 'session-event';
+  frame: {
+    type: 'event';
+    eventType: 'session.turn.completed';
+    eventId: string;
+    payload: {
+      workspace: { workspaceId: string };
+      machine: { workspaceId: string; machineId: string };
+      session: { workspaceId: string; machineId: string; projectId?: string; sessionId: string };
+      project?: { workspaceId: string; machineId: string; projectId: string };
+      turnId?: string;
+      userTurnId?: string;
+      stopReason: import('@lody/plugin-sdk').TurnStopReason;
+      agentRoleId?: string;
+      durationMs?: number;
+    };
+  };
+};
+
 type WorkerFrame =
   | MachineRpcFrame
   | PluginControlFrame
   | StopWorkspaceFrame
   | EraseIdentityPluginsFrame
+  | SessionEventFrame
   | ShutdownFrame;
 
 export type RustPluginWorkerOptions = {
@@ -410,6 +431,33 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
           rl.close();
           exit(0);
         });
+      return;
+    }
+    if (frame.kind === 'session-event') {
+      const wsId = frame.frame?.payload?.workspace?.workspaceId;
+      const mId = frame.frame?.payload?.machine?.machineId;
+      if (!wsId || !mId || shuttingDown) return;
+      const prefix = `${wsId}\0${mId}\0`;
+      const matching = [...runtimes.entries()]
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([, rtPromise]) => rtPromise);
+      if (matching.length === 0) return;
+      track(
+        (async () => {
+          const { PluginHost } = await import('./workflow/plugin-host');
+          await Promise.allSettled(
+            matching.map(async (rtPromise) => {
+              const runtime = await rtPromise.catch(() => undefined);
+              if (!runtime || shuttingDown) return;
+              await runtime.runPromise(
+                Effect.flatMap(PluginHost, (host) =>
+                  host.broadcast(frame.frame, async () => !shuttingDown)
+                )
+              );
+            })
+          );
+        })()
+      );
       return;
     }
     if (frame.kind === 'machine-rpc') {

@@ -1605,6 +1605,58 @@ fn mutate_roost_session_entries_locked(
             },
             doc_guard,
         ),
+        LoroSessionDocMutation::UpsertThreadGoal {
+            goal,
+            target_turn_id,
+            fallback_id,
+            timestamp,
+        } => retry_roost_locked_write(
+            || {
+                let mut entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+                let changed = apply_upsert_thread_goal_entries(
+                    &mut entries,
+                    goal,
+                    target_turn_id.as_deref(),
+                    fallback_id,
+                    timestamp,
+                );
+                for entry in changed {
+                    roost_upsert_raw_entry_locked(
+                        hub,
+                        workspace_id,
+                        session_id,
+                        &entry,
+                        doc_guard,
+                    )?;
+                }
+                Ok(goal
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned))
+            },
+            doc_guard,
+        ),
+        LoroSessionDocMutation::ClearThreadGoal {
+            thread_id,
+            updated_at,
+        } => retry_roost_locked_write(
+            || {
+                let mut entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+                let changed = apply_clear_thread_goal_entries(&mut entries, thread_id, *updated_at);
+                let matched = !changed.is_empty();
+                for entry in changed {
+                    roost_upsert_raw_entry_locked(
+                        hub,
+                        workspace_id,
+                        session_id,
+                        &entry,
+                        doc_guard,
+                    )?;
+                }
+                Ok(matched.then(|| thread_id.clone()))
+            },
+            doc_guard,
+        ),
         LoroSessionDocMutation::EnsurePreparedHistoryEntries { entries } => {
             retry_roost_locked_write(
                 || {
@@ -2353,6 +2405,191 @@ pub(crate) fn mutate_loro_session_doc(
                 returned_id = Some(notice_id.clone());
             }
         }
+        LoroSessionDocMutation::UpsertThreadGoal {
+            goal,
+            target_turn_id,
+            fallback_id,
+            timestamp,
+        } => {
+            let Some(thread_id) = goal.get("threadId").and_then(Value::as_str) else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "goal missing threadId",
+                ));
+            };
+            let mut replaced = false;
+            let mut target_idx: Option<usize> = None;
+            let mut fallback_idx: Option<usize> = None;
+            for idx in 0..history.len() {
+                if let Some(ValueOrContainer::Container(c)) = history.get(idx)
+                    && let Ok(map) = c.into_map()
+                {
+                    let role = map.get("role").and_then(|v| match v {
+                        ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                        _ => None,
+                    });
+                    if role.as_deref() == Some("assistant") {
+                        let entry_id = map.get("id").and_then(|v| match v {
+                            ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                            _ => None,
+                        });
+                        if target_turn_id.is_some()
+                            && target_turn_id.as_deref() == entry_id.as_deref()
+                        {
+                            target_idx = Some(idx);
+                        }
+                        let finished = matches!(
+                            map.get("finished"),
+                            Some(ValueOrContainer::Value(LoroValue::Bool(true)))
+                        );
+                        let has_ended_at = matches!(
+                            map.get("endedAt"),
+                            Some(ValueOrContainer::Value(
+                                LoroValue::I64(_) | LoroValue::Double(_)
+                            ))
+                        );
+                        if !finished && !has_ended_at {
+                            fallback_idx = Some(idx);
+                        }
+                    }
+                    // Mutate only goal items in place so sibling LoroText/LoroMap containers
+                    // stay intact for in-flight streaming text and tool-call updates.
+                    if let Some(ValueOrContainer::Container(ic)) = map.get("items")
+                        && let Ok(items_list) = ic.into_list()
+                    {
+                        let mut ops: Vec<(usize, bool)> = Vec::new();
+                        for item_idx in 0..items_list.len() {
+                            let item_json = match items_list.get(item_idx) {
+                                Some(ValueOrContainer::Value(v)) => loro_to_json(&v),
+                                Some(ValueOrContainer::Container(c)) => match c.into_map() {
+                                    Ok(item_map) => loro_to_json(&item_map.get_deep_value()),
+                                    Err(_) => continue,
+                                },
+                                None => continue,
+                            };
+                            if item_json.get("type").and_then(Value::as_str) == Some("goal") {
+                                if item_json.get("threadId").and_then(Value::as_str)
+                                    == Some(thread_id)
+                                {
+                                    ops.push((item_idx, true));
+                                } else if item_json.get("status").and_then(Value::as_str)
+                                    == Some("cleared")
+                                {
+                                    ops.push((item_idx, false));
+                                }
+                            }
+                        }
+                        for (item_idx, is_match) in ops.into_iter().rev() {
+                            items_list.delete(item_idx, 1).map_err(|e| {
+                                PortError::new(PortErrorKind::Internal, e.to_string())
+                            })?;
+                            if is_match {
+                                items_list
+                                    .insert(item_idx, json_to_loro_value(goal))
+                                    .map_err(|e| {
+                                        PortError::new(PortErrorKind::Internal, e.to_string())
+                                    })?;
+                                replaced = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !replaced {
+                if let Some(idx) = target_idx.or(fallback_idx)
+                    && let Some(ValueOrContainer::Container(c)) = history.get(idx)
+                    && let Ok(map) = c.into_map()
+                {
+                    let list = get_or_create_items_list(&map)?;
+                    list.push(json_to_loro_value(goal))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                } else {
+                    let fb = json!({
+                        "id": fallback_id,
+                        "role": "assistant",
+                        "timestamp": timestamp,
+                        "finished": true,
+                        "fileDiff": [],
+                        "items": [goal],
+                    });
+                    let map = history
+                        .push_container(LoroMap::new())
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    write_history_entry_map_from_json(&map, &fb)?;
+                }
+            }
+            returned_id = Some(thread_id.to_owned());
+        }
+        LoroSessionDocMutation::ClearThreadGoal {
+            thread_id,
+            updated_at,
+        } => {
+            let mut matched = false;
+            for idx in 0..history.len() {
+                if let Some(ValueOrContainer::Container(c)) = history.get(idx)
+                    && let Ok(map) = c.into_map()
+                    && let Some(ValueOrContainer::Container(ic)) = map.get("items")
+                    && let Ok(items_list) = ic.into_list()
+                {
+                    let mut to_replace: Vec<(usize, Value)> = Vec::new();
+                    for item_idx in 0..items_list.len() {
+                        match items_list.get(item_idx) {
+                            Some(ValueOrContainer::Container(c)) => {
+                                if let Ok(item_map) = c.into_map() {
+                                    let item_json = loro_to_json(&item_map.get_deep_value());
+                                    if item_json.get("type").and_then(Value::as_str) == Some("goal")
+                                        && item_json.get("threadId").and_then(Value::as_str)
+                                            == Some(thread_id)
+                                        && item_json.get("status").and_then(Value::as_str)
+                                            != Some("cleared")
+                                    {
+                                        item_map.insert("status", "cleared").map_err(|e| {
+                                            PortError::new(PortErrorKind::Internal, e.to_string())
+                                        })?;
+                                        item_map.insert("updatedAt", *updated_at as f64).map_err(
+                                            |e| {
+                                                PortError::new(
+                                                    PortErrorKind::Internal,
+                                                    e.to_string(),
+                                                )
+                                            },
+                                        )?;
+                                        matched = true;
+                                    }
+                                }
+                            }
+                            Some(ValueOrContainer::Value(v)) => {
+                                let mut item_json = loro_to_json(&v);
+                                if item_json.get("type").and_then(Value::as_str) == Some("goal")
+                                    && item_json.get("threadId").and_then(Value::as_str)
+                                        == Some(thread_id)
+                                    && item_json.get("status").and_then(Value::as_str)
+                                        != Some("cleared")
+                                    && let Some(obj) = item_json.as_object_mut()
+                                {
+                                    obj.insert("status".to_owned(), json!("cleared"));
+                                    obj.insert("updatedAt".to_owned(), json!(updated_at));
+                                    to_replace.push((item_idx, item_json));
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    for (item_idx, updated) in to_replace.into_iter().rev() {
+                        items_list
+                            .delete(item_idx, 1)
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        items_list
+                            .insert(item_idx, json_to_loro_value(&updated))
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                returned_id = Some(thread_id.clone());
+            }
+        }
         LoroSessionDocMutation::EnsurePreparedHistoryEntries { entries } => {
             for entry in entries {
                 let id = entry
@@ -2507,5 +2744,116 @@ pub(crate) fn encode_session_presence(
     }
 }
 
+fn apply_upsert_thread_goal_entries(
+    entries: &mut [Value],
+    goal: &Value,
+    target_turn_id: Option<&str>,
+    fallback_id: &str,
+    timestamp: &str,
+) -> Vec<Value> {
+    let Some(thread_id) = goal.get("threadId").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let mut replaced = false;
+    let mut changed = Vec::new();
+    for entry in entries.iter_mut() {
+        let Some(items) = entry.get_mut("items").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut entry_changed = false;
+        let mut next_items = Vec::with_capacity(items.len());
+        for item in items.iter() {
+            if item.get("type").and_then(Value::as_str) == Some("goal") {
+                if item.get("threadId").and_then(Value::as_str) == Some(thread_id) {
+                    next_items.push(goal.clone());
+                    replaced = true;
+                    entry_changed = true;
+                    continue;
+                }
+                if item.get("status").and_then(Value::as_str) == Some("cleared") {
+                    entry_changed = true;
+                    continue;
+                }
+            }
+            next_items.push(item.clone());
+        }
+        if entry_changed {
+            *items = next_items;
+            changed.push(entry.clone());
+        }
+    }
+    if !replaced {
+        let target_idx = target_turn_id
+            .and_then(|tid| {
+                entries.iter().position(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("assistant")
+                        && e.get("id").and_then(Value::as_str) == Some(tid)
+                })
+            })
+            .or_else(|| {
+                entries.iter().rposition(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("assistant")
+                        && e.get("finished").and_then(Value::as_bool) != Some(true)
+                        && !e.get("endedAt").is_some_and(Value::is_number)
+                })
+            });
+        if let Some(idx) = target_idx {
+            let entry = &mut entries[idx];
+            if let Some(obj) = entry.as_object_mut() {
+                let items = obj
+                    .entry("items".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = items.as_array_mut() {
+                    arr.push(goal.clone());
+                } else {
+                    *items = Value::Array(vec![goal.clone()]);
+                }
+            }
+            changed.push(entry.clone());
+        } else {
+            changed.push(json!({
+                "id": fallback_id,
+                "role": "assistant",
+                "timestamp": timestamp,
+                "finished": true,
+                "fileDiff": [],
+                "items": [goal],
+            }));
+        }
+    }
+    changed
+}
+
+fn apply_clear_thread_goal_entries(
+    entries: &mut [Value],
+    thread_id: &str,
+    updated_at: u64,
+) -> Vec<Value> {
+    let mut changed = Vec::new();
+    for entry in entries.iter_mut() {
+        let Some(items) = entry.get_mut("items").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut entry_changed = false;
+        for item in items.iter_mut() {
+            if item.get("type").and_then(Value::as_str) == Some("goal")
+                && item.get("threadId").and_then(Value::as_str) == Some(thread_id)
+                && item.get("status").and_then(Value::as_str) != Some("cleared")
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("status".to_owned(), json!("cleared"));
+                obj.insert("updatedAt".to_owned(), json!(updated_at));
+                entry_changed = true;
+            }
+        }
+        if entry_changed {
+            changed.push(entry.clone());
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod goal_tests;
 #[cfg(test)]
 mod tests;

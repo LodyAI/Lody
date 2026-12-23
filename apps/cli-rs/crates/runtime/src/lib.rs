@@ -13,6 +13,7 @@ pub mod automation_runner;
 mod cloud_provider;
 mod code_collab_rpc;
 mod codex_image_gen;
+mod conversation_parity;
 pub(crate) mod delivery_runner;
 #[cfg(test)]
 #[path = "delivery_runner_tests.rs"]
