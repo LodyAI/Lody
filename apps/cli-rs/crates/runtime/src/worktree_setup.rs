@@ -10,9 +10,30 @@ use crate::worktree_script::{
 };
 use lody_ports::{LoroMetaSessionInfo, UserId, WorkspaceId, WorkspaceSecurityMode};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio_util::sync::CancellationToken;
+
+static SETUP_RERUNS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
+
+fn worktree_rerun_lock(workdir: &Path) -> (PathBuf, Arc<tokio::sync::Mutex<()>>) {
+    let key = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let mut map = SETUP_RERUNS.lock();
+    let lock = Arc::clone(map.entry(key.clone()).or_default());
+    (key, lock)
+}
+
+fn release_worktree_rerun_lock(key: &Path, lock: &Arc<tokio::sync::Mutex<()>>) {
+    let mut map = SETUP_RERUNS.lock();
+    if let Some(current) = map.get(key)
+        && Arc::ptr_eq(current, lock)
+        && Arc::strong_count(current) == 2
+    {
+        map.remove(key);
+    }
+}
 
 /// A session worktree that a start resolved, with the session that owns it.
 #[derive(Debug, Clone)]
@@ -31,8 +52,8 @@ pub(crate) enum SetupOutcome {
     Failed(String),
 }
 
-/// Runs setup unless this worktree already had it: the directory was there and an Agent has
-/// started in it. A start that failed during setup therefore runs it again.
+/// Runs setup unless this worktree already had it: the directory was there, no rerun marker or
+/// set-aside files are waiting, and an Agent has started in it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn set_up_session_worktree(
     deps: &Arc<DaemonDependencies>,
@@ -46,11 +67,81 @@ pub(crate) async fn set_up_session_worktree(
 ) -> SetupOutcome {
     let is_child = meta.parent_session_id.is_some();
     let resumed = meta.acp_session_id.is_some();
-    if worktree.existed && (is_child || resumed) {
+    let needs_rerun = deps.worktree.needs_setup_rerun(workdir);
+    if worktree.existed && !needs_rerun && (is_child || resumed) {
         return SetupOutcome::Ready;
     }
+    if !needs_rerun {
+        let result =
+            run_resolved_setup(deps, data_dir, worktree, workdir, turn_id, sink, cancel).await;
+        return map_setup_result(result, resumed, sink).await;
+    }
+
+    let (lock_key, lock) = worktree_rerun_lock(workdir);
+    let guard = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            release_worktree_rerun_lock(&lock_key, &lock);
+            return SetupOutcome::Cancelled;
+        }
+        guard = lock.lock() => guard,
+    };
+    let outcome = async {
+        if cancel.is_cancelled() {
+            return SetupOutcome::Cancelled;
+        }
+        if !deps.worktree.needs_setup_rerun(workdir) {
+            return SetupOutcome::Ready;
+        }
+        let wt_begin = Arc::clone(&deps.worktree);
+        let dir_begin = workdir.to_path_buf();
+        let begin_ms = deps.clock.now_epoch_ms().as_u64();
+        let begun =
+            tokio::task::spawn_blocking(move || wt_begin.begin_setup_rerun(&dir_begin, begin_ms))
+                .await;
+        match begun {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return SetupOutcome::Ready,
+            Ok(Err(err)) => return SetupOutcome::Failed(err.to_string()),
+            Err(err) => return SetupOutcome::Failed(format!("Setup restore task failed: {err}")),
+        }
+
+        let result =
+            run_resolved_setup(deps, data_dir, worktree, workdir, turn_id, sink, cancel).await;
+        let succeeded = result.is_ok();
+
+        let wt_finish = Arc::clone(&deps.worktree);
+        let dir_finish = workdir.to_path_buf();
+        let finish_ms = deps.clock.now_epoch_ms().as_u64();
+        let finished = tokio::task::spawn_blocking(move || {
+            wt_finish.finish_setup_rerun(&dir_finish, succeeded, finish_ms)
+        })
+        .await;
+        match finished {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return SetupOutcome::Failed(err.to_string()),
+            Err(err) => return SetupOutcome::Failed(format!("Setup restore task failed: {err}")),
+        }
+        map_setup_result(result, resumed, sink).await
+    }
+    .await;
+    drop(guard);
+    release_worktree_rerun_lock(&lock_key, &lock);
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_resolved_setup(
+    deps: &Arc<DaemonDependencies>,
+    data_dir: Option<&Path>,
+    worktree: &SessionWorktree,
+    workdir: &Path,
+    turn_id: &str,
+    sink: &LoroHistorySink,
+    cancel: &CancellationToken,
+) -> Result<(), ScriptError> {
     let project = ScriptProject::of(&worktree.owner);
-    let result = match resolve_script(
+    match resolve_script(
         deps,
         data_dir,
         ScriptPhase::Setup,
@@ -76,7 +167,14 @@ pub(crate) async fn set_up_session_worktree(
         }
         Ok(None) => Ok(()),
         Err(message) => Err(ScriptError::Failed(message)),
-    };
+    }
+}
+
+async fn map_setup_result(
+    result: Result<(), ScriptError>,
+    resumed: bool,
+    sink: &LoroHistorySink,
+) -> SetupOutcome {
     match result {
         Ok(()) => SetupOutcome::Ready,
         Err(ScriptError::Cancelled) => SetupOutcome::Cancelled,

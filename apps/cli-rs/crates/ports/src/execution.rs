@@ -1268,6 +1268,33 @@ pub trait WorktreePort: Send + Sync {
         Err(PortError::capability_unavailable("multiRepoProject"))
     }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
+    /// Whether `worktree` has an `artifact-cleaned` marker or set-aside local files waiting.
+    fn needs_setup_rerun(&self, _worktree: &Path) -> bool {
+        false
+    }
+    /// Sets aside ignored local files and removes symlinks before a setup rerun.
+    /// Returns `false` when nothing needed to run.
+    fn begin_setup_rerun(&self, _worktree: &Path, _now_ms: u64) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Restores set-aside local files after a setup rerun; clears the artifact marker only on success.
+    fn finish_setup_rerun(
+        &self,
+        _worktree: &Path,
+        _succeeded: bool,
+        _now_ms: u64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    /// Moves set-aside local files (and artifact marker) from an alternate repo-key folder
+    /// (such as TS's `local---<hash>`) into `worktree`'s own sibling folders if absent.
+    fn adopt_held_local_files(
+        &self,
+        _worktree: &Path,
+        _alternate_worktree: &Path,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
     fn is_git_workdir_dirty(&self, _workdir: &Path) -> PortResult<bool> {
         Ok(false)

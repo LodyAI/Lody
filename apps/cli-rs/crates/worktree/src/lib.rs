@@ -5,6 +5,7 @@ pub mod code_collab;
 pub mod diff_stats;
 pub mod git_meta;
 mod github;
+mod local_files;
 pub use github::is_valid_gitlab_repo_id;
 mod magpie_skills;
 pub mod project_fs;
@@ -568,6 +569,26 @@ impl WorktreePort for GitWorktreeManager {
                 .log_debug_if_err("worktree.git_branch_delete_empty");
         }
         Ok(())
+    }
+
+    fn needs_setup_rerun(&self, worktree: &Path) -> bool {
+        local_files::needs_setup_rerun(worktree)
+    }
+
+    fn begin_setup_rerun(&self, worktree: &Path, now_ms: u64) -> PortResult<bool> {
+        local_files::begin_setup_rerun(worktree, now_ms)
+    }
+
+    fn finish_setup_rerun(&self, worktree: &Path, succeeded: bool, now_ms: u64) -> PortResult<()> {
+        local_files::finish_setup_rerun(worktree, succeeded, now_ms)
+    }
+
+    fn adopt_held_local_files(
+        &self,
+        worktree: &Path,
+        alternate_worktree: &Path,
+    ) -> PortResult<bool> {
+        local_files::adopt_held_local_files(worktree, alternate_worktree)
     }
 
     fn is_git_workdir_dirty(&self, workdir: &Path) -> PortResult<bool> {

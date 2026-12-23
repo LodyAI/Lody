@@ -551,6 +551,14 @@ async fn resolve_loro_session_workdir_inner(
         })?
         .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.to_string()))?;
 
+        for ts_key in ts_local_repo_keys(&project_root) {
+            if let Ok(ts_wt) = deps.worktree.resolve_session_worktree_path(&ts_key, &sid) {
+                deps.worktree
+                    .adopt_held_local_files(&lease.worktree_path, &ts_wt)
+                    .log_debug_if_err("loro_workdir.adopt_ts_held_local_files");
+            }
+        }
+
         return Ok(resolved_lease(meta, lease, existed));
     }
 
