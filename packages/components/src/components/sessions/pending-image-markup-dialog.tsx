@@ -7,6 +7,7 @@ import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { forcedThemeClassNames } from '@lody/ui/theme';
 import { colors } from '@lody/ui/tokens/colors.stylex';
+import { useDesktopPreviewCloser } from '@/lib/desktop-tab-or-window-close';
 import { selectionImageCanvas, type DocumentSelection } from '@/lib/document-selection';
 import {
   useImagePreviewPortalContainer,
@@ -50,6 +51,7 @@ export function PendingImageMarkupDialog({
   const [error, setError] = useState(false);
   const modalRef = useRef<HTMLDivElement>(null);
   const { context, refs } = useFloating({ open: true });
+  useDesktopPreviewCloser(onClose);
   useEffect(() => {
     const controller = new AbortController();
     setImage(undefined);
