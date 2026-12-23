@@ -1127,3 +1127,70 @@ async fn stop_revoked_closes_active_links_and_cancels_turns_while_network_errors
     root_cancel.cancel();
     server.abort();
 }
+
+#[tokio::test]
+async fn auth_revoked_hook_fires_only_on_stop_revoked_and_preserves_creds_on_403_or_unreachable() {
+    use crate::cloud_config::{RejectedCredentialCleanupResult, clear_rejected_cloud_credentials};
+
+    let state = Arc::new(MockAuthServerState::default());
+    let (base_url, server) = spawn_mock_server(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let creds_path = dir.path().join("credentials.json");
+    std::fs::write(&creds_path, r#"{"token":"cli_tok_1","userId":"u_test"}"#).unwrap();
+
+    let (coord, root_cancel, _sync) =
+        build_coordinator(&base_url, dir.path(), "cli_tok_1", "u_test", &[]);
+    let revoked_tokens: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let revoked_capture = Arc::clone(&revoked_tokens);
+    coord.session.remote_lifecycle.write().on_auth_revoked = Some(Arc::new(move |tok| {
+        revoked_capture.lock().push(tok);
+    }));
+
+    // 1. 403 Forbidden must NOT fire the revocation hook or clear credentials.json.
+    *state.catalog_status_override.lock() = Some(StatusCode::FORBIDDEN);
+    let mut consecutive_401 = 0u32;
+    let step_403 = coord.refresh_catalog_once(&mut consecutive_401).await;
+    assert!(matches!(step_403, CatalogRefreshStep::Retry { .. }));
+    assert!(revoked_tokens.lock().is_empty());
+    assert!(creds_path.exists());
+
+    // 2. Explicit 401 revocation (StopRevoked) fires the hook with the rejected token;
+    //    compare-and-clear removes credentials.json when it still holds that token.
+    *state.catalog_status_override.lock() = None;
+    let step_1 = coord.refresh_catalog_once(&mut consecutive_401).await;
+    let step_revoked = if matches!(step_1, CatalogRefreshStep::StopRevoked) {
+        step_1
+    } else {
+        coord.refresh_catalog_once(&mut consecutive_401).await
+    };
+    assert_eq!(step_revoked, CatalogRefreshStep::StopRevoked);
+    assert_eq!(revoked_tokens.lock().as_slice(), &["cli_tok_1".to_string()]);
+    assert_eq!(
+        clear_rejected_cloud_credentials(dir.path(), "cli_tok_1"),
+        RejectedCredentialCleanupResult::Cleared
+    );
+    assert!(!creds_path.exists());
+
+    // 3. Unreachable server must NOT fire the revocation hook or clear credentials.json.
+    std::fs::write(&creds_path, r#"{"token":"cli_tok_2","userId":"u_test"}"#).unwrap();
+    revoked_tokens.lock().clear();
+    server.abort();
+    let (coord_offline, cancel_offline, _sync_offline) =
+        build_coordinator("http://127.0.0.1:1", dir.path(), "cli_tok_2", "u_test", &[]);
+    let revoked_offline = Arc::clone(&revoked_tokens);
+    coord_offline
+        .session
+        .remote_lifecycle
+        .write()
+        .on_auth_revoked = Some(Arc::new(move |tok| {
+        revoked_offline.lock().push(tok);
+    }));
+    let mut offline_401 = 0u32;
+    let step_offline = coord_offline.refresh_catalog_once(&mut offline_401).await;
+    assert!(matches!(step_offline, CatalogRefreshStep::Retry { .. }));
+    assert!(revoked_tokens.lock().is_empty());
+    assert!(creds_path.exists());
+
+    cancel_offline.cancel();
+    root_cancel.cancel();
+}

@@ -29,8 +29,8 @@ use crate::loro_streams::{
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use auth_reload::CloudSessionRuntime;
 pub use auth_reload::{
-    InMemoryCredentialReloader, PrepareManagedUpgradeHook, ReadDaemonUpdateStatusHook,
-    RecordUpgradePhaseHook,
+    AuthRevokedHook, InMemoryCredentialReloader, PrepareManagedUpgradeHook,
+    ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook,
 };
 pub use automation_rpc::RemoteAutomationControlHook;
 use base64::Engine as _;

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 pub(super) type RemoteRestartHook = Arc<dyn Fn() + Send + Sync>;
+pub type AuthRevokedHook = Arc<dyn Fn(String) + Send + Sync>;
 pub type PrepareManagedUpgradeHook =
     Arc<dyn Fn(super::daemon_upgrade::PreparedManagedUpgrade) -> Result<(), String> + Send + Sync>;
 pub type ReadDaemonUpdateStatusHook =
@@ -23,6 +24,7 @@ pub type RecordUpgradePhaseHook =
 pub(super) struct RemoteLifecycleState {
     pub launch_mode: String,
     pub on_restart: Option<RemoteRestartHook>,
+    pub on_auth_revoked: Option<AuthRevokedHook>,
     pub pending_restart: Arc<AtomicBool>,
     pub automation: super::automation_rpc::RemoteAutomationState,
     pub prepare_upgrade: Option<PrepareManagedUpgradeHook>,
@@ -39,6 +41,7 @@ impl Default for RemoteLifecycleState {
         Self {
             launch_mode: "unknown".to_string(),
             on_restart: None,
+            on_auth_revoked: None,
             pending_restart: Arc::new(AtomicBool::new(false)),
             automation: super::automation_rpc::RemoteAutomationState::default(),
             prepare_upgrade: None,
@@ -73,6 +76,14 @@ pub(super) struct CloudSessionRuntime {
 }
 
 impl CloudSessionRuntime {
+    pub(super) fn notify_auth_revoked(&self) {
+        let hook = self.remote_lifecycle.read().on_auth_revoked.clone();
+        if let Some(cb) = hook {
+            let rejected_token = self.cfg.read().credentials.token.clone();
+            cb(rejected_token);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn new(
         convex: Arc<ConvexAsyncClient>,
@@ -713,6 +724,7 @@ impl CloudCoordinator {
                                     error = %retry_err,
                                     "cloud catalog refresh refused; stopping catalog discovery"
                                 );
+                                self.session.notify_auth_revoked();
                                 CatalogRefreshStep::StopRevoked
                             }
                             Ok(Err(retry_err)) if retry_err.kind == PortErrorKind::Forbidden => {
@@ -760,6 +772,7 @@ impl CloudCoordinator {
                                 error = %err,
                                 "cloud catalog refresh refused; stopping catalog discovery"
                             );
+                            self.session.notify_auth_revoked();
                             CatalogRefreshStep::StopRevoked
                         } else {
                             lody_telemetry::tracing::warn!(

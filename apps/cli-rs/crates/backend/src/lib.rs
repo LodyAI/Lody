@@ -35,13 +35,15 @@ pub use cloud_auth::{
     resolve_cloud_auth_endpoints, validate_cli_token_blocking, write_credentials_v3,
 };
 pub use cloud_bridge::{
-    CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook, PreparedManagedUpgrade,
-    ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook, RemoteAutomationControlHook,
+    AuthRevokedHook, CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook,
+    PreparedManagedUpgrade, ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook,
+    RemoteAutomationControlHook,
     current_rust_daemon_platform,
 };
 pub use cloud_config::{
     CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
-    bootstrap_credentials_from_electron_session_blocking, canonical_http_origin,
+    RejectedCredentialCleanupResult, bootstrap_credentials_from_electron_session_blocking,
+    canonical_http_origin, clear_rejected_cloud_credentials,
     mint_in_memory_credentials_from_electron_session_blocking, read_cloud_credentials,
     validate_in_memory_cli_api_key_blocking,
 };
