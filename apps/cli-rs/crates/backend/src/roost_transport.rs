@@ -1012,6 +1012,23 @@ impl RoostTransportCoordinator {
         entry: &RoostSessionEntry,
         link: &WorkspaceCloudLink,
     ) -> PortResult<CatchupOutcome> {
+        if self
+            .sync_port
+            .is_meta_doc_deleted(
+                &WorkspaceId(workspace_id.to_string()),
+                &format!("session-{session_id}"),
+            )
+            .unwrap_or(false)
+        {
+            return Ok(CatchupOutcome {
+                offset: entry
+                    .resume_after_hole_offset
+                    .lock()
+                    .clone()
+                    .unwrap_or_default(),
+                hole_exhausted: false,
+            });
+        }
         let bucket_id = self.resolve_roost_pull_bucket(workspace_id).await?;
         if *entry.bucket_id.read() != bucket_id {
             let mut url_guard = entry.stream_url.lock();
@@ -1928,6 +1945,16 @@ impl RoostTransportCoordinator {
             return None;
         }
         let workspace_id = link.workspace_id.clone();
+        if self
+            .sync_port
+            .is_meta_doc_deleted(
+                &WorkspaceId(workspace_id.clone()),
+                &format!("session-{session_id}"),
+            )
+            .unwrap_or(false)
+        {
+            return None;
+        }
         let entry = match self.get_or_register_entry(&workspace_id, &session_id, gateway_base_url) {
             Ok(e) => e,
             Err(err) => {

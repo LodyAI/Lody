@@ -456,6 +456,59 @@ pub(crate) fn read_session_meta_entry(
     Ok(Some(parse_meta_session_info(session_id, &fields)))
 }
 
+/// Checks whether Meta explicitly marks `doc_id` deleted without creating missing rooms.
+///
+/// Mirrors TS `isLoroRepoDocDeleted` plus Rust's `parse_meta_session_info` (`deleted` /
+/// `isDeleted`) and `meta_scan` tombstones (absent `e` while `m[doc_id]` still exists).
+pub(crate) fn is_meta_doc_deleted(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    doc_id: &str,
+) -> PortResult<bool> {
+    if !hub.has_namespace_loaded_or_on_disk(workspace_id) {
+        return Ok(false);
+    }
+    let meta_room = RoomKey::meta();
+    match hub.flock_get_optional(workspace_id, &meta_room, &["e", doc_id])? {
+        Some(Value::Bool(false)) => return Ok(true),
+        Some(Value::Object(obj)) => {
+            if obj.get("exists").and_then(Value::as_bool) == Some(false)
+                || obj.get("e").and_then(Value::as_bool) == Some(false)
+                || obj.get("deleted").and_then(Value::as_bool) == Some(true)
+            {
+                return Ok(true);
+            }
+        }
+        Some(Value::Bool(true)) => {}
+        Some(_) => return Ok(false),
+        None => {
+            // `write_session_meta_entry(..., exists: false)` deletes `e[doc_id]` while
+            // leaving `m[doc_id]` behind; `meta_scan` treats that as tombstoned.
+            let m_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m", doc_id])?;
+            return Ok(!m_rows.is_empty());
+        }
+    }
+    if hub
+        .flock_get_optional(workspace_id, &meta_room, &["m", doc_id, "deleted"])?
+        .and_then(|v| v.as_bool())
+        == Some(true)
+        || hub
+            .flock_get_optional(workspace_id, &meta_room, &["m", doc_id, "isDeleted"])?
+            .and_then(|v| v.as_bool())
+            == Some(true)
+    {
+        return Ok(true);
+    }
+    if let Some(Value::Object(obj)) =
+        hub.flock_get_optional(workspace_id, &meta_room, &["m", doc_id])?
+        && (obj.get("deleted").and_then(Value::as_bool) == Some(true)
+            || obj.get("isDeleted").and_then(Value::as_bool) == Some(true))
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(crate) use meta_scan::{
     list_diff_children, list_machine_pr_poll_sessions, list_machine_sessions_needing_dispatch,
     list_session_meta_snapshots_paged, meta_fields_to_snapshot, resolve_session_pull_request_links,

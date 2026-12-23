@@ -1,10 +1,18 @@
 use crate::DaemonRuntime;
 use crate::task_scope::TaskScope;
+use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, WorkspaceId};
 use lody_telemetry::tracing;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+const ROOM_KIND_LORO_DOC: i32 = 1;
+const ROOM_KIND_FLOCK: i32 = 2;
+const ROOM_KIND_META: i32 = 3;
+const ROOM_KIND_ROOST_STREAM: i32 = 4;
 
 /// Policy mirroring TS `DEFAULT_SQLITE_MAINTENANCE_POLICY`.
 ///
@@ -20,6 +28,7 @@ pub struct SqliteMaintenancePolicy {
     pub vacuum_min_freelist_ratio: f64,
     pub vacuum_headroom_bytes: u64,
     pub pre_open_vacuum_max_live_bytes: u64,
+    pub max_deleted_purges_per_pass: usize,
     pub incremental_vacuum_pages_per_step: u32,
     pub incremental_vacuum_max_steps: usize,
     pub wal_checkpoint_min_bytes: u64,
@@ -32,6 +41,7 @@ pub const DEFAULT_SQLITE_MAINTENANCE_POLICY: SqliteMaintenancePolicy = SqliteMai
     vacuum_min_freelist_ratio: 0.25,
     vacuum_headroom_bytes: 256 * 1024 * 1024,
     pre_open_vacuum_max_live_bytes: 512 * 1024 * 1024,
+    max_deleted_purges_per_pass: 200,
     incremental_vacuum_pages_per_step: 4_096,
     incremental_vacuum_max_steps: 16,
     wal_checkpoint_min_bytes: 64 * 1024 * 1024,
@@ -39,6 +49,9 @@ pub const DEFAULT_SQLITE_MAINTENANCE_POLICY: SqliteMaintenancePolicy = SqliteMai
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SqliteDbMaintenanceReport {
+    pub deleted_docs_purged: usize,
+    pub deleted_session_flocks_purged: usize,
+    pub deleted_roost_streams_purged: usize,
     pub freelist_pages_reclaimed: u64,
     pub ran_full_vacuum: bool,
     pub ran_wal_checkpoint: bool,
@@ -287,18 +300,230 @@ pub fn run_sqlite_repo_maintenance_pass(
     policy: &SqliteMaintenancePolicy,
     cancel: &CancellationToken,
 ) {
+    run_sqlite_repo_maintenance_pass_with_purge(data_dir, policy, None, &|_| false, cancel);
+}
+
+fn is_machine_doc_room_id(room_id: &str) -> bool {
+    room_id.starts_with("machine-")
+}
+
+/// Mirrors TS `parseCodeCollabFileIndexFlockDocId` (`<workspaceId>:fi|fis:<sessionId>`).
+fn parse_code_collab_file_index_flock_doc_id(value: &str) -> Option<(&str, &str)> {
+    let mut parts = value.split(':');
+    let ws = parts.next()?;
+    let seg = parts.next()?;
+    let sid = parts.next()?;
+    if parts.next().is_some() || ws.is_empty() || sid.is_empty() {
+        return None;
+    }
+    matches!(seg, "fi" | "fis").then_some((ws, sid))
+}
+
+fn decode_workspace_id_from_db_path(db_path: &Path) -> Option<WorkspaceId> {
+    let file_name = db_path.file_name()?.to_str()?;
+    let hex_stem = file_name.strip_prefix("ns_")?.strip_suffix(".sqlite3")?;
+    if hex_stem.is_empty() {
+        return None;
+    }
+    let bytes = hex::decode(hex_stem).ok()?;
+    let ws = String::from_utf8(bytes).ok()?;
+    let trimmed = ws.trim();
+    (!trimmed.is_empty() && trimmed != "*").then_some(WorkspaceId(ws))
+}
+
+/// Reads existing non-Meta room keys from `v2_rooms` using a read-only handle.
+/// Returns `None` if the database is locked/unreadable or has no Meta room (delete nothing).
+fn list_stored_rooms_if_meta_present(db_path: &Path) -> Option<Vec<(i32, String)>> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).ok()?;
+    if conn.busy_timeout(Duration::ZERO).is_err() || !has_loro_repo_schema(&conn) {
+        return None;
+    }
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT 1 FROM v2_rooms WHERE room_kind = ?1 LIMIT 1",
+            [ROOM_KIND_META],
+            |_| Ok(true),
+        )
+        .ok()?;
+    if !has_meta {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare("SELECT room_kind, room_id FROM v2_rooms WHERE room_kind IN (?1, ?2, ?3) ORDER BY room_kind, room_id")
+        .ok()?;
+    let rows = stmt
+        .query_map(
+            [ROOM_KIND_LORO_DOC, ROOM_KIND_FLOCK, ROOM_KIND_ROOST_STREAM],
+            |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?)),
+        )
+        .ok()?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().ok()
+}
+
+/// Purges stored Loro doc bodies, Roost session streams, and code-collab index/signal
+/// Flock docs for permanently deleted entries in Meta using `ClientRequest::DeleteRoom`.
+pub fn purge_deleted_rooms_for_db(
+    db_path: &Path,
+    dp: &dyn DataPlaneSyncPort,
+    policy: &SqliteMaintenancePolicy,
+    is_doc_active: &dyn Fn(&str) -> bool,
+    cancel: &CancellationToken,
+) -> (usize, usize, usize) {
+    if cancel.is_cancelled() || policy.max_deleted_purges_per_pass == 0 {
+        return (0, 0, 0);
+    }
+    let Some(ws) = decode_workspace_id_from_db_path(db_path) else {
+        return (0, 0, 0);
+    };
+    let Some(rooms) = list_stored_rooms_if_meta_present(db_path) else {
+        return (0, 0, 0);
+    };
+
+    let mut deleted_docs = 0usize;
+    let mut deleted_flocks = 0usize;
+    let mut deleted_roost = 0usize;
+
+    for (kind, room_id) in rooms {
+        if cancel.is_cancelled() {
+            break;
+        }
+        match kind {
+            ROOM_KIND_LORO_DOC => {
+                if deleted_docs >= policy.max_deleted_purges_per_pass
+                    || is_machine_doc_room_id(&room_id)
+                    || is_doc_active(&room_id)
+                {
+                    continue;
+                }
+                match dp.is_meta_doc_deleted(&ws, &room_id) {
+                    Ok(true) if !is_doc_active(&room_id) => {
+                        match dp.delete_room(
+                            &ws,
+                            &DataPlaneRoom::Doc {
+                                doc_id: room_id.clone(),
+                            },
+                        ) {
+                            Ok(()) => deleted_docs += 1,
+                            Err(err) => {
+                                tracing::debug!(workspace_id = %ws.0, doc_id = %room_id, error = %err, "failed to purge deleted doc room");
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(workspace_id = %ws.0, doc_id = %room_id, error = %err, "skipping deleted doc purge: Meta unreadable");
+                    }
+                }
+            }
+            ROOM_KIND_ROOST_STREAM => {
+                if deleted_roost >= policy.max_deleted_purges_per_pass {
+                    continue;
+                }
+                let Some(session_id) = room_id.strip_prefix("session-") else {
+                    continue;
+                };
+                if session_id.is_empty() || is_doc_active(&room_id) {
+                    continue;
+                }
+                match dp.is_meta_doc_deleted(&ws, &room_id) {
+                    Ok(true) if !is_doc_active(&room_id) => {
+                        match dp.delete_room(
+                            &ws,
+                            &DataPlaneRoom::RoostStream {
+                                session_id: session_id.to_string(),
+                            },
+                        ) {
+                            Ok(()) => deleted_roost += 1,
+                            Err(err) => {
+                                tracing::debug!(workspace_id = %ws.0, session_id = %session_id, error = %err, "failed to purge deleted roost session stream");
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(workspace_id = %ws.0, session_id = %session_id, error = %err, "skipping deleted roost purge: Meta unreadable");
+                    }
+                }
+            }
+            ROOM_KIND_FLOCK => {
+                if deleted_flocks >= policy.max_deleted_purges_per_pass {
+                    continue;
+                }
+                let Some((doc_ws, session_id)) =
+                    parse_code_collab_file_index_flock_doc_id(&room_id)
+                else {
+                    continue;
+                };
+                if doc_ws != ws.0 {
+                    continue;
+                }
+                let session_room_id = format!("session-{session_id}");
+                if is_doc_active(&session_room_id) {
+                    continue;
+                }
+                match dp.is_meta_doc_deleted(&ws, &session_room_id) {
+                    Ok(true) if !is_doc_active(&session_room_id) => {
+                        match dp.delete_room(
+                            &ws,
+                            &DataPlaneRoom::FlockDoc {
+                                flock_doc_id: room_id.clone(),
+                            },
+                        ) {
+                            Ok(()) => deleted_flocks += 1,
+                            Err(err) => {
+                                tracing::debug!(workspace_id = %ws.0, flock_doc_id = %room_id, error = %err, "failed to purge deleted session flock room");
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(workspace_id = %ws.0, flock_doc_id = %room_id, error = %err, "skipping deleted session flock purge: Meta unreadable");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (deleted_docs, deleted_flocks, deleted_roost)
+}
+
+pub fn run_sqlite_repo_maintenance_pass_with_purge(
+    data_dir: &Path,
+    policy: &SqliteMaintenancePolicy,
+    data_plane: Option<&Arc<dyn DataPlaneSyncPort>>,
+    is_doc_active: &dyn Fn(&str) -> bool,
+    cancel: &CancellationToken,
+) {
     for db_path in list_workspace_sqlite_dbs(data_dir) {
         if cancel.is_cancelled() {
             break;
         }
+        let (deleted_docs_purged, deleted_session_flocks_purged, deleted_roost_streams_purged) =
+            match data_plane {
+                Some(dp) => {
+                    purge_deleted_rooms_for_db(&db_path, dp.as_ref(), policy, is_doc_active, cancel)
+                }
+                None => (0, 0, 0),
+            };
         // Never run full VACUUM while LoroEngineHub holds open connections.
-        let report = maintain_sqlite_db(&db_path, policy, false, &volume_free_bytes, cancel);
-        if report.freelist_pages_reclaimed > 0
+        let mut report = maintain_sqlite_db(&db_path, policy, false, &volume_free_bytes, cancel);
+        report.deleted_docs_purged = deleted_docs_purged;
+        report.deleted_session_flocks_purged = deleted_session_flocks_purged;
+        report.deleted_roost_streams_purged = deleted_roost_streams_purged;
+        if report.deleted_docs_purged > 0
+            || report.deleted_session_flocks_purged > 0
+            || report.deleted_roost_streams_purged > 0
+            || report.freelist_pages_reclaimed > 0
             || report.ran_full_vacuum
             || report.ran_wal_checkpoint
         {
             tracing::info!(
                 path = %db_path.display(),
+                deleted_docs_purged = report.deleted_docs_purged,
+                deleted_session_flocks_purged = report.deleted_session_flocks_purged,
+                deleted_roost_streams_purged = report.deleted_roost_streams_purged,
                 freelist_pages_reclaimed = report.freelist_pages_reclaimed,
                 full_vacuum = report.ran_full_vacuum,
                 wal_checkpoint = report.ran_wal_checkpoint,
@@ -318,6 +543,8 @@ impl DaemonRuntime {
         let Some(spawner) = self.root_scope.lock().as_ref().map(TaskScope::spawner) else {
             return;
         };
+        let data_plane = self.data_plane.clone();
+        let loro_runner = self.loro_runner.clone();
         drop(spawner.spawn_cooperative(move |cancel| async move {
             let policy = DEFAULT_SQLITE_MAINTENANCE_POLICY;
             tokio::select! {
@@ -326,9 +553,26 @@ impl DaemonRuntime {
             }
             loop {
                 let dir = data_dir.clone();
+                let dp = data_plane.clone();
+                let active_docs: HashSet<String> = loro_runner
+                    .as_ref()
+                    .map(|runner| {
+                        runner
+                            .active_session_ids()
+                            .into_iter()
+                            .map(|sid| format!("session-{sid}"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let cancel_pass = cancel.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    run_sqlite_repo_maintenance_pass(&dir, &policy, &cancel_pass);
+                    run_sqlite_repo_maintenance_pass_with_purge(
+                        &dir,
+                        &policy,
+                        dp.as_ref(),
+                        &|doc_id| active_docs.contains(doc_id),
+                        &cancel_pass,
+                    );
                 })
                 .await;
                 if let Err(err) = res {
@@ -538,5 +782,190 @@ mod tests {
         };
         assert_eq!(av(&db1), 2, "first eligible DB should be upgraded");
         assert_eq!(av(&db2), 0, "second DB must wait for the next startup");
+    }
+
+    #[test]
+    fn purges_deleted_doc_roost_and_code_collab_flock_rooms_via_engine_and_respects_guards() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use lody_engine::LoroEngineHub;
+        use lody_engine::roost_transport::roost_session_room_key;
+        use lody_ports::{DataPlaneDelta, MachineId};
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = WorkspaceId("ws-purge".to_string());
+        let ws_no_meta = WorkspaceId("ws-no-meta".to_string());
+        let hub = LoroEngineHub::open_dir(tmp.path(), MachineId("m1".to_string())).unwrap();
+        let dp: &dyn DataPlaneSyncPort = hub.as_ref();
+
+        let empty_doc = loro::LoroDoc::new();
+        empty_doc.get_map("m").insert("k", "v").unwrap();
+        let doc_b64 = STANDARD.encode(empty_doc.export(loro::ExportMode::Snapshot).unwrap());
+        let create_doc = |workspace: &WorkspaceId, doc_id: &str| {
+            dp.import_room_delta(
+                workspace,
+                &DataPlaneRoom::Doc {
+                    doc_id: doc_id.to_string(),
+                },
+                DataPlaneDelta::DocUpdate {
+                    data_base64: doc_b64.clone(),
+                },
+            )
+            .unwrap();
+        };
+        let create_roost = |sid: &str| {
+            let key = roost_session_room_key(sid).unwrap();
+            hub.ensure_room(&ws, &key, BTreeMap::new()).unwrap();
+        };
+        let create_flock = |fid: &str| {
+            dp.flock_put_batch(
+                &ws,
+                &DataPlaneRoom::FlockDoc {
+                    flock_doc_id: fid.to_string(),
+                },
+                &[(&["k"], &json!("v"))],
+            )
+            .unwrap();
+        };
+
+        for doc_id in [
+            "session-del-tomb",
+            "session-del-soft",
+            "session-del-absent-e",
+            "session-archived",
+            "session-del-active",
+            "machine-m1",
+        ] {
+            create_doc(&ws, doc_id);
+        }
+        for sid in ["del-tomb", "del-soft", "archived", "del-active"] {
+            create_roost(sid);
+        }
+        for fid in [
+            "ws-purge:fi:del-tomb",
+            "ws-purge:fis:del-tomb",
+            "ws-purge:fi:archived",
+            "other-ws:fi:del-tomb",
+        ] {
+            create_flock(fid);
+        }
+        // Workspace without a Meta room: nothing must be deleted.
+        create_doc(&ws_no_meta, "session-orphan");
+
+        dp.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                // Tombstoned (`e == false`).
+                (&["e", "session-del-tomb"], &json!(false)),
+                // Soft-deleted (`e == true`, `m.deleted == true`).
+                (&["e", "session-del-soft"], &json!(true)),
+                (&["m", "session-del-soft", "deleted"], &json!(true)),
+                // Deleted `e` with surviving `m` row (matches `write_session_meta_entry(..., exists: false)`).
+                (&["m", "session-del-absent-e", "machineId"], &json!("m1")),
+                // Archived but NOT deleted -> must stay untouched.
+                (&["e", "session-archived"], &json!(true)),
+                (&["m", "session-archived", "isArchived"], &json!(true)),
+                // Marked deleted, but currently active -> must be skipped.
+                (&["e", "session-del-active"], &json!(false)),
+                // Machine doc marked deleted -> must be skipped.
+                (&["e", "machine-m1"], &json!(false)),
+            ],
+        )
+        .unwrap();
+
+        let db_path = tmp
+            .path()
+            .join("loro")
+            .join("namespaces")
+            .join(format!("ns_{}.sqlite3", hex::encode(ws.0.as_bytes())));
+        let no_meta_db_path = tmp.path().join("loro").join("namespaces").join(format!(
+            "ns_{}.sqlite3",
+            hex::encode(ws_no_meta.0.as_bytes())
+        ));
+        let cancel = CancellationToken::new();
+
+        // Missing Meta room deletes nothing.
+        assert_eq!(
+            purge_deleted_rooms_for_db(
+                &no_meta_db_path,
+                dp,
+                &DEFAULT_SQLITE_MAINTENANCE_POLICY,
+                &|_| false,
+                &cancel,
+            ),
+            (0, 0, 0)
+        );
+
+        // Per-pass cap limits deletions cleanly.
+        let capped = SqliteMaintenancePolicy {
+            max_deleted_purges_per_pass: 1,
+            ..DEFAULT_SQLITE_MAINTENANCE_POLICY
+        };
+        assert_eq!(
+            purge_deleted_rooms_for_db(
+                &db_path,
+                dp,
+                &capped,
+                &|id| id == "session-del-active",
+                &cancel,
+            ),
+            (1, 1, 1)
+        );
+
+        // Remaining deleted rooms are purged on the next pass.
+        assert_eq!(
+            purge_deleted_rooms_for_db(
+                &db_path,
+                dp,
+                &DEFAULT_SQLITE_MAINTENANCE_POLICY,
+                &|id| id == "session-del-active",
+                &cancel,
+            ),
+            (2, 1, 1)
+        );
+
+        // Verify persistence across reopen (restart).
+        drop(hub);
+        let reopened = LoroEngineHub::open_dir(tmp.path(), MachineId("m1".to_string())).unwrap();
+        let remaining = list_stored_rooms_if_meta_present(&db_path).unwrap();
+        for gone in [
+            (ROOM_KIND_LORO_DOC, "session-del-tomb"),
+            (ROOM_KIND_LORO_DOC, "session-del-soft"),
+            (ROOM_KIND_LORO_DOC, "session-del-absent-e"),
+            (ROOM_KIND_ROOST_STREAM, "session-del-tomb"),
+            (ROOM_KIND_ROOST_STREAM, "session-del-soft"),
+            (ROOM_KIND_FLOCK, "ws-purge:fi:del-tomb"),
+            (ROOM_KIND_FLOCK, "ws-purge:fis:del-tomb"),
+        ] {
+            assert!(
+                !remaining.iter().any(|(k, id)| *k == gone.0 && id == gone.1),
+                "expected deleted room {:?} to stay gone after reopen",
+                gone
+            );
+        }
+        for kept in [
+            (ROOM_KIND_LORO_DOC, "session-archived"),
+            (ROOM_KIND_LORO_DOC, "session-del-active"),
+            (ROOM_KIND_LORO_DOC, "machine-m1"),
+            (ROOM_KIND_ROOST_STREAM, "session-archived"),
+            (ROOM_KIND_ROOST_STREAM, "session-del-active"),
+            (ROOM_KIND_FLOCK, "ws-purge:fi:archived"),
+            (ROOM_KIND_FLOCK, "other-ws:fi:del-tomb"),
+        ] {
+            assert!(
+                remaining.iter().any(|(k, id)| *k == kept.0 && id == kept.1),
+                "expected room {:?} to remain intact after purge and reopen",
+                kept
+            );
+        }
+        assert_eq!(
+            reopened
+                .flock_get_value(&ws, &DataPlaneRoom::Meta, &["e", "session-archived"])
+                .unwrap(),
+            Some(json!(true))
+        );
     }
 }
