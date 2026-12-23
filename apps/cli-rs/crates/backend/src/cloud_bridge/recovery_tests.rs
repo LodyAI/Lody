@@ -293,6 +293,20 @@ mod suite {
         let dirty_doc = DataPlaneRoom::Doc {
             doc_id: "sess-1".to_string(),
         };
+        let inflight_doc = DataPlaneRoom::Doc {
+            doc_id: "sess-inflight".to_string(),
+        };
+        let inflight_entry = Arc::new(RoomSyncEntry {
+            stream_url: "https://example.test/doc-inflight".to_string(),
+            is_flock: false,
+            read_only: AtomicBool::new(false),
+            last_pushed_version: Mutex::new(None),
+            dirty: AtomicBool::new(false),
+            push_queued: AtomicBool::new(false),
+            retry_scheduled: AtomicBool::new(false),
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+        });
+        let _inflight_push_guard = inflight_entry.lock.lock().await;
         coord.rooms.lock().insert(
             (ws.to_string(), dirty_doc.clone()),
             Arc::new(RoomSyncEntry {
@@ -306,15 +320,26 @@ mod suite {
                 lock: Arc::new(tokio::sync::Mutex::new(())),
             }),
         );
+        coord.rooms.lock().insert(
+            (ws.to_string(), inflight_doc.clone()),
+            Arc::clone(&inflight_entry),
+        );
         roost.notify_session_dirty(ws, "sess-roost-1", None);
 
-        // Outage detach tears down the link but preserves dirty session doc + dirty Roost session.
+        // Outage detach tears down the link after collecting dirty and in-flight rooms + Roost sessions.
         coord.detach_workspace_for_outage(ws);
         assert!(link.cancel.is_cancelled());
         assert!(coord.workspace_links.lock().get(ws).is_none());
-        assert_eq!(
-            coord.pending_offline_rooms.lock().get(ws),
-            Some(&vec![dirty_doc.clone()])
+        let pending_rooms = coord
+            .pending_offline_rooms
+            .lock()
+            .get(ws)
+            .cloned()
+            .unwrap_or_default();
+        assert!(pending_rooms.contains(&dirty_doc));
+        assert!(
+            pending_rooms.contains(&inflight_doc),
+            "in-flight push with lock held must be preserved across outage detach"
         );
         assert_eq!(
             roost.take_offline_sessions(ws),

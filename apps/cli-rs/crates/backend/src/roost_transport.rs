@@ -562,7 +562,8 @@ impl RoostTransportCoordinator {
                     .filter(|((ws, _), entry)| {
                         ws == workspace_id
                             && (entry.dirty.load(Ordering::SeqCst)
-                                || entry.push_queued.load(Ordering::SeqCst))
+                                || entry.push_queued.load(Ordering::SeqCst)
+                                || entry.lock.try_lock().is_err())
                     })
                     .map(|((_, sid), _)| sid.clone())
                     .collect()

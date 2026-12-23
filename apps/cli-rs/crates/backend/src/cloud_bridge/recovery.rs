@@ -156,13 +156,36 @@ impl CloudCoordinator {
     }
 
     fn teardown_workspace_internal(&self, workspace_id: &str, preserve_dirty: bool) {
-        if let Some(link) = self.workspace_links.lock().remove(workspace_id) {
-            link.shutdown();
-        }
+        // Remove the link first so any concurrent edits queue into pending_offline_rooms
+        // while we inspect in-flight push locks, then cancel the link only after collecting
+        // dirty/in-flight rooms and Roost sessions.
+        let removed_link = self.workspace_links.lock().remove(workspace_id);
+        let dirty_rooms: Vec<DataPlaneRoom> = {
+            let mut rooms = self.rooms.lock();
+            let dirty = if preserve_dirty {
+                rooms
+                    .iter()
+                    .filter(|((ws, _), entry)| {
+                        ws == workspace_id
+                            && (entry.dirty.load(Ordering::SeqCst)
+                                || entry.push_queued.load(Ordering::SeqCst)
+                                || entry.lock.try_lock().is_err())
+                    })
+                    .map(|((_, room), _)| room.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            rooms.retain(|(ws, _), _| ws != workspace_id);
+            dirty
+        };
         if preserve_dirty {
             self.roost.detach_workspace_for_outage(workspace_id);
         } else {
             self.roost.remove_workspace(workspace_id);
+        }
+        if let Some(link) = removed_link {
+            link.shutdown();
         }
         {
             let mut gens = self.room_sync_generations.lock();
@@ -173,24 +196,6 @@ impl CloudCoordinator {
                 .log_debug_if_err("cloud_bridge.clear_remote_workspace_bootstrap");
         }
         self.sync_machines.lock().remove(workspace_id);
-        let dirty_rooms: Vec<DataPlaneRoom> = {
-            let mut rooms = self.rooms.lock();
-            let dirty = if preserve_dirty {
-                rooms
-                    .iter()
-                    .filter(|((ws, _), entry)| {
-                        ws == workspace_id
-                            && (entry.dirty.load(Ordering::SeqCst)
-                                || entry.push_queued.load(Ordering::SeqCst))
-                    })
-                    .map(|((_, room), _)| room.clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            rooms.retain(|(ws, _), _| ws != workspace_id);
-            dirty
-        };
         self.synced_schedules
             .lock()
             .retain(|(ws, _)| ws != workspace_id);
