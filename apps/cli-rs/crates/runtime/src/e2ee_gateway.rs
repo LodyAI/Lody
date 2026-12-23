@@ -2399,6 +2399,10 @@ mod tests {
             ("sorbet/models-list", json!({ "configId": "cfg-sorbet-gw" })),
             ("sorbet/host-settings-get", json!({})),
             ("sorbet/host-settings-update", json!({ "patch": {} })),
+            ("sorbet/plugins-scan", json!({})),
+            ("sorbet/plugins-config-get", json!({})),
+            ("sorbet/plugins-config-update", json!({ "patch": {} })),
+            ("sorbet/plugins-entry-configure", json!({ "entryId": "p" })),
             (
                 "machine/agent-config",
                 json!({ "action": "prepare", "exchangeId": "ex-1" }),
