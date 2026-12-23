@@ -376,10 +376,6 @@ fn default_machine_protocol_capabilities() -> Value {
         "codeCollabAllChangesScope": 1,
         "codeCollabDiffBlobs": 1,
         "sessionLiveActivity": 1,
-        "sorbetCredentials": 2,
-        "sorbetProviders": 3,
-        "sorbetHostSettings": 5,
-        "sorbetRemoteRpc": 1,
         "machineDiskStatus": 1,
         "sessionInputWithdraw": 1,
         "verifiedSessionControl": 1,
@@ -419,6 +415,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "bugReportClientLog": 1,
         "machineIdentityRestore": 1,
     });
+    crate::sorbet_capabilities::advertise(&mut caps);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
