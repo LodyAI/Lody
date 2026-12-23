@@ -1,5 +1,10 @@
 use crate::kernel_action_exec::SessionSlot;
 use crate::loro_session_runner::LoroSessionRunner;
+#[cfg(test)]
+use crate::session_gc_child_activity::ProcessTableProbe;
+use crate::session_gc_child_activity::{
+    ChildProcessActivityState, ChildProcessProbeTarget, SessionChildProcessActivityTracker,
+};
 use lody_kernel::{NativeSessionActivity, SessionPhase};
 use lody_ports::WorkspaceId;
 use parking_lot::RwLock;
@@ -162,6 +167,7 @@ pub(crate) struct SessionGcConfig {
     pub idle_timeout_ms: u64,
     pub sweep_interval_ms: u64,
     pub native_background_max_idle_ms: u64,
+    pub active_child_process_max_idle_ms: u64,
     pub memory_threshold_bytes: u64,
     pub max_evictions_per_call: usize,
     pub pressure_recheck_attempts: usize,
@@ -180,6 +186,7 @@ impl SessionGcConfig {
             idle_timeout_ms: env_cfg.idle_timeout_ms,
             sweep_interval_ms: env_cfg.sweep_interval_ms,
             native_background_max_idle_ms: env_cfg.native_background_max_idle_ms,
+            active_child_process_max_idle_ms: env_cfg.active_child_process_max_idle_ms,
             memory_threshold_bytes,
             max_evictions_per_call: env_cfg.max_evictions_per_call,
             pressure_recheck_attempts: env_cfg.pressure_recheck_attempts,
@@ -218,6 +225,7 @@ impl MemoryPressureProbe for SystemMemoryPressureProbe {
 pub(crate) struct SessionGcState {
     pub config: RwLock<SessionGcConfig>,
     pub probe: RwLock<Arc<dyn MemoryPressureProbe>>,
+    pub child_activity: Arc<SessionChildProcessActivityTracker>,
     pub loop_started: std::sync::atomic::AtomicBool,
 }
 
@@ -226,6 +234,7 @@ impl SessionGcState {
         Self {
             config: RwLock::new(SessionGcConfig::from_env()),
             probe: RwLock::new(Arc::new(SystemMemoryPressureProbe)),
+            child_activity: Arc::new(SessionChildProcessActivityTracker::new()),
             loop_started: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -509,6 +518,8 @@ struct GcCandidate {
     workspace_id: String,
     session_id: String,
     idle_ms: u64,
+    last_activity_ms: Option<u64>,
+    root_pid: Option<u32>,
     deprioritized: bool,
 }
 
@@ -521,6 +532,11 @@ impl LoroSessionRunner {
     #[cfg(test)]
     pub(crate) fn set_memory_probe_for_test(&self, probe: Arc<dyn MemoryPressureProbe>) {
         *self.gc_state.probe.write() = probe;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_process_table_probe_for_test(&self, probe: Arc<dyn ProcessTableProbe>) {
+        self.gc_state.child_activity.set_probe_for_test(probe);
     }
 
     /// Starts the periodic idle-session sweep loop once per runner when GC is enabled.
@@ -669,6 +685,9 @@ impl LoroSessionRunner {
                 slots.remove(&key);
             }
         }
+        self.gc_state
+            .child_activity
+            .forget_session(&workspace_id.0, session_id);
         true
     }
 
@@ -694,15 +713,46 @@ impl LoroSessionRunner {
                         &cfg,
                         GcPurpose::Idle,
                     )?;
+                    let root_pid = guard.warm.as_ref().and_then(|w| w.port.process_id());
                     Some(GcCandidate {
                         workspace_id: ws.clone(),
                         session_id: sid.clone(),
                         idle_ms,
+                        last_activity_ms: guard.last_activity_ms,
+                        root_pid,
                         deprioritized,
                     })
                 })
                 .collect()
         };
+        let probe_targets: Vec<ChildProcessProbeTarget> = candidates
+            .iter()
+            .filter(|c| c.idle_ms < cfg.active_child_process_max_idle_ms)
+            .map(|c| ChildProcessProbeTarget {
+                workspace_id: c.workspace_id.clone(),
+                session_id: c.session_id.clone(),
+                last_activity_ms: c.last_activity_ms,
+                root_pid: c.root_pid,
+            })
+            .collect();
+        if !probe_targets.is_empty() {
+            let tracker = Arc::clone(&self.gc_state.child_activity);
+            let child_states =
+                tokio::task::spawn_blocking(move || tracker.probe_sessions(&probe_targets, now_ms))
+                    .await
+                    .unwrap_or_default();
+            candidates.retain(|cand| {
+                let key = (cand.workspace_id.clone(), cand.session_id.clone());
+                !matches!(
+                    child_states.get(&key),
+                    Some(
+                        ChildProcessActivityState::Active
+                            | ChildProcessActivityState::Pending
+                            | ChildProcessActivityState::Unknown
+                    )
+                )
+            });
+        }
         candidates.sort_by_key(|a| std::cmp::Reverse(a.idle_ms));
         let mut evicted = Vec::new();
         for cand in candidates {
@@ -770,15 +820,44 @@ impl LoroSessionRunner {
                         &cfg,
                         GcPurpose::MemoryPressure,
                     )?;
+                    let root_pid = guard.warm.as_ref().and_then(|w| w.port.process_id());
                     Some(GcCandidate {
                         workspace_id: ws.clone(),
                         session_id: sid.clone(),
                         idle_ms,
+                        last_activity_ms: guard.last_activity_ms,
+                        root_pid,
                         deprioritized,
                     })
                 })
                 .collect()
         };
+        let probe_targets: Vec<ChildProcessProbeTarget> = candidates
+            .iter()
+            .filter(|c| !c.deprioritized && c.root_pid.is_some())
+            .map(|c| ChildProcessProbeTarget {
+                workspace_id: c.workspace_id.clone(),
+                session_id: c.session_id.clone(),
+                last_activity_ms: c.last_activity_ms,
+                root_pid: c.root_pid,
+            })
+            .collect();
+        if !probe_targets.is_empty() {
+            let tracker = Arc::clone(&self.gc_state.child_activity);
+            let child_states =
+                tokio::task::spawn_blocking(move || tracker.probe_sessions(&probe_targets, now_ms))
+                    .await
+                    .unwrap_or_default();
+            for cand in &mut candidates {
+                let key = (cand.workspace_id.clone(), cand.session_id.clone());
+                if matches!(
+                    child_states.get(&key),
+                    Some(ChildProcessActivityState::Active | ChildProcessActivityState::Pending)
+                ) {
+                    cand.deprioritized = true;
+                }
+            }
+        }
         // Evict purely idle sessions before background-work sessions, longest idle first.
         candidates.sort_by(|a, b| {
             a.deprioritized

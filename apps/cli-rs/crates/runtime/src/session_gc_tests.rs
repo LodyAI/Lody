@@ -302,6 +302,7 @@ async fn idle_sweep_closes_only_eligible_idle_sessions_and_allows_clean_resume()
         idle_timeout_ms: 20 * 60 * 1_000,
         sweep_interval_ms: 60 * 1_000,
         native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+        active_child_process_max_idle_ms: 2 * 60 * 60 * 1_000,
         memory_threshold_bytes: 1024 * 1024 * 1024,
         max_evictions_per_call: 3,
         pressure_recheck_attempts: 0,
@@ -559,6 +560,7 @@ async fn memory_pressure_evicts_purely_idle_before_background_respects_cap_and_e
         idle_timeout_ms: 20 * 60 * 1_000,
         sweep_interval_ms: 60 * 1_000,
         native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+        active_child_process_max_idle_ms: 2 * 60 * 60 * 1_000,
         memory_threshold_bytes: gib,
         max_evictions_per_call: 2,
         pressure_recheck_attempts: 1,
@@ -630,6 +632,7 @@ async fn memory_pressure_evicts_purely_idle_before_background_respects_cap_and_e
         idle_timeout_ms: 20 * 60 * 1_000,
         sweep_interval_ms: 60 * 1_000,
         native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+        active_child_process_max_idle_ms: 2 * 60 * 60 * 1_000,
         memory_threshold_bytes: gib,
         max_evictions_per_call: 3,
         pressure_recheck_attempts: 1,
@@ -718,6 +721,7 @@ async fn idle_eviction_keeps_slot_in_map_when_turn_arms_drain_active_during_term
         idle_timeout_ms: 20 * 60 * 1_000,
         sweep_interval_ms: 60 * 1_000,
         native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+        active_child_process_max_idle_ms: 2 * 60 * 60 * 1_000,
         memory_threshold_bytes: 1024 * 1024 * 1024,
         max_evictions_per_call: 3,
         pressure_recheck_attempts: 0,
@@ -800,5 +804,213 @@ async fn idle_eviction_keeps_slot_in_map_when_turn_arms_drain_active_during_term
             .as_ref()
             .is_some_and(|after| Arc::ptr_eq(after, &slot)),
         "slot with armed drain_active must not be evicted from the map"
+    );
+}
+
+#[test]
+fn parses_posix_ps_cpu_times_and_process_table_lines() {
+    use crate::session_gc_child_activity::{parse_posix_ps_output, parse_ps_cpu_time_micros};
+
+    assert_eq!(parse_ps_cpu_time_micros("00:01.25"), Some(1_250_000));
+    assert_eq!(parse_ps_cpu_time_micros("01:02:03"), Some(3_723_000_000));
+    assert_eq!(
+        parse_ps_cpu_time_micros("1-00:00:05.5"),
+        Some(86_405_500_000)
+    );
+    assert_eq!(parse_ps_cpu_time_micros("invalid"), None);
+
+    let ps = "\
+  100   1 100 00:00.10 Wed Dec 23 20:00:00 2026
+  101 100 100 00:02.50 Wed Dec 23 20:00:05 2026
+  102 101 100 00:00.00 Wed Dec 23 20:00:06 2026
+";
+    let entries = parse_posix_ps_output(ps);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].pid, 100);
+    assert_eq!(entries[0].cpu_time_micros, 100_000);
+    assert_eq!(entries[1].pid, 101);
+    assert_eq!(entries[1].parent_pid, 100);
+    assert_eq!(entries[1].cpu_time_micros, 2_500_000);
+}
+
+#[tokio::test]
+async fn idle_sweep_spares_busy_child_processes_up_to_two_hour_cap_and_batches_ps_scan() {
+    use crate::session_gc_child_activity::{ProcessTableEntry, ProcessTableProbe};
+
+    struct PidPort {
+        pid: u32,
+        terminate_calls: AtomicUsize,
+    }
+    impl AcpSessionPort for PidPort {
+        fn acp_session_id(&self) -> &str {
+            "acp-pid"
+        }
+        fn send_prompt(&self, _: &str) -> PortResult<()> {
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::NotApplied)
+        }
+        fn reply_permission(&self, _: &lody_ports::PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            self.terminate_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn process_id(&self) -> Option<u32> {
+            Some(self.pid)
+        }
+    }
+
+    struct ScriptedProcessProbe {
+        snapshots: Mutex<Vec<Result<Vec<ProcessTableEntry>, String>>>,
+        scan_calls: AtomicUsize,
+    }
+    impl ProcessTableProbe for ScriptedProcessProbe {
+        fn read_process_table(&self) -> Result<Vec<ProcessTableEntry>, String> {
+            self.scan_calls.fetch_add(1, Ordering::SeqCst);
+            let mut guard = self.snapshots.lock();
+            if guard.len() > 1 {
+                guard.remove(0)
+            } else {
+                guard.first().cloned().unwrap_or_else(|| Ok(Vec::new()))
+            }
+        }
+    }
+
+    let start_ms = 200_000_000u64;
+    let clock = ManualClock::new(start_ms);
+    let runner = build_runner(Arc::clone(&clock));
+    runner.set_gc_config_for_test(SessionGcConfig {
+        enabled: true,
+        idle_timeout_ms: 20 * 60 * 1_000,
+        sweep_interval_ms: 60 * 1_000,
+        native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+        active_child_process_max_idle_ms: 2 * 60 * 60 * 1_000,
+        memory_threshold_bytes: 1024 * 1024 * 1024,
+        max_evictions_per_call: 3,
+        pressure_recheck_attempts: 0,
+        pressure_recheck_delay_ms: 0,
+        platform: MemoryPressurePlatform::Linux,
+    });
+
+    let ws = WorkspaceId("ws-child".to_string());
+    let p_busy = Arc::new(PidPort {
+        pid: 1000,
+        terminate_calls: AtomicUsize::new(0),
+    });
+    let p_dormant = Arc::new(PidPort {
+        pid: 2000,
+        terminate_calls: AtomicUsize::new(0),
+    });
+
+    for (sid, port) in [
+        ("s-busy", Arc::clone(&p_busy) as Arc<dyn AcpSessionPort>),
+        (
+            "s-dormant",
+            Arc::clone(&p_dormant) as Arc<dyn AcpSessionPort>,
+        ),
+    ] {
+        let slot = runner.slot_for(&ws, sid);
+        let mut guard = slot.lock();
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        guard.warm = Some(WarmLoroAgent {
+            instance_id: format!("w-{sid}"),
+            fingerprint: "fp-1".to_string(),
+            mcp_selection_digest: String::new(),
+            cwd: PathBuf::from("/tmp"),
+            port,
+            active_generation: Arc::new(AtomicU64::new(1)),
+            events_rx: Arc::new(tokio::sync::Mutex::new(rx)),
+            exited: Arc::new(AtomicBool::new(false)),
+        });
+        // Both sessions have been idle for 25 minutes (> 20m idle timeout).
+        guard.last_activity_ms = Some(start_ms - 25 * 60 * 1_000);
+        guard.state.native_activity = NativeSessionActivity::Idle;
+    }
+
+    let make_snapshot = |busy_child_cpu: u64, dormant_child_cpu: u64| {
+        Ok(vec![
+            ProcessTableEntry {
+                pid: 1000,
+                parent_pid: 1,
+                process_group_id: Some(1000),
+                started_at_ms: 1_000,
+                cpu_time_micros: 10_000,
+            },
+            ProcessTableEntry {
+                pid: 1001,
+                parent_pid: 1000,
+                process_group_id: Some(1000),
+                started_at_ms: 2_000,
+                cpu_time_micros: busy_child_cpu,
+            },
+            ProcessTableEntry {
+                pid: 2000,
+                parent_pid: 1,
+                process_group_id: Some(2000),
+                started_at_ms: 1_000,
+                cpu_time_micros: 10_000,
+            },
+            ProcessTableEntry {
+                pid: 2001,
+                parent_pid: 2000,
+                process_group_id: Some(2000),
+                started_at_ms: 2_000,
+                cpu_time_micros: dormant_child_cpu,
+            },
+        ])
+    };
+
+    let probe = Arc::new(ScriptedProcessProbe {
+        snapshots: Mutex::new(vec![
+            // Sweep 1: baseline (both Pending -> both spared, single scan)
+            make_snapshot(100_000, 100_000),
+            // Sweep 2 (+60s): s-busy gained 200ms CPU (>= 50ms -> Active), s-dormant gained 0ms -> Inactive
+            make_snapshot(300_000, 100_000),
+            // Sweep 3 (+60s): transient ps error -> Unknown -> s-busy still spared
+            Err("ps failed".to_string()),
+        ]),
+        scan_calls: AtomicUsize::new(0),
+    });
+    runner.set_process_table_probe_for_test(Arc::clone(&probe) as Arc<dyn ProcessTableProbe>);
+
+    // Sweep 1: both sessions have descendants -> Pending -> neither evicted; only 1 ps scan.
+    let evicted1 = runner.sweep_idle_sessions().await;
+    assert!(evicted1.is_empty(), "sweep 1 must defer Pending sessions");
+    assert_eq!(probe.scan_calls.load(Ordering::SeqCst), 1);
+
+    // Sweep 2 (+60s): s-dormant is Inactive -> evicted; s-busy is Active -> spared; only 1 scan.
+    clock.advance_ms(60 * 1_000);
+    let evicted2 = runner.sweep_idle_sessions().await;
+    assert_eq!(evicted2, vec!["s-dormant".to_string()]);
+    assert_eq!(p_dormant.terminate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(p_busy.terminate_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(probe.scan_calls.load(Ordering::SeqCst), 2);
+
+    // Sweep 3 (+60s): transient probe failure -> Unknown -> s-busy still spared.
+    clock.advance_ms(60 * 1_000);
+    let evicted3 = runner.sweep_idle_sessions().await;
+    assert!(
+        evicted3.is_empty(),
+        "transient probe failure must spare s-busy"
+    );
+    assert_eq!(p_busy.terminate_calls.load(Ordering::SeqCst), 0);
+
+    // Sweep 4: advance past the 2-hour active_child_process_max_idle_ms cap -> s-busy evicted
+    // without even needing another ps scan.
+    clock.advance_ms(2 * 60 * 60 * 1_000);
+    let scans_before_cap = probe.scan_calls.load(Ordering::SeqCst);
+    let evicted4 = runner.sweep_idle_sessions().await;
+    assert_eq!(evicted4, vec!["s-busy".to_string()]);
+    assert_eq!(p_busy.terminate_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probe.scan_calls.load(Ordering::SeqCst),
+        scans_before_cap,
+        "sessions past the 2-hour cap must not trigger a ps scan"
     );
 }
