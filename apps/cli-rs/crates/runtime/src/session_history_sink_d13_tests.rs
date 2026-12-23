@@ -1214,6 +1214,7 @@ mod cases {
                     cancel_outcome_already_persisted: false,
                 },
                 error_text: None,
+                error_failure: None,
                 workdir: None,
                 diff_scope: DiffCaptureScope::UncommittedOnly,
                 diff_store: &diff_store,
@@ -1260,6 +1261,7 @@ mod cases {
                 "notice-fail-1",
                 "chat_failed",
                 "err",
+                None,
             )
             .await;
         assert!(!notice_ok);
@@ -1341,9 +1343,9 @@ mod cases {
             reject_effort: false,
         });
         let port: Arc<dyn AcpSessionPort> = Arc::clone(&rec) as Arc<dyn AcpSessionPort>;
-        apply_turn_config_options(&port, &turn)
-            .await
-            .expect("apply_turn_config_options succeeds");
+        let rejected =
+            crate::turn_robustness::apply_turn_config_options_with_warnings(&port, &turn).await;
+        assert!(rejected.is_empty());
 
         let calls = rec.calls.lock().clone();
         assert_eq!(
@@ -1362,10 +1364,10 @@ mod cases {
             calls: Mutex::new(Vec::new()),
             reject_effort: true,
         });
-        let err = apply_turn_config_options(&failing_port, &turn)
-            .await
-            .expect_err("failed set_config_option must propagate instead of silently succeeding");
-        assert!(err.message().contains("unsupported effort"));
+        let rejected =
+            crate::turn_robustness::apply_turn_config_options_with_warnings(&failing_port, &turn)
+                .await;
+        assert_eq!(rejected, vec!["reasoning_effort".to_string()]);
     }
 
     #[tokio::test]

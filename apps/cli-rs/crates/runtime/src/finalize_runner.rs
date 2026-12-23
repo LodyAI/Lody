@@ -70,6 +70,7 @@ pub(crate) struct FinalizationRunnerInput<'a> {
     pub reason: &'a TurnTerminalReason,
     pub finalization_ctx: FinalizationContext,
     pub error_text: Option<String>,
+    pub error_failure: Option<lody_ports::AcpFailure>,
     pub workdir: Option<PathBuf>,
     pub diff_scope: DiffCaptureScope,
     pub diff_store: &'a Arc<dyn DiffStorePort>,
@@ -236,6 +237,7 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                             &notice_id,
                             "agent_no_output",
                             SILENT_TURN_FAILURE_MESSAGE,
+                            None,
                         )
                         .await;
                     let outcome_ok = input
@@ -314,6 +316,7 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                             &notice_id,
                             "session_chat_failed",
                             msg,
+                            input.error_failure.as_ref(),
                         ),
                     )
                     .await
@@ -520,6 +523,7 @@ mod tests {
             _: &str,
             _: &str,
             _: &str,
+            _: Option<&lody_ports::AcpFailure>,
         ) -> bool {
             true
         }
@@ -605,6 +609,7 @@ mod tests {
                     cancel_outcome_already_persisted: false,
                 },
                 error_text: None,
+                error_failure: None,
                 workdir: None,
                 diff_scope: DiffCaptureScope::UncommittedOnly,
                 diff_store: &diff_store,

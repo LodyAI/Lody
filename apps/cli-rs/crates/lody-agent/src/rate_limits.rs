@@ -370,6 +370,7 @@ fn query_antigravity_cli_quota(
     let mut child = cmd.spawn().map_err(|e| AcpFailure::ProcessSpawn {
         command: command.to_string_lossy().into_owned(),
         detail: e.to_string(),
+        os_errno: e.raw_os_error(),
     })?;
     let mut stdout = child.stdout.take();
     let reader = std::thread::spawn(move || -> Vec<u8> {

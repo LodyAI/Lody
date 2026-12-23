@@ -249,6 +249,7 @@ pub(crate) async fn fail_worktree_setup(
         &format!("worktree-setup-failed-{turn_id}"),
         "turn_pre_prompt_failed",
         &message,
+        None,
     )
     .await;
     finish_loro_simple_failure(sink, &deps.clock, turn_id, assistant_id, &message).await;

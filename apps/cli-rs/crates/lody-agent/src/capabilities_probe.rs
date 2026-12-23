@@ -434,6 +434,7 @@ pub(crate) fn probe_acp_capabilities(
             let mut child = command.spawn().map_err(|e| AcpFailure::ProcessSpawn {
                 command: "claude".into(),
                 detail: e.to_string(),
+                os_errno: e.raw_os_error(),
             })?;
             let status = crate::authentication::wait_auth_child_exit_bounded(
                 &mut child,

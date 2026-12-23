@@ -675,6 +675,8 @@ struct SessionActor {
     pending_cancel_replies: Vec<(oneshot::Sender<PortResult<CancelOutcome>>, CancelOutcome)>,
     /// A completed turn left native background work running.
     pending_native_work: bool,
+    last_acp_failure: Option<lody_ports::AcpFailure>,
+    pending_perm_tool_calls: BTreeMap<String, String>,
     event_tx: mpsc::Sender<ActorEvent>,
     control_rx: mpsc::Receiver<ControlCommand>,
     event_rx: mpsc::Receiver<ActorEvent>,
@@ -767,6 +769,8 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         cancel_drain_deadline_ms: None,
         pending_cancel_replies: Vec::new(),
         pending_native_work: false,
+        last_acp_failure: None,
+        pending_perm_tool_calls: BTreeMap::new(),
         event_tx: event_tx.clone(),
         control_rx,
         event_rx,
@@ -1150,6 +1154,7 @@ impl SessionActor {
                 message,
                 failure,
             } => {
+                self.last_acp_failure = failure.clone();
                 let can_retry = matches!(
                     &self.state.phase,
                     SessionPhase::Running(r)
@@ -2402,6 +2407,7 @@ impl SessionActor {
                     slot.prompt_in_flight.store(true, Ordering::SeqCst);
                     if let Err(err) = slot.port.send_prompt(&prompt_text) {
                         slot.prompt_in_flight.store(false, Ordering::SeqCst);
+                        self.last_acp_failure = err.acp_failure().cloned();
                         let can_retry = matches!(
                             &self.state.phase,
                             SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(self.state.workspace_encrypted)
@@ -2441,6 +2447,8 @@ impl SessionActor {
                     request_id: request_id.clone(),
                 });
                 let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                self.pending_perm_tool_calls
+                    .insert(request_id.clone(), tool_call_id.clone());
                 self.history_sink
                     .publish_permission_prompt(
                         &turn_id,
@@ -2470,6 +2478,7 @@ impl SessionActor {
                         .clone()
                         .unwrap_or_else(|| "cancelled".to_string()),
                 });
+                drop(self.pending_perm_tool_calls.remove(&request_id));
                 if let Some(slot) = &self.live_agent {
                     slot.port
                         .reply_permission(&PermissionDecision {
@@ -2488,12 +2497,13 @@ impl SessionActor {
                 ..
             } => {
                 let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                let tc_id = self.pending_perm_tool_calls.remove(&request_id);
                 self.history_sink
                     .resolve_permission_outcome(
                         &turn_id,
                         "",
                         &request_id,
-                        None,
+                        tc_id.as_deref(),
                         &[],
                         None,
                         true,
@@ -2550,9 +2560,14 @@ impl SessionActor {
                     },
                     None => DiffCaptureScope::UncommittedOnly,
                 };
-                let error_text = match &reason {
-                    TurnTerminalReason::AgentFailed { code } => Some(code.clone()),
-                    _ => None,
+                let (error_text, error_failure) = match &reason {
+                    TurnTerminalReason::AgentFailed { code } => {
+                        (Some(code.clone()), self.last_acp_failure.take())
+                    }
+                    _ => {
+                        self.last_acp_failure = None;
+                        (None, None)
+                    }
                 };
                 let budgets = FinalizationStageBudgets {
                     diff_capture: self.opts.settling_timeout,
@@ -2573,6 +2588,7 @@ impl SessionActor {
                             reason: &reason,
                             finalization_ctx,
                             error_text,
+                            error_failure,
                             workdir,
                             diff_scope,
                             diff_store: &self.deps.diff_store,
@@ -2637,6 +2653,7 @@ impl SessionActor {
                                 &format!("native-work-interrupted-{turn_id}"),
                                 "native_work_interrupted",
                                 "Background agent work ended before returning to idle; result is unknown.",
+                                None,
                             )
                             .await;
                 }

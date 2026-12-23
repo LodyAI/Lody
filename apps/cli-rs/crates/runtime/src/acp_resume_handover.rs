@@ -627,18 +627,20 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             .await
         }
         None => {
-            launch_loro_acp_session_port_with_policy(
-                Arc::clone(req.deps),
-                req.cfg.clone(),
-                req.managed_profile.cloned(),
-                req.cwd.to_path_buf(),
-                mcp_mounts.clone(),
-                resume_owned.clone(),
-                req.session_config.clone(),
-                acp_sink,
-                !switching_agent && resume_owned.is_some(),
-                req.gitlab_config_entries.to_vec(),
-            )
+            crate::turn_robustness::retry_transient_start(turn_cancel, req.shutdown_token, || {
+                launch_loro_acp_session_port_with_policy(
+                    Arc::clone(req.deps),
+                    req.cfg.clone(),
+                    req.managed_profile.cloned(),
+                    req.cwd.to_path_buf(),
+                    mcp_mounts.clone(),
+                    resume_owned.clone(),
+                    req.session_config.clone(),
+                    Arc::clone(&acp_sink),
+                    !switching_agent && resume_owned.is_some(),
+                    req.gitlab_config_entries.to_vec(),
+                )
+            })
             .await
         }
     };
@@ -686,6 +688,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                         &format!("session-restore-failed-{trigger_turn_id}"),
                         "session_restore_failed",
                         CONTEXT_FREE_RESTORE_MESSAGE,
+                        None,
                     )
                     .await;
                     return Err(CONTEXT_FREE_RESTORE_MESSAGE.to_string());
@@ -745,6 +748,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                     &format!("acp-auth-required-{trigger_turn_id}"),
                     "acp_auth_required",
                     err.message(),
+                    err.acp_failure(),
                 )
                 .await;
             }

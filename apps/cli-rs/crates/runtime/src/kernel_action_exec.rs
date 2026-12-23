@@ -6,7 +6,7 @@ use crate::loro_prompt_blocks::{
 };
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
-    apply_turn_config_options, execute_native_completion_sink, map_native_activity,
+    execute_native_completion_sink, map_native_activity,
 };
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
@@ -133,6 +133,7 @@ pub(crate) struct SessionSlot {
     pub pending_native_completion: Option<PendingNativeCompletion>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
+    pub last_acp_failure: Option<lody_ports::AcpFailure>,
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
     pub pre_submit_canceled_turn_id: Option<String>,
@@ -184,6 +185,7 @@ impl SessionSlot {
             pending_native_completion: None,
             native_watch_tx,
             turn_generation_active: None,
+            last_acp_failure: None,
             active_assistant_id: None,
             in_flight_turn_id: None,
             pre_submit_canceled_turn_id: None,
@@ -729,22 +731,28 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
                     text: run.prompt_context(),
                 });
             }
-            if let Err(err) = apply_turn_config_options(&port, turn).await {
-                Err(err)
-            } else {
-                let port_send = Arc::clone(&port);
-                let goal_control_owned = goal_control.cloned();
-                tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
-                    Some(control) => crate::session_goal::send_goal_prompt_to_port(
-                        &port_send,
-                        control,
-                        &prompt_blocks,
-                    ),
-                    None => port_send.send_prompt_blocks(&prompt_blocks),
-                })
-                .await
-                .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
+            let rejected =
+                crate::turn_robustness::apply_turn_config_options_with_warnings(&port, turn).await;
+            if !rejected.is_empty() {
+                crate::turn_robustness::record_config_warning_notice(
+                    sink,
+                    &turn.turn_id,
+                    &rejected,
+                )
+                .await;
             }
+            let port_send = Arc::clone(&port);
+            let goal_control_owned = goal_control.cloned();
+            tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
+                Some(control) => crate::session_goal::send_goal_prompt_to_port(
+                    &port_send,
+                    control,
+                    &prompt_blocks,
+                ),
+                None => port_send.send_prompt_blocks(&prompt_blocks),
+            })
+            .await
+            .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
         }
         Err(err) => Err(err),
     };
@@ -753,7 +761,8 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
         return DispatchPromptOutcome::Started;
     };
     let (can_retry, already_cancelling) = {
-        let guard = slot.lock();
+        let mut guard = slot.lock();
+        guard.last_acp_failure = err.acp_failure().cloned();
         let retry = matches!(
             &guard.state.phase,
             SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
@@ -955,7 +964,8 @@ pub(crate) fn translate_running_acp_event(
             flush_text = true;
             flush_thought = true;
             let (can_retry, already_cancelling) = {
-                let guard = slot.lock();
+                let mut guard = slot.lock();
+                guard.last_acp_failure = failure.clone();
                 let retry = matches!(
                     &guard.state.phase,
                     SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)

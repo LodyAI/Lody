@@ -1216,6 +1216,7 @@ mod tests {
                         AcpFailure::ProcessSpawn {
                             command: "npx".to_string(),
                             detail: "EAI_AGAIN registry unavailable".to_string(),
+                            os_errno: None,
                         },
                         "npm ERR! network EAI_AGAIN".to_string(),
                     ))

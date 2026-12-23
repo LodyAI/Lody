@@ -452,6 +452,7 @@ mod tests {
                     cancel_outcome_already_persisted: true,
                 },
                 error_text: None,
+                error_failure: None,
                 workdir: Some(dir.to_path_buf()),
                 diff_scope: DiffCaptureScope::UncommittedOnly,
                 diff_store: &diff_store,

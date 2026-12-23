@@ -209,6 +209,8 @@ pub(crate) struct ClassifiedChatFailure {
     pub(crate) reason: String,
     pub(crate) code: Option<&'static str>,
     pub(crate) message: String,
+    pub(crate) reset_at: Option<String>,
+    pub(crate) reset_at_epoch_seconds: Option<u64>,
 }
 
 fn strip_internal_failure_prefix(message: &str) -> String {
@@ -246,8 +248,14 @@ fn strip_internal_failure_prefix(message: &str) -> String {
 }
 
 /// Maps raw Rust/ACP reason & message text onto TS `ChatFailedReason`, `ChatFailedCode`,
-/// and a readable message without raw internal prefixes (`auth_required (...): `, etc.).
-pub(crate) fn classify_chat_failed_notice(reason: &str, message: &str) -> ClassifiedChatFailure {
+/// optional quota `resetAt` / `resetAtEpochSeconds`, and a readable message without raw
+/// internal prefixes (`auth_required (...): `, etc.).
+pub(crate) fn classify_chat_failed_notice(
+    reason: &str,
+    message: &str,
+    failure: Option<&lody_ports::AcpFailure>,
+    reference_ms: i64,
+) -> ClassifiedChatFailure {
     let lower = message.to_ascii_lowercase();
     let code = if lower.contains("git executable not found")
         || lower.contains("git_executable_not_found")
@@ -261,12 +269,10 @@ pub(crate) fn classify_chat_failed_notice(reason: &str, message: &str) -> Classi
         None
     };
 
-    let mapped_reason = if lower.contains("billing")
-        || lower.contains("insufficient balance")
-        || lower.contains("insufficient credits")
-        || lower.contains("credit balance")
-    {
+    let mapped_reason = if crate::turn_robustness::is_billing_exhausted(message, failure) {
         "acp_billing_exhausted"
+    } else if crate::turn_robustness::is_quota_exhausted(message, failure) {
+        "acp_quota_exhausted"
     } else if lower.contains("auth_required")
         || lower.contains("authentication required")
         || lower.contains("not authenticated")
@@ -276,8 +282,6 @@ pub(crate) fn classify_chat_failed_notice(reason: &str, message: &str) -> Classi
         "acp_auth_required"
     } else if lower.contains("overloaded") {
         "acp_provider_overloaded"
-    } else if lower.contains("quota exceeded") || lower.contains("quota exhausted") {
-        "acp_quota_exhausted"
     } else if lower.contains("session storage") && lower.contains("incompatible") {
         "acp_session_storage_incompatible"
     } else if lower.contains("disconnected") || lower.contains("session_not_found") {
@@ -302,22 +306,44 @@ pub(crate) fn classify_chat_failed_notice(reason: &str, message: &str) -> Classi
         reason
     };
 
+    let (reset_at, reset_at_epoch_seconds) = if mapped_reason == "acp_quota_exhausted" {
+        match crate::turn_robustness::extract_failure_reset_at(message, failure, reference_ms) {
+            Some((iso, epoch)) => (Some(iso), epoch),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
     ClassifiedChatFailure {
         reason: mapped_reason.to_owned(),
         code,
         message: strip_internal_failure_prefix(message),
+        reset_at,
+        reset_at_epoch_seconds,
     }
 }
 
 /// Builds the `items[0].meta` object stored for a `chat_failed` system notice.
-pub(crate) fn build_chat_failed_meta(reason: &str, message: &str) -> Value {
-    let classified = classify_chat_failed_notice(reason, message);
+pub(crate) fn build_chat_failed_meta(
+    reason: &str,
+    message: &str,
+    failure: Option<&lody_ports::AcpFailure>,
+    reference_ms: i64,
+) -> Value {
+    let classified = classify_chat_failed_notice(reason, message, failure, reference_ms);
     let mut obj = Map::new();
     obj.insert("reason".to_owned(), json!(classified.reason));
     if let Some(code) = classified.code {
         obj.insert("code".to_owned(), json!(code));
     }
     obj.insert("message".to_owned(), json!(classified.message));
+    if let Some(reset_at) = classified.reset_at {
+        obj.insert("resetAt".to_owned(), json!(reset_at));
+    }
+    if let Some(sec) = classified.reset_at_epoch_seconds {
+        obj.insert("resetAtEpochSeconds".to_owned(), json!(sec));
+    }
     Value::Object(obj)
 }
 
@@ -740,9 +766,12 @@ mod tests {
 
     #[test]
     fn chat_failed_notice_maps_structured_code_and_readable_text() {
+        let ref_ms = 1_700_000_000_000_i64;
         let auth = build_chat_failed_meta(
             "session_chat_failed",
             "auth_required (oauth): Please sign in again",
+            None,
+            ref_ms,
         );
         assert_eq!(auth["reason"], "acp_auth_required");
         assert_eq!(auth["message"], "Please sign in again");
@@ -750,6 +779,8 @@ mod tests {
         let git = build_chat_failed_meta(
             "session_chat_failed",
             "install_runtime: git executable not found in PATH",
+            None,
+            ref_ms,
         );
         assert_eq!(git["code"], "git_executable_not_found");
         assert_eq!(git["message"], "git executable not found in PATH");
@@ -757,6 +788,8 @@ mod tests {
         let agy = build_chat_failed_meta(
             "session_chat_failed",
             "Antigravity account verification required before continuing",
+            None,
+            ref_ms,
         );
         assert_eq!(agy["code"], "antigravity_verification_required");
     }
