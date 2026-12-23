@@ -77,7 +77,7 @@ pub use project_ipc::{ProjectControlHost, execute_encrypted_project_control};
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
     UpgradeOutcomeKind, UpgradeOutcomeRecord, compute_file_sha256_hex,
-    execute_managed_upgrade_step, load_runner_state, run_daemon_runner_foreground,
+    execute_managed_upgrade_step, live_runner_pid, load_runner_state, run_daemon_runner_foreground,
     save_runner_state, verify_release_binary,
 };
 use serde_json::{Value, json};
@@ -708,14 +708,14 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
     if probe_live_daemon(data_dir).is_some() {
         return Ok(());
     }
-    // Never spawn a second runner while an existing runner still supervises this data dir.
-    if runner::live_runner_pid(data_dir).is_some() {
+    // Never spawn a second runner while an existing runner holds `runner.lock`.
+    if runner::is_runner_lock_held(data_dir) {
         let started = clock.now_monotonic_ms();
         while clock.now_monotonic_ms().elapsed_since(started) < 15_000 {
             if probe_live_daemon(data_dir).is_some() {
                 return Ok(());
             }
-            if runner::live_runner_pid(data_dir).is_none() {
+            if !runner::is_runner_lock_held(data_dir) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(30));
@@ -723,7 +723,7 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
         if probe_live_daemon(data_dir).is_some() {
             return Ok(());
         }
-        if runner::live_runner_pid(data_dir).is_some() {
+        if runner::is_runner_lock_held(data_dir) {
             return Err("timed out waiting for existing lody daemon runner readiness".to_string());
         }
     }

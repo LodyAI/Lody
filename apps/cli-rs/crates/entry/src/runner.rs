@@ -13,6 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const RUNNER_STATE_FILENAME: &str = "runner-state.json";
+const RUNNER_LOCK_FILENAME: &str = "runner.lock";
 const CLI_EXIT_CODE_REMOTE_RESTART: i32 = 42;
 const DEFAULT_MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -79,10 +80,52 @@ pub struct RunnerStateRecord {
     pub supervisor_pid: Option<u32>,
 }
 
-/// Returns the PID of the live runner supervising `data_dir`, if one is recorded and alive.
+fn runner_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("run").join(RUNNER_LOCK_FILENAME)
+}
+
+fn open_runner_lock_file(data_dir: &Path, create: bool) -> std::io::Result<File> {
+    let path = runner_lock_path(data_dir);
+    if create && let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).truncate(false);
+    if create {
+        opts.create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+    }
+    opts.open(&path)
+}
+
+/// Returns whether a live runner currently holds the exclusive `runner.lock` for `data_dir`.
+pub(crate) fn is_runner_lock_held(data_dir: &Path) -> bool {
+    let Ok(file) = open_runner_lock_file(data_dir, false) else {
+        return false;
+    };
+    let mut lock = fd_lock::RwLock::new(file);
+    matches!(lock.try_write(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// Returns the PID recorded in `runner.lock` only while a live runner holds the exclusive lock.
+/// A stale PID left in `runner-state.json` after a crash or reboot never qualifies.
 pub fn live_runner_pid(data_dir: &Path) -> Option<u32> {
-    let pid = load_runner_state(data_dir).ok().flatten()?.supervisor_pid?;
-    crate::daemon_lifecycle::process_is_alive(pid).then_some(pid)
+    let path = runner_lock_path(data_dir);
+    let file = open_runner_lock_file(data_dir, false).ok()?;
+    let mut lock = fd_lock::RwLock::new(file);
+    match lock.try_write() {
+        Ok(_guard) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            let raw = fs::read_to_string(&path).ok()?;
+            let pid = raw.trim().parse::<u32>().ok().filter(|&p| p > 0)?;
+            crate::daemon_lifecycle::process_is_alive(pid).then_some(pid)
+        }
+        Err(_) => None,
+    }
 }
 
 fn clear_runner_pid_if_owned(data_dir: &Path, pid: u32) {
@@ -786,13 +829,46 @@ pub fn run_daemon_runner_foreground(
     version: &str,
     clock: &dyn ClockPort,
 ) -> PortResult<()> {
+    // Hold an exclusive OS file lock for the runner's entire lifetime (never unlinked; Rust opens
+    // files with O_CLOEXEC so the daemon child and its agents do not inherit the lock).
+    let lock_file = open_runner_lock_file(data_dir, true)
+        .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "open runner lock", e))?;
+    let mut runner_lock = fd_lock::RwLock::new(lock_file);
+    let mut lock_guard = match runner_lock.try_write() {
+        Ok(guard) => guard,
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            lody_telemetry::tracing::info!(
+                "another lody daemon runner already holds runner.lock; exiting"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(PortError::from_source(
+                PortErrorKind::Unavailable,
+                "acquire runner lock",
+                err,
+            ));
+        }
+    };
+    let supervisor_pid = std::process::id();
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        lock_guard
+            .set_len(0)
+            .and_then(|()| lock_guard.seek(SeekFrom::Start(0)))
+            .and_then(|_| lock_guard.write_all(supervisor_pid.to_string().as_bytes()))
+            .and_then(|()| lock_guard.flush())
+            .map_err(|e| {
+                PortError::from_source(PortErrorKind::Unavailable, "write runner lock pid", e)
+            })?;
+    }
+
     let sha256_hex = compute_file_sha256_hex(current_exe)?;
     let initial_release = ReleaseSpec {
         version: version.to_string(),
         executable_path: current_exe.to_path_buf(),
         sha256_hex,
     };
-    let supervisor_pid = std::process::id();
     let mut state = match load_runner_state(data_dir)? {
         Some(mut existing) => {
             // Manual `install.sh` reruns replace `current_exe` in place without writing a
@@ -869,6 +945,7 @@ pub fn run_daemon_runner_foreground(
         std::thread::sleep,
     );
     clear_runner_pid_if_owned(data_dir, supervisor_pid);
+    drop(lock_guard);
     result
 }
 

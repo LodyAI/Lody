@@ -193,26 +193,42 @@ fn daemon_start_launches_runner_dedupes_restarts_after_crash_and_stop_stops_both
     assert_eq!(stopped_state.supervisor_pid, None);
 }
 
+fn spawn_detached_sleeper() -> u32 {
+    let out = Command::new("sh")
+        .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
+        .output()
+        .expect("spawn detached sleeper");
+    assert!(out.status.success());
+    let pid: u32 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("parse sleeper pid");
+    assert!(pid_alive(pid));
+    pid
+}
+
+struct KillOnDrop(u32);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if pid_alive(self.0) {
+            drop(
+                Command::new("kill")
+                    .args(["-KILL", &self.0.to_string()])
+                    .status(),
+            );
+        }
+    }
+}
+
 #[test]
-fn daemon_stop_clears_stale_record_and_stops_live_runner_in_backoff() {
+fn unrelated_live_pid_in_runner_state_does_not_block_start_or_get_killed_by_stop() {
     use lody_entry::{ReleaseSpec, RunnerStateRecord, save_runner_state};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let guard = DaemonGuard::new(&temp);
-    let run_dir = guard.data_dir.join("run");
-    std::fs::create_dir_all(&run_dir).expect("create run dir");
+    let unrelated_pid = spawn_detached_sleeper();
+    let _cleanup = KillOnDrop(unrelated_pid);
 
-    // Simulate a live detached runner sleeping in crash backoff while `daemon.json` points to a dead PID.
-    let spawn_out = Command::new("sh")
-        .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
-        .output()
-        .expect("spawn detached fake runner");
-    assert!(spawn_out.status.success());
-    let fake_runner_pid: u32 = String::from_utf8_lossy(&spawn_out.stdout)
-        .trim()
-        .parse()
-        .expect("parse detached pid");
-    assert!(pid_alive(fake_runner_pid));
     let release = ReleaseSpec {
         version: "0.121.0".to_string(),
         executable_path: PathBuf::from(LODY_BIN),
@@ -225,10 +241,101 @@ fn daemon_stop_clears_stale_record_and_stops_live_runner_in_backoff() {
             last_healthy_release: Some(release),
             pending_upgrade: None,
             last_outcome: None,
-            supervisor_pid: Some(fake_runner_pid),
+            supervisor_pid: Some(unrelated_pid),
+        },
+    )
+    .expect("seed stale runner state pointing at unrelated live pid");
+
+    let start = guard.start();
+    assert!(
+        start.status.success(),
+        "stale supervisor_pid without lock must not block daemon start: stderr={}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    assert!(
+        pid_alive(unrelated_pid),
+        "unrelated process must survive daemon start"
+    );
+
+    let stop = guard.stop();
+    assert!(
+        stop.status.success(),
+        "daemon stop must succeed: stderr={}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(
+        pid_alive(unrelated_pid),
+        "unrelated process must survive daemon stop"
+    );
+}
+
+#[test]
+fn daemon_stop_clears_stale_record_and_stops_real_runner_in_backoff() {
+    use lody_entry::{ReleaseSpec, RunnerStateRecord, compute_file_sha256_hex, save_runner_state};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let guard = DaemonGuard::new(&temp);
+    let run_dir = guard.data_dir.join("run");
+    std::fs::create_dir_all(&run_dir).expect("create run dir");
+
+    // Child exits 1 immediately so the real runner enters crash backoff (1s, 2s, 4s...).
+    let crash_script = temp.path().join("crash-child.sh");
+    let count_file = temp.path().join("crash-count");
+    std::fs::write(
+        &crash_script,
+        format!(
+            "#!/bin/sh\necho x >> \"{}\"\nexit 1\n",
+            count_file.display()
+        ),
+    )
+    .expect("write crash script");
+    std::fs::set_permissions(&crash_script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod crash script");
+    let crash_sha = compute_file_sha256_hex(&crash_script).expect("crash script sha256");
+    let release = ReleaseSpec {
+        version: "0.121.0".to_string(),
+        executable_path: crash_script,
+        sha256_hex: crash_sha,
+    };
+    save_runner_state(
+        &guard.data_dir,
+        &RunnerStateRecord {
+            current_release: release.clone(),
+            last_healthy_release: Some(release),
+            pending_upgrade: None,
+            last_outcome: None,
+            supervisor_pid: None,
         },
     )
     .expect("save runner state");
+
+    // Spawn a real detached `lody daemon runner` process.
+    let mut runner_cmd = Command::new("sh");
+    runner_cmd.args([
+        "-c",
+        &format!(
+            "LODY_DATA_DIR=\"{}\" HOME=\"{}\" \"{}\" daemon runner >/dev/null 2>&1 & echo $!",
+            guard.data_dir.display(),
+            guard.home_dir.display(),
+            LODY_BIN
+        ),
+    ]);
+    let runner_out = runner_cmd.output().expect("spawn detached runner");
+    assert!(runner_out.status.success());
+    let runner_pid: u32 = String::from_utf8_lossy(&runner_out.stdout)
+        .trim()
+        .parse()
+        .expect("parse runner pid");
+    let _cleanup = KillOnDrop(runner_pid);
+
+    wait_until(
+        "runner holds lock and child crashed once",
+        Duration::from_secs(5),
+        || lody_entry::live_runner_pid(&guard.data_dir) == Some(runner_pid) && count_file.exists(),
+    );
+
+    // Write a stale `daemon.json` pointing to a dead PID to simulate the crashed child.
     let dead_meta = DaemonRunMetadata {
         pid: i32::MAX as u32 - 1,
         socket_path: run_dir.join("p.sock").to_string_lossy().into_owned(),
@@ -246,20 +353,70 @@ fn daemon_stop_clears_stale_record_and_stops_live_runner_in_backoff() {
     .expect("write dead daemon.json");
 
     let stop = guard.stop();
-    if pid_alive(fake_runner_pid) {
-        kill_pid(fake_runner_pid, "-KILL");
-    }
     assert!(
         stop.status.success(),
         "daemon stop must succeed: stderr={}",
         String::from_utf8_lossy(&stop.stderr)
     );
     assert!(!DaemonRunMetadata::file_path(&guard.data_dir).exists());
-    assert!(!pid_alive(fake_runner_pid));
-    let state = load_runner_state(&guard.data_dir)
-        .expect("read runner state")
-        .expect("runner state exists");
-    assert_eq!(state.supervisor_pid, None);
+    wait_until("real runner exit", Duration::from_secs(5), || {
+        !pid_alive(runner_pid)
+    });
+    assert_eq!(lody_entry::live_runner_pid(&guard.data_dir), None);
+}
+
+#[test]
+fn sigkill_runner_releases_lock_and_next_start_stop_behave_sensibly() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let guard = DaemonGuard::new(&temp);
+
+    let start = guard.start();
+    assert!(
+        start.status.success(),
+        "daemon start failed: stderr={}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let meta = probe_live_daemon(&guard.data_dir).expect("live daemon child");
+    let runner_pid = lody_entry::live_runner_pid(&guard.data_dir).expect("live runner pid");
+
+    kill_pid(runner_pid, "-KILL");
+    wait_until("killed runner exit", Duration::from_secs(5), || {
+        !pid_alive(runner_pid)
+    });
+
+    // The daemon child must still be alive and must NOT have inherited the runner lock.
+    assert!(
+        pid_alive(meta.pid),
+        "daemon child must survive runner SIGKILL"
+    );
+    assert_eq!(
+        lody_entry::live_runner_pid(&guard.data_dir),
+        None,
+        "runner lock must be released when runner dies even while child is alive"
+    );
+
+    // Next `daemon start` sees the live child and succeeds without error or spawning a rival.
+    let start_again = guard.start();
+    assert!(
+        start_again.status.success(),
+        "daemon start with live orphan child must succeed: stderr={}",
+        String::from_utf8_lossy(&start_again.stderr)
+    );
+    assert_eq!(
+        probe_live_daemon(&guard.data_dir)
+            .expect("child still live")
+            .pid,
+        meta.pid
+    );
+
+    // Next `daemon stop` stops the orphan child cleanly.
+    let stop = guard.stop();
+    assert!(
+        stop.status.success(),
+        "daemon stop must stop orphan child: stderr={}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(probe_live_daemon(&guard.data_dir).is_none());
 }
 
 #[test]
