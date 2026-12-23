@@ -138,10 +138,12 @@ impl CodexCredentialBroker {
                     let app = Router::new()
                         .fallback(handle_broker_request)
                         .with_state(state);
-                    let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
-                        shutdown_bg.cancelled().await;
-                    });
-                    drop(serve.await);
+                    tokio::select! {
+                        res = axum::serve(listener, app) => {
+                            drop(res);
+                        }
+                        () = shutdown_bg.cancelled() => {}
+                    }
                 });
                 rt.shutdown_timeout(Duration::from_millis(200));
             })
@@ -812,16 +814,25 @@ pub fn verify_codex_api_key_endpoint(
         let auth = format!("Bearer {}", broker.capability.as_str());
 
         let mut endpoint_models = Vec::new();
-        let models_fut = client
-            .get(format!("{}/models", broker.base_url))
-            .header("authorization", &auth)
-            .header("originator", "codex_cli_rs")
-            .header("accept", "application/json")
-            .send();
-        if let Ok(Ok(resp)) = tokio::time::timeout(CODEX_MODELS_DISCOVERY_TIMEOUT, models_fut).await
-            && resp.status().is_success()
-            && let Ok(text) = read_bounded_text(resp, CODEX_VERIFY_MAX_BODY_BYTES).await
-            && let Ok(val) = serde_json::from_str::<Value>(&text)
+        let models_fut = async {
+            let resp = client
+                .get(format!("{}/models", broker.base_url))
+                .header("authorization", &auth)
+                .header("originator", "codex_cli_rs")
+                .header("accept", "application/json")
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = read_bounded_text(resp, CODEX_VERIFY_MAX_BODY_BYTES)
+                .await
+                .ok()?;
+            serde_json::from_str::<Value>(&text).ok()
+        };
+        if let Ok(Some(val)) =
+            tokio::time::timeout(CODEX_MODELS_DISCOVERY_TIMEOUT, models_fut).await
         {
             endpoint_models = parse_endpoint_model_ids(&val);
         }

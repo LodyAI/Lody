@@ -2330,3 +2330,36 @@ async fn codex_api_key_auth_rejects_401_and_preserves_old_key_then_saves_on_succ
 
     server.abort();
 }
+
+#[tokio::test]
+async fn codex_broker_close_returns_promptly_with_idle_tcp_connection() {
+    use tokio::io::AsyncWriteExt;
+
+    let mut broker =
+        CodexCredentialBroker::start("http://127.0.0.1:9", "sk-real").expect("start broker");
+    let addr = broker
+        .base_url
+        .strip_prefix("http://")
+        .expect("http prefix")
+        .to_string();
+    let mut stalled_conn = tokio::net::TcpStream::connect(&addr)
+        .await
+        .expect("connect idle tcp");
+    stalled_conn
+        .write_all(b"POST /responses HTTP/1.1\r\n")
+        .await
+        .expect("write partial request line");
+    stalled_conn.flush().await.expect("flush partial line");
+    // Also keep a second connection that sent nothing.
+    let _idle_conn = tokio::net::TcpStream::connect(&addr)
+        .await
+        .expect("connect second idle tcp");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || broker.close()),
+    )
+    .await
+    .expect("broker.close() must return promptly even with stalled/idle TCP connections")
+    .expect("join close");
+}
