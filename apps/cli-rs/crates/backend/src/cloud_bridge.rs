@@ -2534,6 +2534,12 @@ impl CloudCoordinator {
                 return Err(err);
             }
         };
+        if let Err(err) = self.ctx.sync_port.mark_remote_room_bootstrapped(
+            &WorkspaceId(workspace_id.to_string()),
+            &DataPlaneRoom::Meta,
+        ) {
+            Err::<(), _>(err).log_warn_if_err("cloud_bridge.mark_meta_bootstrapped");
+        }
 
         let post_meta_effects = self
             .sync_machines
@@ -2560,6 +2566,10 @@ impl CloudCoordinator {
             &self.ctx.machine_id,
         );
         let mf_entry = self.register_room_entry(workspace_id, mf_room.clone(), mf_url, true, false);
+        self.ctx
+            .sync_port
+            .mark_remote_room_sync_pending(&WorkspaceId(workspace_id.to_string()), &mf_room)
+            .log_debug_if_err("cloud_bridge.mark_mf_sync_pending");
         let mf_offset = match self
             .bootstrap_room_from_remote(workspace_id, &mf_room, &mf_entry, &link)
             .await
