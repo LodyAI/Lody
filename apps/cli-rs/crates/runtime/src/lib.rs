@@ -32,6 +32,7 @@ pub(crate) mod delivery_runner;
 mod delivery_runner_tests;
 pub(crate) mod e2ee_acp_interaction;
 pub mod e2ee_gateway;
+pub mod e2ee_workflow_grant;
 mod finalize_runner;
 pub mod gh_shim;
 pub mod git_credential_broker;
@@ -78,13 +79,16 @@ mod native_session_archive;
 #[cfg(test)]
 mod native_session_archive_tests;
 mod notifications;
+mod plugin_mcp;
+mod plugin_session_events;
 mod plugin_worker;
+mod plugin_workflow_provider;
 mod session_inbox_deliver;
 #[cfg(test)]
 mod session_inbox_deliver_tests;
 pub mod sqlite_repo_maintenance;
 pub(crate) mod subagent_batcher;
-pub use plugin_worker::EncryptedPluginRootResolver;
+pub use plugin_worker::{DeclaredWorkflowGrantCheck, EncryptedPluginRootResolver};
 pub mod pr_poller_runner;
 mod project_group;
 mod project_ops;

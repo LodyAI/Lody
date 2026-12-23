@@ -316,6 +316,11 @@ pub trait ControlPlanePort: Send + Sync {
     fn has_authenticated_session(&self) -> Option<bool> {
         None
     }
+    /// Returns the locally cached authenticated login account user ID without network I/O,
+    /// or `None` when unknown / unauthenticated.
+    fn cached_authenticated_user_id(&self) -> Option<UserId> {
+        None
+    }
     /// Returns the currently authenticated login account user ID from the control-plane
     /// backend, or `Ok(None)` when logged out / unauthenticated.
     /// Locally known authenticated user ID without making any network request.

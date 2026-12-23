@@ -1282,6 +1282,13 @@ pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> Por
     Ok(())
 }
 
+/// Host-verified workflow grant context for encrypted `plugin/catalog` and `plugin/control` RPCs.
+#[derive(Debug, Clone, Default)]
+pub struct EncryptedPluginWorkflowContext {
+    pub target_device: Option<String>,
+    pub grant_signature: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteE2eeRpcEnvelope {
@@ -1888,12 +1895,14 @@ pub trait ApplicationService: Send + Sync {
     }
 
     /// Dispatches an encrypted-workspace `plugin/*` machine RPC through the lazy plugin worker.
+    #[allow(clippy::too_many_arguments)]
     fn plugin_machine_rpc_encrypted(
         &self,
         _caller: &VerifiedPrincipal,
         _workspace_id: &WorkspaceId,
         _machine_owner: bool,
         _scope_grant: Option<Value>,
+        _workflow_ctx: Option<&EncryptedPluginWorkflowContext>,
         _method: &str,
         _params: &Value,
     ) -> PortResult<Value> {

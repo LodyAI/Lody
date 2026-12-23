@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Effect } from 'effect';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import type { InternalMachineInput } from '@lody/shared/plugins/internal-machine-contract';
 import type { PluginMachineRequest } from '@lody/shared/plugins/machine-rpc';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -17,6 +18,17 @@ import {
   type PluginControlEnvelope,
 } from './plugin-control-approval';
 import { makePluginRuntime, Registry, type PluginRuntime } from './plugin-runtime';
+import { PluginHost } from './workflow/plugin-host';
+import {
+  createSessionMcpManager,
+  type BindSessionMcpFrame,
+  type ReleaseSessionMcpFrame,
+} from './rust-worker-mcp';
+import {
+  createWorkflowProviderManager,
+  type AcquireWorkflowProviderFrame,
+  type ReleaseWorkflowProviderFrame,
+} from './rust-worker-provider';
 
 type MachineRpcFrame = {
   id: number;
@@ -28,6 +40,8 @@ type MachineRpcFrame = {
   encrypted?: boolean;
   encryptedRoot?: string;
   scopeGrant?: { projectId?: string; sessionId?: string };
+  targetDevice?: string;
+  declaredGrantSignature?: string;
   request: PluginMachineRequest;
 };
 
@@ -68,28 +82,22 @@ type HostRpcResponse = {
 };
 
 type SessionEventFrame = {
+  id: number;
   kind: 'session-event';
-  frame: {
-    type: 'event';
-    eventType: 'session.turn.completed';
-    eventId: string;
-    payload: {
-      workspace: { workspaceId: string };
-      machine: { workspaceId: string; machineId: string };
-      session: { workspaceId: string; machineId: string; projectId?: string; sessionId: string };
-      project?: { workspaceId: string; machineId: string; projectId: string };
-      turnId?: string;
-      userTurnId?: string;
-      stopReason: import('@lody/plugin-sdk').TurnStopReason;
-      agentRoleId?: string;
-      durationMs?: number;
-    };
-  };
+  workspaceId: string;
+  machineId: string;
+  encrypted?: boolean;
+  encryptedRoot?: string;
+  frame: Omit<Extract<InternalMachineInput, { type: 'event' }>, 'contextId'>;
 };
 
 type WorkerFrame =
   | MachineRpcFrame
   | PluginControlFrame
+  | BindSessionMcpFrame
+  | ReleaseSessionMcpFrame
+  | AcquireWorkflowProviderFrame
+  | ReleaseWorkflowProviderFrame
   | StopWorkspaceFrame
   | EraseIdentityPluginsFrame
   | SessionEventFrame
@@ -154,6 +162,8 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     if (resolved === plaintextBase || resolved.startsWith(plaintextBase + path.sep)) return null;
     return resolved;
   };
+  const sessionMcp = createSessionMcpManager(callHost);
+  const workflowProviders = createWorkflowProviderManager(callHost);
 
   const getRuntime = (
     workspaceId: string,
@@ -222,6 +232,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       entry.reject(new Error('Plugin worker is shutting down'));
       pendingHostRpc.delete(id);
     }
+    await sessionMcp.releaseAllMcp();
     const pending = [...runtimes.values()];
     runtimes.clear();
     await Promise.allSettled(
@@ -233,6 +244,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
   };
 
   const disposeMatching = async (workspaceId: string, root?: string) => {
+    await sessionMcp.releaseWorkspaceMcp(workspaceId);
     const targetRoot = root ? path.resolve(root) : undefined;
     const matched: Promise<PluginRuntime>[] = [];
     for (const [key, promise] of runtimes.entries()) {
@@ -285,7 +297,11 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
     if (
       frame.request.method === 'plugin/control' &&
-      frame.request.params.action === 'manage-workflow-grant'
+      frame.request.params.action === 'manage-workflow-grant' &&
+      (!frame.encrypted ||
+        !frame.machineOwner ||
+        !frame.targetDevice ||
+        !frame.declaredGrantSignature)
     ) {
       send({
         id: frame.id,
@@ -319,6 +335,13 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
             ...frame.scopeGrant,
             userId: frame.userId,
             machineOwner: frame.machineOwner,
+            ...(frame.targetDevice ? { targetDevice: frame.targetDevice } : {}),
+            ...(frame.declaredGrantSignature
+              ? {
+                  declaredGrantSignature: frame.declaredGrantSignature,
+                  workflowCurrent: () => !shuttingDown,
+                }
+              : {}),
             checkProjectWrite: () => {
               if (shuttingDown) throw new Error('Plugin worker is shutting down');
             },
@@ -399,6 +422,155 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
   };
 
+  const handleSessionEvent = async (frame: SessionEventFrame) => {
+    if (isSafeMode() || shuttingDown) {
+      send({ id: frame.id, ok: true, result: { delivered: false } });
+      return;
+    }
+    let encRoot: string | undefined;
+    if (frame.encrypted) {
+      const validated = validateEncryptedRoot(frame.encryptedRoot);
+      if (!validated) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Encrypted plugin root required',
+        });
+        return;
+      }
+      encRoot = validated;
+    }
+    try {
+      const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
+      await runtime.runPromise(
+        Effect.flatMap(PluginHost, (host) => host.broadcast(frame.frame, async () => !shuttingDown))
+      );
+      send({ id: frame.id, ok: true, result: { delivered: true } });
+    } catch (err) {
+      send({
+        id: frame.id,
+        ok: false,
+        code: 'internal',
+        error: formatErrorMessage(err),
+      });
+    }
+  };
+
+  const handleBindSessionMcp = async (frame: BindSessionMcpFrame) => {
+    const workflowSelected =
+      (frame.mcpServerIds ?? []).some((id) => id.startsWith('plugin:')) ||
+      !!frame.agentRoleId?.startsWith('plugin:');
+    if (isSafeMode() || shuttingDown) {
+      if (workflowSelected) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Workflow server forbidden',
+        });
+      } else {
+        send({ id: frame.id, ok: true, result: { servers: [] } });
+      }
+      return;
+    }
+    let encRoot: string | undefined;
+    if (frame.encrypted) {
+      const validated = validateEncryptedRoot(frame.encryptedRoot);
+      if (!validated) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Encrypted plugin root required',
+        });
+        return;
+      }
+      encRoot = validated;
+    }
+    const root =
+      encRoot ?? path.join(resolveDataDir(), 'plugins', encodeURIComponent(frame.workspaceId));
+    try {
+      const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
+      const servers = await sessionMcp.bindSessionMcp(runtime, root, frame, () => shuttingDown);
+      send({ id: frame.id, ok: true, result: { servers } });
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string'
+          ? err.code
+          : 'internal';
+      send({
+        id: frame.id,
+        ok: false,
+        code,
+        error: formatErrorMessage(err),
+      });
+    }
+  };
+
+  const handleReleaseSessionMcp = async (frame: ReleaseSessionMcpFrame) => {
+    try {
+      await sessionMcp.releaseSessionMcp(frame);
+      send({ id: frame.id, ok: true, result: { released: true } });
+    } catch (err) {
+      send({
+        id: frame.id,
+        ok: false,
+        code: 'internal',
+        error: formatErrorMessage(err),
+      });
+    }
+  };
+
+  const handleAcquireWorkflowProvider = async (frame: AcquireWorkflowProviderFrame) => {
+    if (isSafeMode() || shuttingDown) {
+      send({
+        id: frame.id,
+        ok: false,
+        code: 'unavailable',
+        error: 'Workflow provider unavailable',
+      });
+      return;
+    }
+    let encRoot: string | undefined;
+    if (frame.encrypted) {
+      const validated = validateEncryptedRoot(frame.encryptedRoot);
+      if (!validated) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Encrypted plugin root required',
+        });
+        return;
+      }
+      encRoot = validated;
+    }
+    const root =
+      encRoot ?? path.join(resolveDataDir(), 'plugins', encodeURIComponent(frame.workspaceId));
+    try {
+      const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
+      const result = await workflowProviders.acquireProvider(runtime, root, frame);
+      send({ id: frame.id, ok: true, result });
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string'
+          ? err.code
+          : 'unavailable';
+      send({
+        id: frame.id,
+        ok: false,
+        code,
+        error: formatErrorMessage(err),
+      });
+    }
+  };
+
+  const handleReleaseWorkflowProvider = (frame: ReleaseWorkflowProviderFrame) => {
+    workflowProviders.releaseProvider(frame.leaseId);
+    send({ id: frame.id, ok: true, result: { released: true } });
+  };
+
   const rl = createInterface({ input: inStream, crlfDelay: Infinity });
   rl.on('line', (line) => {
     const trimmed = line.trim();
@@ -434,30 +606,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       return;
     }
     if (frame.kind === 'session-event') {
-      const wsId = frame.frame?.payload?.workspace?.workspaceId;
-      const mId = frame.frame?.payload?.machine?.machineId;
-      if (!wsId || !mId || shuttingDown) return;
-      const prefix = `${wsId}\0${mId}\0`;
-      const matching = [...runtimes.entries()]
-        .filter(([key]) => key.startsWith(prefix))
-        .map(([, rtPromise]) => rtPromise);
-      if (matching.length === 0) return;
-      track(
-        (async () => {
-          const { PluginHost } = await import('./workflow/plugin-host');
-          await Promise.allSettled(
-            matching.map(async (rtPromise) => {
-              const runtime = await rtPromise.catch(() => undefined);
-              if (!runtime || shuttingDown) return;
-              await runtime.runPromise(
-                Effect.flatMap(PluginHost, (host) =>
-                  host.broadcast(frame.frame, async () => !shuttingDown)
-                )
-              );
-            })
-          );
-        })()
-      );
+      track(handleSessionEvent(frame));
       return;
     }
     if (frame.kind === 'machine-rpc') {
@@ -466,6 +615,22 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
     if (frame.kind === 'plugin-control') {
       track(handlePluginControl(frame));
+      return;
+    }
+    if (frame.kind === 'bind-session-mcp') {
+      track(handleBindSessionMcp(frame));
+      return;
+    }
+    if (frame.kind === 'release-session-mcp') {
+      track(handleReleaseSessionMcp(frame));
+      return;
+    }
+    if (frame.kind === 'workflow-provider-acquire') {
+      track(handleAcquireWorkflowProvider(frame));
+      return;
+    }
+    if (frame.kind === 'workflow-provider-release') {
+      handleReleaseWorkflowProvider(frame);
       return;
     }
     if (frame.kind === 'stop-workspace') {

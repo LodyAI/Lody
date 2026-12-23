@@ -400,6 +400,12 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
             .workspace_epoch_key(workspace_id, &context.local_device_id, epoch)
     }
 
+    fn rotation_required(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(self
+            .current_context(workspace_id)?
+            .is_some_and(|context| context.snapshot.rotation_required))
+    }
+
     async fn read_machine_sharing_head(
         &self,
         scope: &MachineSharingScope,

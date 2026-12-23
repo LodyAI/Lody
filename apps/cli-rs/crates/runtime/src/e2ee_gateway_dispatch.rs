@@ -54,6 +54,7 @@ struct DispatchContext {
     acp_interactions: Arc<crate::e2ee_acp_interaction::E2eeAcpInteractionStore>,
     envelope_request_id: Option<String>,
     requester_transport_key_hex: Option<String>,
+    workflow_grant_signature: Option<String>,
     trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
@@ -116,6 +117,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
             None,
             None,
             None,
+            None,
             workspace_id,
             method,
             params,
@@ -149,6 +151,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
             access,
             Some(&authorized.request_id),
             Some(&authorized.requester_transport_key_hex),
+            authorized.workflow_grant_signature.as_deref(),
             authorized.plugin_scope_grant.clone(),
             authorized.trust_port().cloned(),
             workspace_id,
@@ -167,6 +170,7 @@ impl DaemonE2eeBusinessRpcExecutor {
         access: CodeCollabAccess,
         envelope_request_id: Option<&str>,
         requester_transport_key_hex: Option<&str>,
+        workflow_grant_signature: Option<&str>,
         plugin_scope_grant: Option<Value>,
         trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
         workspace_id: &WorkspaceId,
@@ -180,6 +184,7 @@ impl DaemonE2eeBusinessRpcExecutor {
         let acp_interactions = Arc::clone(&self.acp_interactions);
         let envelope_request_id = envelope_request_id.map(str::to_string);
         let requester_transport_key_hex = requester_transport_key_hex.map(str::to_string);
+        let workflow_grant_signature = workflow_grant_signature.map(str::to_string);
         let machine_id = self.machine_id.clone();
         let data_dir = self.data_dir.clone();
         let principal = principal.clone();
@@ -196,6 +201,7 @@ impl DaemonE2eeBusinessRpcExecutor {
                     acp_interactions,
                     envelope_request_id,
                     requester_transport_key_hex,
+                    workflow_grant_signature,
                     trust,
                     machine_id,
                     data_dir,
@@ -497,6 +503,16 @@ fn dispatch(
                 access,
                 CodeCollabAccess::Owner | CodeCollabAccess::Save { .. }
             );
+            let mut workflow_ctx = lody_app::EncryptedPluginWorkflowContext::default();
+            if is_owner
+                && matches!(method, "plugin/catalog" | "plugin/control")
+                && let Some(trust) = context.trust.as_deref()
+                && let Ok(Some(local_dev_id)) = trust.local_machine_device_id(workspace_id)
+                && let Ok(Some(transport_key)) =
+                    trust.resolve_device_transport_key_hex(workspace_id, &local_dev_id)
+            {
+                workflow_ctx.target_device = Some(transport_key);
+            }
             if method == "plugin/control" {
                 let has_owner_session = params.get("ownerSessionId").is_some_and(|v| !v.is_null());
                 if !is_owner || has_owner_session {
@@ -506,10 +522,58 @@ fn dispatch(
                     ));
                 }
                 if params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant") {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "Signed owner grant required",
-                    ));
+                    let Some(trust) = context.trust.as_deref() else {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Signed owner grant required",
+                        ));
+                    };
+                    let Some(sig) = context.workflow_grant_signature.as_deref() else {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Signed owner grant required",
+                        ));
+                    };
+                    let verified =
+                        crate::e2ee_workflow_grant::open_and_verify_declared_workflow_grant(
+                            trust,
+                            workspace_id,
+                            &context.machine_id.0,
+                            sig,
+                        )?;
+                    if params.get("grant") != Some(&verified.grant) {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Workflow approval forbidden",
+                        ));
+                    }
+                    if verified.grant.get("action").and_then(Value::as_str) == Some("grant")
+                        && let Some(project_ids) = verified
+                            .grant
+                            .get("allowed_project_ids")
+                            .and_then(Value::as_array)
+                    {
+                        let existing: std::collections::BTreeSet<String> = match context
+                            .service
+                            .query(principal, AppQuery::ListProjects {})?
+                        {
+                            AppResponse::ProjectsListed { projects } => {
+                                projects.into_iter().map(|p| p.project_id.0).collect()
+                            }
+                            _ => std::collections::BTreeSet::new(),
+                        };
+                        let all_exist = project_ids
+                            .iter()
+                            .all(|id| id.as_str().is_some_and(|s| existing.contains(s)));
+                        if !all_exist {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "Workflow approval forbidden",
+                            ));
+                        }
+                    }
+                    workflow_ctx.target_device = Some(verified.target_device);
+                    workflow_ctx.grant_signature = Some(sig.to_string());
                 }
             } else if params.get("scope").and_then(Value::as_str) == Some("machine") && !is_owner {
                 return Err(PortError::new(
@@ -522,6 +586,7 @@ fn dispatch(
                 workspace_id,
                 is_owner,
                 plugin_scope_grant,
+                Some(&workflow_ctx),
                 method,
                 params,
             )
@@ -1732,6 +1797,7 @@ mod tests {
             ),
             envelope_request_id: None,
             requester_transport_key_hex: None,
+            workflow_grant_signature: None,
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
@@ -1805,6 +1871,7 @@ mod tests {
             ),
             envelope_request_id: None,
             requester_transport_key_hex: None,
+            workflow_grant_signature: None,
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
@@ -1874,6 +1941,7 @@ mod tests {
             data_dir: None,
             envelope_request_id: None,
             requester_transport_key_hex: None,
+            workflow_grant_signature: None,
         };
         for method in ["machine/automation-control", "session/automation-control"] {
             let err = dispatch(
@@ -1888,6 +1956,7 @@ mod tests {
                     data_dir: None,
                     envelope_request_id: None,
                     requester_transport_key_hex: None,
+                    workflow_grant_signature: None,
                 },
                 &principal,
                 CodeCollabAccess::Owner,
@@ -1914,6 +1983,7 @@ mod tests {
             ),
             envelope_request_id: None,
             requester_transport_key_hex: None,
+            workflow_grant_signature: None,
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,

@@ -77,14 +77,36 @@ enum WorkerOutcome {
 
 type PendingMap = Arc<Mutex<BTreeMap<u64, mpsc::Sender<WorkerOutcome>>>>;
 
+/// Parameters passed by the Node plugin worker when verifying a signed declared workflow
+/// grant on the Rust host.
+pub struct DeclaredWorkflowGrantCheck<'a> {
+    pub workspace_id: &'a WorkspaceId,
+    pub machine_id: &'a str,
+    pub plugin_id: &'a str,
+    pub installation_id: &'a str,
+    pub machine_digest: &'a str,
+    pub project_id: &'a str,
+    pub role_id: &'a str,
+    pub signature: &'a str,
+}
+
 /// Resolves the active encrypted identity plugin root (`<identity.repositoryDirectory>/plugins`)
 /// for an unlocked encrypted workspace. Returns `Ok(None)` when the workspace is locked,
 /// unpaired, revoked, reset, or removed.
 pub trait EncryptedPluginRootResolver: Send + Sync {
     fn encrypted_plugin_root(&self, workspace_id: &WorkspaceId) -> PortResult<Option<PathBuf>>;
+
+    /// Verifies a signed declared workflow grant for an encrypted workspace.
+    /// Defaults to fail-closed (`Ok(false)`).
+    fn verify_declared_workflow_grant(
+        &self,
+        _check: &DeclaredWorkflowGrantCheck<'_>,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
-fn validate_encrypted_plugin_root(data_dir: &Path, root: &Path) -> PortResult<PathBuf> {
+pub(crate) fn validate_encrypted_plugin_root(data_dir: &Path, root: &Path) -> PortResult<PathBuf> {
     if !root.is_absolute() {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -202,11 +224,15 @@ impl ActiveWorker {
     }
 }
 
+pub(crate) type WorkflowProviderRevokeHook = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct PluginWorkerSupervisor {
     active: Mutex<Option<ActiveWorker>>,
     next_id: AtomicU64,
     script_override: Mutex<Option<(PathBuf, PathBuf)>>,
+    provider_revoke_hook: RwLock<Option<WorkflowProviderRevokeHook>>,
+    encrypted_root_resolver: Arc<RwLock<Option<Arc<dyn EncryptedPluginRootResolver>>>>,
 }
 
 impl Drop for PluginWorkerSupervisor {
@@ -241,7 +267,9 @@ fn map_worker_error(code: Option<&str>, message: &str) -> PortError {
     PortError::new(kind, message)
 }
 
-fn resolve_worker_host_env(data_dir_override: Option<&Path>) -> PortResult<lody_env::HostEnv> {
+pub(crate) fn resolve_worker_host_env(
+    data_dir_override: Option<&Path>,
+) -> PortResult<lody_env::HostEnv> {
     let mut host = lody_env::HostEnv::from_process()
         .map_err(|err| unavailable(format!("Plugin worker host env unavailable: {err}")))?;
     if let Some(dir) = data_dir_override {
@@ -298,6 +326,17 @@ impl PluginWorkerSupervisor {
     #[cfg(test)]
     pub(crate) fn set_worker_override_for_test(&self, node: PathBuf, script: PathBuf) {
         *self.script_override.lock() = Some((node, script));
+    }
+
+    pub(crate) fn set_workflow_provider_revoke_hook(&self, hook: WorkflowProviderRevokeHook) {
+        *self.provider_revoke_hook.write() = Some(hook);
+    }
+
+    pub(crate) fn set_encrypted_root_resolver(
+        &self,
+        resolver: Arc<dyn EncryptedPluginRootResolver>,
+    ) {
+        *self.encrypted_root_resolver.write() = Some(resolver);
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -439,6 +478,8 @@ impl PluginWorkerSupervisor {
         let stdin_reader = Arc::clone(&stdin_slot);
         let alive_reader = Arc::clone(&alive);
         let dp_reader = ctx.resolve_data_plane();
+        let revoke_reader = self.provider_revoke_hook.read().clone();
+        let enc_resolver_reader = Arc::clone(&self.encrypted_root_resolver);
         let reader = std::thread::spawn(move || {
             let mut lines = BufReader::new(output).lines();
             while let Some(Ok(line)) = lines.next() {
@@ -453,17 +494,95 @@ impl PluginWorkerSupervisor {
                     let req_id = val.get("id").and_then(Value::as_str).unwrap_or("");
                     let method = val.get("method").and_then(Value::as_str).unwrap_or("");
                     let params = val.get("params").unwrap_or(&Value::Null);
-                    let reply = match handle_host_rpc_request(dp_reader.as_ref(), method, params) {
-                        Ok(result) => json!({
+                    let reply = if method == "workflow-provider-revoke" {
+                        let lease_id = params.get("leaseId").and_then(Value::as_str).unwrap_or("");
+                        let workspace_id = params
+                            .get("workspaceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let session_id = params
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if let Some(ref hook) = revoke_reader {
+                            hook(lease_id, workspace_id, session_id);
+                        }
+                        json!({
                             "type": "host-rpc-response",
                             "id": req_id,
-                            "result": result,
-                        }),
-                        Err(err) => json!({
-                            "type": "host-rpc-response",
-                            "id": req_id,
-                            "error": err,
-                        }),
+                            "result": { "revoked": true },
+                        })
+                    } else if method == "verify-workflow-grant" {
+                        let resolver = enc_resolver_reader.read().clone();
+                        let ws_id = WorkspaceId(
+                            params
+                                .get("workspaceId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        );
+                        let check = DeclaredWorkflowGrantCheck {
+                            workspace_id: &ws_id,
+                            machine_id: params
+                                .get("machineId")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            plugin_id: params.get("pluginId").and_then(Value::as_str).unwrap_or(""),
+                            installation_id: params
+                                .get("installationId")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            machine_digest: params
+                                .get("machineDigest")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            project_id: params
+                                .get("projectId")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            role_id: params.get("roleId").and_then(Value::as_str).unwrap_or(""),
+                            signature: params
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                        };
+                        match resolver {
+                            Some(ref r) => match r.verify_declared_workflow_grant(&check) {
+                                Ok(true) => json!({
+                                    "type": "host-rpc-response",
+                                    "id": req_id,
+                                    "result": { "approved": true },
+                                }),
+                                Ok(false) => json!({
+                                    "type": "host-rpc-response",
+                                    "id": req_id,
+                                    "error": "Workflow approval mismatch",
+                                }),
+                                Err(err) => json!({
+                                    "type": "host-rpc-response",
+                                    "id": req_id,
+                                    "error": err.message,
+                                }),
+                            },
+                            None => json!({
+                                "type": "host-rpc-response",
+                                "id": req_id,
+                                "error": "Workflow authorization unavailable",
+                            }),
+                        }
+                    } else {
+                        match handle_host_rpc_request(dp_reader.as_ref(), method, params) {
+                            Ok(result) => json!({
+                                "type": "host-rpc-response",
+                                "id": req_id,
+                                "result": result,
+                            }),
+                            Err(err) => json!({
+                                "type": "host-rpc-response",
+                                "id": req_id,
+                                "error": err,
+                            }),
+                        }
                     };
                     if let Some(stdin) = stdin_reader.lock().as_mut() {
                         drop(writeln!(stdin, "{reply}"));
@@ -510,7 +629,7 @@ impl PluginWorkerSupervisor {
         Ok((stdin_slot, pending))
     }
 
-    fn send_and_wait(
+    pub(crate) fn send_and_wait(
         &self,
         ctx: &PluginLaunchContext,
         user_id: &str,
@@ -609,26 +728,6 @@ impl PluginWorkerSupervisor {
         self.send_and_wait(ctx, user_id, frame, timeout)
     }
 
-    pub(crate) fn emit_session_event_if_alive(&self, event: &Value) {
-        let guard = self.active.lock();
-        let Some(worker) = guard.as_ref() else {
-            return;
-        };
-        if !worker.is_alive() {
-            return;
-        }
-        let line = json!({
-            "kind": "session-event",
-            "frame": event,
-        })
-        .to_string();
-        let mut stdin_guard = worker.stdin.lock();
-        if let Some(stdin) = stdin_guard.as_mut() {
-            drop(writeln!(stdin, "{line}"));
-            drop(stdin.flush());
-        }
-    }
-
     pub(crate) fn call_plugin_control(
         &self,
         ctx: &PluginLaunchContext,
@@ -656,6 +755,7 @@ impl PluginWorkerSupervisor {
         machine_owner: bool,
         encrypted_root: &Path,
         scope_grant: Option<Value>,
+        workflow_ctx: Option<&lody_app::EncryptedPluginWorkflowContext>,
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
@@ -665,8 +765,12 @@ impl PluginWorkerSupervisor {
                 "plugin_session_create_unavailable",
             ));
         }
-        if method == "plugin/control"
-            && params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant")
+        let is_manage_workflow_grant = method == "plugin/control"
+            && params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant");
+        if is_manage_workflow_grant
+            && (!machine_owner
+                || workflow_ctx
+                    .is_none_or(|c| c.target_device.is_none() || c.grant_signature.is_none()))
         {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
@@ -697,7 +801,22 @@ impl PluginWorkerSupervisor {
         {
             obj.insert("scopeGrant".to_string(), grant);
         }
-        self.send_and_wait(ctx, user_id, frame, MACHINE_RPC_TIMEOUT)
+        if let Some(wf) = workflow_ctx
+            && let Some(obj) = frame.as_object_mut()
+        {
+            if let Some(target_device) = wf.target_device.as_deref() {
+                obj.insert("targetDevice".to_string(), json!(target_device));
+            }
+            if let Some(sig) = wf.grant_signature.as_deref() {
+                obj.insert("declaredGrantSignature".to_string(), json!(sig));
+            }
+        }
+        let timeout = if method == "plugin/control" {
+            PLUGIN_CONTROL_TIMEOUT
+        } else {
+            MACHINE_RPC_TIMEOUT
+        };
+        self.send_and_wait(ctx, user_id, frame, timeout)
     }
 
     pub(crate) fn call_encrypted_plugin_control(
@@ -783,6 +902,8 @@ impl DaemonRuntime {
         &self,
         resolver: Arc<dyn EncryptedPluginRootResolver>,
     ) {
+        self.plugin_worker
+            .set_encrypted_root_resolver(Arc::clone(&resolver));
         *self.encrypted_plugin_root_resolver.write() = Some(resolver);
     }
 

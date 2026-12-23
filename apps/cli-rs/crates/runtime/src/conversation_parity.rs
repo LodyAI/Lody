@@ -421,13 +421,15 @@ pub(crate) fn build_turn_completed_plugin_event(
     }))
 }
 
-/// Emits `session.turn.completed` to the live plugin worker if one is already running.
+/// Emits `session.turn.completed` through the unified `publish_session_event` worker path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_turn_completed_plugin_event(
     worker: &PluginWorkerSupervisor,
-    workspace_id: &str,
+    ctx: &crate::plugin_worker::PluginLaunchContext,
+    workspace_id: &WorkspaceId,
     local_machine_id: &str,
     local_user_id: &str,
+    encrypted_root: Option<&std::path::Path>,
     meta: &LoroMetaSessionInfo,
     session_id: &str,
     turn_id: &str,
@@ -438,7 +440,7 @@ pub(crate) fn emit_turn_completed_plugin_event(
     agent_role_id: Option<&str>,
 ) {
     if let Some(frame) = build_turn_completed_plugin_event(
-        workspace_id,
+        &workspace_id.0,
         local_machine_id,
         local_user_id,
         meta,
@@ -449,21 +451,50 @@ pub(crate) fn emit_turn_completed_plugin_event(
         started_ms,
         stop_reason,
         agent_role_id,
+    ) && let Err(err) = worker.publish_session_event(
+        ctx,
+        workspace_id,
+        local_machine_id,
+        local_user_id,
+        encrypted_root,
+        frame,
     ) {
-        worker.emit_session_event_if_alive(&frame);
+        lody_telemetry::tracing::debug!(
+            workspace_id = %workspace_id.0,
+            session_id = %session_id,
+            turn_id = %turn_id,
+            error = %err,
+            "failed to publish session.turn.completed plugin event"
+        );
     }
 }
 
 /// Emits `session.turn.completed` from a `LoroTurnSettlement` when the plugin worker is
-/// already alive and the finished assistant entry exists in history with a numeric `endedAt`.
+/// alive or a plugin `catalog.json` is installed for the workspace, and the finished
+/// assistant entry exists in history with a numeric `endedAt`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_emit_turn_completed_from_settlement(
     worker: &PluginWorkerSupervisor,
+    ctx: &crate::plugin_worker::PluginLaunchContext,
     dp: &Arc<dyn DataPlaneSyncPort>,
+    e2ee_gateway: Option<&Arc<crate::e2ee_gateway::E2eeRemoteRpcGateway>>,
+    encrypted_root_resolver: &Arc<
+        parking_lot::RwLock<Option<Arc<dyn crate::plugin_worker::EncryptedPluginRootResolver>>>,
+    >,
     local_machine_id: &str,
-    local_user_id: &str,
+    daemon_account_id: Option<&str>,
     settlement: &crate::loro_session_runner::LoroTurnSettlement,
 ) {
-    if !worker.is_alive() {
+    let Some((is_encrypted, encrypted_root)) =
+        crate::plugin_session_events::resolve_session_event_security(
+            e2ee_gateway,
+            encrypted_root_resolver,
+            &settlement.workspace_id,
+        )
+    else {
+        return;
+    };
+    if !worker.can_deliver_session_event(ctx, &settlement.workspace_id, encrypted_root.as_deref()) {
         return;
     }
     let Ok(Some(fields)) =
@@ -471,6 +502,21 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
     else {
         return;
     };
+    let meta_owner = fields.get("userId").and_then(Value::as_str);
+    let Some(daemon_user) = crate::plugin_session_events::resolve_session_event_owner(
+        &settlement.workspace_id,
+        meta_owner,
+        daemon_account_id,
+    ) else {
+        return;
+    };
+    let parent_session_id = fields
+        .get("parentSessionId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    if is_encrypted && parent_session_id.is_some() {
+        return;
+    }
     let is_roost = fields.get("historyBackend").and_then(Value::as_str) == Some("roost");
     let entries = if is_roost {
         dp.roost_read_raw_entries(&settlement.workspace_id, &settlement.session_id)
@@ -526,10 +572,7 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        owner_user_id: fields
-            .get("userId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        owner_user_id: Some(daemon_user.to_owned()),
         agent_config_id: None,
         cli_type: String::new(),
         agent_type: String::new(),
@@ -549,7 +592,7 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
         project_branch: None,
         base_branch: None,
         branch_name: None,
-        parent_session_id: None,
+        parent_session_id,
         repo_full_name: None,
         gitlab_base_url: None,
         gitlab_repo_path: None,
@@ -571,9 +614,11 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
     };
     emit_turn_completed_plugin_event(
         worker,
-        &settlement.workspace_id.0,
+        ctx,
+        &settlement.workspace_id,
         local_machine_id,
-        local_user_id,
+        daemon_user,
+        encrypted_root.as_deref(),
         &meta,
         &settlement.session_id,
         &settlement.assistant_id,
@@ -796,9 +841,17 @@ mod tests {
 
     #[test]
     fn turn_completed_skips_history_reads_when_plugin_worker_is_not_alive() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let worker = PluginWorkerSupervisor::default();
+        let ctx = crate::plugin_worker::PluginLaunchContext {
+            project_catalog_data_dir: Some(dir.path().to_path_buf()),
+            artifact_source: lody_ports::ManagedArtifactSource::Disabled,
+            data_plane_slot: Arc::new(parking_lot::RwLock::new(None)),
+            data_plane: None,
+        };
         let dp_raw = Arc::new(MockDp::default());
         let dp: Arc<dyn DataPlaneSyncPort> = dp_raw.clone();
+        let enc_roots = Arc::new(parking_lot::RwLock::new(None));
         let settlement = crate::loro_session_runner::LoroTurnSettlement::failed(
             &WorkspaceId("ws_1".to_owned()),
             "s_1",
@@ -806,7 +859,16 @@ mod tests {
             "a_1",
             "boom",
         );
-        maybe_emit_turn_completed_from_settlement(&worker, &dp, "m_1", "u_1", &settlement);
+        maybe_emit_turn_completed_from_settlement(
+            &worker,
+            &ctx,
+            &dp,
+            None,
+            &enc_roots,
+            "m_1",
+            Some("u_1"),
+            &settlement,
+        );
         assert_eq!(dp_raw.meta_reads.load(Ordering::SeqCst), 0);
         assert_eq!(dp_raw.history_reads.load(Ordering::SeqCst), 0);
     }

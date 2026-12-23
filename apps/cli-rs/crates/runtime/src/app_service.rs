@@ -830,6 +830,7 @@ impl ApplicationService for DaemonRuntime {
         workspace_id: &WorkspaceId,
         machine_owner: bool,
         scope_grant: Option<Value>,
+        workflow_ctx: Option<&lody_app::EncryptedPluginWorkflowContext>,
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
@@ -869,6 +870,7 @@ impl ApplicationService for DaemonRuntime {
             machine_owner,
             &encrypted_root,
             scope_grant,
+            workflow_ctx,
             method,
             params,
         )
