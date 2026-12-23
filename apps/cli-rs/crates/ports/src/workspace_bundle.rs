@@ -87,6 +87,31 @@ pub trait WorkspaceBundlePort: Send + Sync {
         self.export_bundle(workspace_id, out_path)
     }
 
+    /// Exports a workspace bundle to `out_path`, optionally skipping pre-export room sync (`offline`).
+    fn export_bundle_with_options(
+        &self,
+        workspace_id: &WorkspaceId,
+        out_path: &Path,
+        actor_user_id: &str,
+        _offline: bool,
+    ) -> PortResult<WorkspaceBundleExportSummary> {
+        self.export_bundle_with_actor(workspace_id, out_path, actor_user_id)
+    }
+
+    /// Authorizes `actor_user_id` for a workspace bundle operation.
+    ///
+    /// Returns `Ok(true)` when an encrypted workspace's verified ledger authorizes the caller as
+    /// owner/admin, `Ok(false)` for plaintext workspaces (caller checks `workspace-catalog.json`),
+    /// and `Err(Forbidden)` when encrypted/unknown state denies or cannot verify the caller's role.
+    fn verify_bundle_role(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _actor_user_id: &str,
+        _operation: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     /// Imports (or dry-run plans) a workspace bundle from `file_path` using the default local actor.
     fn import_bundle(
         &self,

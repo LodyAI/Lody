@@ -157,6 +157,16 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
         Ok(None)
     }
 
+    /// Returns the verified ledger role (`"owner"`, `"admin"`, `"member"`, `"guest"`)
+    /// for `account_user_id` in `workspace_id`, or `None` when unavailable, absent, or ambiguous.
+    fn resolve_member_role(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _account_user_id: &str,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+
     /// Looks up the daemon's 32-byte X-Wing seed for `key_id`, wrapped in `Zeroizing`.
     fn rpc_secret_seed_for_key(
         &self,

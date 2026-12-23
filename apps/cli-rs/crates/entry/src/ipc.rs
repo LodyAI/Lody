@@ -2594,6 +2594,7 @@ pub(crate) fn build_control_router(shared: Arc<ServerState>) -> Router {
 mod ipc_client;
 pub use ipc_client::{
     probe_live_daemon, query_live_daemon_machine_id, send_unix_http, send_unix_http_with_headers,
+    send_unix_http_with_timeout,
 };
 
 #[derive(Serialize)]

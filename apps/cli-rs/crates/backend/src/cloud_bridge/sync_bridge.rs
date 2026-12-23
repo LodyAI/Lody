@@ -739,4 +739,105 @@ impl CloudCoordinator {
             .is_meta_doc_deleted(&lody_ports::WorkspaceId(workspace_id.to_string()), &doc_id)
             .unwrap_or(false)
     }
+
+    pub(super) fn sync_bundle_room_for_read_blocking_on(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        workspace_id: &str,
+        room: lody_ports::DataPlaneRoom,
+        timeout_ms: u64,
+    ) -> PortResult<()> {
+        let Some(link) = self.workspace_link_for(workspace_id) else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Remote workspace link is unavailable",
+            ));
+        };
+        let snap = link.auth.current()?;
+        let (url, is_flock) = match &room {
+            lody_ports::DataPlaneRoom::Meta => (
+                self.meta_url_for_workspace(&snap.gateway_base_url, workspace_id),
+                true,
+            ),
+            lody_ports::DataPlaneRoom::Doc { doc_id } => {
+                let url = if let Some(sid) = doc_id.strip_prefix("session-")
+                    && !doc_id.starts_with("session-comment-")
+                {
+                    self.session_doc_url_for_workspace(&snap.gateway_base_url, workspace_id, sid)
+                } else if let Some(sched_id) = doc_id.strip_prefix("schedule-") {
+                    self.schedule_doc_url_for_workspace(
+                        &snap.gateway_base_url,
+                        workspace_id,
+                        sched_id,
+                    )
+                } else if doc_id.starts_with("today-") {
+                    self.today_doc_url(&snap.gateway_base_url, workspace_id, doc_id)?
+                } else {
+                    let bucket = self.workspace_bucket_id(workspace_id);
+                    let stream_id = if let Some(tid) = doc_id.strip_prefix("task-") {
+                        format!("{workspace_id}:t:{tid}")
+                    } else if let Some(pid) = doc_id.strip_prefix("preview-comment-") {
+                        format!("{workspace_id}:pc:{pid}")
+                    } else {
+                        doc_id.clone()
+                    };
+                    crate::loro_streams::durable_stream_url_in_bucket(
+                        &snap.gateway_base_url,
+                        bucket,
+                        &stream_id,
+                    )?
+                };
+                (url, false)
+            }
+            lody_ports::DataPlaneRoom::FlockDoc { flock_doc_id } => {
+                let url = if let Some(mid) = flock_doc_id
+                    .strip_prefix(&format!("{workspace_id}:mf:"))
+                    .filter(|s| !s.is_empty())
+                {
+                    self.machine_flock_url_for_workspace(&snap.gateway_base_url, workspace_id, mid)
+                } else if *flock_doc_id == format!("{workspace_id}:sr") {
+                    self.schedule_registry_url_for_workspace(&snap.gateway_base_url, workspace_id)
+                } else {
+                    let bucket = self.workspace_bucket_id(workspace_id);
+                    crate::loro_streams::durable_stream_url_in_bucket(
+                        &snap.gateway_base_url,
+                        bucket,
+                        flock_doc_id,
+                    )?
+                };
+                (url, true)
+            }
+            lody_ports::DataPlaneRoom::RoostStream { .. } => return Ok(()),
+        };
+        let entry = self.register_room_entry(workspace_id, room.clone(), url, is_flock, false);
+        let done = Arc::new((
+            Mutex::new(None::<PortResult<()>>),
+            parking_lot::Condvar::new(),
+        ));
+        let done_cb = Arc::clone(&done);
+        let coord = Arc::clone(self);
+        let ws_owned = workspace_id.to_string();
+        rt.spawn(async move {
+            let res = coord
+                .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link)
+                .await
+                .map(|_| ());
+            let mut g = done_cb.0.lock();
+            *g = Some(res);
+            done_cb.1.notify_all();
+        });
+        let mut guard = done.0.lock();
+        if guard.is_none()
+            && done
+                .1
+                .wait_for(&mut guard, std::time::Duration::from_millis(timeout_ms))
+                .timed_out()
+        {
+            return Err(PortError::retryable(
+                "Timed out waiting for room sync before export",
+                None,
+            ));
+        }
+        guard.take().unwrap_or(Ok(()))
+    }
 }

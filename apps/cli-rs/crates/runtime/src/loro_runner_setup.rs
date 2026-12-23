@@ -380,6 +380,7 @@ impl DaemonRuntime {
     }
 
     pub fn with_e2ee_trust(self, trust: Arc<dyn E2eeWorkspaceTrustPort>) -> Self {
+        self.workspace_bundle.set_trust_port(Arc::clone(&trust));
         self.e2ee_gateway.set_trust_port(trust);
         self
     }

@@ -1682,6 +1682,9 @@ fn main() -> ExitCode {
             }
         }
         DispatchPlan::OneShot(action) => {
+            if matches!(&action, OneShotAction::WorkspaceExport(args) if !args.json) {
+                eprintln!("{}", lody_entry::WORKSPACE_BUNDLE_PLAINTEXT_WARNING);
+            }
             if let Some(live_result) = try_execute_via_live_daemon(&effective_data_dir, &action) {
                 return match live_result {
                     Ok(out) => {
