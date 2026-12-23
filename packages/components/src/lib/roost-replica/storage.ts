@@ -2,7 +2,7 @@ import type { ExplicitDurableCursor } from '@loro-dev/streams-crdt/effect';
 import { Identity, IndexedDbStorage, Store, type Stream } from '@loro-dev/roost';
 import { LodyHistory, toApplicationJson } from '@loro-dev/roost/lody-history';
 import { ExplicitSync, type WorkScope } from '@loro-dev/roost/sync';
-import type { WorkspaceId } from '@lody/shared';
+import { ROOST_STREAM_PROGRESS_VERSION, type WorkspaceId } from '@lody/shared';
 
 import { ROOST_HISTORY_REPLICA_DB_PREFIX, encryptedRoostReplicaDbName } from './db-names';
 
@@ -49,12 +49,12 @@ export function roostReplicaDbName(
 let cachedDeviceIdentity: Identity | undefined;
 
 export function getOrCreateRoostDeviceIdentity(overrideSeed?: Uint8Array): Identity {
-  if (overrideSeed) return Identity.fromSeed(overrideSeed);
+  if (overrideSeed) return Identity.fromLegacySeed(overrideSeed);
   if (cachedDeviceIdentity) return cachedDeviceIdentity;
   try {
     const stored = globalThis.localStorage?.getItem(ROOST_DEVICE_IDENTITY_STORAGE_KEY);
     if (stored && HEX_64.test(stored)) {
-      cachedDeviceIdentity = Identity.fromSeed(unhex(stored));
+      cachedDeviceIdentity = Identity.fromLegacySeed(unhex(stored));
       return cachedDeviceIdentity;
     }
   } catch {}
@@ -62,7 +62,7 @@ export function getOrCreateRoostDeviceIdentity(overrideSeed?: Uint8Array): Ident
   try {
     globalThis.localStorage?.setItem(ROOST_DEVICE_IDENTITY_STORAGE_KEY, hex(seed));
   } catch {}
-  cachedDeviceIdentity = Identity.fromSeed(seed);
+  cachedDeviceIdentity = Identity.fromLegacySeed(seed);
   return cachedDeviceIdentity;
 }
 
@@ -181,7 +181,7 @@ export async function acquireDatabase(name: string): Promise<DatabaseLease> {
 }
 
 export type BackwardReplicaState = {
-  readonly version: 1;
+  readonly version: typeof ROOST_STREAM_PROGRESS_VERSION;
   readonly streamUrl: string;
   readonly initialized: boolean;
   readonly reachedStart: boolean;
@@ -243,7 +243,7 @@ export function decodeStoredCursor(
   if (!value || typeof value !== 'object') return null;
   const row = value as Partial<ExplicitDurableCursor & { version?: number }>;
   if (
-    row.version !== 1 ||
+    row.version !== ROOST_STREAM_PROGRESS_VERSION ||
     row.streamUrl !== expectedStreamUrl ||
     typeof row.nextOffset !== 'string' ||
     !row.nextOffset.length ||
@@ -261,7 +261,7 @@ export function decodeStoredCursor(
 
 function decodeBackwardState(value: unknown, expectedStreamUrl: string): BackwardReplicaState {
   const empty: BackwardReplicaState = {
-    version: 1,
+    version: ROOST_STREAM_PROGRESS_VERSION,
     streamUrl: expectedStreamUrl,
     initialized: false,
     reachedStart: false,
@@ -269,7 +269,7 @@ function decodeBackwardState(value: unknown, expectedStreamUrl: string): Backwar
   if (!value || typeof value !== 'object') return empty;
   const row = value as Partial<BackwardReplicaState>;
   if (
-    row.version !== 1 ||
+    row.version !== ROOST_STREAM_PROGRESS_VERSION ||
     row.streamUrl !== expectedStreamUrl ||
     typeof row.initialized !== 'boolean' ||
     typeof row.reachedStart !== 'boolean'
@@ -277,7 +277,7 @@ function decodeBackwardState(value: unknown, expectedStreamUrl: string): Backwar
     return empty;
   }
   return {
-    version: 1,
+    version: ROOST_STREAM_PROGRESS_VERSION,
     streamUrl: expectedStreamUrl,
     initialized: row.initialized,
     reachedStart: row.reachedStart,
@@ -309,7 +309,9 @@ export async function readCurrentBackwardState(
     BACKWARD_STATE_TABLE,
     local.remoteId
   );
-  if (!raw || raw.version !== 1 || typeof raw.streamUrl !== 'string') return undefined;
+  if (!raw || raw.version !== ROOST_STREAM_PROGRESS_VERSION || typeof raw.streamUrl !== 'string') {
+    return undefined;
+  }
   return decodeBackwardState(raw, raw.streamUrl);
 }
 

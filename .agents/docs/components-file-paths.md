@@ -34,7 +34,8 @@ that need the shell; native executable and protocol fallbacks remain available.
 Default-application opening checks executable suffixes on the filename and macOS
 application bundles on ancestor paths, including symlink targets. Execute bits
 refuse unknown or extensionless regular files; known documents remain openable
-on volumes that mark every file executable. Users can still
+on volumes that mark every file executable. Every other file opens with its
+default application, like a double-click in the file manager. Users can still
 reveal these files in the file manager or open them in a configured editor.
 
 ## Two path origins and two cache keys
