@@ -26,6 +26,10 @@ impl DaemonRuntime {
         .with_local_e2ee_control(Arc::clone(&self.local_e2ee_control))
         .with_tonbo_hold(Arc::clone(&self.tonbo_hold));
         runner.mcp_workspace_trust = Some(self.mcp_workspace_trust());
+        let gw_for_trust = Arc::downgrade(&self.e2ee_gateway);
+        runner.e2ee_trust_resolver = Some(Arc::new(move || {
+            gw_for_trust.upgrade().map(|gw| gw.trust_port())
+        }));
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
         let dp_for_auto_title = Arc::clone(&dp_for_hook);
         let workspaces_for_wake = Arc::clone(&self.workspaces);

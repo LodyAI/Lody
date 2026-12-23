@@ -98,6 +98,8 @@ pub(crate) struct LoroSessionRunner {
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
+    pub(crate) e2ee_trust_resolver: Option<crate::prompt_provenance::E2eeTrustResolver>,
+    pub(crate) human_speakers: Arc<crate::prompt_provenance::HumanSpeakerTracker>,
     pub(crate) local_e2ee_control: Arc<RwLock<Option<Arc<dyn crate::LocalE2eeControlPort>>>>,
     tonbo_hold: Arc<RwLock<Arc<crate::tonbo_hold::TonboHoldManager>>>,
     data_dir: Option<PathBuf>,
@@ -161,6 +163,8 @@ impl LoroSessionRunner {
             mcp_endpoint,
             mcp_stdio_mount_builder,
             mcp_workspace_trust: None,
+            e2ee_trust_resolver: None,
+            human_speakers: Arc::new(crate::prompt_provenance::HumanSpeakerTracker::default()),
             data_dir: None,
             settling_timeout,
             permission_timeout: Arc::new(RwLock::new(permission_timeout)),
@@ -1932,6 +1936,27 @@ impl LoroSessionRunner {
                         )
                         .await;
                         let effective_turn = &materialized.turn;
+                        let trust_port = self.e2ee_trust_resolver.as_ref().and_then(|f| f());
+                        let prompt_owner_id: Option<String> = self
+                            .deps
+                            .backend
+                            .as_ref()
+                            .and_then(|b| b.control_plane().authenticated_user_id().ok())
+                            .flatten()
+                            .map(|u| u.0)
+                            .or_else(|| meta.owner_user_id.clone());
+                        let decorations = crate::prompt_provenance::resolve_turn_prompt_decorations(
+                            &sink.data_plane,
+                            &self.deps.engine,
+                            &self.human_speakers,
+                            trust_port.as_ref(),
+                            workspace_id,
+                            session_id,
+                            &effective_turn.turn_id,
+                            &self.deps.machine_id.0,
+                            prompt_owner_id.as_deref(),
+                            workspace_encrypted,
+                        );
                         match dispatch_loro_prompt_to_port(
                             port,
                             &self.attachments,
@@ -1944,6 +1969,7 @@ impl LoroSessionRunner {
                             workspace_encrypted,
                             active_replay,
                             goal_control.as_ref(),
+                            &decorations,
                         )
                         .await
                         {

@@ -2,7 +2,7 @@ use crate::DaemonDependencies;
 use crate::McpStdioMountBuilder;
 use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events};
 use crate::loro_prompt_blocks::{
-    build_loro_prompt_blocks_with_trusted, prepend_agent_switch_replay_block,
+    build_loro_prompt_blocks_with_decorations, prepend_agent_switch_replay_block,
 };
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
@@ -591,12 +591,13 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     workspace_encrypted: bool,
     replay_prompt_text: Option<&str>,
     goal_control: Option<&lody_ports::AcpGoalPromptControl>,
+    decorations: &crate::prompt_provenance::TurnPromptDecorations,
 ) -> DispatchPromptOutcome {
     let workspace_id = &sink.workspace_id;
     let session_id = sink.session_id.as_str();
     let machine_owner_user_id =
         resolve_prompt_machine_owner(sink, meta, turn, workspace_encrypted).await;
-    let send_res = match build_loro_prompt_blocks_with_trusted(
+    let send_res = match build_loro_prompt_blocks_with_decorations(
         attachments,
         workspace_id,
         session_id,
@@ -604,6 +605,7 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
         workspace_encrypted,
         machine_owner_user_id.as_deref(),
         trusted_local_paths,
+        decorations,
     )
     .await
     {
