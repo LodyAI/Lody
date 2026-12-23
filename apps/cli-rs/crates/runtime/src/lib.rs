@@ -694,9 +694,6 @@ impl DaemonRuntime {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
         };
-        if matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
-            self.maybe_publish_machine_device_note(workspace_id);
-        }
         self.ensure_not_shutting_down()?;
         let view = self
             .workspaces

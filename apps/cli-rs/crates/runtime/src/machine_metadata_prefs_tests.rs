@@ -1,18 +1,19 @@
 #[cfg(test)]
 mod tests {
     use crate::machine_metadata_prefs::{
-        desktop_usage_choice_with_env, format_e2ee_device_label, parse_darwin_product_version,
-        parse_linux_pretty_name, publish_machine_device_note_once, publish_machine_dotlody_path,
-        usage_sharing_path, usage_sharing_revision_with_env, write_usage_sharing,
+        format_e2ee_device_label, parse_linux_os_release_pretty_name, parse_macos_product_version,
+        publish_machine_device_note_once, publish_machine_dotlody_path,
     };
-    use lody_app::WorkspaceId;
     use lody_ports::{
         DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, PortResult,
+        RemoteRoomConnectionSyncStatus, WorkspaceId,
     };
     use parking_lot::Mutex;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     type FlockRowKey = (String, String, Vec<String>);
 
@@ -20,14 +21,15 @@ mod tests {
     struct MemoryFlockDataPlane {
         rows: Mutex<BTreeMap<FlockRowKey, Value>>,
         write_calls: Mutex<usize>,
+        meta_synced: AtomicBool,
     }
 
     impl DataPlaneSyncPort for MemoryFlockDataPlane {
         fn export_room_delta(
             &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: Option<&str>,
+            _ws: &WorkspaceId,
+            _room: &DataPlaneRoom,
+            _since: Option<&str>,
         ) -> PortResult<DataPlaneSyncResult> {
             Ok(DataPlaneSyncResult {
                 server_version: None,
@@ -37,11 +39,23 @@ mod tests {
 
         fn import_room_delta(
             &self,
-            _: &WorkspaceId,
-            _: &DataPlaneRoom,
-            _: DataPlaneDelta,
+            _ws: &WorkspaceId,
+            _room: &DataPlaneRoom,
+            _delta: DataPlaneDelta,
         ) -> PortResult<Option<String>> {
             Ok(None)
+        }
+
+        fn remote_room_connection_sync_status(
+            &self,
+            _ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+        ) -> PortResult<RemoteRoomConnectionSyncStatus> {
+            if matches!(room, DataPlaneRoom::Meta) && self.meta_synced.load(Ordering::SeqCst) {
+                Ok(RemoteRoomConnectionSyncStatus::Synced { generation: 1 })
+            } else {
+                Ok(RemoteRoomConnectionSyncStatus::Unmanaged)
+            }
         }
 
         fn flock_scan_prefix(
@@ -83,135 +97,128 @@ mod tests {
     }
 
     #[test]
-    fn usage_sharing_preference_matches_ts_file_format_and_env_overrides() {
-        let dir = tempfile::tempdir().expect("tempdir");
-
-        // Absent file -> default revision, undecided desktop choice.
-        assert_eq!(
-            usage_sharing_revision_with_env(dir.path(), false, false).as_deref(),
-            Some("default")
-        );
-        assert_eq!(
-            usage_sharing_revision_with_env(dir.path(), true, false),
-            None
-        );
-        assert_eq!(desktop_usage_choice_with_env(dir.path(), false), None);
-
-        // Enable -> writes `on:<uuid>` and reports enabled.
-        write_usage_sharing(dir.path(), true).expect("write enabled");
-        let raw = fs::read_to_string(usage_sharing_path(dir.path())).expect("read pref");
-        assert!(raw.starts_with("on:"));
-        assert_eq!(raw.len(), 3 + 36);
-        assert_eq!(desktop_usage_choice_with_env(dir.path(), false), Some(true));
-        assert_eq!(
-            usage_sharing_revision_with_env(dir.path(), true, false).as_deref(),
-            Some(raw.as_str())
-        );
-
-        // Env disable overrides stored `on:<uuid>`.
-        assert_eq!(desktop_usage_choice_with_env(dir.path(), true), Some(false));
-        assert_eq!(
-            usage_sharing_revision_with_env(dir.path(), false, true),
-            None
-        );
-
-        // Disable -> writes `off`.
-        write_usage_sharing(dir.path(), false).expect("write disabled");
-        assert_eq!(
-            fs::read_to_string(usage_sharing_path(dir.path())).expect("read off"),
-            "off"
-        );
-        assert_eq!(
-            desktop_usage_choice_with_env(dir.path(), false),
-            Some(false)
-        );
-    }
-
-    #[test]
     fn machine_dotlody_path_publishes_once_and_skips_redundant_writes() {
         let dp = MemoryFlockDataPlane::default();
         let ws = WorkspaceId("ws-1".to_string());
-        let data_dir = std::path::Path::new("/home/u/.lody");
+        let data_dir = Path::new("/tmp/lody-data");
 
         assert!(publish_machine_dotlody_path(&dp, &ws, "m1", data_dir).expect("first publish"));
         assert_eq!(*dp.write_calls.lock(), 1);
-        // Second call with same path is a no-op.
-        assert!(!publish_machine_dotlody_path(&dp, &ws, "m1", data_dir).expect("idempotent"));
+        assert!(
+            !publish_machine_dotlody_path(&dp, &ws, "m1", data_dir).expect("idempotent second")
+        );
         assert_eq!(*dp.write_calls.lock(), 1);
 
-        let stored = dp
-            .rows
-            .lock()
-            .get(&(
-                "ws-1".to_string(),
-                "ws-1:mf:m1".to_string(),
-                vec!["dotlodyPath".to_string()],
-            ))
-            .cloned();
-        assert_eq!(stored, Some(Value::String("/home/u/.lody".to_string())));
+        let moved = Path::new("/tmp/lody-data-2");
+        assert!(publish_machine_dotlody_path(&dp, &ws, "m1", moved).expect("update on change"));
+        assert_eq!(*dp.write_calls.lock(), 2);
     }
 
     #[test]
-    fn machine_device_note_writes_once_to_dn_flock_and_sets_local_marker() {
-        let dp = MemoryFlockDataPlane::default();
+    fn machine_device_note_waits_for_sync_checks_both_keys_and_writes_marker_only_after_delivery() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ws = WorkspaceId("ws-e2ee".to_string());
+        let dp = MemoryFlockDataPlane::default();
+        let ws = WorkspaceId("ws-enc".to_string());
+        let device_id = "1a".repeat(32);
 
-        let wrote = publish_machine_device_note_once(
-            &dp,
-            &ws,
-            dir.path(),
-            "dev-1",
-            Some("build-01 · Ubuntu 24.04.1 LTS"),
-        )
-        .expect("write note");
-        assert!(wrote);
+        // Before Meta is synced -> skips write and does NOT write marker.
+        let mut delivered = 0usize;
+        assert!(
+            !publish_machine_device_note_once(
+                &dp,
+                &ws,
+                dir.path(),
+                &device_id,
+                Some("build-01 · Ubuntu 24.04"),
+                |_| delivered += 1,
+            )
+            .expect("unsynced skip")
+        );
+        assert_eq!(*dp.write_calls.lock(), 0);
+        assert_eq!(delivered, 0);
+        assert!(!dir.path().join("device-note").exists());
+
+        // Once Meta is synced -> writes `["self", device_id]`, delivers, and records marker.
+        dp.meta_synced.store(true, Ordering::SeqCst);
+        assert!(
+            publish_machine_device_note_once(
+                &dp,
+                &ws,
+                dir.path(),
+                &device_id,
+                Some("build-01 · Ubuntu 24.04"),
+                |_| delivered += 1,
+            )
+            .expect("synced publish")
+        );
         assert_eq!(*dp.write_calls.lock(), 1);
+        assert_eq!(delivered, 1);
         assert_eq!(
             fs::read_to_string(dir.path().join("device-note")).expect("read marker"),
-            "dev-1"
+            device_id
         );
 
-        let stored = dp
-            .rows
-            .lock()
-            .get(&(
-                "ws-e2ee".to_string(),
-                "ws-e2ee:dn".to_string(),
-                vec!["self".to_string(), "dev-1".to_string()],
-            ))
-            .cloned();
-        assert_eq!(
-            stored,
-            Some(serde_json::json!({ "v": 1, "label": "build-01 · Ubuntu 24.04.1 LTS" }))
+        // Second call hits local marker -> no write.
+        assert!(
+            !publish_machine_device_note_once(
+                &dp,
+                &ws,
+                dir.path(),
+                &device_id,
+                Some("build-01 · Ubuntu 24.04"),
+                |_| delivered += 1,
+            )
+            .expect("marker short-circuit")
         );
-
-        // Subsequent start sees local marker and performs zero flock reads/writes.
-        let wrote_again = publish_machine_device_note_once(
-            &dp,
-            &ws,
-            dir.path(),
-            "dev-1",
-            Some("build-01 · Ubuntu 24.04.1 LTS"),
-        )
-        .expect("skip second");
-        assert!(!wrote_again);
         assert_eq!(*dp.write_calls.lock(), 1);
+
+        // If an approver already wrote `["approved", other_device]` with a label, skip write
+        // and still record marker so we don't overwrite or retry.
+        let other_dir = tempfile::tempdir().expect("other tempdir");
+        let other_device = "2b".repeat(32);
+        dp.rows.lock().insert(
+            (
+                ws.0.clone(),
+                format!("{}:dn", ws.0),
+                vec!["approved".to_string(), other_device.clone()],
+            ),
+            json!({ "v": 1, "at": 1_760_000_000_000_u64, "label": "Approved Label" }),
+        );
+        assert!(
+            !publish_machine_device_note_once(
+                &dp,
+                &ws,
+                other_dir.path(),
+                &other_device,
+                Some("self-label"),
+                |_| delivered += 1,
+            )
+            .expect("approved label skips self write")
+        );
+        assert_eq!(*dp.write_calls.lock(), 1);
+        assert_eq!(delivered, 1);
+        assert_eq!(
+            fs::read_to_string(other_dir.path().join("device-note")).expect("marker recorded"),
+            other_device
+        );
     }
 
     #[test]
     fn device_label_parsers_handle_macos_plist_and_linux_os_release() {
-        let plist = "<dict><key>ProductVersion</key>\n<string>26.1</string></dict>";
-        assert_eq!(parse_darwin_product_version(plist).as_deref(), Some("26.1"));
+        let plist =
+            r#"<plist><dict><key>ProductVersion</key><string>15.4.1</string></dict></plist>"#;
         assert_eq!(
-            format_e2ee_device_label(Some("MacBook-Pro"), Some("macOS"), Some("26.1")).as_deref(),
-            Some("MacBook-Pro · macOS 26.1")
+            parse_macos_product_version(plist).as_deref(),
+            Some("15.4.1")
         );
-
         let os_release = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n";
         assert_eq!(
-            parse_linux_pretty_name(os_release).as_deref(),
+            parse_linux_os_release_pretty_name(os_release).as_deref(),
             Some("Ubuntu 24.04.1 LTS")
+        );
+        assert_eq!(
+            format_e2ee_device_label(Some("MacBook-Pro"), Some("macOS"), Some("15.4.1")).as_deref(),
+            Some("MacBook-Pro · macOS 15.4.1")
         );
     }
 }

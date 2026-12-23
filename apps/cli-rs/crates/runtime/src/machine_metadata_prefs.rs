@@ -1,199 +1,143 @@
 use crate::DaemonRuntime;
 use lody_ports::{
-    DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult, WorkspaceId,
+    DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult,
+    RemoteRoomConnectionSyncStatus, WorkspaceId, WorkspaceSecurityMode,
 };
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use uuid::Uuid;
+use std::path::Path;
 
-const USAGE_SHARING_FILE: &str = "usage-sharing";
 const DEVICE_NOTE_MARKER_FILE: &str = "device-note";
+const DEVICE_LABEL_MAX_CHARS: usize = 128;
 
-pub fn usage_sharing_path(data_dir: &Path) -> PathBuf {
-    data_dir.join(USAGE_SHARING_FILE)
-}
-
-fn is_valid_on_revision(raw: &str) -> bool {
-    let Some(id) = raw.strip_prefix("on:") else {
-        return false;
-    };
-    id.len() == 36
-        && id
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
-        && Uuid::parse_str(id).is_ok()
-}
-
-fn stored_usage_sharing_revision(data_dir: &Path, env_disabled: bool) -> Option<String> {
-    if env_disabled {
-        return None;
+fn write_private_file(path: &Path, content: &[u8]) -> PortResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                format!("create dir {}: {err}", parent.display()),
+            )
+        })?;
     }
-    match fs::read_to_string(usage_sharing_path(data_dir)) {
-        Ok(choice) => is_valid_on_revision(&choice).then_some(choice),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some("default".to_string()),
-        Err(_) => None,
-    }
-}
-
-/// Reads the shared `usage-sharing` preference revision, matching
-/// `packages/shared/src/node/usage-sharing.ts`.
-pub fn usage_sharing_revision(data_dir: &Path, require_choice: bool) -> Option<String> {
-    usage_sharing_revision_with_env(
-        data_dir,
-        require_choice,
-        lody_env::is_env_usage_sharing_disabled(),
-    )
-}
-
-pub(crate) fn usage_sharing_revision_with_env(
-    data_dir: &Path,
-    require_choice: bool,
-    env_disabled: bool,
-) -> Option<String> {
-    let rev = stored_usage_sharing_revision(data_dir, env_disabled)?;
-    if require_choice && rev == "default" {
-        None
-    } else {
-        Some(rev)
-    }
-}
-
-/// Returns `None` when the user has not made an explicit choice yet, `Some(true)` when
-/// enabled (`on:<uuid>`), or `Some(false)` when disabled (`off` or env-disabled).
-pub fn desktop_usage_choice(data_dir: &Path) -> Option<bool> {
-    desktop_usage_choice_with_env(data_dir, lody_env::is_env_usage_sharing_disabled())
-}
-
-pub(crate) fn desktop_usage_choice_with_env(data_dir: &Path, env_disabled: bool) -> Option<bool> {
-    match stored_usage_sharing_revision(data_dir, env_disabled) {
-        Some(rev) if rev == "default" => None,
-        Some(_) => Some(true),
-        None => Some(false),
-    }
-}
-
-/// Atomically writes the `usage-sharing` preference file (`on:<uuid>` or `off`) with
-/// `0o600` permissions so TS and Rust engines share the exact same preference file.
-pub fn write_usage_sharing(data_dir: &Path, enabled: bool) -> PortResult<()> {
-    if enabled && desktop_usage_choice_with_env(data_dir, false) == Some(true) {
-        return Ok(());
-    }
-    fs::create_dir_all(data_dir).map_err(|err| {
-        PortError::new(
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _rm = fs::remove_file(&tmp);
+        return Err(PortError::new(
             PortErrorKind::Unavailable,
-            format!("create usage-sharing dir {}: {err}", data_dir.display()),
-        )
-    })?;
-    let path = usage_sharing_path(data_dir);
-    let rev = Uuid::new_v4().hyphenated().to_string();
-    let tmp = data_dir.join(format!("{USAGE_SHARING_FILE}.{rev}"));
-    let content = if enabled {
-        format!("on:{rev}")
-    } else {
-        "off".to_string()
-    };
-    write_private_file(&tmp, content.as_bytes())?;
-    fs::rename(&tmp, &path).map_err(|err| {
+            format!("write {}: {err}", path.display()),
+        ));
+    }
+    fs::rename(&tmp, path).map_err(|err| {
         let _rm = fs::remove_file(&tmp);
         PortError::new(
             PortErrorKind::Unavailable,
-            format!("rename usage-sharing file {}: {err}", path.display()),
+            format!("rename {}: {err}", path.display()),
         )
-    })?;
-    Ok(())
+    })
 }
 
-pub fn sync_account_usage_sharing(data_dir: &Path, enabled: bool) -> PortResult<()> {
-    if lody_env::is_env_usage_sharing_disabled() {
-        return Ok(());
+fn clean_device_label(raw: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    let mut last_was_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+            if !last_was_space {
+                cleaned.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_was_space {
+                cleaned.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            last_was_space = false;
+        }
     }
-    write_usage_sharing(data_dir, enabled)
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> PortResult<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    let mut file = opts.open(path).map_err(|err| {
-        PortError::new(
-            PortErrorKind::Unavailable,
-            format!("open private file {}: {err}", path.display()),
-        )
-    })?;
-    file.write_all(bytes).map_err(|err| {
-        PortError::new(
-            PortErrorKind::Unavailable,
-            format!("write private file {}: {err}", path.display()),
-        )
-    })?;
-    Ok(())
+    let bounded: String = trimmed.chars().take(DEVICE_LABEL_MAX_CHARS).collect();
+    let final_str = bounded.trim();
+    (!final_str.is_empty()).then(|| final_str.to_string())
 }
 
-/// Formats a device note label matching TS `formatE2eeDeviceLabel` / `machineDeviceLabel`:
-/// `"build-01 · Ubuntu 24.04.1 LTS"`, `"MacBook-Pro · macOS 26.1"`.
+/// Formats a concise human-readable device label (`"MacBook-Pro · macOS 15.4"`,
+/// `"build-01 · Ubuntu 24.04.1 LTS"`), matching `formatE2eeDeviceLabel` in TS.
 pub fn format_e2ee_device_label(
     name: Option<&str>,
     os: Option<&str>,
     os_version: Option<&str>,
 ) -> Option<String> {
-    let clean = |v: Option<&str>| {
-        v.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|s| !s.is_empty())
-    };
-    let name_clean = clean(name);
-    let os_part = match (clean(os), clean(os_version)) {
+    let host = name.and_then(clean_device_label);
+    let os_part = match (
+        os.and_then(clean_device_label),
+        os_version.and_then(clean_device_label),
+    ) {
         (Some(o), Some(v)) => Some(format!("{o} {v}")),
         (Some(o), None) => Some(o),
-        (None, Some(v)) => Some(v),
-        (None, None) => None,
+        _ => None,
     };
-    match (name_clean, os_part) {
-        (Some(n), Some(o)) => Some(format!("{n} · {o}")),
-        (Some(n), None) => Some(n),
-        (None, Some(o)) => Some(o),
-        (None, None) => None,
-    }
+    let combined = match (host, os_part) {
+        (Some(h), Some(o)) => format!("{h} · {o}"),
+        (Some(h), None) => h,
+        (None, Some(o)) => o,
+        (None, None) => return None,
+    };
+    clean_device_label(&combined)
 }
 
-pub(crate) fn parse_darwin_product_version(plist: &str) -> Option<String> {
-    let after_key = plist.split("<key>ProductVersion</key>").nth(1)?;
+pub(crate) fn parse_macos_product_version(plist: &str) -> Option<String> {
+    let key_idx = plist.find("<key>ProductVersion</key>")?;
+    let after_key = &plist[key_idx + "<key>ProductVersion</key>".len()..];
     let start = after_key.find("<string>")? + "<string>".len();
     let rest = &after_key[start..];
     let end = rest.find("</string>")?;
-    let val = rest[..end].trim();
-    (!val.is_empty()).then(|| val.to_string())
+    clean_device_label(&rest[..end])
 }
 
-pub(crate) fn parse_linux_pretty_name(os_release: &str) -> Option<String> {
+pub(crate) fn parse_linux_os_release_pretty_name(os_release: &str) -> Option<String> {
     for line in os_release.lines() {
-        if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
-            let trimmed = rest.trim().trim_matches('"').trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("PRETTY_NAME=") {
+            let unquoted = rest.trim().trim_matches('"').trim_matches('\'');
+            return clean_device_label(unquoted);
         }
     }
     None
 }
 
-/// Computes this host's human-readable device label (`"<hostname> · <OS>"`),
+/// Computes this machine's own human-readable device label for encrypted workspaces,
 /// matching TS `machineDeviceLabel()` in `apps/cli/src/lib/e2ee/machine-device-note.ts`.
 pub fn machine_device_label() -> Option<String> {
     let name = sysinfo::System::host_name();
     if cfg!(target_os = "macos") {
         let plist = fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
             .unwrap_or_default();
-        let ver = parse_darwin_product_version(&plist);
+        let ver = parse_macos_product_version(&plist);
         format_e2ee_device_label(name.as_deref(), Some("macOS"), ver.as_deref())
     } else if cfg!(target_os = "linux") {
-        let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
-        let distro = parse_linux_pretty_name(&os_release).unwrap_or_else(|| "Linux".to_string());
+        let os_rel = fs::read_to_string("/etc/os-release").unwrap_or_default();
+        let distro =
+            parse_linux_os_release_pretty_name(&os_rel).unwrap_or_else(|| "Linux".to_string());
         format_e2ee_device_label(name.as_deref(), Some(&distro), None)
     } else if cfg!(target_os = "windows") {
         let ver = sysinfo::System::os_version();
@@ -203,22 +147,61 @@ pub fn machine_device_label() -> Option<String> {
     }
 }
 
-/// Publishes this machine's own device note once into `${workspace_id}:dn` at
-/// `["self", device_id] -> { "v": 1, "label": label }` and records a local marker file
-/// (`marker_dir/device-note`) so subsequent starts stay silent.
+fn has_non_empty_device_label(
+    dp: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    room: &DataPlaneRoom,
+    device_id: &str,
+) -> PortResult<bool> {
+    for family in ["approved", "self"] {
+        let key = [family, device_id];
+        let found = dp
+            .flock_scan_prefix(workspace_id, room, &key)?
+            .into_iter()
+            .any(|(k, val)| {
+                k.len() == 2
+                    && k[0] == family
+                    && k[1] == device_id
+                    && val
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .and_then(clean_device_label)
+                        .is_some()
+            });
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Publishes this machine's own device note into `{workspace_id}:dn` once after the
+/// workspace's Meta room has synced:
+/// - Skips without writing the marker if remote Meta is not yet synced (retries on reconnect).
+/// - Checks both `["approved", device_id]` and `["self", device_id]` and skips the write if
+///   a non-empty label already exists under either key.
+/// - Invokes `on_delivered` before recording the local `device-note` marker so the marker is
+///   only persisted after delivery is queued.
 pub fn publish_machine_device_note_once(
     dp: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
     marker_dir: &Path,
     device_id: &str,
     label_override: Option<&str>,
+    on_delivered: impl FnOnce(&DataPlaneRoom),
 ) -> PortResult<bool> {
     let marker = marker_dir.join(DEVICE_NOTE_MARKER_FILE);
     if fs::read_to_string(&marker).ok().as_deref() == Some(device_id) {
         return Ok(false);
     }
+    if !matches!(
+        dp.remote_room_connection_sync_status(workspace_id, &DataPlaneRoom::Meta)?,
+        RemoteRoomConnectionSyncStatus::Synced { .. }
+    ) {
+        return Ok(false);
+    }
     let Some(label) = label_override
-        .map(ToOwned::to_owned)
+        .and_then(clean_device_label)
         .or_else(machine_device_label)
     else {
         return Ok(false);
@@ -226,18 +209,12 @@ pub fn publish_machine_device_note_once(
     let room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:dn", workspace_id.0),
     };
-    let key = ["self", device_id];
-    let already_present = dp
-        .flock_scan_prefix(workspace_id, &room, &key)?
-        .into_iter()
-        .any(|(_, val)| {
-            val.get("label")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-        });
+    let already_present = has_non_empty_device_label(dp, workspace_id, &room, device_id)?;
     if !already_present {
+        let key = ["self", device_id];
         let payload = json!({ "v": 1, "label": label });
         dp.flock_put_batch(workspace_id, &room, &[(&key, &payload)])?;
+        on_delivered(&room);
     }
     fs::create_dir_all(marker_dir).map_err(|err| {
         PortError::new(
@@ -320,12 +297,22 @@ impl DaemonRuntime {
     }
 
     /// Best-effort publishes this machine's own device note into `{workspace_id}:dn` once
-    /// for encrypted workspaces, using a per-workspace local marker file.
+    /// after the encrypted workspace's Meta room has synced. Retries on the next Meta sync
+    /// if offline or if the local E2EE device identity is not ready yet.
     pub(crate) fn maybe_publish_machine_device_note(&self, workspace_id: &WorkspaceId) {
+        if !matches!(
+            self.e2ee_gateway.workspace_security_mode(workspace_id),
+            Ok(WorkspaceSecurityMode::Encrypted { .. })
+        ) {
+            return;
+        }
         let Some(data_dir) = self.project_catalog_data_dir.as_deref() else {
             return;
         };
         let Some(dp) = self.data_plane_slot.read().clone() else {
+            return;
+        };
+        let Some(sink) = self.push_sink_slot.read().clone() else {
             return;
         };
         let Ok(Some(device_id_bytes)) = self
@@ -343,18 +330,9 @@ impl DaemonRuntime {
             &marker_dir,
             &device_id_hex,
             None,
+            |room| sink.notify_room_updated(&workspace_id.0, room.clone()),
         ) {
-            Ok(true) => {
-                if let Some(sink) = self.push_sink_slot.read().clone() {
-                    sink.notify_room_updated(
-                        &workspace_id.0,
-                        DataPlaneRoom::FlockDoc {
-                            flock_doc_id: format!("{}:dn", workspace_id.0),
-                        },
-                    );
-                }
-            }
-            Ok(false) => {}
+            Ok(_) => {}
             Err(err) => {
                 lody_telemetry::tracing::debug!(
                     workspace_id = %workspace_id.0,

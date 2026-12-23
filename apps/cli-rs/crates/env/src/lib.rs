@@ -71,8 +71,6 @@ pub mod keys {
     pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
     pub const LODY_PLUGIN_SAFE_MODE: &str = "LODY_PLUGIN_SAFE_MODE";
-    pub const LODY_DISABLE_USAGE_SHARING: &str = "LODY_DISABLE_USAGE_SHARING";
-    pub const DO_NOT_TRACK: &str = "DO_NOT_TRACK";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
@@ -1099,25 +1097,6 @@ pub fn schedules_disabled_from_process() -> bool {
 /// Returns `true` when `LODY_PLUGIN_SAFE_MODE=1` disables the plugin host.
 pub fn plugin_safe_mode_from_process() -> bool {
     std::env::var(keys::LODY_PLUGIN_SAFE_MODE).as_deref() == Ok("1")
-}
-
-/// Returns `true` when `LODY_DISABLE_USAGE_SHARING=1|true` or `DO_NOT_TRACK=1`
-/// disables usage sharing, matching `packages/shared/src/node/usage-sharing.ts`.
-pub fn is_env_usage_sharing_disabled() -> bool {
-    is_env_usage_sharing_disabled_from_lookup(|key| std::env::var(key).ok())
-}
-
-pub fn is_env_usage_sharing_disabled_from_lookup<F>(lookup: F) -> bool
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let disable = lookup(keys::LODY_DISABLE_USAGE_SHARING)
-        .map(|v| v.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    let dnt = lookup(keys::DO_NOT_TRACK)
-        .map(|v| v.trim().to_string())
-        .unwrap_or_default();
-    disable == "1" || disable == "true" || dnt == "1"
 }
 
 /// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.

@@ -411,6 +411,9 @@ impl ApplicationService for DaemonRuntime {
     ) {
         self.handle_data_plane_room_changed(workspace_id, room);
         ts_schedule_sync_gate::handle_schedule_room_changed(self, workspace_id, room);
+        if matches!(room, lody_ports::DataPlaneRoom::Meta) {
+            self.maybe_publish_machine_device_note(workspace_id);
+        }
     }
 
     fn refresh_local_project_git_metadata(&self) {
