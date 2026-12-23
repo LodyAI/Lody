@@ -404,6 +404,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "machineAgentConfig": 1,
         "gitHostControl": 1,
         "memoryProviders": 4,
+        "agentAccountProfiles": 1,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
         "bugReportClientLog": 1,

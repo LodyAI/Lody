@@ -577,13 +577,18 @@ pub(crate) fn run_authenticate_acp(
             "agent session principal cannot authenticate host ACP providers",
         ));
     }
-    let cfg = match &request.action {
+    let (cfg, profile) = match &request.action {
         lody_ports::AcpAuthenticateAction::Start { config_id, .. } => {
-            Some(runtime.resolve_agent_config(&request.workspace_id, config_id)?)
+            let (cfg, profile) = runtime.resolve_agent_config_with_profile(
+                &request.workspace_id,
+                config_id,
+                true,
+            )?;
+            (Some(cfg), profile)
         }
         lody_ports::AcpAuthenticateAction::Cancel { .. }
         | lody_ports::AcpAuthenticateAction::SubmitCode { .. }
-        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => None,
+        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => (None, None),
     };
     let mut outcome =
         runtime
@@ -593,6 +598,9 @@ pub(crate) fn run_authenticate_acp(
     if outcome.disposition == "authenticated"
         && let lody_ports::AcpAuthenticateAction::Start { config_id, .. } = &request.action
     {
+        if let Some(ref resolved) = profile {
+            runtime.mark_agent_profile_ready(resolved)?;
+        }
         let refresh_req = lody_ports::AcpCapabilityRefreshRequest {
             workspace_id: request.workspace_id.clone(),
             config_id: config_id.clone(),

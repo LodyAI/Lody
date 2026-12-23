@@ -72,6 +72,20 @@ pub(crate) fn control_machine_agent_config(
         }));
     }
 
+    let deleted_before = if action == "delete" {
+        normalized
+            .get("configId")
+            .and_then(Value::as_str)
+            .and_then(|cid| {
+                dp.read_provider_config(workspace_id, &runtime.deps.machine_id.0, cid)
+                    .ok()
+                    .flatten()
+                    .map(|raw| (cid.to_string(), raw))
+            })
+    } else {
+        None
+    };
+
     normalized["_now"] = json!(runtime.deps.clock.now_epoch_ms().as_u64());
 
     let outcome = match dp.control_machine_agents_with_capabilities(
@@ -93,6 +107,9 @@ pub(crate) fn control_machine_agent_config(
     if !matches!(action.as_str(), "list" | "approvals")
         && outcome.get("ok").and_then(Value::as_bool) == Some(true)
     {
+        if let Some((cid, raw)) = deleted_before {
+            runtime.cleanup_deleted_agent_profile(workspace_id, &cid, &raw);
+        }
         notify_agent_config_rooms_changed(runtime, workspace_id);
     }
 

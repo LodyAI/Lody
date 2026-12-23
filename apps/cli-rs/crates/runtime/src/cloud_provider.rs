@@ -70,12 +70,20 @@ impl DaemonRuntime {
         on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
         cfg: AgentConfigRecord,
         saved: Option<AgentConfigRecord>,
+        profile: Option<&crate::managed_profile::ResolvedAgentProfile>,
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
         let mut outcome = self.deps.artifacts.probe_acp_capabilities(
             &cfg,
             request.read_model_options,
             on_progress,
         )?;
+        if outcome.success
+            && !outcome.auth_required
+            && let Some(profile) = profile
+        {
+            self.mark_agent_profile_ready(profile)
+                .log_warn_if_err("managed_profile.mark_ready");
+        }
         if let Some(saved) = saved
             && self
                 .data_plane
@@ -166,7 +174,11 @@ impl DaemonRuntime {
         ws: &WorkspaceId,
         id: &str,
         host: &BTreeMap<String, String>,
-    ) -> PortResult<(AgentConfigRecord, AgentConfigRecord)> {
+    ) -> PortResult<(
+        AgentConfigRecord,
+        AgentConfigRecord,
+        Option<crate::managed_profile::ResolvedAgentProfile>,
+    )> {
         let raw = self
             .data_plane
             .as_ref()
@@ -178,7 +190,6 @@ impl DaemonRuntime {
             || raw["machineId"] != self.deps.machine_id.0
             || raw.get("customAcp").is_some()
             || raw.get("codexAuth").is_some()
-            || raw.get("accountProfile").is_some()
             || raw.get("magpieGatewayUrl").is_some()
             || raw
                 .get("runtimeOverrides")
@@ -201,7 +212,34 @@ impl DaemonRuntime {
                 cfg.env.insert(k.to_owned(), v.clone());
             }
         }
-        Ok((cfg, saved))
+        let binding = crate::managed_profile::parse_provider_account_binding(&raw)?;
+        let profile = if let Some(data_dir) = crate::managed_profile::resolve_profile_data_dir(
+            self.project_catalog_data_dir.as_deref(),
+        ) {
+            let resolved = crate::managed_profile::resolve_profile_for_provider(
+                &data_dir,
+                &ws.0,
+                &self.deps.machine_id.0,
+                &cfg,
+                &binding,
+                true,
+            )?;
+            if let Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(p)) = resolved {
+                cfg.env
+                    .insert("CLAUDE_CONFIG_DIR".to_string(), p.home_string());
+                Some(p)
+            } else {
+                None
+            }
+        } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "Managed account profile data directory unavailable",
+            ));
+        } else {
+            None
+        };
+        Ok((cfg, saved, profile))
     }
 
     pub(super) fn provider_rpc(
@@ -255,7 +293,7 @@ impl DaemonRuntime {
             }
             "machine/acp-capabilities-refresh" => {
                 let id = required(p, "configId")?;
-                let (cfg, saved) = self.checked_provider(ws, id, host)?;
+                let (cfg, saved, profile) = self.checked_provider(ws, id, host)?;
                 let req = AcpCapabilityRefreshRequest {
                     workspace_id: ws.clone(),
                     config_id: id.to_owned(),
@@ -263,7 +301,7 @@ impl DaemonRuntime {
                     read_model_options: p["readModelOptions"] == true,
                 };
                 let mut result = json!({"type":"machine/acp-capabilities-refresh_response","machineId":mid,"configId":id,"cliType":"builtin","agentType":cfg.agent_type,"success":false});
-                match self.probe_config(&req, binary, cfg, Some(saved)) {
+                match self.probe_config(&req, binary, cfg, Some(saved), profile.as_ref()) {
                     Ok(out) => {
                         result["success"] = json!(out.success);
                         result["authRequired"] = json!(out.auth_required);
@@ -357,8 +395,12 @@ impl DaemonRuntime {
                 let mut out =
                     registry.authenticate_acp(provider.as_ref().map(|v| &v.0), &req, auth)?;
                 if out.disposition == "authenticated"
-                    && let Some((cfg, saved)) = provider
+                    && let Some((cfg, saved, profile)) = provider
                 {
+                    if let Some(ref p) = profile {
+                        self.mark_agent_profile_ready(p)
+                            .log_warn_if_err("managed_profile.mark_ready");
+                    }
                     let refresh = AcpCapabilityRefreshRequest {
                         workspace_id: ws.clone(),
                         config_id: cfg.id.clone(),
@@ -366,7 +408,7 @@ impl DaemonRuntime {
                         read_model_options: false,
                     };
                     out.capabilities_refreshed = Some(false);
-                    match self.probe_config(&refresh, &|_| {}, cfg, Some(saved)) {
+                    match self.probe_config(&refresh, &|_| {}, cfg, Some(saved), profile.as_ref()) {
                         Ok(probe) => {
                             out.auth_required = Some(probe.auth_required);
                             out.auth_methods = Some(probe.auth_methods);

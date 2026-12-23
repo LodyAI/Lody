@@ -98,6 +98,7 @@ pub(crate) struct AutoTitleContext {
     shutdown_token: CancellationToken,
     in_flight: Arc<Mutex<BTreeSet<(String, String)>>>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
+    data_dir: Option<PathBuf>,
 }
 
 impl AutoTitleContext {
@@ -114,6 +115,7 @@ impl AutoTitleContext {
             shutdown_token: runtime.root_cancel.clone(),
             in_flight: Arc::clone(&runtime.auto_title_in_flight),
             owned_tokio: runtime.owned_tokio.clone(),
+            data_dir: runtime.project_catalog_data_dir.clone(),
         }
     }
 }
@@ -665,6 +667,7 @@ fn acp_owns_session_title_generation(
 fn resolve_session_agent_config(
     deps: &DaemonDependencies,
     dp: &Arc<dyn DataPlaneSyncPort>,
+    data_dir: Option<&std::path::Path>,
     workspace_id: &WorkspaceId,
     meta_fields: &serde_json::Map<String, Value>,
 ) -> Result<AgentConfigRecord, String> {
@@ -675,7 +678,31 @@ fn resolve_session_agent_config(
         .filter(|s| !s.is_empty())
     {
         return match dp.read_agent_config(workspace_id, &deps.machine_id.0, config_id) {
-            Ok(Some(raw)) => Ok(parse_agent_config_record(config_id, &raw)),
+            Ok(Some(raw)) => {
+                let mut cfg = parse_agent_config_record(config_id, &raw);
+                let binding = crate::managed_profile::parse_provider_account_binding(&raw)
+                    .map_err(|e| e.message)?;
+                if let Some(data_dir) = crate::managed_profile::resolve_profile_data_dir(data_dir) {
+                    if let Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(
+                        profile,
+                    )) = crate::managed_profile::resolve_profile_for_provider(
+                        &data_dir,
+                        &workspace_id.0,
+                        &deps.machine_id.0,
+                        &cfg,
+                        &binding,
+                        false,
+                    )
+                    .map_err(|e| e.message)?
+                    {
+                        cfg.env
+                            .insert("CLAUDE_CONFIG_DIR".to_string(), profile.home_string());
+                    }
+                } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
+                    return Err("Managed account profile data directory unavailable".to_string());
+                }
+                Ok(cfg)
+            }
             Ok(None) => Err(
                 "The session provider configuration is unavailable on this machine.".to_string(),
             ),
@@ -896,6 +923,7 @@ pub(crate) fn generate_session_title_rpc(
     let cfg = match resolve_session_agent_config(
         &runtime.deps,
         dp,
+        runtime.project_catalog_data_dir.as_deref(),
         &request.workspace_id,
         &meta_fields,
     ) {
@@ -1082,6 +1110,7 @@ async fn run_auto_title_async(
 
     let prep_dp = Arc::clone(&ctx.data_plane);
     let prep_deps = Arc::clone(&ctx.deps);
+    let prep_data_dir = ctx.data_dir.clone();
     let prep_ws = workspace_id.clone();
     let prep_sid = session_id.clone();
     let prepared = tokio::task::spawn_blocking(move || {
@@ -1117,7 +1146,13 @@ async fn run_auto_title_async(
             }
             extract_title_history_turn_text(entry).map(|(_, text)| text)
         })?;
-        let cfg = match resolve_session_agent_config(&prep_deps, &prep_dp, &prep_ws, &meta_fields) {
+        let cfg = match resolve_session_agent_config(
+            &prep_deps,
+            &prep_dp,
+            prep_data_dir.as_deref(),
+            &prep_ws,
+            &meta_fields,
+        ) {
             Ok(cfg) => cfg,
             Err(msg) => {
                 lody_telemetry::tracing::debug!(

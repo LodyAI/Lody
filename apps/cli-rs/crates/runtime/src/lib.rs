@@ -34,6 +34,7 @@ mod loro_session_runner;
 mod loro_workdir;
 mod machine_agent_config;
 pub mod machine_monitor;
+pub mod managed_profile;
 mod mcp_catalog;
 mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;
@@ -2932,34 +2933,16 @@ impl DaemonRuntime {
 }
 
 impl DaemonRuntime {
-    fn resolve_agent_config(
-        &self,
-        workspace_id: &WorkspaceId,
-        config_id: &str,
-    ) -> PortResult<AgentConfigRecord> {
-        let dp = self.data_plane.as_ref().ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Unavailable,
-                "local data plane is not attached to runtime",
-            )
-        })?;
-        let raw = dp
-            .read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)?
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("agent config '{config_id}' not found on machine"),
-                )
-            })?;
-        Ok(parse_agent_config_record(config_id, &raw))
-    }
-
     fn run_acp_capability_refresh(
         &self,
         request: &AcpCapabilityRefreshRequest,
         on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
-        let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
-        self.probe_config(request, on_progress, cfg, None)
+        let (cfg, profile) = self.resolve_agent_config_with_profile(
+            &request.workspace_id,
+            &request.config_id,
+            true,
+        )?;
+        self.probe_config(request, on_progress, cfg, None, profile.as_ref())
     }
 }

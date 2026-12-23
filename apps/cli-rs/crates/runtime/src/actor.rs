@@ -2090,16 +2090,19 @@ impl SessionActor {
                 let sem = Arc::clone(&self.acp_start_semaphore);
                 let deps = Arc::clone(&self.deps);
                 let tx = self.event_tx.clone();
+                let data_dir_opt = self.opts.data_dir.clone();
                 let task = self.spawner.spawn_tracked(async move {
                     let permit = sem.acquire_owned().await;
                     let result = tokio::task::spawn_blocking(move || {
                         let _held_permit = permit;
+                        let data_dir_for_launch = data_dir_opt.clone();
                         let launch = if custom {
                             spec_for_launch
                         } else {
                             resolve_local_agent(
                                 &deps,
                                 data_plane.as_deref(),
+                                data_dir_for_launch.as_deref(),
                                 &workspace,
                                 spec_for_launch,
                             )?
@@ -2548,6 +2551,7 @@ impl Drop for SessionActor {
 fn resolve_local_agent(
     deps: &DaemonDependencies,
     data_plane: Option<&dyn DataPlaneSyncPort>,
+    data_dir: Option<&std::path::Path>,
     workspace: &WorkspaceId,
     spec: AcpSpawnSpec,
 ) -> PortResult<AcpSpawnSpec> {
@@ -2558,10 +2562,13 @@ fn resolve_local_agent(
     } else {
         return Ok(spec);
     };
-    let cfg = if id.is_empty() {
-        crate::parse_agent_config_record(
-            &spec.adapter_id,
-            &serde_json::json!({"cliType":"builtin", "agentType":agent}),
+    let (mut cfg, raw_opt) = if id.is_empty() {
+        (
+            crate::parse_agent_config_record(
+                &spec.adapter_id,
+                &serde_json::json!({"cliType":"builtin", "agentType":agent}),
+            ),
+            None,
         )
     } else {
         let raw = data_plane
@@ -2578,7 +2585,7 @@ fn resolve_local_agent(
                     "Saved agent configuration not found on this machine",
                 )
             })?;
-        crate::parse_agent_config_record(id, &raw)
+        (crate::parse_agent_config_record(id, &raw), Some(raw))
     };
     if cfg.cli_type != "builtin"
         || (!agent.is_empty() && cfg.agent_type != agent)
@@ -2589,11 +2596,46 @@ fn resolve_local_agent(
             "Built-in agent does not match the saved configuration",
         ));
     }
+    let resolved_profile = if let Some(ref raw) = raw_opt {
+        let binding = crate::managed_profile::parse_provider_account_binding(raw)?;
+        if let Some(dir) = crate::managed_profile::resolve_profile_data_dir(data_dir) {
+            match crate::managed_profile::resolve_profile_for_provider(
+                &dir,
+                &workspace.0,
+                &deps.machine_id.0,
+                &cfg,
+                &binding,
+                false,
+            )? {
+                Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(p)) => {
+                    if let Some(host_home) = lody_env::home_dir() {
+                        crate::managed_profile::sync_claude_shared_assets(&p, &host_home);
+                    }
+                    cfg.env
+                        .insert("CLAUDE_CONFIG_DIR".to_string(), p.home_string());
+                    Some(p)
+                }
+                None => None,
+            }
+        } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Managed account profile data directory unavailable",
+            ));
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut launch = deps
         .artifacts
         .resolve_acp_launch_spec(&cfg, &spec.cwd, spec.mcp_mounts)?;
     let env = (deps.agent_env_builder)(&launch.command);
     launch.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, env, launch.env);
+    if let Some(ref profile) = resolved_profile {
+        launch.env = crate::managed_profile::build_isolated_claude_env(profile, &launch.env);
+    }
     launch.session_config = spec.session_config;
     Ok(launch)
 }
