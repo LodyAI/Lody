@@ -1064,6 +1064,40 @@ fn main() -> ExitCode {
                 }
             }
         }
+        DispatchPlan::DaemonAutostart {
+            action,
+            service_path,
+            json,
+        } => {
+            let service = match service_path {
+                Some(p) => p,
+                None => match std::env::current_exe() {
+                    Ok(p) => p,
+                    Err(err) => {
+                        eprintln!("resolve current_exe: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+            };
+            match lody_entry::daemon_autostart::execute_daemon_autostart_command(
+                action,
+                service,
+                effective_data_dir.clone(),
+                json,
+            ) {
+                Ok((out, warnings)) => {
+                    println!("{out}");
+                    for w in warnings {
+                        eprintln!("Warning: {w}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         DispatchPlan::RunDaemonRunner => {
             let current_exe = match std::env::current_exe() {
                 Ok(p) => p,
