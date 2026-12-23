@@ -8,6 +8,7 @@
 mod convert;
 mod hash;
 mod js_text;
+mod plan;
 mod tasks;
 mod tools;
 mod wire;
