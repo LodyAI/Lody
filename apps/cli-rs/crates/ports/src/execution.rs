@@ -1661,6 +1661,15 @@ pub trait GithubPollerClientPort: Send + Sync {
         head_sha: &str,
         token: Option<&str>,
     ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError>;
+    /// Discovers the newest open and newest merged/closed same-repo PRs for `branch`.
+    fn discover_pull_requests_by_branch(
+        &self,
+        _repository: &str,
+        _branch: &str,
+        _token: Option<&str>,
+    ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Default)]

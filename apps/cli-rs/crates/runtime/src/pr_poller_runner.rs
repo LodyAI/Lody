@@ -18,6 +18,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Stdio;
 use std::time::Duration;
 
+#[path = "pr_branch_discovery.rs"]
+pub(crate) mod pr_branch_discovery;
+
 const DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS: i64 = 10_000;
 const MAX_PR_POLL_BATCH_SIZE: usize = 16;
 const AMBIENT_GH_TOKEN_CACHE_TTL_MS: u64 = 60_000;
@@ -60,7 +63,7 @@ fn actions_lane_key(scope_key: &str, repository: &str) -> String {
     format!("actions:{}:{}", scope_key, repository.to_ascii_lowercase())
 }
 
-fn effective_pr_status(snap: &GithubPullRequestSnapshot) -> &str {
+pub(crate) fn effective_pr_status(snap: &GithubPullRequestSnapshot) -> &str {
     if snap.merged {
         "merged"
     } else if snap.state == "open" && snap.draft {
@@ -70,14 +73,14 @@ fn effective_pr_status(snap: &GithubPullRequestSnapshot) -> &str {
     }
 }
 
-fn canonical_github_pr_key(repo: &str, pr_number: u64) -> String {
+pub(crate) fn canonical_github_pr_key(repo: &str, pr_number: u64) -> String {
     format!(
         "https://github.com/{}/pull/{pr_number}",
         repo.to_ascii_lowercase()
     )
 }
 
-fn canonical_github_pr_url(repo: &str, pr_number: u64) -> String {
+pub(crate) fn canonical_github_pr_url(repo: &str, pr_number: u64) -> String {
     format!("https://github.com/{repo}/pull/{pr_number}")
 }
 
@@ -165,7 +168,9 @@ pub(crate) fn inherit_parent_pull_requests(
     inherited_children
 }
 
-fn is_pr_unlinked_in_raw_meta(raw: &serde_json::Map<String, Value>, key: &str) -> bool {
+pub(crate) const DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED: i64 = DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS;
+
+pub(crate) fn is_pr_unlinked_in_raw_meta(raw: &serde_json::Map<String, Value>, key: &str) -> bool {
     raw.get(&format!("prLink:{key}"))
         .and_then(|v| v.get("k"))
         .and_then(Value::as_str)
@@ -416,6 +421,9 @@ pub async fn collect_workspace_pr_poll_targets(
             linked_pull_requests: m.linked_pull_requests,
             unlinked_pr_keys,
             pr_link_raw_keys,
+            discovery_branch: None,
+            local_project_id: None,
+            discovery_repos: Vec::new(),
         });
     }
     append_machine_session_targets(
@@ -473,7 +481,7 @@ pub(crate) fn record_poll_failure_cooldown(
     Ok(next_cd.next_retry_at_ms)
 }
 
-fn lifecycle_status_rank(status: &str) -> u8 {
+pub(crate) fn lifecycle_status_rank(status: &str) -> u8 {
     PrStatus::parse(status).map_or(0, PrStatus::lifecycle_rank)
 }
 

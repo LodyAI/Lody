@@ -606,7 +606,7 @@ pub(crate) fn spawn_workspace_supervisor(
                     now_ms,
                 );
                 let pr_targets = collect_workspace_pr_poll_targets(&rt_clone, &ws_clone).await;
-                let gh_next = if pr_targets.is_empty() {
+                let gh_status_next = if pr_targets.is_empty() {
                     None
                 } else {
                     poll_github_targets(&rt_clone, &pr_targets, now_ms)
@@ -614,6 +614,20 @@ pub(crate) fn spawn_workspace_supervisor(
                         .ok()
                         .and_then(|s| s.next_due_at_ms)
                 };
+                let gh_discover_next = if cancel.is_cancelled() {
+                    None
+                } else {
+                    crate::pr_poller_runner::pr_branch_discovery::discover_github_branches(
+                        &rt_clone, &ws_clone, now_ms,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|s| s.next_due_at_ms)
+                };
+                let gh_next = [gh_status_next, gh_discover_next]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 let pr_next = [gh_next, gl_next].into_iter().flatten().min();
                 if cancel.is_cancelled() {
                     break;

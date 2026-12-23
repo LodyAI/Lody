@@ -10,6 +10,59 @@ use std::time::Duration;
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 
+const PR_GRAPHQL_FIELDS: &str = r#"number
+      url
+      state
+      isDraft
+      updatedAt
+      headRefName
+      headRefOid
+      headRepository { nameWithOwner }
+      mergeable
+      mergeStateStatus
+      isInMergeQueue
+      mergeQueueEntry {
+        id
+        state
+        headCommit {
+          oid
+          statusCheckRollup {
+            state
+          }
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              state
+            }
+          }
+        }
+      }
+      timelineItems(
+        last: 1
+        itemTypes: [
+          PULL_REQUEST_COMMIT
+          HEAD_REF_FORCE_PUSHED_EVENT
+          ADDED_TO_MERGE_QUEUE_EVENT
+          REMOVED_FROM_MERGE_QUEUE_EVENT
+        ]
+      ) {
+        nodes {
+          __typename
+          ... on RemovedFromMergeQueueEvent {
+            reason
+            beforeCommit {
+              oid
+              statusCheckRollup {
+                state
+              }
+            }
+          }
+        }
+      }"#;
+
 pub struct HttpGithubPollerClient {
     api_base: String,
     proxy_url: Option<String>,
@@ -160,64 +213,15 @@ impl HttpGithubPollerClient {
                 message: format!("invalid repository name: {repository}"),
             });
         };
-        let query = r#"query PrPollSingle($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      number
-      url
-      state
-      isDraft
-      updatedAt
-      headRefName
-      headRefOid
-      headRepository { nameWithOwner }
-      mergeable
-      mergeStateStatus
-      isInMergeQueue
-      mergeQueueEntry {
-        id
-        state
-        headCommit {
-          oid
-          statusCheckRollup {
-            state
-          }
-        }
-      }
-      commits(last: 1) {
-        nodes {
-          commit {
-            statusCheckRollup {
-              state
-            }
-          }
-        }
-      }
-      timelineItems(
-        last: 1
-        itemTypes: [
-          PULL_REQUEST_COMMIT
-          HEAD_REF_FORCE_PUSHED_EVENT
-          ADDED_TO_MERGE_QUEUE_EVENT
-          REMOVED_FROM_MERGE_QUEUE_EVENT
-        ]
-      ) {
-        nodes {
-          __typename
-          ... on RemovedFromMergeQueueEvent {
-            reason
-            beforeCommit {
-              oid
-              statusCheckRollup {
-                state
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}"#;
+        let query = format!(
+            "query PrPollSingle($owner: String!, $name: String!, $number: Int!) {{\n\
+               repository(owner: $owner, name: $name) {{\n\
+                 pullRequest(number: $number) {{\n\
+                   {PR_GRAPHQL_FIELDS}\n\
+                 }}\n\
+               }}\n\
+             }}"
+        );
         let payload = json!({
             "query": query,
             "variables": {
@@ -229,40 +233,7 @@ impl HttpGithubPollerClient {
         let url = format!("{}/graphql", self.api_base);
         let body =
             self.execute_json_request(reqwest::Method::POST, &url, Some(&payload), Some(token))?;
-        if let Some(errors) = body.get("errors").and_then(Value::as_array) {
-            for err in errors {
-                let err_type = err.get("type").and_then(Value::as_str).unwrap_or("");
-                let msg = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("GraphQL error")
-                    .to_string();
-                match err_type {
-                    "RATE_LIMITED" => {
-                        return Err(GithubPollError {
-                            kind: "rate_limited".to_string(),
-                            retry_after_ms: None,
-                            message: msg,
-                        });
-                    }
-                    "BAD_CREDENTIALS" | "UNAUTHENTICATED" | "FORBIDDEN" => {
-                        return Err(GithubPollError {
-                            kind: "auth".to_string(),
-                            retry_after_ms: None,
-                            message: msg,
-                        });
-                    }
-                    "NOT_FOUND" => {
-                        return Err(GithubPollError {
-                            kind: "not_found".to_string(),
-                            retry_after_ms: None,
-                            message: msg,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
+        check_graphql_errors(&body)?;
         let Some(node) = body.pointer("/data/repository/pullRequest") else {
             return Err(GithubPollError {
                 kind: "not_found".to_string(),
@@ -280,6 +251,146 @@ impl HttpGithubPollerClient {
         parse_graphql_pull_request_node(repository, pr_number, node)
     }
 
+    fn discover_pull_requests_graphql(
+        &self,
+        repository: &str,
+        branch: &str,
+        token: &str,
+    ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+        let Some((owner, name)) = repository.split_once('/') else {
+            return Err(GithubPollError {
+                kind: "decode".to_string(),
+                retry_after_ms: None,
+                message: format!("invalid repository name: {repository}"),
+            });
+        };
+        let query = format!(
+            "query PrDiscoverBranch($owner: String!, $name: String!, $branch: String!) {{\n\
+               repository(owner: $owner, name: $name) {{\n\
+                 dOpen: pullRequests(first: 1, states: [OPEN], headRefName: $branch, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ {PR_GRAPHQL_FIELDS} }} }}\n\
+                 dTerminal: pullRequests(first: 1, states: [MERGED, CLOSED], headRefName: $branch, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ {PR_GRAPHQL_FIELDS} }} }}\n\
+               }}\n\
+             }}"
+        );
+        let payload = json!({
+            "query": query,
+            "variables": {
+                "owner": owner,
+                "name": name,
+                "branch": branch,
+            }
+        });
+        let url = format!("{}/graphql", self.api_base);
+        let body =
+            self.execute_json_request(reqwest::Method::POST, &url, Some(&payload), Some(token))?;
+        check_graphql_errors(&body)?;
+        let Some(repo_node) = body.pointer("/data/repository").filter(|v| !v.is_null()) else {
+            return Err(GithubPollError {
+                kind: "not_found".to_string(),
+                retry_after_ms: None,
+                message: format!("repository {repository} not found in GraphQL response"),
+            });
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for pointer in ["/dOpen/nodes", "/dTerminal/nodes"] {
+            let Some(nodes) = repo_node.pointer(pointer).and_then(Value::as_array) else {
+                continue;
+            };
+            for node in nodes {
+                let Some(pr_num) = node
+                    .get("number")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                else {
+                    continue;
+                };
+                if let Ok(snap) = parse_graphql_pull_request_node(repository, pr_num, node)
+                    && snap.branch.as_deref() == Some(branch)
+                    && snap
+                        .head_repository
+                        .as_deref()
+                        .is_none_or(|hr| hr.eq_ignore_ascii_case(repository))
+                    && seen.insert(snap.pr_number)
+                {
+                    out.push(snap);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn discover_pull_requests_rest(
+        &self,
+        repository: &str,
+        branch: &str,
+        token: Option<&str>,
+    ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+        let Some((owner, _)) = repository.split_once('/') else {
+            return Err(GithubPollError {
+                kind: "decode".to_string(),
+                retry_after_ms: None,
+                message: format!("invalid repository name: {repository}"),
+            });
+        };
+        let head = encode_uri_component(&format!("{owner}:{branch}"));
+        let url = format!(
+            "{}/repos/{repository}/pulls?state=all&head={head}&sort=updated&direction=desc&per_page=10",
+            self.api_base
+        );
+        let body = self.execute_json_get(&url, token)?;
+        let Some(items) = body.as_array() else {
+            return Err(GithubPollError {
+                kind: "decode".to_string(),
+                retry_after_ms: None,
+                message: "GitHub REST pulls response was not an array".to_string(),
+            });
+        };
+        let mut newest_open: Option<GithubPullRequestSnapshot> = None;
+        let mut newest_terminal: Option<GithubPullRequestSnapshot> = None;
+        for item in items {
+            let Some(pr_num) = item
+                .get("number")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+            else {
+                continue;
+            };
+            let snap = parse_rest_pull_request_item(repository, pr_num, item);
+            if snap.branch.as_deref() != Some(branch) {
+                continue;
+            }
+            if snap
+                .head_repository
+                .as_deref()
+                .is_some_and(|hr| !hr.eq_ignore_ascii_case(repository))
+            {
+                continue;
+            }
+            let is_terminal = snap.merged || snap.state != "open";
+            let slot = if is_terminal {
+                &mut newest_terminal
+            } else {
+                &mut newest_open
+            };
+            if slot.as_ref().is_none_or(|cur| {
+                (snap.updated_at_ms, snap.pr_number) > (cur.updated_at_ms, cur.pr_number)
+            }) {
+                *slot = Some(snap);
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(open) = newest_open {
+            out.push(open);
+        }
+        if let Some(term) = newest_terminal
+            && out.iter().all(|s| s.pr_number != term.pr_number)
+        {
+            out.push(term);
+        }
+        Ok(out)
+    }
+
     fn fetch_pull_request_rest(
         &self,
         repository: &str,
@@ -288,67 +399,125 @@ impl HttpGithubPollerClient {
     ) -> Result<GithubPullRequestSnapshot, GithubPollError> {
         let url = format!("{}/repos/{repository}/pulls/{pr_number}", self.api_base);
         let body = self.execute_json_get(&url, token)?;
-        let state = body
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("open")
-            .to_string();
-        let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
-        let merged = body
-            .get("merged")
-            .and_then(Value::as_bool)
-            .unwrap_or_else(|| body.get("merged_at").is_some_and(|v| !v.is_null()));
-        let head_sha = body
-            .pointer("/head/sha")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let branch = body
-            .pointer("/head/ref")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let head_repository = body
-            .pointer("/head/repo/full_name")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let updated_at_ms = parse_rfc3339_ms(body.get("updated_at").and_then(Value::as_str))
-            .or_else(|| parse_rfc3339_ms(body.get("merged_at").and_then(Value::as_str)))
-            .unwrap_or(0);
-        let html_url = body
-            .get("html_url")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("https://github.com/{repository}/pull/{pr_number}"));
-        let merge_state = match body.get("mergeable_state").and_then(Value::as_str) {
-            Some("clean") => Some("c".to_string()),
-            Some("blocked") => Some("b".to_string()),
-            Some("dirty") => Some("d".to_string()),
-            Some("behind") => Some("h".to_string()),
-            Some("unstable") => Some("u".to_string()),
-            _ => {
-                if body.get("mergeable").and_then(Value::as_bool) == Some(false) {
-                    Some("d".to_string())
-                } else {
-                    None
+        Ok(parse_rest_pull_request_item(repository, pr_number, &body))
+    }
+}
+
+fn encode_uri_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn check_graphql_errors(body: &Value) -> Result<(), GithubPollError> {
+    if let Some(errors) = body.get("errors").and_then(Value::as_array) {
+        for err in errors {
+            let err_type = err.get("type").and_then(Value::as_str).unwrap_or("");
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("GraphQL error")
+                .to_string();
+            match err_type {
+                "RATE_LIMITED" => {
+                    return Err(GithubPollError {
+                        kind: "rate_limited".to_string(),
+                        retry_after_ms: None,
+                        message: msg,
+                    });
                 }
+                "BAD_CREDENTIALS" | "UNAUTHENTICATED" | "FORBIDDEN" => {
+                    return Err(GithubPollError {
+                        kind: "auth".to_string(),
+                        retry_after_ms: None,
+                        message: msg,
+                    });
+                }
+                "NOT_FOUND" => {
+                    return Err(GithubPollError {
+                        kind: "not_found".to_string(),
+                        retry_after_ms: None,
+                        message: msg,
+                    });
+                }
+                _ => {}
             }
-        };
-        Ok(GithubPullRequestSnapshot {
-            url: html_url,
-            repository: repository.to_string(),
-            pr_number,
-            state,
-            draft,
-            merged,
-            head_sha,
-            branch,
-            head_repository,
-            updated_at_ms,
-            ci_state: None,
-            merge_state,
-            queued_for_merge: false,
-            merge_queue_failure: None,
-        })
+        }
+    }
+    Ok(())
+}
+
+fn parse_rest_pull_request_item(
+    repository: &str,
+    pr_number: u64,
+    body: &Value,
+) -> GithubPullRequestSnapshot {
+    let state = body
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("open")
+        .to_string();
+    let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
+    let merged = body
+        .get("merged")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| body.get("merged_at").is_some_and(|v| !v.is_null()));
+    let head_sha = body
+        .pointer("/head/sha")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let branch = body
+        .pointer("/head/ref")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let head_repository = body
+        .pointer("/head/repo/full_name")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let updated_at_ms = parse_rfc3339_ms(body.get("updated_at").and_then(Value::as_str))
+        .or_else(|| parse_rfc3339_ms(body.get("merged_at").and_then(Value::as_str)))
+        .unwrap_or(0);
+    let html_url = body
+        .get("html_url")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("https://github.com/{repository}/pull/{pr_number}"));
+    let merge_state = match body.get("mergeable_state").and_then(Value::as_str) {
+        Some("clean") => Some("c".to_string()),
+        Some("blocked") => Some("b".to_string()),
+        Some("dirty") => Some("d".to_string()),
+        Some("behind") => Some("h".to_string()),
+        Some("unstable") => Some("u".to_string()),
+        _ => {
+            if body.get("mergeable").and_then(Value::as_bool) == Some(false) {
+                Some("d".to_string())
+            } else {
+                None
+            }
+        }
+    };
+    GithubPullRequestSnapshot {
+        url: html_url,
+        repository: repository.to_string(),
+        pr_number,
+        state,
+        draft,
+        merged,
+        head_sha,
+        branch,
+        head_repository,
+        updated_at_ms,
+        ci_state: None,
+        merge_state,
+        queued_for_merge: false,
+        merge_queue_failure: None,
     }
 }
 
@@ -593,6 +762,28 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
             }
         }
         self.fetch_pull_request_rest(repository, pr_number, token)
+    }
+
+    fn discover_pull_requests_by_branch(
+        &self,
+        repository: &str,
+        branch: &str,
+        token: Option<&str>,
+    ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+        let trimmed = branch.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+            match self.discover_pull_requests_graphql(repository, trimmed, tok) {
+                Ok(snaps) => return Ok(snaps),
+                Err(err) if matches!(err.kind.as_str(), "not_found" | "http") => {
+                    // Fall back to REST when talking to mock servers or endpoints without GraphQL.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.discover_pull_requests_rest(repository, trimmed, token)
     }
 
     fn fetch_workflow_runs(

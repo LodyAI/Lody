@@ -40,10 +40,10 @@ use url::Url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS: i64 = 10_000;
-const CREDENTIAL_RETRY_MS: i64 = 60_000;
+pub(crate) const CREDENTIAL_RETRY_MS: i64 = 60_000;
 const MAX_SAME_ORIGIN_REDIRECTS: usize = 5;
 const MAX_STATUS_IIDS_PER_BATCH: usize = 30;
-const MAX_HOST_CONCURRENCY: usize = 8;
+pub(crate) const MAX_HOST_CONCURRENCY: usize = 8;
 const MAX_PROJECT_ID_CACHE_ENTRIES: usize = 500;
 const PROJECT_ID_CACHE_TTL_MS: i64 = 10 * 60_000;
 const MAX_RECHECK_STATE_ENTRIES: usize = 500;
@@ -105,6 +105,18 @@ pub struct GitLabMrObservation {
 #[derive(Debug, Clone)]
 pub enum GitLabBatchOutcome {
     Success(HashMap<u64, Option<GitLabMrObservation>>),
+    RateLimited {
+        retry_after_ms: Option<i64>,
+        message: String,
+    },
+    RepoNotFoundOrForbidden(String),
+    TokenInvalid(String),
+    NetworkError(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum GitLabDiscoveryOutcome {
+    Success(HashMap<String, Vec<GitLabMrObservation>>),
     RateLimited {
         retry_after_ms: Option<i64>,
         message: String,
@@ -310,6 +322,315 @@ impl GitLabMrPollerClient {
         }
         self.execute_batch_rest(instance, repo_path, token, status_iids, now_ms)
             .await
+    }
+
+    pub async fn execute_discovery_batch(
+        &self,
+        instance: &GitLabInstanceConfig,
+        repo_path: &str,
+        token: &str,
+        branches: &[String],
+        now_ms: i64,
+    ) -> GitLabDiscoveryOutcome {
+        if branches.is_empty() {
+            return GitLabDiscoveryOutcome::Success(HashMap::new());
+        }
+        let use_rest = self
+            .state
+            .lock()
+            .rest_fallback_instances
+            .contains(&instance.id);
+        if !use_rest {
+            match self
+                .execute_discovery_graphql(instance, repo_path, token, branches, now_ms, false)
+                .await
+            {
+                Ok(outcome) => return outcome,
+                Err(()) => {
+                    self.state
+                        .lock()
+                        .rest_fallback_instances
+                        .insert(instance.id.clone());
+                }
+            }
+        }
+        self.execute_discovery_rest(instance, repo_path, token, branches, now_ms)
+            .await
+    }
+
+    fn execute_discovery_graphql<'a>(
+        &'a self,
+        instance: &'a GitLabInstanceConfig,
+        repo_path: &'a str,
+        token: &'a str,
+        branches: &'a [String],
+        now_ms: i64,
+        retried_omit: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<GitLabDiscoveryOutcome, ()>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let client = match self.client_for_instance(instance) {
+                Ok(c) => c,
+                Err(msg) => return Ok(GitLabDiscoveryOutcome::NetworkError(msg)),
+            };
+            let omit = self
+                .state
+                .lock()
+                .omitted_graphql_fields
+                .get(&instance.id)
+                .cloned()
+                .unwrap_or_default();
+            let mr_fields = build_mr_graphql_fields(&omit);
+            let open_limit = (branches.len() * 3).min(40);
+            let terminal_limit = (branches.len() * 2).min(20);
+            let query = format!(
+                "query LodyGitLabDiscover($fullPath: ID!, $discoveryBranches: [String!]) {{\n\
+                   project(fullPath: $fullPath) {{\n\
+                     id\n\
+                     fullPath\n\
+                     dOpen: mergeRequests(sourceBranches: $discoveryBranches, state: opened, first: {open_limit}, sort: UPDATED_DESC) {{ nodes {{ {mr_fields} }} }}\n\
+                     dMerged: mergeRequests(sourceBranches: $discoveryBranches, state: merged, first: {terminal_limit}, sort: UPDATED_DESC) {{ nodes {{ {mr_fields} }} }}\n\
+                     dClosed: mergeRequests(sourceBranches: $discoveryBranches, state: closed, first: {terminal_limit}, sort: UPDATED_DESC) {{ nodes {{ {mr_fields} }} }}\n\
+                   }}\n\
+                 }}"
+            );
+            let headers = match build_headers(token, true) {
+                Ok(h) => h,
+                Err(msg) => return Ok(GitLabDiscoveryOutcome::NetworkError(msg)),
+            };
+            let url = format!("{}/api/graphql", instance.base_url.trim_end_matches('/'));
+            let resp = match client
+                .post(&url)
+                .headers(headers)
+                .json(&json!({
+                    "query": query,
+                    "variables": {
+                        "fullPath": repo_path,
+                        "discoveryBranches": branches,
+                    }
+                }))
+                .timeout(self.timeout)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => return Ok(GitLabDiscoveryOutcome::NetworkError(err.to_string())),
+            };
+            let status = resp.status().as_u16();
+            let resp_headers = resp.headers().clone();
+            if !(200..300).contains(&status) {
+                return match classify_http_error(
+                    status,
+                    &resp_headers,
+                    "GraphQL",
+                    repo_path,
+                    now_ms,
+                ) {
+                    GraphQlOutcome::FallbackToRest => Err(()),
+                    GraphQlOutcome::Done(o) => Ok(batch_to_discovery_error(o)),
+                };
+            }
+            let body: Value = match resp.json().await {
+                Ok(val) => val,
+                Err(err) => {
+                    return Ok(GitLabDiscoveryOutcome::NetworkError(format!(
+                        "Invalid GitLab GraphQL JSON: {err}"
+                    )));
+                }
+            };
+            if let Some(errors) = body.get("errors").and_then(Value::as_array)
+                && !errors.is_empty()
+            {
+                let missing_optional = extract_missing_optional_fields(errors);
+                if !missing_optional.is_empty() && !retried_omit {
+                    {
+                        let mut guard = self.state.lock();
+                        let entry = guard
+                            .omitted_graphql_fields
+                            .entry(instance.id.clone())
+                            .or_default();
+                        for field in missing_optional {
+                            entry.insert(field);
+                        }
+                    }
+                    return self
+                        .execute_discovery_graphql(
+                            instance, repo_path, token, branches, now_ms, true,
+                        )
+                        .await;
+                }
+                if is_graphql_complexity_error(errors) || is_graphql_schema_incompatibility(errors)
+                {
+                    return Err(());
+                }
+                let first_msg = errors
+                    .first()
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("GitLab GraphQL error");
+                let lower = first_msg.to_ascii_lowercase();
+                if lower.contains("unauthorized")
+                    || lower.contains("invalid token")
+                    || lower.contains("not logged in")
+                {
+                    return Ok(GitLabDiscoveryOutcome::TokenInvalid(first_msg.to_owned()));
+                }
+                if body.pointer("/data/project").is_none_or(Value::is_null) {
+                    return Ok(GitLabDiscoveryOutcome::NetworkError(first_msg.to_owned()));
+                }
+            }
+            let Some(project) = body.pointer("/data/project").filter(|v| !v.is_null()) else {
+                return Ok(GitLabDiscoveryOutcome::RepoNotFoundOrForbidden(format!(
+                    "GitLab project not found or inaccessible: {repo_path}"
+                )));
+            };
+            if let Some(pid) = project.get("id") {
+                self.remember_project_id(&instance.id, repo_path, pid, now_ms);
+            }
+            let (Some(open_nodes), Some(merged_nodes), Some(closed_nodes)) = (
+                project.pointer("/dOpen/nodes").and_then(Value::as_array),
+                project.pointer("/dMerged/nodes").and_then(Value::as_array),
+                project.pointer("/dClosed/nodes").and_then(Value::as_array),
+            ) else {
+                return Ok(GitLabDiscoveryOutcome::NetworkError(
+                    "GitLab GraphQL discovery nodes missing".to_owned(),
+                ));
+            };
+            let expected_repo = repo_path.trim().trim_matches('/').to_ascii_lowercase();
+            let same_repo = |obs: &GitLabMrObservation| -> bool {
+                obs.head_repository
+                    .as_deref()
+                    .is_none_or(|hr| hr.eq_ignore_ascii_case(&expected_repo))
+            };
+            let mut open_by_branch: HashMap<String, Vec<GitLabMrObservation>> = HashMap::new();
+            for node in open_nodes {
+                if let Some(obs) = parse_graphql_mr_node(node)
+                    && same_repo(&obs)
+                {
+                    open_by_branch
+                        .entry(obs.head_ref_name.clone())
+                        .or_default()
+                        .push(obs);
+                }
+            }
+            let mut term_by_branch: HashMap<String, Vec<GitLabMrObservation>> = HashMap::new();
+            for node in merged_nodes.iter().chain(closed_nodes.iter()) {
+                if let Some(obs) = parse_graphql_mr_node(node)
+                    && same_repo(&obs)
+                {
+                    term_by_branch
+                        .entry(obs.head_ref_name.clone())
+                        .or_default()
+                        .push(obs);
+                }
+            }
+            let mut by_branch = HashMap::new();
+            for branch in branches {
+                let mut prs = Vec::new();
+                if let Some(mut open_list) = open_by_branch.remove(branch) {
+                    open_list.sort_by_key(|o| std::cmp::Reverse((o.updated_at_ms, o.iid)));
+                    if let Some(first) = open_list.into_iter().next() {
+                        prs.push(first);
+                    }
+                }
+                if let Some(mut term_list) = term_by_branch.remove(branch) {
+                    term_list.sort_by_key(|o| std::cmp::Reverse((o.updated_at_ms, o.iid)));
+                    if let Some(first) = term_list.into_iter().next()
+                        && prs.iter().all(|o| o.url != first.url)
+                    {
+                        prs.push(first);
+                    }
+                }
+                by_branch.insert(branch.clone(), prs);
+            }
+            Ok(GitLabDiscoveryOutcome::Success(by_branch))
+        })
+    }
+
+    async fn execute_discovery_rest(
+        &self,
+        instance: &GitLabInstanceConfig,
+        repo_path: &str,
+        token: &str,
+        branches: &[String],
+        now_ms: i64,
+    ) -> GitLabDiscoveryOutcome {
+        let client = match self.client_for_instance(instance) {
+            Ok(c) => c,
+            Err(msg) => return GitLabDiscoveryOutcome::NetworkError(msg),
+        };
+        let headers = match build_headers(token, false) {
+            Ok(h) => h,
+            Err(msg) => return GitLabDiscoveryOutcome::NetworkError(msg),
+        };
+        let base_api = format!(
+            "{}/merge_requests",
+            self.resolve_project_api_base(instance, repo_path, now_ms)
+        );
+        let mut by_branch = HashMap::new();
+        for branch in branches {
+            let encoded = encode_uri_component(branch);
+            let mut prs = Vec::new();
+            let mut seen = HashSet::new();
+            for (state, per_page) in [("opened", 1), ("all", 2)] {
+                let url = format!(
+                    "{base_api}?scope=all&state={state}&source_branch={encoded}&order_by=updated_at&sort=desc&per_page={per_page}"
+                );
+                let resp = match client
+                    .get(&url)
+                    .headers(headers.clone())
+                    .timeout(self.timeout)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => return GitLabDiscoveryOutcome::NetworkError(err.to_string()),
+                };
+                let status = resp.status().as_u16();
+                let resp_headers = resp.headers().clone();
+                if !(200..300).contains(&status) {
+                    return match classify_http_error(
+                        status,
+                        &resp_headers,
+                        "REST",
+                        repo_path,
+                        now_ms,
+                    ) {
+                        GraphQlOutcome::Done(o) => batch_to_discovery_error(o),
+                        GraphQlOutcome::FallbackToRest => GitLabDiscoveryOutcome::NetworkError(
+                            format!("GitLab REST HTTP {status}"),
+                        ),
+                    };
+                }
+                let items: Vec<Value> = match resp.json().await {
+                    Ok(Value::Array(arr)) => arr,
+                    Ok(_) => {
+                        return GitLabDiscoveryOutcome::NetworkError(
+                            "GitLab REST MR discovery response was not an array".to_owned(),
+                        );
+                    }
+                    Err(err) => {
+                        return GitLabDiscoveryOutcome::NetworkError(format!(
+                            "Invalid GitLab REST JSON: {err}"
+                        ));
+                    }
+                };
+                for item in &items {
+                    if let Some(pid) = item.get("project_id") {
+                        self.remember_project_id(&instance.id, repo_path, pid, now_ms);
+                    }
+                    if let Some(obs) = parse_rest_mr_item(item)
+                        && obs.head_ref_name == *branch
+                        && seen.insert(obs.url.clone())
+                    {
+                        prs.push(obs);
+                    }
+                }
+            }
+            by_branch.insert(branch.clone(), prs);
+        }
+        GitLabDiscoveryOutcome::Success(by_branch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -870,7 +1191,7 @@ pub fn parse_gitlab_mr_url(
     })
 }
 
-fn resolve_gitlab_instance(
+pub(crate) fn resolve_gitlab_instance(
     base_url: &str,
     entries: &[GitLabInstanceConfig],
 ) -> Option<GitLabInstanceConfig> {
@@ -1348,7 +1669,7 @@ pub fn parse_rest_mr_item(item: &Value) -> Option<GitLabMrObservation> {
     )
 }
 
-fn known_gitlab_instances(runtime: &DaemonRuntime) -> Vec<GitLabInstanceConfig> {
+pub(crate) fn known_gitlab_instances(runtime: &DaemonRuntime) -> Vec<GitLabInstanceConfig> {
     let Some(data_dir) = runtime.project_catalog_data_dir.clone() else {
         return Vec::new();
     };
@@ -1360,11 +1681,15 @@ fn known_gitlab_instances(runtime: &DaemonRuntime) -> Vec<GitLabInstanceConfig> 
         .collect()
 }
 
-fn gitlab_scope_key(instance_id: &str, workspace_id: &WorkspaceId, owner_user_id: &str) -> String {
+pub(crate) fn gitlab_scope_key(
+    instance_id: &str,
+    workspace_id: &WorkspaceId,
+    owner_user_id: &str,
+) -> String {
     format!("gitlab:{instance_id}:{}:{owner_user_id}", workspace_id.0)
 }
 
-fn gitlab_lane_key(scope_key: &str, repo_path: &str) -> String {
+pub(crate) fn gitlab_lane_key(scope_key: &str, repo_path: &str) -> String {
     format!("{scope_key}:{}", repo_path.to_ascii_lowercase())
 }
 
@@ -1504,6 +1829,9 @@ pub async fn collect_workspace_gitlab_mr_poll_targets(
                 linked_pull_requests: m.linked_pull_requests,
                 unlinked_pr_keys: Default::default(),
                 pr_link_raw_keys: Vec::new(),
+                discovery_branch: None,
+                local_project_id: None,
+                discovery_repos: Vec::new(),
             });
         }
     }
@@ -1542,7 +1870,27 @@ pub async fn collect_workspace_gitlab_mr_poll_targets(
     targets
 }
 
-fn batch_error_to_poll_error(outcome: &GitLabBatchOutcome) -> GithubPollError {
+fn batch_to_discovery_error(outcome: GitLabBatchOutcome) -> GitLabDiscoveryOutcome {
+    match outcome {
+        GitLabBatchOutcome::RateLimited {
+            retry_after_ms,
+            message,
+        } => GitLabDiscoveryOutcome::RateLimited {
+            retry_after_ms,
+            message,
+        },
+        GitLabBatchOutcome::RepoNotFoundOrForbidden(msg) => {
+            GitLabDiscoveryOutcome::RepoNotFoundOrForbidden(msg)
+        }
+        GitLabBatchOutcome::TokenInvalid(msg) => GitLabDiscoveryOutcome::TokenInvalid(msg),
+        GitLabBatchOutcome::NetworkError(msg) => GitLabDiscoveryOutcome::NetworkError(msg),
+        GitLabBatchOutcome::Success(_) => {
+            GitLabDiscoveryOutcome::NetworkError("unexpected success".to_owned())
+        }
+    }
+}
+
+pub(crate) fn batch_error_to_poll_error(outcome: &GitLabBatchOutcome) -> GithubPollError {
     match outcome {
         GitLabBatchOutcome::RateLimited {
             retry_after_ms,
@@ -2072,24 +2420,44 @@ impl GitLabBgPoller {
                 wake_on_finish: None,
             };
             let mr_targets = collect_workspace_gitlab_mr_poll_targets(&rt, &ws).await;
-            if cancel.is_cancelled() || mr_targets.is_empty() {
-                // Recheck on the attempt floor without waking immediately to avoid spinning.
+            if cancel.is_cancelled() {
                 guard.next_due_at_ms =
                     Some(now_ms.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS));
                 return;
             }
             let poll_now = rt.deps.clock.now_epoch_ms().as_i64();
-            let next_due = match poll_gitlab_targets(&rt, &mr_targets, poll_now).await {
-                Ok(summary) => summary
-                    .next_due_at_ms
-                    .unwrap_or_else(|| poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS))
-                    .max(poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)),
-                Err(err) => {
-                    Err::<(), _>(err).log_warn_if_err("gitlab_mr_poller.background_pass");
-                    poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)
+            let mut next_due = if mr_targets.is_empty() {
+                None
+            } else {
+                match poll_gitlab_targets(&rt, &mr_targets, poll_now).await {
+                    Ok(summary) => summary.next_due_at_ms,
+                    Err(err) => {
+                        Err::<(), _>(err).log_warn_if_err("gitlab_mr_poller.background_pass");
+                        None
+                    }
                 }
             };
-            guard.next_due_at_ms = Some(next_due);
+            if !cancel.is_cancelled() {
+                match crate::pr_poller_runner::pr_branch_discovery::discover_gitlab_branches(
+                    &rt, &ws, poll_now,
+                )
+                .await
+                {
+                    Ok(summary) => {
+                        if let Some(due) = summary.next_due_at_ms {
+                            next_due = Some(next_due.map_or(due, |cur| cur.min(due)));
+                        }
+                    }
+                    Err(err) => {
+                        Err::<(), _>(err).log_warn_if_err("gitlab_mr_poller.branch_discovery");
+                    }
+                }
+            }
+            guard.next_due_at_ms = Some(
+                next_due
+                    .unwrap_or_else(|| poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS))
+                    .max(poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)),
+            );
             if !cancel.is_cancelled() {
                 guard.wake_on_finish = Some(wake);
             }

@@ -994,6 +994,18 @@ pub struct MachineSessionLifecycleScan {
     pub tombstoned: Vec<LoroMetaSessionInfo>,
 }
 
+/// Repository + runtime branch eligible for PR/MR branch discovery.
+/// `branch` is ALWAYS the session's `branchName` (or member `branch` for Project groups), never `baseBranch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePrDiscoveryRepo {
+    #[serde(default)]
+    pub member_id: Option<String>,
+    pub provider: String,
+    pub base_url: String,
+    pub repo_path: String,
+    pub branch: String,
+}
+
 /// Slim PR-polling projection for one active, non-archived, machine-owned session in Meta.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinePrPollSessionMeta {
@@ -1004,6 +1016,12 @@ pub struct MachinePrPollSessionMeta {
     pub linked_pull_requests: Vec<SessionPullRequestLink>,
     pub unlinked_pr_keys: std::collections::BTreeSet<String>,
     pub pr_link_raw_keys: Vec<String>,
+    #[serde(default)]
+    pub discovery_branch: Option<String>,
+    #[serde(default)]
+    pub local_project_id: Option<String>,
+    #[serde(default)]
+    pub discovery_repos: Vec<MachinePrDiscoveryRepo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
