@@ -1444,6 +1444,7 @@ impl LoroSessionRunner {
             is_roost,
             &sink,
             slot,
+            &self.shutdown_token,
         )
         .await
         {

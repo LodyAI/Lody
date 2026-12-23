@@ -463,6 +463,18 @@ pub trait BackendPort: Send + Sync {
         Err(PortError::capability_unavailable("githubRepositoryCatalog"))
     }
 
+    /// The shared `setup` or `cleanup` script configuration of an enabled repository. Only the
+    /// worktree script runner may ask; discovery never exposes scripts.
+    fn github_worktree_script(
+        &self,
+        _workspace: &WorkspaceId,
+        _requester: &UserId,
+        _repo: &str,
+        _phase: &str,
+    ) -> PortResult<Option<serde_json::Value>> {
+        Err(PortError::capability_unavailable("githubRepositoryCatalog"))
+    }
+
     fn profile(&self) -> &BackendProfile;
     fn capabilities(&self) -> &CapabilitySet {
         &self.profile().discovery.capabilities

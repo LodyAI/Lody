@@ -1,3 +1,5 @@
+mod worktree_script;
+
 use crate::parse_agent_config_record;
 #[path = "session_config_resolution.rs"]
 pub(crate) mod session_config_resolution;

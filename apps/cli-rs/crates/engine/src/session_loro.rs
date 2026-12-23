@@ -617,6 +617,7 @@ mod prepared_history;
 mod queue;
 mod subagent_events;
 mod system_notice;
+mod worktree_script;
 mod write;
 
 pub(crate) use admission::{read_pending_loro_session_turns, rpc_turn_state};
@@ -1559,6 +1560,10 @@ fn mutate_roost_session_entries_locked(
             },
             doc_guard,
         ),
+        LoroSessionDocMutation::UpsertWorktreeScript { entry, .. } => {
+            roost_upsert_raw_entry_locked(hub, workspace_id, session_id, entry, doc_guard)?;
+            Ok(None)
+        }
         LoroSessionDocMutation::UpsertSystemNotice {
             notice_id, entry, ..
         } => retry_roost_locked_write(
@@ -2295,6 +2300,12 @@ pub(crate) fn mutate_loro_session_doc(
                 append_streaming_text_item(&map, "text", text)?;
                 returned_id = Some(continuation_turn_id.clone());
             }
+        }
+        LoroSessionDocMutation::UpsertWorktreeScript {
+            entry,
+            before_turn_id,
+        } => {
+            worktree_script::upsert(&history, entry, before_turn_id.as_deref())?;
         }
         LoroSessionDocMutation::UpsertSystemNotice {
             notice_id,
