@@ -770,6 +770,7 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
             switch_policy: SwitchPolicy::Immediate,
         }),
         last_outcome: None,
+        supervisor_pid: None,
     };
     save_runner_state(&data_dir, &state).unwrap();
 
@@ -1253,6 +1254,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
                 reason: None,
                 recorded_at_ms: 1_760_000_000_000,
             }),
+            supervisor_pid: None,
         },
     )
     .unwrap();

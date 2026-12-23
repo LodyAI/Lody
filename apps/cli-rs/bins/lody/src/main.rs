@@ -740,6 +740,12 @@ fn start_paired_daemon(
     }
 }
 
+fn daemon_version() -> &'static str {
+    option_env!("LODY_BUILD_RELEASE_VERSION")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (cli_log_level, cli_args) = match doctor::extract_global_log_level(&args) {
@@ -780,7 +786,7 @@ fn main() -> ExitCode {
             }
         };
         if p == DispatchPlan::PrintVersion {
-            println!("lody {}", env!("CARGO_PKG_VERSION"));
+            println!("lody {}", daemon_version());
             return ExitCode::SUCCESS;
         }
         Some(p)
@@ -1016,7 +1022,7 @@ fn main() -> ExitCode {
             match run_daemon_runner_foreground(
                 &effective_data_dir,
                 &current_exe,
-                env!("CARGO_PKG_VERSION"),
+                daemon_version(),
                 clock.as_ref(),
             ) {
                 Ok(()) => {
@@ -1240,7 +1246,7 @@ fn main() -> ExitCode {
                     &effective_data_dir,
                     &home_dir,
                     host_env.platform.namespace(),
-                    env!("CARGO_PKG_VERSION"),
+                    daemon_version(),
                     !host_env.mcp_http_disabled,
                     svc,
                     Some(data_plane),

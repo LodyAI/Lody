@@ -708,21 +708,40 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
     if probe_live_daemon(data_dir).is_some() {
         return Ok(());
     }
+    // Never spawn a second runner while an existing runner still supervises this data dir.
+    if runner::live_runner_pid(data_dir).is_some() {
+        let started = clock.now_monotonic_ms();
+        while clock.now_monotonic_ms().elapsed_since(started) < 15_000 {
+            if probe_live_daemon(data_dir).is_some() {
+                return Ok(());
+            }
+            if runner::live_runner_pid(data_dir).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if probe_live_daemon(data_dir).is_some() {
+            return Ok(());
+        }
+        if runner::live_runner_pid(data_dir).is_some() {
+            return Err("timed out waiting for existing lody daemon runner readiness".to_string());
+        }
+    }
     let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
     #[cfg(windows)]
     {
-        lody_win_pipe_acl::spawn_detached_nul_stdio(&exe, &["daemon", "run"])
-            .map_err(|e| format!("spawn daemon run: {e}"))?;
+        lody_win_pipe_acl::spawn_detached_nul_stdio(&exe, &["daemon", "runner"])
+            .map_err(|e| format!("spawn daemon runner: {e}"))?;
     }
     #[cfg(not(windows))]
     {
         Command::new(exe)
-            .args(["daemon", "run"])
+            .args(["daemon", "runner"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("spawn daemon run: {e}"))?;
+            .map_err(|e| format!("spawn daemon runner: {e}"))?;
     }
 
     let started = clock.now_monotonic_ms();
@@ -735,34 +754,47 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
     Err("timed out waiting for background lody daemon readiness".to_string())
 }
 
-/// Stops the daemon `data_dir` records. A record whose process is gone is what a crash leaves
-/// behind: it counts as stopped and is removed. A live daemon that does not stop is an error.
+/// Stops the daemon `data_dir` records and any live runner supervising it. A record whose process
+/// is gone counts as stopped and is removed. A live daemon or runner that does not stop is an error.
 pub fn stop_running_daemon(data_dir: &Path, clock: &dyn ClockPort) -> Result<(), String> {
-    let Some(meta) = DaemonRunMetadata::read(data_dir) else {
-        return Ok(());
-    };
-    lody_telemetry::ResultObserveExt::log_debug_if_err(
-        send_unix_http(
-            Path::new(&meta.control_socket_path),
-            "POST",
-            "/daemon-shutdown",
-            meta.token.as_deref(),
-            Some(&json!({})),
-        ),
-        "entry.stop_daemon_request",
-    );
-    let started = clock.now_monotonic_ms();
-    while clock.now_monotonic_ms().elapsed_since(started) < 10_000 {
-        if !DaemonRunMetadata::file_path(data_dir).exists() && probe_live_daemon(data_dir).is_none()
-        {
-            return Ok(());
+    let runner_pid = runner::live_runner_pid(data_dir);
+    let meta = DaemonRunMetadata::read(data_dir);
+    let mut signal_runner_immediately = meta.is_none();
+    if let Some(meta) = meta {
+        lody_telemetry::ResultObserveExt::log_debug_if_err(
+            send_unix_http(
+                Path::new(&meta.control_socket_path),
+                "POST",
+                "/daemon-shutdown",
+                meta.token.as_deref(),
+                Some(&json!({})),
+            ),
+            "entry.stop_daemon_request",
+        );
+        let started = clock.now_monotonic_ms();
+        let mut child_stopped = false;
+        while clock.now_monotonic_ms().elapsed_since(started) < 10_000 {
+            if !DaemonRunMetadata::file_path(data_dir).exists()
+                && probe_live_daemon(data_dir).is_none()
+            {
+                child_stopped = true;
+                break;
+            }
+            if daemon_lifecycle::clear_record_of_dead_daemon(&meta, data_dir)? {
+                child_stopped = true;
+                signal_runner_immediately = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
-        if daemon_lifecycle::clear_record_of_dead_daemon(&meta, data_dir)? {
-            return Ok(());
+        if !child_stopped {
+            return Err("timed out waiting for running lody daemon to stop".to_string());
         }
-        std::thread::sleep(Duration::from_millis(25));
     }
-    Err("timed out waiting for running lody daemon to stop".to_string())
+    if let Some(pid) = runner_pid {
+        runner::stop_runner_pid(data_dir, pid, signal_runner_immediately, clock)?;
+    }
+    Ok(())
 }
 
 pub fn run_mcp_stdio_bridge(
