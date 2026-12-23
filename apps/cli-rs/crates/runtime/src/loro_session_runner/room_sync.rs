@@ -225,9 +225,25 @@ impl LoroSessionRunner {
                         self.notify_room(
                             &workspace_id.0,
                             DataPlaneRoom::FlockDoc {
-                                flock_doc_id: expected_mf,
+                                flock_doc_id: expected_mf.clone(),
                             },
                         );
+                    }
+                    {
+                        let dp_a = Arc::clone(&self.data_plane);
+                        let ws_a = workspace_id.clone();
+                        if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
+                            dp_a.republish_machine_agents(&ws_a)
+                        })
+                        .await
+                        {
+                            self.notify_room(
+                                &workspace_id.0,
+                                DataPlaneRoom::FlockDoc {
+                                    flock_doc_id: expected_mf,
+                                },
+                            );
+                        }
                     }
                     process_delete_local_project_commands(self, &workspace_id).await;
                     crate::managed_profile::schedule_workspace_profile_reconcile_parts(

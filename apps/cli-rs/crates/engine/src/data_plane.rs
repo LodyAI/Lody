@@ -2493,6 +2493,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::read_mq_entries(self, workspace_id, session_id)
     }
 
+    fn republish_machine_agents(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+        LoroEngineHub::republish_machine_agents(self, workspace_id)
+    }
+
     fn repair_user_turn_status_if_matches(
         &self,
         workspace_id: &WorkspaceId,

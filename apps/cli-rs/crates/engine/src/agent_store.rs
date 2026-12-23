@@ -965,6 +965,20 @@ impl LoroEngineHub {
                 }
             }
         };
+        let _changed = self.publish_agent_store_to_flock(ws, &room, store)?;
+        if !published_capabilities.is_empty() {
+            self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
+        }
+        Ok(result)
+    }
+
+    fn publish_agent_store_to_flock(
+        &self,
+        ws: &WorkspaceId,
+        room: &RoomKey,
+        store: &AgentStore,
+    ) -> PortResult<bool> {
+        let mut changed = false;
         for family in ["agentConfig", "providerSetup"] {
             let mut desired = Rows::new();
             for r in &store.rows {
@@ -980,25 +994,117 @@ impl LoroEngineHub {
                 }
                 desired.insert(id.into(), v);
             }
-            for (key, old) in self.flock_scan_prefix(ws, &room, &[family])? {
+            for (key, old) in self.flock_scan_prefix(ws, room, &[family])? {
                 let Some(id) = key.get(1) else { continue };
                 match desired.remove(id) {
-                    Some(v) if old != v => self.flock_put(ws, &room, &[family, id], &v)?,
+                    Some(v) if old != v => {
+                        self.flock_put(ws, room, &[family, id], &v)?;
+                        changed = true;
+                    }
                     None if store.deleted.contains(id)
                         || store.get("agentConfig", id).is_some() =>
                     {
-                        self.flock_delete(ws, &room, &[family, id])?
+                        self.flock_delete(ws, room, &[family, id])?;
+                        changed = true;
                     }
                     _ => {}
                 }
             }
             for (id, v) in desired {
-                self.flock_put(ws, &room, &[family, &id], &v)?;
+                self.flock_put(ws, room, &[family, &id], &v)?;
+                changed = true;
             }
         }
-        if !published_capabilities.is_empty() {
-            self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
+        Ok(changed)
+    }
+
+    /// Re-publishes this machine's authoritative private Agent store rows into
+    /// `<ws>:mf:<mid>` whenever another client altered or removed them.
+    /// Mirrors TS `WorkspaceDocument.publishMachineAgents()`.
+    pub(crate) fn republish_machine_agents(&self, ws: &WorkspaceId) -> PortResult<bool> {
+        if !self.can_use_agent_store(ws) || self.data_dir().is_none() {
+            return Ok(false);
         }
-        Ok(result)
+        let room = RoomKey::flock(format!("{}:mf:{}", ws.0, self.machine_id().0));
+        let Some(store_snapshot) = self.with_migrated_owner_store(ws, Clone::clone)? else {
+            return Ok(false);
+        };
+        self.publish_agent_store_to_flock(ws, &room, &store_snapshot)
+    }
+}
+
+#[cfg(test)]
+mod republish_tests {
+    use super::*;
+    use lody_ports::MachineId;
+    use serde_json::json;
+
+    #[test]
+    fn republish_machine_agents_restores_tampered_and_deleted_shared_rows_idempotently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-pub".into())).expect("open hub");
+        let ws = WorkspaceId("local".into());
+        let mf_room = RoomKey::flock("local:mf:m-pub");
+
+        let save = hub
+            .control_agents(
+                &ws,
+                json!({
+                    "action": "save",
+                    "operationId": "11111111-1111-4111-8111-111111111111",
+                    "expectedRevision": null,
+                    "_now": 1000,
+                    "config": {
+                        "id": "agent-1",
+                        "name": "My Claude",
+                        "cliType": "builtin",
+                        "agentType": "claude",
+                        "machineId": "m-pub",
+                        "env": { "ANTHROPIC_API_KEY": "sk-secret" }
+                    }
+                }),
+            )
+            .expect("save agent");
+        assert_eq!(save["ok"], true);
+
+        // Already in sync -> no-op.
+        assert!(!hub.republish_machine_agents(&ws).expect("idempotent"));
+
+        // Simulate another client tampering with the published display row.
+        hub.flock_put(
+            &ws,
+            &mf_room,
+            &["agentConfig", "agent-1"],
+            &json!({ "id": "agent-1", "name": "Tampered" }),
+        )
+        .expect("tamper");
+        assert!(
+            hub.republish_machine_agents(&ws)
+                .expect("republish after tamper")
+        );
+        let restored = hub
+            .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-1"])
+            .expect("read")
+            .expect("row present");
+        assert_eq!(restored["name"], "My Claude");
+        assert!(
+            restored["env"].get("ANTHROPIC_API_KEY").is_none(),
+            "published row must strip secret env values"
+        );
+
+        // Simulate another client deleting the published row.
+        hub.flock_delete(&ws, &mf_room, &["agentConfig", "agent-1"])
+            .expect("delete");
+        assert!(
+            hub.republish_machine_agents(&ws)
+                .expect("republish after delete")
+        );
+        assert!(
+            hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-1"])
+                .expect("read")
+                .is_some()
+        );
+        // Second call is a no-op.
+        assert!(!hub.republish_machine_agents(&ws).expect("idempotent 2"));
     }
 }
