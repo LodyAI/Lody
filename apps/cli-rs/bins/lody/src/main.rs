@@ -806,6 +806,61 @@ fn main() -> ExitCode {
     let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
     let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
     #[cfg(feature = "connected")]
+    if matches!(
+        &plan,
+        Some(DispatchPlan::RunDaemonForeground {
+            paired_workspace: None,
+            ..
+        })
+    ) {
+        let cloud_env = cloud_env_from_host(&host_env);
+        if cloud_env.is_cloud_platform {
+            let net = lody_ports::BackendNetworkPolicy {
+                custom_ca_bundle_path: env_ca_bundle_path(&host_env),
+                https_proxy: cloud_env.https_proxy.clone(),
+                no_proxy: cloud_env.no_proxy.clone(),
+                connect_timeout_ms: Some(10_000),
+            };
+            if let Ok(endpoints) = lody_backend::resolve_cloud_auth_endpoints(
+                &host_env.data_dir,
+                &cloud_env,
+                None,
+                net.clone(),
+                net,
+            ) {
+                match lody_backend::apply_pending_machine_identity_restore(
+                    &endpoints.effective_data_dir,
+                    Some(&endpoints.site_url),
+                    &endpoints.network,
+                    false,
+                ) {
+                    Ok(Some(restored_id)) => {
+                        if let Err(err) = build_identity_store(
+                            &host_env,
+                            &endpoints.effective_data_dir,
+                            endpoints.has_isolated_backend_profile,
+                            Arc::clone(&clock),
+                        )
+                        .persist_machine_id(&lody_ports::MachineId(restored_id), true)
+                        {
+                            eprintln!(
+                                "warning: restored machine-id anchor refresh failed: {}",
+                                err.message
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "Machine identity restore could not finish. Its intent and available recovery files are retained; inspect this error before changing credentials. {err}"
+                        );
+                        return ExitCode::from(err.startup_exit_code() as u8);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(feature = "connected")]
     if let Some(
         DispatchPlan::StartDaemonBackground {
             auth: Some(credential),

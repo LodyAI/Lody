@@ -14,7 +14,9 @@ use std::time::Duration;
 
 const RUNNER_STATE_FILENAME: &str = "runner-state.json";
 const RUNNER_LOCK_FILENAME: &str = "runner.lock";
+const CLI_EXIT_CODE_AUTH_FAILURE: i32 = 2;
 const CLI_EXIT_CODE_REMOTE_RESTART: i32 = 42;
+const CLI_EXIT_CODE_RETRYABLE_STARTUP: i32 = 44;
 const DEFAULT_MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const DEFAULT_HEALTHY_RUN_DURATION: Duration = Duration::from_secs(60);
@@ -640,6 +642,8 @@ enum ChildPoll {
     Running,
     CleanExit,
     RemoteRestart,
+    RetryableStartup,
+    AuthFailure,
     UnexpectedExit(String),
 }
 
@@ -654,6 +658,12 @@ impl SupervisedChild for Child {
             Some(status) if status.success() => Ok(ChildPoll::CleanExit),
             Some(status) if status.code() == Some(CLI_EXIT_CODE_REMOTE_RESTART) => {
                 Ok(ChildPoll::RemoteRestart)
+            }
+            Some(status) if status.code() == Some(CLI_EXIT_CODE_RETRYABLE_STARTUP) => {
+                Ok(ChildPoll::RetryableStartup)
+            }
+            Some(status) if status.code() == Some(CLI_EXIT_CODE_AUTH_FAILURE) => {
+                Ok(ChildPoll::AuthFailure)
             }
             Some(status) => Ok(ChildPoll::UnexpectedExit(status.to_string())),
         }
@@ -727,6 +737,25 @@ where
                     active_child = None;
                     tracker.reset();
                     pending_restart_at = Some(clock.now_monotonic_ms());
+                }
+                Ok(ChildPoll::RetryableStartup) => {
+                    let delay_ms = duration_ms_u64(policy.min_retry_delay);
+                    lody_telemetry::tracing::warn!(
+                        delay_ms,
+                        "supervised daemon requested retryable startup ({CLI_EXIT_CODE_RETRYABLE_STARTUP}); retrying without crash accounting"
+                    );
+                    active_child = None;
+                    tracker.reset();
+                    pending_restart_at = Some(clock.now_monotonic_ms().add_ms(delay_ms));
+                }
+                Ok(ChildPoll::AuthFailure) => {
+                    lody_telemetry::tracing::error!(
+                        "supervised daemon stopped with auth/non-retryable startup failure ({CLI_EXIT_CODE_AUTH_FAILURE})"
+                    );
+                    return Err(PortError::new(
+                        PortErrorKind::Unauthorized,
+                        "supervised daemon stopped after non-retryable startup failure (exit code 2)",
+                    ));
                 }
                 Ok(ChildPoll::UnexpectedExit(status)) => {
                     let now = clock.now_monotonic_ms();
@@ -1274,5 +1303,46 @@ mod tests {
         );
         // Each RemoteRestart respawns on the very next poll tick (100ms), never waiting 10s backoff.
         assert_eq!(spawn_times, vec![100, 300, 500]);
+    }
+
+    #[test]
+    fn retries_without_crash_accounting_on_44_and_stops_on_2() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock = VirtualClock::new(1_760_000_000_000);
+        let mut state = dummy_state();
+        let policy = CrashRestartPolicy {
+            min_retry_delay: Duration::from_secs(1),
+            max_retry_delay: Duration::from_secs(60),
+            healthy_run_duration: Duration::from_secs(60),
+            crash_window: Duration::from_secs(300),
+            crash_threshold: 1,
+            poll_interval: Duration::from_millis(100),
+        };
+        let mut spawns = 0usize;
+        let mut next_children: VecDeque<ScriptedChild> = VecDeque::from([
+            ScriptedChild::new([ChildPoll::RetryableStartup]),
+            ScriptedChild::new([ChildPoll::RetryableStartup]),
+            ScriptedChild::new([ChildPoll::AuthFailure]),
+        ]);
+        let initial = next_children.pop_front().expect("initial");
+        let err = supervise_daemon_loop(
+            tmp.path(),
+            &mut state,
+            initial,
+            policy,
+            &clock,
+            |_spec| {
+                spawns += 1;
+                Ok(next_children.pop_front().expect("scripted child"))
+            },
+            |_state, _child, _op| unreachable!("no pending upgrade"),
+            |d| clock.advance_ms(duration_ms_u64(d)),
+        )
+        .expect_err("exit code 2 must stop runner");
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+        assert_eq!(
+            spawns, 2,
+            "two exit-44 retries must not trip crash_threshold=1"
+        );
     }
 }
