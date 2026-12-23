@@ -1623,6 +1623,7 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
         };
