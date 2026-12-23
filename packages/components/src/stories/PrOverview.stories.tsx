@@ -13,10 +13,7 @@ import {
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
-import {
-  PrOverviewContent,
-  type PrOverviewRemoteStatus,
-} from '@/components/prs/pr-overview-view';
+import { PrOverviewContent, type PrOverviewRemoteStatus } from '@/components/prs/pr-overview-view';
 import { LoroSidebar } from '@/components/loro-sidebar';
 import type { SessionListProps } from '@/components/session-list';
 
@@ -34,9 +31,7 @@ const ACP_REPO_KEY = remoteRepoKey({
   repoPath: 'LodyAI/acp-extension-core',
 });
 
-function makeSession(
-  overrides: Omit<Partial<SessionMeta>, 'id'> & { id: string }
-): SessionMeta {
+function makeSession(overrides: Omit<Partial<SessionMeta>, 'id'> & { id: string }): SessionMeta {
   const { id, ...rest } = overrides;
   return {
     title: rest.title ?? `Session ${id}`,
@@ -422,11 +417,6 @@ function PrOverviewStoryHarness({ mode, initialFilter, withSidebar = false }: Ha
           error: null,
         };
 
-  const attentionCount = useMemo(
-    () => items.filter((item) => item.needsAttention).length,
-    [items]
-  );
-
   const pageContent = (
     <PrOverviewContent
       items={items}
@@ -466,7 +456,6 @@ function PrOverviewStoryHarness({ mode, initialFilter, withSidebar = false }: Ha
           onHomeClicked={() => {}}
           onTodayClicked={() => {}}
           onPullRequestsClicked={() => {}}
-          pullRequestsAttentionCount={attentionCount}
           onSchedulesClicked={() => {}}
           onArchiveClicked={() => {}}
           onSettingsClicked={() => {}}

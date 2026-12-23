@@ -834,8 +834,6 @@ export interface LoroSidebarProps {
   onTodayClicked?: () => void;
   /** Shows the Pull Requests overview entry. */
   onPullRequestsClicked?: () => void;
-  /** Optional attention count badge on the Pull Requests nav entry (omitted when 0). */
-  pullRequestsAttentionCount?: number;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
   settingsIcon?: ReactNode;
@@ -1221,7 +1219,6 @@ export function NavButton({
   label,
   icon,
   onClick,
-  badge,
   action,
   shortcut,
 }: {
@@ -1236,8 +1233,6 @@ export function NavButton({
    * Follows the live binding, so a rebound key is what it teaches.
    */
   shortcut?: string | null;
-  /** Optional trailing count. Omitted (not zero-rendered) when there is nothing to report. */
-  badge?: number;
   /**
    * Trailing control (e.g. Tasks' quick-add `+`). A sibling of the row button,
    * never a child: a button inside a button is invalid markup, and the browser
@@ -1289,16 +1284,6 @@ export function NavButton({
           {icon}
         </span>
         <span {...stylex.props(shellStyles.navLabel)}>{label}</span>
-        {badge !== undefined && badge > 0 ? (
-          <span
-            className={cn(
-              SIDEBAR_CAPTION_TEXT_CLASS,
-              stylex.props(shellStyles.switcherMeta).className
-            )}
-          >
-            {badge > 99 ? '99+' : badge}
-          </span>
-        ) : null}
         {shortcut && !isMobile ? <NavShortcut binding={shortcut} selected={active} /> : null}
       </button>
       {action ? <span {...stylex.props(shellStyles.navAction)}>{action}</span> : null}
@@ -1413,7 +1398,6 @@ export const LoroSidebar = memo(function LoroSidebar({
   onSchedulesClicked,
   onTodayClicked,
   onPullRequestsClicked,
-  pullRequestsAttentionCount,
   onSettingsClicked,
   onSettingsIntent,
   settingsIcon,
@@ -2173,11 +2157,6 @@ export const LoroSidebar = memo(function LoroSidebar({
               label={t('prs.nav', 'Pull Requests')}
               icon={<GitPullRequest {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
               onClick={onPullRequestsClicked}
-              badge={
-                pullRequestsAttentionCount && pullRequestsAttentionCount > 0
-                  ? pullRequestsAttentionCount
-                  : undefined
-              }
               shortcut={prsBinding}
             />
           ) : null}
