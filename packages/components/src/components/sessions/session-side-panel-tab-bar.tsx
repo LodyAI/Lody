@@ -45,6 +45,7 @@ import { useHorizontalWheelScroll } from '@/hooks/use-horizontal-wheel-scroll';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Menu } from '@/ui/menu';
 import { dndPointerPoint } from '@/lib/dnd-pointer';
+import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { cn } from '@lody/views/lib/cn';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
 import {
@@ -393,10 +394,6 @@ const styles = stylex.create({
   groupDetaching: {
     boxShadow: 'inset 0 0 0 1px hsl(var(--border))',
     backgroundColor: 'transparent',
-  },
-  groupMember: {
-    height: '28px',
-    borderRadius: 'var(--radius-md)',
   },
   groupMemberFocused: {
     backgroundColor: colors.trayRaised,
@@ -768,7 +765,6 @@ function SidePanelTab({
           styles.tab,
           tab.closeable ? styles.tabPadded : styles.tabCompact,
           pillStyle,
-          groupRole !== null && styles.groupMember,
           draggable && styles.tabDraggable,
           dragging && styles.tabDragging,
           detaching && styles.tabDetaching,
@@ -958,17 +954,16 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     };
     updateFade();
     viewport.addEventListener('scroll', updateFade, { passive: true });
-    const ResizeObserverCtor =
-      viewport.ownerDocument.defaultView?.ResizeObserver ??
-      (typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined);
-    const observer = ResizeObserverCtor ? new ResizeObserverCtor(updateFade) : null;
-    observer?.observe(viewport);
-    if (viewport.firstElementChild) observer?.observe(viewport.firstElementChild);
+    const stopViewportResize = observeResizeOnAnimationFrame(viewport, updateFade);
+    const stopContentResize = viewport.firstElementChild
+      ? observeResizeOnAnimationFrame(viewport.firstElementChild, updateFade)
+      : null;
     return () => {
       viewport.removeEventListener('scroll', updateFade);
-      observer?.disconnect();
+      stopViewportResize();
+      stopContentResize?.();
     };
-  }, [scrollViewportNode, tabs]);
+  }, [scrollViewportNode]);
   const pressStartTimeRef = useRef(0);
   const dragPointerRef = useRef({ x: 0, y: 0 });
   const dragGhostRef = useRef<HTMLDivElement | null>(null);

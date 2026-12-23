@@ -5,7 +5,7 @@ import {
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { space } from '@lody/ui/tokens/scales.stylex';
 import {
   githubCreatePRReviewComment,
   githubFetchPullRequestHeadSha,
@@ -69,6 +69,7 @@ import {
   getSessionGitHubState,
 } from '@/lib/session-github-state';
 import { GitHubReviewErrorNotice } from './github-review-error-notice';
+import { DiffFileViewModeTabs, panelSegmentedTabsStyles } from './session-panel-segmented-tabs';
 import { SessionFileDiffNoticeCard } from './session-file-diff-notice-card';
 import { DiffFileHeaderActions } from '@/ui/diff-viewer/diff-file-header-actions';
 import type { SessionFileProvider } from '@/lib/session-file-provider';
@@ -189,21 +190,6 @@ const styles = stylex.create({
   baseHeaderScope: {
     marginInlineStart: 'auto',
     flexShrink: 0,
-  },
-  viewModeToggle: {
-    flexShrink: 0,
-  },
-  segmentedTrack: {
-    height: '26px',
-  },
-  segmentedViewTab: {
-    minWidth: '44px',
-    paddingInline: '10px',
-    fontSize: text.footnoteSize,
-  },
-  segmentedScopeTab: {
-    paddingInline: '9px',
-    fontSize: text.footnoteSize,
   },
   fileBlock: { width: '100%' },
   deferredBody: { height: '160px' },
@@ -1295,36 +1281,15 @@ function SessionConversationDiffPanelImpl({
           ? `HEAD · ${allChangesUi.base.ref}`
           : `${allChangesUi.base.branchName ?? t('sessions.fileDiff.baseBranchFallback', 'Branch base')} · ${allChangesUi.base.ref}`;
 
+  const normalizedFocusFilePath = focusFilePath?.trim() ? focusFilePath : null;
   const toggleFilePath =
     focusedLoadPath ??
-    focusFilePath ??
+    normalizedFocusFilePath ??
     (normalizedPaths.length === 1 ? (normalizedPaths[0] ?? null) : null);
 
   const viewModeToggle =
     onOpenFile && toggleFilePath ? (
-      <div {...stylex.props(styles.viewModeToggle)}>
-        <Tabs.Root
-          value="diff"
-          onValueChange={(value) => {
-            if (value === 'file') {
-              onOpenFile(toggleFilePath);
-            }
-          }}
-        >
-          <Tabs.List
-            size="small"
-            aria-label={t('sessions.fileDiff.viewModeLabel', 'View mode')}
-            xstyle={styles.segmentedTrack}
-          >
-            <Tabs.Tab value="diff" xstyle={styles.segmentedViewTab}>
-              {t('sessions.fileDiff.viewModeDiff', 'Diff')}
-            </Tabs.Tab>
-            <Tabs.Tab value="file" xstyle={styles.segmentedViewTab}>
-              {t('sessions.fileDiff.viewModeFile', 'File')}
-            </Tabs.Tab>
-          </Tabs.List>
-        </Tabs.Root>
-      </div>
+      <DiffFileViewModeTabs value="diff" onSelectFile={() => onOpenFile(toggleFilePath)} />
     ) : null;
 
   const baseHeader = isBaseMode ? (
@@ -1350,39 +1315,36 @@ function SessionConversationDiffPanelImpl({
         )}
       </div>
       {allChangesUi.canToggleScope ? (
-        <div {...stylex.props(styles.baseHeaderScope)}>
-          <Tabs.Root
-            value={allChangesUi.requestScope}
-            onValueChange={(value) => {
-              if (value === 'branch' || value === 'uncommitted') {
-                setPreferredAllChangesScope(value);
-              }
-            }}
+        <Tabs.Root
+          value={allChangesUi.requestScope}
+          onValueChange={(value) => {
+            if (value === 'branch' || value === 'uncommitted') {
+              setPreferredAllChangesScope(value);
+            }
+          }}
+          xstyle={styles.baseHeaderScope}
+        >
+          <Tabs.List
+            size="small"
+            aria-label={t('sessions.fileDiff.scopeLabel', 'Comparison scope')}
+            xstyle={panelSegmentedTabsStyles.track}
           >
-            <Tabs.List
-              size="small"
-              aria-label={t('sessions.fileDiff.scopeLabel', 'Comparison scope')}
-              xstyle={styles.segmentedTrack}
-            >
-              <Tabs.Tab value="branch" xstyle={styles.segmentedScopeTab}>
-                {t('sessions.fileDiff.scopeBranch', 'Branch')}
-              </Tabs.Tab>
-              <Tabs.Tab value="uncommitted" xstyle={styles.segmentedScopeTab}>
-                {t('sessions.fileDiff.scopeUncommitted', 'Uncommitted')}
-              </Tabs.Tab>
-            </Tabs.List>
-          </Tabs.Root>
-        </div>
+            <Tabs.Tab value="branch" xstyle={panelSegmentedTabsStyles.scopeTab}>
+              {t('sessions.fileDiff.scopeBranch', 'Branch')}
+            </Tabs.Tab>
+            <Tabs.Tab value="uncommitted" xstyle={panelSegmentedTabsStyles.scopeTab}>
+              {t('sessions.fileDiff.scopeUncommitted', 'Uncommitted')}
+            </Tabs.Tab>
+          </Tabs.List>
+        </Tabs.Root>
       ) : null}
     </div>
   ) : viewModeToggle ? (
     <div {...stylex.props(styles.baseHeader)}>
       {viewModeToggle}
-      {toggleFilePath ? (
-        <span {...stylex.props(styles.baseHeaderValue)} title={toggleFilePath}>
-          {toggleFilePath}
-        </span>
-      ) : null}
+      <span {...stylex.props(styles.baseHeaderValue)} title={toggleFilePath!}>
+        {toggleFilePath}
+      </span>
     </div>
   ) : null;
 
@@ -1437,8 +1399,11 @@ function SessionConversationDiffPanelImpl({
 
   if (isDiffUnavailable) {
     return (
-      <div {...withClassName(stylex.props(styles.emptyMessage), className)}>
-        {t('sessions.fileDiff.unavailable', 'Diff unavailable')}
+      <div {...withClassName(stylex.props(styles.root), className)}>
+        {baseHeader}
+        <div {...stylex.props(styles.emptyMessage)}>
+          {t('sessions.fileDiff.unavailable', 'Diff unavailable')}
+        </div>
       </div>
     );
   }
@@ -1535,30 +1500,25 @@ function SessionConversationDiffPanelImpl({
 
   return (
     <div {...withClassName(stylex.props(styles.root), className)}>
+      {baseHeader}
       {mode === 'base' ? (
-        <>
-          {baseHeader}
-          <div {...stylex.props(styles.baseScrollFrame)}>
-            <ScrollArea
-              viewportRef={setScrollAreaViewport}
-              className={stylex.props(styles.baseScrollArea).className}
-              visibility="always"
-            >
-              <div {...stylex.props(styles.baseScrollContent)}>{panelContent}</div>
-            </ScrollArea>
-          </div>
-        </>
-      ) : (
-        <>
-          {baseHeader}
-          <div
-            ref={setConversationScroll}
-            {...withClassName(stylex.props(styles.conversationScroll), 'scrollbar-pro')}
-            onScroll={handleDiffScroll}
+        <div {...stylex.props(styles.baseScrollFrame)}>
+          <ScrollArea
+            viewportRef={setScrollAreaViewport}
+            className={stylex.props(styles.baseScrollArea).className}
+            visibility="always"
           >
-            {panelContent}
-          </div>
-        </>
+            <div {...stylex.props(styles.baseScrollContent)}>{panelContent}</div>
+          </ScrollArea>
+        </div>
+      ) : (
+        <div
+          ref={setConversationScroll}
+          {...withClassName(stylex.props(styles.conversationScroll), 'scrollbar-pro')}
+          onScroll={handleDiffScroll}
+        >
+          {panelContent}
+        </div>
       )}
     </div>
   );

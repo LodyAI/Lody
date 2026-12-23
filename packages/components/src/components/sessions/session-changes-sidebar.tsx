@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
 import { Tabs } from '@lody/ui/tabs';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { space } from '@lody/ui/tokens/scales.stylex';
 import type { FileTreeItem } from '@lody/shared';
 import {
   useFileIconFactory,
@@ -23,6 +23,7 @@ import {
   type FileChangeCategory,
 } from '@/lib/file-change-category';
 import { ScrollArea } from '@lody/ui/scroll-area';
+import { panelSegmentedTabsStyles } from './session-panel-segmented-tabs';
 import type { SessionDiffChangeEntry } from './session-diff-summary';
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
 
@@ -99,14 +100,6 @@ const styles = stylex.create({
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 70%, transparent)',
     fontSize: '11px',
     fontVariantNumeric: 'tabular-nums',
-  },
-  segmentedTrack: {
-    height: '26px',
-  },
-  segmentedViewTab: {
-    minWidth: '44px',
-    paddingInline: '10px',
-    fontSize: text.footnoteSize,
   },
   scrollContent: { minHeight: 0, flex: '1 1 0%' },
   // Matches categoryList (6px) + TreeLeaf paddingInlineEnd (8px) = 14px so Files
@@ -301,6 +294,7 @@ const styles = stylex.create({
     display: 'inline-flex',
     width: '22px',
     height: '22px',
+    flexShrink: 0,
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: 'var(--radius-sm)',
@@ -546,16 +540,17 @@ export function SessionChangesSidebar({
               setViewMode(value);
             }
           }}
+          xstyle={panelSegmentedTabsStyles.root}
         >
           <Tabs.List
             size="small"
             aria-label={t('sessions.fileDiff.viewModeLabel', 'View mode')}
-            xstyle={styles.segmentedTrack}
+            xstyle={panelSegmentedTabsStyles.track}
           >
-            <Tabs.Tab value="types" xstyle={styles.segmentedViewTab}>
+            <Tabs.Tab value="types" xstyle={panelSegmentedTabsStyles.viewTab}>
               {t('sessions.changes.view.types', 'Types')}
             </Tabs.Tab>
-            <Tabs.Tab value="files" xstyle={styles.segmentedViewTab}>
+            <Tabs.Tab value="files" xstyle={panelSegmentedTabsStyles.viewTab}>
               {t('sessions.changes.view.files', 'Files')}
             </Tabs.Tab>
           </Tabs.List>

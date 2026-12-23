@@ -114,6 +114,7 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
 
   let container: HTMLDivElement;
   let root: Root;
+  let originalScrollTo: typeof HTMLElement.prototype.scrollTo;
 
   beforeEach(async () => {
     localStorage.clear();
@@ -123,6 +124,7 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
       unobserve() {}
       disconnect() {}
     };
+    originalScrollTo = HTMLElement.prototype.scrollTo;
     HTMLElement.prototype.scrollTo = vi.fn();
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -132,6 +134,7 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    HTMLElement.prototype.scrollTo = originalScrollTo;
   });
 
   const render = async (
@@ -229,18 +232,12 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
 
     // Switching focusFilePath resets user-expanded overrides across BOTH viewport loading
     // and card UI state so beta.txt does not stay stranded open while unloaded.
-    const originalScrollTo = HTMLElement.prototype.scrollTo;
-    HTMLElement.prototype.scrollTo = () => {};
-    try {
-      await render({
-        scope: 'branch',
-        filePaths: ['alpha.txt', 'beta.txt'],
-        focusFilePath: 'alpha.txt',
-        fileProvider: provider,
-      });
-    } finally {
-      HTMLElement.prototype.scrollTo = originalScrollTo;
-    }
+    await render({
+      scope: 'branch',
+      filePaths: ['alpha.txt', 'beta.txt'],
+      focusFilePath: 'alpha.txt',
+      fileProvider: provider,
+    });
     const betaAfterFocus = container.querySelector('[data-diff-path="beta.txt"] [aria-expanded]');
     const alphaAfterFocus = container.querySelector('[data-diff-path="alpha.txt"] [aria-expanded]');
     expect(betaAfterFocus?.getAttribute('aria-expanded')).toBe('false');
@@ -409,6 +406,29 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
       fileTab?.click();
     });
     expect(onOpenFile).toHaveBeenCalledWith('worktree.txt');
+  });
+
+  it('keeps the Diff | File header when diff is unavailable and normalizes blank focusFilePath', async () => {
+    const onOpenFile = vi.fn();
+    await render({
+      mode: 'conversation',
+      filePaths: ['src/auth.ts'],
+      focusFilePath: '   ',
+      fileProvider: null,
+      fileProviderPending: false,
+      onOpenFile,
+    });
+
+    expect(container.textContent).toContain('Diff unavailable');
+    const viewModeTabs = container.querySelector('[role="tablist"][aria-label="View mode"]');
+    expect(viewModeTabs).not.toBeNull();
+    const fileTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (btn) => btn.textContent === 'File'
+    );
+    await act(async () => {
+      fileTab?.click();
+    });
+    expect(onOpenFile).toHaveBeenCalledWith('src/auth.ts');
   });
 });
 

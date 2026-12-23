@@ -128,8 +128,8 @@ import {
   type SessionFileSaveStatus,
 } from '@/hooks/use-code-collab-save-text';
 import { Button } from '@lody/ui/button';
-import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
+import { DiffFileViewModeTabs } from './session-panel-segmented-tabs';
 import { useCodeCollabLsp, type CodeCollabLspState } from '@/hooks/use-code-collab-lsp';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import {
@@ -257,14 +257,6 @@ const styles = stylex.create({
     borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
     backgroundColor: 'hsl(var(--background))',
     paddingInline: '12px',
-  },
-  segmentedTrack: {
-    height: '26px',
-  },
-  segmentedViewTab: {
-    minWidth: '44px',
-    paddingInline: '10px',
-    fontSize: text.footnoteSize,
   },
   toolbarPath: {
     minWidth: 0,
@@ -2392,27 +2384,7 @@ function SessionFileContentViewImpl({
         <div {...stylex.props(styles.toolbar)}>
           {onOpenDiff ? (
             <>
-              <Tabs.Root
-                value="file"
-                onValueChange={(value) => {
-                  if (value === 'diff') {
-                    onOpenDiff(normalizedPath);
-                  }
-                }}
-              >
-                <Tabs.List
-                  size="small"
-                  aria-label={t('sessions.fileDiff.viewModeLabel', 'View mode')}
-                  xstyle={styles.segmentedTrack}
-                >
-                  <Tabs.Tab value="diff" xstyle={styles.segmentedViewTab}>
-                    {t('sessions.fileDiff.viewModeDiff', 'Diff')}
-                  </Tabs.Tab>
-                  <Tabs.Tab value="file" xstyle={styles.segmentedViewTab}>
-                    {t('sessions.fileDiff.viewModeFile', 'File')}
-                  </Tabs.Tab>
-                </Tabs.List>
-              </Tabs.Root>
+              <DiffFileViewModeTabs value="file" onSelectDiff={() => onOpenDiff(normalizedPath)} />
               <span {...stylex.props(styles.toolbarPath)} title={normalizedPath}>
                 {normalizedPath}
               </span>
