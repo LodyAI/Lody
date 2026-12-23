@@ -712,10 +712,11 @@ impl DaemonRuntime {
         let Some(data_plane) = self.data_plane.as_ref().cloned() else {
             return;
         };
-        let workspace_encrypted = matches!(
+        let Some(workspace_encrypted) = attachment_backfill::resolve_backfill_encryption_mode(
             self.deps.engine.read_workspace_security_mode(workspace_id),
-            Ok(WorkspaceSecurityMode::Encrypted { .. })
-        );
+        ) else {
+            return;
+        };
         let roost_cb = Arc::downgrade(&self.roost_history);
         let roost_mutated: Arc<RwLock<Option<session_history_sink::RoostMutatedCallback>>> =
             Arc::new(RwLock::new(Some(Arc::new(move |ws, sid| {

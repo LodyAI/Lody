@@ -11,7 +11,7 @@ use crate::DaemonDependencies;
 use crate::session_history_sink::RoostMutatedCallback;
 use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation, PortError,
-    PortErrorKind, PortResult, SessionId, WorkspaceId,
+    PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -21,11 +21,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const SESSION_FILE_BACKFILL_BASE_DELAY_MS: u64 = 2_000;
 pub(crate) const SESSION_FILE_BACKFILL_MAX_DELAY_MS: u64 = 5 * 60_000;
 pub(crate) const SESSION_FILE_BACKFILL_MAX_ATTEMPTS: u32 = 8;
+const MAX_CONCURRENT_BACKFILL_UPLOADS: usize = 3;
+
+/// Fails closed unless the workspace security mode is explicitly known to be
+/// `Plaintext` (`Some(false)`) or `Encrypted` (`Some(true)`). `Unknown` or read
+/// errors return `None` so an encrypted workspace can never be uploaded plaintext.
+pub(crate) fn resolve_backfill_encryption_mode(
+    mode: PortResult<WorkspaceSecurityMode>,
+) -> Option<bool> {
+    match mode {
+        Ok(WorkspaceSecurityMode::Plaintext) => Some(false),
+        Ok(WorkspaceSecurityMode::Encrypted { .. }) => Some(true),
+        Ok(WorkspaceSecurityMode::Unknown) | Err(_) => None,
+    }
+}
 
 /// Exponential backoff with cap matching TS `sessionFileBackfillDelayMs`.
 pub(crate) fn session_file_backfill_delay_ms(attempt: u32) -> u64 {
@@ -75,12 +90,14 @@ struct WorkspaceBackfillState {
     ctx: BackfillContext,
     in_flight_files: BTreeSet<(String, String)>,
     in_flight_images: BTreeSet<(String, String)>,
+    completed_images: BTreeSet<(String, String)>,
 }
 
 /// Manages non-blocking background attachment backfill across cloud workspaces.
 pub(crate) struct AttachmentBackfillCoordinator {
     workspaces: Arc<Mutex<BTreeMap<String, WorkspaceBackfillState>>>,
     next_generation: Arc<Mutex<u64>>,
+    upload_semaphore: Arc<Semaphore>,
 }
 
 impl AttachmentBackfillCoordinator {
@@ -88,6 +105,7 @@ impl AttachmentBackfillCoordinator {
         Self {
             workspaces: Arc::new(Mutex::new(BTreeMap::new())),
             next_generation: Arc::new(Mutex::new(1)),
+            upload_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BACKFILL_UPLOADS)),
         }
     }
 
@@ -107,6 +125,10 @@ impl AttachmentBackfillCoordinator {
         let cancel = CancellationToken::new();
         {
             let mut map = self.workspaces.lock();
+            let prev_completed = map
+                .get(&ws_key)
+                .map(|st| st.completed_images.clone())
+                .unwrap_or_default();
             if let Some(prev) = map.insert(
                 ws_key.clone(),
                 WorkspaceBackfillState {
@@ -115,15 +137,20 @@ impl AttachmentBackfillCoordinator {
                     ctx: ctx.clone(),
                     in_flight_files: BTreeSet::new(),
                     in_flight_images: BTreeSet::new(),
+                    completed_images: prev_completed,
                 },
             ) {
                 prev.cancel.cancel();
             }
         }
         let workspaces = Arc::clone(&self.workspaces);
+        let semaphore = Arc::clone(&self.upload_semaphore);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             drop(handle.spawn(async move {
-                scan_and_enqueue_workspace(workspaces, ws_key, generation, cancel, ctx, None).await;
+                scan_and_enqueue_workspace(
+                    workspaces, semaphore, ws_key, generation, cancel, ctx, None,
+                )
+                .await;
             }));
         }
     }
@@ -145,12 +172,21 @@ impl AttachmentBackfillCoordinator {
             return;
         }
         let workspaces = Arc::clone(&self.workspaces);
+        let semaphore = Arc::clone(&self.upload_semaphore);
         let ws_key = workspace_id.0.clone();
         let sid = session_id.to_string();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             drop(handle.spawn(async move {
-                scan_and_enqueue_workspace(workspaces, ws_key, generation, cancel, ctx, Some(sid))
-                    .await;
+                scan_and_enqueue_workspace(
+                    workspaces,
+                    semaphore,
+                    ws_key,
+                    generation,
+                    cancel,
+                    ctx,
+                    Some(sid),
+                )
+                .await;
             }));
         }
     }
@@ -194,6 +230,7 @@ fn is_generation_active(
 
 async fn scan_and_enqueue_workspace(
     workspaces: Arc<Mutex<BTreeMap<String, WorkspaceBackfillState>>>,
+    semaphore: Arc<Semaphore>,
     ws_key: String,
     generation: u64,
     cancel: CancellationToken,
@@ -215,82 +252,165 @@ async fn scan_and_enqueue_workspace(
         return;
     }
 
-    for (session_id, file_id, blob_path) in pending_files {
-        let should_spawn = {
-            let mut map = workspaces.lock();
-            let Some(st) = map.get_mut(&ws_key) else {
-                return;
-            };
-            if st.generation != generation {
-                return;
+    // Group pending blobs by session so each session's history + mq is read once per pass.
+    type SessionPending = (Vec<(String, PathBuf)>, Vec<(String, PathBuf)>);
+    let mut by_session: BTreeMap<String, SessionPending> = BTreeMap::new();
+    for (sid, fid, path) in pending_files {
+        by_session.entry(sid).or_default().0.push((fid, path));
+    }
+    if scan_images {
+        for (sid, iid, path) in pending_images {
+            let already_done = workspaces
+                .lock()
+                .get(&ws_key)
+                .is_some_and(|st| st.completed_images.contains(&(sid.clone(), iid.clone())));
+            if !already_done {
+                by_session.entry(sid).or_default().1.push((iid, path));
             }
-            st.in_flight_files
-                .insert((session_id.clone(), file_id.clone()))
-        };
-        if !should_spawn {
-            continue;
         }
-        let workspaces_c = Arc::clone(&workspaces);
-        let ws_key_c = ws_key.clone();
-        let cancel_c = cancel.clone();
-        let ctx_c = ctx.clone();
-        drop(tokio::spawn(async move {
-            run_file_backfill_loop(
-                Arc::clone(&workspaces_c),
-                &ws_key_c,
-                generation,
-                &cancel_c,
-                &ctx_c,
-                &session_id,
-                &file_id,
-                &blob_path,
-            )
-            .await;
-            if let Some(st) = workspaces_c.lock().get_mut(&ws_key_c) {
-                st.in_flight_files.remove(&(session_id, file_id));
-            }
-        }));
     }
 
-    if !scan_images {
-        return;
-    }
-
-    for (session_id, local_image_id, image_path) in pending_images {
-        let should_spawn = {
-            let mut map = workspaces.lock();
-            let Some(st) = map.get_mut(&ws_key) else {
-                return;
-            };
-            if st.generation != generation {
-                return;
-            }
-            st.in_flight_images
-                .insert((session_id.clone(), local_image_id.clone()))
-        };
-        if !should_spawn {
-            continue;
+    for (session_id, (sess_files, sess_images)) in by_session {
+        if !is_generation_active(&workspaces, &ws_key, generation, &cancel) {
+            return;
         }
-        let workspaces_c = Arc::clone(&workspaces);
-        let ws_key_c = ws_key.clone();
-        let cancel_c = cancel.clone();
-        let ctx_c = ctx.clone();
-        drop(tokio::spawn(async move {
-            run_image_backfill_loop(
-                Arc::clone(&workspaces_c),
-                &ws_key_c,
-                generation,
-                &cancel_c,
-                &ctx_c,
-                &session_id,
+        let ctx_read = ctx.clone();
+        let sid_read = session_id.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let meta = ctx_read
+                .data_plane
+                .read_session_meta_entry(&ctx_read.workspace_id, &sid_read)
+                .ok()
+                .flatten()?;
+            if meta.is_deleted || meta.is_archived {
+                return None;
+            }
+            let entries = ctx_read
+                .data_plane
+                .read_loro_session_history_entries(&ctx_read.workspace_id, &sid_read)
+                .ok()?;
+            let mq_entries = ctx_read
+                .data_plane
+                .read_loro_session_mq_entries(&ctx_read.workspace_id, &sid_read)
+                .unwrap_or_default();
+            Some((entries, mq_entries))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((entries, mq_entries)) = snapshot else {
+            continue;
+        };
+
+        for (file_id, blob_path) in sess_files {
+            let referenced =
+                find_referenced_local_file(&entries, &file_id, &ctx.deps.machine_id.0).is_some();
+            if !referenced {
+                let has_receipt = file_receipt_path(&blob_path).is_file();
+                if !has_receipt
+                    || has_queued_file_reference(&mq_entries, &file_id, &ctx.deps.machine_id.0)
+                {
+                    continue;
+                }
+            }
+            let should_spawn = {
+                let mut map = workspaces.lock();
+                let Some(st) = map.get_mut(&ws_key) else {
+                    return;
+                };
+                if st.generation != generation {
+                    return;
+                }
+                st.in_flight_files
+                    .insert((session_id.clone(), file_id.clone()))
+            };
+            if !should_spawn {
+                continue;
+            }
+            let workspaces_c = Arc::clone(&workspaces);
+            let sem_c = Arc::clone(&semaphore);
+            let ws_key_c = ws_key.clone();
+            let cancel_c = cancel.clone();
+            let ctx_c = ctx.clone();
+            let sid_c = session_id.clone();
+            drop(tokio::spawn(async move {
+                run_file_backfill_loop(
+                    Arc::clone(&workspaces_c),
+                    sem_c,
+                    &ws_key_c,
+                    generation,
+                    &cancel_c,
+                    &ctx_c,
+                    &sid_c,
+                    &file_id,
+                    &blob_path,
+                )
+                .await;
+                if let Some(st) = workspaces_c.lock().get_mut(&ws_key_c) {
+                    st.in_flight_files.remove(&(sid_c, file_id));
+                }
+            }));
+        }
+
+        for (local_image_id, image_path) in sess_images {
+            let referenced = find_referenced_local_image(
+                &entries,
+                &mq_entries,
                 &local_image_id,
-                &image_path,
+                &ctx.deps.machine_id.0,
             )
-            .await;
-            if let Some(st) = workspaces_c.lock().get_mut(&ws_key_c) {
-                st.in_flight_images.remove(&(session_id, local_image_id));
+            .is_some();
+            if !referenced {
+                if image_receipt_path(&image_path).is_file()
+                    && let Some(st) = workspaces.lock().get_mut(&ws_key)
+                {
+                    st.completed_images
+                        .insert((session_id.clone(), local_image_id));
+                }
+                continue;
             }
-        }));
+            let should_spawn = {
+                let mut map = workspaces.lock();
+                let Some(st) = map.get_mut(&ws_key) else {
+                    return;
+                };
+                if st.generation != generation {
+                    return;
+                }
+                st.in_flight_images
+                    .insert((session_id.clone(), local_image_id.clone()))
+            };
+            if !should_spawn {
+                continue;
+            }
+            let workspaces_c = Arc::clone(&workspaces);
+            let sem_c = Arc::clone(&semaphore);
+            let ws_key_c = ws_key.clone();
+            let cancel_c = cancel.clone();
+            let ctx_c = ctx.clone();
+            let sid_c = session_id.clone();
+            drop(tokio::spawn(async move {
+                let succeeded = run_image_backfill_loop(
+                    Arc::clone(&workspaces_c),
+                    sem_c,
+                    &ws_key_c,
+                    generation,
+                    &cancel_c,
+                    &ctx_c,
+                    &sid_c,
+                    &local_image_id,
+                    &image_path,
+                )
+                .await;
+                if let Some(st) = workspaces_c.lock().get_mut(&ws_key_c) {
+                    st.in_flight_images
+                        .remove(&(sid_c.clone(), local_image_id.clone()));
+                    if succeeded {
+                        st.completed_images.insert((sid_c, local_image_id));
+                    }
+                }
+            }));
+        }
     }
 }
 
@@ -390,6 +510,7 @@ fn scan_pending_blobs_on_disk(
 #[allow(clippy::too_many_arguments)]
 async fn run_file_backfill_loop(
     workspaces: Arc<Mutex<BTreeMap<String, WorkspaceBackfillState>>>,
+    semaphore: Arc<Semaphore>,
     ws_key: &str,
     generation: u64,
     cancel: &CancellationToken,
@@ -405,6 +526,16 @@ async fn run_file_backfill_loop(
         if !blob_path.is_file() {
             return;
         }
+        let _permit = tokio::select! {
+            _ = cancel.cancelled() => return,
+            p = Arc::clone(&semaphore).acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return,
+            }
+        };
+        if !is_generation_active(&workspaces, ws_key, generation, cancel) {
+            return;
+        }
         let ctx_c = ctx.clone();
         let ws_c = Arc::clone(&workspaces);
         let ws_key_c = ws_key.to_string();
@@ -418,6 +549,7 @@ async fn run_file_backfill_loop(
             )
         })
         .await;
+        drop(_permit);
         match res {
             Ok(Ok(())) => return,
             Ok(Err(err)) => {
@@ -449,6 +581,7 @@ async fn run_file_backfill_loop(
 #[allow(clippy::too_many_arguments)]
 async fn run_image_backfill_loop(
     workspaces: Arc<Mutex<BTreeMap<String, WorkspaceBackfillState>>>,
+    semaphore: Arc<Semaphore>,
     ws_key: &str,
     generation: u64,
     cancel: &CancellationToken,
@@ -456,13 +589,23 @@ async fn run_image_backfill_loop(
     session_id: &str,
     local_image_id: &str,
     image_path: &Path,
-) {
+) -> bool {
     for attempt in 1..=SESSION_FILE_BACKFILL_MAX_ATTEMPTS {
         if !is_generation_active(&workspaces, ws_key, generation, cancel) {
-            return;
+            return false;
         }
         if !image_path.is_file() {
-            return;
+            return true;
+        }
+        let _permit = tokio::select! {
+            _ = cancel.cancelled() => return false,
+            p = Arc::clone(&semaphore).acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return false,
+            }
+        };
+        if !is_generation_active(&workspaces, ws_key, generation, cancel) {
+            return false;
         }
         let ctx_c = ctx.clone();
         let ws_c = Arc::clone(&workspaces);
@@ -477,11 +620,12 @@ async fn run_image_backfill_loop(
             )
         })
         .await;
+        drop(_permit);
         match res {
-            Ok(Ok(())) => return,
+            Ok(Ok(())) => return true,
             Ok(Err(err)) => {
                 if !is_generation_active(&workspaces, ws_key, generation, cancel) {
-                    return;
+                    return false;
                 }
                 lody_telemetry::tracing::debug!(
                     workspace_id = %ctx.workspace_id.0,
@@ -492,17 +636,18 @@ async fn run_image_backfill_loop(
                     "attachment_backfill.image_attempt_failed"
                 );
                 if attempt >= SESSION_FILE_BACKFILL_MAX_ATTEMPTS {
-                    return;
+                    return false;
                 }
                 let delay = Duration::from_millis(session_file_backfill_delay_ms(attempt));
                 tokio::select! {
-                    _ = cancel.cancelled() => return,
+                    _ = cancel.cancelled() => return false,
                     _ = tokio::time::sleep(delay) => {}
                 }
             }
-            Err(_) => return,
+            Err(_) => return false,
         }
     }
+    false
 }
 
 fn file_receipt_path(blob_path: &Path) -> PathBuf {
@@ -625,6 +770,7 @@ fn find_referenced_local_file(
         })
     };
 
+    // Match TS `file-backfilled`: inspect `entry.items` ONLY (never `inputConfig`).
     for entry in entries {
         if let Some(items) = entry.get("items").and_then(Value::as_array) {
             for item in items {
@@ -633,18 +779,35 @@ fn find_referenced_local_file(
                 }
             }
         }
-        if let Some(blocks) = entry
-            .pointer("/inputConfig/inputBlocks")
+    }
+    None
+}
+
+fn has_queued_file_reference(mq_entries: &[Value], file_id: &str, machine_id: &str) -> bool {
+    for row in mq_entries {
+        let Some(blocks) = row
+            .pointer("/acpSessionConfig/inputBlocks")
             .and_then(Value::as_array)
-        {
-            for item in blocks {
-                if let Some(found) = check_block(item) {
-                    return Some(found);
-                }
+        else {
+            continue;
+        };
+        for item in blocks {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            if obj.get("type").and_then(Value::as_str) == Some("file")
+                && obj.get("fileId").and_then(Value::as_str) == Some(file_id)
+                && obj.get("transport").and_then(Value::as_str) == Some("local")
+                && obj
+                    .get("machineId")
+                    .and_then(Value::as_str)
+                    .is_none_or(|m| m.is_empty() || m == machine_id)
+            {
+                return true;
             }
         }
     }
-    None
+    false
 }
 
 struct ReferencedLocalImage {
@@ -780,6 +943,11 @@ fn backfill_session_file_once(
     let entries = ctx
         .data_plane
         .read_loro_session_history_entries(&ctx.workspace_id, session_id)?;
+    let mq_entries = ctx
+        .data_plane
+        .read_loro_session_mq_entries(&ctx.workspace_id, session_id)
+        .unwrap_or_default();
+    let queued_ref = has_queued_file_reference(&mq_entries, file_id, &ctx.deps.machine_id.0);
     let receipt = match read_file_receipt(blob_path) {
         Ok(r) => r,
         Err(err) if ctx.workspace_encrypted => return Err(err),
@@ -788,8 +956,9 @@ fn backfill_session_file_once(
 
     let target = find_referenced_local_file(&entries, file_id, &ctx.deps.machine_id.0);
     let Some(target) = target else {
-        if receipt.is_some() {
-            // Flip already committed before a prior crash; finalize blob cleanup.
+        if receipt.is_some() && !queued_ref {
+            // Flip already committed before a prior crash and no queued turn still
+            // references the blob; finalize blob cleanup.
             cleanup_backfilled_file_blob(blob_path);
         }
         return Ok(());
@@ -872,7 +1041,7 @@ fn backfill_session_file_once(
     };
 
     check_not_superseded(workspaces, ws_key, generation, cancel)?;
-    let _updated = ctx.data_plane.mutate_loro_session_doc(
+    let flipped = ctx.data_plane.mutate_loro_session_doc(
         &ctx.workspace_id,
         session_id,
         is_roost,
@@ -883,18 +1052,26 @@ fn backfill_session_file_once(
             encryption,
         },
     )?;
-    if is_roost && let Some(cb) = ctx.roost_mutated.read().clone() {
-        cb(&ctx.workspace_id, session_id);
+    if flipped.as_deref() == Some("flipped") {
+        if is_roost && let Some(cb) = ctx.roost_mutated.read().clone() {
+            cb(&ctx.workspace_id, session_id);
+        }
+        if let Some(sink) = ctx.push_sink.read().clone() {
+            sink.notify_room_updated(
+                &ctx.workspace_id.0,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("session-{session_id}"),
+                },
+            );
+        }
+        let latest_mq = ctx
+            .data_plane
+            .read_loro_session_mq_entries(&ctx.workspace_id, session_id)
+            .unwrap_or_default();
+        if !has_queued_file_reference(&latest_mq, file_id, &ctx.deps.machine_id.0) {
+            cleanup_backfilled_file_blob(blob_path);
+        }
     }
-    if let Some(sink) = ctx.push_sink.read().clone() {
-        sink.notify_room_updated(
-            &ctx.workspace_id.0,
-            DataPlaneRoom::Doc {
-                doc_id: format!("session-{session_id}"),
-            },
-        );
-    }
-    cleanup_backfilled_file_blob(blob_path);
     Ok(())
 }
 
@@ -1209,7 +1386,19 @@ mod tests {
 
     struct MemoryDataPlane {
         entries: Mutex<Vec<Value>>,
+        mq_entries: Mutex<Vec<Value>>,
+        flip_returns_none: Mutex<bool>,
         mutations: Mutex<Vec<LoroSessionDocMutation>>,
+    }
+    impl MemoryDataPlane {
+        fn new(entries: Vec<Value>) -> Self {
+            Self {
+                entries: Mutex::new(entries),
+                mq_entries: Mutex::new(Vec::new()),
+                flip_returns_none: Mutex::new(false),
+                mutations: Mutex::new(Vec::new()),
+            }
+        }
     }
     impl DataPlaneSyncPort for MemoryDataPlane {
         fn export_room_delta(
@@ -1273,6 +1462,9 @@ mod tests {
         ) -> PortResult<Vec<Value>> {
             Ok(self.entries.lock().clone())
         }
+        fn read_loro_session_mq_entries(&self, _: &WorkspaceId, _: &str) -> PortResult<Vec<Value>> {
+            Ok(self.mq_entries.lock().clone())
+        }
         fn mutate_loro_session_doc(
             &self,
             _: &WorkspaceId,
@@ -1281,7 +1473,13 @@ mod tests {
             mutation: &LoroSessionDocMutation,
         ) -> PortResult<Option<String>> {
             self.mutations.lock().push(mutation.clone());
-            Ok(Some("ok".to_string()))
+            if matches!(mutation, LoroSessionDocMutation::FlipLocalFileToR2 { .. }) {
+                if *self.flip_returns_none.lock() {
+                    return Ok(None);
+                }
+                return Ok(Some("flipped".to_string()));
+            }
+            Ok(Some("promoted".to_string()))
         }
     }
 
@@ -1381,39 +1579,36 @@ mod tests {
             dir.path(),
             Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
         );
-        let dp = Arc::new(MemoryDataPlane {
-            entries: Mutex::new(vec![json!({
-                "id": "u-1",
-                "role": "user",
-                "items": [
-                    {
-                        "type": "file",
-                        "fileId": "file-ours",
-                        "fileName": "notes.txt",
-                        "mimeType": "text/plain",
-                        "transport": "local",
-                        "machineId": "m-local"
-                    },
-                    {
-                        "type": "file",
-                        "fileId": "file-other-machine",
-                        "fileName": "other.txt",
-                        "mimeType": "text/plain",
-                        "transport": "local",
-                        "machineId": "m-other"
-                    },
-                    {
-                        "type": "image",
-                        "imageId": "img-ours",
-                        "localImageId": "img-ours",
-                        "mimeType": "image/png",
-                        "transport": "local",
-                        "machineId": "m-local"
-                    }
-                ]
-            })]),
-            mutations: Mutex::new(Vec::new()),
-        });
+        let dp = Arc::new(MemoryDataPlane::new(vec![json!({
+            "id": "u-1",
+            "role": "user",
+            "items": [
+                {
+                    "type": "file",
+                    "fileId": "file-ours",
+                    "fileName": "notes.txt",
+                    "mimeType": "text/plain",
+                    "transport": "local",
+                    "machineId": "m-local"
+                },
+                {
+                    "type": "file",
+                    "fileId": "file-other-machine",
+                    "fileName": "other.txt",
+                    "mimeType": "text/plain",
+                    "transport": "local",
+                    "machineId": "m-other"
+                },
+                {
+                    "type": "image",
+                    "imageId": "img-ours",
+                    "localImageId": "img-ours",
+                    "mimeType": "image/png",
+                    "transport": "local",
+                    "machineId": "m-local"
+                }
+            ]
+        })]));
 
         let ctx = BackfillContext {
             deps,
@@ -1434,6 +1629,7 @@ mod tests {
                 ctx: ctx.clone(),
                 in_flight_files: BTreeSet::new(),
                 in_flight_images: BTreeSet::new(),
+                completed_images: BTreeSet::new(),
             },
         )])));
 
@@ -1545,31 +1741,28 @@ mod tests {
         let e2ee = Arc::new(RecordingE2eeControl {
             calls: AtomicUsize::new(0),
         });
-        let dp = Arc::new(MemoryDataPlane {
-            entries: Mutex::new(vec![json!({
-                "id": "u-e",
-                "role": "user",
-                "items": [
-                    {
-                        "type": "file",
-                        "fileId": "file-secret",
-                        "fileName": "secret.txt",
-                        "mimeType": "text/plain",
-                        "transport": "local",
-                        "machineId": "m-local"
-                    },
-                    {
-                        "type": "image",
-                        "imageId": "img-secret",
-                        "localImageId": "img-secret",
-                        "mimeType": "image/png",
-                        "transport": "local",
-                        "machineId": "m-local"
-                    }
-                ]
-            })]),
-            mutations: Mutex::new(Vec::new()),
-        });
+        let dp = Arc::new(MemoryDataPlane::new(vec![json!({
+            "id": "u-e",
+            "role": "user",
+            "items": [
+                {
+                    "type": "file",
+                    "fileId": "file-secret",
+                    "fileName": "secret.txt",
+                    "mimeType": "text/plain",
+                    "transport": "local",
+                    "machineId": "m-local"
+                },
+                {
+                    "type": "image",
+                    "imageId": "img-secret",
+                    "localImageId": "img-secret",
+                    "mimeType": "image/png",
+                    "transport": "local",
+                    "machineId": "m-local"
+                }
+            ]
+        })]));
 
         let ctx = BackfillContext {
             deps,
@@ -1592,6 +1785,7 @@ mod tests {
                 ctx: ctx.clone(),
                 in_flight_files: BTreeSet::new(),
                 in_flight_images: BTreeSet::new(),
+                completed_images: BTreeSet::new(),
             },
         )])));
 
@@ -1676,14 +1870,11 @@ mod tests {
             dir.path(),
             Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
         );
-        let dp = Arc::new(MemoryDataPlane {
-            entries: Mutex::new(vec![json!({
-                "id": "u-1",
-                "role": "user",
-                "items": [{ "type": "file", "fileId": "file-1", "transport": "local", "machineId": "m-local" }]
-            })]),
-            mutations: Mutex::new(Vec::new()),
-        });
+        let dp = Arc::new(MemoryDataPlane::new(vec![json!({
+            "id": "u-1",
+            "role": "user",
+            "items": [{ "type": "file", "fileId": "file-1", "transport": "local", "machineId": "m-local" }]
+        })]));
         let ctx = BackfillContext {
             deps,
             data_plane: Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
@@ -1711,5 +1902,191 @@ mod tests {
         assert!(err.to_string().contains("remote_backfill_superseded"));
         assert_eq!(backend.uploader.file_calls.load(Ordering::SeqCst), 0);
         assert!(dp.mutations.lock().is_empty());
+    }
+
+    #[test]
+    fn unknown_or_error_security_mode_fails_closed_with_no_upload() {
+        assert_eq!(
+            resolve_backfill_encryption_mode(Ok(WorkspaceSecurityMode::Plaintext)),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_backfill_encryption_mode(Ok(WorkspaceSecurityMode::Encrypted {
+                genesis_hash: "g".to_string(),
+            })),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_backfill_encryption_mode(Ok(WorkspaceSecurityMode::Unknown)),
+            None
+        );
+        assert_eq!(
+            resolve_backfill_encryption_mode(Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "mode read failed"
+            ))),
+            None
+        );
+    }
+
+    #[test]
+    fn never_deletes_file_blob_when_flip_not_confirmed_or_queued_message_references_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("session-files");
+        let files_dir = root.join("sess-q").join("files");
+        fs::create_dir_all(&files_dir).expect("mkdir");
+        let blob_unconfirmed = files_dir.join("file-unconfirmed");
+        fs::write(&blob_unconfirmed, b"keep-me").expect("write");
+        let blob_queued = files_dir.join("file-queued");
+        fs::write(&blob_queued, b"keep-queued").expect("write");
+
+        let backend = make_backend();
+        let deps = make_deps(
+            dir.path(),
+            Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
+        );
+        let dp = Arc::new(MemoryDataPlane::new(vec![json!({
+            "id": "u-1",
+            "role": "user",
+            "items": [
+                { "type": "file", "fileId": "file-unconfirmed", "transport": "local", "machineId": "m-local" },
+                { "type": "file", "fileId": "file-queued", "transport": "local", "machineId": "m-local" }
+            ]
+        })]));
+        let ctx = BackfillContext {
+            deps,
+            data_plane: Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
+            local_e2ee_control: Arc::new(RwLock::new(None)),
+            push_sink: Arc::new(RwLock::new(None)),
+            roost_mutated: Arc::new(RwLock::new(None)),
+            session_files_root: root,
+            workspace_id: WorkspaceId("ws-cloud".to_string()),
+            workspace_encrypted: false,
+        };
+        let cancel = CancellationToken::new();
+        let workspaces = Arc::new(Mutex::new(BTreeMap::from([(
+            "ws-cloud".to_string(),
+            WorkspaceBackfillState {
+                generation: 1,
+                cancel: cancel.clone(),
+                ctx: ctx.clone(),
+                in_flight_files: BTreeSet::new(),
+                in_flight_images: BTreeSet::new(),
+                completed_images: BTreeSet::new(),
+            },
+        )])));
+
+        // Case 1: FlipLocalFileToR2 returns None (not flipped) -> blob MUST stay on disk.
+        *dp.flip_returns_none.lock() = true;
+        backfill_session_file_once(
+            &ctx,
+            &workspaces,
+            "ws-cloud",
+            1,
+            &cancel,
+            "sess-q",
+            "file-unconfirmed",
+            &blob_unconfirmed,
+        )
+        .expect("ok");
+        assert!(
+            blob_unconfirmed.exists(),
+            "blob must not be deleted when flip returned None"
+        );
+
+        // Case 2: FlipLocalFileToR2 returns Some("flipped"), but mq still references it -> blob MUST stay.
+        *dp.flip_returns_none.lock() = false;
+        *dp.mq_entries.lock() = vec![json!({
+            "task": "queued",
+            "acpSessionConfig": {
+                "inputBlocks": [{
+                    "type": "file",
+                    "fileId": "file-queued",
+                    "transport": "local",
+                    "machineId": "m-local"
+                }]
+            }
+        })];
+        backfill_session_file_once(
+            &ctx,
+            &workspaces,
+            "ws-cloud",
+            1,
+            &cancel,
+            "sess-q",
+            "file-queued",
+            &blob_queued,
+        )
+        .expect("ok");
+        assert!(
+            blob_queued.exists(),
+            "blob must not be deleted while queued message still references it"
+        );
+    }
+
+    #[test]
+    fn file_backfill_ignores_input_config_and_only_flips_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("session-files");
+        let files_dir = root.join("sess-ic").join("files");
+        fs::create_dir_all(&files_dir).expect("mkdir");
+        let blob = files_dir.join("file-in-input-config-only");
+        fs::write(&blob, b"signed-input").expect("write");
+
+        let backend = make_backend();
+        let deps = make_deps(
+            dir.path(),
+            Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
+        );
+        let dp = Arc::new(MemoryDataPlane::new(vec![json!({
+            "id": "u-1",
+            "role": "user",
+            "items": [],
+            "inputConfig": {
+                "inputBlocks": [{
+                    "type": "file",
+                    "fileId": "file-in-input-config-only",
+                    "transport": "local",
+                    "machineId": "m-local"
+                }]
+            }
+        })]));
+        let ctx = BackfillContext {
+            deps,
+            data_plane: Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
+            local_e2ee_control: Arc::new(RwLock::new(None)),
+            push_sink: Arc::new(RwLock::new(None)),
+            roost_mutated: Arc::new(RwLock::new(None)),
+            session_files_root: root,
+            workspace_id: WorkspaceId("ws-cloud".to_string()),
+            workspace_encrypted: false,
+        };
+        let cancel = CancellationToken::new();
+        let workspaces = Arc::new(Mutex::new(BTreeMap::from([(
+            "ws-cloud".to_string(),
+            WorkspaceBackfillState {
+                generation: 1,
+                cancel: cancel.clone(),
+                ctx: ctx.clone(),
+                in_flight_files: BTreeSet::new(),
+                in_flight_images: BTreeSet::new(),
+                completed_images: BTreeSet::new(),
+            },
+        )])));
+
+        backfill_session_file_once(
+            &ctx,
+            &workspaces,
+            "ws-cloud",
+            1,
+            &cancel,
+            "sess-ic",
+            "file-in-input-config-only",
+            &blob,
+        )
+        .expect("ok");
+        assert_eq!(backend.uploader.file_calls.load(Ordering::SeqCst), 0);
+        assert!(dp.mutations.lock().is_empty());
+        assert!(blob.exists());
     }
 }

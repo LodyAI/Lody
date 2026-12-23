@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+mod backfill;
+
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
 
 pub(crate) fn json_to_loro_value(val: &Value) -> LoroValue {
@@ -1050,7 +1052,7 @@ fn mutate_roost_session_entries_locked(
                     continue;
                 };
                 let mut probe = stored.entry.clone();
-                if flip_local_file_in_entry(
+                if backfill::flip_local_file_in_entry(
                     &mut probe,
                     file_id,
                     relay_file_id,
@@ -1062,7 +1064,7 @@ fn mutate_roost_session_entries_locked(
                     session_id,
                     entry_id,
                     |found| {
-                        flip_local_file_in_entry(
+                        backfill::flip_local_file_in_entry(
                             found,
                             file_id,
                             relay_file_id,
@@ -1092,7 +1094,7 @@ fn mutate_roost_session_entries_locked(
                     continue;
                 };
                 let mut probe = stored.entry.clone();
-                if promote_local_image_in_entry(
+                if backfill::promote_local_image_in_entry(
                     &mut probe,
                     local_image_id,
                     machine_id,
@@ -1106,7 +1108,7 @@ fn mutate_roost_session_entries_locked(
                     session_id,
                     entry_id,
                     |found| {
-                        promote_local_image_in_entry(
+                        backfill::promote_local_image_in_entry(
                             found,
                             local_image_id,
                             machine_id,
@@ -1699,36 +1701,13 @@ pub(crate) fn mutate_loro_session_doc(
             machine_id,
             encryption,
         } => {
-            let mut flipped = false;
-            for idx in 0..history.len() {
-                if let Some(ValueOrContainer::Container(c)) = history.get(idx)
-                    && let Ok(map) = c.into_map()
-                {
-                    let mut entry = loro_to_json(&map.get_deep_value());
-                    if flip_local_file_in_entry(
-                        &mut entry,
-                        file_id,
-                        relay_file_id,
-                        machine_id,
-                        encryption.as_ref(),
-                    ) {
-                        if let Some(items) = entry.get("items") {
-                            map.insert("items", json_to_loro_value(items))
-                                .map_err(|e| {
-                                    PortError::new(PortErrorKind::Internal, e.to_string())
-                                })?;
-                        }
-                        if let Some(cfg) = entry.get("inputConfig") {
-                            map.insert("inputConfig", json_to_loro_value(cfg))
-                                .map_err(|e| {
-                                    PortError::new(PortErrorKind::Internal, e.to_string())
-                                })?;
-                        }
-                        flipped = true;
-                    }
-                }
-            }
-            if flipped {
+            if backfill::flip_local_file_in_loro_history(
+                &history,
+                file_id,
+                relay_file_id,
+                machine_id,
+                encryption.as_ref(),
+            )? {
                 returned_id = Some("flipped".to_string());
             }
         }
@@ -1740,71 +1719,16 @@ pub(crate) fn mutate_loro_session_doc(
             width,
             height,
         } => {
-            let mut promoted = false;
-            for idx in 0..history.len() {
-                if let Some(ValueOrContainer::Container(c)) = history.get(idx)
-                    && let Ok(map) = c.into_map()
-                {
-                    let mut entry = loro_to_json(&map.get_deep_value());
-                    if promote_local_image_in_entry(
-                        &mut entry,
-                        local_image_id,
-                        machine_id,
-                        image_id,
-                        *size_bytes,
-                        *width,
-                        *height,
-                    ) {
-                        if let Some(items) = entry.get("items") {
-                            map.insert("items", json_to_loro_value(items))
-                                .map_err(|e| {
-                                    PortError::new(PortErrorKind::Internal, e.to_string())
-                                })?;
-                        }
-                        if let Some(cfg) = entry.get("inputConfig") {
-                            map.insert("inputConfig", json_to_loro_value(cfg))
-                                .map_err(|e| {
-                                    PortError::new(PortErrorKind::Internal, e.to_string())
-                                })?;
-                        }
-                        promoted = true;
-                    }
-                }
-            }
-            let mq = doc.get_list("messageQueue");
-            for idx in 0..mq.len() {
-                let raw = match mq.get(idx) {
-                    Some(ValueOrContainer::Container(c)) => match c.into_map() {
-                        Ok(m) => loro_to_json(&m.get_deep_value()),
-                        Err(_) => continue,
-                    },
-                    Some(ValueOrContainer::Value(v)) => loro_to_json(&v),
-                    None => continue,
-                };
-                let mut row = raw;
-                let changed = row
-                    .pointer_mut("/acpSessionConfig/inputBlocks")
-                    .and_then(Value::as_array_mut)
-                    .is_some_and(|blocks| {
-                        promote_local_image_in_blocks(
-                            blocks,
-                            local_image_id,
-                            machine_id,
-                            image_id,
-                            *size_bytes,
-                            *width,
-                            *height,
-                        )
-                    });
-                if changed {
-                    mq.delete(idx, 1)
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                    mq.insert(idx, json_to_loro_value(&row))
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                    promoted = true;
-                }
-            }
-            if promoted {
+            if backfill::promote_local_image_in_loro_doc(
+                &doc,
+                &history,
+                local_image_id,
+                machine_id,
+                image_id,
+                *size_bytes,
+                *width,
+                *height,
+            )? {
                 returned_id = Some("promoted".to_string());
             }
         }
@@ -2362,185 +2286,6 @@ pub(crate) fn encode_session_presence(
             Ok(Some(STANDARD.encode(bytes)))
         }
     }
-}
-
-fn flip_local_file_in_blocks(
-    blocks: &mut [Value],
-    file_id: &str,
-    relay_file_id: &str,
-    machine_id: &str,
-    encryption: Option<&Value>,
-) -> bool {
-    let mut changed = false;
-    for item in blocks.iter_mut() {
-        let Some(obj) = item.as_object_mut() else {
-            continue;
-        };
-        if obj.get("type").and_then(Value::as_str) != Some("file")
-            || obj.get("fileId").and_then(Value::as_str) != Some(file_id)
-            || obj.get("transport").and_then(Value::as_str) != Some("local")
-        {
-            continue;
-        }
-        if let Some(mid) = obj.get("machineId").and_then(Value::as_str)
-            && !mid.is_empty()
-            && mid != machine_id
-        {
-            continue;
-        }
-        obj.insert("fileId".to_string(), json!(relay_file_id));
-        obj.insert("transport".to_string(), json!("r2"));
-        obj.remove("machineId");
-        if let Some(enc) = encryption {
-            obj.insert("encryption".to_string(), enc.clone());
-        }
-        changed = true;
-    }
-    changed
-}
-
-fn flip_local_file_in_entry(
-    entry: &mut Value,
-    file_id: &str,
-    relay_file_id: &str,
-    machine_id: &str,
-    encryption: Option<&Value>,
-) -> bool {
-    let mut changed = false;
-    if let Some(items) = entry.get_mut("items").and_then(Value::as_array_mut)
-        && flip_local_file_in_blocks(items, file_id, relay_file_id, machine_id, encryption)
-    {
-        changed = true;
-    }
-    if let Some(blocks) = entry
-        .pointer_mut("/inputConfig/inputBlocks")
-        .and_then(Value::as_array_mut)
-        && flip_local_file_in_blocks(blocks, file_id, relay_file_id, machine_id, encryption)
-    {
-        changed = true;
-    }
-    changed
-}
-
-fn promote_local_image_obj(
-    obj: &mut serde_json::Map<String, Value>,
-    local_image_id: &str,
-    machine_id: &str,
-    image_id: &str,
-    size_bytes: u64,
-    width: Option<u32>,
-    height: Option<u32>,
-) -> bool {
-    if obj.get("transport").and_then(Value::as_str) != Some("local")
-        || obj.get("localImageId").and_then(Value::as_str) != Some(local_image_id)
-        || obj.get("machineId").and_then(Value::as_str) != Some(machine_id)
-    {
-        return false;
-    }
-    obj.insert("imageId".to_string(), json!(image_id));
-    obj.insert("transport".to_string(), json!("r2"));
-    obj.insert("sizeBytes".to_string(), json!(size_bytes));
-    if let Some(w) = width {
-        obj.insert("width".to_string(), json!(w));
-    }
-    if let Some(h) = height {
-        obj.insert("height".to_string(), json!(h));
-    }
-    true
-}
-
-fn promote_local_image_in_blocks(
-    blocks: &mut [Value],
-    local_image_id: &str,
-    machine_id: &str,
-    image_id: &str,
-    size_bytes: u64,
-    width: Option<u32>,
-    height: Option<u32>,
-) -> bool {
-    let mut changed = false;
-    for item in blocks.iter_mut() {
-        let Some(obj) = item.as_object_mut() else {
-            continue;
-        };
-        match obj.get("type").and_then(Value::as_str) {
-            Some("image") => {
-                if promote_local_image_obj(
-                    obj,
-                    local_image_id,
-                    machine_id,
-                    image_id,
-                    size_bytes,
-                    width,
-                    height,
-                ) {
-                    changed = true;
-                }
-            }
-            Some("image_group") => {
-                if let Some(images) = obj.get_mut("images").and_then(Value::as_array_mut) {
-                    for img in images.iter_mut() {
-                        if let Some(img_obj) = img.as_object_mut()
-                            && promote_local_image_obj(
-                                img_obj,
-                                local_image_id,
-                                machine_id,
-                                image_id,
-                                size_bytes,
-                                width,
-                                height,
-                            )
-                        {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    changed
-}
-
-fn promote_local_image_in_entry(
-    entry: &mut Value,
-    local_image_id: &str,
-    machine_id: &str,
-    image_id: &str,
-    size_bytes: u64,
-    width: Option<u32>,
-    height: Option<u32>,
-) -> bool {
-    let mut changed = false;
-    if let Some(items) = entry.get_mut("items").and_then(Value::as_array_mut)
-        && promote_local_image_in_blocks(
-            items,
-            local_image_id,
-            machine_id,
-            image_id,
-            size_bytes,
-            width,
-            height,
-        )
-    {
-        changed = true;
-    }
-    if let Some(blocks) = entry
-        .pointer_mut("/inputConfig/inputBlocks")
-        .and_then(Value::as_array_mut)
-        && promote_local_image_in_blocks(
-            blocks,
-            local_image_id,
-            machine_id,
-            image_id,
-            size_bytes,
-            width,
-            height,
-        )
-    {
-        changed = true;
-    }
-    changed
 }
 
 #[cfg(test)]
