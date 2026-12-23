@@ -165,6 +165,7 @@ impl SorbetControlHost {
             ReaderCallbacks {
                 on_elicitation: None,
                 on_remote_cancel: None,
+                on_history_update: None,
             },
         ));
         let negotiated = negotiate(
