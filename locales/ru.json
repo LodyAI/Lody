@@ -9775,5 +9775,10 @@
   "commands.palette.recentSessions": "Недавние чаты",
   "commands.palette.emptyTitle": "Ничего не найдено",
   "commands.palette.emptyForQuery": "Нет команд или чатов по запросу «{{query}}».",
-  "commands.palette.clearSearch": "Очистить поиск"
+  "commands.palette.clearSearch": "Очистить поиск",
+  "settings.agentRoles.errors.agentConfigRequired": "Выберите конфигурацию агента.",
+  "settings.agentRoles.errors.nameRequired": "Укажите название роли.",
+  "settings.mcp.errors.nameRequired": "Укажите название сервера.",
+  "settings.projectGroups.wizard.details.membersRequired": "Добавьте хотя бы одну папку или репозиторий.",
+  "settings.projectGroups.wizard.details.nameRequired": "Укажите название проекта."
 }
