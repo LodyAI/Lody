@@ -46,4 +46,44 @@ mod tests {
         assert!(tracker.poll());
         assert!(!tracker.poll());
     }
+
+    #[tokio::test]
+    async fn wake_immediately_wakes_waiting_workspace_supervisor_for_reconnect() {
+        use crate::tonbo_hold::TonboHoldManager;
+        use crate::wake_resume::trigger_wake_reconnect;
+        use crate::workspace::FleetWorkspaceTable;
+        use lody_ports::{VirtualClock, WorkspaceId, WorkspaceSecurityMode};
+        use parking_lot::RwLock;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        let root_cancel = CancellationToken::new();
+        let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
+        let ws = WorkspaceId("ws-wake-test".to_string());
+        workspaces
+            .write()
+            .attach(&ws, WorkspaceSecurityMode::Plaintext, &root_cancel)
+            .expect("attach workspace");
+
+        let supervisor_wake = Arc::clone(
+            workspaces
+                .read()
+                .get(&ws)
+                .expect("mounted")
+                .supervisor_wake()
+                .expect("active supervisor wake"),
+        );
+
+        let waiter = tokio::spawn(async move {
+            supervisor_wake.notified().await;
+            true
+        });
+        tokio::task::yield_now().await;
+
+        let tonbo_hold = Arc::new(TonboHoldManager::noop(Arc::new(VirtualClock::default())));
+        trigger_wake_reconnect(&workspaces, &tonbo_hold);
+
+        let woke = waiter.await.expect("join supervisor waiter");
+        assert!(woke, "waiting workspace supervisor must wake immediately");
+    }
 }
