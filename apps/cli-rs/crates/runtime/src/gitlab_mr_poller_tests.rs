@@ -79,7 +79,7 @@ impl ProjectStorePort for SyncTrackingProjects {
         summary: &LocalProjectGitSummary,
     ) -> PortResult<bool> {
         let count = self.sync_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        drop(self.synced_tx.send(count));
+        self.synced_tx.send_replace(count);
         let mut guard = self.records.lock();
         let Some(rec) = guard.get_mut(project_id) else {
             return Ok(false);
