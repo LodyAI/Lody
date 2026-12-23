@@ -345,10 +345,6 @@ pub const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION: u32 = 1;
 
 fn encrypted_machine_protocol_capabilities() -> Value {
     let mut caps = default_machine_protocol_capabilities();
-    if let Some(map) = caps.as_object_mut() {
-        map.remove("providerSetup");
-        map.remove("magpieImport");
-    }
     caps["e2eeSessionEditAndResend"] = json!(1);
     caps
 }
@@ -1858,13 +1854,17 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.control_agents_with_capabilities(workspace_id, operation, published_capabilities)
     }
 
+    fn ensure_machine_agent_store_migrated(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.ensure_encrypted_agent_store_migrated(workspace_id)
+    }
+
     fn read_provider_config(
         &self,
         ws: &WorkspaceId,
         mid: &str,
         id: &str,
     ) -> PortResult<Option<Value>> {
-        if mid != self.machine_id().0 || !self.is_ordinary_workspace(ws) {
+        if mid != self.machine_id().0 || !self.can_use_agent_store(ws) {
             return Ok(None);
         }
         Ok(self.owner_read(ws, id, true)?.flatten())
@@ -1877,7 +1877,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Option<Vec<Value>>> {
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.is_ordinary_workspace(workspace_id)
+            && self.can_use_agent_store(workspace_id)
         {
             return self.owner_list_agent_configs(workspace_id);
         }
@@ -1907,6 +1907,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let is_ordinary = self.is_ordinary_workspace(workspace_id);
         if !is_ordinary && self.workspace_e2ee_state(workspace_id).is_none() {
             return Ok(None);
+        }
+        if !is_ordinary && machine_id == self.machine_id().0 {
+            return self.read_encrypted_own_agent_config(workspace_id, config_id);
         }
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()

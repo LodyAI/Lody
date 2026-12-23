@@ -84,6 +84,41 @@ fn valid_migrated_agent_config(c: &Value, id: &str, mid: &str) -> bool {
         })
 }
 
+fn is_plain_local_agent(c: &Value) -> bool {
+    c["cliType"].as_str() == Some("builtin")
+        && matches!(
+            c["agentType"].as_str(),
+            Some(
+                "claude"
+                    | "codex"
+                    | "gemini"
+                    | "opencode"
+                    | "kimi"
+                    | "antigravity"
+                    | "pi"
+                    | "deepseek"
+                    | "minimax"
+                    | "dimcode"
+                    | "bub"
+                    | "devin"
+                    | "sorbet"
+            )
+        )
+        && c["env"].as_object().is_some_and(|env| env.is_empty())
+        && [
+            "customAcp",
+            "runtimeOverrides",
+            "magpieGatewayUrl",
+            "codexAuth",
+            "accountProfile",
+            "prompt",
+            "sessionDefaults",
+            "titleGeneration",
+        ]
+        .iter()
+        .all(|k| c.get(*k).is_none_or(Value::is_null))
+}
+
 fn unavailable() -> PortError {
     PortError::new(
         PortErrorKind::Unavailable,
@@ -461,14 +496,26 @@ impl LoroEngineHub {
         )
     }
 
+    pub(crate) fn is_unlocked_encrypted_workspace(&self, ws: &WorkspaceId) -> bool {
+        matches!(
+            self.workspace_security_mode(ws),
+            lody_ports::WorkspaceSecurityMode::Encrypted { .. }
+        ) && self.workspace_e2ee_state(ws).is_some()
+    }
+
+    pub(crate) fn can_use_agent_store(&self, ws: &WorkspaceId) -> bool {
+        self.is_ordinary_workspace(ws) || self.is_unlocked_encrypted_workspace(ws)
+    }
+
     fn with_migrated_owner_store<T>(
         &self,
         ws: &WorkspaceId,
         f: impl FnOnce(&AgentStore) -> T,
     ) -> PortResult<Option<T>> {
-        if !self.is_ordinary_workspace(ws) {
+        if !self.can_use_agent_store(ws) {
             return Ok(None);
         }
+        let encrypted = self.is_unlocked_encrypted_workspace(ws);
         let path = self.owner_path(ws)?;
         let mut stores = self.agents.lock();
         if !stores.contains_key(ws) {
@@ -477,12 +524,16 @@ impl LoroEngineHub {
             if !store.migrated
                 || (!path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
             {
-                return Ok(None);
+                return if encrypted {
+                    Ok(Some(f(&store)))
+                } else {
+                    Ok(None)
+                };
             }
             stores.insert(ws.clone(), store);
         }
         let store = stores.get(ws).ok_or_else(unavailable)?;
-        if !store.migrated {
+        if !store.migrated && !encrypted {
             return Ok(None);
         }
         Ok(Some(f(store)))
@@ -494,16 +545,17 @@ impl LoroEngineHub {
         id: &str,
         setup: bool,
     ) -> PortResult<Option<Option<Value>>> {
-        if !self.is_ordinary_workspace(ws) {
+        if !self.can_use_agent_store(ws) {
             return Ok(None);
         }
+        let encrypted = self.is_unlocked_encrypted_workspace(ws);
         let path = self.owner_path(ws)?;
         let mut stores = self.agents.lock();
         if !stores.contains_key(ws) {
             let root = self.data_dir().ok_or_else(unavailable)?;
             let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
             if !path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty() {
-                return Ok(None);
+                return if encrypted { Ok(Some(None)) } else { Ok(None) };
             }
             if !store.migrated {
                 if store.deleted.contains(id) || store.has_pending_review(id) {
@@ -515,7 +567,7 @@ impl LoroEngineHub {
                 if setup && let Some(ps) = store.get("providerSetup", id) {
                     return Ok(Some(Some(ps["config"].clone())));
                 }
-                return Ok(None);
+                return if encrypted { Ok(Some(None)) } else { Ok(None) };
             }
             stores.insert(ws.clone(), store);
         }
@@ -669,43 +721,86 @@ impl LoroEngineHub {
         )
     }
 
-    pub(crate) fn control_agents_with_capabilities(
+    pub(crate) fn read_encrypted_own_agent_config(
         &self,
         ws: &WorkspaceId,
-        op: Value,
-        published_capabilities: &[&str],
-    ) -> PortResult<Value> {
-        if !self.is_ordinary_workspace(ws) {
-            return Err(unavailable());
+        id: &str,
+    ) -> PortResult<Option<Value>> {
+        if self.data_dir().is_none() {
+            return Ok(None);
+        }
+        Ok(self.owner_read(ws, id, false)?.flatten())
+    }
+
+    pub(crate) fn ensure_encrypted_agent_store_migrated(&self, ws: &WorkspaceId) -> PortResult<()> {
+        if !self.is_unlocked_encrypted_workspace(ws) || self.data_dir().is_none() {
+            return Ok(());
         }
         let mid = &self.machine_id().0;
         let file = self.owner_path(ws)?;
         let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
         let mut stores = self.agents.lock();
-        if !stores.contains_key(ws) {
-            let mut initial =
-                AgentStore::load(self.data_dir().ok_or_else(unavailable)?, ws, mid, &file)?;
-            if !file.try_exists().map_err(|_| unavailable())? || !initial.migrated {
-                let mut migrated = self.collect_legacy_meta_agent_configs(ws, mid)?;
-                for (key, row) in self.flock_scan_prefix(ws, &room, &["agentConfig"])? {
+        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, false)
+    }
+
+    fn load_and_migrate_store(
+        &self,
+        stores: &mut BTreeMap<WorkspaceId, AgentStore>,
+        ws: &WorkspaceId,
+        mid: &str,
+        file: &Path,
+        room: &RoomKey,
+        keep_all: bool,
+    ) -> PortResult<()> {
+        if stores.contains_key(ws) {
+            return Ok(());
+        }
+        let mut initial =
+            AgentStore::load(self.data_dir().ok_or_else(unavailable)?, ws, mid, file)?;
+        if !file.try_exists().map_err(|_| unavailable())? || !initial.migrated {
+            let mut migrated = if keep_all {
+                self.collect_legacy_meta_agent_configs(ws, mid)?
+            } else {
+                BTreeMap::new()
+            };
+            if !keep_all {
+                // In encrypted workspaces, shared providerSetup configs are never queued
+                // for automatic probing; they enter the same candidate set for review.
+                for (key, row) in self.flock_scan_prefix(ws, room, &["providerSetup"])? {
                     let Some(id) = key.get(1) else { continue };
-                    if valid_migrated_agent_config(&row, id, mid) {
-                        migrated.insert(id.clone(), row);
-                    }
-                }
-                for (id, cfg) in migrated {
-                    if initial.deleted.contains(&id)
-                        || initial.revisions.contains_key(&id)
-                        || initial.has_pending_review(&id)
-                        || initial.get("agentConfig", &id).is_some()
+                    if row.get("needsReview").and_then(Value::as_bool) != Some(true)
+                        && valid_migrated_agent_config(&row["config"], id, mid)
                     {
-                        continue;
+                        migrated.insert(id.clone(), row["config"].clone());
                     }
-                    initial.sequence += 1;
-                    initial.revisions.insert(id.clone(), initial.sequence);
-                    initial.put("agentConfig", &id, cfg);
                 }
-                for (key, row) in self.flock_scan_prefix(ws, &room, &["providerSetup"])? {
+            }
+            for (key, row) in self.flock_scan_prefix(ws, room, &["agentConfig"])? {
+                let Some(id) = key.get(1) else { continue };
+                if valid_migrated_agent_config(&row, id, mid) {
+                    migrated.insert(id.clone(), row);
+                }
+            }
+            for (id, cfg) in migrated {
+                if initial.deleted.contains(&id)
+                    || initial.revisions.contains_key(&id)
+                    || initial.has_pending_review(&id)
+                    || initial.get("agentConfig", &id).is_some()
+                {
+                    continue;
+                }
+                initial.sequence += 1;
+                initial.revisions.insert(id.clone(), initial.sequence);
+                if keep_all || is_plain_local_agent(&cfg) {
+                    initial.put("agentConfig", &id, cfg);
+                } else {
+                    initial
+                        .pending_review
+                        .push(json!({ "key": ["agentConfig", &id], "value": cfg }));
+                }
+            }
+            if keep_all {
+                for (key, row) in self.flock_scan_prefix(ws, room, &["providerSetup"])? {
                     let Some(id) = key.get(1) else { continue };
                     if initial.deleted.contains(id)
                         || initial.revisions.contains_key(id)
@@ -719,11 +814,29 @@ impl LoroEngineHub {
                     }
                     initial.put("providerSetup", id, row);
                 }
-                initial.migrated = true;
-                initial.persist(&file)?;
             }
-            stores.insert(ws.clone(), initial);
+            initial.migrated = true;
+            initial.persist(file)?;
         }
+        stores.insert(ws.clone(), initial);
+        Ok(())
+    }
+
+    pub(crate) fn control_agents_with_capabilities(
+        &self,
+        ws: &WorkspaceId,
+        op: Value,
+        published_capabilities: &[&str],
+    ) -> PortResult<Value> {
+        if !self.can_use_agent_store(ws) {
+            return Err(unavailable());
+        }
+        let keep_all = self.is_ordinary_workspace(ws);
+        let mid = &self.machine_id().0;
+        let file = self.owner_path(ws)?;
+        let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        let mut stores = self.agents.lock();
+        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, keep_all)?;
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         let now = op["_now"].as_u64().unwrap_or(0);
         let result = match op["action"].as_str() {
