@@ -73,7 +73,7 @@ const styles = stylex.create({
     height: '36px',
     flexShrink: 0,
     alignItems: 'center',
-    gap: space[2],
+    gap: space[3],
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
@@ -99,12 +99,6 @@ const styles = stylex.create({
     color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 70%, transparent)',
     fontSize: '11px',
     fontVariantNumeric: 'tabular-nums',
-  },
-  headerDivider: {
-    width: '1px',
-    height: '14px',
-    flexShrink: 0,
-    backgroundColor: 'color-mix(in oklab, hsl(var(--border)) 80%, transparent)',
   },
   segmentedTrack: {
     height: '26px',
@@ -545,7 +539,6 @@ export function SessionChangesSidebar({
             </span>
           ) : null}
         </span>
-        <span aria-hidden="true" {...stylex.props(styles.headerDivider)} />
         <Tabs.Root
           value={viewMode}
           onValueChange={(value) => {

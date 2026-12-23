@@ -246,22 +246,17 @@ const styles = stylex.create({
   },
   toolbar: {
     display: 'flex',
+    width: '100%',
     height: '36px',
     minHeight: '36px',
     flexShrink: 0,
     alignItems: 'center',
-    gap: '8px',
+    gap: '12px',
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
     backgroundColor: 'hsl(var(--background))',
     paddingInline: '12px',
-  },
-  toolbarDivider: {
-    width: '1px',
-    height: '14px',
-    flexShrink: 0,
-    backgroundColor: 'color-mix(in oklab, hsl(var(--border)) 80%, transparent)',
   },
   segmentedTrack: {
     height: '26px',
@@ -2418,7 +2413,6 @@ function SessionFileContentViewImpl({
                   </Tabs.Tab>
                 </Tabs.List>
               </Tabs.Root>
-              <span aria-hidden="true" {...stylex.props(styles.toolbarDivider)} />
               <span {...stylex.props(styles.toolbarPath)} title={normalizedPath}>
                 {normalizedPath}
               </span>

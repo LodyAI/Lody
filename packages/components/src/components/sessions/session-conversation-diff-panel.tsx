@@ -19,7 +19,6 @@ import {
   type GitHubReviewComment,
   type GitHubReviewThread,
   type FileDiff,
-  type CodeCollabAllChangesScope,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
@@ -144,22 +143,17 @@ const styles = stylex.create({
     containerName: 'diff-header',
     containerType: 'inline-size',
     display: 'flex',
+    width: '100%',
     height: '36px',
     minHeight: '36px',
     flexShrink: 0,
     alignItems: 'center',
-    gap: space[2],
+    gap: space[3],
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
     backgroundColor: 'hsl(var(--background))',
     paddingInline: space[3],
-  },
-  baseHeaderDivider: {
-    width: '1px',
-    height: '14px',
-    flexShrink: 0,
-    backgroundColor: 'color-mix(in oklab, hsl(var(--border)) 80%, transparent)',
   },
   baseHeaderMeta: {
     display: 'flex',
@@ -1336,9 +1330,6 @@ function SessionConversationDiffPanelImpl({
   const baseHeader = isBaseMode ? (
     <div {...stylex.props(styles.baseHeader)}>
       {viewModeToggle}
-      {viewModeToggle ? (
-        <span aria-hidden="true" {...stylex.props(styles.baseHeaderDivider)} />
-      ) : null}
       <div
         {...stylex.props(styles.baseHeaderMeta)}
         title={`${t('sessions.fileDiff.baseLabel', 'Compared with')} ${allChangesBaseLabel}`}
@@ -1388,12 +1379,9 @@ function SessionConversationDiffPanelImpl({
     <div {...stylex.props(styles.baseHeader)}>
       {viewModeToggle}
       {toggleFilePath ? (
-        <>
-          <span aria-hidden="true" {...stylex.props(styles.baseHeaderDivider)} />
-          <span {...stylex.props(styles.baseHeaderValue)} title={toggleFilePath}>
-            {toggleFilePath}
-          </span>
-        </>
+        <span {...stylex.props(styles.baseHeaderValue)} title={toggleFilePath}>
+          {toggleFilePath}
+        </span>
       ) : null}
     </div>
   ) : null;
