@@ -1698,7 +1698,7 @@ fn check_bug4_presence_roost_and_items(
     let sid = "e2e-roost-items-sess";
     let doc_id = format!("session-{sid}");
     let roost_id = format!("{ws}:sh:{sid}");
-    let writer_seed_b64 = STANDARD.encode([7u8; 32]);
+    let owner_b64 = STANDARD.encode([7u8; 32]);
 
     rt.block_on(async {
         peer_ns
@@ -1736,7 +1736,7 @@ fn check_bug4_presence_roost_and_items(
                         content_json: serde_json::to_string(&turn).unwrap(),
                     }],
                     RoostWriteBatchOpts {
-                        writer_seed_b64: writer_seed_b64.clone(),
+                        owner_b64: owner_b64.clone(),
                         ..RoostWriteBatchOpts::default()
                     },
                 )
@@ -1902,7 +1902,7 @@ fn check_bug4_presence_roost_and_items(
             .write_batch(
                 batch,
                 RoostWriteBatchOpts {
-                    writer_seed_b64: writer_seed_b64.clone(),
+                    owner_b64: owner_b64.clone(),
                     ..RoostWriteBatchOpts::default()
                 },
             )

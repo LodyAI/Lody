@@ -559,6 +559,7 @@ fn make_coordinator_with_clock(
             session_control: Some(Arc::new(|_, uid, method, params| {
                 Ok(json!([uid, method, params]))
             })),
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -1817,6 +1818,7 @@ async fn dual_domain_site_auth_convex_registration_and_selfhost_compatibility() 
             ctx: RemoteSyncContext {
                 host_type: lody_ports::MachineHostType::User,
                 session_control: None,
+                on_workspace_access_revoked: None,
                 preview_control: None,
                 provider_check: None,
                 code_collab_rpc: None,
@@ -2256,6 +2258,7 @@ async fn sync_bridge_live_reauth_refreshes_backend_port_and_attachment_client_af
         .start(RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -2512,6 +2515,7 @@ async fn upsert_machine_registration_with_reload_recovers_from_500_when_credenti
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,

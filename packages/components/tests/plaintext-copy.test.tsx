@@ -30,6 +30,7 @@ import { WorkspaceRouteTargetProvider } from '../src/providers/workspace-route-t
 const png = vi.hoisted(() => ({
   captured: [] as string[],
   saved: [] as { fileName: string; content: string }[],
+  copied: [] as string[],
   cancelSave: false,
   onCapture: null as (() => void) | null,
 }));
@@ -49,6 +50,10 @@ vi.mock('../src/lib/image-preview-export', () => ({
       if (png.cancelSave) return { saved: false, canceled: true };
       png.saved.push({ fileName, content: new TextDecoder().decode(bytes) });
       return { saved: true };
+    },
+    copyToClipboard: async ({ pngBytes }: { pngBytes: ArrayBuffer }) => {
+      png.copied.push(new TextDecoder().decode(pngBytes));
+      return { copied: true };
     },
   }),
 }));
@@ -108,6 +113,7 @@ beforeEach(async () => {
   artifacts.length = 0;
   png.captured = [];
   png.saved = [];
+  png.copied = [];
   png.cancelSave = false;
   png.onCapture = null;
   container = document.createElement('div');
@@ -160,37 +166,18 @@ async function answer(text: string) {
   await act(async () => button!.click());
 }
 
-it.each(['en', 'zh_CN'])(
-  'requires a fresh explicit decrypted-copy choice in %s',
-  async (language) => {
-    await initI18n(language);
-    const { render } = setup();
-    await act(async () => render());
-    let pending!: ReturnType<typeof run>;
-    await act(async () => {
-      pending = run(copyText);
-    });
-    expect(artifacts).toEqual([]);
-    await answer(language === 'en' ? 'Cancel' : '取消');
-    expect(await pending).toBeUndefined();
-    expect(artifacts).toEqual([]);
-    await act(async () => {
-      pending = run(copyText);
-    });
-    expect(artifacts).toEqual([]);
-    await answer(language === 'en' ? 'Create decrypted copy' : '创建解密副本');
-    await pending;
-    expect(artifacts).toHaveLength(1);
-    expect(artifacts[0]).toContain('selected-copy-sentinel');
-    expect(artifacts[0]).toContain('Selected conversation');
-    await act(async () => {
-      pending = run(copyText);
-    });
-    expect(artifacts).toHaveLength(1);
-    await answer(language === 'en' ? 'Cancel' : '取消');
-    await pending;
-  }
-);
+it('copies from an encrypted workspace in one action', async () => {
+  const { render } = setup();
+  await act(async () => render());
+  let pending!: ReturnType<typeof run>;
+  await act(async () => {
+    pending = run(copyText);
+  });
+  expect(artifacts).toHaveLength(1);
+  expect(artifacts[0]).toContain('selected-copy-sentinel');
+  expect(artifacts[0]).toContain('Selected conversation');
+  expect(await pending).toBe(artifacts[0]);
+});
 
 it('keeps unknown mode pending without producing a copy, then preserves ordinary admission', async () => {
   const admission = Promise.withResolvers<void>();
@@ -219,7 +206,7 @@ it('keeps unknown mode pending without producing a copy, then preserves ordinary
 });
 
 it.each(['account', 'runtime', 'admission', 'genesis', 'route', 'selection'] as const)(
-  'rejects a late approved copy after %s changes',
+  'rejects a late copy after %s changes',
   async (change) => {
     const host = runtime();
     const { store, render } = setup(host);
@@ -234,7 +221,6 @@ it.each(['account', 'runtime', 'admission', 'genesis', 'route', 'selection'] as 
         return copyText(assertCurrent);
       });
     });
-    await answer('Create decrypted copy');
     await reading.promise;
     await act(async () => {
       if (change === 'account') store.set(userAtom, { id: 'other' } as never);
@@ -253,22 +239,26 @@ it.each(['account', 'runtime', 'admission', 'genesis', 'route', 'selection'] as 
   }
 );
 
-it('cancels an unanswered choice on unmount and allows an independent later copy', async () => {
+it('cancels an unfinished copy on unmount and allows an independent later copy', async () => {
   const host = runtime();
   const { render } = setup(host);
   await act(async () => render());
+  const read = Promise.withResolvers<void>();
   let pending!: ReturnType<typeof run>;
   await act(async () => {
-    pending = run(copyText);
+    pending = run(async (assertCurrent) => {
+      await read.promise;
+      return copyText(assertCurrent);
+    });
   });
   await act(async () => root.render(null));
   expect(await pending).toBeUndefined();
+  await act(async () => read.resolve());
   expect(artifacts).toEqual([]);
   await act(async () => render());
   await act(async () => {
     pending = run(copyText);
   });
-  await answer('Create decrypted copy');
   await pending;
   expect(artifacts).toHaveLength(1);
 });
@@ -288,13 +278,11 @@ it('releases a cancelled UI waiter while the obsolete read drains independently'
       oldFinished = true;
     });
   });
-  await answer('Create decrypted copy');
   await act(async () => render('replacement-selection'));
   let next!: ReturnType<typeof run>;
   await act(async () => {
     next = run(copyText);
   });
-  await answer('Create decrypted copy');
   await next;
   try {
     expect(oldFinished).toBe(true);
@@ -354,7 +342,6 @@ it('rechecks runtime retirement before transcript output even while admission at
       return copyText(assertCurrent);
     });
   });
-  await answer('Create decrypted copy');
   await reading.promise;
   retired.abort();
   await act(async () => {
@@ -408,7 +395,6 @@ it('does not save the actual PNG after runtime retirement precedes its UI public
     )
   );
   await answer('Export PNG');
-  await answer('Create decrypted copy');
   expect(store.get(runtimeAtom)).toBe(host);
   expect(png.captured).toHaveLength(1);
   expect(png.saved).toEqual([]);
@@ -416,7 +402,7 @@ it('does not save the actual PNG after runtime retirement precedes its UI public
 });
 
 it.each([false, true])(
-  'guards PNG width and preserves the selection and requested width on cancellation (mobile: %s)',
+  'guards PNG width, keeps the selection when a save is cancelled, then saves and copies in one action (mobile: %s)',
   async (mobile) => {
     vi.stubGlobal(
       'ResizeObserver',
@@ -488,16 +474,8 @@ it.each([false, true])(
     }
     await enterWidth('1080');
     expect(width.getAttribute('aria-invalid')).not.toBe('true');
-    await answer('Export PNG');
-    expect(png.captured).toEqual([]);
-    expect(png.saved).toEqual([]);
-    await answer('Cancel');
-    expect(completed).toEqual([]);
-    expect(png.captured).toEqual([]);
-    expect(document.body.textContent).toContain('selected-copy-sentinel');
     png.cancelSave = true;
     await answer('Export PNG');
-    await answer('Create decrypted copy');
     expect(png.captured).toHaveLength(1);
     expect(png.saved).toEqual([]);
     expect(completed).toEqual([]);
@@ -505,16 +483,18 @@ it.each([false, true])(
     png.cancelSave = false;
     expect(width.value).toBe('1080');
     await answer('Export PNG');
-    await answer('Create decrypted copy');
     expect(completed).toEqual(['saved']);
     expect(png.saved).toHaveLength(1);
     expect(png.saved[0].fileName).toBe('Selected conversation.png');
     expect(png.saved[0].content).toContain('selected-copy-sentinel');
     expect(png.saved[0].content).not.toContain('outside-copy-sentinel');
+    await answer('Copy image');
+    expect(completed).toEqual(['saved', 'copied']);
+    expect(png.copied).toEqual([png.saved[0].content]);
   }
 );
 
-it('allows an approved local encrypted copy during uncertain offline authentication', async () => {
+it('allows a local encrypted copy during uncertain offline authentication', async () => {
   const { store, render } = setup();
   platformSession.set({ status: 'unauthenticated', uncertain: true });
   store.set(userAtom, null);
@@ -523,14 +503,12 @@ it('allows an approved local encrypted copy during uncertain offline authenticat
   await act(async () => {
     pending = run(copyText);
   });
-  expect(artifacts).toEqual([]);
-  await answer('Create decrypted copy');
   await pending;
   expect(artifacts[0]).toContain('selected-copy-sentinel');
 });
 
 it.each(['signed-out', 'different-account'] as const)(
-  'rejects a stale approved runtime after %s before bootstrap atoms change',
+  'rejects a stale runtime after %s before bootstrap atoms change',
   async (state) => {
     const host = runtime();
     const { store, render } = setup(host);
@@ -544,12 +522,6 @@ it.each(['signed-out', 'different-account'] as const)(
     await act(async () => {
       pending = run(copyText);
     });
-    if (
-      [...document.querySelectorAll('button')].some(
-        (button) => button.textContent === 'Create decrypted copy'
-      )
-    )
-      await answer('Create decrypted copy');
     await pending;
     expect(store.get(runtimeAtom)).toBe(host);
     expect(store.get(userAtom)?.id).toBe('owner');

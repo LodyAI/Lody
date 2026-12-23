@@ -135,6 +135,12 @@ pub struct MachineSignTurnRequest {
     pub turn_id: TurnId,
     pub prompt_text: String,
     pub adapter_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_config: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_run: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +246,16 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<SessionMetaSnapshot>>;
+    /// Every local project of `machine_id` that a project group session can reach, including
+    /// through its parent. Empty for any other session.
+    fn read_project_group_local_projects(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _machine_id: &MachineId,
+    ) -> PortResult<Vec<LocalProjectId>> {
+        Ok(Vec::new())
+    }
     /// Read-only PR linkage for a Session, including owner linkage for child Tabs.
     /// Writable `SessionMetaSnapshot` keeps only the Session's own links.
     fn read_effective_linked_pull_requests(
@@ -1149,6 +1165,11 @@ pub enum LoroSessionDocMutation {
     PromotePendingApplyUserTurn {
         turn_id: String,
     },
+    /// Updates a user turn's status only when its current status is `pending_apply`.
+    SetUserTurnStatusIfPendingApply {
+        turn_id: String,
+        status: String,
+    },
     EnsureAssistantTurn {
         assistant_id: String,
         user_turn_id: String,
@@ -1163,6 +1184,35 @@ pub enum LoroSessionDocMutation {
     AppendAssistantThought {
         assistant_id: String,
         text: String,
+    },
+    /// Appends structured items (such as `image_group`) to an existing assistant turn.
+    /// Returns `Some("matched")` when the target assistant entry exists, `None` otherwise.
+    AppendAssistantItems {
+        assistant_id: String,
+        items: Vec<Value>,
+    },
+    /// Flips a local-transport `file` block to `r2`, adopting `relay_file_id`,
+    /// removing `machineId`, and attaching optional `encryption` metadata.
+    /// Returns `Some("flipped")` when at least one matching block was updated.
+    FlipLocalFileToR2 {
+        file_id: String,
+        relay_file_id: String,
+        machine_id: String,
+        #[serde(default)]
+        encryption: Option<Value>,
+    },
+    /// Promotes a local-transport `image` block to `r2` across history entries
+    /// and the message queue, updating `imageId`, `transport`, `sizeBytes`, and
+    /// optional `width`/`height`. Returns `Some("promoted")` when updated.
+    PromoteLocalImageToR2 {
+        local_image_id: String,
+        machine_id: String,
+        image_id: String,
+        size_bytes: u64,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
     },
     UpsertAssistantToolCall {
         assistant_id: String,
@@ -1185,6 +1235,10 @@ pub enum LoroSessionDocMutation {
     UpsertAssistantPlan {
         assistant_id: String,
         entries: Vec<Value>,
+    },
+    AddAssistantTokenUsage {
+        assistant_id: String,
+        add: Value,
     },
     ApplySubagentEvent {
         assistant_id: Option<String>,
@@ -1211,6 +1265,8 @@ pub enum LoroSessionDocMutation {
         text: String,
         input_config: Value,
         timestamp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        e2ee_intent: Option<String>,
     },
     PromoteFirstQueuedMessage {
         new_turn_id: String,
@@ -1230,6 +1286,11 @@ pub enum LoroSessionDocMutation {
         entry: Value,
         before_turn_id: Option<String>,
     },
+    /// Replaces the `worktree_script` entry with the same id, or inserts it.
+    UpsertWorktreeScript {
+        entry: Value,
+        before_turn_id: Option<String>,
+    },
     UpsertTurnSystemNotice {
         notice_id: String,
         #[serde(default)]
@@ -1237,6 +1298,17 @@ pub enum LoroSessionDocMutation {
         timestamp: String,
         name: String,
         meta: Value,
+    },
+    UpsertThreadGoal {
+        goal: Value,
+        #[serde(default)]
+        target_turn_id: Option<String>,
+        fallback_id: String,
+        timestamp: String,
+    },
+    ClearThreadGoal {
+        thread_id: String,
+        updated_at: u64,
     },
     AppendUserTurn {
         turn_id: String,
@@ -1249,6 +1321,22 @@ pub enum LoroSessionDocMutation {
         items: Option<Vec<Value>>,
         input_config: Value,
         timestamp: String,
+    },
+    AppendSignedUserTurn {
+        turn_id: String,
+        user_id: String,
+        #[serde(default)]
+        author: Option<Value>,
+        status: String,
+        text: String,
+        #[serde(default)]
+        items: Option<Vec<Value>>,
+        input_config: Value,
+        timestamp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        e2ee_intent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derived_from: Option<Value>,
     },
     EnqueueMqMessage {
         item: Value,
@@ -1459,6 +1547,16 @@ pub trait DataPlanePushSink: Send + Sync {
         _retain_ms: u64,
     ) -> PortResult<()> {
         Ok(())
+    }
+
+    /// Push local changes for `room` and wait up to `timeout_ms` for the remote write result.
+    fn push_room_blocking(
+        &self,
+        _workspace_id: &str,
+        _room: DataPlaneRoom,
+        _timeout_ms: u64,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("push_room_blocking"))
     }
 }
 
@@ -1724,6 +1822,21 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _published_capabilities: &[&str],
     ) -> PortResult<Value> {
         self.control_machine_agents(workspace_id, operation)
+    }
+
+    /// Checks whether a shared execution item is approved for `workspace_id` on this machine.
+    /// Plaintext workspaces return `Ok(true)`. Encrypted workspaces check the private agent
+    /// store and record unapproved items in `awaiting`. Unknown mode or unreadable store fails
+    /// closed (`Err(Unavailable)`).
+    fn check_shared_execution_approved(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _item: Value,
+    ) -> PortResult<bool> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Execution approval store unavailable",
+        ))
     }
 
     /// Runs one-time private Agent store migration when a workspace opens so
@@ -2034,6 +2147,26 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _workspace_id: &WorkspaceId,
         _session_id: &str,
     ) -> PortResult<Option<SessionDocReadSnapshot>> {
+        Ok(None)
+    }
+
+    /// Writes and commits the `notification` map on the session control document
+    /// (desktop terminal notification payload, before `SessionMeta.notificationId` is updated).
+    fn publish_terminal_notification(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _notification: &Value,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Reads the `notification` map from the session control document, if present.
+    fn read_terminal_notification(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Option<Value>> {
         Ok(None)
     }
 
@@ -2364,6 +2497,35 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<Option<Vec<MachinePrPollSessionMeta>>> {
         Ok(None)
     }
+
+    /// Restores `machine-<machine_id>` in workspace Meta when its existence marker
+    /// (`["e", "machine-<machine_id>"]`) is missing or `false`. Returns `Ok(true)`
+    /// if restored, `Ok(false)` if already present (`true`).
+    fn restore_machine_document(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// Re-publishes this machine's authoritative private Agent configs to its
+    /// shared `MachineFlock` document whenever another client modified or
+    /// removed published rows. Returns `Ok(true)` if any row changed.
+    fn republish_machine_agents(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Removes a legacy `["sessionLaunchConfig", session_id]` row from this machine's
+    /// `MachineFlock` document when a session is permanently deleted. Returns `Ok(true)`
+    /// iff a row existed and was deleted.
+    fn delete_machine_flock_session_launch_config(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _session_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2431,9 +2593,14 @@ pub fn classify_provider_setup_outcome(outcome: Option<&Value>) -> (&'static str
 pub type SessionControl =
     Arc<dyn Fn(&WorkspaceId, &str, &str, Value) -> PortResult<Value> + Send + Sync>;
 
+/// Invoked when remote access to a workspace is revoked or account auth is rejected so the
+/// runtime cancels active turns in that workspace (preserving pending input).
+pub type WorkspaceAccessRevokedHook = Arc<dyn Fn(&WorkspaceId) + Send + Sync>;
+
 pub struct RemoteSyncContext {
     pub host_type: MachineHostType,
     pub session_control: Option<SessionControl>,
+    pub on_workspace_access_revoked: Option<WorkspaceAccessRevokedHook>,
     pub preview_control: Option<PreviewControl>,
     pub provider_check: Option<ProviderCheck>,
     pub code_collab_rpc: Option<Arc<dyn crate::CodeCollabRpcPort>>,
@@ -2525,6 +2692,13 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
     /// Three-state ephemeral presence status for `machine_id` within `workspace_id`.
     fn machine_presence(&self, _workspace_id: &str, _machine_id: &str) -> RemoteMachinePresence {
         RemoteMachinePresence::Unknown
+    }
+
+    /// True only on positive evidence of a fresh `desktop-foreground` presence entry for
+    /// `user_id` across any synced workspace hosted by this daemon (matching TS
+    /// `hasFreshDesktopForegroundPresence`).
+    fn is_recipient_desktop_open(&self, _user_id: &str) -> bool {
+        false
     }
 
     /// Refreshes the workspace Meta stream from remote when possible.

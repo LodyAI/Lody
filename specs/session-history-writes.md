@@ -189,20 +189,22 @@ the session viewers read published Roost history from Streams. Control metadata 
 delivery state remain in Loro. Local history acceptance does not establish remote
 Roost synchronization.
 
-The daemon uploads retained history and committed changes from its signed active
+The daemon uploads retained history and committed changes from its sealed active
 generation. It publishes the generation after Streams accepts the initial
 history. Viewers can then open that history while the owning machine is offline.
 An unpublished generation remains pending. Workspace mode and session permissions
 govern Streams grants. Local-only workspaces use the local owner.
 
-Roost signing identities use the existing application-data security boundary,
+Roost writer identities use the existing application-data security boundary,
 independent of login credentials. Each writable execution replica creates and
 persists its own identity once; normal startup never requires a system credential
-store or a user-supplied seed. A signing identity establishes the physical writer,
-not a human principal or permission grant. Multiple authorized members/devices may
+store or a user-supplied seed. A writer identity is a public ID that names the
+physical writer; it is not proof of authorship, a human principal or a permission
+grant. Multiple authorized members/devices may
 use the same execution replica; per-turn human identity and existing Workspace and
-machine authorization remain authoritative. Private signing material never enters
-history sync, exports, RPC or diagnostics. Missing or damaged identity state must
+machine authorization remain authoritative. The seed that earlier builds signed with
+is kept only to derive the same ID; it never enters history sync, exports, RPC or
+diagnostics. Missing or damaged identity state must
 not silently rotate an established writer. Migration from experimental Nightly
 keyring identities is outside this change; existing unpaired data is retained and
 explicitly refused rather than silently adopted or erased.

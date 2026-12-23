@@ -404,6 +404,14 @@ pub trait InboxStorePort: Send + Sync {
     fn list_active_operations(&self) -> PortResult<Vec<crate::operations::StoredOperationRecord>> {
         Ok(Vec::new())
     }
+    /// Deletes all requester-private operation rows and retired IDs for a permanently
+    /// deleted session. Returns the number of operation rows removed.
+    fn delete_requester_session_operations(
+        &self,
+        _requester_session_id: &str,
+    ) -> PortResult<usize> {
+        Ok(0)
+    }
     /// Looks up the owning workspace for `session_id` if recorded in the inbox store.
     fn find_session_workspace(&self, _session_id: &SessionId) -> PortResult<Option<WorkspaceId>> {
         Ok(None)

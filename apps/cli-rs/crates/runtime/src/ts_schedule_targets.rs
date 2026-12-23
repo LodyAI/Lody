@@ -449,6 +449,11 @@ pub(crate) fn materialize_prepared_session_with_backend(
     dp: &Arc<dyn DataPlaneSyncPort>,
     workspace_id: &WorkspaceId,
     prepared: &Value,
+    signer: Option<(
+        &dyn lody_ports::EnginePort,
+        &dyn crate::E2eeWorkspaceTrustPort,
+        &lody_ports::MachineId,
+    )>,
     write_meta_fn: impl FnOnce(
         &dyn DataPlaneSyncPort,
         &WorkspaceId,
@@ -521,10 +526,53 @@ pub(crate) fn materialize_prepared_session_with_backend(
     if let Some(source) = prepared.get("source").filter(|v| !v.is_null()) {
         entries.push(source.clone());
     }
-    let user_turn = prepared
+    let mut user_turn = prepared
         .get("userTurn")
         .cloned()
         .ok_or_else(|| PortError::new(PortErrorKind::Internal, "prepared missing userTurn"))?;
+    if let Some((engine, trust, local_machine_id)) = signer
+        && user_turn.get("role").and_then(Value::as_str) == Some("user")
+    {
+        let existing_intent = user_turn
+            .get("e2eeIntent")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let turn_id = user_turn
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "prepared userTurn missing id"))?
+            .to_owned();
+        let input_config = user_turn.get("inputConfig").cloned().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "prepared userTurn missing inputConfig",
+            )
+        })?;
+        let derived_from = user_turn
+            .get("derivedFrom")
+            .filter(|v| !v.is_null())
+            .cloned();
+        let schedule_run = user_turn
+            .get("scheduleRun")
+            .filter(|v| !v.is_null())
+            .cloned();
+        if let Some(intent) = crate::machine_input_intent::maybe_sign_machine_turn_input(
+            engine,
+            trust,
+            workspace_id,
+            local_machine_id,
+            expected_machine,
+            session_id,
+            &turn_id,
+            &input_config,
+            derived_from.as_ref(),
+            schedule_run.as_ref(),
+            existing_intent.as_deref(),
+        )? && let Some(obj) = user_turn.as_object_mut()
+        {
+            obj.insert("e2eeIntent".to_string(), Value::String(intent));
+        }
+    }
     entries.push(user_turn);
 
     drop(dp.mutate_loro_session_doc(

@@ -13,6 +13,10 @@ use std::collections::BTreeMap;
 use std::process::Command;
 use tokio::sync::watch;
 
+#[cfg(unix)]
+#[path = "worktree_setup.rs"]
+mod worktree_setup;
+
 struct TestWorkdirArtifacts;
 
 impl ArtifactRegistryPort for TestWorkdirArtifacts {
@@ -426,6 +430,29 @@ fn build_real_loro_runtime(
     acp_state: Arc<ScriptedWorkdirAcpState>,
     term_sink: Arc<dyn TerminalEventSink>,
 ) -> DaemonRuntime {
+    build_real_loro_runtime_with_backend(
+        hub,
+        data_dir,
+        default_cwd,
+        repos_root,
+        machine_id,
+        acp_state,
+        term_sink,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_real_loro_runtime_with_backend(
+    hub: &Arc<LoroEngineHub>,
+    data_dir: &Path,
+    default_cwd: &Path,
+    repos_root: &Path,
+    machine_id: &str,
+    acp_state: Arc<ScriptedWorkdirAcpState>,
+    term_sink: Arc<dyn TerminalEventSink>,
+    backend: Option<Arc<dyn lody_ports::BackendPort>>,
+) -> DaemonRuntime {
     let mid = MachineId(machine_id.to_string());
     let pty = PortablePtyManager::new();
     pty.register_sink(1, term_sink);
@@ -454,7 +481,7 @@ fn build_real_loro_runtime(
             acp: Arc::new(ScriptedWorkdirAcpLauncher { state: acp_state }),
             pty: Arc::new(pty),
             worktree: Arc::new(GitWorktreeManager::new(repos_root)),
-            backend: None,
+            backend,
             clock: Arc::new(SystemClock::new()),
             ids: Arc::new(SystemIdGenerator::new()),
         },
@@ -2265,3 +2292,7 @@ async fn roost_session_recovers_interrupted_turn_across_disk_reopen_for_graceful
         rt_2.shutdown().await;
     }
 }
+
+#[cfg(unix)]
+#[path = "loro_worktree_terminal/project_group.rs"]
+mod project_group;

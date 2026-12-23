@@ -156,6 +156,7 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -555,6 +556,7 @@ async fn handle_remote_crdt_items_skips_owner_sync_only_when_meta_batch_is_pure_
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -733,4 +735,74 @@ async fn handle_remote_crdt_items_skips_owner_sync_only_when_meta_batch_is_pure_
     assert_eq!(sync.owner_sync_scans.load(Ordering::SeqCst), 4);
     assert_eq!(sink.updates.load(Ordering::SeqCst), 5);
     assert_eq!(room_changed_calls.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn desktop_foreground_presence_matches_fresh_synced_entry_across_workspaces() {
+    use loro::LoroValue;
+    use std::collections::{BTreeMap, HashMap};
+
+    let now_ms: i128 = 1_800_000_000_000;
+    let mut map = BTreeMap::new();
+
+    // Unsynced workspace with a fresh entry must NOT suppress (positive evidence only).
+    let mut unsynced = WorkspacePresenceState::default();
+    let mut fields: HashMap<String, LoroValue> = HashMap::new();
+    fields.insert(
+        "kind".to_string(),
+        LoroValue::String("desktop-foreground".into()),
+    );
+    fields.insert("userId".to_string(), LoroValue::String("user-1".into()));
+    fields.insert(
+        "updatedAt".to_string(),
+        LoroValue::I64(now_ms as i64 - 1_000),
+    );
+    unsynced.store.set("desktop:1", LoroValue::from(fields));
+    unsynced.synced = false;
+    map.insert("ws-unsynced".to_string(), unsynced);
+    assert!(!has_fresh_desktop_foreground_presence(
+        &map, "user-1", now_ms
+    ));
+
+    // Synced workspace with a stale entry must NOT suppress.
+    let mut stale = WorkspacePresenceState::default();
+    let mut stale_fields: HashMap<String, LoroValue> = HashMap::new();
+    stale_fields.insert(
+        "kind".to_string(),
+        LoroValue::String("desktop-foreground".into()),
+    );
+    stale_fields.insert("userId".to_string(), LoroValue::String("user-1".into()));
+    stale_fields.insert(
+        "updatedAt".to_string(),
+        LoroValue::I64((now_ms - LODY_PRESENCE_TTL_MS - 1) as i64),
+    );
+    stale.store.set("desktop:2", LoroValue::from(stale_fields));
+    stale.synced = true;
+    map.insert("ws-stale".to_string(), stale);
+    assert!(!has_fresh_desktop_foreground_presence(
+        &map, "user-1", now_ms
+    ));
+
+    // Synced workspace with a fresh entry for user-1 suppresses for user-1 only.
+    let mut fresh = WorkspacePresenceState::default();
+    let mut fresh_fields: HashMap<String, LoroValue> = HashMap::new();
+    fresh_fields.insert(
+        "kind".to_string(),
+        LoroValue::String("desktop-foreground".into()),
+    );
+    fresh_fields.insert("userId".to_string(), LoroValue::String("user-1".into()));
+    fresh_fields.insert(
+        "updatedAt".to_string(),
+        LoroValue::I64(now_ms as i64 - 2_000),
+    );
+    fresh.store.set("desktop:3", LoroValue::from(fresh_fields));
+    fresh.synced = true;
+    map.insert("ws-other".to_string(), fresh);
+
+    assert!(has_fresh_desktop_foreground_presence(
+        &map, "user-1", now_ms
+    ));
+    assert!(!has_fresh_desktop_foreground_presence(
+        &map, "user-2", now_ms
+    ));
 }

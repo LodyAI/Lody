@@ -573,6 +573,7 @@ pub struct E2eeMachineLifecycleController {
     incompatible_workspaces: RwLock<BTreeMap<String, IncompatibleWorkspaceRecord>>,
     catalog_downgrade_conflicts: RwLock<BTreeSet<String>>,
     pub(super) authenticated_server_time_ms: Arc<AtomicU64>,
+    pub(super) last_authority_confirmed_mono: Mutex<BTreeMap<String, u64>>,
     rpc_secret_seeds: Mutex<recovery::RpcSecretSeedCache>,
     prepared: Mutex<BTreeMap<String, PreparedSessionRecord>>,
     reset_cache: Mutex<BTreeMap<String, LocalE2eeResetResponse>>,
@@ -621,6 +622,7 @@ impl E2eeMachineLifecycleController {
             incompatible_workspaces: RwLock::new(BTreeMap::new()),
             catalog_downgrade_conflicts: RwLock::new(BTreeSet::new()),
             authenticated_server_time_ms: Arc::new(AtomicU64::new(0)),
+            last_authority_confirmed_mono: Mutex::new(BTreeMap::new()),
             rpc_secret_seeds: Mutex::new(recovery::RpcSecretSeedCache::default()),
             prepared: Mutex::new(BTreeMap::new()),
             reset_cache: Mutex::new(BTreeMap::new()),
@@ -948,7 +950,7 @@ impl E2eeMachineLifecycleController {
                     ));
                 }
                 if let Some(existing) = rec.prepared_sessions.get(&req.pairing_session_id) {
-                    if !prepare_contexts_match(&existing.prepare_request, &req) {
+                    if !pairing::prepare_contexts_match(&existing.prepare_request, &req) {
                         return Err(PortError::new(
                             PortErrorKind::Conflict,
                             "e2ee_pairing_conflict",
@@ -1860,9 +1862,9 @@ impl E2eeMachineLifecycleController {
             return Ok(next);
         }
 
-        // Execute ledger sync and map RuntimeError security gates cleanly.
+        let sync_mono = self.cfg.clock.now_monotonic_ms().as_u64();
         match runtime.sync_ledger().await {
-            Ok(_snap) => {}
+            Ok(_snap) => self.record_authority_confirmed(workspace_id, sync_mono),
             Err(RuntimeError::UpgradeRequired { .. }) => {
                 return self.handle_upgrade_halt(&slot, &runtime).await;
             }
@@ -2566,6 +2568,10 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
         }
     }
 
+    fn last_authority_confirmed_monotonic_ms(&self, workspace_id: &str) -> Option<u64> {
+        self.read_authority_confirmed(workspace_id)
+    }
+
     fn allows_remote_pulls(&self, workspace_id: &str) -> PortResult<bool> {
         if self
             .incompatible_workspaces
@@ -2835,19 +2841,6 @@ fn generate_prepare_material(
         &profile,
     )?;
     Ok((secrets, device_credential, credential_hash, response))
-}
-
-fn prepare_contexts_match(a: &LocalE2eePrepareRequestV2, b: &LocalE2eePrepareRequestV2) -> bool {
-    a.machine_id == b.machine_id
-        && a.account_id == b.account_id
-        && a.workspace_id == b.workspace_id
-        && a.genesis_hash == b.genesis_hash
-        && a.approver_device_id == b.approver_device_id
-        && a.approver_signing_public_key == b.approver_signing_public_key
-        && a.checkpoint_position == b.checkpoint_position
-        && a.checkpoint_hash == b.checkpoint_hash
-        && a.membership_id == b.membership_id
-        && a.pairing_session_id == b.pairing_session_id
 }
 
 async fn fetch_and_verify_ledger_for_join(

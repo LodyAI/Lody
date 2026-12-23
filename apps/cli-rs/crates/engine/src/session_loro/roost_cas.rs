@@ -126,7 +126,7 @@ fn write_projected_entry_update_at_cursor(
                 writer.hub,
                 writer.workspace_id,
                 writer.room,
-                writer.seed,
+                writer.owner_b64,
                 writes,
                 Some(observed_cursor),
             ));
@@ -141,7 +141,7 @@ fn write_projected_entry_update_at_cursor(
                 writer.hub,
                 writer.workspace_id,
                 writer.room,
-                writer.seed,
+                writer.owner_b64,
                 writes,
                 Some(observed_cursor),
             ));
@@ -160,7 +160,7 @@ fn write_projected_entry_update_at_cursor(
             writer.hub,
             writer.workspace_id,
             writer.room,
-            writer.seed,
+            writer.owner_b64,
             writes,
             Some(observed_cursor),
         ));
@@ -194,7 +194,7 @@ fn write_projected_entry_update_at_cursor(
             writer.hub,
             writer.workspace_id,
             writer.room,
-            writer.seed,
+            writer.owner_b64,
             writes,
             Some(observed_cursor),
         ));
@@ -217,7 +217,7 @@ fn write_projected_entry_update_at_cursor(
         writer.hub,
         writer.workspace_id,
         writer.room,
-        writer.seed,
+        writer.owner_b64,
         writes,
         Some(observed_cursor),
     ))
@@ -234,8 +234,8 @@ fn update_entry_by_id_with_hook<F>(
 where
     F: FnMut(&mut Value) -> bool,
 {
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let local_owner_hex = derive_roost_owner_hex(&seed)?;
+    let owner_b64 = hub.roost_owner_b64().to_string();
+    let local_owner_hex = roost_owner_hex(&owner_b64)?;
 
     for attempt in 0..MAX_ROOST_CAS_RETRIES {
         let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
@@ -265,7 +265,7 @@ where
                 hub,
                 workspace_id,
                 room: &room,
-                seed: &seed,
+                owner_b64: &owner_b64,
             },
             &ProjectedUpdateTarget {
                 local_owner_hex: &local_owner_hex,
@@ -323,8 +323,8 @@ pub(in crate::session_loro) fn roost_promote_pending_apply_user_turn_locked(
     turn_id: &str,
     _doc_guard: &MutexGuard<'_, ()>,
 ) -> PortResult<Option<String>> {
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let local_owner_hex = derive_roost_owner_hex(&seed)?;
+    let owner_b64 = hub.roost_owner_b64().to_string();
+    let local_owner_hex = roost_owner_hex(&owner_b64)?;
 
     for _attempt in 0..MAX_ROOST_CAS_RETRIES {
         let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
@@ -381,7 +381,7 @@ pub(in crate::session_loro) fn roost_promote_pending_apply_user_turn_locked(
                 hub,
                 workspace_id,
                 room: &room,
-                seed: &seed,
+                owner_b64: &owner_b64,
             },
             &ProjectedUpdateTarget {
                 local_owner_hex: &local_owner_hex,

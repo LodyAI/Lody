@@ -511,6 +511,11 @@ fn machine_execution_intents_sign_p384_records_at_the_live_ledger_tip() {
     let fixture = trust_fixture();
     let (trust, snapshots) = make_trust(&fixture);
     let authority = MachineExecutionIntentAuthority::new(Arc::clone(&trust));
+    let input_config = json!({
+        "prompt": "resume deployment",
+        "agentConfigId": "codex",
+        "mcpServerIds": ["docs-mcp"],
+    });
     let request = MachineSignTurnRequest {
         workspace_id: fixture.workspace_id.clone(),
         session_id: lody_ports::SessionId("session-intent".into()),
@@ -518,6 +523,9 @@ fn machine_execution_intents_sign_p384_records_at_the_live_ledger_tip() {
         turn_id: lody_ports::TurnId("turn-intent".into()),
         prompt_text: "resume deployment".into(),
         adapter_id: "codex".into(),
+        input_config: Some(input_config.clone()),
+        derived_from: None,
+        schedule_run: None,
     };
     let signed = authority
         .sign_machine_turn_intent(&request)
@@ -525,6 +533,11 @@ fn machine_execution_intents_sign_p384_records_at_the_live_ledger_tip() {
     let record =
         ExecutionIntentV2::decode_base64url(&signed.signature_hex).expect("decode v2 record");
     assert_eq!(record.kind, IntentKind::MachineDerived);
+    let canon = lody_core::turn_execution_content(&input_config, None, None).expect("canon");
+    let expected_digest: [u8; 32] = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(canon.as_bytes()).into()
+    };
     let subject = ExecutionIntentSubject {
         kind: IntentKind::MachineDerived,
         genesis: fixture.ledger.genesis(),
@@ -532,11 +545,7 @@ fn machine_execution_intents_sign_p384_records_at_the_live_ledger_tip() {
         target_machine_id: fixture.machine_id.0.clone(),
         scope: request.session_id.0.clone(),
         message_id: request.turn_id.0.clone(),
-        content_digest: canonical_intent_digest(&json!({
-            "adapterId": request.adapter_id,
-            "promptText": request.prompt_text,
-        }))
-        .expect("intent digest"),
+        content_digest: expected_digest,
         ledger_position: fixture.ledger.position(),
         ledger_head: fixture.ledger.head(),
     };

@@ -1829,6 +1829,9 @@ async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_c
                 adapter_id: "default".to_string(),
                 custom_acp: None,
                 prompt: "running turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1941,6 +1944,9 @@ async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_c
                 adapter_id: "default".to_string(),
                 custom_acp: None,
                 prompt: "user cancel turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

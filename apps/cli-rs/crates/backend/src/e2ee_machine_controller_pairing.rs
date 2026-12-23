@@ -2,8 +2,8 @@
 use super::{
     CustodyProtection, DEFAULT_BASE_KEY_ID, E2eeMachineLifecycleController, MachineKeyProtection,
     PREPARED_DIR_NAME, PREPARED_KEK_ID_PREFIX, SealedPreparedMaterial, generate_prepare_material,
-    identity_directory, open_device_credential, open_device_secrets, prepare_contexts_match,
-    random_32, seal_device_credential, seal_device_secrets,
+    identity_directory, open_device_credential, open_device_secrets, random_32,
+    seal_device_credential, seal_device_secrets,
 };
 use crate::convex_client::RemotePairingExpired;
 use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
@@ -24,6 +24,22 @@ use zeroize::Zeroizing;
 /// transport timeout, reusing the identical signed `claim_req` so a lost response
 /// after the server accepted the claim does not regenerate device keys and conflict.
 const PAIRING_CLAIM_TIMEOUT_RETRIES: u32 = 3;
+
+pub(super) fn prepare_contexts_match(
+    a: &LocalE2eePrepareRequestV2,
+    b: &LocalE2eePrepareRequestV2,
+) -> bool {
+    a.machine_id == b.machine_id
+        && a.account_id == b.account_id
+        && a.workspace_id == b.workspace_id
+        && a.genesis_hash == b.genesis_hash
+        && a.approver_device_id == b.approver_device_id
+        && a.approver_signing_public_key == b.approver_signing_public_key
+        && a.checkpoint_position == b.checkpoint_position
+        && a.checkpoint_hash == b.checkpoint_hash
+        && a.membership_id == b.membership_id
+        && a.pairing_session_id == b.pairing_session_id
+}
 
 fn is_transient_pairing_timeout(err: &PortError) -> bool {
     !RemotePairingExpired::is_error(err) && err.code == ErrorCode::Timeout

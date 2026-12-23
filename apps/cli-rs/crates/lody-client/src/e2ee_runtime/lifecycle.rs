@@ -896,7 +896,7 @@ impl LoroE2eeRuntimeEngine {
             }
 
             // Step 2: Acquire the short-held async `seed_lock` fence (never held across network
-            // I/O because `roost_writer_seed_b64` resolves account outside the lock and checks
+            // I/O because `roost_writer_owner_b64` resolves account outside the lock and checks
             // `logout_gen` on entry).
             let _seed_guard = self.seed_lock.lock().await;
 

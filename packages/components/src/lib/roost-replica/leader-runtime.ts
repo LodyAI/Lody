@@ -26,6 +26,7 @@ import {
 } from '@loro-dev/streams-crdt/effect';
 import type { BatchReceiptEntry, ExplicitSync } from '@loro-dev/roost/sync';
 import {
+  ROOST_STREAM_PROGRESS_VERSION,
   LORO_STREAMS_BUCKET_ID,
   ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
   RoostCloudHistoryRequestError,
@@ -350,7 +351,7 @@ export function createLeaderOperations(core: ReplicaCore) {
       page.atStart || page.atRetainedStart || !page.startOffset || madeNoProgress
     );
     await saveBackwardState(local, {
-      version: 1,
+      version: ROOST_STREAM_PROGRESS_VERSION,
       streamUrl: leader.streamUrl,
       initialized: true,
       reachedStart,
@@ -599,7 +600,7 @@ export function createLeaderOperations(core: ReplicaCore) {
       checkpoint: ({ cursor }, io) =>
         io.fromPromise(async () => {
           await writeIndexJson(local.stream, EXPLICIT_CURSOR_TABLE, local.remoteId, {
-            version: 1,
+            version: ROOST_STREAM_PROGRESS_VERSION,
             streamUrl: cursor.streamUrl,
             nextOffset: cursor.nextOffset,
             updatedAtMs: cursor.updatedAtMs,
@@ -670,7 +671,7 @@ export function createLeaderOperations(core: ReplicaCore) {
               context.atStart || context.atRetainedStart || !context.startOffset
             );
             const nextBackward: BackwardReplicaState = {
-              version: 1,
+              version: ROOST_STREAM_PROGRESS_VERSION,
               streamUrl,
               initialized: true,
               reachedStart,
@@ -691,7 +692,7 @@ export function createLeaderOperations(core: ReplicaCore) {
           } else {
             if (!prevBackward.initialized) {
               await saveBackwardState(local, {
-                version: 1,
+                version: ROOST_STREAM_PROGRESS_VERSION,
                 streamUrl,
                 initialized: true,
                 reachedStart: prevBackward.reachedStart || context.atStart === true,
@@ -880,7 +881,7 @@ export function createLeaderOperations(core: ReplicaCore) {
       const backState = await readBackwardState(local, streamUrl);
       if (!backState.initialized) {
         await saveBackwardState(local, {
-          version: 1,
+          version: ROOST_STREAM_PROGRESS_VERSION,
           streamUrl,
           initialized: true,
           reachedStart: !subscription.health.streamExists,

@@ -10,7 +10,7 @@ pub use lody_core::e2ee::account_id::{
 };
 use lody_core::{
     ExecutionIntentSubject, ExecutionIntentV2, IntentKind, MachineSharingReadHeadReply,
-    MachineSharingScope, MachineSharingV4, canonical_intent_digest,
+    MachineSharingScope, MachineSharingV4,
 };
 use lody_ports::{
     MachineId, MachineSignTurnRequest, MachineSignedTurnIntent, PortError, PortErrorKind,
@@ -311,6 +311,20 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         resolve_device_from_context(&context, device_id).map(Some)
     }
 
+    fn resolve_device_transport_key_hex(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<Option<String>> {
+        let Some(context) = self.current_context(workspace_id)? else {
+            return Ok(None);
+        };
+        Ok(context
+            .ledger
+            .active_device(device_id)
+            .map(|dev| hex::encode(dev.key_bundle.transport_public_key())))
+    }
+
     fn verify_ledger_position(
         &self,
         workspace_id: &WorkspaceId,
@@ -389,6 +403,42 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         self.sharing_reader()
             .ok()
             .and_then(|reader| reader.authenticated_wall_clock_ms())
+    }
+
+    fn sign_machine_input(
+        &self,
+        workspace_id: &WorkspaceId,
+        target_machine_id: &MachineId,
+        session_id: &str,
+        user_turn_id: &str,
+        content_digest: [u8; 32],
+    ) -> PortResult<String> {
+        if target_machine_id != &self.local_machine_id {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_machine_input_target_mismatch: machine input must target this daemon",
+            ));
+        }
+        let (context, device, scalar) = self.p384_signing_material(workspace_id)?;
+        let subject = intent_subject(
+            workspace_id,
+            &context,
+            IntentKind::MachineDerived,
+            target_machine_id.0.clone(),
+            session_id.to_owned(),
+            user_turn_id.to_owned(),
+            content_digest,
+        );
+        let signature = subject.sign_with_p384_scalar(&scalar)?;
+        let record = ExecutionIntentV2::new(
+            IntentKind::MachineDerived,
+            context.local_device_id,
+            subject.ledger_position,
+            subject.ledger_head,
+            signature,
+        );
+        record.verify(&device.signing_public_key, &subject)?;
+        record.encode_base64url()
     }
 }
 
@@ -471,10 +521,22 @@ impl MachineExecutionIntentAuthority {
                 "e2ee_machine_input_target_mismatch: machine input must target this daemon",
             ));
         }
-        let digest = canonical_intent_digest(&json!({
-            "adapterId": request.adapter_id,
-            "promptText": request.prompt_text,
-        }))?;
+        let fallback_input;
+        let input_config = match request.input_config.as_ref() {
+            Some(cfg) => cfg,
+            None => {
+                fallback_input = json!({
+                    "prompt": request.prompt_text,
+                    "agentConfigId": request.adapter_id,
+                });
+                &fallback_input
+            }
+        };
+        let digest = crate::machine_input_intent::turn_execution_digest(
+            input_config,
+            request.derived_from.as_ref(),
+            request.schedule_run.as_ref(),
+        )?;
         let subject = intent_subject(
             &request.workspace_id,
             &context,
@@ -929,6 +991,16 @@ impl MemberDerivationQuota {
             store,
             provenance,
         }
+    }
+
+    /// Resolves a driving source turn to its verified human execution root through
+    /// [`ContinuationProvenancePort`], returning `Ok(None)` when the turn is not human-rooted.
+    pub(crate) fn resolve_human_root(
+        &self,
+        workspace_id: &WorkspaceId,
+        source: &ContinuationSourceTurn,
+    ) -> PortResult<Option<HumanExecutionRoot>> {
+        self.provenance.resolve_human_root(workspace_id, source)
     }
 
     /// Resolves and verifies a caller-supplied `rootTurnId` through [`ContinuationProvenancePort`].
