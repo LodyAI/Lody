@@ -158,6 +158,7 @@ struct MockAcpSession {
     spec: AcpSpawnSpec,
     state: Arc<MockAcpState>,
     sink: Arc<dyn AcpEventSink>,
+    in_flight_prompt: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, tokio::task::AbortHandle)>>,
 }
 
 impl AcpSessionPort for MockAcpSession {
@@ -196,17 +197,31 @@ impl AcpSessionPort for MockAcpSession {
             }
             PromptScript::HoldUntilRelease { mut release, reply } => {
                 let sink = Arc::clone(&self.sink);
-                tokio::spawn(async move {
+                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancelled_task = Arc::clone(&cancelled);
+                let handle = tokio::spawn(async move {
                     while !*release.borrow() {
                         if release.changed().await.is_err() {
                             return;
                         }
+                    }
+                    if cancelled_task.load(Ordering::SeqCst) {
+                        return;
                     }
                     sink.on_acp_event(AcpInboundEvent::MessageChunk { text: reply });
                     sink.on_acp_event(AcpInboundEvent::PromptFinished {
                         stop_reason: "end_turn".to_string(),
                     });
                 });
+                if let Some((prev_cancelled, prev_handle)) = self
+                    .in_flight_prompt
+                    .lock()
+                    .expect("in_flight_prompt lock")
+                    .replace((cancelled, handle.abort_handle()))
+                {
+                    prev_cancelled.store(true, Ordering::SeqCst);
+                    prev_handle.abort();
+                }
                 Ok(())
             }
             PromptScript::FailSend(msg) => {
@@ -258,6 +273,15 @@ impl AcpSessionPort for MockAcpSession {
     }
 
     fn cancel_turn(&self) -> PortResult<()> {
+        if let Some((cancelled, handle)) = self
+            .in_flight_prompt
+            .lock()
+            .expect("in_flight_prompt lock")
+            .take()
+        {
+            cancelled.store(true, Ordering::SeqCst);
+            handle.abort();
+        }
         self.state.cancel_count.fetch_add(1, Ordering::SeqCst);
         self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
             stop_reason: "cancelled".to_string(),
@@ -266,6 +290,15 @@ impl AcpSessionPort for MockAcpSession {
     }
 
     fn terminate(&self) -> PortResult<()> {
+        if let Some((cancelled, handle)) = self
+            .in_flight_prompt
+            .lock()
+            .expect("in_flight_prompt lock")
+            .take()
+        {
+            cancelled.store(true, Ordering::SeqCst);
+            handle.abort();
+        }
         Ok(())
     }
 }
@@ -294,6 +327,7 @@ impl AcpLauncherPort for MockAcpLauncher {
             spec: spec.clone(),
             state: Arc::clone(&self.state),
             sink,
+            in_flight_prompt: Mutex::new(None),
         }))
     }
 }
@@ -1530,6 +1564,21 @@ async fn busy_target_queue_earlier_priority_steer_and_scoped_interrupt() {
     caller_rel_tx.send_replace(true);
     h.wait_session_idle("sess_worker").await;
     h.wait_session_idle("sess_caller").await;
+    let worker_hist = h
+        .hub
+        .read_loro_session_history_entries(&h.ws, "sess_worker")
+        .expect("read worker history");
+    let worker_texts: String = worker_hist
+        .iter()
+        .filter(|e| e["role"] == "assistant")
+        .flat_map(|e| e["items"].as_array().into_iter().flatten())
+        .filter_map(|i| i["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !worker_texts.contains("never reached before cancel"),
+        "cancelled prompt must not emit output after cancel: {worker_texts}"
+    );
 
     // 4. SteerVerdict::NotApplied falls back to queued; SteerVerdict::Unknown rejects with STEER_DELIVERY_UNKNOWN;
     // interrupt against unknown target rejects without cancelling.
