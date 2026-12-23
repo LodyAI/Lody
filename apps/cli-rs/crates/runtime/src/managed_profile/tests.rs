@@ -1777,6 +1777,8 @@ async fn switching_providers_on_existing_session_slot_succeeds() {
         writer: None,
         unconfirmed_write_error: Arc::new(Mutex::new(None)),
         pending_tool_details: Arc::new(Mutex::new(Default::default())),
+        worktree: None,
+        data_dir: None,
     };
     let meta = LoroMetaSessionInfo {
         session_id: "s-switch".to_string(),

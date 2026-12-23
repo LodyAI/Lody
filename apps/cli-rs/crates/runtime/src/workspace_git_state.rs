@@ -1,5 +1,9 @@
+use crate::project_group::{MemberSource, ProjectRun};
 use crate::session_history_sink::LoroHistorySink;
-use lody_ports::{DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, WorkspaceId};
+use lody_ports::{
+    ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, GitHostInstanceDescriptor,
+    WorkspaceId, WorktreePort,
+};
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
@@ -62,6 +66,13 @@ fn run_git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+/// Returns `None` when HEAD is detached or git fails.
+fn probe_workspace_branch(dir: &Path) -> Option<String> {
+    let stdout = run_git_stdout(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let branch = stdout.trim();
+    (!branch.is_empty()).then(|| branch.to_owned())
+}
+
 /// Returns `None` when git cannot be queried so durable state is never overwritten
 /// with a stale `false`.
 fn probe_workspace_dirty(dir: &Path) -> Option<bool> {
@@ -80,11 +91,30 @@ fn is_project_run(fields: &Map<String, Value>) -> bool {
     fields.get("projectRun").is_some_and(Value::is_object)
 }
 
+enum GitStateTarget {
+    Single {
+        owner_session_id: String,
+    },
+    ProjectGroup {
+        owner_session_id: String,
+        run: ProjectRun,
+    },
+}
+
+#[derive(Default)]
+struct ObservedMemberGit {
+    repo_full_name: Option<String>,
+    remote_repo: Option<Value>,
+    branch: Option<String>,
+    dirty: Option<bool>,
+    unpushed: Option<bool>,
+}
+
 fn resolve_owner_and_gate(
     data_plane: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
     session_id: &str,
-) -> Option<String> {
+) -> Option<GitStateTarget> {
     let active_fields = data_plane
         .read_session_meta_fields_map(workspace_id, session_id)
         .ok()??;
@@ -98,7 +128,11 @@ fn resolve_owner_and_gate(
             .ok()??
     };
     if is_project_run(&owner_fields) {
-        return None;
+        let run = ProjectRun::from_fields(&owner_fields).ok()??;
+        return Some(GitStateTarget::ProjectGroup {
+            owner_session_id: owner_session_id.to_owned(),
+            run,
+        });
     }
     let project = active_fields
         .get("project")
@@ -107,7 +141,99 @@ fn resolve_owner_and_gate(
     if !has_observable_remote(project) {
         return None;
     }
-    Some(owner_session_id.to_owned())
+    Some(GitStateTarget::Single {
+        owner_session_id: owner_session_id.to_owned(),
+    })
+}
+
+fn observe_project_run_members(
+    run: &ProjectRun,
+    workdir: &Path,
+    worktree: Option<&dyn WorktreePort>,
+    descriptors: &[GitHostInstanceDescriptor],
+) -> BTreeMap<String, ObservedMemberGit> {
+    let Ok(root) = std::fs::canonicalize(workdir) else {
+        return BTreeMap::new();
+    };
+    let mut observed = BTreeMap::new();
+    for (id, member) in &run.members {
+        if !member.is_git() {
+            continue;
+        }
+        let Ok(cwd) = std::fs::canonicalize(root.join(&member.path)) else {
+            continue;
+        };
+        let expected_rel = Path::new(&member.path);
+        if cwd.strip_prefix(&root).ok() != Some(expected_rel) {
+            continue;
+        }
+        // An unmaterialized member directory would otherwise report its parent's checkout.
+        let Some(top_raw) = run_git_stdout(&cwd, &["rev-parse", "--show-toplevel"]) else {
+            continue;
+        };
+        if std::fs::canonicalize(top_raw.trim()).ok().as_deref() != Some(cwd.as_path()) {
+            continue;
+        }
+        let mut entry = ObservedMemberGit::default();
+        match &member.src {
+            MemberSource::Github { repo_full_name, .. } => {
+                entry.repo_full_name = Some(repo_full_name.clone());
+            }
+            MemberSource::Local { .. } => {
+                if let Some(wt) = worktree {
+                    let summary = wt.inspect_git_summary_with_hosts(&cwd, descriptors);
+                    if let Some(rr) = summary.remote_repo {
+                        if rr.provider.eq_ignore_ascii_case("github")
+                            && rr.base_url.eq_ignore_ascii_case("https://github.com")
+                        {
+                            entry.repo_full_name = Some(rr.repo_path.clone());
+                        }
+                        if let Ok(val) = serde_json::to_value(&rr) {
+                            entry.remote_repo = Some(val);
+                        }
+                    } else if let Some(gh) = summary.github_repo_full_name {
+                        entry.repo_full_name = Some(gh);
+                    }
+                }
+            }
+        }
+        entry.branch = probe_workspace_branch(&cwd);
+        entry.dirty = probe_workspace_dirty(&cwd);
+        entry.unpushed = probe_workspace_unpushed(&cwd);
+        observed.insert(id.clone(), entry);
+    }
+    observed
+}
+
+fn apply_observed_members(
+    current: &ProjectRun,
+    observed: &BTreeMap<String, ObservedMemberGit>,
+) -> Option<ProjectRun> {
+    let mut next = current.clone();
+    for (id, obs) in observed {
+        let Some(member) = next.members.get_mut(id) else {
+            continue;
+        };
+        if !member.is_git() {
+            continue;
+        }
+        if let Some(repo) = &obs.repo_full_name {
+            member.repo_full_name = Some(repo.clone());
+        }
+        if let Some(rr) = &obs.remote_repo {
+            member.extra.insert("remoteRepo".to_owned(), rr.clone());
+        }
+        if let Some(branch) = &obs.branch {
+            member.branch = Some(branch.clone());
+        }
+        if let Some(dirty) = obs.dirty {
+            member.extra.insert("dirty".to_owned(), json!(dirty));
+        }
+        if let Some(unpushed) = obs.unpushed {
+            member.extra.insert("unpushed".to_owned(), json!(unpushed));
+        }
+    }
+    (next != *current).then_some(next)
 }
 
 fn build_changed_patch(
@@ -133,35 +259,43 @@ fn build_changed_patch(
 }
 
 pub(crate) async fn sync_sink(sink: &LoroHistorySink, workdir: &Path) {
-    sync_workspace_git_state(
+    sync_workspace_git_state_with_worktree(
         &sink.data_plane,
         &sink.push_sink,
         &sink.workspace_id,
         &sink.session_id,
         workdir,
+        sink.worktree.as_ref(),
+        sink.data_dir.as_deref(),
+        Some(&sink.clock),
     )
     .await;
 }
 
-/// Probes `workspaceDirty` and `workspaceUnpushed` independently and persists
-/// only changed fields to the owner session's meta (matching TS
-/// `turn-post-processing-service.ts::syncWorkspaceGitState`).
-pub(crate) async fn sync_workspace_git_state(
+/// Probes `workspaceDirty` and `workspaceUnpushed` independently (or per-member
+/// git state for `projectRun` sessions) and persists only changed fields to the
+/// owner session's meta (matching TS `turn-post-processing-service.ts::syncWorkspaceGitState`
+/// and `workspace-git-service.ts::observeProjectRun`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_workspace_git_state_with_worktree(
     data_plane: &Arc<dyn DataPlaneSyncPort>,
     push_sink: &Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     workspace_id: &WorkspaceId,
     session_id: &str,
     workdir: &Path,
+    worktree: Option<&Arc<dyn WorktreePort>>,
+    data_dir: Option<&Path>,
+    clock: Option<&Arc<dyn ClockPort>>,
 ) {
     let dp_gate = Arc::clone(data_plane);
     let ws_gate = workspace_id.clone();
     let sid_gate = session_id.to_owned();
-    let owner_session_id = match tokio::task::spawn_blocking(move || {
+    let target = match tokio::task::spawn_blocking(move || {
         resolve_owner_and_gate(dp_gate.as_ref(), &ws_gate, &sid_gate)
     })
     .await
     {
-        Ok(Some(owner)) => owner,
+        Ok(Some(target)) => target,
         Ok(None) => return,
         Err(err) => {
             Err::<(), _>(err).log_debug_if_err("workspace_git_state.gate_join");
@@ -169,57 +303,126 @@ pub(crate) async fn sync_workspace_git_state(
         }
     };
 
-    let dir_dirty: PathBuf = workdir.to_path_buf();
-    let dir_unpushed: PathBuf = workdir.to_path_buf();
-    let (dirty_res, unpushed_res) = tokio::join!(
-        tokio::task::spawn_blocking(move || probe_workspace_dirty(&dir_dirty)),
-        tokio::task::spawn_blocking(move || probe_workspace_unpushed(&dir_unpushed)),
-    );
-    let dirty = dirty_res.ok().flatten();
-    let unpushed = unpushed_res.ok().flatten();
-    lody_telemetry::tracing::debug!(
-        session_id = %session_id,
-        dirty = ?dirty,
-        unpushed = ?unpushed,
-        "workspace_git_state.probed"
-    );
-    if dirty.is_none() && unpushed.is_none() {
-        return;
-    }
+    match target {
+        GitStateTarget::ProjectGroup {
+            owner_session_id,
+            run,
+        } => {
+            let dir = workdir.to_path_buf();
+            let wt = worktree.cloned();
+            let descriptors: Vec<GitHostInstanceDescriptor> = match (data_dir, clock) {
+                (Some(data_dir), Some(clock)) => {
+                    crate::app_service::git_hosts::store::GitHostStore::new(
+                        data_dir.to_path_buf(),
+                        Arc::clone(clock),
+                    )
+                    .list_descriptors(false)
+                }
+                _ => Vec::new(),
+            };
+            let Ok(observed) = tokio::task::spawn_blocking(move || {
+                observe_project_run_members(&run, &dir, wt.as_deref(), &descriptors)
+            })
+            .await
+            else {
+                return;
+            };
+            if observed.is_empty() {
+                return;
+            }
+            let dp_write = Arc::clone(data_plane);
+            let ws_write = workspace_id.clone();
+            let owner_write = owner_session_id.clone();
+            let wrote = tokio::task::spawn_blocking(move || -> bool {
+                let Ok(Some(fresh_owner)) =
+                    dp_write.read_session_meta_fields_map(&ws_write, &owner_write)
+                else {
+                    return false;
+                };
+                let Ok(Some(current_run)) = ProjectRun::from_fields(&fresh_owner) else {
+                    return false;
+                };
+                let Some(updated) = apply_observed_members(&current_run, &observed) else {
+                    return false;
+                };
+                let Ok(patch) = updated.meta_patch() else {
+                    return false;
+                };
+                match dp_write.update_loro_session_meta_fields(&ws_write, &owner_write, &patch) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        lody_telemetry::tracing::debug!(
+                            session_id = %owner_write,
+                            error = %err,
+                            "workspace_git_state.update_project_run_meta"
+                        );
+                        false
+                    }
+                }
+            })
+            .await;
 
-    let dp_write = Arc::clone(data_plane);
-    let ws_write = workspace_id.clone();
-    let owner_write = owner_session_id.clone();
-    let wrote = tokio::task::spawn_blocking(move || -> bool {
-        let Ok(Some(fresh_owner)) = dp_write.read_session_meta_fields_map(&ws_write, &owner_write)
-        else {
-            return false;
-        };
-        if is_project_run(&fresh_owner) {
-            return false;
-        }
-        let patch = build_changed_patch(&fresh_owner, dirty, unpushed);
-        if patch.is_empty() {
-            return false;
-        }
-        match dp_write.update_loro_session_meta_fields(&ws_write, &owner_write, &patch) {
-            Ok(()) => true,
-            Err(err) => {
-                lody_telemetry::tracing::debug!(
-                    session_id = %owner_write,
-                    error = %err,
-                    "workspace_git_state.update_meta"
-                );
-                false
+            if matches!(wrote, Ok(true))
+                && let Some(sink) = push_sink.read().clone()
+            {
+                sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
             }
         }
-    })
-    .await;
+        GitStateTarget::Single { owner_session_id } => {
+            let dir_dirty: PathBuf = workdir.to_path_buf();
+            let dir_unpushed: PathBuf = workdir.to_path_buf();
+            let (dirty_res, unpushed_res) = tokio::join!(
+                tokio::task::spawn_blocking(move || probe_workspace_dirty(&dir_dirty)),
+                tokio::task::spawn_blocking(move || probe_workspace_unpushed(&dir_unpushed)),
+            );
+            let dirty = dirty_res.ok().flatten();
+            let unpushed = unpushed_res.ok().flatten();
+            lody_telemetry::tracing::debug!(
+                session_id = %session_id,
+                dirty = ?dirty,
+                unpushed = ?unpushed,
+                "workspace_git_state.probed"
+            );
+            if dirty.is_none() && unpushed.is_none() {
+                return;
+            }
 
-    if matches!(wrote, Ok(true))
-        && let Some(sink) = push_sink.read().clone()
-    {
-        sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
+            let dp_write = Arc::clone(data_plane);
+            let ws_write = workspace_id.clone();
+            let owner_write = owner_session_id.clone();
+            let wrote = tokio::task::spawn_blocking(move || -> bool {
+                let Ok(Some(fresh_owner)) =
+                    dp_write.read_session_meta_fields_map(&ws_write, &owner_write)
+                else {
+                    return false;
+                };
+                if is_project_run(&fresh_owner) {
+                    return false;
+                }
+                let patch = build_changed_patch(&fresh_owner, dirty, unpushed);
+                if patch.is_empty() {
+                    return false;
+                }
+                match dp_write.update_loro_session_meta_fields(&ws_write, &owner_write, &patch) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        lody_telemetry::tracing::debug!(
+                            session_id = %owner_write,
+                            error = %err,
+                            "workspace_git_state.update_meta"
+                        );
+                        false
+                    }
+                }
+            })
+            .await;
+
+            if matches!(wrote, Ok(true))
+                && let Some(sink) = push_sink.read().clone()
+            {
+                sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
+            }
+        }
     }
 }
 
@@ -265,6 +468,13 @@ mod tests {
                         .collect();
                     (!git_only.is_empty()).then_some((sid, git_only))
                 })
+                .collect()
+        }
+
+        fn take_project_run_writes(&self) -> Vec<(String, BTreeMap<String, Value>)> {
+            std::mem::take(&mut *self.writes.lock())
+                .into_iter()
+                .filter(|(_, fields)| fields.contains_key("projectRun"))
                 .collect()
         }
 
@@ -417,6 +627,8 @@ mod tests {
             writer: None,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
             pending_tool_details: Default::default(),
+            worktree: None,
+            data_dir: None,
         }
     }
 
@@ -556,7 +768,7 @@ mod tests {
         run_finalize(&ws, "s-local", &local_sink, &work, TurnOutcome::Completed).await;
         assert!(dp.take_git_writes().is_empty());
 
-        // Project-group root: skipped.
+        // Project-group root with invalid/empty projectRun: skipped.
         dp.seed(
             "ws-1",
             "s-group",
@@ -568,6 +780,128 @@ mod tests {
         let group_sink = make_sink(&dp, &push, &ws, "s-group");
         run_finalize(&ws, "s-group", &group_sink, &work, TurnOutcome::Completed).await;
         assert!(dp.take_git_writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn finalize_syncs_project_run_member_branch_dirty_unpushed_and_remote_repo() {
+        let tmp = TempDir::new().unwrap();
+        let group_dir = tmp.path().join("group");
+        fs::create_dir_all(&group_dir).unwrap();
+
+        // Member 1: web (clean -> dirty edit, GitHub origin).
+        let bare_web = tmp.path().join("bare-web.git");
+        let web = group_dir.join("web");
+        fs::create_dir_all(&bare_web).unwrap();
+        fs::create_dir_all(&web).unwrap();
+        git(&bare_web, &["init", "--bare"]);
+        git(&web, &["init", "-b", "lody/sess-web"]);
+        git(&web, &["config", "user.email", "t@example.com"]);
+        git(&web, &["config", "user.name", "T"]);
+        fs::write(web.join("a.txt"), "hello\n").unwrap();
+        git(&web, &["add", "a.txt"]);
+        git(&web, &["commit", "-m", "init"]);
+        git(
+            &web,
+            &["remote", "add", "origin", bare_web.to_str().unwrap()],
+        );
+        git(&web, &["push", "-u", "origin", "lody/sess-web"]);
+        fs::write(web.join("dirty.txt"), "wip\n").unwrap();
+
+        // Member 2: api (committed unpushed + switched branch).
+        let bare_api = tmp.path().join("bare-api.git");
+        let api = group_dir.join("api");
+        fs::create_dir_all(&bare_api).unwrap();
+        fs::create_dir_all(&api).unwrap();
+        git(&bare_api, &["init", "--bare"]);
+        git(&api, &["init", "-b", "lody/sess-api"]);
+        git(&api, &["config", "user.email", "t@example.com"]);
+        git(&api, &["config", "user.name", "T"]);
+        fs::write(api.join("b.txt"), "init\n").unwrap();
+        git(&api, &["add", "b.txt"]);
+        git(&api, &["commit", "-m", "init"]);
+        git(
+            &api,
+            &["remote", "add", "origin", bare_api.to_str().unwrap()],
+        );
+        git(&api, &["push", "-u", "origin", "lody/sess-api"]);
+        fs::write(api.join("b.txt"), "next\n").unwrap();
+        git(&api, &["add", "b.txt"]);
+        git(&api, &["commit", "-m", "unpushed"]);
+
+        // Member 3: plain folder (link) — must be skipped.
+        let notes = group_dir.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("todo.md"), "todo\n").unwrap();
+
+        let ws = WorkspaceId("ws-1".to_owned());
+        let dp = Arc::new(MockMetaDataPlane::default());
+        let push = Arc::new(CountingPushSink(AtomicUsize::new(0)));
+        dp.seed(
+            "ws-1",
+            "s-group",
+            json!({
+                "projectRun": {
+                    "id": "7d3f1c2a-0000-4000-8000-000000000001",
+                    "name": "Shop",
+                    "root": "project-shop-7d3f1c2a-0000-4000-8000-000000000001",
+                    "members": {
+                        "web": {
+                            "o": 0,
+                            "src": { "kind": "github", "repoFullName": "acme/web" },
+                            "placement": { "kind": "root", "dir": "web" },
+                            "path": "web",
+                            "base": "main",
+                            "branch": "lody/old-web",
+                            "access": "worktree",
+                            "diff": { "add": 3, "del": 1, "files": 1 }
+                        },
+                        "api": {
+                            "o": 1,
+                            "src": { "kind": "local", "machineId": "m-1", "localProjectId": "p-api" },
+                            "placement": { "kind": "root", "dir": "api" },
+                            "path": "api",
+                            "base": "main",
+                            "branch": "lody/old-api",
+                            "access": "worktree"
+                        },
+                        "notes": {
+                            "o": 2,
+                            "src": { "kind": "local", "machineId": "m-1", "localProjectId": "p-notes" },
+                            "placement": { "kind": "root", "dir": "notes" },
+                            "path": "notes",
+                            "base": "HEAD",
+                            "access": "link"
+                        }
+                    }
+                }
+            }),
+        );
+        let sink = make_sink(&dp, &push, &ws, "s-group");
+        run_finalize(&ws, "s-group", &sink, &group_dir, TurnOutcome::Completed).await;
+
+        let writes = dp.take_project_run_writes();
+        assert_eq!(writes.len(), 1, "expected one projectRun meta update");
+        let run = writes[0].1.get("projectRun").expect("projectRun in patch");
+        assert_eq!(run["members"]["web"]["branch"], "lody/sess-web");
+        assert_eq!(run["members"]["web"]["dirty"], true);
+        assert_eq!(run["members"]["web"]["unpushed"], false);
+        assert_eq!(run["members"]["web"]["repoFullName"], "acme/web");
+        assert_eq!(
+            run["members"]["web"]["diff"],
+            json!({ "add": 3, "del": 1, "files": 1 }),
+            "existing member diff totals must be preserved"
+        );
+        assert_eq!(run["members"]["api"]["branch"], "lody/sess-api");
+        assert_eq!(run["members"]["api"]["dirty"], false);
+        assert_eq!(run["members"]["api"]["unpushed"], true);
+        assert!(run["members"]["notes"].get("dirty").is_none());
+        assert!(run["members"]["notes"].get("unpushed").is_none());
+        assert!(run["members"]["notes"].get("branch").is_none());
+        assert_eq!(writes[0].1.get("branchName"), Some(&json!("lody/sess-web")));
+
+        // Repeat with no changes: zero writes.
+        run_finalize(&ws, "s-group", &sink, &group_dir, TurnOutcome::Completed).await;
+        assert!(dp.take_project_run_writes().is_empty());
     }
 
     #[tokio::test]

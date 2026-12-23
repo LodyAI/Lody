@@ -221,6 +221,10 @@ async fn project_group_session_edits_two_repositories_and_continues_after_restar
         panic!("expected a diff page");
     };
     let page = serde_json::to_value(page).expect("page");
+    assert_eq!(
+        page["base"], "project",
+        "header must not expose raw group:… commits: {page}"
+    );
     let paths: Vec<_> = page["entries"]
         .as_array()
         .expect("entries")
@@ -234,6 +238,10 @@ async fn project_group_session_edits_two_repositories_and_continues_after_restar
             json!({ "path": path, "inlineBudgetBytes": 65536 }),
         );
         let detail = serde_json::to_value(detail).expect("detail");
+        assert_eq!(
+            detail["base"], "project",
+            "detail base must be project: {detail}"
+        );
         assert_eq!(detail["details"][0]["status"], "ok", "{detail}");
         let patch = detail["details"][0]["inlinePatch"]["blocks"][0]["data"]
             .as_str()

@@ -20,6 +20,16 @@ const COMMITS_PREFIX: &str = "group:";
 const NO_COMMIT: &str = "-";
 const MAX_V2_CHANGES: usize = 10_000;
 
+/// Wire-facing `base` label matching TS (`"project"` for project groups rather than the
+/// internal `"group:<sha>,..."` commit list).
+pub(super) fn display_base(base: &str) -> &str {
+    if base.starts_with(COMMITS_PREFIX) {
+        "project"
+    } else {
+        base
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupRepository {
     dir: String,

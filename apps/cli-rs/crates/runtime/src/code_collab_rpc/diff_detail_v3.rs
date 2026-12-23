@@ -956,7 +956,7 @@ impl DetailBuildContext<'_> {
 
         Ok(Ok(ResolvedComparison {
             comparison_id: comparison_id.to_string(),
-            base,
+            base: base.map(|b| super::project_group::display_base(&b).to_owned()),
             is_current_source: turn_info.is_none(),
             member_lookup,
         }))

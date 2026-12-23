@@ -48,12 +48,12 @@ pub(crate) struct ProjectRunMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<MemberAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    repo_full_name: Option<String>,
+    pub repo_full_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_checkout: Option<RepositoryCheckout>,
     /// Observations and fields this version does not know, kept as they are.
     #[serde(flatten)]
-    extra: Map<String, Value>,
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,7 +218,7 @@ impl ProjectRun {
     }
 
     /// The single-repository fields older readers use, published with the same snapshot.
-    fn meta_patch(&self) -> PortResult<BTreeMap<String, Value>> {
+    pub(crate) fn meta_patch(&self) -> PortResult<BTreeMap<String, Value>> {
         let run = serde_json::to_value(self)
             .map_err(|_| unavailable("Project group metadata is invalid"))?;
         let mut patch = BTreeMap::from([("projectRun".to_owned(), run)]);
