@@ -1072,7 +1072,14 @@ fn main() -> ExitCode {
             let service = match service_path {
                 Some(p) => p,
                 None => match std::env::current_exe() {
-                    Ok(p) => p,
+                    Ok(exe) => {
+                        let argv0 = std::env::args_os().next().map(PathBuf::from);
+                        lody_entry::daemon_autostart::resolve_autostart_program_path(
+                            &effective_data_dir,
+                            argv0.as_deref(),
+                            &exe,
+                        )
+                    }
                     Err(err) => {
                         eprintln!("resolve current_exe: {err}");
                         return ExitCode::FAILURE;

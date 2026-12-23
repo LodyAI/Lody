@@ -332,6 +332,46 @@ fn describe_definition(def: &AutostartDefinition) -> String {
     }
 }
 
+/// Resolves the fixed binary entry path that boot autostart should register so remote upgrades
+/// (`<data_dir>/rust/bin/lody` or a stable symlink like `/usr/local/bin/lody`) take effect after
+/// reboot even when `std::env::current_exe()` resolves symlinks to a versioned release directory.
+pub fn resolve_autostart_program_path(
+    data_dir: &Path,
+    argv0: Option<&Path>,
+    current_exe: &Path,
+) -> PathBuf {
+    let bin_name = if cfg!(windows) { "lody.exe" } else { "lody" };
+    let managed_bin = data_dir.join("rust").join("bin").join(bin_name);
+    let releases_dir = data_dir.join("rust").join("releases");
+    if fs::symlink_metadata(&managed_bin).is_ok() {
+        let same_target = fs::canonicalize(&managed_bin)
+            .ok()
+            .zip(fs::canonicalize(current_exe).ok())
+            .is_some_and(|(a, b)| a == b);
+        let inside_releases = current_exe.starts_with(&releases_dir)
+            || fs::canonicalize(current_exe)
+                .ok()
+                .zip(fs::canonicalize(&releases_dir).ok())
+                .is_some_and(|(exe, rel)| exe.starts_with(rel));
+        if same_target || inside_releases {
+            return managed_bin;
+        }
+    }
+    if let Some(arg0) = argv0
+        && arg0.is_absolute()
+        && fs::symlink_metadata(arg0).is_ok()
+    {
+        let same_target = fs::canonicalize(arg0)
+            .ok()
+            .zip(fs::canonicalize(current_exe).ok())
+            .is_some_and(|(a, b)| a == b);
+        if same_target {
+            return arg0.to_path_buf();
+        }
+    }
+    current_exe.to_path_buf()
+}
+
 /// Atomically publishes `content` to `file` without replacing a user-modified or foreign file.
 fn publish_owned_file(file: &Path, content: &str) -> PortResult<()> {
     let parent = file.parent().ok_or_else(|| {
@@ -340,17 +380,19 @@ fn publish_owned_file(file: &Path, content: &str) -> PortResult<()> {
             format!("invalid autostart path: {}", file.display()),
         )
     })?;
-    fs::create_dir_all(parent).map_err(|err| {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(parent).map_err(|err| {
         PortError::new(
             PortErrorKind::Unavailable,
             format!("create autostart directory {}: {err}", parent.display()),
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _perm = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
 
     let tmp_name = format!(
         "{}.{}.tmp",

@@ -205,20 +205,6 @@ enum DaemonSubcommand {
         #[arg(long)]
         json: bool,
     },
-    Install {
-        #[arg(long, default_value_t = true)]
-        autostart: bool,
-        #[arg(long = "service-path")]
-        service_path: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-    Uninstall {
-        #[arg(long = "service-path")]
-        service_path: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
     Autostart {
         #[command(subcommand)]
         action: DaemonAutostartSubcommand,
@@ -586,22 +572,6 @@ fn parse_cli_args_with_offer_env(
             } else {
                 OneShotAction::Status
             })),
-            Some(DaemonSubcommand::Install {
-                autostart: _,
-                service_path,
-                json,
-            }) => Ok(DispatchPlan::DaemonAutostart {
-                action: DaemonAutostartAction::Install,
-                service_path,
-                json,
-            }),
-            Some(DaemonSubcommand::Uninstall { service_path, json }) => {
-                Ok(DispatchPlan::DaemonAutostart {
-                    action: DaemonAutostartAction::Uninstall,
-                    service_path,
-                    json,
-                })
-            }
             Some(DaemonSubcommand::Autostart { action }) => match action {
                 DaemonAutostartSubcommand::Install { service_path, json } => {
                     Ok(DispatchPlan::DaemonAutostart {

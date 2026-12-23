@@ -3,7 +3,7 @@ mod tests {
     use crate::daemon_autostart::{
         AutostartCommandRunner, AutostartDefinition, AutostartInspection, AutostartPlatform,
         AutostartRemoval, AutostartTarget, autostart_definition, inspect_daemon_autostart,
-        register_daemon_autostart, unregister_daemon_autostart,
+        register_daemon_autostart, resolve_autostart_program_path, unregister_daemon_autostart,
     };
     use lody_ports::{PortError, PortErrorKind, PortResult};
     use parking_lot::Mutex;
@@ -173,15 +173,76 @@ mod tests {
             }
         );
 
-        let plan_uninstall = crate::parse_cli_args(&["daemon", "uninstall"].map(str::to_string))
-            .expect("daemon uninstall");
+        assert!(
+            crate::parse_cli_args(&["daemon", "install"].map(str::to_string)).is_err(),
+            "daemon install must not be aliased to autostart install"
+        );
+        assert!(
+            crate::parse_cli_args(&["daemon", "uninstall"].map(str::to_string)).is_err(),
+            "daemon uninstall must not be aliased to autostart uninstall"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_parent_directory_preserves_permissions_and_program_path_prefers_stable_entry() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing_dir = tmp.path().join("systemd-user");
+        fs::create_dir_all(&existing_dir).expect("create existing dir");
+        fs::set_permissions(&existing_dir, fs::Permissions::from_mode(0o755))
+            .expect("set 0755 on existing dir");
+
+        let target = AutostartTarget {
+            service: PathBuf::from("/usr/local/bin/lody"),
+            data_dir: tmp.path().join("data"),
+            platform: AutostartPlatform::Linux,
+            home: tmp.path().to_path_buf(),
+            systemd_directory: Some(existing_dir.clone()),
+            system: false,
+            system_root: None,
+            uid: 1000,
+        };
+        let runner = RecordingRunner::default();
+        let res = register_daemon_autostart(&target, &runner).expect("register");
+        assert!(!res.is_empty());
+
+        let mode = fs::metadata(&existing_dir)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(
-            plan_uninstall,
-            crate::DispatchPlan::DaemonAutostart {
-                action: crate::DaemonAutostartAction::Uninstall,
-                service_path: None,
-                json: false,
-            }
+            mode, 0o755,
+            "existing parent directory mode must not change"
+        );
+
+        // Program path resolution: managed `<data_dir>/rust/bin/lody` symlink beats versioned release exe.
+        let data_dir = tmp.path().join("data");
+        let release_bin = data_dir
+            .join("rust")
+            .join("releases")
+            .join("abc123")
+            .join("lody");
+        fs::create_dir_all(release_bin.parent().expect("parent")).expect("create release dir");
+        fs::write(&release_bin, b"#!/bin/sh\n").expect("write release bin");
+        let managed_bin = data_dir.join("rust").join("bin").join("lody");
+        fs::create_dir_all(managed_bin.parent().expect("parent")).expect("create bin dir");
+        symlink(&release_bin, &managed_bin).expect("symlink managed bin");
+
+        assert_eq!(
+            resolve_autostart_program_path(&data_dir, None, &release_bin),
+            managed_bin
+        );
+
+        // Outside managed releases, an absolute argv0 symlink pointing to current_exe is preserved.
+        let alt_link = tmp.path().join("usr-local-bin-lody");
+        symlink(&release_bin, &alt_link).expect("symlink alt");
+        let other_data = tmp.path().join("other-data");
+        assert_eq!(
+            resolve_autostart_program_path(&other_data, Some(&alt_link), &release_bin),
+            alt_link
         );
     }
 }
