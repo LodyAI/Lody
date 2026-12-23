@@ -157,6 +157,87 @@ impl ApplicationService for DaemonRuntime {
         self.provider_rpc(ws, method, params, host, binary, auth)
     }
 
+    fn memory_provider_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        relayed: bool,
+        params: &Value,
+    ) -> PortResult<Value> {
+        let registry = self.memory_providers_registry();
+        let host: Option<Arc<dyn crate::memory_providers::MemoryProviderHost>> =
+            self.data_plane.as_ref().map(|dp| {
+                let runtime = self.clone();
+                let caller_owned = caller.clone();
+                let ws_owned = workspace_id.clone();
+                let mid = self.deps.machine_id.0.clone();
+                let dp_for_unselect = Arc::clone(dp);
+                let unselect_fn: crate::memory_providers::UnselectPiExtensionsFn =
+                    Arc::new(move |paths: &[String]| {
+                        let dropped: std::collections::HashSet<&str> =
+                            paths.iter().map(String::as_str).collect();
+                        let configs =
+                            dp_for_unselect.list_machine_agent_configs(&ws_owned, &mid)?;
+                        for mut cfg in configs {
+                            if cfg.get("agentType").and_then(Value::as_str) != Some("pi") {
+                                continue;
+                            }
+                            let Some(selected) = cfg
+                                .get("runtimeOverrides")
+                                .and_then(|o| o.get("piExtensions"))
+                                .and_then(Value::as_array)
+                            else {
+                                continue;
+                            };
+                            let kept: Vec<Value> = selected
+                                .iter()
+                                .filter(|v| v.as_str().is_none_or(|path| !dropped.contains(path)))
+                                .cloned()
+                                .collect();
+                            if kept.len() == selected.len() {
+                                continue;
+                            }
+                            if let Some(overrides) = cfg
+                                .get_mut("runtimeOverrides")
+                                .and_then(Value::as_object_mut)
+                            {
+                                if kept.is_empty() {
+                                    overrides.remove("piExtensions");
+                                } else {
+                                    overrides
+                                        .insert("piExtensions".to_string(), Value::Array(kept));
+                                }
+                                if overrides.is_empty()
+                                    && let Some(obj) = cfg.as_object_mut()
+                                {
+                                    obj.remove("runtimeOverrides");
+                                }
+                            }
+                            machine_agent_config::control_machine_agent_config(
+                                &runtime,
+                                &caller_owned,
+                                &ws_owned,
+                                serde_json::json!({
+                                    "action": "upsert",
+                                    "config": cfg,
+                                }),
+                            )?;
+                        }
+                        Ok(())
+                    });
+                Arc::new(crate::memory_providers::WorkspaceMemoryProviderHost::new(
+                    Arc::clone(dp),
+                    workspace_id.clone(),
+                    self.deps.machine_id.0.clone(),
+                    unselect_fn,
+                )) as Arc<dyn crate::memory_providers::MemoryProviderHost>
+            });
+        let params_owned = params.clone();
+        self.block_on_sync("tokio runtime unavailable for machine/memory", async move {
+            Ok(registry.handle_request(&params_owned, relayed, host).await)
+        })
+    }
+
     fn list_machine_pi_extensions(
         &self,
         caller: &VerifiedPrincipal,
@@ -699,6 +780,40 @@ impl ApplicationService for DaemonRuntime {
 }
 
 impl DaemonRuntime {
+    pub(crate) fn memory_providers_registry(
+        &self,
+    ) -> Arc<crate::memory_providers::MemoryProviderRegistry> {
+        Arc::clone(self.memory_providers.get_or_init(|| {
+            Arc::new(crate::memory_providers::MemoryProviderRegistry::production(
+                self.project_catalog_data_dir.as_deref(),
+                Arc::clone(&self.deps.clock),
+            ))
+        }))
+    }
+
+    pub(crate) fn block_on_sync<T>(
+        &self,
+        unavailable_msg: &str,
+        fut: impl std::future::Future<Output = PortResult<T>>,
+    ) -> PortResult<T> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(fut)
+            } else {
+                Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "single-threaded tokio runtime cannot block_in_place",
+                ))
+            }
+        } else if let Some(rt) = &self.owned_tokio {
+            rt.block_on(fut)
+        } else {
+            Err(PortError::new(PortErrorKind::Internal, unavailable_msg))
+        }
+    }
+
     pub(crate) fn resolve_project_root_for_query(
         &self,
         workspace_id: &WorkspaceId,
