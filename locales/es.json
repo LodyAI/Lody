@@ -3669,6 +3669,8 @@
   "sessions.retryUpload": "Reintentar subida",
   "sessions.route.loadingDescription": "Preparando el historial de conversación.",
   "sessions.route.loadingTitle": "Cargando sesión",
+  "sessions.route.reconnectingDescription": "Esperando la conexión del espacio de trabajo antes de cargar esta sesión.",
+  "sessions.route.reconnectingTitle": "Reconectando…",
   "sessions.scrollToLatest": "Desplazarse al último mensaje",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
@@ -9634,5 +9636,17 @@
   "settings.agentRoles.errors.nameRequired": "Asigna un nombre a este rol.",
   "settings.mcp.errors.nameRequired": "Asigna un nombre a este servidor.",
   "settings.projectGroups.wizard.details.membersRequired": "Añade al menos una carpeta o repositorio.",
-  "settings.projectGroups.wizard.details.nameRequired": "Asigna un nombre a este proyecto."
+  "settings.projectGroups.wizard.details.nameRequired": "Asigna un nombre a este proyecto.",
+  "sessions.fileDiff.viewModeLabel": "Modo de vista",
+  "sessions.fileDiff.viewModeDiff": "Diff",
+  "sessions.fileDiff.viewModeFile": "Archivo",
+  "settings.keyboardShortcuts.collapseSessionRange": "Ocultar atajos individuales de sesión",
+  "settings.keyboardShortcuts.expandSessionRange": "Mostrar atajos individuales de sesión",
+  "settings.keyboardShortcuts.switchToSessionRange": "Cambiar a las sesiones {{range}}",
+  "settings.keyboardShortcuts.customRange": "Personalizado",
+  "settings.keyboardShortcuts.customRangeCount": "Personalizados: {{count}}",
+  "settings.keyboardShortcuts.resetTooltip": "Restablecer predeterminado",
+  "settings.keyboardShortcuts.reset": "Restablecer",
+  "sessions.status.settledToast": "Sesión completada",
+  "sessions.status.archivedToast": "Sesión archivada"
 }

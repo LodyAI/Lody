@@ -3,6 +3,7 @@ use base64::engine::general_purpose::STANDARD;
 use lody_engine::lody_routes::lody_workspace_roost_route;
 use lody_engine::roost_transport::{pack_rst1_frames, roost_session_room_key, unpack_rst1_frames};
 use lody_engine::{LoroEngineHub, RepoEngineClient, RoostHistoryStore};
+use lody_ports::RoostSyncScope::{Encrypted, Plaintext};
 use lody_ports::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, HistoryBlock, HistoryPort,
     HistoryTurnRecord, LocalMachineRegistration, LoroSessionDocMutation, MachineId, PortErrorKind,
@@ -123,7 +124,7 @@ fn roost_transport_preserves_room_key_routes_and_plaintext_isolation() {
         1
     );
     assert!(
-        !hub.roost_export_local_frames(&ws, &canon_sid.0, 0, 256 * 1024)
+        !hub.roost_export_local_frames(Plaintext(&ws), &canon_sid.0, 0, 256 * 1024)
             .unwrap()
             .frames
             .is_empty()
@@ -180,7 +181,7 @@ fn roost_transport_preserves_room_key_routes_and_plaintext_isolation() {
         1
     );
     assert!(
-        !hub.roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
+        !hub.roost_export_local_frames(Plaintext(&ws), &legacy_sid.0, 0, 256 * 1024)
             .unwrap()
             .frames
             .is_empty()
@@ -210,19 +211,15 @@ fn roost_transport_preserves_room_key_routes_and_plaintext_isolation() {
         PortErrorKind::InvalidInput
     );
 
-    // Unsupported capability e2eeRoostStreams stays disabled / unadvertised by default.
-    hub.register_local_machine(
-        &ws,
-        &LocalMachineRegistration {
-            host_type: lody_ports::MachineHostType::User,
-            machine_id: mid.0.clone(),
-            machine_name: "Test Machine".to_string(),
-            owner_user_id: "u_alice".to_string(),
-            cli_version: "1.0.0-test".to_string(),
-            os: "macos".to_string(),
-        },
-    )
-    .unwrap();
+    let registration = LocalMachineRegistration {
+        host_type: lody_ports::MachineHostType::User,
+        machine_id: mid.0.clone(),
+        machine_name: "Test Machine".to_string(),
+        owner_user_id: "u_alice".to_string(),
+        cli_version: "1.0.0-test".to_string(),
+        os: "macos".to_string(),
+    };
+    hub.register_local_machine(&ws, &registration).unwrap();
     let machine_room_id = format!("machine-{}", mid.0);
     assert_eq!(
         hub.flock_get_value(
@@ -249,34 +246,89 @@ fn roost_transport_preserves_room_key_routes_and_plaintext_isolation() {
         .expect("protocolCapabilities stored in Meta");
     assert!(
         caps.get("e2eeRoostStreams").is_none(),
-        "unsupported e2eeRoostStreams capability must remain off/unadvertised: {caps}"
+        "plaintext workspace advertised encrypted Roost: {caps}"
     );
 
     // Encrypted workspace must fail closed on all plaintext Roost transport operations.
     let enc_ws = WorkspaceId("ws-encrypted-check".to_string());
     hub.configure_workspace_e2ee(&enc_ws, [0x11; 32], [0x22; 32], &[])
         .unwrap();
+    hub.register_local_machine(&enc_ws, &registration).unwrap();
+    let encrypted_caps = hub
+        .flock_get_value(
+            &enc_ws,
+            &DataPlaneRoom::Meta,
+            &["m", &machine_room_id, "protocolCapabilities"],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(encrypted_caps["e2eeRoostStreams"], 1);
+    assert_eq!(encrypted_caps["sessionHistory"], 5);
+    assert!(
+        hub.roost_export_local_frames(Encrypted(&ws), "sess-01", 0, 100)
+            .is_err()
+    );
+    let scope = Encrypted(&enc_ws);
+    let table = "lody_streams_explicit_cursor_v1";
+    assert!(
+        hub.roost_read_sync_index(scope, "sess-01", table, b"k")
+            .is_err()
+    );
+    hub.install_epoch_keys(
+        &enc_ws,
+        &[lody_ports::EpochKeyMaterial {
+            epoch: 1,
+            key_bytes: vec![3; 32],
+        }],
+    )
+    .unwrap();
+    hub.set_workspace_sealing_state(&enc_ws, Some(1), false)
+        .unwrap();
+    assert!(
+        hub.roost_cas_sync_index(scope, "sess-01", table, b"k", None, b"v")
+            .unwrap()
+    );
+    assert_eq!(
+        hub.roost_read_sync_index(scope, "sess-01", table, b"k")
+            .unwrap(),
+        Some(b"v".to_vec())
+    );
+    hub.set_workspace_receive_hold(&enc_ws, true).unwrap();
+    assert!(
+        hub.roost_import_remote_frames(scope, "sess-01", &[])
+            .is_err()
+    );
+    assert!(
+        hub.roost_cas_sync_index(scope, "sess-01", table, b"k", Some(b"v"), b"new")
+            .is_err()
+    );
+    hub.set_workspace_receive_hold(&enc_ws, false).unwrap();
+    assert_eq!(
+        hub.roost_read_sync_index(scope, "sess-01", table, b"k")
+            .unwrap(),
+        Some(b"v".to_vec())
+    );
     assert!(!hub.roost_is_plaintext_sync_allowed(&enc_ws).unwrap());
     assert_eq!(
-        hub.roost_export_local_frames(&enc_ws, "sess-01", 0, 64 * 1024)
+        hub.roost_export_local_frames(Plaintext(&enc_ws), "sess-01", 0, 64 * 1024)
             .unwrap_err()
             .kind,
         PortErrorKind::CapabilityUnavailable
     );
     assert_eq!(
-        hub.roost_import_remote_frames(&enc_ws, "sess-01", &[b"frame".to_vec()])
+        hub.roost_import_remote_frames(Plaintext(&enc_ws), "sess-01", &[b"frame".to_vec()])
             .unwrap_err()
             .kind,
         PortErrorKind::CapabilityUnavailable
     );
     assert_eq!(
-        hub.roost_read_sync_index(&enc_ws, "sess-01", "t", b"k")
+        hub.roost_read_sync_index(Plaintext(&enc_ws), "sess-01", "t", b"k")
             .unwrap_err()
             .kind,
         PortErrorKind::CapabilityUnavailable
     );
     assert_eq!(
-        hub.roost_cas_sync_index(&enc_ws, "sess-01", "t", b"k", None, b"v")
+        hub.roost_cas_sync_index(Plaintext(&enc_ws), "sess-01", "t", b"k", None, b"v")
             .unwrap_err()
             .kind,
         PortErrorKind::CapabilityUnavailable
@@ -366,20 +418,22 @@ fn roost_import_detects_incomplete_turn_hole_and_clears_after_replay() {
     );
 
     let all_frames = peer
-        .roost_export_local_frames(&ws, sid, 0, 256 * 1024)
+        .roost_export_local_frames(Plaintext(&ws), sid, 0, 256 * 1024)
         .unwrap()
         .frames;
     assert_eq!(all_frames.len(), 2);
 
     // Import only seq=1 edit before seq=0 create -> incomplete turn detected even on empty probe.
     let partial = recv
-        .roost_import_remote_frames(&ws, sid, &[all_frames[1].clone()])
+        .roost_import_remote_frames(Plaintext(&ws), sid, &[all_frames[1].clone()])
         .unwrap();
     assert!(
         partial.has_pending_dependencies,
         "importing seq=1 without seq=0 must surface has_pending_dependencies"
     );
-    let empty_probe = recv.roost_import_remote_frames(&ws, sid, &[]).unwrap();
+    let empty_probe = recv
+        .roost_import_remote_frames(Plaintext(&ws), sid, &[])
+        .unwrap();
     assert!(
         empty_probe.has_pending_dependencies,
         "empty re-probe must continue reporting incomplete turns across restart"
@@ -387,7 +441,7 @@ fn roost_import_detects_incomplete_turn_hole_and_clears_after_replay() {
 
     // Replay complete frames from offset -1 -> hole clears cleanly.
     let repaired = recv
-        .roost_import_remote_frames(&ws, sid, &all_frames)
+        .roost_import_remote_frames(Plaintext(&ws), sid, &all_frames)
         .unwrap();
     assert!(repaired.remote_changes_applied);
     assert!(
@@ -448,7 +502,7 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
 
     // Export local frames on Rust peer.
     let batch1 = hub_rust
-        .roost_export_local_frames(&ws, &sid.0, 0, 256 * 1024)
+        .roost_export_local_frames(Plaintext(&ws), &sid.0, 0, 256 * 1024)
         .unwrap();
     assert!(!batch1.frames.is_empty());
     assert!(batch1.next_cursor > 0);
@@ -467,7 +521,7 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
         )
         .unwrap();
     let batch_after_mq = hub_rust
-        .roost_export_local_frames(&ws, &sid.0, batch1.next_cursor, 256 * 1024)
+        .roost_export_local_frames(Plaintext(&ws), &sid.0, batch1.next_cursor, 256 * 1024)
         .unwrap();
     assert!(batch_after_mq.frames.is_empty());
     assert!(
@@ -479,7 +533,7 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
 
     // Import Rust frames into isolated TS-protocol peer via RST1/ImportRoomState path.
     let ts_import = hub_ts_peer
-        .roost_import_remote_frames(&ws, &sid.0, &batch1.frames)
+        .roost_import_remote_frames(Plaintext(&ws), &sid.0, &batch1.frames)
         .unwrap();
     assert!(ts_import.changed);
     assert!(ts_import.remote_changes_applied);
@@ -493,7 +547,7 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
 
     // Non-echo invariant: importing remote frames with enqueue_outbox=false must NOT re-export as local frames.
     let ts_echo_check = hub_ts_peer
-        .roost_export_local_frames(&ws, &sid.0, 0, 256 * 1024)
+        .roost_export_local_frames(Plaintext(&ws), &sid.0, 0, 256 * 1024)
         .unwrap();
     assert!(
         ts_echo_check.frames.is_empty(),
@@ -542,14 +596,14 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
 
     // Respect max_bytes paging on TS peer export when small limit forces multi-batch export.
     let ts_page1 = hub_ts_peer
-        .roost_export_local_frames(&ws, &sid.0, ts_echo_check.next_cursor, 1)
+        .roost_export_local_frames(Plaintext(&ws), &sid.0, ts_echo_check.next_cursor, 1)
         .unwrap();
     assert_eq!(ts_page1.frames.len(), 1);
     let mut ts_all_frames = ts_page1.frames.clone();
     let mut ts_cur = ts_page1.next_cursor;
     while ts_cur < ts_import.latest_cursor + 100 {
         let next_page = hub_ts_peer
-            .roost_export_local_frames(&ws, &sid.0, ts_cur, 256 * 1024)
+            .roost_export_local_frames(Plaintext(&ws), &sid.0, ts_cur, 256 * 1024)
             .unwrap();
         if next_page.frames.is_empty() {
             ts_cur = next_page.next_cursor;
@@ -568,21 +622,21 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
 
     // Rust imports TS peer's frames -> entries appear under canonical `{ws}:sh:{sid}` room.
     let rust_import = hub_rust
-        .roost_import_remote_frames(&ws, &sid.0, &ts_all_frames)
+        .roost_import_remote_frames(Plaintext(&ws), &sid.0, &ts_all_frames)
         .unwrap();
     assert!(rust_import.changed);
     assert!(rust_import.remote_changes_applied);
 
     // Duplicate re-import must be idempotent (no new change, no spurious notification trigger).
     let rust_dup = hub_rust
-        .roost_import_remote_frames(&ws, &sid.0, &ts_all_frames)
+        .roost_import_remote_frames(Plaintext(&ws), &sid.0, &ts_all_frames)
         .unwrap();
     assert!(!rust_dup.changed);
     assert!(!rust_dup.remote_changes_applied);
 
     // Rust export starting after batch1 skips imported Origin::Remote frames with 0 echoed outbound items.
     let rust_no_echo = hub_rust
-        .roost_export_local_frames(&ws, &sid.0, batch1.next_cursor, 256 * 1024)
+        .roost_export_local_frames(Plaintext(&ws), &sid.0, batch1.next_cursor, 256 * 1024)
         .unwrap();
     assert!(rust_no_echo.frames.is_empty());
 
@@ -591,12 +645,19 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
     let key = b"cursor_key_test1";
     assert!(
         hub_rust
-            .roost_cas_sync_index(&ws, &sid.0, table, key, None, b"00000000000000000005")
+            .roost_cas_sync_index(
+                Plaintext(&ws),
+                &sid.0,
+                table,
+                key,
+                None,
+                b"00000000000000000005"
+            )
             .unwrap()
     );
     assert!(
         !hub_rust
-            .roost_cas_sync_index(&ws, &sid.0, table, key, None, b"stale")
+            .roost_cas_sync_index(Plaintext(&ws), &sid.0, table, key, None, b"stale")
             .unwrap()
     );
     drop(history_rust);
@@ -607,7 +668,7 @@ fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplic
         LoroEngineHub::open_dir(dir_rust.path(), MachineId("m_rust".to_string())).unwrap();
     assert_eq!(
         reopened
-            .roost_read_sync_index(&ws, &sid.0, table, key)
+            .roost_read_sync_index(Plaintext(&ws), &sid.0, table, key)
             .unwrap(),
         Some(b"00000000000000000005".to_vec())
     );
@@ -653,11 +714,11 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
     assert!(!test_roost_room_exists(&hub_a, &ws, &legacy_new));
 
     let exported_new = hub_a
-        .roost_export_local_frames(&ws, &new_sid.0, 0, 256 * 1024)
+        .roost_export_local_frames(Plaintext(&ws), &new_sid.0, 0, 256 * 1024)
         .unwrap();
     assert!(!exported_new.frames.is_empty());
     let imported_b = hub_b
-        .roost_import_remote_frames(&ws, &new_sid.0, &exported_new.frames)
+        .roost_import_remote_frames(Plaintext(&ws), &new_sid.0, &exported_new.frames)
         .unwrap();
     assert!(imported_b.changed);
     assert!(test_roost_room_exists(&hub_b, &ws, &canonical_new));
@@ -726,7 +787,7 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
             .unwrap(),
     );
     let pre_frames = hub_pre
-        .roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
+        .roost_export_local_frames(Plaintext(&ws), &legacy_sid.0, 0, 256 * 1024)
         .unwrap()
         .frames;
     let pre_rst1 = pack_rst1_frames(&pre_frames).unwrap();
@@ -764,7 +825,7 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
         .unwrap();
     assert!(!test_roost_room_exists(&hub_legacy, &ws, &canonical_legacy));
     let exported_legacy = hub_legacy
-        .roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
+        .roost_export_local_frames(Plaintext(&ws), &legacy_sid.0, 0, 256 * 1024)
         .unwrap();
     assert!(!exported_legacy.frames.is_empty());
 
@@ -773,7 +834,7 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
     peer_seed.extend(exported_legacy.frames);
     assert!(
         hub_peer
-            .roost_import_remote_frames(&ws, &legacy_sid.0, &peer_seed)
+            .roost_import_remote_frames(Plaintext(&ws), &legacy_sid.0, &peer_seed)
             .unwrap()
             .changed
     );
@@ -794,10 +855,10 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
         )
         .unwrap();
     let peer_reply_batch = hub_peer
-        .roost_export_local_frames(&ws, &legacy_sid.0, 0, 256 * 1024)
+        .roost_export_local_frames(Plaintext(&ws), &legacy_sid.0, 0, 256 * 1024)
         .unwrap();
     let legacy_import = hub_legacy
-        .roost_import_remote_frames(&ws, &legacy_sid.0, &peer_reply_batch.frames)
+        .roost_import_remote_frames(Plaintext(&ws), &legacy_sid.0, &peer_reply_batch.frames)
         .unwrap();
     assert!(legacy_import.changed);
     assert!(!test_roost_room_exists(&hub_legacy, &ws, &canonical_legacy));
@@ -881,32 +942,42 @@ fn roost_transport_routes_new_and_legacy_rooms_without_migration_or_duplicate_di
             .unwrap(),
     );
     let hole_frames = hub_peer
-        .roost_export_local_frames(&ws, &legacy_sid.0, peer_reply_batch.next_cursor, 256 * 1024)
+        .roost_export_local_frames(
+            Plaintext(&ws),
+            &legacy_sid.0,
+            peer_reply_batch.next_cursor,
+            256 * 1024,
+        )
         .unwrap()
         .frames;
     assert_eq!(hole_frames.len(), 2);
 
     let legacy_partial = hub_legacy
-        .roost_import_remote_frames(&ws, &legacy_sid.0, &[hole_frames[1].clone()])
+        .roost_import_remote_frames(Plaintext(&ws), &legacy_sid.0, &[hole_frames[1].clone()])
         .unwrap();
     assert!(legacy_partial.has_pending_dependencies);
     assert!(!test_roost_room_exists(&hub_legacy, &ws, &canonical_legacy));
     assert!(
         hub_legacy
-            .roost_import_remote_frames(&ws, &legacy_sid.0, &[])
+            .roost_import_remote_frames(Plaintext(&ws), &legacy_sid.0, &[])
             .unwrap()
             .has_pending_dependencies
     );
     assert!(
         hub_legacy
-            .roost_export_local_frames(&ws, &legacy_sid.0, exported_legacy.next_cursor, 256 * 1024)
+            .roost_export_local_frames(
+                Plaintext(&ws),
+                &legacy_sid.0,
+                exported_legacy.next_cursor,
+                256 * 1024
+            )
             .unwrap()
             .frames
             .is_empty()
     );
 
     let legacy_repaired = hub_legacy
-        .roost_import_remote_frames(&ws, &legacy_sid.0, &hole_frames)
+        .roost_import_remote_frames(Plaintext(&ws), &legacy_sid.0, &hole_frames)
         .unwrap();
     assert!(legacy_repaired.remote_changes_applied);
     assert!(!legacy_repaired.has_pending_dependencies);

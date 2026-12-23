@@ -27,6 +27,11 @@ import {
 } from '@lody/shared';
 import { getAndroidEmulatorViewerSecretContext } from './rpc-secret';
 import { LoroStreamsRpcResponseSchema } from './rpc';
+import {
+  classifyJsonStreamReadFailure,
+  LORO_JSON_STREAM_START_OFFSET,
+  resetJsonStreamReadState,
+} from './stream-recovery';
 import { AgentConfigExchanges } from './agent-config-exchange';
 import {
   SorbetRemoteControlOperationSchema,
@@ -786,7 +791,9 @@ const isEncryptedOrdinaryHandlerMethod = (method: string, params: unknown): bool
 
 export class LoroStreamsMachineRpcServer {
   private readonly requestStreamId: string;
-  private readonly requestState: LoroJsonStreamState = { nextOffset: '-1' };
+  private readonly requestState: LoroJsonStreamState = {
+    nextOffset: LORO_JSON_STREAM_START_OFFSET,
+  };
   private readonly stopController = new AbortController();
   private readonly requestConcurrency: Semaphore;
   private readonly historyWriteConcurrency = new Semaphore(4);
@@ -1018,28 +1025,26 @@ export class LoroStreamsMachineRpcServer {
         }
 
         let failure: unknown = error;
-        if (error instanceof LoroStreamsGatewayError) {
-          if (error.status === 404) {
-            this.deps.logger.warn(
-              `[rpc-server:${this.deps.machineId}] request stream returned 404; recreating ${this.requestStreamId}`
+        const recovery =
+          error instanceof LoroStreamsGatewayError ? classifyJsonStreamReadFailure(error) : 'none';
+        if (recovery === 'recreate_and_reset') {
+          this.deps.logger.warn(
+            `[rpc-server:${this.deps.machineId}] request stream returned 404; recreating ${this.requestStreamId}`
+          );
+          try {
+            await this.streamClient.ensureJsonStream(
+              this.requestStreamId,
+              this.deps.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
             );
-            try {
-              await this.streamClient.ensureJsonStream(
-                this.requestStreamId,
-                this.deps.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
-              );
-              this.requestState.nextOffset = '-1';
-              this.requestState.cursor = undefined;
-              continue;
-            } catch (ensureError) {
-              // Retry like any other loop error; never let it end the listener.
-              failure = ensureError;
-            }
-          } else if (error.status === 410) {
-            this.requestState.nextOffset = '-1';
-            this.requestState.cursor = undefined;
+            resetJsonStreamReadState(this.requestState);
             continue;
+          } catch (ensureError) {
+            // Retry like any other loop error; never let it end the listener.
+            failure = ensureError;
           }
+        } else if (recovery === 'reset_offset') {
+          resetJsonStreamReadState(this.requestState);
+          continue;
         }
 
         const message = failure instanceof Error ? failure.message : String(failure);

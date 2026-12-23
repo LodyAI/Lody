@@ -14,14 +14,14 @@ encrypted Loro history. An existing Roost session keeps its backend. Losing
 machine support blocks new Roost writes.
 
 The [self-hosted test](tests/selfhost_e2e_chat_turns.rs) pairs the mobile client
-with the TypeScript daemon using separate site, control and Streams origins.
+with either the TypeScript daemon or the signed-in, paired Rust daemon using
+separate site, control and Streams origins.
 It waits for the machine in the catalog and encrypted presence, answers an edit
 request twice, checks the agent received one approval, and sends a follow-up.
 A fresh offline client opens the same session through `openSession`. The test
 checks that the `lody-ec` history stream contains data, that the workspace has
 no streams in `lody`, and that synthetic markers are absent from audited traffic
-and Riverrun and mailbox database files. The standard chat test covers the Rust
-daemon separately.
+and Riverrun and mailbox database files.
 
 Run from the repository root with Node 24, the CLI dependencies and the
 ACP runtime submodules installed.
@@ -36,6 +36,8 @@ export LODY_SCRIPTED_ACP_BIN="$CARGO_TARGET_DIR/debug/lody-scripted-acp"
 cargo test --locked -p lody-mobile-uniffi --test selfhost_e2e_chat_turns
 cargo test --locked -p lody-mobile-uniffi --test selfhost_e2e_chat_turns \
   -- --ignored --exact selfhost_e2e_encrypted_roost
+cargo test --locked -p lody-mobile-uniffi --test selfhost_e2e_chat_turns \
+  -- --ignored --exact selfhost_e2e_rust_encrypted_roost
 ```
 
 ## Today rich nodes
@@ -85,3 +87,18 @@ Functions:
   (the https address for cloud workspaces, else `lody://`), `html`, `markdown`,
   `label`, `lody_url`, `web_url?`. Pass the node's displayed text (mentions as titles)
   as `label_text`; pass `web_origin` and `workspace_slug` only for cloud workspaces.
+
+## Android host requirements
+
+Build the Android library with Rust 1.98 or later. Earlier Android standard
+libraries can compile the engine but report an unsupported operation when
+acquiring its exclusive directory lock.
+
+After loading the library, the Android host passes the application context
+to both static methods on `app.lody.android.runtime.rust.AndroidTls` before
+creating any client. `initialize(Context)` supplies the class loader for
+HTTP and `initializeStreams(Context)` does the same for the Streams verifier.
+These two dependencies currently use separate JNI and verifier versions.
+The host needs the matching rustls verifier Android support library and
+must preserve the JNI names when shrinking. Treat an initialization failure
+as an unavailable Rust runtime.

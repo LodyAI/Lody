@@ -62,6 +62,7 @@ mod native_session_archive;
 mod native_session_archive_tests;
 mod notifications;
 mod plugin_worker;
+pub mod sqlite_repo_maintenance;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;

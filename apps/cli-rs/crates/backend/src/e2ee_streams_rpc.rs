@@ -345,7 +345,8 @@ impl MonotonicStreamCursor {
         &self.current
     }
 
-    /// Resets the cursor strictly after an explicit server `410 Gone` retention eviction.
+    /// Resets the cursor after an explicit server `410 Gone` retention eviction
+    /// or `404 Not Found` stream recreation.
     pub fn reset_on_gone(&mut self) {
         self.current = "-1".to_string();
     }
@@ -504,6 +505,18 @@ impl E2eeStreamsRpcTransport {
             .entry((workspace_id.to_string(), machine_id.to_string()))
             .or_default()
             .reset_on_gone();
+    }
+
+    fn reset_missing_stream(&self, workspace_id: &str, machine_id: &str, req_url: &str) -> bool {
+        let was_ensured = self.ensured_streams.lock().remove(req_url);
+        self.reset_cursor_on_gone(workspace_id, machine_id);
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id,
+            machine_id = %machine_id,
+            was_ensured,
+            "e2ee-rpc request stream returned 404; evicted ensured cache and reset stream cursor"
+        );
+        was_ensured
     }
 
     /// Ensures a JSON stream exists at `stream_url` with `Content-Type: application/json` and
@@ -813,7 +826,7 @@ impl E2eeStreamsRpcTransport {
                 return Ok(0);
             }
             if status == StatusCode::NOT_FOUND {
-                self.ensured_streams.lock().remove(&req_url);
+                self.reset_missing_stream(workspace_id, machine_id, &req_url);
                 if let Err(err) = self.ensure_json_stream(&req_url, &tok.token).await {
                     if err.kind == PortErrorKind::Unauthorized && !refreshed {
                         refreshed = true;
@@ -1050,6 +1063,20 @@ impl E2eeStreamsRpcTransport {
                         || err.kind == PortErrorKind::CapabilityUnavailable =>
                 {
                     return Err(err);
+                }
+                Err(err) if err.kind == PortErrorKind::NotFound => {
+                    let was_ensured = self.reset_missing_stream(workspace_id, machine_id, &req_url);
+                    last_auth_failed_gen = false;
+                    if !was_ensured {
+                        let now_mono = self.clock.now_monotonic_ms().as_u64();
+                        let delay = backoff.on_connection_closed(None, now_mono, None);
+                        if !delay.is_zero() {
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Ok(()),
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                    }
                 }
                 Err(err) => {
                     let retry_after = match err.disposition {
@@ -1331,5 +1358,296 @@ mod tests {
         // Completely unparseable SSE poison payload returns Ok(vec![]) so cursor can advance.
         let poison_sse = parse_sse_json_envelopes("<<<not-json-or-base64>>>").unwrap();
         assert!(poison_sse.is_empty());
+    }
+
+    struct StaticTokenSource {
+        token: LoroStreamsAuthToken,
+    }
+
+    #[async_trait]
+    impl E2eeRpcTokenSource for StaticTokenSource {
+        async fn fetch_streams_token(
+            &self,
+            _workspace_id: &str,
+        ) -> PortResult<LoroStreamsAuthToken> {
+            Ok(self.token.clone())
+        }
+    }
+
+    struct RecordingHandler {
+        seen_ids: Mutex<Vec<String>>,
+        cancel_after_id: Option<(String, CancellationToken)>,
+    }
+
+    #[async_trait]
+    impl E2eeRpcRequestHandler for RecordingHandler {
+        async fn handle_encrypted_frame(
+            &self,
+            inbound: E2eeInboundRpcFrame,
+        ) -> PortResult<Option<E2eeOutboundRpcResponse>> {
+            let id = inbound.envelope.id.clone();
+            self.seen_ids.lock().push(id.clone());
+            if let Some((target, cancel)) = &self.cancel_after_id
+                && &id == target
+            {
+                cancel.cancel();
+            }
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn long_poll_404_recreates_stream_and_resets_cursor_for_recreated_offsets() {
+        use axum::Router;
+        use axum::extract::{Query, State};
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct MockState {
+            puts: AtomicUsize,
+            gets: AtomicUsize,
+            seen_offsets: Mutex<Vec<String>>,
+        }
+
+        let state = Arc::new(MockState::default());
+        let env_after_recreate = serde_json::json!([{
+            "id": "0123456789abcdef0123456789abcdef",
+            "frame": "ab".repeat(143),
+        }])
+        .to_string();
+
+        let app = Router::new()
+            .route(
+                "/ds/lody-ec/{stream_id}",
+                get({
+                    let body_after = env_after_recreate.clone();
+                    move |State(st): State<Arc<MockState>>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let body_after = body_after.clone();
+                        async move {
+                            let n = st.gets.fetch_add(1, Ordering::SeqCst);
+                            st.seen_offsets
+                                .lock()
+                                .push(q.get("offset").cloned().unwrap_or_default());
+                            match n {
+                                0 => (
+                                    StatusCode::OK,
+                                    [
+                                        (header::CONTENT_TYPE, "application/json"),
+                                        (
+                                            header::HeaderName::from_static("stream-next-offset"),
+                                            "00000000000000000050",
+                                        ),
+                                    ],
+                                    "[]".to_string(),
+                                )
+                                    .into_response(),
+                                // Simulate 24h TTL expiry deleting the request stream.
+                                1 => StatusCode::NOT_FOUND.into_response(),
+                                // Recreated stream starts fresh at a smaller offset than 50.
+                                _ => (
+                                    StatusCode::OK,
+                                    [
+                                        (header::CONTENT_TYPE, "application/json"),
+                                        (
+                                            header::HeaderName::from_static("stream-next-offset"),
+                                            "00000000000000000001",
+                                        ),
+                                    ],
+                                    body_after,
+                                )
+                                    .into_response(),
+                            }
+                        }
+                    }
+                })
+                .put(|State(st): State<Arc<MockState>>| async move {
+                    st.puts.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::CREATED
+                }),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let origin = format!("http://{addr}");
+        let transport = E2eeStreamsRpcTransport::new(
+            &BackendNetworkPolicy::default(),
+            Arc::new(lody_ports::VirtualClock::new(1_700_000_000_000)),
+            Arc::new(StaticTokenSource {
+                token: LoroStreamsAuthToken {
+                    token: "tok".to_string(),
+                    gateway_base_url: origin,
+                    expires_in_secs: 300,
+                },
+            }),
+        )
+        .unwrap();
+        let handler_impl = Arc::new(RecordingHandler {
+            seen_ids: Mutex::new(Vec::new()),
+            cancel_after_id: None,
+        });
+        let handler: Arc<dyn E2eeRpcRequestHandler> = handler_impl.clone();
+
+        // 1. Initial poll ensures stream and advances cursor to offset 50.
+        assert_eq!(
+            transport.poll_once("ws-1", "m-1", &handler).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            transport.current_cursor("ws-1", "m-1"),
+            "00000000000000000050"
+        );
+        assert_eq!(state.puts.load(Ordering::SeqCst), 1);
+
+        // 2. Expired stream returns 404; transport must recreate and reset cursor to -1.
+        assert_eq!(
+            transport.poll_once("ws-1", "m-1", &handler).await.unwrap(),
+            0
+        );
+        assert_eq!(transport.current_cursor("ws-1", "m-1"), "-1");
+        assert_eq!(state.puts.load(Ordering::SeqCst), 2);
+
+        // 3. Subsequent poll resumes from -1 and accepts offset 1 without rollback Conflict.
+        assert_eq!(
+            transport.poll_once("ws-1", "m-1", &handler).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            transport.current_cursor("ws-1", "m-1"),
+            "00000000000000000001"
+        );
+        assert_eq!(
+            *state.seen_offsets.lock(),
+            vec!["-1", "00000000000000000050", "-1"]
+        );
+        assert_eq!(
+            *handler_impl.seen_ids.lock(),
+            vec!["0123456789abcdef0123456789abcdef"]
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_run_loop_404_evicts_ensured_cache_recreates_stream_and_resets_cursor() {
+        use axum::Router;
+        use axum::extract::{Query, State};
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct MockState {
+            puts: AtomicUsize,
+            gets: AtomicUsize,
+            seen_offsets: Mutex<Vec<String>>,
+        }
+
+        let state = Arc::new(MockState::default());
+        let recovered_id = "fedcba9876543210fedcba9876543210".to_string();
+        let sse_recovered = format!(
+            "event: data\ndata: [{{\"id\":\"{recovered_id}\",\"frame\":\"{}\"}}]\n\nevent: control\ndata: {{\"streamNextOffset\":\"00000000000000000001\",\"upToDate\":true}}\n\n",
+            "cd".repeat(143)
+        );
+        let sse_initial =
+            "event: control\ndata: {\"streamNextOffset\":\"00000000000000000050\",\"upToDate\":true}\n\n"
+                .to_string();
+
+        let app = Router::new()
+            .route(
+                "/ds/lody-ec/{stream_id}",
+                get({
+                    let sse_initial = sse_initial.clone();
+                    let sse_recovered = sse_recovered.clone();
+                    move |State(st): State<Arc<MockState>>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let sse_initial = sse_initial.clone();
+                        let sse_recovered = sse_recovered.clone();
+                        async move {
+                            let n = st.gets.fetch_add(1, Ordering::SeqCst);
+                            st.seen_offsets
+                                .lock()
+                                .push(q.get("offset").cloned().unwrap_or_default());
+                            match n {
+                                0 => (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/event-stream")],
+                                    sse_initial,
+                                )
+                                    .into_response(),
+                                // Simulate 24h TTL expiry while req_url is cached in ensured_streams.
+                                1 => StatusCode::NOT_FOUND.into_response(),
+                                _ => (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/event-stream")],
+                                    sse_recovered,
+                                )
+                                    .into_response(),
+                            }
+                        }
+                    }
+                })
+                .put(|State(st): State<Arc<MockState>>| async move {
+                    st.puts.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::CREATED
+                }),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let origin = format!("http://{addr}");
+        let transport = Arc::new(
+            E2eeStreamsRpcTransport::new(
+                &BackendNetworkPolicy::default(),
+                Arc::new(lody_ports::VirtualClock::new(1_700_000_000_000)),
+                Arc::new(StaticTokenSource {
+                    token: LoroStreamsAuthToken {
+                        token: "tok".to_string(),
+                        gateway_base_url: origin,
+                        expires_in_secs: 300,
+                    },
+                }),
+            )
+            .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let handler_impl = Arc::new(RecordingHandler {
+            seen_ids: Mutex::new(Vec::new()),
+            cancel_after_id: Some((recovered_id.clone(), cancel.clone())),
+        });
+        let handler: Arc<dyn E2eeRpcRequestHandler> = handler_impl.clone();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.run_loop("ws-1", "m-1", E2eeRpcLiveMode::Sse, handler, cancel),
+        )
+        .await
+        .expect("SSE loop should recover from 404 without stalling")
+        .unwrap();
+
+        assert_eq!(state.puts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *state.seen_offsets.lock(),
+            vec!["-1", "00000000000000000050", "-1"]
+        );
+        assert_eq!(*handler_impl.seen_ids.lock(), vec![recovered_id]);
+
+        server.abort();
     }
 }

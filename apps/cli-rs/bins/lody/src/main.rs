@@ -1386,7 +1386,7 @@ fn main() -> ExitCode {
                             cancel.cancel();
                         })),
                     );
-                    let auto_svc: Arc<dyn ApplicationService> = Arc::clone(&runtime);
+                    let auto_svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
                     bridge.set_remote_automation_hook(Some(
                         lody_entry::build_remote_automation_control_hook(Arc::downgrade(&auto_svc)),
                     ));
@@ -1518,6 +1518,7 @@ fn main() -> ExitCode {
                 }
                 runtime.tonbo_hold().mark_activity("daemon-start");
                 runtime.start_managed_runtime_updates();
+                runtime.start_sqlite_repo_maintenance(effective_data_dir.clone());
                 #[cfg(feature = "connected")]
                 let external_shutdown = Some(daemon_shutdown.clone());
                 #[cfg(not(feature = "connected"))]

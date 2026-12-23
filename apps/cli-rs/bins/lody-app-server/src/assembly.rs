@@ -959,6 +959,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             }
         };
         runtime.start_managed_runtime_updates();
+        runtime.start_sqlite_repo_maintenance(self.config.data_dir.clone());
 
         let cloud_sync_active = Arc::new(AtomicBool::new(false));
         let ipc_handle = if self.config.enable_local_ipc {
@@ -2159,39 +2160,29 @@ struct LocalClientRuntimeConfig {
 fn build_local_client_runtime(
     cfg: LocalClientRuntimeConfig,
 ) -> (Arc<LodyClientRuntime>, Arc<LoroE2eeRuntimeEngine>) {
-    let LocalClientRuntimeConfig {
-        repo_client,
-        control_backend,
-        host_bridge,
-        e2ee_store,
-        e2ee_blind_backend,
-        e2ee_verifier,
-        at_rest_keys,
-        clock,
-    } = cfg;
     let mut engine = LoroE2eeRuntimeEngine::new(
-        Arc::clone(&repo_client),
-        Arc::clone(&control_backend),
-        Arc::clone(&host_bridge),
-        e2ee_store,
-        Arc::clone(&clock),
+        Arc::clone(&cfg.repo_client),
+        Arc::clone(&cfg.control_backend),
+        Arc::clone(&cfg.host_bridge),
+        cfg.e2ee_store,
+        Arc::clone(&cfg.clock),
     );
-    if let Some(blind) = e2ee_blind_backend {
+    if let Some(blind) = cfg.e2ee_blind_backend {
         engine = engine.with_blind_backend(blind);
     }
-    if let Some(verifier) = e2ee_verifier {
+    if let Some(verifier) = cfg.e2ee_verifier {
         engine = engine.with_verifier(verifier);
     }
-    if let Some(ring) = at_rest_keys {
+    if let Some(ring) = cfg.at_rest_keys {
         engine = engine.with_at_rest_key_ring(ring);
     }
     let engine = Arc::new(engine);
     let runtime = Arc::new(LodyClientRuntime::new(
-        repo_client,
-        control_backend,
-        host_bridge,
+        cfg.repo_client,
+        cfg.control_backend,
+        cfg.host_bridge,
         Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
-        clock,
+        cfg.clock,
     ));
     (runtime, engine)
 }
@@ -2498,6 +2489,13 @@ pub async fn build_assembled_server_state(
                     })
                     .with_clock(Arc::clone(&config.clock));
                     let machine_id = identity_store.get_or_create_machine_id()?;
+                    // One-time full VACUUM (NONE -> INCREMENTAL) must run before opening
+                    // LoroEngineHub because loro-repo-storage uses a 5 s busy_timeout and
+                    // does not retry SQLITE_BUSY on commits.
+                    lody_runtime::sqlite_repo_maintenance::run_pre_open_sqlite_vacuum(
+                        &config.data_dir,
+                        &lody_runtime::sqlite_repo_maintenance::DEFAULT_SQLITE_MAINTENANCE_POLICY,
+                    );
                     let hub = LoroEngineHub::open_dir_with_migration_provider(
                         &config.data_dir,
                         machine_id,
