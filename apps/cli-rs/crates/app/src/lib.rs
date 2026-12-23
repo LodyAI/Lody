@@ -1464,6 +1464,14 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<AcpAuthenticateOutcome> {
         Err(PortError::capability_unavailable("acpAuthentication"))
     }
+    fn refresh_provider_rate_limits(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _config_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
     fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
     fn set_remote_sync_handle(&self, _handle: Arc<dyn RemoteSyncHandle>) {}
     fn cloud_diagnostics(&self) -> Option<RemoteCloudDiagnostics> {

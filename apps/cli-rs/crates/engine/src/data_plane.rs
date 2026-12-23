@@ -364,6 +364,7 @@ fn e2ee_capabilities(
     caps["codeCollabV3E2eeDiffList"] = json!(1);
     if remote_control {
         caps["e2eeRemoteControl"] = json!(E2EE_REMOTE_CONTROL_PROTOCOL_VERSION);
+        caps["e2eeAcpInteraction"] = json!(2);
         crate::sorbet_capabilities::advertise_encrypted_control(&mut caps);
     }
     if snapshot.capabilities.code_collab_v3_e2ee_save == Some(1) {
@@ -442,6 +443,7 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["magpieCodexSkills"] = json!(1);
     caps["subagentEvents"] = json!(1);
     caps["acpAuthenticationInteractions"] = json!(2);
+    caps["providerRateLimitsRefresh"] = json!(1);
     crate::sorbet_capabilities::advertise(&mut caps);
     caps["managedRuntimeUpdates"] = json!(1);
     caps["agentAccountProfiles"] = json!(1);
@@ -1629,7 +1631,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Vec<Value>> {
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.is_ordinary_workspace(workspace_id)
+            && self.can_use_agent_store(workspace_id)
         {
             return self.owner_list_unmigrated_agent_configs(workspace_id);
         }
@@ -1643,7 +1645,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
         config_id: &str,
     ) -> PortResult<Option<Value>> {
         let is_ordinary = self.is_ordinary_workspace(workspace_id);
-        if !is_ordinary && self.workspace_e2ee_state(workspace_id).is_none() {
+        let can_use_owner_store = is_ordinary || self.workspace_e2ee_state(workspace_id).is_some();
+        if !can_use_owner_store {
             return Ok(None);
         }
         if !is_ordinary && machine_id == self.machine_id().0 {
@@ -1651,7 +1654,6 @@ impl DataPlaneSyncPort for LoroEngineHub {
         }
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && is_ordinary
             && let Some(config) = self.owner_read(workspace_id, config_id, false)?
         {
             return Ok(config);
@@ -2759,6 +2761,8 @@ mod tests {
         // Never advertise capabilities that the Rust daemon does not serve.
         assert_eq!(caps["machineIdentityRestore"], 1);
         assert_eq!(caps.get("managedDaemonUpdates"), None);
+        assert_eq!(caps["acpAuthenticationInteractions"], 2);
+        assert_eq!(caps["providerRateLimitsRefresh"], 1);
         assert_eq!(caps["projectRepositoryMembers"], 1);
         assert_eq!(caps["bugReportClientLog"], 1);
         assert_eq!(caps["piExtensions"], 1);

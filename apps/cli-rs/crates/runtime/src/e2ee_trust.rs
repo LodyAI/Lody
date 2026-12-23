@@ -311,6 +311,20 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         resolve_device_from_context(&context, device_id).map(Some)
     }
 
+    fn resolve_device_transport_key_hex(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<Option<String>> {
+        let Some(context) = self.current_context(workspace_id)? else {
+            return Ok(None);
+        };
+        Ok(context
+            .ledger
+            .active_device(device_id)
+            .map(|dev| hex::encode(dev.key_bundle.transport_public_key())))
+    }
+
     fn verify_ledger_position(
         &self,
         workspace_id: &WorkspaceId,

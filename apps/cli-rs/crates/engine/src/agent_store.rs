@@ -651,7 +651,7 @@ impl LoroEngineHub {
         &self,
         ws: &WorkspaceId,
     ) -> PortResult<Vec<Value>> {
-        if !self.is_ordinary_workspace(ws) {
+        if !self.can_use_agent_store(ws) {
             return Ok(Vec::new());
         }
         let path = self.owner_path(ws)?;

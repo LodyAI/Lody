@@ -503,6 +503,7 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
                 session_fork: false,
                 acknowledged_steer: false,
                 session_title: false,
+                rate_limits_query: false,
                 goal_actions: Vec::new(),
                 source_version: "1".to_string(),
                 auth_required: false,

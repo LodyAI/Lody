@@ -491,7 +491,8 @@ impl AcpEventSink for ActorAcpSink {
             | AcpInboundEvent::SessionUsageUpdated { .. }
             | AcpInboundEvent::ImageGenerationBegin { .. }
             | AcpInboundEvent::ImageGenerationEnd { .. }
-            | AcpInboundEvent::InlineImageChunk { .. } => None,
+            | AcpInboundEvent::InlineImageChunk { .. }
+            | AcpInboundEvent::RateLimitsUpdated { .. } => None,
             AcpInboundEvent::SubagentEvent { event } => {
                 self.send_ordered(ActorEvent::SubagentEvent { event });
                 return;

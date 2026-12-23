@@ -352,6 +352,12 @@ pub(crate) fn build_acp_capability_cache_entry(
     if !outcome.goal_actions.is_empty() {
         entry.insert("goalActions".to_string(), json!(outcome.goal_actions));
     }
+    if outcome.rate_limits_query {
+        entry.insert(
+            "rateLimits".to_string(),
+            json!({ "version": 1, "query": true }),
+        );
+    }
     entry.insert("fetchedAt".to_string(), json!(fetched_at_ms));
     Value::Object(entry)
 }
@@ -807,6 +813,7 @@ mod tests {
             session_title: false,
             acknowledged_steer: false,
             goal_actions: Vec::new(),
+            rate_limits_query: false,
             error: None,
         };
         let unsupported = build_acp_capability_cache_entry(&outcome, 1_000);

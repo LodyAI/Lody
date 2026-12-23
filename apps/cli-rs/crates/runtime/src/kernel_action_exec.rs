@@ -136,11 +136,8 @@ pub(crate) struct SessionSlot {
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
-<<<<<<< HEAD
     pub last_activity_ms: Option<u64>,
-=======
     pub image_gen_active_calls: std::collections::BTreeSet<String>,
->>>>>>> origin/pr-5052
 }
 
 impl SessionSlot {
@@ -187,11 +184,8 @@ impl SessionSlot {
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
-<<<<<<< HEAD
             last_activity_ms: None,
-=======
             image_gen_active_calls: std::collections::BTreeSet::new(),
->>>>>>> origin/pr-5052
         }
     }
 
@@ -841,7 +835,8 @@ pub(crate) fn translate_running_acp_event(
         | AcpInboundEvent::SessionUsageUpdated { .. }
         | AcpInboundEvent::ImageGenerationBegin { .. }
         | AcpInboundEvent::ImageGenerationEnd { .. }
-        | AcpInboundEvent::InlineImageChunk { .. } => {}
+        | AcpInboundEvent::InlineImageChunk { .. }
+        | AcpInboundEvent::RateLimitsUpdated { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -1331,6 +1326,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::RateLimitsUpdated { .. }
         | AcpInboundEvent::SubagentEvent { .. }
         | AcpInboundEvent::ContextWindowUsageUpdated { .. }
         | AcpInboundEvent::SessionUsageUpdated { .. }

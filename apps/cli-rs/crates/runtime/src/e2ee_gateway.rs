@@ -105,6 +105,16 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
         device_id: &[u8; 32],
     ) -> PortResult<Option<E2eeLedgerDeviceRecord>>;
 
+    /// Returns the 32-byte lowercase hex transport public key (`requesterDevice` in TS)
+    /// for an active ledger device when available.
+    fn resolve_device_transport_key_hex(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _device_id: &[u8; 32],
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+
     /// Verifies that `(ledger_position, ledger_head)` matches a verified entry in the
     /// workspace ledger and is not stale/forged/out-of-range.
     fn verify_ledger_position(
@@ -465,6 +475,8 @@ impl std::fmt::Debug for GatewayTrustRef {
 #[derive(Debug, Clone)]
 pub struct AuthorizedRemoteE2eeRequest {
     code_collab_v3: Option<Box<CodeCollabV3Admission>>,
+    pub request_id: String,
+    pub requester_transport_key_hex: String,
     fork_trust: Option<GatewayTrustRef>,
     pub principal: VerifiedPrincipal,
     pub policy: E2eeRpcPolicy,
@@ -1622,6 +1634,9 @@ impl E2eeRemoteRpcGateway {
                 device: device.clone(),
             })
         });
+        let requester_transport_key_hex = trust
+            .resolve_device_transport_key_hex(&request.workspace_id, &requester_device_id)?
+            .unwrap_or_else(|| request.requester_device_id_hex.clone());
         let principal = VerifiedPrincipal::EncryptedMember {
             profile_id: ProfileId::local_default(),
             account_id: device.user_id.clone(),
@@ -1631,6 +1646,8 @@ impl E2eeRemoteRpcGateway {
 
         Ok(AuthorizedRemoteE2eeRequest {
             code_collab_v3,
+            request_id: request.request_id.clone(),
+            requester_transport_key_hex,
             fork_trust: Some(GatewayTrustRef(Arc::clone(&trust))),
             principal,
             policy,

@@ -842,14 +842,24 @@ async fn handle_session_control(
                 .get("configId")
                 .and_then(Value::as_str)
                 .unwrap_or("")
+                .trim()
                 .to_string();
+            let cid = config_id.clone();
+            let ws = workspace_id.clone();
+            let success = tokio::task::spawn_blocking(move || {
+                service
+                    .refresh_provider_rate_limits(&caller, &ws, &cid)
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
             session_control_ok(
                 &headers,
                 &[json!({
                     "type": "machine/provider-rate-limits-refresh_response",
                     "machineId": st.machine_id,
                     "configId": config_id,
-                    "success": true,
+                    "success": success,
                 })],
             )
         }

@@ -400,6 +400,15 @@ impl ApplicationService for DaemonRuntime {
         acp_helpers::run_authenticate_acp(self, caller, request, on_progress)
     }
 
+    fn refresh_provider_rate_limits(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        config_id: &str,
+    ) -> PortResult<bool> {
+        self.refresh_provider_rate_limits_impl(caller, workspace_id, config_id)
+    }
+
     fn set_data_plane_push_sink(&self, sink: Arc<dyn lody_ports::DataPlanePushSink>) {
         self.attach_data_plane_push_sink(sink);
     }

@@ -38,6 +38,7 @@ impl DaemonRuntime {
                 }
             }));
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
+        runner.set_provider_quota_updates(Arc::clone(&self.provider_quota_updates));
         let dp_for_auto_title = Arc::clone(&dp_for_hook);
         let workspaces_for_wake = Arc::clone(&self.workspaces);
         let wake: crate::loro_session_lifecycle::SupervisorWakeCallback = Arc::new(move |ws| {

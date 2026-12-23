@@ -16,6 +16,7 @@ pub(crate) mod delivery_runner;
 #[cfg(test)]
 #[path = "delivery_runner_tests.rs"]
 mod delivery_runner_tests;
+pub(crate) mod e2ee_acp_interaction;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
@@ -60,6 +61,7 @@ pub mod pr_poller_runner;
 mod project_group;
 mod project_ops;
 pub mod pty;
+mod rate_limits;
 mod remote_read_sync;
 pub mod remote_sync_runner;
 mod roost_history;
@@ -252,6 +254,7 @@ pub struct DaemonRuntime {
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     fallback_dispatch_locks: FallbackDispatchLockMap,
     gh_token_cache: AmbientGhTokenCache,
+    pub(crate) provider_quota_updates: rate_limits::ProviderQuotaRevisions,
     pub(crate) gitlab_mr_poller: Arc<gitlab_mr_poller::GitLabMrPollerClient>,
     pub(crate) refreshed_project_git_workspaces:
         Arc<parking_lot::Mutex<std::collections::HashSet<WorkspaceId>>>,
@@ -362,6 +365,7 @@ impl DaemonRuntime {
             data_plane: None,
             data_plane_slot,
             push_sink_slot,
+            provider_quota_updates: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             remote_sync_handle: Arc::new(RwLock::new(None)),
             remote_retry_state: Arc::new(mcp_remote_dispatch::RemoteRetryCoordinator::default()),
             store_mirror_sink,

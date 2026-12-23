@@ -1313,6 +1313,7 @@ fn rpc_authenticate_works_for_bound_provider_with_host_env() {
                 acknowledged_steer: false,
                 session_title: false,
                 goal_actions: Vec::new(),
+                rate_limits_query: false,
                 source_version: "1".to_string(),
                 error: None,
             })

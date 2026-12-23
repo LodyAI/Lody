@@ -123,6 +123,7 @@ pub(crate) struct LoroSessionRunner {
     meta_lifecycle: Arc<WorkspaceMetaLifecycleState>,
     local_project_delete: Arc<LocalProjectDeleteCoordinator>,
     archived_sessions: Arc<RwLock<Option<ArchiveTombstoneMap>>>,
+    provider_quota_updates: crate::rate_limits::ProviderQuotaRevisions,
     warm_agent_seq: Arc<AtomicU64>,
     rpc_offer_seq: Arc<AtomicU64>,
     background_tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
@@ -207,6 +208,7 @@ impl LoroSessionRunner {
             meta_lifecycle: Arc::new(WorkspaceMetaLifecycleState::default()),
             local_project_delete: Arc::new(LocalProjectDeleteCoordinator::default()),
             archived_sessions: Arc::new(RwLock::new(None)),
+            provider_quota_updates: Arc::new(Mutex::new(BTreeMap::new())),
             local_e2ee_control: Arc::new(RwLock::new(None)),
             tonbo_hold: Arc::new(RwLock::new(default_hold)),
             warm_agent_seq: Arc::new(AtomicU64::new(1)),
@@ -223,37 +225,6 @@ impl LoroSessionRunner {
             ),
             shutdown_token,
         }
-    }
-
-    fn note_known_workspace(&self, workspace_id: &WorkspaceId) {
-        if !workspace_id.0.is_empty() && workspace_id.0 != "*" {
-            self.known_workspaces.lock().insert(workspace_id.0.clone());
-        }
-    }
-
-    pub(crate) fn set_history_sync_timeout(&self, timeout: Duration) {
-        *self.history_sync_timeout.write() = timeout;
-    }
-
-    pub(crate) fn set_offered_message_wait(&self, wait: Duration) {
-        *self.offered_message_wait.write() = wait;
-    }
-
-    fn wake_history_sync_slot(&self, workspace_id: &WorkspaceId, session_id: &str) {
-        if let Some(slot) = self
-            .slots
-            .lock()
-            .get(&(workspace_id.0.clone(), session_id.to_string()))
-            .cloned()
-        {
-            slot.lock()
-                .history_sync_tx
-                .send_modify(|seq| *seq = seq.wrapping_add(1));
-        }
-    }
-
-    fn current_permission_timeout_ms(&self) -> u64 {
-        u64::try_from(self.permission_timeout.read().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn is_workspace_encrypted(&self, workspace_id: &WorkspaceId) -> bool {
