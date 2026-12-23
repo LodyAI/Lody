@@ -22,6 +22,8 @@ mod roost_cas;
 mod roost_index;
 #[path = "roost_repair.rs"]
 mod roost_repair;
+#[path = "roost_tail.rs"]
+mod roost_tail;
 
 #[cfg(test)]
 pub(in crate::session_loro) use roost_cas::roost_test_update_entry_with_after_read_hook;
@@ -36,6 +38,7 @@ pub(in crate::session_loro) use roost_repair::{
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
     roost_test_repair_with_conditional_write_override, roost_test_seed_legacy_raw_turn,
 };
+pub(in crate::session_loro) use roost_tail::roost_replace_tail_locked;
 
 pub(crate) struct RoostStoredEntry {
     pub(crate) roost_turn_id: String,

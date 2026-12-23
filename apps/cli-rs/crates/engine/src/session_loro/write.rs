@@ -81,6 +81,42 @@ pub(crate) fn append_user_turn_to_loro_history(
     Ok((true, status.to_string()))
 }
 
+/// The Roost history entry of one user turn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn user_turn_entry(
+    turn_id: &str,
+    user_id: &str,
+    author: Option<&Value>,
+    status: &str,
+    text: &str,
+    items: Option<&[Value]>,
+    input_config: &Value,
+    timestamp: &str,
+) -> Value {
+    let mut entry = json!({
+        "id": turn_id,
+        "role": "user",
+        "status": status,
+        "finished": true,
+        "read": false,
+        "timestamp": timestamp,
+        "inputConfig": input_config,
+        "fileDiff": [],
+    });
+    if !user_id.trim().is_empty() {
+        entry["userId"] = json!(user_id.trim());
+    }
+    if let Some(author) = author.filter(|v| v.is_object()) {
+        entry["author"] = author.clone();
+    }
+    if let Some(items) = items {
+        entry["items"] = Value::Array(items.to_vec());
+    } else {
+        append_json_streaming_text(&mut entry, "text", text);
+    }
+    entry
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_user_turn_to_roost_locked(
     hub: &LoroEngineHub,
@@ -118,29 +154,16 @@ pub(crate) fn append_user_turn_to_roost_locked(
                 }
             }
 
-            let mut map = serde_json::Map::new();
-            map.insert("id".to_string(), json!(turn_id));
-            map.insert("role".to_string(), json!("user"));
-            map.insert("status".to_string(), json!(status));
-            map.insert("finished".to_string(), json!(true));
-            map.insert("read".to_string(), json!(false));
-            map.insert("timestamp".to_string(), json!(timestamp));
-            if !user_id.trim().is_empty() {
-                map.insert("userId".to_string(), json!(user_id.trim()));
-            }
-            if let Some(author) = author.filter(|v| v.is_object()) {
-                map.insert("author".to_string(), author.clone());
-            }
-            map.insert("inputConfig".to_string(), input_config.clone());
-            map.insert("fileDiff".to_string(), json!([]));
-            let mut entry = Value::Object(map);
-            if let Some(items) = items {
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("items".to_string(), Value::Array(items.to_vec()));
-                }
-            } else {
-                append_json_streaming_text(&mut entry, "text", text);
-            }
+            let entry = user_turn_entry(
+                turn_id,
+                user_id,
+                author,
+                status,
+                text,
+                items,
+                input_config,
+                timestamp,
+            );
             roost_append_raw_entry_locked(hub, workspace_id, session_id, &entry, doc_guard)?;
             Ok(status.to_string())
         },

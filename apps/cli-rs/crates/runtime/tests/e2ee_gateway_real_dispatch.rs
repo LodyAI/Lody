@@ -91,6 +91,16 @@ impl ApplicationService for RecordingService {
         Err(PortError::capability_unavailable("test query"))
     }
 
+    fn verified_session_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        _ws: &WorkspaceId,
+        method: &str,
+        params: serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        Ok(json!([caller == &encrypted_principal(), method, params]))
+    }
+
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
         Some(Arc::new(FixedMonitor))
     }
@@ -266,4 +276,13 @@ async fn wired_executor_dispatches_code_collab_machine_status_and_session_cancel
     assert_eq!(cancel_workspace, workspace.0);
     assert_eq!(cancel_session, "session-1");
     assert_eq!(cancel_turn.as_deref(), Some("turn-2"));
+
+    for method in ["session/terminate", "session/edit-and-resend"] {
+        let params = json!({ "sessionId": "session-1" });
+        let reply = executor
+            .execute(&principal, &workspace, method, &params)
+            .await
+            .expect("session control dispatch");
+        assert_eq!(reply, json!([true, method, params]));
+    }
 }

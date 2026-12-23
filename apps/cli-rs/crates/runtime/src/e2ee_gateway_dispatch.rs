@@ -235,6 +235,9 @@ fn dispatch(
             session_withdraw_input(context.service.as_ref(), principal, workspace_id, params)
         }
         "session/fork" => session_fork(&context.service, principal, workspace_id, params),
+        "session/terminate" | "session/edit-and-resend" => context
+            .service
+            .verified_session_control(principal, workspace_id, method, params.clone()),
         "session/generate-title" => {
             session_generate_title(&context.service, principal, workspace_id, params)
         }

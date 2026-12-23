@@ -57,7 +57,7 @@ fn rewrite_attachment_namespace(item: &Value, source_session_id: &str) -> Value 
     item
 }
 
-fn is_agent_switched_entry(entry: &Value) -> bool {
+pub(crate) fn is_agent_switched_entry(entry: &Value) -> bool {
     if entry.get("role").and_then(Value::as_str) != Some("system") {
         return false;
     }
@@ -226,6 +226,26 @@ pub(crate) fn read_pending_acp_fork(
         source_session_id: non_empty_str(pending.get("sourceAcpSessionId"))?.to_string(),
         fork_at_turn_id: non_empty_str(pending.get("forkSessionTurnId")).map(ToOwned::to_owned),
     })
+}
+
+/// Whether a failed pending fork continues in a fresh agent with replayed history: an
+/// edited message must not leave its Session unable to start.
+pub(crate) fn pending_fork_replays_on_failure(
+    data_plane: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> bool {
+    data_plane
+        .read_session_meta_fields_map(workspace_id, session_id)
+        .ok()
+        .flatten()
+        .and_then(|fields| {
+            fields
+                .get("pendingAcpFork")?
+                .get("replayOnFailure")?
+                .as_bool()
+        })
+        == Some(true)
 }
 
 /// Launches the target's agent with native `session/fork`, mirroring

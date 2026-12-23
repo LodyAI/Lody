@@ -1644,7 +1644,8 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
-    /// Ordinary cloud control after request-bound authorization by the sync bridge.
+    /// JSON session controls (cancel, steer, withdraw, terminate, edit-and-resend) for a
+    /// caller the transport already authorized.
     fn verified_session_control(
         &self,
         _caller: &VerifiedPrincipal,

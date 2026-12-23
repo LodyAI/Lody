@@ -338,8 +338,14 @@ fn plan_acp_option_writes(
 
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
 
-fn e2ee_capabilities(snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot) -> Value {
+fn encrypted_machine_protocol_capabilities() -> Value {
     let mut caps = default_machine_protocol_capabilities();
+    caps["e2eeSessionEditAndResend"] = json!(1);
+    caps
+}
+
+fn e2ee_capabilities(snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot) -> Value {
+    let mut caps = encrypted_machine_protocol_capabilities();
     caps["codeCollabV3E2eeBrowse"] = json!(1);
     caps["codeCollabV3E2eeDiffList"] = json!(1);
     if snapshot.capabilities.code_collab_v3_e2ee_save == Some(1) {
@@ -1704,10 +1710,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
             .get(&(workspace_id.clone(), registration.machine_id.clone()))
             .and_then(std::sync::Weak::upgrade)
             .filter(|_| encrypted);
-        let protocol_capabilities = if let Some(ctx) = snapshot.as_ref() {
-            e2ee_capabilities(ctx)
-        } else {
-            default_machine_protocol_capabilities()
+        let protocol_capabilities = match snapshot.as_ref() {
+            Some(ctx) => e2ee_capabilities(ctx),
+            None if encrypted => encrypted_machine_protocol_capabilities(),
+            None => default_machine_protocol_capabilities(),
         };
 
         let mut fields: Vec<(&str, Value)> = vec![
@@ -2962,6 +2968,12 @@ mod tests {
         assert_eq!(
             caps.get("sessionTitleRegeneration").and_then(Value::as_i64),
             Some(1)
+        );
+        // Clients offer editing on an encrypted remote machine only when it says so.
+        assert_eq!(caps.get("e2eeSessionEditAndResend"), None);
+        assert_eq!(
+            encrypted_machine_protocol_capabilities()["e2eeSessionEditAndResend"],
+            1
         );
     }
 }
