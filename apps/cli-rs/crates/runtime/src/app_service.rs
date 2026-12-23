@@ -430,7 +430,7 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
-        Some(Arc::clone(&self.machine_monitor))
+        Some(self.machine_monitor.clone())
     }
 
     fn machine_status(

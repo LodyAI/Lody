@@ -2741,6 +2741,7 @@ async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_creat
         Duration::from_millis(50),
     )
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
 
     assert!(
         !runtime

@@ -51,7 +51,7 @@ impl SessionTitleGoalPort for RecordingTitleGoal {
 struct FixedMonitor;
 
 impl MachineMonitorSampler for FixedMonitor {
-    fn sample(&self) -> PortResult<MachineMonitorSnapshot> {
+    fn sample(&self, _: &str) -> PortResult<MachineMonitorSnapshot> {
         Err(PortError::capability_unavailable("test monitor sample"))
     }
 

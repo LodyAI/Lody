@@ -569,6 +569,7 @@ async fn real_loro_session_turn_and_permission_wait_releases_and_reacquires_hold
         .with_data_dir(dir.path().to_path_buf())
         .with_data_plane(Arc::clone(&dp))
         .with_tonbo_hold(Arc::clone(&hold));
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
 
     let ws = WorkspaceId("ws-tonbo-loro".to_string());
     let sid = SessionId("sess-tonbo-loro".to_string());
