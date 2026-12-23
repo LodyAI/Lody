@@ -1427,6 +1427,16 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("cloudProviderCheck"))
     }
+    /// Handles `machine/memory` RPCs (local, E2EE, or relayed over plaintext Streams).
+    fn memory_provider_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _relayed: bool,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("memoryProviders"))
+    }
     fn refresh_acp_capabilities(
         &self,
         _caller: &VerifiedPrincipal,
