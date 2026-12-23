@@ -120,6 +120,11 @@ impl DaemonRuntime {
             workspace_id,
             session_id,
         );
+        crate::app_service::mcp_simulator_runtime::close_android_emulator_session(
+            self,
+            workspace_id,
+            session_id,
+        );
         self.record_archive_tombstone(workspace_id, session_id)
             .await;
         let removed = self

@@ -2604,6 +2604,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "ed25519-dalek 2.2.0",
+ "flate2",
  "flock-rs",
  "getrandom 0.3.4",
  "hex",

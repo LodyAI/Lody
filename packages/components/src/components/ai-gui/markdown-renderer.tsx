@@ -111,6 +111,7 @@ import {
 import { findSessionSearchOccurrences } from '@/lib/session-chat-search';
 import type { ConversationFontSize } from '@/atoms/settings';
 import { MarkdownFencedCodeBlock } from './markdown-code-block';
+import { GenuiHtmlSurface } from './genui/genui-html-surface';
 import { GenuiSurface } from './genui/genui-surface';
 import { GenuiSurfaceScopeContext } from './genui/genui-surface-scope-context';
 import {
@@ -1540,6 +1541,19 @@ function MarkdownPre({
         streaming={block.isIncomplete}
         surfaceId={surfaceId}
         fallback={<MarkdownFencedCodeBlock {...block} />}
+      />
+    );
+  }
+  if (block.language === 'genui-html') {
+    const offset = node?.position?.start.offset;
+    const localId = offset === undefined ? `html:${block.code}` : `genui-html@${offset}`;
+    const surfaceId = genuiScope ? `${genuiScope}/${localId}` : localId;
+    return (
+      <GenuiHtmlSurface
+        code={block.code}
+        streaming={block.isIncomplete}
+        surfaceId={surfaceId}
+        fallback={<MarkdownFencedCodeBlock {...block} language="html" />}
       />
     );
   }
