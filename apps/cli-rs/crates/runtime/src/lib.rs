@@ -33,6 +33,7 @@ mod loro_session_lifecycle;
 mod loro_session_runner;
 mod loro_workdir;
 mod machine_agent_config;
+mod machine_input_intent;
 pub mod machine_monitor;
 mod managed_runtime_updates;
 mod mcp_catalog;
@@ -647,6 +648,12 @@ impl DaemonRuntime {
                         turn_id: turn_id.clone(),
                         prompt_text: prompt_text.clone(),
                         adapter_id: adapter_id.clone(),
+                        input_config: Some(json!({
+                            "prompt": prompt_text,
+                            "agentConfigId": adapter_id,
+                        })),
+                        derived_from: None,
+                        schedule_run: None,
                     })
                     .map_err(|_| {
                         PortError::machine_signing_unavailable("E2EE_MACHINE_SIGNING_UNAVAILABLE")

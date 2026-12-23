@@ -32,6 +32,7 @@ pub(crate) fn append_user_turn_to_loro_history(
     items: Option<&[Value]>,
     input_config: &Value,
     timestamp: &str,
+    e2ee_intent: Option<&str>,
 ) -> PortResult<(bool, String)> {
     if let Some(existing_map) = find_history_entry_map(history, turn_id) {
         let existing = loro_to_json(&existing_map.get_deep_value());
@@ -70,6 +71,9 @@ pub(crate) fn append_user_turn_to_loro_history(
     }
     map.insert("inputConfig", json_to_loro_value(input_config))
         .map_err(map_loro_err)?;
+    if let Some(intent) = e2ee_intent.filter(|s| !s.is_empty()) {
+        map.insert("e2eeIntent", intent).map_err(map_loro_err)?;
+    }
     map.insert_container("fileDiff", LoroList::new())
         .map_err(map_loro_err)?;
     if let Some(items) = items {
@@ -92,6 +96,7 @@ pub(crate) fn user_turn_entry(
     items: Option<&[Value]>,
     input_config: &Value,
     timestamp: &str,
+    e2ee_intent: Option<&str>,
 ) -> Value {
     let mut entry = json!({
         "id": turn_id,
@@ -108,6 +113,9 @@ pub(crate) fn user_turn_entry(
     }
     if let Some(author) = author.filter(|v| v.is_object()) {
         entry["author"] = author.clone();
+    }
+    if let Some(intent) = e2ee_intent.filter(|s| !s.is_empty()) {
+        entry["e2eeIntent"] = json!(intent);
     }
     if let Some(items) = items {
         entry["items"] = Value::Array(items.to_vec());
@@ -130,6 +138,7 @@ pub(crate) fn append_user_turn_to_roost_locked(
     items: Option<&[Value]>,
     input_config: &Value,
     timestamp: &str,
+    e2ee_intent: Option<&str>,
     doc_guard: &parking_lot::MutexGuard<'_, ()>,
 ) -> PortResult<String> {
     retry_roost_locked_write(
@@ -163,6 +172,7 @@ pub(crate) fn append_user_turn_to_roost_locked(
                 items,
                 input_config,
                 timestamp,
+                e2ee_intent,
             );
             roost_append_raw_entry_locked(hub, workspace_id, session_id, &entry, doc_guard)?;
             Ok(status.to_string())

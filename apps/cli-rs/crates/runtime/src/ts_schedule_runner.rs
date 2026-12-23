@@ -1451,10 +1451,12 @@ pub(crate) async fn process_ts_active_run(
                 wake,
             });
         }
+        let trust = rt.e2ee_gateway.trust_port();
         let is_roost = materialize_prepared_session_with_backend(
             &dp_c,
             &ws,
             &prepared_val,
+            Some((rt.deps.engine.as_ref(), trust.as_ref(), &rt.deps.machine_id)),
             write_session_meta_fields_from_object,
         )?;
 

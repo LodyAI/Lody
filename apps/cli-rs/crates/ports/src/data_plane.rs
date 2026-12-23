@@ -135,6 +135,12 @@ pub struct MachineSignTurnRequest {
     pub turn_id: TurnId,
     pub prompt_text: String,
     pub adapter_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_config: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_run: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1174,6 +1180,8 @@ pub enum LoroSessionDocMutation {
         text: String,
         input_config: Value,
         timestamp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        e2ee_intent: Option<String>,
     },
     PromoteFirstQueuedMessage {
         new_turn_id: String,
@@ -1212,6 +1220,20 @@ pub enum LoroSessionDocMutation {
         items: Option<Vec<Value>>,
         input_config: Value,
         timestamp: String,
+    },
+    AppendSignedUserTurn {
+        turn_id: String,
+        user_id: String,
+        #[serde(default)]
+        author: Option<Value>,
+        status: String,
+        text: String,
+        #[serde(default)]
+        items: Option<Vec<Value>>,
+        input_config: Value,
+        timestamp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        e2ee_intent: Option<String>,
     },
     EnqueueMqMessage {
         item: Value,

@@ -753,27 +753,51 @@ impl DaemonRuntime {
             .has_ready_loro_mq_entry(&req.workspace_id, &target_sid)
             .unwrap_or(false);
 
+        let sign_local_turn_intent = || -> PortResult<Option<String>> {
+            if is_remote {
+                return Ok(None);
+            }
+            let trust = self.e2ee_gateway.trust_port();
+            crate::machine_input_intent::maybe_sign_machine_turn_input(
+                self.deps.engine.as_ref(),
+                trust.as_ref(),
+                &req.workspace_id,
+                &self.deps.machine_id,
+                &target_machine_id,
+                &target_sid,
+                &user_turn_id,
+                &input_config,
+                None,
+                None,
+                None,
+            )
+        };
         let delivery_label: String;
         let persist_turn_ordinarily = |use_mq: bool| -> PortResult<()> {
+            let e2ee_intent = sign_local_turn_intent()?;
             if use_mq {
+                let mut mq_item = json!({
+                    "task": effective_prompt,
+                    "userTurnId": user_turn_id,
+                    // Different requesters may choose the same operationId.
+                    "operationId": if is_remote && delivery_mode == "interrupt" { &user_turn_id } else { &operation_id },
+                    "userId": requester_uid.0,
+                    "author": author,
+                    "acpSessionConfig": input_config,
+                    "paused": false,
+                    "timestamp": now_iso,
+                    "createdAt": now_ms,
+                });
+                if let Some(intent) = e2ee_intent
+                    && let Some(obj) = mq_item.as_object_mut()
+                {
+                    obj.insert("e2eeIntent".to_string(), Value::String(intent));
+                }
                 data_plane.mutate_loro_session_doc(
                     &req.workspace_id,
                     &target_sid,
                     is_roost,
-                    &LoroSessionDocMutation::EnqueueMqMessage {
-                        item: json!({
-                            "task": effective_prompt,
-                            "userTurnId": user_turn_id,
-                            // Different requesters may choose the same operationId.
-                            "operationId": if is_remote && delivery_mode == "interrupt" { &user_turn_id } else { &operation_id },
-                            "userId": requester_uid.0,
-                            "author": author,
-                            "acpSessionConfig": input_config,
-                            "paused": false,
-                            "timestamp": now_iso,
-                            "createdAt": now_ms,
-                        }),
-                    },
+                    &LoroSessionDocMutation::EnqueueMqMessage { item: mq_item },
                 )?;
                 let mut meta_patch = BTreeMap::new();
                 meta_patch.insert("messageQueueUpdatedAt".to_string(), Value::from(now_ms));
@@ -789,7 +813,7 @@ impl DaemonRuntime {
                     &req.workspace_id,
                     &target_sid,
                     is_roost,
-                    &LoroSessionDocMutation::AppendUserTurn {
+                    &LoroSessionDocMutation::AppendSignedUserTurn {
                         turn_id: user_turn_id.clone(),
                         user_id: requester_uid.0.clone(),
                         author: Some(author.clone()),
@@ -798,6 +822,7 @@ impl DaemonRuntime {
                         items: turn_items.clone(),
                         input_config: input_config.clone(),
                         timestamp: now_iso.clone(),
+                        e2ee_intent,
                     },
                 )?;
                 let mut meta_patch = BTreeMap::new();
@@ -990,11 +1015,37 @@ impl DaemonRuntime {
             } else {
                 None
             };
+            let steer_intent = match sign_local_turn_intent() {
+                Ok(intent) => intent,
+                Err(err) => {
+                    let op_err = OperationItemError {
+                        code: "CHAT_WRITE_FAILED".to_string(),
+                        message: err.message().to_string(),
+                        retryable: true,
+                    };
+                    self.settle_failed_operation_async(super::FailedOperationSettlement {
+                        requester_session_id: &req.invoking_session_id.0,
+                        operation_id: &operation_id,
+                        target_sid: &target_sid,
+                        user_turn_id: &user_turn_id,
+                        op_err,
+                        standalone: false,
+                        now_ms,
+                        log_label: "mcp_orchestration.fail_steer_sign",
+                    })
+                    .await;
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error {
+                            error: map_port_err(err),
+                        },
+                    ));
+                }
+            };
             if let Err(err) = data_plane.mutate_loro_session_doc(
                 &req.workspace_id,
                 &target_sid,
                 is_roost,
-                &LoroSessionDocMutation::AppendUserTurn {
+                &LoroSessionDocMutation::AppendSignedUserTurn {
                     turn_id: user_turn_id.clone(),
                     user_id: requester_uid.0.clone(),
                     author: Some(author.clone()),
@@ -1003,6 +1054,7 @@ impl DaemonRuntime {
                     items: turn_items.clone(),
                     input_config: input_config.clone(),
                     timestamp: now_iso.clone(),
+                    e2ee_intent: steer_intent,
                 },
             ) {
                 let op_err = OperationItemError {

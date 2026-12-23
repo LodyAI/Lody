@@ -212,7 +212,7 @@ impl LoroSessionRunner {
         Arc::clone(&self.data_plane)
     }
 
-    pub(crate) async fn read_turn_provenance_and_meta(
+    pub(crate) async fn read_turn_entry_and_meta(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
@@ -227,23 +227,21 @@ impl LoroSessionRunner {
         let tid = turn_id.to_string();
         tokio::task::spawn_blocking(move || {
             let find_in = |entries: Vec<serde_json::Value>| {
-                entries.into_iter().rev().find_map(|entry| {
-                    let matches_id = entry
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|id| id == tid);
-                    matches_id
-                        .then(|| entry.get("inputConfig").cloned())
-                        .flatten()
+                entries.into_iter().rev().find(|entry| {
+                    entry.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                        && entry
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|id| id == tid)
                 })
             };
-            let raw_input_config = dp
+            let raw_entry = dp
                 .read_loro_session_history_entries(&ws, &sid)
                 .ok()
                 .and_then(find_in)
                 .or_else(|| dp.roost_read_raw_entries(&ws, &sid).ok().and_then(find_in));
             let meta_fields = dp.read_session_meta_fields_map(&ws, &sid).ok().flatten();
-            (raw_input_config, meta_fields)
+            (raw_entry, meta_fields)
         })
         .await
         .unwrap_or((None, None))

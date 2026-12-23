@@ -921,6 +921,7 @@ fn mutate_roost_session_entries_locked(
             text,
             input_config,
             timestamp,
+            e2ee_intent,
         } => {
             let entry = write::user_turn_entry(
                 turn_id,
@@ -931,6 +932,7 @@ fn mutate_roost_session_entries_locked(
                 None,
                 input_config,
                 timestamp,
+                e2ee_intent.as_deref(),
             );
             roost_replace_tail_locked(hub, workspace_id, session_id, from_turn_id, &entry)?;
             Ok(None)
@@ -1275,6 +1277,35 @@ fn mutate_roost_session_entries_locked(
                 items.as_deref(),
                 input_config,
                 timestamp,
+                None,
+                doc_guard,
+            )?;
+            Ok(Some(existing_status))
+        }
+        LoroSessionDocMutation::AppendSignedUserTurn {
+            turn_id,
+            user_id,
+            author,
+            status,
+            text,
+            items,
+            input_config,
+            timestamp,
+            e2ee_intent,
+        } => {
+            let existing_status = write::append_user_turn_to_roost_locked(
+                hub,
+                workspace_id,
+                session_id,
+                turn_id,
+                user_id,
+                author.as_ref(),
+                status,
+                text,
+                items.as_deref(),
+                input_config,
+                timestamp,
+                e2ee_intent.as_deref(),
                 doc_guard,
             )?;
             Ok(Some(existing_status))
@@ -1833,6 +1864,7 @@ pub(crate) fn mutate_loro_session_doc(
             text,
             input_config,
             timestamp,
+            e2ee_intent,
         } => {
             let (start, _) =
                 find_history_entry_index_and_map(&history, from_turn_id).ok_or_else(|| {
@@ -1862,6 +1894,7 @@ pub(crate) fn mutate_loro_session_doc(
                 None,
                 input_config,
                 timestamp,
+                e2ee_intent.as_deref(),
             )?;
         }
         LoroSessionDocMutation::FinishAssistantTurn {
@@ -1908,6 +1941,38 @@ pub(crate) fn mutate_loro_session_doc(
                 items.as_deref(),
                 input_config,
                 timestamp,
+                None,
+            )?;
+            if !inserted {
+                if let Some(slot) = reusable {
+                    *slot.lock() = Some(doc);
+                }
+                return Ok(Some(existing_status));
+            }
+            returned_id = Some(existing_status);
+        }
+        LoroSessionDocMutation::AppendSignedUserTurn {
+            turn_id,
+            user_id,
+            author,
+            status,
+            text,
+            items,
+            input_config,
+            timestamp,
+            e2ee_intent,
+        } => {
+            let (inserted, existing_status) = write::append_user_turn_to_loro_history(
+                &history,
+                turn_id,
+                user_id,
+                author.as_ref(),
+                status,
+                text,
+                items.as_deref(),
+                input_config,
+                timestamp,
+                e2ee_intent.as_deref(),
             )?;
             if !inserted {
                 if let Some(slot) = reusable {
