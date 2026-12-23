@@ -26,11 +26,41 @@ pub struct LoroStreamsAuthToken {
     pub expires_in_secs: u64,
 }
 
+/// Convex has one JSON number type and emits integral floats even for timestamps
+/// and ledger positions. Restore the representation a JS client would re-encode
+/// before handing them to strict integer decoders. Never round a fractional value.
+fn deserialize_convex_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    fn visit(value: &mut Value) {
+        match value {
+            Value::Number(n) if n.is_f64() => {
+                if let Some(f) = n.as_f64()
+                    && f.abs() <= 9_007_199_254_740_991.0
+                    && f.fract() == 0.0
+                {
+                    *n = (f as i64).into();
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(visit),
+            Value::Object(fields) => fields.values_mut().for_each(visit),
+            _ => {}
+        }
+    }
+
+    let mut value = Option::<Value>::deserialize(deserializer)?;
+    if let Some(v) = &mut value {
+        visit(v);
+    }
+    Ok(value)
+}
+
 /// Convex HTTP API response envelope shared by every Convex RPC caller in this crate.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ConvexEnvelope {
     #[serde(default)]
     pub(crate) status: String,
+    #[serde(default, deserialize_with = "deserialize_convex_value")]
     pub(crate) value: Option<Value>,
     #[serde(rename = "errorMessage")]
     pub(crate) error_message: Option<String>,
@@ -1196,6 +1226,27 @@ impl ConvexAsyncClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convex_machine_status_accepts_integral_timestamps_only() {
+        use lody_core::e2ee::machine_pairing::RemoteMachineStatusV2;
+
+        for (timestamp, accepted) in [
+            ("1798056033406.0", true),
+            ("1798056033406", true),
+            ("1798056033406.5", false),
+            ("9007199254740992.0", false),
+            ("-1.0", false),
+            ("0.0", false),
+        ] {
+            let raw = format!(
+                r#"{{"status":"success","value":{{"pairingSessionId":"00000000000000000000000000000001","status":"pending","expiresAt":{timestamp},"material":null,"location":null}}}}"#
+            );
+            let env: ConvexEnvelope = serde_json::from_str(&raw).expect("Convex envelope");
+            let result = serde_json::from_value::<RemoteMachineStatusV2>(env.value.unwrap());
+            assert_eq!(result.is_ok(), accepted, "{timestamp}: {result:?}");
+        }
+    }
 
     #[test]
     fn convex_error_classification_prefers_structured_code_and_http_status() {
