@@ -691,6 +691,26 @@ pub(crate) async fn dispatch_machine_rpc_op(
             )
             .await,
         ),
+        "project/probe-local-member" => Some(
+            handle_rpc_project_probe_local_member(
+                &MachineRpcHost::from(st.as_ref()),
+                caller,
+                workspace_id,
+                owner_session_id,
+                params,
+            )
+            .await,
+        ),
+        "machine/pi-extensions" => Some(
+            handle_rpc_machine_pi_extensions(
+                &MachineRpcHost::from(st.as_ref()),
+                caller,
+                workspace_id,
+                owner_session_id,
+                params,
+            )
+            .await,
+        ),
         other if is_sorbet_rpc_method(other) => {
             if owner_session_id.is_some() {
                 Some(Err(PortError::new(
@@ -707,12 +727,103 @@ pub(crate) async fn dispatch_machine_rpc_op(
     }
 }
 
+pub(crate) async fn handle_rpc_project_probe_local_member(
+    st: &MachineRpcHost,
+    caller: &VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+    owner_session_id: Option<&str>,
+    params: &Value,
+) -> PortResult<MachineRpcOpOutcome> {
+    reject_wildcard_workspace(&workspace_id)?;
+    if owner_session_id.is_some() {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "Project group probe scope mismatch",
+        ));
+    }
+    verify_optional_requested_by_user_id(params, &st.local_user_id)?;
+    let local_project_id = parse_nonempty_str(params, "localProjectId")?;
+    let service = Arc::clone(&st.service);
+    let caller_owned = caller.clone();
+    let q = AppQuery::ProbeLocalProjectMember {
+        workspace_id,
+        local_project_id: LocalProjectId(local_project_id),
+    };
+    let res = tokio::task::spawn_blocking(move || service.query(&caller_owned, q))
+        .await
+        .map_err(|err| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                "probe-local-member join failed",
+                err,
+            )
+        })?;
+    match res {
+        Ok(AppResponse::ProjectLocalMemberProbe(probe)) => {
+            let mut val = serde_json::to_value(probe).map_err(|err| {
+                PortError::from_source(PortErrorKind::Internal, "serialize probe", err)
+            })?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "type".to_string(),
+                    serde_json::json!("project/probe-local-member"),
+                );
+            }
+            Ok(MachineRpcOpOutcome::Ok(val))
+        }
+        Ok(_) => Err(PortError::new(
+            PortErrorKind::Internal,
+            "unexpected probe-local-member response",
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) async fn handle_rpc_machine_pi_extensions(
+    st: &MachineRpcHost,
+    caller: &VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+    owner_session_id: Option<&str>,
+    params: &Value,
+) -> PortResult<MachineRpcOpOutcome> {
+    reject_wildcard_workspace(&workspace_id)?;
+    if owner_session_id.is_some() {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "ownerSessionId cannot invoke machine/pi-extensions",
+        ));
+    }
+    verify_optional_requested_by_user_id(params, &st.local_user_id)?;
+    let config_id = match params.get("configId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "params.configId must be a non-empty string",
+            ));
+        }
+    };
+    let service = Arc::clone(&st.service);
+    let caller_owned = caller.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        service.list_machine_pi_extensions(&caller_owned, &workspace_id, config_id.as_deref())
+    })
+    .await
+    .map_err(|err| {
+        PortError::from_source(PortErrorKind::Internal, "pi-extensions join failed", err)
+    })??;
+    Ok(MachineRpcOpOutcome::Ok(res))
+}
+
 pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
     matches!(
         method,
         "local-project/control"
             | "local-project/git-state"
             | "local-project/list-branches"
+            | "project/probe-local-member"
+            | "machine/pi-extensions"
             | "session/live-status"
             | "machine/provider-rate-limits-refresh"
             | "file/list-dir"
@@ -782,6 +893,34 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
         },
         "local-project/list-branches" => {
             match rt_handle.block_on(handle_rpc_local_project_list_branches(
+                &rpc_host,
+                &caller,
+                ws.clone(),
+                None,
+                params,
+            ))? {
+                MachineRpcOpOutcome::Ok(val) => Ok(val),
+                MachineRpcOpOutcome::Err200(code) => {
+                    Err(PortError::new(PortErrorKind::Forbidden, code))
+                }
+            }
+        }
+        "project/probe-local-member" => {
+            match rt_handle.block_on(handle_rpc_project_probe_local_member(
+                &rpc_host,
+                &caller,
+                ws.clone(),
+                None,
+                params,
+            ))? {
+                MachineRpcOpOutcome::Ok(val) => Ok(val),
+                MachineRpcOpOutcome::Err200(code) => {
+                    Err(PortError::new(PortErrorKind::Forbidden, code))
+                }
+            }
+        }
+        "machine/pi-extensions" => {
+            match rt_handle.block_on(handle_rpc_machine_pi_extensions(
                 &rpc_host,
                 &caller,
                 ws.clone(),

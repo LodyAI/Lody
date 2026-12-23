@@ -1,5 +1,6 @@
 mod agent_rpc;
 mod auth_reload;
+mod bug_report;
 mod code_collab_envelope;
 mod code_collab_v3_streams;
 mod e2ee_routing;
