@@ -47,6 +47,7 @@ impl CloudCoordinator {
                 0x5352_5245_4749_5354,
                 &[&coord.ctx.machine_id, &workspace_id],
             ));
+            let mut slow_backoff = super::recovery::SlowRecoveryBackoff::new();
             loop {
                 if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
                     return;
@@ -82,10 +83,7 @@ impl CloudCoordinator {
                         );
                         return;
                     }
-                    Err(err)
-                        if err.disposition.is_auth_revoked()
-                            || err.kind == PortErrorKind::Forbidden =>
-                    {
+                    Err(err) if err.disposition.is_auth_revoked() => {
                         Err::<(), _>(err).log_warn_if_err("cloud_bridge.schedule_registry_auth");
                         return;
                     }
@@ -119,9 +117,18 @@ impl CloudCoordinator {
                         }
                     }
                     Err(err) => {
-                        Err::<(), _>(err)
-                            .log_warn_if_err("cloud_bridge.schedule_registry_bootstrap");
-                        return;
+                        let delay = slow_backoff.next_delay();
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %workspace_id,
+                            delay_ms = delay.as_millis() as u64,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "schedule registry bootstrap rejected or failed; retrying with slow backoff"
+                        );
+                        tokio::select! {
+                            _ = link_task.cancel.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
                     }
                 }
             }

@@ -138,6 +138,13 @@ pub trait E2eeWorkspaceAccessProvider: Send + Sync {
     /// Returns `Ok(true)` only when outbound sealed writes are allowed (`Unlocked` with `!sealing_held`).
     fn allows_remote_writes(&self, workspace_id: &str) -> PortResult<bool>;
 
+    /// Monotonic timestamp (ms) of the last confirmed encrypted ledger/authority check for
+    /// `workspace_id`, if tracked by the provider. Used during a prolonged control-plane
+    /// outage to enforce the 24-hour encrypted authority limit.
+    fn last_authority_confirmed_monotonic_ms(&self, _workspace_id: &str) -> Option<u64> {
+        None
+    }
+
     /// Mints an E2EE `lody-ec` streams token via `e2eeContent:contentStreamsToken`.
     async fn fetch_e2ee_content_streams_token(
         &self,
@@ -669,6 +676,8 @@ pub struct WorkspaceCloudLink {
     pub auth: Arc<AuthCell>,
     pub cancel: CancellationToken,
     tasks: TaskTracker,
+    push_retry_wake_tx: tokio::sync::watch::Sender<u64>,
+    _push_retry_wake_rx: tokio::sync::watch::Receiver<u64>,
 }
 
 impl WorkspaceCloudLink {
@@ -682,13 +691,25 @@ impl WorkspaceCloudLink {
         let link_id = NEXT_WORKSPACE_LINK_ID.fetch_add(1, Ordering::Relaxed);
         let cancel = parent_cancel.child_token();
         let auth = AuthCell::new(ws.clone(), initial, clock, cancel.clone());
+        let (push_retry_wake_tx, push_retry_wake_rx) = tokio::sync::watch::channel(0_u64);
         Arc::new(Self {
             workspace_id: ws,
             link_id,
             auth,
             cancel,
             tasks: TaskTracker::new(),
+            push_retry_wake_tx,
+            _push_retry_wake_rx: push_retry_wake_rx,
         })
+    }
+
+    pub fn subscribe_push_retry_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.push_retry_wake_tx.subscribe()
+    }
+
+    pub fn wake_push_retries(&self) {
+        let next = self.push_retry_wake_tx.borrow().wrapping_add(1);
+        let _prev = self.push_retry_wake_tx.send_replace(next);
     }
 
     pub fn spawn<F>(&self, f: F)
