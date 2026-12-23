@@ -1,6 +1,7 @@
 mod agent_rpc;
 mod auth_reload;
 mod bug_report;
+mod catalog_cache;
 mod code_collab_envelope;
 mod code_collab_v3_streams;
 pub mod daemon_upgrade;
@@ -390,7 +391,13 @@ impl CloudCoordinator {
         .ok()
     }
 
-    fn remove_workspace(&self, workspace_id: &str) {
+    pub(super) fn notify_workspace_access_revoked(&self, workspace_id: &str) {
+        if let Some(hook) = &self.ctx.on_workspace_access_revoked {
+            hook(&WorkspaceId(workspace_id.to_string()));
+        }
+    }
+
+    pub(super) fn remove_workspace(&self, workspace_id: &str) {
         if let Some(link) = self.workspace_links.lock().remove(workspace_id) {
             link.shutdown();
         }
@@ -453,6 +460,21 @@ impl CloudCoordinator {
                 self.auth_revoked.store(false, Ordering::SeqCst);
             }
         }
+        let current_user_id = self.cloud_user_id.lock().clone();
+        let machine_name = bootstrap
+            .machine_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.ctx.default_machine_name);
+        catalog_cache::persist_refreshed_workspace_catalog(
+            &self.ctx.data_dir,
+            &current_user_id,
+            &self.ctx.machine_id,
+            machine_name,
+            &bootstrap.workspaces,
+            self.ctx.clock.now_epoch_ms().as_u64(),
+        );
         let mut desired: BTreeMap<String, String> = bootstrap
             .workspaces
             .into_iter()
@@ -476,6 +498,7 @@ impl CloudCoordinator {
         for workspace_id in removed {
             self.remove_workspace(&workspace_id);
             self.registration.remove_workspace(&workspace_id);
+            self.notify_workspace_access_revoked(&workspace_id);
         }
         for workspace_id in desired.into_keys() {
             let existing = self.workspace_link_for(&workspace_id);

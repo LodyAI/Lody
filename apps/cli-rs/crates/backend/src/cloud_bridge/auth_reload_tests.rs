@@ -336,6 +336,7 @@ fn build_coordinator(
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -956,6 +957,171 @@ async fn in_memory_desktop_host_session_never_reloads_disk_credentials_and_uses_
     assert_eq!(
         coord.current_convex().config().credentials.token,
         "cli_tok_desktop_refreshed"
+    );
+
+    root_cancel.cancel();
+    server.abort();
+}
+
+#[tokio::test]
+async fn workspace_removal_closes_link_cancels_turns_and_persists_workspace_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(MockAuthServerState::default());
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+    let revoked_workspaces = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let revoked_capture = Arc::clone(&revoked_workspaces);
+    let (mut coord_arc, root_cancel, clock) = build_coordinator(
+        &origin,
+        dir.path(),
+        "cli_tok_1",
+        "user_a",
+        &["ws_keep", "ws_drop"],
+    );
+    let coord = Arc::get_mut(&mut coord_arc).expect("unique coord");
+    coord.ctx.on_workspace_access_revoked = Some(Arc::new(move |ws: &WorkspaceId| {
+        revoked_capture.lock().push(ws.0.clone());
+    }));
+    let coord = coord_arc;
+
+    let now_ms = clock.now_epoch_ms().as_u64();
+    let snap = TokenSnapshot {
+        token: SecretString::new("stream-tok"),
+        gateway_base_url: origin.clone(),
+        generation: 1,
+        exp_ms: now_ms + 300_000,
+    };
+    let _link_keep = coord.get_or_create_workspace_link("ws_keep", snap.clone());
+    let link_drop = coord.get_or_create_workspace_link("ws_drop", snap);
+
+    coord
+        .reconcile_cloud_catalog(RemoteCatalogBootstrap {
+            user_id: "user_a".to_string(),
+            machine_name: Some("TestBox".to_string()),
+            workspaces: vec![
+                RemoteCatalogWorkspace {
+                    workspace_id: "ws_keep".to_string(),
+                    name: "Old Keep Name".to_string(),
+                    slug: "old-keep".to_string(),
+                    role: "owner".to_string(),
+                },
+                RemoteCatalogWorkspace {
+                    workspace_id: "ws_drop".to_string(),
+                    name: "Dropped Workspace".to_string(),
+                    slug: "dropped".to_string(),
+                    role: "member".to_string(),
+                },
+            ],
+        })
+        .await;
+    assert!(revoked_workspaces.lock().is_empty());
+
+    let ok = coord
+        .reconcile_cloud_catalog(RemoteCatalogBootstrap {
+            user_id: "user_a".to_string(),
+            machine_name: Some("TestBox".to_string()),
+            workspaces: vec![RemoteCatalogWorkspace {
+                workspace_id: "ws_keep".to_string(),
+                name: "Renamed Keep".to_string(),
+                slug: "renamed-keep".to_string(),
+                role: "owner".to_string(),
+            }],
+        })
+        .await;
+    assert!(ok);
+    assert!(
+        link_drop.cancel.is_cancelled(),
+        "removed workspace link must be shut down"
+    );
+    assert!(coord.workspace_link_for("ws_drop").is_none());
+    assert!(coord.workspace_link_for("ws_keep").is_some());
+    assert_eq!(
+        revoked_workspaces.lock().as_slice(),
+        &["ws_drop".to_string()],
+        "only the removed workspace must cancel active turns"
+    );
+
+    let raw = std::fs::read_to_string(dir.path().join("workspace-catalog.json"))
+        .expect("workspace-catalog.json persisted");
+    let doc: Value = serde_json::from_str(&raw).expect("valid workspace-catalog.json");
+    assert_eq!(doc["identity"]["userId"], "user_a");
+    assert_eq!(doc["machine"]["machineId"], "m_test");
+    let workspaces = doc["workspaces"].as_array().expect("workspaces array");
+    let keep = workspaces
+        .iter()
+        .find(|w| w["workspaceId"] == "ws_keep")
+        .expect("ws_keep present");
+    assert_eq!(keep["name"], "Renamed Keep");
+    assert_eq!(keep["slug"], "renamed-keep");
+    assert_eq!(keep["state"], "active");
+    let drop_row = workspaces
+        .iter()
+        .find(|w| w["workspaceId"] == "ws_drop")
+        .expect("ws_drop retained as remote_missing");
+    assert_eq!(drop_row["state"], "remote_missing");
+    assert!(drop_row["remoteMissingAt"].as_u64().is_some());
+
+    drop(state);
+    root_cancel.cancel();
+    server.abort();
+}
+
+#[tokio::test]
+async fn stop_revoked_closes_active_links_and_cancels_turns_while_network_errors_keep_offline_work_running()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(MockAuthServerState::default());
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+    let revoked_workspaces = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let revoked_capture = Arc::clone(&revoked_workspaces);
+    let (mut coord_arc, root_cancel, clock) =
+        build_coordinator(&origin, dir.path(), "cli_tok_1", "user_a", &["ws_alpha"]);
+    let coord = Arc::get_mut(&mut coord_arc).expect("unique coord");
+    coord.ctx.on_workspace_access_revoked = Some(Arc::new(move |ws: &WorkspaceId| {
+        revoked_capture.lock().push(ws.0.clone());
+    }));
+    let coord = coord_arc;
+
+    let now_ms = clock.now_epoch_ms().as_u64();
+    let snap = TokenSnapshot {
+        token: SecretString::new("stream-tok"),
+        gateway_base_url: origin.clone(),
+        generation: 1,
+        exp_ms: now_ms + 300_000,
+    };
+    let link = coord.get_or_create_workspace_link("ws_alpha", snap);
+
+    *state.catalog_status_override.lock() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut consecutive_unauthorized = 0;
+    let step = coord
+        .refresh_catalog_once(&mut consecutive_unauthorized)
+        .await;
+    assert!(matches!(step, CatalogRefreshStep::Retry { .. }));
+    assert!(!coord.auth_revoked.load(Ordering::SeqCst));
+    assert!(
+        !link.cancel.is_cancelled(),
+        "network/5xx failure must keep workspace link open for offline continuity"
+    );
+    assert!(
+        revoked_workspaces.lock().is_empty(),
+        "network/5xx failure must never cancel active turns"
+    );
+
+    *state.catalog_status_override.lock() = None;
+    let step = coord
+        .refresh_catalog_once(&mut consecutive_unauthorized)
+        .await;
+    assert!(matches!(step, CatalogRefreshStep::StopRevoked));
+    assert!(coord.auth_revoked.load(Ordering::SeqCst));
+    coord.handle_auth_revoked();
+    assert!(
+        link.cancel.is_cancelled(),
+        "StopRevoked must close active workspace links"
+    );
+    assert!(coord.workspace_link_for("ws_alpha").is_none());
+    assert_eq!(
+        revoked_workspaces.lock().as_slice(),
+        &["ws_alpha".to_string()],
+        "StopRevoked must cancel active turns in active workspaces"
     );
 
     root_cancel.cancel();

@@ -2403,9 +2403,14 @@ pub fn classify_provider_setup_outcome(outcome: Option<&Value>) -> (&'static str
 pub type SessionControl =
     Arc<dyn Fn(&WorkspaceId, &str, &str, Value) -> PortResult<Value> + Send + Sync>;
 
+/// Invoked when remote access to a workspace is revoked or account auth is rejected so the
+/// runtime cancels active turns in that workspace (preserving pending input).
+pub type WorkspaceAccessRevokedHook = Arc<dyn Fn(&WorkspaceId) + Send + Sync>;
+
 pub struct RemoteSyncContext {
     pub host_type: MachineHostType,
     pub session_control: Option<SessionControl>,
+    pub on_workspace_access_revoked: Option<WorkspaceAccessRevokedHook>,
     pub preview_control: Option<PreviewControl>,
     pub provider_check: Option<ProviderCheck>,
     pub code_collab_rpc: Option<Arc<dyn crate::CodeCollabRpcPort>>,

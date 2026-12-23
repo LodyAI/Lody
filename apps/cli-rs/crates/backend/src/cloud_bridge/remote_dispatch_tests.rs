@@ -156,6 +156,7 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -554,6 +555,7 @@ async fn handle_remote_crdt_items_skips_owner_sync_only_when_meta_batch_is_pure_
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,

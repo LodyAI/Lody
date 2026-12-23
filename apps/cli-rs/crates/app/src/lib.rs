@@ -1717,6 +1717,11 @@ pub trait ApplicationService: Send + Sync {
             "session control unavailable",
         ))
     }
+
+    /// Cancels every active running turn in `workspace_id` while preserving pending input
+    /// (called when remote workspace access or account authentication is revoked).
+    fn cancel_active_turns_for_workspace(&self, _workspace_id: &WorkspaceId) {}
+
     fn has_web_preview(&self) -> bool {
         false
     }

@@ -2110,3 +2110,125 @@ async fn p0_roost_write_failure_retains_dirty_blocks_inbox_settlement_and_bounds
 
     let _released = unblock_tx.send(());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_active_turns_for_workspace_stops_only_revoked_workspace_turns() {
+    let acp_state = Arc::new(ControlledAcpState::default());
+    acp_state
+        .cancel_emits_prompt_finished
+        .store(true, Ordering::SeqCst);
+    let history = Arc::new(MemoryHistory::default());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        build_deps(
+            Arc::new(ControlledAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            Arc::new(TestEngine::default()),
+            Arc::clone(&history) as Arc<dyn HistoryPort>,
+            Arc::new(MemoryInbox::default()),
+            Arc::new(RecordingDiff::default()),
+            Arc::new(VirtualClock::new(20_000)),
+        ),
+        Duration::from_millis(50),
+    );
+    let caller = local_caller();
+    let ws_revoked = WorkspaceId("ws_revoked".to_string());
+    let ws_other = WorkspaceId("ws_other".to_string());
+    let sid_revoked = SessionId("s_revoked".to_string());
+    let sid_other = SessionId("s_other".to_string());
+
+    let p1 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws_revoked.clone(),
+                session_id: sid_revoked.clone(),
+                turn_id: TurnId("t_revoked".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "running in revoked ws".to_string(),
+            },
+        )
+        .await
+        .expect("start revoked ws session");
+    tokio::time::timeout(Duration::from_secs(2), p1)
+        .await
+        .expect("revoked prompt sent");
+
+    let p2 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws_other.clone(),
+                session_id: sid_other.clone(),
+                turn_id: TurnId("t_other".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "running in other ws".to_string(),
+            },
+        )
+        .await
+        .expect("start other ws session");
+    tokio::time::timeout(Duration::from_secs(2), p2)
+        .await
+        .expect("other prompt sent");
+
+    let handle_revoked = runtime
+        .session_handle(&ws_revoked, &sid_revoked)
+        .expect("revoked handle");
+    let handle_other = runtime
+        .session_handle(&ws_other, &sid_other)
+        .expect("other handle");
+    assert!(matches!(
+        handle_revoked.inspect_phase().await,
+        Ok(SessionPhase::Running { .. })
+    ));
+    assert!(matches!(
+        handle_other.inspect_phase().await,
+        Ok(SessionPhase::Running { .. })
+    ));
+
+    // Revoke ws_revoked via ApplicationService hook.
+    lody_app::ApplicationService::cancel_active_turns_for_workspace(&runtime, &ws_revoked);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !matches!(
+            handle_revoked.inspect_phase().await,
+            Ok(SessionPhase::Idle { .. })
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("revoked workspace turn must cancel to Idle");
+
+    assert!(
+        matches!(
+            handle_other.inspect_phase().await,
+            Ok(SessionPhase::Running { .. })
+        ),
+        "other workspace's active turn must keep running"
+    );
+
+    // Cleanly finish the other workspace turn.
+    let sink_other = acp_state
+        .sinks_by_idx
+        .lock()
+        .expect("sinks")
+        .get(&1)
+        .cloned()
+        .expect("other sink");
+    sink_other.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+}

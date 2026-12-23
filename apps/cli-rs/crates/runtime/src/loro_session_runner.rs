@@ -396,6 +396,21 @@ impl LoroSessionRunner {
         });
     }
 
+    pub(crate) async fn cancel_active_turns_in_workspace(&self, workspace_id: &WorkspaceId) {
+        let session_ids: Vec<String> = self
+            .slots
+            .lock()
+            .keys()
+            .filter(|(ws, _)| ws == &workspace_id.0)
+            .map(|(_, sid)| sid.clone())
+            .collect();
+        for session_id in session_ids {
+            let _outcome = self
+                .apply_cancel_event_targeted(workspace_id, &session_id, None, false, None, false)
+                .await;
+        }
+    }
+
     pub(crate) async fn cancel_session_targeted(
         &self,
         workspace_id: &WorkspaceId,
