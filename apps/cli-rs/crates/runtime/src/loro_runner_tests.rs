@@ -581,6 +581,7 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
         session_id: sid.to_string(),
         is_roost: false,
         unconfirmed_write_error: Arc::new(Mutex::new(None)),
+        pending_tool_details: Arc::new(Mutex::new(Default::default())),
     };
     let slot = Arc::new(Mutex::new(SessionSlot::new(sid, false, 60_000)));
     let meta = LoroMetaSessionInfo {

@@ -56,6 +56,96 @@ impl V2StreamedMessageTracker {
     }
 }
 
+/// Extracts the text delta from an ACP v2 `tool_call_content_chunk` update.
+/// Matches TS `v2-event-mapper.ts`: only `{ type: "content", content: { type: "text", text } }`
+/// blocks produce output; all other block types are ignored.
+pub(crate) fn extract_v2_tool_content_chunk_text(update: &Value) -> Option<&str> {
+    let block = update.get("content")?;
+    if block.get("type").and_then(Value::as_str) != Some("content") {
+        return None;
+    }
+    let inner = block.get("content")?;
+    if inner.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    inner.get("text").and_then(Value::as_str)
+}
+
+#[derive(Debug, Default)]
+struct V2ToolCallContentEntry {
+    content: Vec<Value>,
+    status: Option<String>,
+    title: Option<String>,
+}
+
+/// Accumulates streamed `tool_call_content_chunk` text blocks per `(session_id, tool_call_id)`
+/// so each chunk emits the full accumulated `content` array (matching TS `entity-store.ts`),
+/// while a subsequent `tool_call_update` carrying explicit `content` replaces the accumulator
+/// so the final update never duplicates streamed text.
+#[derive(Debug, Default)]
+pub(crate) struct V2ToolCallContentTracker {
+    entries: BTreeMap<(String, String), V2ToolCallContentEntry>,
+}
+
+impl V2ToolCallContentTracker {
+    pub(crate) fn on_tool_call_update(
+        &mut self,
+        session_id: &str,
+        tool_call_id: &str,
+        status: Option<&str>,
+        title: Option<&str>,
+        content: Option<&Value>,
+    ) {
+        let key = (session_id.to_string(), tool_call_id.to_string());
+        if matches!(status, Some("completed" | "failed")) {
+            self.entries.remove(&key);
+            return;
+        }
+        let entry = self.entries.entry(key).or_default();
+        if let Some(s) = status.filter(|s| !s.is_empty()) {
+            entry.status = Some(s.to_string());
+        }
+        if let Some(t) = title.filter(|t| !t.is_empty()) {
+            entry.title = Some(t.to_string());
+        }
+        match content {
+            Some(Value::Array(blocks)) => {
+                entry.content = blocks.clone();
+            }
+            Some(Value::Null) => {
+                entry.content.clear();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn on_content_chunk(
+        &mut self,
+        session_id: &str,
+        tool_call_id: &str,
+        delta_text: &str,
+    ) -> (Value, String, Option<String>) {
+        let key = (session_id.to_string(), tool_call_id.to_string());
+        let entry = self.entries.entry(key).or_default();
+        entry.content.push(json!({
+            "type": "content",
+            "content": {
+                "type": "text",
+                "text": delta_text,
+            },
+        }));
+        let status = entry
+            .status
+            .clone()
+            .unwrap_or_else(|| "in_progress".to_string());
+        (
+            Value::Array(entry.content.clone()),
+            status,
+            entry.title.clone(),
+        )
+    }
+}
+
 /// Maps an ACP v2 state object (`state_update` or `subagent_update.state`) into
 /// `(legacy_state, optional_reason)`.
 fn map_v2_state(state_val: &Value) -> (&'static str, Option<Value>) {
@@ -266,6 +356,7 @@ pub(crate) fn translate_v2_subagent_update(
 pub(crate) fn translate_v2_child_session_update(
     tracker: &SubagentTracker,
     msg_tracker: &mut V2StreamedMessageTracker,
+    tool_tracker: &mut V2ToolCallContentTracker,
     root_sid: &str,
     child_sid: &str,
     update: &Value,
@@ -366,12 +457,42 @@ pub(crate) fn translate_v2_child_session_update(
             }
         }
         "tool_call" | "tool_call_update" => {
-            if update
+            if let Some(tool_call_id) = update
                 .get("toolCallId")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
+                tool_tracker.on_tool_call_update(
+                    child_sid,
+                    tool_call_id,
+                    update.get("status").and_then(Value::as_str),
+                    update.get("title").and_then(Value::as_str),
+                    update.get("content"),
+                );
                 events.push(wrap_output_event(root_sid, child_sid, update.clone(), None));
+            }
+        }
+        "tool_call_content_chunk" => {
+            if let Some(tool_call_id) = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(delta_text) = extract_v2_tool_content_chunk_text(update)
+            {
+                let (content, _, _) =
+                    tool_tracker.on_content_chunk(child_sid, tool_call_id, delta_text);
+                events.push(wrap_output_event(
+                    root_sid,
+                    child_sid,
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tool_call_id,
+                        "content": content,
+                    }),
+                    None,
+                ));
             }
         }
         "plan" => {

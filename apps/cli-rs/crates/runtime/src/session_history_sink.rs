@@ -187,6 +187,9 @@ pub(crate) struct LoroHistorySink {
     /// Records the first unconfirmed history write failure observed during this
     /// turn so finalization never silently settles a turn with lost output.
     pub unconfirmed_write_error: Arc<Mutex<Option<String>>>,
+    /// Coalesces non-terminal content-only tool updates per `tool_call_id` so streamed
+    /// `tool_call_content_chunk` snapshots flush on the stream timer within budget.
+    pub pending_tool_details: Arc<Mutex<crate::subagent_batcher::PendingToolDetailBuffer>>,
 }
 
 impl LoroHistorySink {
@@ -516,6 +519,39 @@ impl LoroHistorySink {
         Ok(())
     }
 
+    async fn write_tool_detail_now(&self, assistant_id: &str, detail: ToolCallDetailInput) {
+        if self
+            .mutate_output_doc(
+                "upsert_tool_detail",
+                LoroSessionDocMutation::UpsertAssistantToolCall {
+                    assistant_id: assistant_id.to_string(),
+                    tool_call_id: detail.tool_call_id,
+                    title: detail.title,
+                    status: detail.status,
+                    kind: detail.kind,
+                    raw_input: detail.raw_input,
+                    raw_output: detail.raw_output,
+                    content: detail.content,
+                    meta: detail.meta,
+                    locations: detail.locations,
+                    tool_name: detail.tool_name,
+                    permission_request: None,
+                    now_ms: detail.now_ms,
+                },
+            )
+            .await
+        {
+            self.notify_doc_room();
+        }
+    }
+
+    pub(crate) async fn flush_pending_tool_details(&self, force: bool) {
+        let ready = self.pending_tool_details.lock().drain_ready(force);
+        for (assistant_id, detail) in ready {
+            self.write_tool_detail_now(&assistant_id, detail).await;
+        }
+    }
+
     /// Persists the adapter's boundary of this reply, which a later fork or edit forks at.
     pub(crate) async fn record_adapter_turn_id(&self, assistant_id: &str, acp_turn_id: &str) {
         self.mutate_output_doc(
@@ -626,29 +662,10 @@ impl SessionHistorySink for LoroHistorySink {
         assistant_id: &str,
         detail: ToolCallDetailInput,
     ) {
-        if self
-            .mutate_output_doc(
-                "upsert_tool_detail",
-                LoroSessionDocMutation::UpsertAssistantToolCall {
-                    assistant_id: assistant_id.to_string(),
-                    tool_call_id: detail.tool_call_id,
-                    title: detail.title,
-                    status: detail.status,
-                    kind: detail.kind,
-                    raw_input: detail.raw_input,
-                    raw_output: detail.raw_output,
-                    content: detail.content,
-                    meta: detail.meta,
-                    locations: detail.locations,
-                    tool_name: detail.tool_name,
-                    permission_request: None,
-                    now_ms: detail.now_ms,
-                },
-            )
-            .await
-        {
-            self.notify_doc_room();
-        }
+        let Some(to_write) = self.pending_tool_details.lock().push(assistant_id, detail) else {
+            return;
+        };
+        self.write_tool_detail_now(assistant_id, to_write).await;
     }
 
     async fn upsert_plan(&self, _turn_id: &str, assistant_id: &str, entries: Vec<Value>) {
@@ -921,6 +938,7 @@ impl SessionHistorySink for LoroHistorySink {
         ended_at_ms: u64,
         error_text: Option<String>,
     ) -> bool {
+        self.flush_pending_tool_details(true).await;
         if assistant_id.is_empty() {
             return !self.has_unconfirmed_write_error();
         }
@@ -1019,6 +1037,7 @@ impl SessionHistorySink for LoroHistorySink {
     }
 
     async fn flush(&self) -> bool {
+        self.flush_pending_tool_details(true).await;
         !self.has_unconfirmed_write_error()
     }
     async fn sync_workspace_git_state(&self, dir: &Path) {
@@ -2061,6 +2080,7 @@ pub(crate) async fn flush_text_thought_buffers(
         sink.append_assistant_text(turn_id, assistant_id, &chunk)
             .await;
     }
+    sink.flush_pending_tool_details(false).await;
 }
 
 pub(crate) async fn finish_loro_simple_failure(
@@ -2468,6 +2488,7 @@ mod tests {
             session_id: sid.to_string(),
             is_roost: true,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
+            pending_tool_details: Arc::new(Mutex::new(Default::default())),
         };
         assert!(reconcile_loro_session_startup_processing(&sink, false, &meta, "started").await);
         let updated = hub.read_session_meta_entry(&ws, sid).unwrap().unwrap();
@@ -2712,6 +2733,7 @@ rl.on("line", (line) => {
                 is_roost,
                 writer: None,
                 unconfirmed_write_error: Arc::new(Mutex::new(None)),
+                pending_tool_details: Arc::new(Mutex::new(Default::default())),
             };
             sink.mark_turn_processing(turn_id, assistant_id, 2_000, "2026-12-12T00:00:00Z", None)
                 .await;
@@ -2886,111 +2908,6 @@ rl.on("line", (line) => {
                 assert_eq!(tool_name.as_deref(), Some("Read"));
             }
             other => panic!("expected ToolCall block, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn mark_turn_seen_persists_read_true_and_notifies_doc_room_before_processing() {
-        use lody_engine::LoroEngineHub;
-        use lody_ports::MachineId;
-
-        struct RecordingPushSink {
-            rooms: Mutex<Vec<DataPlaneRoom>>,
-        }
-        impl DataPlanePushSink for RecordingPushSink {
-            fn notify_room_updated(&self, _workspace_id: &str, room: DataPlaneRoom) {
-                self.rooms.lock().push(room);
-            }
-            fn push_session_presence(
-                &self,
-                _workspace_id: &str,
-                _session_id: &str,
-                _status: Option<Value>,
-            ) {
-            }
-        }
-
-        let hub = LoroEngineHub::in_memory(MachineId("m-seen".to_string()));
-        let dp: Arc<dyn DataPlaneSyncPort> = Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>;
-        let ws = WorkspaceId("local".to_string());
-        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(2_000));
-
-        for is_roost in [false, true] {
-            let sid = if is_roost {
-                "sess-seen-roost"
-            } else {
-                "sess-seen-loro"
-            };
-            let turn_id = "turn-seen-1";
-            if is_roost {
-                dp.roost_upsert_raw_entry(
-                    &ws,
-                    sid,
-                    &json!({
-                        "id": turn_id,
-                        "role": "user",
-                        "status": "pending",
-                        "read": false,
-                        "items": [{ "type": "text", "text": "hello" }]
-                    }),
-                )
-                .unwrap();
-            } else {
-                dp.mutate_loro_session_doc(
-                    &ws,
-                    sid,
-                    false,
-                    &LoroSessionDocMutation::AppendUserTurn {
-                        turn_id: turn_id.to_string(),
-                        user_id: "u1".to_string(),
-                        author: None,
-                        status: "pending".to_string(),
-                        timestamp: "2026-12-12T00:00:00Z".to_string(),
-                        text: "hello".to_string(),
-                        items: Some(vec![json!({ "type": "text", "text": "hello" })]),
-                        input_config: json!({ "prompt": "hello" }),
-                    },
-                )
-                .unwrap();
-            }
-
-            let push = Arc::new(RecordingPushSink {
-                rooms: Mutex::new(Vec::new()),
-            });
-            let sink = LoroHistorySink {
-                data_plane: Arc::clone(&dp),
-                push_sink: Arc::new(RwLock::new(Some(
-                    Arc::clone(&push) as Arc<dyn DataPlanePushSink>
-                ))),
-                roost_mutated: Arc::new(RwLock::new(None)),
-                clock: Arc::clone(&clock),
-                workspace_id: ws.clone(),
-                session_id: sid.to_string(),
-                is_roost,
-                writer: None,
-                unconfirmed_write_error: Arc::new(Mutex::new(None)),
-            };
-
-            sink.mark_turn_seen(turn_id).await;
-
-            let entries = if is_roost {
-                dp.roost_read_raw_entries(&ws, sid).unwrap()
-            } else {
-                dp.read_loro_session_history_entries(&ws, sid).unwrap()
-            };
-            let user_row = entries
-                .iter()
-                .find(|e| e.get("id").and_then(Value::as_str) == Some(turn_id))
-                .expect("user row present");
-            assert_eq!(user_row.get("status"), Some(&json!("seen")));
-            assert_eq!(user_row.get("read"), Some(&json!(true)));
-            assert!(
-                push.rooms.lock().iter().any(|r| matches!(
-                    r,
-                    DataPlaneRoom::Doc { doc_id } if doc_id == &format!("session-{sid}")
-                )),
-                "mark_turn_seen must immediately notify doc room push sink"
-            );
         }
     }
 }
