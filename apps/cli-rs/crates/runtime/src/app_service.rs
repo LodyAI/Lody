@@ -892,6 +892,22 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn android_emulator_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+        path: lody_app::DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        mcp_simulator_runtime::handle_android_emulator_control(
+            self,
+            caller,
+            workspace_id,
+            params,
+            path,
+        )
+    }
+
     fn propose_schedule_with_options(
         &self,
         caller: &VerifiedPrincipal,

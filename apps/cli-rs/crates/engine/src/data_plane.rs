@@ -422,6 +422,9 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["sessionInputAttachments"] = json!(1);
     caps["subagentCancellation"] = json!(1);
     caps["sessionAutomations"] = json!(1);
+    caps["androidEmulator"] = json!(1);
+    caps["androidEmulatorQuality"] = json!(1);
+    caps["androidEmulatorShutdown"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))

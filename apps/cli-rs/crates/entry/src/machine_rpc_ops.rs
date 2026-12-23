@@ -688,18 +688,22 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 .await,
             )
         }
-        "ios-simulator/control" | "ios-simulator/agent-control" => Some(
+        "ios-simulator/control"
+        | "ios-simulator/agent-control"
+        | "android-emulator/control"
+        | "android-emulator/agent-control" => Some(
             async {
                 reject_wildcard_workspace(&workspace_id)?;
                 let sid = parse_nonempty_str(params, "sessionId")?;
                 assert_owner_session_matches(owner_session_id, &sid)?;
-                let from_agent = method == "ios-simulator/agent-control";
+                let is_android = method.starts_with("android-emulator/");
+                let from_agent = method.ends_with("/agent-control");
                 if !from_agent {
                     let req_user = parse_nonempty_str(params, "requestedByUserId")?;
                     if req_user != st.current_local_user_id() {
                         return Err(PortError::new(
                             PortErrorKind::Forbidden,
-                            "ios-simulator owner mismatch",
+                            "device-preview owner mismatch",
                         ));
                     }
                 }
@@ -707,15 +711,15 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 let caller = caller.clone();
                 let args = params.clone();
                 tokio::task::spawn_blocking(move || {
-                    service.ios_simulator_control(
-                        &caller,
-                        &workspace_id,
-                        args,
-                        lody_app::DevicePreviewCallerPath::Local { from_agent },
-                    )
+                    let path = lody_app::DevicePreviewCallerPath::Local { from_agent };
+                    if is_android {
+                        service.android_emulator_control(&caller, &workspace_id, args, path)
+                    } else {
+                        service.ios_simulator_control(&caller, &workspace_id, args, path)
+                    }
                 })
                 .await
-                .map_err(|_| PortError::new(PortErrorKind::Internal, "ios-simulator join failed"))?
+                .map_err(|_| PortError::new(PortErrorKind::Internal, "device-preview join failed"))?
                 .map(MachineRpcOpOutcome::Ok)
             }
             .await,
@@ -1152,4 +1156,33 @@ pub(crate) async fn handle_dsh_providers_response(
         providers,
     })
     .unwrap_or(Value::Null)
+}
+
+pub(crate) fn dispatch_plaintext_remote_preview(
+    svc: &dyn lody_app::ApplicationService,
+    caller: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+    method: &str,
+    params: Value,
+) -> PortResult<Value> {
+    if method == "ios-simulator/control" {
+        return svc.ios_simulator_control(
+            caller,
+            ws,
+            params,
+            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+        );
+    }
+    if method == "android-emulator/control" {
+        return svc.android_emulator_control(
+            caller,
+            ws,
+            params,
+            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+        );
+    }
+    if !svc.has_web_preview() {
+        return Err(PortError::capability_unavailable("previewControl"));
+    }
+    svc.web_preview(caller, ws, method, params)
 }

@@ -1079,14 +1079,18 @@ pub async fn dispatch_machine_rpc_value(
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
             serialize_wire(MachineAgentConfigRpcResult::operation(outcome))
         }
-        "ios-simulator/control" | "ios-simulator/agent-control" => {
+        "ios-simulator/control"
+        | "ios-simulator/agent-control"
+        | "android-emulator/control"
+        | "android-emulator/agent-control" => {
             if workspace_id.0.trim().is_empty() || workspace_id.0.trim() == "*" {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
                     "workspaceId must be an explicit non-wildcard workspace",
                 ));
             }
-            let from_agent = method == "ios-simulator/agent-control";
+            let is_android = method.starts_with("android-emulator/");
+            let from_agent = method.ends_with("/agent-control");
             let sid = extract_session_id(params, session_id_hint).ok_or_else(|| {
                 PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
             })?;
@@ -1100,12 +1104,12 @@ pub async fn dispatch_machine_rpc_value(
             }
             let params_owned = params.clone();
             tokio::task::spawn_blocking(move || {
-                service.ios_simulator_control(
-                    &caller,
-                    &workspace_id,
-                    params_owned,
-                    lody_app::DevicePreviewCallerPath::Local { from_agent },
-                )
+                let path = lody_app::DevicePreviewCallerPath::Local { from_agent };
+                if is_android {
+                    service.android_emulator_control(&caller, &workspace_id, params_owned, path)
+                } else {
+                    service.ios_simulator_control(&caller, &workspace_id, params_owned, path)
+                }
             })
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
