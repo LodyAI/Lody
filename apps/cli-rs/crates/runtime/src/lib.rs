@@ -124,9 +124,9 @@ use lody_ports::{
     AdmittedTurnInput, AgentConfigRecord, ArtifactRegistryPort, AutomationProgramContext,
     AutomationSandboxPort, AutomationStorePort, AutomationWorkspaceScope, BackendPort, ClockPort,
     DataPlaneSyncPort, DiffStorePort, EnginePort, GithubPollerClientPort, HistoryPort,
-    IdGeneratorPort, InboxCategory, InboxStorePort, MachineIdentityPort, MachineMonitorSampler,
-    McpServerMount, PrPollerStorePort, PreviewCandidateRecord, ProjectStorePort, PtyPort,
-    ScheduleLedgerPort, ScheduleRepoPort, StorageLeasePort, TerminalOpenSpec, WorktreePort,
+    IdGeneratorPort, InboxCategory, InboxStorePort, MachineIdentityPort, McpServerMount,
+    PrPollerStorePort, PreviewCandidateRecord, ProjectStorePort, PtyPort, ScheduleLedgerPort,
+    ScheduleRepoPort, StorageLeasePort, TerminalOpenSpec, WorktreePort,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_title,
 };
 use lody_telemetry::ResultObserveExt as _;
@@ -207,7 +207,7 @@ pub type ProviderSetupChecker =
 
 #[derive(Clone)]
 pub struct DaemonRuntime {
-    machine_monitor: Arc<dyn MachineMonitorSampler>,
+    machine_monitor: Arc<machine_monitor::HostMachineMonitorSampler>,
     roost_history: Arc<roost_history::RoostHistoryService>,
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
     project_catalog_data_dir: Option<PathBuf>,
@@ -304,12 +304,11 @@ impl DaemonRuntime {
             None,
             root_cancel.child_token(),
         ));
-        let machine_monitor: Arc<dyn MachineMonitorSampler> =
-            Arc::new(machine_monitor::HostMachineMonitorSampler::new(
-                deps.machine_id.0.clone(),
-                Arc::clone(&deps.clock),
-                Arc::clone(&deps.ids),
-            ));
+        let machine_monitor = Arc::new(machine_monitor::HostMachineMonitorSampler::new(
+            deps.machine_id.0.clone(),
+            Arc::clone(&deps.clock),
+            Arc::clone(&deps.ids),
+        ));
         let roost_history = Arc::new(roost_history::RoostHistoryService::new());
         let attachments = Arc::new(attachments::LocalSessionAttachmentStore::new(
             deps.machine_id.0.clone(),
