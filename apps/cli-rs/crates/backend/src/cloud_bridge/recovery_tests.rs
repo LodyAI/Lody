@@ -273,6 +273,7 @@ mod suite {
             _catalog_wakeup_rx,
             link_ready_tx,
             _link_ready_rx,
+            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
         });
 
         let ws = "ws-outage";

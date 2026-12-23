@@ -499,7 +499,9 @@ fn slot_has_background_work(guard: &SessionSlot, now_ms: u64) -> bool {
     match guard.state.native_activity {
         NativeSessionActivity::Background => true,
         NativeSessionActivity::Unsupported => guard.state.has_live_out_of_turn_work(now_ms),
-        NativeSessionActivity::Idle | NativeSessionActivity::Running => false,
+        NativeSessionActivity::Idle
+        | NativeSessionActivity::Running
+        | NativeSessionActivity::RequiresAction => false,
     }
 }
 
