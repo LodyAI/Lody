@@ -1078,6 +1078,38 @@ pub async fn dispatch_machine_rpc_value(
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
             serialize_wire(MachineAgentConfigRpcResult::operation(outcome))
         }
+        "ios-simulator/control" | "ios-simulator/agent-control" => {
+            if workspace_id.0.trim().is_empty() || workspace_id.0.trim() == "*" {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "workspaceId must be an explicit non-wildcard workspace",
+                ));
+            }
+            let from_agent = method == "ios-simulator/agent-control";
+            let sid = extract_session_id(params, session_id_hint).ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
+            })?;
+            if let Some(hint) = session_id_hint
+                && hint != sid
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "sessionId mismatch against bound session",
+                ));
+            }
+            let params_owned = params.clone();
+            tokio::task::spawn_blocking(move || {
+                service.ios_simulator_control(
+                    &caller,
+                    &workspace_id,
+                    params_owned,
+                    false,
+                    from_agent,
+                )
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        }
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,
             format!("unsupported machine-rpc method '{other}'"),

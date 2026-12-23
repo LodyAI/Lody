@@ -1,10 +1,142 @@
+#[path = "ios_simulator/mod.rs"]
+pub mod ios_simulator;
+
 use crate::DaemonRuntime;
+use ios_simulator::IosSimulatorManager;
 use lody_app::{PortError, PortErrorKind, PortResult, SessionId, VerifiedPrincipal, WorkspaceId};
 use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+fn ios_managers() -> &'static RwLock<BTreeMap<String, Arc<IosSimulatorManager>>> {
+    static MAP: OnceLock<RwLock<BTreeMap<String, Arc<IosSimulatorManager>>>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn ios_manager_for(runtime: &DaemonRuntime) -> Arc<IosSimulatorManager> {
+    let key = runtime.code_collab_v3_host_instance.clone();
+    if let Some(existing) = ios_managers().read().get(&key).cloned() {
+        return existing;
+    }
+    let data_dir = runtime.project_catalog_data_dir.clone().unwrap_or_else(|| {
+        lody_env::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".lody")
+    });
+    let runtime_base_url = match runtime.deps.artifacts.source() {
+        lody_ports::ManagedArtifactSource::PublicDefault { base_url }
+        | lody_ports::ManagedArtifactSource::Mirror { base_url } => base_url.clone(),
+        _ => "https://api.lody.ai".to_string(),
+    };
+    let mgr = Arc::new(IosSimulatorManager::new_real(
+        data_dir,
+        runtime_base_url,
+        Arc::clone(&runtime.deps.clock),
+    ));
+    let mut map = ios_managers().write();
+    let entry = Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::clone(&mgr)));
+    drop(map);
+
+    // Ensure all Baguette / guest-button / tunnel helper processes stop when the daemon quits.
+    let cancel = runtime.root_cancel.clone();
+    let mgr_drop = Arc::clone(&entry);
+    let spawn_cleanup = |handle: &tokio::runtime::Handle| {
+        handle.spawn(async move {
+            cancel.cancelled().await;
+            mgr_drop.close_all();
+            ios_managers().write().remove(&key);
+        });
+    };
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+        spawn_cleanup(&h);
+    } else if let Some(rt) = &runtime.owned_tokio {
+        spawn_cleanup(rt.handle());
+    }
+    entry
+}
+
+pub(crate) fn close_ios_simulator_session(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+) {
+    if let Some(mgr) = ios_managers()
+        .read()
+        .get(&runtime.code_collab_v3_host_instance)
+        .cloned()
+    {
+        mgr.close_session(&workspace_id.0, &session_id.0);
+    }
+}
+
+pub(crate) fn handle_ios_simulator_control(
+    runtime: &DaemonRuntime,
+    _caller: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: Value,
+    remote: bool,
+    from_agent: bool,
+) -> PortResult<Value> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId"))?
+        .to_string();
+    let command = params
+        .get("command")
+        .cloned()
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "missing params.command"))?;
+    // Plaintext remote Streams requests carry a signed preview-control proof that must be verified.
+    if remote && let Some(proof) = params.get("proof") {
+        let Some(backend) = runtime.deps.backend.as_ref() else {
+            return Ok(json!({
+                "type": "ios-simulator/control_response",
+                "sessionId": session_id,
+                "success": false,
+                "error": "denied",
+                "message": "This session cannot control the simulator.",
+            }));
+        };
+        let requested_by = params
+            .get("requestedByUserId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let verify_input = json!({
+            "workspaceId": workspace_id.0,
+            "machineId": runtime.deps.machine_id.0,
+            "sessionId": session_id,
+            "requestedByUserId": requested_by,
+            "action": "ios-simulator",
+            "command": command,
+            "responseKey": params.get("responseKey"),
+            "proof": proof,
+        });
+        let verified = backend
+            .control_plane()
+            .verify_session_preview_control(&verify_input)
+            .ok()
+            .is_some_and(|v| v.get("allowed").and_then(Value::as_bool) == Some(true));
+        if !verified {
+            return Ok(json!({
+                "type": "ios-simulator/control_response",
+                "sessionId": session_id,
+                "success": false,
+                "error": "denied",
+                "message": "This session cannot control the simulator.",
+            }));
+        }
+    }
+    let mgr = ios_manager_for(runtime);
+    let ws = workspace_id.0.clone();
+    runtime.block_on_sync("iOS simulator runtime unavailable", async move {
+        mgr.control(&ws, &session_id, &command, remote, from_agent)
+            .await
+    })
+}
 
 #[derive(Debug, Clone)]
 struct ActiveSimulatorPreview {
@@ -320,13 +452,18 @@ pub(crate) fn handle_simulator_preview_control(
         ));
     }
 
-    if platform == "ios" && !cfg!(target_os = "macos") {
-        return Ok(err_response(
-            platform,
-            session_id,
-            "unsupported",
-            "iOS Simulator is only supported on macOS.",
-        ));
+    if platform == "ios" {
+        return handle_ios_simulator_control(
+            runtime,
+            _caller,
+            workspace_id,
+            json!({
+                "sessionId": session_id.0,
+                "command": command,
+            }),
+            false,
+            true,
+        );
     }
 
     let Some(obj) = command.as_object() else {

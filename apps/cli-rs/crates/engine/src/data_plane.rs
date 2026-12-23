@@ -406,6 +406,10 @@ fn default_machine_protocol_capabilities() -> Value {
         "machineAgentConfig": 1,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
+        "iosSimulator": 1,
+        "iosSimulatorControls": 2,
+        "iosSimulatorExterior": 1,
+        "iosSimulatorShutdown": 1,
     })
 }
 
