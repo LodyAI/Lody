@@ -1192,6 +1192,7 @@ impl LoroSessionRunner {
                             &format!("e2ee-turn-auth-refused-{turn_id}"),
                             code,
                             message,
+                            None,
                         )
                         .await;
                     self.finish_simple_failure(
