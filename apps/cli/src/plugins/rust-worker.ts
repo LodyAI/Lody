@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Effect } from 'effect';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import type { InternalMachineInput } from '@lody/shared/plugins/internal-machine-contract';
 import type { PluginMachineRequest } from '@lody/shared/plugins/machine-rpc';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -17,6 +18,7 @@ import {
   type PluginControlEnvelope,
 } from './plugin-control-approval';
 import { makePluginRuntime, Registry, type PluginRuntime } from './plugin-runtime';
+import { PluginHost } from './workflow/plugin-host';
 
 type MachineRpcFrame = {
   id: number;
@@ -68,23 +70,13 @@ type HostRpcResponse = {
 };
 
 type SessionEventFrame = {
+  id: number;
   kind: 'session-event';
-  frame: {
-    type: 'event';
-    eventType: 'session.turn.completed';
-    eventId: string;
-    payload: {
-      workspace: { workspaceId: string };
-      machine: { workspaceId: string; machineId: string };
-      session: { workspaceId: string; machineId: string; projectId?: string; sessionId: string };
-      project?: { workspaceId: string; machineId: string; projectId: string };
-      turnId?: string;
-      userTurnId?: string;
-      stopReason: import('@lody/plugin-sdk').TurnStopReason;
-      agentRoleId?: string;
-      durationMs?: number;
-    };
-  };
+  workspaceId: string;
+  machineId: string;
+  encrypted?: boolean;
+  encryptedRoot?: string;
+  frame: Omit<Extract<InternalMachineInput, { type: 'event' }>, 'contextId'>;
 };
 
 type WorkerFrame =
@@ -399,6 +391,43 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
   };
 
+  const handleSessionEvent = async (frame: SessionEventFrame) => {
+    if (isSafeMode() || shuttingDown) {
+      send({ id: frame.id, ok: true, result: { delivered: false } });
+      return;
+    }
+    let encRoot: string | undefined;
+    if (frame.encrypted) {
+      const validated = validateEncryptedRoot(frame.encryptedRoot);
+      if (!validated) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Encrypted plugin root required',
+        });
+        return;
+      }
+      encRoot = validated;
+    }
+    try {
+      const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
+      await runtime.runPromise(
+        Effect.flatMap(PluginHost, (host) =>
+          host.broadcast(frame.frame, async () => !shuttingDown)
+        )
+      );
+      send({ id: frame.id, ok: true, result: { delivered: true } });
+    } catch (err) {
+      send({
+        id: frame.id,
+        ok: false,
+        code: 'internal',
+        error: formatErrorMessage(err),
+      });
+    }
+  };
+
   const rl = createInterface({ input: inStream, crlfDelay: Infinity });
   rl.on('line', (line) => {
     const trimmed = line.trim();
@@ -434,30 +463,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       return;
     }
     if (frame.kind === 'session-event') {
-      const wsId = frame.frame?.payload?.workspace?.workspaceId;
-      const mId = frame.frame?.payload?.machine?.machineId;
-      if (!wsId || !mId || shuttingDown) return;
-      const prefix = `${wsId}\0${mId}\0`;
-      const matching = [...runtimes.entries()]
-        .filter(([key]) => key.startsWith(prefix))
-        .map(([, rtPromise]) => rtPromise);
-      if (matching.length === 0) return;
-      track(
-        (async () => {
-          const { PluginHost } = await import('./workflow/plugin-host');
-          await Promise.allSettled(
-            matching.map(async (rtPromise) => {
-              const runtime = await rtPromise.catch(() => undefined);
-              if (!runtime || shuttingDown) return;
-              await runtime.runPromise(
-                Effect.flatMap(PluginHost, (host) =>
-                  host.broadcast(frame.frame, async () => !shuttingDown)
-                )
-              );
-            })
-          );
-        })()
-      );
+      track(handleSessionEvent(frame));
       return;
     }
     if (frame.kind === 'machine-rpc') {

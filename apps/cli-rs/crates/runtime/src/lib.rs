@@ -60,6 +60,7 @@ mod native_session_archive;
 #[cfg(test)]
 mod native_session_archive_tests;
 mod notifications;
+mod plugin_session_events;
 mod plugin_worker;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::EncryptedPluginRootResolver;

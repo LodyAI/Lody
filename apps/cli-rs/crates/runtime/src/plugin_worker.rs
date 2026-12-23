@@ -84,7 +84,7 @@ pub trait EncryptedPluginRootResolver: Send + Sync {
     fn encrypted_plugin_root(&self, workspace_id: &WorkspaceId) -> PortResult<Option<PathBuf>>;
 }
 
-fn validate_encrypted_plugin_root(data_dir: &Path, root: &Path) -> PortResult<PathBuf> {
+pub(crate) fn validate_encrypted_plugin_root(data_dir: &Path, root: &Path) -> PortResult<PathBuf> {
     if !root.is_absolute() {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -241,7 +241,9 @@ fn map_worker_error(code: Option<&str>, message: &str) -> PortError {
     PortError::new(kind, message)
 }
 
-fn resolve_worker_host_env(data_dir_override: Option<&Path>) -> PortResult<lody_env::HostEnv> {
+pub(crate) fn resolve_worker_host_env(
+    data_dir_override: Option<&Path>,
+) -> PortResult<lody_env::HostEnv> {
     let mut host = lody_env::HostEnv::from_process()
         .map_err(|err| unavailable(format!("Plugin worker host env unavailable: {err}")))?;
     if let Some(dir) = data_dir_override {
@@ -510,7 +512,7 @@ impl PluginWorkerSupervisor {
         Ok((stdin_slot, pending))
     }
 
-    fn send_and_wait(
+    pub(crate) fn send_and_wait(
         &self,
         ctx: &PluginLaunchContext,
         user_id: &str,
@@ -607,26 +609,6 @@ impl PluginWorkerSupervisor {
             MACHINE_RPC_TIMEOUT
         };
         self.send_and_wait(ctx, user_id, frame, timeout)
-    }
-
-    pub(crate) fn emit_session_event_if_alive(&self, event: &Value) {
-        let guard = self.active.lock();
-        let Some(worker) = guard.as_ref() else {
-            return;
-        };
-        if !worker.is_alive() {
-            return;
-        }
-        let line = json!({
-            "kind": "session-event",
-            "frame": event,
-        })
-        .to_string();
-        let mut stdin_guard = worker.stdin.lock();
-        if let Some(stdin) = stdin_guard.as_mut() {
-            drop(writeln!(stdin, "{line}"));
-            drop(stdin.flush());
-        }
     }
 
     pub(crate) fn call_plugin_control(

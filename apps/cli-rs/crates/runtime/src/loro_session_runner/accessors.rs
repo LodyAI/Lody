@@ -242,6 +242,7 @@ impl LoroSessionRunner {
                         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                         let resolve_req_id = request_id.clone();
                         let resolve_tcid = perm_meta.tool_call_id.clone();
+                        let resolve_opt = selected_option_id.clone();
                         if forward_loro_permission_reply(
                             &sink,
                             &perm_meta,
@@ -260,9 +261,20 @@ impl LoroSessionRunner {
                             self.notifications.spawn_permission_resolved(
                                 ws.clone(),
                                 session_id.to_string(),
-                                resolve_req_id,
+                                resolve_req_id.clone(),
                                 resolve_tcid,
                             );
+                            if let Some(cb) = self.interaction_resolved.read().clone() {
+                                cb(
+                                    &ws,
+                                    session_id,
+                                    active_tid.as_deref(),
+                                    &resolve_req_id,
+                                    &perm_meta.options,
+                                    resolve_opt.as_deref(),
+                                    cancelled,
+                                );
+                            }
                             forwarded = true;
                         }
                     }
@@ -814,6 +826,17 @@ impl LoroSessionRunner {
 
     pub(crate) fn set_preview_cleanup_callback(&self, cb: PreviewCleanupCallback) {
         *self.preview_cleanup.write() = Some(cb);
+    }
+
+    pub(crate) fn set_interaction_resolved_callback(&self, cb: super::InteractionResolvedCallback) {
+        *self.interaction_resolved.write() = Some(cb);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invoke_settlement_hook_for_test(&self, settlement: super::LoroTurnSettlement) {
+        if let Some(hook) = self.settlement_hook.read().clone() {
+            hook(settlement);
+        }
     }
 
     pub(crate) fn set_host_instance(&self, host_instance: String) {
