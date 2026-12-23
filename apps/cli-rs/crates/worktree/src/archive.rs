@@ -128,12 +128,25 @@ fn is_dirty(worktree_path: &Path) -> Option<bool> {
 }
 
 fn has_unsaved_submodule_commits(worktree_path: &Path) -> Option<bool> {
-    let bytes = read_git_ok(worktree_path, &["submodule", "status", "--recursive"])?;
-    let text = String::from_utf8_lossy(&bytes);
-    Some(
-        text.lines()
-            .any(|line| line.starts_with('+') || line.starts_with('U')),
-    )
+    let status_bytes = read_git_ok(worktree_path, &["submodule", "status", "--recursive"])?;
+    let status_text = String::from_utf8_lossy(&status_bytes);
+    if status_text
+        .lines()
+        .any(|line| line.starts_with('+') || line.starts_with('U'))
+    {
+        return Some(true);
+    }
+    let unpushed_bytes = read_git_ok(
+        worktree_path,
+        &[
+            "submodule",
+            "foreach",
+            "--recursive",
+            "--quiet",
+            "git rev-list --max-count=1 HEAD --branches --not --remotes",
+        ],
+    )?;
+    Some(!String::from_utf8_lossy(&unpushed_bytes).trim().is_empty())
 }
 
 fn verify_repo_root(worktree_path: &Path) -> Option<PathBuf> {
@@ -599,5 +612,112 @@ mod tests {
             fs::read_to_string(sub_wt.join("sub.txt")).expect("read"),
             "v2\n"
         );
+    }
+
+    fn setup_worktree_with_bare_submodule(
+        tmp: &Path,
+        sid: &str,
+    ) -> (PathBuf, PathBuf, PathBuf, String) {
+        let sub_bare = tmp.join("sub-origin.git");
+        fs::create_dir_all(&sub_bare).expect("mkdir bare");
+        git(&sub_bare, &["init", "--bare", "-b", "main"]);
+
+        let sub_seed = tmp.join("sub-seed");
+        fs::create_dir_all(&sub_seed).expect("mkdir seed");
+        git(&sub_seed, &["init", "-b", "main"]);
+        fs::write(sub_seed.join("sub.txt"), "v1\n").expect("write sub");
+        git(&sub_seed, &["add", "."]);
+        git(&sub_seed, &["commit", "-m", "sub init"]);
+        git(
+            &sub_seed,
+            &[
+                "remote",
+                "add",
+                "origin",
+                sub_bare.to_str().expect("utf8 path"),
+            ],
+        );
+        git(&sub_seed, &["push", "-u", "origin", "main"]);
+
+        let (repos_root, project, wt, branch) = setup_repo_and_worktree(tmp, sid);
+        git(
+            &project,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_bare.to_str().expect("utf8 path"),
+                "sub",
+            ],
+        );
+        git(&project, &["commit", "-m", "add submodule"]);
+        git(&wt, &["merge", "--ff-only", "main"]);
+        git(
+            &wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "sub",
+            ],
+        );
+        (repos_root, project, wt, branch)
+    }
+
+    #[test]
+    fn keeps_worktree_when_submodule_commit_is_committed_in_parent_but_unpushed() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (repos_root, _project, wt, branch) =
+            setup_worktree_with_bare_submodule(tmp.path(), "s-sub-unpushed");
+
+        let sub_wt = wt.join("sub");
+        fs::write(sub_wt.join("sub.txt"), "v2-unpushed\n").expect("edit sub");
+        git(&sub_wt, &["add", "sub.txt"]);
+        git(&sub_wt, &["commit", "-m", "sub local commit"]);
+        // Commit the updated gitlink in the parent so `git submodule status` shows ' '.
+        git(&wt, &["add", "sub"]);
+        git(&wt, &["commit", "-m", "bump submodule gitlink"]);
+
+        let outcome = inspect_and_backup_worktree_for_archive(&repos_root, &wt, "s-sub-unpushed")
+            .expect("outcome");
+        assert_eq!(
+            outcome,
+            ArchiveBackupOutcome::Retained {
+                reason: "submodule_unsaved_commits",
+                branch_name: Some(branch),
+                backup_commit_created: false,
+            }
+        );
+        assert!(wt.exists(), "unpushed submodule commit must keep worktree");
+    }
+
+    #[test]
+    fn removes_worktree_when_submodule_commit_is_pushed_and_committed_in_parent() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (repos_root, _project, wt, branch) =
+            setup_worktree_with_bare_submodule(tmp.path(), "s-sub-pushed");
+
+        let sub_wt = wt.join("sub");
+        fs::write(sub_wt.join("sub.txt"), "v2-pushed\n").expect("edit sub");
+        git(&sub_wt, &["add", "sub.txt"]);
+        git(&sub_wt, &["commit", "-m", "sub pushed commit"]);
+        git(&sub_wt, &["push", "origin", "HEAD:refs/heads/main"]);
+        git(&wt, &["add", "sub"]);
+        git(&wt, &["commit", "-m", "bump submodule gitlink"]);
+
+        let outcome = inspect_and_backup_worktree_for_archive(&repos_root, &wt, "s-sub-pushed")
+            .expect("outcome");
+        assert_eq!(
+            outcome,
+            ArchiveBackupOutcome::ReadyToRemove {
+                branch_name: branch.clone(),
+                backup_commit_created: false,
+            }
+        );
+        remove_archived_worktree(&repos_root, &wt, "s-sub-pushed", &branch).expect("remove");
+        assert!(!wt.exists(), "pushed submodule worktree should be removed");
     }
 }
