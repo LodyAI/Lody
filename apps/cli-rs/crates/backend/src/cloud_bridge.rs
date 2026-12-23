@@ -4,6 +4,7 @@ mod bug_report;
 mod code_collab_envelope;
 mod code_collab_v3_streams;
 mod e2ee_routing;
+mod git_host_rpc;
 mod provider;
 mod registration;
 mod remote_dispatch;

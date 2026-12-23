@@ -392,6 +392,15 @@ fn dispatch(
             params,
         ),
         "machine/git-host-control" => {
+            if matches!(access, CodeCollabAccess::Member)
+                && params.get("action").and_then(Value::as_str) == Some("list-github-prs")
+            {
+                return Ok(json!({
+                    "type": "machine/git-host-control",
+                    "ok": false,
+                    "error": "Verified machine owner required",
+                }));
+            }
             context
                 .service
                 .control_machine_git_host(principal, workspace_id, params.clone())

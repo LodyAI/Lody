@@ -883,6 +883,7 @@ pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
                 | "session/live-status"
                 | "machine/memory"
                 | "machine/provider-rate-limits-refresh"
+                | "machine/git-host-control"
                 | "file/list-dir"
                 | "file/preview"
                 | "file/download-chunk"
@@ -1049,6 +1050,11 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
                 config_id,
                 success: true,
             })
+        }
+        "machine/git-host-control" => {
+            rpc_host
+                .service
+                .control_machine_git_host(&caller, ws, params.clone())
         }
         "file/list-dir"
         | "file/preview"
