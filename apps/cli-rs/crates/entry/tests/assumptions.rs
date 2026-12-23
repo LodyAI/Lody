@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 #[path = "assumptions/machine_agent_config.rs"]
 mod machine_agent_config;
 
+#[cfg(unix)]
+#[path = "assumptions/machine_memory.rs"]
+mod machine_memory;
+
 fn binary_is_fresh(bin_path: &Path, stamp_path: &Path) -> bool {
     let Ok(bin_mtime) = fs::metadata(bin_path).and_then(|m| m.modified()) else {
         return false;
@@ -1191,7 +1195,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
     assert!(base_res["resources"]["totalMemoryGB"].as_f64().unwrap() > 0.0);
     assert!(base_res["resources"]["totalCpus"].as_u64().unwrap() >= 1);
     assert_eq!(base_res["lifecycle"]["launchMode"], "daemon");
-    assert_eq!(base_res["lifecycle"]["canRemoteRestart"], false);
+    assert_eq!(base_res["lifecycle"]["canRemoteRestart"], true);
     assert_eq!(base_res["lifecycle"]["canRemoteUpgrade"], false);
     assert_eq!(base_res["lifecycle"]["reason"], "unsupported_install");
     assert!(base_res.get("disk").is_none());

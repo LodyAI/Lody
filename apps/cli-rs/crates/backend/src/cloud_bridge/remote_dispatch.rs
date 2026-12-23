@@ -131,7 +131,7 @@ impl CloudCoordinator {
         )
     }
 
-    async fn wait_for_workspace_link(
+    pub(super) async fn wait_for_workspace_link(
         &self,
         workspace_id: &str,
     ) -> PortResult<Arc<WorkspaceCloudLink>> {
@@ -485,6 +485,15 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
     fn machine_presence(&self, workspace_id: &str, machine_id: &str) -> RemoteMachinePresence {
         self.coordinator
             .read_machine_presence(workspace_id, machine_id)
+    }
+
+    fn proxy_remote_machine_rpc(
+        &self,
+        input: lody_ports::RemoteMachineRpcProxyInput,
+    ) -> PortResult<Value> {
+        let coord = Arc::clone(&self.coordinator);
+        self.rt
+            .block_on(async move { coord.proxy_remote_machine_rpc(input).await })
     }
 
     fn authorize_today_write(&self, ws: &str) -> PortResult<()> {

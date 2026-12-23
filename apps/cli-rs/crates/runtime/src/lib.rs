@@ -43,6 +43,7 @@ mod mcp_session_orchestration;
 mod mcp_session_read;
 mod mcp_session_read_helpers;
 mod mcp_tools_extra;
+pub(crate) mod memory_providers;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
@@ -235,6 +236,7 @@ pub struct DaemonRuntime {
     code_collab_v3_browse: Arc<code_collab_rpc::BrowseV3Registry>,
     code_collab_v3_files: Arc<code_collab_rpc::FilesV3Registry>,
     pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
+    memory_providers: Arc<std::sync::OnceLock<Arc<memory_providers::MemoryProviderRegistry>>>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -363,6 +365,7 @@ impl DaemonRuntime {
             code_collab_v3_browse: Arc::new(code_collab_rpc::BrowseV3Registry::default()),
             code_collab_v3_files: Arc::new(code_collab_rpc::FilesV3Registry::default()),
             diff_stats,
+            memory_providers: Arc::new(std::sync::OnceLock::new()),
             owned_tokio,
         }
     }
@@ -560,35 +563,6 @@ impl DaemonRuntime {
                 },
             );
         }
-    }
-
-    fn resolve_project_root_for_query(
-        &self,
-        workspace_id: &WorkspaceId,
-        local_project_id: Option<&LocalProjectId>,
-        explicit_root: Option<PathBuf>,
-    ) -> PortResult<PathBuf> {
-        if let Some(root) = explicit_root {
-            return Ok(root);
-        }
-        if let Some(pid) = local_project_id {
-            match project_ops::with_project_store(&self.deps, workspace_id, |store| {
-                store.get_project(pid)
-            }) {
-                Ok(Some(rec)) => return Ok(rec.root_path),
-                Ok(None) => {
-                    return Err(PortError::new(
-                        PortErrorKind::NotFound,
-                        format!("local project '{}' not found", pid.0),
-                    ));
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "missing localProjectId or rootPath",
-        ))
     }
 
     pub(crate) fn resolve_workspace_mode(
@@ -2455,6 +2429,9 @@ impl DaemonRuntime {
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
         *self.push_sink_slot.write() = None;
+        *self.remote_sync_handle.write() = None;
+        *self.local_e2ee_control.write() = None;
+        *self.data_plane_slot.write() = None;
         self.roost_history.clear_push_sink();
         self.e2ee_gateway.stop_machine_sharing();
         if let Some(runner) = &self.loro_runner {
@@ -2596,14 +2573,19 @@ impl DaemonRuntime {
                 root_path,
                 ..
             } => {
-                let resolved_root = self.resolve_project_root_for_query(
+                let root = self.resolve_project_root_for_query(
                     &workspace_id,
                     local_project_id.as_ref(),
                     root_path,
                 )?;
-                let summary = self.deps.worktree.inspect_git_summary(&resolved_root);
-                Ok(AppResponse::ProjectGitSummary(summary))
+                Ok(AppResponse::ProjectGitSummary(
+                    self.deps.worktree.inspect_git_summary(&root),
+                ))
             }
+            AppQuery::ProbeLocalProjectMember {
+                workspace_id,
+                local_project_id,
+            } => self.probe_local_project_member_query(&workspace_id, &local_project_id),
             AppQuery::ListProjectBranches {
                 workspace_id,
                 local_project_id,
@@ -2974,27 +2956,5 @@ impl DaemonRuntime {
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
         let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
         self.probe_config(request, on_progress, cfg, None)
-    }
-    pub(crate) fn block_on_sync<T>(
-        &self,
-        unavailable_msg: &str,
-        fut: impl std::future::Future<Output = PortResult<T>>,
-    ) -> PortResult<T> {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| handle.block_on(fut))
-            } else if let Some(rt) = &self.owned_tokio {
-                rt.block_on(fut)
-            } else {
-                Err(PortError::new(
-                    PortErrorKind::Internal,
-                    "single-threaded tokio runtime cannot block_in_place",
-                ))
-            }
-        } else if let Some(rt) = &self.owned_tokio {
-            rt.block_on(fut)
-        } else {
-            Err(PortError::new(PortErrorKind::Internal, unavailable_msg))
-        }
     }
 }

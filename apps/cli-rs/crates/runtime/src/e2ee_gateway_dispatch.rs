@@ -6,14 +6,15 @@ pub use ext::E2eeLocalProjectControlPort;
 use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor};
 use async_trait::async_trait;
 use lody_app::{
-    AppCommand, ApplicationService, CodeCollabCallContext, CodeCollabCheckPathsRequest,
-    CodeCollabInitDirectoryRequest, CodeCollabOpenDiffManifestRequest, CodeCollabReadBlobRequest,
-    CodeCollabRefreshTextRequest, CodeCollabRpcPort, CodeCollabSaveTextRequest,
-    CodeCollabV3DiffResponse, CodeCollabV3DiffSource, CodeCollabV3ErrorCode,
-    CodeCollabV3MessageBudget, CodeCollabV3QueryRequest, CodeCollabV3QueryResponse, PortError,
-    PortErrorKind, PortResult, SessionForkErrorCode, SessionForkResponse, SessionForkSpec,
-    SessionGenerateTitleErrorCode, SessionGenerateTitleOutcome, SessionGenerateTitleRequest,
-    SessionId, TurnId, VerifiedPrincipal, WorkspaceId,
+    AppCommand, AppQuery, AppResponse, ApplicationService, CodeCollabCallContext,
+    CodeCollabCheckPathsRequest, CodeCollabInitDirectoryRequest, CodeCollabOpenDiffManifestRequest,
+    CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest, CodeCollabRpcPort,
+    CodeCollabSaveTextRequest, CodeCollabV3DiffResponse, CodeCollabV3DiffSource,
+    CodeCollabV3ErrorCode, CodeCollabV3MessageBudget, CodeCollabV3QueryRequest,
+    CodeCollabV3QueryResponse, LocalProjectId, PortError, PortErrorKind, PortResult,
+    SessionForkErrorCode, SessionForkResponse, SessionForkSpec, SessionGenerateTitleErrorCode,
+    SessionGenerateTitleOutcome, SessionGenerateTitleRequest, SessionId, TurnId, VerifiedPrincipal,
+    WorkspaceId,
 };
 use lody_ports::{LoroPendingUserTurn, MachineId, MachineStatusSnapshot};
 use serde::Deserialize;
@@ -276,6 +277,52 @@ fn dispatch(
             true,
             false,
         ),
+        "project/probe-local-member" => {
+            let local_project_id = params
+                .get("localProjectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid_input("missing params.localProjectId"))?
+                .to_string();
+            match context.service.query(
+                principal,
+                AppQuery::ProbeLocalProjectMember {
+                    workspace_id: workspace_id.clone(),
+                    local_project_id: LocalProjectId(local_project_id),
+                },
+            )? {
+                AppResponse::ProjectLocalMemberProbe(probe) => {
+                    let mut out = json_value(probe)?;
+                    response_object_mut(&mut out, method)?
+                        .insert("type".to_string(), json!("project/probe-local-member"));
+                    Ok(out)
+                }
+                _ => Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "unexpected probe-local-member response",
+                )),
+            }
+        }
+        "machine/pi-extensions" => {
+            if !matches!(
+                access,
+                CodeCollabAccess::Owner | CodeCollabAccess::Save { .. }
+            ) {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "machine/pi-extensions requires machine owner authority",
+                ));
+            }
+            let config_id = match params.get("configId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+                Some(_) => return Err(invalid_input("params.configId must be a non-empty string")),
+            };
+            context
+                .service
+                .list_machine_pi_extensions(principal, workspace_id, config_id)
+        }
         "session/goal" => {
             ext::handle_session_goal(&context.service, principal, workspace_id, params)
         }
@@ -319,6 +366,21 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/memory" => {
+            if params
+                .get("providerId")
+                .and_then(Value::as_str)
+                .is_some_and(crate::memory_providers::is_local_only_memory_provider)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::CapabilityUnavailable,
+                    "e2ee_feature_unavailable",
+                ));
+            }
+            context
+                .service
+                .memory_provider_rpc(principal, workspace_id, false, params)
+        }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
         "file/preview"
         | "file/download-chunk"
@@ -1441,4 +1503,144 @@ fn invalid_input(message: impl Into<String>) -> PortError {
 fn json_value(value: impl Serialize) -> PortResult<Value> {
     serde_json::to_value(value)
         .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::{ProfileId, UserId};
+
+    struct PiOnlyService;
+    impl ApplicationService for PiOnlyService {
+        fn execute(&self, _: &VerifiedPrincipal, _: AppCommand) -> PortResult<AppResponse> {
+            Err(PortError::capability_unavailable("unused"))
+        }
+        fn query(&self, _: &VerifiedPrincipal, _: AppQuery) -> PortResult<AppResponse> {
+            Err(PortError::capability_unavailable("unused"))
+        }
+        fn list_machine_pi_extensions(
+            &self,
+            _: &VerifiedPrincipal,
+            _: &WorkspaceId,
+            config_id: Option<&str>,
+        ) -> PortResult<Value> {
+            Ok(json!({ "success": true, "configId": config_id }))
+        }
+    }
+
+    #[test]
+    fn machine_pi_extensions_requires_owner_access() {
+        let ctx = || DispatchContext {
+            service: Arc::new(PiOnlyService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+        };
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_1".to_string());
+        let member_err = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Member,
+            &ws,
+            "machine/pi-extensions",
+            &json!({ "configId": "pi-1" }),
+        )
+        .expect_err("member must be forbidden");
+        assert_eq!(member_err.kind, PortErrorKind::Forbidden);
+
+        let owner_ok = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Owner,
+            &ws,
+            "machine/pi-extensions",
+            &json!({ "configId": "pi-1" }),
+        )
+        .expect("owner must succeed");
+        assert_eq!(owner_ok, json!({ "success": true, "configId": "pi-1" }));
+    }
+
+    struct MemoryOnlyService;
+    impl ApplicationService for MemoryOnlyService {
+        fn execute(&self, _: &VerifiedPrincipal, _: AppCommand) -> PortResult<AppResponse> {
+            Err(PortError::capability_unavailable("unused"))
+        }
+        fn query(&self, _: &VerifiedPrincipal, _: AppQuery) -> PortResult<AppResponse> {
+            Err(PortError::capability_unavailable("unused"))
+        }
+        fn memory_provider_rpc(
+            &self,
+            _: &VerifiedPrincipal,
+            _: &WorkspaceId,
+            relayed: bool,
+            params: &Value,
+        ) -> PortResult<Value> {
+            Ok(json!({
+                "type": "machine/memory",
+                "status": "ready",
+                "memories": [],
+                "relayed": relayed,
+                "providerId": params["providerId"],
+            }))
+        }
+    }
+
+    #[test]
+    fn machine_memory_refuses_local_only_providers_and_allows_nowledge_mem() {
+        let ctx = || DispatchContext {
+            service: Arc::new(MemoryOnlyService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+        };
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_1".to_string());
+
+        for (provider_id, action) in [
+            ("everme", "list"),
+            ("everme", "signIn"),
+            ("everme", "install"),
+            ("powercontext", "list"),
+            ("powercontext", "connect"),
+        ] {
+            let err = dispatch(
+                ctx(),
+                &principal,
+                CodeCollabAccess::Owner,
+                &ws,
+                "machine/memory",
+                &json!({ "action": action, "providerId": provider_id }),
+            )
+            .expect_err("local-only account memory provider must be refused on encrypted ingress");
+            assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
+            assert_eq!(err.message(), "e2ee_feature_unavailable");
+        }
+
+        let allowed = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Owner,
+            &ws,
+            "machine/memory",
+            &json!({ "action": "list", "providerId": "nowledge-mem" }),
+        )
+        .expect("nowledge-mem must be allowed on encrypted ingress");
+        assert_eq!(allowed["status"], "ready");
+        assert_eq!(allowed["providerId"], "nowledge-mem");
+    }
 }

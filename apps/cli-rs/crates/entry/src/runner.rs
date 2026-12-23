@@ -13,6 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const RUNNER_STATE_FILENAME: &str = "runner-state.json";
+const CLI_EXIT_CODE_REMOTE_RESTART: i32 = 42;
 const DEFAULT_MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const DEFAULT_HEALTHY_RUN_DURATION: Duration = Duration::from_secs(60);
@@ -534,6 +535,7 @@ impl CrashRestartTracker {
 enum ChildPoll {
     Running,
     CleanExit,
+    RemoteRestart,
     UnexpectedExit(String),
 }
 
@@ -546,6 +548,9 @@ impl SupervisedChild for Child {
         match self.try_wait()? {
             None => Ok(ChildPoll::Running),
             Some(status) if status.success() => Ok(ChildPoll::CleanExit),
+            Some(status) if status.code() == Some(CLI_EXIT_CODE_REMOTE_RESTART) => {
+                Ok(ChildPoll::RemoteRestart)
+            }
             Some(status) => Ok(ChildPoll::UnexpectedExit(status.to_string())),
         }
     }
@@ -610,6 +615,14 @@ where
                 Ok(ChildPoll::CleanExit) => {
                     lody_telemetry::tracing::info!("supervised daemon exited cleanly");
                     return Ok(());
+                }
+                Ok(ChildPoll::RemoteRestart) => {
+                    lody_telemetry::tracing::info!(
+                        "supervised daemon exited with remote restart code ({CLI_EXIT_CODE_REMOTE_RESTART}); respawning immediately"
+                    );
+                    active_child = None;
+                    tracker.reset();
+                    pending_restart_at = Some(clock.now_monotonic_ms());
                 }
                 Ok(ChildPoll::UnexpectedExit(status)) => {
                     let now = clock.now_monotonic_ms();
@@ -726,10 +739,24 @@ pub fn run_daemon_runner_foreground(
     });
     save_runner_state(data_dir, &state)?;
 
+    let supervisor_pid = std::process::id();
+    let instance_id = format!("runner-{supervisor_pid}-{}", clock.now_epoch_ms().as_u64());
+    let token = hex::encode(Sha256::digest(
+        format!("{instance_id}:{}", data_dir.display()).as_bytes(),
+    ));
     let cfg = RunnerLaunchConfig {
         data_dir: data_dir.to_path_buf(),
         extra_args: Vec::new(),
-        extra_env: Vec::new(),
+        extra_env: vec![
+            ("LODY_DAEMON_SUPERVISED".to_string(), "1".to_string()),
+            ("LODY_SUPERVISOR_CONTRACT".to_string(), "3".to_string()),
+            ("LODY_SUPERVISOR_INSTANCE_ID".to_string(), instance_id),
+            (
+                "LODY_SUPERVISOR_PID".to_string(),
+                supervisor_pid.to_string(),
+            ),
+            ("LODY_SUPERVISOR_TOKEN".to_string(), token),
+        ],
         drain_timeout: Duration::from_secs(10),
         health_timeout: Duration::from_secs(10),
     };
@@ -1035,5 +1062,48 @@ mod tests {
             respawned,
             "runner must respawn current release when upgrade preparation fails during backoff"
         );
+    }
+
+    #[test]
+    fn restarts_immediately_without_backoff_on_remote_restart_exit_42() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock = VirtualClock::new(1_760_000_000_000);
+        let mut state = dummy_state();
+        let policy = CrashRestartPolicy {
+            min_retry_delay: Duration::from_secs(10),
+            max_retry_delay: Duration::from_secs(60),
+            healthy_run_duration: Duration::from_secs(60),
+            crash_window: Duration::from_secs(300),
+            crash_threshold: 2,
+            poll_interval: Duration::from_millis(100),
+        };
+        let mut spawn_times = Vec::new();
+        let mut next_children: VecDeque<ScriptedChild> = VecDeque::from([
+            ScriptedChild::new([ChildPoll::RemoteRestart]),
+            ScriptedChild::new([ChildPoll::RemoteRestart]),
+            ScriptedChild::new([ChildPoll::CleanExit]),
+        ]);
+        let initial = ScriptedChild::new([ChildPoll::RemoteRestart]);
+
+        let result = supervise_daemon_loop(
+            tmp.path(),
+            &mut state,
+            initial,
+            policy,
+            &clock,
+            |_spec| {
+                spawn_times.push(clock.now_monotonic_ms().as_u64());
+                Ok(next_children.pop_front().expect("scripted child"))
+            },
+            |_state, _child, _op| unreachable!("no pending upgrade"),
+            |d| clock.advance_ms(duration_ms_u64(d)),
+        );
+
+        assert!(
+            result.is_ok(),
+            "repeated exit 42 must never trip circuit breaker"
+        );
+        // Each RemoteRestart respawns on the very next poll tick (100ms), never waiting 10s backoff.
+        assert_eq!(spawn_times, vec![100, 300, 500]);
     }
 }

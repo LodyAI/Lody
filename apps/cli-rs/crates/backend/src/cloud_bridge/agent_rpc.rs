@@ -67,7 +67,10 @@ fn is_safe_machine_rpc_method(method: &str) -> bool {
         "local-project/control"
             | "local-project/git-state"
             | "local-project/list-branches"
+            | "project/probe-local-member"
+            | "machine/pi-extensions"
             | "session/live-status"
+            | "machine/memory"
             | "machine/provider-rate-limits-refresh"
             | "file/list-dir"
             | "file/preview"
@@ -100,6 +103,9 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
             | "session/edit-and-resend"
             | "machine/status"
             | "machine/ping"
+            | "machine/bug-report"
+            | "machine/restart"
+            | "machine/upgrade"
             | "machine/acp-binary-status"
             | "machine/acp-binary-install"
             | "machine/acp-authenticate"
@@ -885,9 +891,66 @@ impl CloudCoordinator {
                     "success": true,
                     "message": "pong",
                 })),
+                "machine/bug-report" => {
+                    if let Ok(permit) = safe_slots.clone().try_acquire_owned() {
+                        let owner = self.clone();
+                        let scope = link.clone();
+                        let params = req["params"].clone();
+                        let target = reply.to_owned();
+                        link.spawn(async move {
+                            let _slot = permit;
+                            if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
+                                return;
+                            }
+                            response["result"] = owner.handle_bug_report(&scope, &params).await;
+                            owner.send_provider_result(&scope, &target, &response).await;
+                        });
+                        continue;
+                    }
+                    response["error"] = json!({
+                        "code": "request_failed",
+                        "message": "Bug report worker busy; retry."
+                    });
+                    None
+                }
+                "machine/restart" => {
+                    if let Ok(permit) = safe_slots.clone().try_acquire_owned() {
+                        let owner = self.clone();
+                        let scope = link.clone();
+                        let params = req["params"].clone();
+                        let target = reply.to_owned();
+                        link.spawn(async move {
+                            let _slot = permit;
+                            if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
+                                return;
+                            }
+                            let (result, trigger) =
+                                owner.handle_machine_restart(&scope, &params).await;
+                            response["result"] = result;
+                            owner.send_provider_result(&scope, &target, &response).await;
+                            if let Some(on_restart) = trigger {
+                                on_restart();
+                            }
+                        });
+                        continue;
+                    }
+                    response["error"] = json!({
+                        "code": "request_failed",
+                        "message": "Machine lifecycle worker busy; retry."
+                    });
+                    None
+                }
+                "machine/upgrade" => Some(self.handle_machine_upgrade(&req["params"])),
                 "machine/status" => {
-                    let mut status =
-                        json!({"type":"machine/status_response","machineId":mid,"success":true});
+                    let (launch_mode, _, _) = self.session.remote_lifecycle();
+                    let lifecycle =
+                        lody_ports::MachineLifecycleCapability::unsupported_for_mode(&launch_mode);
+                    let mut status = json!({
+                        "type": "machine/status_response",
+                        "machineId": mid,
+                        "success": true,
+                        "lifecycle": lifecycle,
+                    });
                     if let Some(mut r) = self.machine_resources().await {
                         status["resources"] = r["resources"].take();
                         if req["params"]["includeDisk"] == true && r.get("disk").is_some() {
@@ -1553,6 +1616,8 @@ mod tests {
             "local-project/control",
             "local-project/git-state",
             "local-project/list-branches",
+            "project/probe-local-member",
+            "machine/pi-extensions",
             "session/live-status",
             "machine/provider-rate-limits-refresh",
             "file/list-dir",
@@ -1562,6 +1627,9 @@ mod tests {
             "code-collab/open-all-changes-diff",
             "code-collab/open-turn-diff",
             "session/preview-create",
+            "machine/bug-report",
+            "machine/restart",
+            "machine/upgrade",
         ] {
             let max_ttl = if matches!(method, "local-project/control" | "session/preview-create") {
                 300_000

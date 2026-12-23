@@ -497,6 +497,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
     }
     const distFiles = fs.readdirSync(path.join(stagedSorbetDir, 'dist'))
     assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'build-id')), true)
+    assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'image-worker.js')), true)
     assert.equal(fs.existsSync(path.join(stagedSorbetDir, 'dist', 'plugin', 'runtime.js')), true)
     assert.equal(
       distFiles.some((name) => name.startsWith('typescript-')),
@@ -878,6 +879,42 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       assert.equal(workerProbe.status, 0, workerProbe.stderr)
     }
 
+    const imageWorkerProbeScript = `
+      import assert from 'node:assert/strict';
+      import { Worker } from 'node:worker_threads';
+      const tinyPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64'
+      );
+      const worker = new Worker(${JSON.stringify(path.join(stagedSorbetDir, 'dist', 'image-worker.js'))}, { execArgv: [] });
+      try {
+        const response = await new Promise((resolvePromise, rejectPromise) => {
+          const timer = setTimeout(() => rejectPromise(new Error('image-worker timed out')), 15000);
+          worker.once('message', (msg) => { clearTimeout(timer); resolvePromise(msg); });
+          worker.once('error', (err) => { clearTimeout(timer); rejectPromise(err); });
+          worker.once('exit', (code) => { clearTimeout(timer); rejectPromise(new Error(\`image-worker exited early (\${code})\`)); });
+          worker.postMessage({ id: 1, bytes: tinyPng, mimeType: 'image/png' });
+        });
+        assert.equal(response?.id, 1);
+        assert.equal(response?.ok, true, response?.error);
+        assert.equal(response?.result?.ok, true);
+        assert.equal(response?.result?.mimeType, 'image/png');
+      } finally {
+        await worker.terminate();
+      }
+    `
+    const imageWorkerProbe = spawnSync(
+      process.execPath,
+      ['--input-type=module', '-e', imageWorkerProbeScript],
+      {
+        cwd: root,
+        env: { PATH: process.env.PATH, NODE_PATH: '' },
+        encoding: 'utf8',
+        timeout: 20000
+      }
+    )
+    assert.equal(imageWorkerProbe.status, 0, imageWorkerProbe.stderr)
+
     if (process.platform !== 'win32') {
       // Also prove real workspace `koffi` resolution + cleanup against the bundled Sorbet tree.
       const fetchedKoffi = []
@@ -950,7 +987,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
 test('Sorbet target binary staging swaps connector, sandbox-runtime vendor assets, and win32 koffi per target platform and arch', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-target-'))
   try {
-    const version = '0.1.0-alpha.49'
+    const version = '0.1.0-alpha.50'
     const koffiVersion = '3.3.7'
     const emptySourceRoot = path.join(root, 'empty-source')
     await mkdir(emptySourceRoot, { recursive: true })

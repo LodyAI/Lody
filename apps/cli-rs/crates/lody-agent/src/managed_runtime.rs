@@ -61,10 +61,198 @@ struct NodePackageManifest {
     artifact: NodePackageArtifactEntry,
 }
 
-pub(crate) fn pi_extensions_supported() -> bool {
+pub fn pi_extensions_supported() -> bool {
     serde_json::from_str::<NodePackageManifest>(PI_MANIFEST_JSON)
         .ok()
         .is_some_and(|manifest| manifest.pi_extensions_protocol_version == Some(1))
+}
+
+const PI_SCAN_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "ELECTRON_RUN_AS_NODE",
+];
+const PI_PROVIDER_ENV_OVERRIDES: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PI_CODING_AGENT_DIR",
+];
+const PI_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+const PI_SCAN_MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) fn discover_managed_pi_extensions(
+    registry: &InFlightRegistry,
+    source: &ManagedArtifactSource,
+    install_root: &Path,
+    proxy_url: Option<&str>,
+    host_env: &BTreeMap<String, String>,
+    provider_env: Option<&BTreeMap<String, String>>,
+) -> PortResult<lody_ports::PiExtensionDiscovery> {
+    if !pi_extensions_supported() {
+        return Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "This Pi runtime does not support extension listing. Update the managed runtime.",
+        ));
+    }
+    let st = query_acp_binary_status(install_root, "pi");
+    let target_ver = target_manifest_version_for_agent("pi");
+    let pi_cmd = if st.status == "installed"
+        && st.command.is_some()
+        && target_ver
+            .as_deref()
+            .is_none_or(|tv| st.version.as_deref() == Some(tv))
+    {
+        st.command.unwrap_or_default()
+    } else {
+        let noop = |_p: AcpBinaryProgress| {};
+        let installed =
+            install_acp_binary_deduped(registry, source, install_root, proxy_url, "pi", &noop);
+        if !installed.success {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                installed
+                    .error
+                    .unwrap_or_else(|| "Failed to prepare managed Pi runtime.".to_string()),
+            ));
+        }
+        installed.command.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Managed Pi runtime command is missing after install.",
+            )
+        })?
+    };
+
+    let mut cmd = Command::new("node");
+    cmd.args([pi_cmd.as_str(), "--list-extensions"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear();
+    for key in PI_SCAN_ENV_KEYS {
+        if let Some(val) = host_env.get(*key) {
+            cmd.env(key, val);
+        }
+    }
+    if let Some(val) = host_env.get("PI_CODING_AGENT_DIR") {
+        cmd.env("PI_CODING_AGENT_DIR", val);
+    }
+    if let Some(p_env) = provider_env {
+        for key in PI_PROVIDER_ENV_OVERRIDES {
+            if let Some(val) = p_env.get(*key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+    let mut child = cmd.spawn().map_err(|_| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+        )
+    })?;
+    let mut stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe.take() {
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = pipe.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len().saturating_add(n) > PI_SCAN_MAX_OUTPUT_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "output too large",
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        Ok(buf)
+    });
+    let started = registry.clock.now_monotonic_ms();
+    let timeout_ms = PI_SCAN_TIMEOUT.as_millis() as u64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if registry.clock.now_monotonic_ms().elapsed_since(started) >= timeout_ms {
+                    use lody_telemetry::ResultObserveExt as _;
+                    child
+                        .kill()
+                        .log_debug_if_err("managed_runtime.pi_scan_kill");
+                    child
+                        .wait()
+                        .log_debug_if_err("managed_runtime.pi_scan_wait");
+                    return Err(PortError::new(
+                        PortErrorKind::Timeout,
+                        "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                use lody_telemetry::ResultObserveExt as _;
+                child
+                    .kill()
+                    .log_debug_if_err("managed_runtime.pi_scan_kill");
+                child
+                    .wait()
+                    .log_debug_if_err("managed_runtime.pi_scan_wait");
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+                ));
+            }
+        }
+    };
+    let raw = reader
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .filter(|_| status.success())
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+            )
+        })?;
+    let discovery: lody_ports::PiExtensionDiscovery =
+        serde_json::from_slice(&raw).map_err(|_| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+            )
+        })?;
+    let valid = discovery.version == 1
+        && discovery.agent_dir.len() <= 4096
+        && discovery.extensions.len() <= 256
+        && discovery.warnings.len() <= 32
+        && discovery.warnings.iter().all(|w| w.len() <= 4096)
+        && discovery.extensions.iter().all(|e| {
+            !e.path.is_empty()
+                && e.path.len() <= 4096
+                && e.name.len() <= 4096
+                && matches!(e.source.as_str(), "package" | "settings" | "directory")
+        });
+    if !valid {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Pi extension scan failed. Check the saved Pi profile on the execution machine.",
+        ));
+    }
+    Ok(discovery)
 }
 
 #[derive(Debug, Deserialize)]

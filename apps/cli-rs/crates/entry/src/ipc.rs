@@ -2894,6 +2894,10 @@ fn build_control_router(shared: Arc<ServerState>) -> Router {
             post(crate::machine_rpc_ipc::handle_machine_rpc),
         )
         .route(
+            "/machine-rpc-proxy",
+            post(crate::machine_rpc_ipc::handle_machine_rpc_proxy),
+        )
+        .route(
             "/e2ee-remote-rpc",
             post(crate::machine_rpc_ipc::handle_e2ee_remote_rpc),
         )

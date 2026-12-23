@@ -14,11 +14,9 @@ Translation: current
 
 ## 决策与边界
 
-main 分支通知 workflow（`notify-desktop-nightly.yml`）仅把已接纳的源码 SHA 发送到配置的发行 workflow。
-它不 checkout 或构建产品，也不持有安装包签名和存储密钥。通知 App 仅安装到一个目标仓库，
-使用 Actions write；该权限并非单 workflow 权限，必须视为受信任的发布自动化。
-只有设置了仓库变量 `NIGHTLY_DISPATCH_ENABLED` 时它才运行。后来新增的 `nightly-cloud.yml`
-直接在本仓库构建、签名并发布 Nightly 客户端，由另外的仓库变量控制。
+`nightly-cloud.yml` 直接在本仓库构建、签名并发布 Nightly 客户端，由自己的仓库变量控制。
+早期的 main 分支通知 workflow 只把已接纳的源码 SHA 转发给另一个发行 workflow；
+接收方退役后，它已于 2026-12-23 删除。
 
 `desktop-channel.ts` 只覆盖桌面身份，不改变 CLI 命名空间、数据根目录和 Host 端点。
 `desktop-bootstrap.ts` 是入口的第一个导入，因为认证和 onboarding 存储会在模块求值时打开。
