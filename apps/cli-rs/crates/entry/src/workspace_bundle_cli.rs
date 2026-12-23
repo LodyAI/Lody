@@ -467,6 +467,23 @@ fn format_import_report(outcome: &Value, json: bool) -> PortResult<String> {
     Ok(lines.join("\n"))
 }
 
+/// Shows what the import will change and asks for confirmation. Goes to stderr, so `--json` keeps
+/// stdout to the result.
+fn ask_import_confirmation(out: &mut dyn std::io::Write, plan: &Value) -> PortResult<()> {
+    write!(
+        out,
+        "{}\nMerge this bundle into the workspace? [y/N] ",
+        format_import_plan(plan)
+    )
+    .and_then(|()| out.flush())
+    .map_err(|err| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("Failed to ask for confirmation: {err}"),
+        )
+    })
+}
+
 pub(crate) fn execute_live_import(
     data_dir: &Path,
     meta: &DaemonRunMetadata,
@@ -525,6 +542,7 @@ pub(crate) fn execute_live_import(
             "Pass --yes to import without confirmation.",
         ));
     }
+    ask_import_confirmation(&mut std::io::stderr(), &plan)?;
     let mut answer = String::new();
     std::io::stdin()
         .lock()
@@ -537,10 +555,7 @@ pub(crate) fn execute_live_import(
         })?;
     let confirmed = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
     if !confirmed {
-        return Ok(format!(
-            "{}\nNothing was imported.",
-            format_import_plan(&plan)
-        ));
+        return Ok("Nothing was imported.".to_string());
     }
     let outcome = call_workspace_bundle(meta, &build_payload(false))?;
     format_import_report(&outcome, args.json)
@@ -634,6 +649,20 @@ mod tests {
             assert_eq!(no_cat_err.kind, PortErrorKind::Forbidden);
         }
         assert!(authorize_bundle_workspace_role(empty_tmp.path(), "local", "import").is_ok());
+    }
+
+    #[test]
+    fn interactive_import_shows_the_plan_and_the_question_before_reading_an_answer() {
+        let plan = serde_json::json!({
+            "sourceWorkspaceId": "ws-old",
+            "targetWorkspaceId": "ws-new",
+            "rooms": [],
+        });
+        let mut shown = Vec::new();
+        ask_import_confirmation(&mut shown, &plan).unwrap();
+        let shown = String::from_utf8(shown).unwrap();
+        assert!(shown.starts_with("From workspace ws-old into ws-new"));
+        assert!(shown.ends_with("Merge this bundle into the workspace? [y/N] "));
     }
 
     #[test]

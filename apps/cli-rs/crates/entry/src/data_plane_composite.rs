@@ -55,4 +55,24 @@ impl DataPlanePushSink for CompositePushSink {
         self.remote
             .sync_room_for_read_blocking(workspace_id, room, timeout_ms, retain_ms)
     }
+
+    fn push_room_blocking(
+        &self,
+        workspace_id: &str,
+        room: DataPlaneRoom,
+        timeout_ms: u64,
+    ) -> PortResult<()> {
+        self.remote
+            .push_room_blocking(workspace_id, room, timeout_ms)
+    }
+
+    fn sync_bundle_room_for_read_blocking(
+        &self,
+        workspace_id: &str,
+        room: DataPlaneRoom,
+        timeout_ms: u64,
+    ) -> PortResult<()> {
+        self.remote
+            .sync_bundle_room_for_read_blocking(workspace_id, room, timeout_ms)
+    }
 }

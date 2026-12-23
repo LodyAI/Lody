@@ -1,11 +1,28 @@
 #[cfg(test)]
 mod suite {
+    use super::super::super::{CloudCoordinator, CloudSessionRuntime, RoomSyncEntry};
     use super::super::{
         CONTROL_PLANE_OUTAGE_GRACE_MS, ControlPlaneOutageTracker, ENCRYPTED_AUTHORITY_LIMIT_MS,
         OutagePolicyActions, SLOW_RECOVERY_BASE_MS, SLOW_RECOVERY_MAX_MS, SlowRecoveryBackoff,
     };
-    use std::collections::BTreeMap;
+    use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
+    use crate::cloud_link::{SecretString, TokenSnapshot, WorkspaceCloudLink};
+    use crate::cloud_monitor::CloudMachineMonitor;
+    use crate::convex_client::ConvexAsyncClient;
+    use crate::loro_streams::StreamsHttpClient;
+    use crate::roost_transport::RoostTransportCoordinator;
+    use lody_ports::{
+        BackendNetworkPolicy, ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
+        DataPlaneSyncPort, DataPlaneSyncResult, PortResult, RemoteCatalogBootstrap,
+        RemoteSyncContext, SequentialIdGenerator, VirtualClock, WorkspaceId,
+    };
+    use parking_lot::{Mutex, RwLock};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn slow_recovery_backoff_matches_ts_30s_to_5m_cap_and_resets() {
@@ -114,28 +131,14 @@ mod suite {
         assert_eq!(*rx.borrow(), 1);
     }
 
-    #[tokio::test]
-    async fn outage_detach_preserves_dirty_session_doc_and_roost_session_while_real_remove_clears_them()
-     {
-        use super::super::super::{CloudCoordinator, CloudSessionRuntime, RoomSyncEntry};
-        use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
-        use crate::cloud_link::{SecretString, TokenSnapshot, WorkspaceCloudLink};
-        use crate::cloud_monitor::CloudMachineMonitor;
-        use crate::convex_client::ConvexAsyncClient;
-        use crate::loro_streams::StreamsHttpClient;
-        use crate::roost_transport::RoostTransportCoordinator;
-        use lody_ports::{
-            BackendNetworkPolicy, ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
-            DataPlaneSyncPort, DataPlaneSyncResult, PortResult, RemoteCatalogBootstrap,
-            RemoteSyncContext, SequentialIdGenerator, VirtualClock, WorkspaceId,
-        };
-        use parking_lot::{Mutex, RwLock};
-        use std::collections::{BTreeMap, BTreeSet};
-        use std::path::PathBuf;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio_util::sync::CancellationToken;
-
+    /// A coordinator with one live workspace link and no network.
+    fn linked_coordinator(
+        ws: &str,
+    ) -> (
+        Arc<CloudCoordinator>,
+        Arc<RoostTransportCoordinator>,
+        Arc<WorkspaceCloudLink>,
+    ) {
         struct NoopSyncPort;
         impl DataPlaneSyncPort for NoopSyncPort {
             fn export_room_delta(
@@ -276,7 +279,6 @@ mod suite {
             on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
         });
 
-        let ws = "ws-outage";
         let link = WorkspaceCloudLink::new(
             ws,
             TokenSnapshot {
@@ -292,6 +294,42 @@ mod suite {
             .workspace_links
             .lock()
             .insert(ws.to_string(), Arc::clone(&link));
+        (coord, roost, link)
+    }
+
+    /// The daemon reads the workspace catalog but must upload it when a user imports a bundle.
+    #[tokio::test]
+    async fn explicit_push_opens_the_catalog_and_task_rooms_for_upload() {
+        let ws = "ws-import";
+        let (coord, _roost, _link) = linked_coordinator(ws);
+        let catalog = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{ws}:wf:workspace"),
+        };
+        let entry = coord.register_room_entry(
+            ws,
+            catalog.clone(),
+            "https://example.test/catalog".to_string(),
+            true,
+            true,
+        );
+        coord.open_room_for_push(ws, &catalog).expect("catalog");
+        assert!(!entry.read_only.load(Ordering::SeqCst));
+
+        for doc_id in ["task-t1", "preview-comment-p1"] {
+            let room = DataPlaneRoom::Doc {
+                doc_id: doc_id.to_string(),
+            };
+            assert!(coord.mark_room_dirty(ws, &room).is_none());
+            coord.open_room_for_push(ws, &room).expect("doc");
+            assert!(coord.mark_room_dirty(ws, &room).is_some(), "{doc_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn outage_detach_preserves_dirty_session_doc_and_roost_session_while_real_remove_clears_them()
+     {
+        let ws = "ws-outage";
+        let (coord, roost, link) = linked_coordinator(ws);
         let dirty_doc = DataPlaneRoom::Doc {
             doc_id: "sess-1".to_string(),
         };

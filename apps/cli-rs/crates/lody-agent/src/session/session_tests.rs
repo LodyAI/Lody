@@ -1023,13 +1023,13 @@ const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity
 rl.on('line', (line) => {{
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {{
-    const sessionCapabilities = advertise ? {{ additionalDirectories: {{}} }} : {{}};
+    const sessionCapabilities = advertise ? {{ additionalDirectories: {{}}, fork: {{}} }} : {{}};
     process.stdout.write(JSON.stringify({{
       jsonrpc: '2.0',
       id: msg.id,
       result: {{ protocolVersion: 1, agentCapabilities: {{ sessionCapabilities }} }}
     }}) + '\n');
-  }} else if (msg.method === 'session/new') {{
+  }} else if (msg.method === 'session/new' || msg.method === 'session/fork') {{
     fs.writeFileSync(logFile, JSON.stringify(msg.params));
     process.stdout.write(JSON.stringify({{
       jsonrpc: '2.0',
@@ -1120,4 +1120,45 @@ rl.on('line', (line) => {{
         serde_json::from_str(&std::fs::read_to_string(&log_file).expect("read log"))
             .expect("parse params");
     assert!(params2.get("additionalDirectories").is_none());
+
+    // Case 3: a forked session keeps the same folders.
+    let forked = StdioAcpSession::spawn_fork_with_cache(
+        &AcpSpawnSpec {
+            adapter_id: "fake".to_string(),
+            command: std::path::PathBuf::from("node"),
+            args: vec![script_path.to_string_lossy().to_string()],
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::from([(
+                "ADVERTISE_ADD_DIRS".to_string(),
+                "1".to_string(),
+            )]),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+            session_config: Some(lody_ports::AcpSessionStartupConfig {
+                resolve_additional_directories: Some(
+                    lody_ports::AcpAdditionalDirectoriesResolver::new(|_| {
+                        Ok(vec!["/tmp/extra-notes".to_string()])
+                    }),
+                ),
+                ..Default::default()
+            }),
+        },
+        &lody_ports::AcpForkRequest {
+            source_session_id: "parent".to_string(),
+            fork_at_turn_id: None,
+        },
+        Arc::new(NoopSink),
+        Duration::from_secs(10),
+        None,
+    )
+    .expect("fork with additionalDirectories");
+    drop(forked.terminate());
+    let params3: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&log_file).expect("read log"))
+            .expect("parse params");
+    assert_eq!(params3["sessionId"], "parent");
+    assert_eq!(
+        params3["additionalDirectories"],
+        json!(["/tmp/extra-notes"])
+    );
 }
