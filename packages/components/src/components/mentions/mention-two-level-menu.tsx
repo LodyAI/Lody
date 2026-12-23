@@ -27,7 +27,6 @@ import { useFireOnKeyChange, useFireOncePerCycle } from '@/hooks/use-fire-once';
 import { FileIcon, FolderIcon } from '@/components/icons/file-icons';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
-import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { scoreFuzzy } from '@/components/mentions/vscode-fuzzy-score';
 import { AgentRoleDetailPane } from '@/components/sessions/agent-role-detail-pane';
 import { MentionContent, MentionItem, useMentionContext } from '@/ui/mention';
@@ -61,14 +60,13 @@ const NARROW_MENU = '@container mention-menu (max-width: 480px)';
 /** The list's cap; the detail pane beside it follows the list's height. */
 const LIST_CAP = 'min(320px, 60vh)';
 
-/** Minimum baseline height for `@` second-level views so 1–3 category workspaces never clip rows or detail panes. */
-const MIN_BASELINE_HEIGHT_PX = 168;
+/** Fixed desktop body height (272px + 8px surface padding = 280px surface) so
+ *  second-level and detail panels stay steady across loading, empty, and full
+ *  lists while yielding cleanly when viewport space is tighter. */
+const PANEL_BODY_HEIGHT = 'min(272px, calc(var(--mention-available-height, 100vh) - 10px))';
 
-/** Upper cap for the inherited root baseline height so attachment-pinned roots do not over-stretch empty submenus. */
-const MAX_BASELINE_HEIGHT_PX = 240;
-
-/** Viewport-safe detail pane floor: holds 168px when room permits, yields in tight caret/modal spaces. */
-const DETAIL_MIN_HEIGHT = `min(${MIN_BASELINE_HEIGHT_PX}px, calc(var(--mention-available-height, 100vh) - 10px))`;
+/** Viewport-safe detail pane floor for standalone/unconstrained detail bodies. */
+const DETAIL_MIN_HEIGHT = 'min(168px, calc(var(--mention-available-height, 100vh) - 10px))';
 
 function getFileDirectoryPrefix(categoryId: MentionCategory['id'], term: string): string | null {
   if (categoryId !== 'file' || !term.includes('/')) return null;
@@ -170,6 +168,10 @@ const styles = stylex.create({
     minWidth: 0,
     minHeight: 0,
     flexShrink: 1,
+  },
+  bodyFixedHeight: {
+    height: PANEL_BODY_HEIGHT,
+    overflow: 'hidden',
   },
   level: {
     display: 'flex',
@@ -992,10 +994,8 @@ export function MentionTwoLevelMenuBody({
   onCategoryNavigate,
   onCandidateSelect,
   onViewCommitted,
-  onRootHeightMeasure,
-  baselineHeight,
+  fixedHeight = false,
   detail,
-  reserveDetail = false,
   docked = false,
 }: {
   view: MentionMenuView;
@@ -1005,14 +1005,10 @@ export function MentionTwoLevelMenuBody({
   onCandidateSelect?: (category: MentionCategory, rank: number) => void;
   /** Fires after the body's `MentionItem` children have registered in layout commit. */
   onViewCommitted?: () => void;
-  /** Reports the root category list's natural height so deeper views match it without vertical shift. */
-  onRootHeightMeasure?: (height: number) => void;
-  /** Minimum height (in px) inherited from the root category list on desktop `@` navigation. */
-  baselineHeight?: number | null;
+  /** Lock the desktop panel body to the standard 280px surface height across loading, empty, and loaded states. */
+  fixedHeight?: boolean;
   /** Side panel for the highlighted candidate; omitted on mobile. */
   detail?: MentionCandidateDetail | null;
-  /** Reserve the right detail column while a detail category is loading or empty so width never jumps. */
-  reserveDetail?: boolean;
   /** The docked mobile strip scrolls itself; the rows only flow inside it. */
   docked?: boolean;
 }) {
@@ -1020,7 +1016,6 @@ export function MentionTwoLevelMenuBody({
   const now = useStableNow();
   const listStyle = [styles.list, docked && styles.listDocked];
   const term = view.level === 'categories' ? '' : view.term;
-  const bodyRef = React.useRef<HTMLDivElement>(null);
   const lastPointerPosRef = React.useRef<{ x: number; y: number } | null>(null);
   const pointerGuardOriginRef = React.useRef<{ x: number; y: number } | null>(null);
   const fileDirPrefix =
@@ -1061,55 +1056,24 @@ export function MentionTwoLevelMenuBody({
     onViewCommitted?.();
   }, [onViewCommitted, view]);
 
-  const isRootLevel = view.level === 'categories';
-  React.useLayoutEffect(() => {
-    if (docked || !isRootLevel || !onRootHeightMeasure) return undefined;
-    const node = bodyRef.current;
-    if (!node) return undefined;
-    const report = () => {
-      // Use `offsetHeight` (falling back to bounding rect in jsdom) so an active
-      // open scale transform on the surface never shrinks the measured baseline height.
-      const measured = node.offsetHeight || Math.round(node.getBoundingClientRect().height);
-      if (measured > 0) onRootHeightMeasure(measured);
-    };
-    report();
-    return observeResizeOnAnimationFrame(node, report);
-  }, [docked, isRootLevel, onRootHeightMeasure]);
-
   const list = <div {...stylex.props(styles.level)}>{renderLevel()}</div>;
-  const resolvedBaselineHeight =
-    !docked && !isRootLevel && baselineHeight != null && baselineHeight > 0
-      ? Math.min(Math.max(baselineHeight, MIN_BASELINE_HEIGHT_PX), MAX_BASELINE_HEIGHT_PX)
-      : null;
-  const bodyHeightStyle =
-    resolvedBaselineHeight !== null
-      ? {
-          minHeight: `min(${resolvedBaselineHeight}px, calc(var(--mention-available-height, 100vh) - 10px))`,
-        }
-      : undefined;
-
-  const hasDetailColumn = Boolean(detail) || (!docked && reserveDetail);
+  const applyFixedHeight = !docked && fixedHeight;
 
   // Keep the scroller mounted when hover adds or removes a detail pane;
   // replacing its ancestors resets scroll and moves the row under the pointer.
   return (
     <div
-      ref={bodyRef}
+      data-mention-fixed-height={applyFixedHeight ? '' : undefined}
       onPointerDownCapture={handlePointerDownCapture}
       onPointerMoveCapture={handlePointerMoveCapture}
-      {...stylex.props(styles.body, hasDetailColumn && styles.withDetail)}
-      style={bodyHeightStyle}
+      {...stylex.props(
+        styles.body,
+        applyFixedHeight && styles.bodyFixedHeight,
+        detail && styles.withDetail
+      )}
     >
       <div {...stylex.props(styles.withDetailList)}>{list}</div>
-      {detail ? (
-        <CandidateDetailPane detail={detail} />
-      ) : hasDetailColumn ? (
-        <div
-          aria-hidden="true"
-          data-mention-detail-placeholder=""
-          {...stylex.props(styles.detail)}
-        />
-      ) : null}
+      {detail ? <CandidateDetailPane detail={detail} /> : null}
     </div>
   );
 
@@ -1541,13 +1505,6 @@ export function MentionTwoLevelMenu({
     [analyticsBase, postHog, search.length, view?.level]
   );
 
-  // Lock deeper/detail views to the root category list's height so switching
-  // levels, filtering results, or toggling detail panes never shifts vertically.
-  const [rootHeight, setRootHeight] = React.useState<number | null>(null);
-  const handleRootHeightMeasure = React.useCallback((height: number) => {
-    setRootHeight((previous) => (previous === height ? previous : height));
-  }, []);
-
   // Retain the last committed open view while MentionContent runs its close
   // exit transition; only retain when `!open` so an open null-view state never
   // traps a stale menu on screen.
@@ -1555,26 +1512,23 @@ export function MentionTwoLevelMenu({
     view: MentionMenuView;
     detail: MentionCandidateDetail | null;
     reserveDetail: boolean;
+    fixedHeight: boolean;
     showBack: boolean;
-    baselineHeight: number | null;
   };
-  const currentContent: RetainedMenuContent | null = React.useMemo(
-    () =>
-      view
-        ? {
-            view,
-            detail,
-            reserveDetail:
-              !isMobile &&
-              (Boolean(detail) || (view.level === 'category' && Boolean(view.category.hasDetail))),
-            // A category reached through its own trigger has no level above it to go
-            // back to; only the `@` route shows the way out.
-            showBack: view.level === 'category' && trigger === '@',
-            baselineHeight: trigger === '@' ? rootHeight : null,
-          }
-        : null,
-    [detail, isMobile, rootHeight, trigger, view]
-  );
+  const currentContent: RetainedMenuContent | null = React.useMemo(() => {
+    if (!view) return null;
+    const isDetailCategory = view.level === 'category' && Boolean(view.category.hasDetail);
+    const reserveDetail = !isMobile && (Boolean(detail) || isDetailCategory);
+    return {
+      view,
+      detail,
+      reserveDetail,
+      fixedHeight: !isMobile && view.level !== 'categories' && (trigger === '@' || reserveDetail),
+      // A category reached through its own trigger has no level above it to go
+      // back to; only the `@` route shows the way out.
+      showBack: view.level === 'category' && trigger === '@',
+    };
+  }, [detail, isMobile, trigger, view]);
   const [closingContent, setClosingContent] = React.useState<RetainedMenuContent | null>(null);
   React.useLayoutEffect(() => {
     if (open) {
@@ -1583,7 +1537,6 @@ export function MentionTwoLevelMenu({
   }, [currentContent, open]);
   const handleExitComplete = React.useCallback(() => {
     setClosingContent(null);
-    setRootHeight(null);
   }, []);
 
   const displayContent = open ? currentContent : closingContent;
@@ -1618,10 +1571,8 @@ export function MentionTwoLevelMenu({
         onCategoryNavigate={activateCategory}
         onCandidateSelect={handleCandidateSelect}
         onViewCommitted={open ? applyInitialHighlight : undefined}
-        onRootHeightMeasure={open ? handleRootHeightMeasure : undefined}
-        baselineHeight={displayContent.baselineHeight}
+        fixedHeight={displayContent.fixedHeight}
         detail={displayContent.detail}
-        reserveDetail={displayContent.reserveDetail}
         docked={isMobile}
       />
     </MentionContent>

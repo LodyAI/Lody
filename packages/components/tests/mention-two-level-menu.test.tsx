@@ -993,23 +993,8 @@ describe('MentionTwoLevelMenu navigation highlight and motion', () => {
     expect(highlightedOptionText()).toBe('Issues');
   });
 
-  it('locks second-level views to the root category list height', () => {
+  it('applies the fixed desktop height to second-level views without locking the root category list', () => {
     const categories = makeFullCategories();
-    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
-      function (this: HTMLElement) {
-        return {
-          x: 0,
-          y: 0,
-          left: 0,
-          top: 0,
-          width: 200,
-          height: 196,
-          right: 200,
-          bottom: 196,
-          toJSON: () => ({}),
-        };
-      }
-    );
 
     act(() => {
       root?.render(<MenuHarness categories={categories} />);
@@ -1020,23 +1005,19 @@ describe('MentionTwoLevelMenu navigation highlight and motion', () => {
 
     const bodyNode = () =>
       document.querySelector<HTMLElement>('[data-slot="mention-surface"] > div');
-    // Root list itself stays unconstrained so it measures naturally.
-    expect(bodyNode()?.style.minHeight).toBe('');
-    expect(bodyNode()?.style.height).toBe('');
+    // Root list itself stays unconstrained so it sizes to the enabled categories.
+    expect(bodyNode()?.hasAttribute('data-mention-fixed-height')).toBe(false);
 
-    // Entering Issues sets a viewport-safe 196px minimum baseline height without capping taller lists.
+    // Entering Issues locks to the standard fixed panel height.
     pressKey(input, 'ArrowDown');
     pressKey(input, 'Enter');
     expect(latest.inputValue).toBe('@issue:');
-    expect(bodyNode()?.style.minHeight).toBe(
-      'min(196px, calc(var(--mention-available-height, 100vh) - 10px))'
-    );
-    expect(bodyNode()?.style.height).toBe('');
+    expect(bodyNode()?.hasAttribute('data-mention-fixed-height')).toBe(true);
 
-    // Returning to root drops the inline minHeight while retaining the measurement.
+    // Returning to root drops the fixed height lock.
     pressKey(input, 'Backspace');
     expect(latest.inputValue).toBe('@');
-    expect(bodyNode()?.style.minHeight).toBe('');
+    expect(bodyNode()?.hasAttribute('data-mention-fixed-height')).toBe(false);
   });
 
   it('keeps file folder drill-downs inside Files with symmetric ArrowLeft/ArrowRight navigation', () => {
@@ -1201,78 +1182,7 @@ describe('MentionTwoLevelMenu navigation highlight and motion', () => {
     expect(highlightedOptionText()).toBe('Issues');
   });
 
-  it('clamps short root heights to the 168px minimum floor on second-level views', () => {
-    const categories = makeCategories();
-    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
-      function (this: HTMLElement) {
-        return {
-          x: 0,
-          y: 0,
-          left: 0,
-          top: 0,
-          width: 200,
-          height: 56,
-          right: 200,
-          bottom: 56,
-          toJSON: () => ({}),
-        };
-      }
-    );
-
-    act(() => {
-      root?.render(<MenuHarness categories={categories} />);
-    });
-    const input = composerIn(container!);
-    input.focus();
-    input.setSelectionRange(1, 1);
-
-    const bodyNode = () =>
-      document.querySelector<HTMLElement>('[data-slot="mention-surface"] > div');
-    pressKey(input, 'ArrowDown');
-    pressKey(input, 'Enter');
-    expect(latest.inputValue).toBe('@issue:');
-    expect(bodyNode()?.style.minHeight).toBe(
-      'min(168px, calc(var(--mention-available-height, 100vh) - 10px))'
-    );
-    expect(bodyNode()?.style.height).toBe('');
-  });
-
-  it('caps tall root heights at 240px on second-level views', () => {
-    const categories = makeCategories();
-    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
-      function (this: HTMLElement) {
-        return {
-          x: 0,
-          y: 0,
-          left: 0,
-          top: 0,
-          width: 220,
-          height: 310,
-          right: 220,
-          bottom: 310,
-          toJSON: () => ({}),
-        };
-      }
-    );
-
-    act(() => {
-      root?.render(<MenuHarness categories={categories} />);
-    });
-    const input = composerIn(container!);
-    input.focus();
-    input.setSelectionRange(1, 1);
-
-    const bodyNode = () =>
-      document.querySelector<HTMLElement>('[data-slot="mention-surface"] > div');
-    pressKey(input, 'ArrowDown');
-    pressKey(input, 'Enter');
-    expect(latest.inputValue).toBe('@issue:');
-    expect(bodyNode()?.style.minHeight).toBe(
-      'min(240px, calc(var(--mention-available-height, 100vh) - 10px))'
-    );
-  });
-
-  it('keeps the split detail column reserved for detail categories while loading or filtered empty', () => {
+  it('keeps the 536x280 detail frame steady across loading, loaded, and filtered-empty states without an empty divider', () => {
     let skillStatus: 'loading' | 'ready' = 'loading';
     const makeAsyncCategories = (): MentionCategory[] => [
       {
@@ -1307,29 +1217,33 @@ describe('MentionTwoLevelMenu navigation highlight and motion', () => {
     input.setSelectionRange(1, 1);
 
     const surfaceNode = () => document.querySelector<HTMLElement>('[data-slot="mention-surface"]');
+    const bodyNode = () =>
+      document.querySelector<HTMLElement>('[data-slot="mention-surface"] > div');
     const rootClass = surfaceNode()?.className;
 
-    // Enter Skills while still loading: reserves the right detail placeholder and status live region.
+    // Enter Skills while still loading: reserves the 536px width & fixed 280px height,
+    // centers Loading… with role="status", and omits an empty right detail column.
     pressKey(input, 'Enter');
     expect(latest.inputValue).toBe('@skill:');
     const loadingClass = surfaceNode()?.className;
     expect(loadingClass).not.toBe(rootClass);
-    expect(document.querySelector('[data-mention-detail-placeholder]')).not.toBeNull();
+    expect(bodyNode()?.hasAttribute('data-mention-fixed-height')).toBe(true);
+    expect(document.querySelector('[data-mention-detail]')).toBeNull();
     expect(document.querySelector('[role="status"]')?.textContent).toContain('Loading');
 
-    // Data settles: same surface width class, placeholder replaced by real detail pane.
+    // Data settles: exact same surface width class and fixed height; real detail pane mounts.
     skillStatus = 'ready';
     act(() => {
       root?.render(<MenuHarness categories={makeAsyncCategories()} />);
     });
     expect(surfaceNode()?.className).toBe(loadingClass);
+    expect(bodyNode()?.hasAttribute('data-mention-fixed-height')).toBe(true);
     expect(document.querySelector('[data-mention-detail]')).not.toBeNull();
-    expect(document.querySelector('[data-mention-detail-placeholder]')).toBeNull();
 
-    // Filtering to zero matches preserves the same split width class and placeholder.
+    // Filtering to zero matches keeps the same width & height without showing an empty right pane.
     input.edit('@skill:zzz', 10);
     expect(surfaceNode()?.className).toBe(loadingClass);
-    expect(document.querySelector('[data-mention-detail-placeholder]')).not.toBeNull();
+    expect(bodyNode()?.hasAttribute('data-mention-fixed-height')).toBe(true);
     expect(document.querySelector('[data-mention-detail]')).toBeNull();
   });
 });
