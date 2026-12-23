@@ -531,23 +531,6 @@ impl AppCommand {
                 | Self::ReportPreviewCandidate { .. }
         )
     }
-
-    pub fn is_new_remote_dispatch(&self, caller: &VerifiedPrincipal) -> bool {
-        caller.is_remote()
-            && matches!(
-                self,
-                Self::CreateSession { .. }
-                    | Self::SendChat { .. }
-                    | Self::SteerTurn { .. }
-                    | Self::McpSessionCreate { .. }
-                    | Self::McpSessionChat { .. }
-                    | Self::ProposeSchedule { .. }
-                    | Self::ProposeScheduleEdit { .. }
-                    | Self::AutomationRegister { .. }
-                    | Self::AutomationRun { .. }
-                    | Self::AutomationConfigure { .. }
-            )
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1058,11 +1041,7 @@ impl SessionSteerRpcOutcome {
     }
 }
 
-pub fn enforce_command_policy(
-    caller: &VerifiedPrincipal,
-    cmd: &AppCommand,
-    entitlement: Option<&EntitlementStatus>,
-) -> PortResult<()> {
+pub fn enforce_command_policy(caller: &VerifiedPrincipal, cmd: &AppCommand) -> PortResult<()> {
     if cmd.requires_local_host_authority() && !caller.has_local_host_authority() {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -1186,12 +1165,6 @@ pub fn enforce_command_policy(
             }
             _ => {}
         }
-    }
-
-    if cmd.is_new_remote_dispatch(caller)
-        && let Some(EntitlementStatus::ExpiredReadOnly { reason }) = entitlement
-    {
-        return Err(PortError::entitlement_read_only(reason.clone()));
     }
 
     Ok(())

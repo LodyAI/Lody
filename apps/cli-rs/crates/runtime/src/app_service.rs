@@ -20,7 +20,7 @@ use crate::{
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, LocalProjectId,
     McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, SessionId, TerminalEventSink,
-    UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
+    UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
 };
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
@@ -106,7 +106,7 @@ impl ApplicationService for DaemonRuntime {
 
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
         if matches!(cmd, AppCommand::DeliverSessionInbox { .. }) {
-            self.enforce_command_policy_for_workspace(caller, &cmd)?;
+            enforce_command_policy(caller, &cmd)?;
             let AppCommand::DeliverSessionInbox { req } = cmd else {
                 unreachable!();
             };

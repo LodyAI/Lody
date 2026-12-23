@@ -1670,20 +1670,13 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         MachineAccessDecision, ProfileId, StreamsSyncToken, WellKnownDiscoveryDocument,
     };
 
-    struct ExpiredEntitlement {
-        unreachable: Arc<std::sync::atomic::AtomicBool>,
-    }
-    impl EntitlementPort for ExpiredEntitlement {
+    struct UnaskedEntitlement;
+    impl EntitlementPort for UnaskedEntitlement {
         fn workspace_entitlement(
             &self,
             _workspace_id: &WorkspaceId,
         ) -> PortResult<EntitlementStatus> {
-            if self.unreachable.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(PortError::new(PortErrorKind::Unavailable, "offline"));
-            }
-            Ok(EntitlementStatus::ExpiredReadOnly {
-                reason: "subscription expired".to_string(),
-            })
+            panic!("a remote dispatch must not ask for the plan")
         }
     }
 
@@ -1712,12 +1705,12 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         }
     }
 
-    struct ExpiredBackend {
+    struct BillingBackend {
         profile: BackendProfile,
         cp: StubControlPlane,
-        ent: ExpiredEntitlement,
+        ent: UnaskedEntitlement,
     }
-    impl BackendPort for ExpiredBackend {
+    impl BackendPort for BillingBackend {
         fn profile(&self) -> &BackendProfile {
             &self.profile
         }
@@ -1806,8 +1799,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
     let inbox = Arc::new(RecordingInbox::default());
     let history = Arc::new(MemoryHistory::default());
     let history_check = Arc::clone(&history);
-    let plan_unreachable = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let backend = Arc::new(ExpiredBackend {
+    let backend = Arc::new(BillingBackend {
         profile: BackendProfile {
             profile_id: ProfileId("prof_pol".to_string()),
             server_origin: "https://cloud.example.test".to_string(),
@@ -1828,9 +1820,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
             network: BackendNetworkPolicy::default(),
         },
         cp: StubControlPlane,
-        ent: ExpiredEntitlement {
-            unreachable: Arc::clone(&plan_unreachable),
-        },
+        ent: UnaskedEntitlement,
     });
 
     let runtime = DaemonRuntime::with_settling_timeout(
@@ -1909,48 +1899,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
     )
     .expect("seed pending_apply guard entry");
 
-    // 1. Remote principals are blocked by ExpiredReadOnly entitlement policy (including wildcard ws).
-    let remote_connected = VerifiedPrincipal::ConnectedMember {
-        profile_id: ProfileId("prof_pol".to_string()),
-        user_id: UserId("u_remote".to_string()),
-    };
-    let err_conn = runtime
-        .steer_session_rpc(
-            &remote_connected,
-            &ws,
-            &sid,
-            None,
-            make_turn(
-                "steer-guard-pending-apply",
-                "must-not-run-when-rejected",
-                Some("u_remote"),
-            ),
-        )
-        .expect_err("expired entitlement must block remote ConnectedMember steer");
-    assert_eq!(err_conn.kind, PortErrorKind::EntitlementReadOnly);
-
-    let remote_encrypted = VerifiedPrincipal::EncryptedMember {
-        profile_id: ProfileId("prof_pol".to_string()),
-        account_id: UserId("u_remote".to_string()),
-        execution_user_id: UserId("e2ee-member:u_remote".to_string()),
-        device_pubkey_hex: "00".to_string(),
-    };
-    let err_enc_wild = runtime
-        .steer_session_rpc(
-            &remote_encrypted,
-            &WorkspaceId("*".to_string()),
-            &sid,
-            None,
-            make_turn(
-                "steer-guard-pending-apply",
-                "must-not-run-when-rejected",
-                Some("u_remote"),
-            ),
-        )
-        .expect_err("expired entitlement must block remote EncryptedMember even via wildcard ws");
-    assert_eq!(err_enc_wild.kind, PortErrorKind::EntitlementReadOnly);
-
-    // 2. Cross-workspace and wrong-machine AgentSession principals are rejected fail-closed.
+    // 1. Cross-workspace and wrong-machine AgentSession principals are rejected fail-closed.
     let agent_wrong_ws = VerifiedPrincipal::AgentSession {
         workspace_id: WorkspaceId("ws_other".to_string()),
         session_id: sid.clone(),
@@ -2036,7 +1985,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         }
     };
 
-    // 3. LocalHost remains usable on ExpiredReadOnly workspace, preserves legitimate userId, and completes idle pending_apply steer.
+    // 2. LocalHost preserves legitimate userId and completes idle pending_apply steer.
     let p_local_legit = acp.prompt_notify.subscribe_next();
     let local_matching = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
@@ -2106,7 +2055,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         }
     };
 
-    // 4. Same-workspace AgentSession completes idle Roost steer and promotes AwaitingHistory cleanly.
+    // 3. Same-workspace AgentSession completes idle Roost steer and promotes AwaitingHistory cleanly.
     let agent_valid = VerifiedPrincipal::AgentSession {
         workspace_id: ws.clone(),
         session_id: sid.clone(),
@@ -2140,7 +2089,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
     });
     wait_roost_assistant_handled("steer-agent-override").await;
 
-    // 5. Verify requester identity resolution across AgentSession, pinned LocalHost, and unpinned LocalHost
+    // 4. Verify requester identity resolution across AgentSession, pinned LocalHost, and unpinned LocalHost
     //    via persisted HistoryTurnRecord.author_user_id on active SessionActor steers.
     let actor_sid = SessionId("sess_d17_actor_id".to_string());
     let local_unpinned = VerifiedPrincipal::LocalHost {
@@ -2256,17 +2205,20 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         "unpinned LocalHost must preserve legitimate original requester userId"
     );
 
-    // 6. A plan that cannot be read does not stop a remote dispatch.
-    plan_unreachable.store(true, std::sync::atomic::Ordering::SeqCst);
+    // 5. A remote member's dispatch goes through without any plan request.
+    let remote_connected = VerifiedPrincipal::ConnectedMember {
+        profile_id: ProfileId("prof_pol".to_string()),
+        user_id: UserId("u_remote".to_string()),
+    };
     runtime
         .steer_session_rpc(
             &remote_connected,
             &ws,
             &sid,
             None,
-            make_turn("steer-remote-offline", "remote offline", Some("u_remote")),
+            make_turn("steer-remote", "remote prompt", Some("u_remote")),
         )
-        .expect("an unreachable plan read must not block a remote steer");
+        .expect("remote member steer");
 
     runtime.shutdown().await;
 }
