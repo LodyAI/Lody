@@ -6,7 +6,8 @@
 //! fed by an in-process `FlockSubscribeChanges { skip_snapshot: true, registers: true }`
 //! stream and by `import_room_delta` fast-paths.
 
-use crate::data_plane::{encode_flock_vv, merge_hlc_into_vv};
+use crate::data_plane::merge_hlc_into_vv;
+use crate::flock_vv::encode_flock_vv;
 use crate::hub::wire_to_value;
 use flock::{ExportBundle, ExportRecord, Hlc, VersionVector as FlockVersionVector};
 use lody_ports::{
