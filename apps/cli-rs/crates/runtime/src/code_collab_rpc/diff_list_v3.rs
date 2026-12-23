@@ -616,7 +616,7 @@ pub(super) fn check_current_baseline_unchanged(
     snap_head: Option<&str>,
 ) -> PortResult<bool> {
     let effective_scope = explicit_scope.unwrap_or(resolved.default_scope);
-    let base_res = files.resolve_v3_diff_base(&resolved.root, effective_scope, None);
+    let base_res = resolved.diff_root().resolve_v3_base(files, effective_scope);
     match (snap_base, base_res) {
         (Some(expected_base), Ok(current)) => {
             Ok(expected_base == current.base && snap_head == Some(current.head.as_str()))
@@ -986,15 +986,15 @@ impl DiffV3Engine<'_> {
     ) -> PortResult<Result<PreparedSnapshot, Box<CodeCollabV3DiffResponse>>> {
         let effective_scope = explicit_scope.unwrap_or(self.root.default_scope);
         let base_res = self
-            .files
-            .resolve_v3_diff_base(&self.root.root, effective_scope, None);
+            .root
+            .diff_root()
+            .resolve_v3_base(self.files, effective_scope);
 
         match base_res {
             Ok(git_base) => {
-                let mut list = match self.files.list_v3_git_changes(
-                    &self.root.root,
-                    &git_base.base,
-                    &git_base.head,
+                let mut list = match self.root.diff_root().list_v3_changes(
+                    self.files,
+                    &git_base,
                     MAX_DIFF_ENTRIES,
                 ) {
                     Ok(list) => list,
@@ -1148,8 +1148,9 @@ impl DiffV3Engine<'_> {
     ) -> PortResult<bool> {
         let effective_scope = explicit_scope.unwrap_or(self.root.default_scope);
         let base_res = self
-            .files
-            .resolve_v3_diff_base(&self.root.root, effective_scope, None);
+            .root
+            .diff_root()
+            .resolve_v3_base(self.files, effective_scope);
         match (snap_base, base_res) {
             (Some(expected_base), Ok(current)) => {
                 Ok(expected_base == current.base && snap_head == Some(current.head.as_str()))
@@ -1176,13 +1177,9 @@ impl DiffV3Engine<'_> {
                 total_items,
             } => {
                 let mut entries = self
-                    .files
-                    .hydrate_v3_git_diff_entries(
-                        &self.root.root,
-                        base,
-                        items,
-                        CODE_COLLAB_DIFF_MAX_RAW_BYTES,
-                    )
+                    .root
+                    .diff_root()
+                    .hydrate_v3_entries(self.files, base, items)
                     .map_err(|e| {
                         Box::new(CodeCollabV3DiffResponse::error(
                             if matches!(e.code, lody_ports::CodeCollabErrorCode::Stale) {

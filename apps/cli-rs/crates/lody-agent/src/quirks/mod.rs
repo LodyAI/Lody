@@ -69,6 +69,10 @@ pub(crate) struct ProviderQuirks {
 }
 
 impl ProviderQuirks {
+    pub(crate) fn provider_id(&self) -> ProviderId {
+        self.provider_id
+    }
+
     pub(crate) fn from_adapter_id(adapter_id: &str) -> Self {
         let (cli_type, agent_type) = adapter_id.split_once(':').unwrap_or(("custom", adapter_id));
         let provider_id = ProviderId::resolve(cli_type, agent_type, None);
@@ -145,9 +149,10 @@ impl ProviderQuirks {
         let mut client_caps = serde_json::Map::new();
         client_caps.insert("terminal".to_string(), json!(terminal));
         client_caps.insert("plan".to_string(), json!({}));
+        let fs_enabled = !include_auth_elicitation;
         client_caps.insert(
             "fs".to_string(),
-            json!({ "readTextFile": false, "writeTextFile": false }),
+            json!({ "readTextFile": fs_enabled, "writeTextFile": fs_enabled }),
         );
         client_caps.insert(
             "session".to_string(),

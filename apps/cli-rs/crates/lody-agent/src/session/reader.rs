@@ -523,18 +523,32 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
                 }
             );
             if let Some(sr) = explicit_stop_reason {
+                let outcome = match st.antigravity_verification_error.take() {
+                    Some(detail) => Err(AcpFailure::AuthRequired {
+                        method_hint: None,
+                        detail: detail.to_string(),
+                    }),
+                    None => Ok(sr.to_string()),
+                };
                 st.apply(ConnEvent::FinishTurn {
                     rpc_id: Some(id_num),
-                    outcome: Ok(sr.to_string()),
+                    outcome,
                 })
                 .ok()
             } else if is_v2 {
                 st.apply(ConnEvent::V2PromptAccepted { rpc_id: id_num })
                     .ok()
             } else {
+                let outcome = match st.antigravity_verification_error.take() {
+                    Some(detail) => Err(AcpFailure::AuthRequired {
+                        method_hint: None,
+                        detail: detail.to_string(),
+                    }),
+                    None => Ok("end_turn".to_string()),
+                };
                 st.apply(ConnEvent::FinishTurn {
                     rpc_id: Some(id_num),
-                    outcome: Ok("end_turn".to_string()),
+                    outcome,
                 })
                 .ok()
             }
@@ -609,6 +623,7 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
                 crate::v2_subagents::translate_v2_child_session_update(
                     subagent_tracker,
                     &mut router_obs.v2_streamed_messages,
+                    &mut router_obs.v2_tool_call_content,
                     &root_sid,
                     child_sid,
                     update,
@@ -639,6 +654,23 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
             if let Some(turn_id) = super::handshake::read_adapter_turn_id(update) {
                 st.last_adapter_turn_id = Some(turn_id);
             }
+            let in_active_turn = !is_opening
+                && matches!(
+                    st.phase,
+                    ConnPhase::InTurn { .. } | ConnPhase::Cancelling { .. }
+                );
+            if in_active_turn
+                && st.quirks.provider_id() == crate::quirks::ProviderId::Antigravity
+                && !st.turn_saw_assistant_output
+                && let Some(msg) = crate::quirks::antigravity::read_verification_error(update)
+            {
+                st.antigravity_verification_error = Some(msg);
+                lody_telemetry::tracing::debug!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    "intercepted Antigravity account verification error"
+                );
+                return;
+            }
             let mut routed = {
                 let super::ConnState {
                     ref mut quirks,
@@ -648,6 +680,21 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
                 route_session_update(quirks, router_obs, &sid_owned, update, is_v2)
             };
 
+            if in_active_turn
+                && routed.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        AcpInboundEvent::MessageChunk { .. }
+                            | AcpInboundEvent::ThoughtChunk { .. }
+                            | AcpInboundEvent::ToolStatus { .. }
+                            | AcpInboundEvent::ToolCallDetail { .. }
+                            | AcpInboundEvent::PlanUpdated { .. }
+                    )
+                })
+            {
+                st.turn_saw_assistant_output = true;
+            }
+
             // Load/resume can replay prior turns before the first prompt. Keep session
             // metadata, but never publish replayed content as output of that prompt.
             if is_opening {
@@ -655,6 +702,7 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
                     !matches!(
                         event,
                         AcpInboundEvent::MessageChunk { .. }
+                            | AcpInboundEvent::PhasedMessageChunk { .. }
                             | AcpInboundEvent::ThoughtChunk { .. }
                             | AcpInboundEvent::ToolStatus { .. }
                             | AcpInboundEvent::ToolCallDetail { .. }
@@ -794,6 +842,75 @@ fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
         tool_call_id,
         title,
         options,
+        meta: params.get("_meta").cloned(),
+    }));
+}
+
+fn handle_elicitation_request(rpc: &RpcChannel, raw_id: Value, params: Value, raw_line: &str) {
+    let rejected_v2_session = {
+        let st = rpc.state.lock();
+        if let Some(req_sid) = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match &st.phase {
+                ConnPhase::Ready {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                }
+                | ConnPhase::InTurn {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                    ..
+                }
+                | ConnPhase::Cancelling {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                    ..
+                } => req_sid != session_id && !st.v2_child_session_ids.contains(req_sid),
+                ConnPhase::Ready {
+                    version: AcpProtocolVersion::V1,
+                    session_id,
+                }
+                | ConnPhase::InTurn {
+                    version: AcpProtocolVersion::V1,
+                    session_id,
+                    ..
+                }
+                | ConnPhase::Cancelling {
+                    version: AcpProtocolVersion::V1,
+                    session_id,
+                    ..
+                } => req_sid != session_id,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    };
+    if rejected_v2_session {
+        rpc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": raw_id,
+            "result": { "action": "decline" },
+        }))
+        .log_warn_if_err("acp.elicitation_decline_reply_write");
+        return;
+    }
+    let request_id = raw_id
+        .as_str()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| raw_id.to_string());
+    let property_order = super::elicitation::extract_requested_schema_property_order(raw_line);
+    // Wall-clock deadline is computed in runtime using injected ClockPort.
+    drop(rpc.apply_and_run(ConnEvent::ElicitationRequested {
+        request_id,
+        raw_id,
+        params,
+        property_order,
+        now_ms: 0,
     }));
 }
 
@@ -851,6 +968,78 @@ fn terminal_unavailable_err(message: impl Into<String>) -> TerminalRpcError {
         code: JSONRPC_UNAVAILABLE_CODE,
         message: message.into(),
         data: None,
+    }
+}
+
+fn handle_fs_request(
+    rpc: &Arc<RpcChannel>,
+    pool: &InboundRpcPool,
+    method: &str,
+    raw_id: Value,
+    params: Value,
+) {
+    let (expected_sid, workdir) = {
+        let st = rpc.state.lock();
+        let sid = match &st.phase {
+            ConnPhase::Ready { session_id, .. }
+            | ConnPhase::InTurn { session_id, .. }
+            | ConnPhase::Cancelling { session_id, .. } => session_id.clone(),
+            ConnPhase::Closing { .. } | ConnPhase::Closed { .. } => {
+                drop(st);
+                write_unavailable_error(rpc, raw_id, "ACP session is closing or closed");
+                return;
+            }
+            _ => {
+                drop(st);
+                write_unavailable_error(rpc, raw_id, "ACP session has not been initialized yet.");
+                return;
+            }
+        };
+        let dir = st
+            .session_workdir
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        (sid, dir)
+    };
+
+    let Some(got_sid) = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        let err = super::client_fs::FsRpcError::invalid_params("Missing or invalid sessionId");
+        rpc.write_json(&json!({ "jsonrpc": "2.0", "id": raw_id, "error": err.to_json() }))
+            .log_warn_if_err("acp.fs_reply_write");
+        return;
+    };
+    if got_sid != expected_sid {
+        let err = super::client_fs::FsRpcError::invalid_params(format!(
+            "Mismatched ACP session. Expected {expected_sid} but got {got_sid}"
+        ));
+        rpc.write_json(&json!({ "jsonrpc": "2.0", "id": raw_id, "error": err.to_json() }))
+            .log_warn_if_err("acp.fs_reply_write");
+        return;
+    }
+
+    let is_write = method == "fs/write_text_file";
+    let rpc_clone = Arc::clone(rpc);
+    let reply_id = raw_id.clone();
+    if let Err(msg) = pool.dispatch(move || {
+        let outcome = if is_write {
+            super::client_fs::handle_write_text_file(&workdir, &params)
+        } else {
+            super::client_fs::handle_read_text_file(&workdir, &params)
+        };
+        let reply = match outcome {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": reply_id, "result": result }),
+            Err(err) => json!({ "jsonrpc": "2.0", "id": reply_id, "error": err.to_json() }),
+        };
+        rpc_clone
+            .write_json(&reply)
+            .log_warn_if_err("acp.fs_reply_write");
+    }) {
+        write_unavailable_error(rpc, raw_id, msg);
     }
 }
 
@@ -1121,6 +1310,17 @@ fn run_stdout_reader_with_limit<R: BufRead>(
 
         match normalized_method {
             "session/update" => handle_session_update(rpc, &params),
+            "lody/session/usage_update" => {
+                rpc.sink
+                    .on_acp_event(AcpInboundEvent::SessionUsageUpdated { payload: params });
+            }
+            "lody/rate_limits/update" => {
+                let rate_limits = crate::rate_limits::extract_rate_limits_array(&params);
+                if !rate_limits.is_empty() {
+                    rpc.sink
+                        .on_acp_event(AcpInboundEvent::RateLimitsUpdated { rate_limits });
+                }
+            }
             "lody/session/activity_update" => {
                 let maybe_activity = {
                     let st = rpc.state.lock();
@@ -1180,13 +1380,13 @@ fn run_stdout_reader_with_limit<R: BufRead>(
                             write_unavailable_error(rpc, raw_id, err_msg);
                         }
                     } else {
-                        rpc.write_json(&json!({
-                            "jsonrpc": "2.0",
-                            "id": raw_id,
-                            "result": { "action": "decline" },
-                        }))
-                        .log_warn_if_err("acp.elicitation_decline_reply_write");
+                        handle_elicitation_request(rpc, raw_id, params, trimmed);
                     }
+                }
+            }
+            "fs/read_text_file" | "fs/write_text_file" => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    handle_fs_request(rpc, pool, normalized_method, raw_id, params);
                 }
             }
             "terminal/create"
@@ -1231,1305 +1431,5 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::ConnState;
-    use super::super::process::ProcessSupervisor;
-    use super::super::terminal::AcpTerminalManager;
-    use super::*;
-    use lody_ports::{AcpEventSink, AcpUserAction, ErrorDisposition, PortError, PortErrorKind};
-    use parking_lot::Mutex;
-    use std::collections::BTreeMap;
-    use std::io::Read;
-    use std::path::Path;
-    use std::sync::atomic::AtomicU64;
-
-    struct RecordingSink {
-        events: Mutex<Vec<AcpInboundEvent>>,
-    }
-
-    impl RecordingSink {
-        fn new() -> Self {
-            Self {
-                events: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl AcpEventSink for RecordingSink {
-        fn on_acp_event(&self, event: AcpInboundEvent) {
-            self.events.lock().push(event);
-        }
-    }
-
-    /// Streams a huge single line (> `MAX_ACP_STDOUT_LINE_BYTES`) followed by a valid
-    /// JSON-RPC notification without pre-allocating 32+ MiB in the test itself.
-    struct StreamingOversizedThenValid {
-        remaining_oversized: usize,
-        newline_emitted: bool,
-        tail: Vec<u8>,
-        tail_pos: usize,
-    }
-
-    impl Read for StreamingOversizedThenValid {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.remaining_oversized > 0 {
-                let n = self.remaining_oversized.min(buf.len());
-                buf[..n].fill(b'x');
-                self.remaining_oversized -= n;
-                return Ok(n);
-            }
-            if !self.newline_emitted {
-                buf[0] = b'\n';
-                self.newline_emitted = true;
-                return Ok(1);
-            }
-            if self.tail_pos < self.tail.len() {
-                let rem = &self.tail[self.tail_pos..];
-                let n = rem.len().min(buf.len());
-                buf[..n].copy_from_slice(&rem[..n]);
-                self.tail_pos += n;
-                return Ok(n);
-            }
-            Ok(0)
-        }
-    }
-
-    fn spawn_idle_rpc(
-        with_terminal: bool,
-    ) -> (Arc<RpcChannel>, Arc<RecordingSink>, tempfile::TempDir) {
-        let temp = tempfile::tempdir().unwrap();
-        let (supervisor, _stdout) = ProcessSupervisor::spawn(
-            Path::new("node"),
-            &["-e".to_string(), "process.stdin.resume()".to_string()],
-            Some(temp.path()),
-            &BTreeMap::new(),
-            "test-reader",
-        )
-        .expect("spawn idle node child");
-        let state = Arc::new(Mutex::new(ConnState::new("test-reader")));
-        let sink = Arc::new(RecordingSink::new());
-        let tm = with_terminal.then(|| {
-            Arc::new(AcpTerminalManager::new(
-                temp.path().to_path_buf(),
-                BTreeMap::new(),
-            ))
-        });
-        let rpc = RpcChannel::new_with_terminal(supervisor, state, Arc::clone(&sink) as _, tm);
-        (rpc, sink, temp)
-    }
-
-    #[test]
-    fn oversized_stdout_line_is_rejected_boundedly_and_reader_continues() {
-        let (rpc, sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::Ready {
-                version: AcpProtocolVersion::V1,
-                session_id: "sess-bound".to_string(),
-            };
-        }
-
-        let valid_tail = format!(
-            "{}\n",
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "sess-bound",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "survived-oversized" }
-                    }
-                }
-            })
-        );
-        let stream = StreamingOversizedThenValid {
-            remaining_oversized: MAX_ACP_STDOUT_LINE_BYTES + 4096,
-            newline_emitted: false,
-            tail: valid_tail.into_bytes(),
-            tail_pos: 0,
-        };
-        let pool = InboundRpcPool::new();
-        run_stdout_reader_with_limit(
-            BufReader::new(stream),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        drop(pool);
-        rpc.shutdown();
-
-        let events = sink.events.lock();
-        assert!(
-            events.iter().any(|ev| matches!(
-                ev,
-                AcpInboundEvent::MessageChunk { text } if text == "survived-oversized"
-            )),
-            "reader must reject oversized frame without OOM and continue to subsequent frames: {events:?}"
-        );
-    }
-
-    #[test]
-    fn inbound_rpc_pool_bounds_os_threads_under_concurrent_burst() {
-        let pool = InboundRpcPool::new();
-        let completed = Arc::new(AtomicU64::new(0));
-        let (gate_tx, gate_rx) = mpsc::channel::<()>();
-        let gate_rx = Arc::new(Mutex::new(gate_rx));
-
-        for _ in 0..32 {
-            let done = Arc::clone(&completed);
-            let rx = Arc::clone(&gate_rx);
-            pool.dispatch(move || {
-                let closed = rx.lock().recv().is_err();
-                assert!(closed);
-                done.fetch_add(1, Ordering::SeqCst);
-            })
-            .expect("dispatch within queue budget");
-            assert!(
-                pool.active_worker_count() <= MAX_INBOUND_RPC_WORKERS,
-                "active workers {} exceeded cap {}",
-                pool.active_worker_count(),
-                MAX_INBOUND_RPC_WORKERS
-            );
-        }
-        drop(gate_tx);
-
-        for _ in 0..200 {
-            if completed.load(Ordering::SeqCst) == 32 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(completed.load(Ordering::SeqCst), 32);
-        assert!(pool.active_worker_count() <= MAX_INBOUND_RPC_WORKERS);
-    }
-
-    #[test]
-    fn acp_invalid_params_and_unavailable_classify_distinctly() {
-        // 1. Outbound JSON-RPC -32602 (InvalidParams) -> ClientInvalid / InvalidInput / Report (not Retry).
-        let (rpc, _sink, _temp) = spawn_idle_rpc(true);
-        let (tx_invalid, rx_invalid) = mpsc::channel();
-        let (tx_unavail, rx_unavail) = mpsc::channel();
-        {
-            let mut st = rpc.state.lock();
-            st.pending_rpc.waiters.insert(
-                RpcId::Uint(10),
-                super::super::rpc::PendingRpcWaiter {
-                    method: "session/set_mode".to_string(),
-                    tx: tx_invalid,
-                },
-            );
-            st.pending_rpc.waiters.insert(
-                RpcId::Uint(11),
-                super::super::rpc::PendingRpcWaiter {
-                    method: "session/set_mode".to_string(),
-                    tx: tx_unavail,
-                },
-            );
-        }
-
-        handle_rpc_response(
-            &rpc,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 10,
-                "error": { "code": JSONRPC_INVALID_PARAMS_CODE, "message": "Invalid modeId" }
-            }),
-        );
-        handle_rpc_response(
-            &rpc,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 11,
-                "error": { "code": JSONRPC_UNAVAILABLE_CODE, "message": "Backend unavailable" }
-            }),
-        );
-
-        let invalid_fail = rx_invalid.recv().unwrap().unwrap_err();
-        assert_eq!(invalid_fail.port_kind(), PortErrorKind::InvalidInput);
-        assert_eq!(invalid_fail.disposition(), ErrorDisposition::ClientInvalid);
-        assert_eq!(invalid_fail.user_action(), AcpUserAction::Report);
-        let invalid_port: PortError = invalid_fail.into();
-        assert_eq!(invalid_port.kind, PortErrorKind::InvalidInput);
-        assert_eq!(invalid_port.disposition, ErrorDisposition::ClientInvalid);
-
-        let unavail_fail = rx_unavail.recv().unwrap().unwrap_err();
-        assert_eq!(
-            unavail_fail.disposition(),
-            ErrorDisposition::Retryable {
-                retry_after_ms: None
-            }
-        );
-        assert_eq!(unavail_fail.user_action(), AcpUserAction::Retry);
-
-        // 2. Steer response: -32602 InvalidParams -> NotApplied; -32005 Unavailable -> Unknown.
-        let (steer_tx_bad, steer_rx_bad) = mpsc::channel();
-        let (steer_tx_unavail, steer_rx_unavail) = mpsc::channel();
-        {
-            let mut st = rpc.state.lock();
-            st.steer_waiters.waiters.insert(
-                "s-bad".to_string(),
-                SteerWaiter {
-                    session_id: "sess-1".to_string(),
-                    applied_notification_method: "steer/applied".to_string(),
-                    rpc_id: 20,
-                    target_prompt_id: 1,
-                    is_prompt_transport: false,
-                    submission_settled: false,
-                    turn_completed: false,
-                    verdict_tx: steer_tx_bad,
-                },
-            );
-            st.steer_waiters.waiters.insert(
-                "s-unavail".to_string(),
-                SteerWaiter {
-                    session_id: "sess-1".to_string(),
-                    applied_notification_method: "steer/applied".to_string(),
-                    rpc_id: 21,
-                    target_prompt_id: 1,
-                    is_prompt_transport: false,
-                    submission_settled: false,
-                    turn_completed: false,
-                    verdict_tx: steer_tx_unavail,
-                },
-            );
-        }
-        assert!(handle_steer_rpc_response(
-            &rpc,
-            20,
-            &json!({ "jsonrpc": "2.0", "id": 20, "error": { "code": JSONRPC_INVALID_PARAMS_CODE, "message": "bad steer" } })
-        ));
-        assert!(handle_steer_rpc_response(
-            &rpc,
-            21,
-            &json!({ "jsonrpc": "2.0", "id": 21, "error": { "code": JSONRPC_UNAVAILABLE_CODE, "message": "busy" } })
-        ));
-        assert_eq!(
-            steer_rx_bad.recv().unwrap().unwrap(),
-            SteerVerdict::NotApplied
-        );
-        assert_eq!(
-            steer_rx_unavail.recv().unwrap().unwrap(),
-            SteerVerdict::Unknown
-        );
-
-        // 3. Inbound terminal/create when session is Closing -> Unavailable (-32005), not InvalidParams (-32602);
-        //    mismatched sessionId while Ready -> InvalidParams (-32602).
-        let (cap_tx, cap_rx) = mpsc::channel::<String>();
-        let cap_script = r#"
-import readline from "node:readline";
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  if (line.trim()) process.stdout.write("ECHO:" + line + "\n");
-});
-"#;
-        let temp_cap = tempfile::tempdir().unwrap();
-        let cap_path = temp_cap.path().join("echo.mjs");
-        std::fs::write(&cap_path, cap_script).unwrap();
-        let (sup_cap, stdout_cap) = ProcessSupervisor::spawn(
-            Path::new("node"),
-            &[cap_path.to_string_lossy().into_owned()],
-            Some(temp_cap.path()),
-            &BTreeMap::new(),
-            "test-err-class",
-        )
-        .unwrap();
-        drop(thread::spawn(move || {
-            let mut rdr = BufReader::new(stdout_cap);
-            let mut line = String::new();
-            while rdr.read_line(&mut line).unwrap_or(0) > 0 {
-                if let Some(rest) = line.trim().strip_prefix("ECHO:") {
-                    drop(cap_tx.send(rest.to_string()));
-                }
-                line.clear();
-            }
-        }));
-        let state_cap = Arc::new(Mutex::new(ConnState::new("test-err-class")));
-        let tm_cap = Arc::new(AcpTerminalManager::new(
-            temp_cap.path().to_path_buf(),
-            BTreeMap::new(),
-        ));
-        let rpc_cap = RpcChannel::new_with_terminal(
-            sup_cap,
-            state_cap,
-            Arc::new(RecordingSink::new()),
-            Some(tm_cap),
-        );
-        let pool = InboundRpcPool::new();
-
-        {
-            let mut st = rpc_cap.state.lock();
-            st.phase = ConnPhase::Closing {
-                version: Some(AcpProtocolVersion::V1),
-                session_id: Some("sess-1".to_string()),
-                was_in_flight: false,
-            };
-        }
-        handle_terminal_request(
-            &rpc_cap,
-            &pool,
-            "terminal/create",
-            json!(101),
-            json!({ "sessionId": "sess-1", "command": "echo" }),
-        );
-        let closing_reply: Value =
-            serde_json::from_str(&cap_rx.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
-        assert_eq!(closing_reply["error"]["code"], JSONRPC_UNAVAILABLE_CODE);
-
-        {
-            let mut st = rpc_cap.state.lock();
-            st.phase = ConnPhase::Ready {
-                version: AcpProtocolVersion::V1,
-                session_id: "sess-1".to_string(),
-            };
-        }
-        handle_terminal_request(
-            &rpc_cap,
-            &pool,
-            "terminal/create",
-            json!(102),
-            json!({ "sessionId": "wrong-sess", "command": "echo" }),
-        );
-        let mismatch_reply: Value =
-            serde_json::from_str(&cap_rx.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
-        assert_eq!(mismatch_reply["error"]["code"], JSONRPC_INVALID_PARAMS_CODE);
-
-        drop(pool);
-        rpc_cap.shutdown();
-        rpc.shutdown();
-    }
-
-    #[test]
-    fn subagents_event_notifications_emit_inbound_events_and_enforce_terminal_monotonicity() {
-        let (rpc, sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::Ready {
-                version: AcpProtocolVersion::V1,
-                session_id: "sess-sub-1".to_string(),
-            };
-            st.advertises_subagent_events = true;
-        }
-        let frames = [
-            json!({
-                "jsonrpc": "2.0",
-                "method": "_lody/subagents/event",
-                "params": {
-                    "version": 1,
-                    "sessionId": "sess-sub-1",
-                    "runId": "run-1",
-                    "type": "snapshot",
-                    "snapshot": { "state": "running", "name": "worker" }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "_lody/subagents/event",
-                "params": {
-                    "version": 1,
-                    "sessionId": "sess-sub-1",
-                    "runId": "run-1",
-                    "type": "snapshot",
-                    "snapshot": { "state": "cancelled", "name": "worker", "reason": { "code": "user_cancelled", "message": "Cancelled by user" } }
-                }
-            }),
-            // Regression after terminal cancelled must be ignored.
-            json!({
-                "jsonrpc": "2.0",
-                "method": "_lody/subagents/event",
-                "params": {
-                    "version": 1,
-                    "sessionId": "sess-sub-1",
-                    "runId": "run-1",
-                    "type": "snapshot",
-                    "snapshot": { "state": "running", "name": "worker" }
-                }
-            }),
-        ];
-        let mut wire = String::new();
-        for f in &frames {
-            wire.push_str(&serde_json::to_string(f).unwrap());
-            wire.push('\n');
-        }
-        let pool = InboundRpcPool::new();
-        run_stdout_reader_with_limit(
-            BufReader::new(wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        drop(pool);
-        emit_disconnected_subagents(&rpc);
-        let events = sink.events.lock();
-        assert_eq!(events.len(), 2);
-        match &events[1] {
-            AcpInboundEvent::SubagentEvent { event } => {
-                assert_eq!(event["runId"], "run-1");
-                assert_eq!(event["snapshot"]["state"], "cancelled");
-            }
-            other => panic!("expected SubagentEvent, got {other:?}"),
-        }
-        rpc.shutdown();
-    }
-
-    #[test]
-    fn opening_phase_drops_replayed_subagent_output_but_seeds_running_snapshot() {
-        let (rpc, sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::Opening {
-                version: AcpProtocolVersion::V1,
-                supports_load: true,
-                supports_resume: true,
-            };
-            st.advertises_subagent_events = true;
-        }
-        let replay_frames = [
-            json!({
-                "jsonrpc": "2.0",
-                "method": "_lody/subagents/event",
-                "params": {
-                    "version": 1,
-                    "sessionId": "sess-load-1",
-                    "runId": "run-live",
-                    "type": "snapshot",
-                    "snapshot": { "state": "running", "name": "worker" }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "_lody/subagents/event",
-                "params": {
-                    "version": 1,
-                    "sessionId": "sess-load-1",
-                    "runId": "run-live",
-                    "type": "output",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "replayed-text-must-not-duplicate" }
-                    }
-                }
-            }),
-        ];
-        let mut wire = String::new();
-        for f in &replay_frames {
-            wire.push_str(&serde_json::to_string(f).unwrap());
-            wire.push('\n');
-        }
-        let pool = InboundRpcPool::new();
-        run_stdout_reader_with_limit(
-            BufReader::new(wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        assert!(
-            sink.events.lock().is_empty(),
-            "replayed events during Opening must not be emitted"
-        );
-
-        // Transition to Ready and send live output + cancel for the still-running run.
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::Ready {
-                version: AcpProtocolVersion::V1,
-                session_id: "sess-load-1".to_string(),
-            };
-        }
-        let live_frames = [
-            json!({
-                "jsonrpc": "2.0",
-                "method": "_lody/subagents/event",
-                "params": {
-                    "version": 1,
-                    "sessionId": "sess-load-1",
-                    "runId": "run-live",
-                    "type": "output",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "live-chunk" }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "_lody/subagents/event",
-                "params": {
-                    "version": 1,
-                    "sessionId": "sess-load-1",
-                    "runId": "run-live",
-                    "type": "snapshot",
-                    "snapshot": { "state": "cancelled", "name": "worker" }
-                }
-            }),
-        ];
-        let mut live_wire = String::new();
-        for f in &live_frames {
-            live_wire.push_str(&serde_json::to_string(f).unwrap());
-            live_wire.push('\n');
-        }
-        run_stdout_reader_with_limit(
-            BufReader::new(live_wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        drop(pool);
-        let events = sink.events.lock();
-        assert_eq!(events.len(), 2);
-        match &events[0] {
-            AcpInboundEvent::SubagentEvent { event } => {
-                assert_eq!(event["update"]["content"]["text"], "live-chunk");
-            }
-            other => panic!("expected live output SubagentEvent, got {other:?}"),
-        }
-        match &events[1] {
-            AcpInboundEvent::SubagentEvent { event } => {
-                assert_eq!(event["snapshot"]["state"], "cancelled");
-            }
-            other => panic!("expected cancelled SubagentEvent, got {other:?}"),
-        }
-        rpc.shutdown();
-    }
-
-    #[test]
-    fn v2_child_session_lifecycle_stream_tools_cancel_and_disconnect() {
-        let (rpc, sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::InTurn {
-                version: AcpProtocolVersion::V2,
-                session_id: "root-v2".to_string(),
-                prompt_rpc_id: 1,
-                v2_prompt_accepted: true,
-            };
-        }
-        let frames = [
-            // 1. Parent announces child session
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "subagent_update",
-                        "sessionId": "child-1",
-                        "title": "Code explorer",
-                        "state": { "state": "running" },
-                        "capabilities": { "cancel": {} }
-                    }
-                }
-            }),
-            // 2. Child streams text, thought, tool call, and plan
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "child-1",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "messageId": "m-1",
-                        "content": { "type": "text", "text": "Inspecting repo" }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "child-1",
-                    "update": {
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": "tc-child-1",
-                        "title": "Read Cargo.toml",
-                        "status": "completed"
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "child-1",
-                    "update": {
-                        "sessionUpdate": "plan_update",
-                        "plan": {
-                            "type": "items",
-                            "entries": [{ "content": "Check crates", "priority": "high", "status": "completed" }]
-                        }
-                    }
-                }
-            }),
-            // 3. Child finishes with completed state
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "child-1",
-                    "update": {
-                        "sessionUpdate": "state_update",
-                        "state": "idle",
-                        "stopReason": "end_turn"
-                    }
-                }
-            }),
-            // 4. Second child cancelled on turn cancel
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "subagent_update",
-                        "sessionId": "child-2",
-                        "title": "Cancelled worker",
-                        "state": { "state": "running" }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "subagent_update",
-                        "sessionId": "child-2",
-                        "state": { "state": "idle", "stopReason": "cancelled" }
-                    }
-                }
-            }),
-            // 5. Third child still running when stdout hits EOF (process exit)
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "subagent_update",
-                        "sessionId": "child-3",
-                        "title": "Interrupted worker",
-                        "state": { "state": "running" }
-                    }
-                }
-            }),
-        ];
-        let mut wire = String::new();
-        for f in &frames {
-            wire.push_str(&serde_json::to_string(f).unwrap());
-            wire.push('\n');
-        }
-        let pool = InboundRpcPool::new();
-        run_stdout_reader_with_limit(
-            BufReader::new(wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        drop(pool);
-        emit_disconnected_subagents(&rpc);
-
-        {
-            let st = rpc.state.lock();
-            assert!(st.v2_child_session_ids.contains("child-1"));
-            assert!(st.v2_child_session_ids.contains("child-2"));
-            assert!(st.v2_child_session_ids.contains("child-3"));
-        }
-
-        let subagent_events: Vec<Value> = sink
-            .events
-            .lock()
-            .iter()
-            .filter_map(|ev| match ev {
-                AcpInboundEvent::SubagentEvent { event } => Some(event.clone()),
-                _ => None,
-            })
-            .collect();
-        // child-1: snapshot(running), output(text), output(tool), output(plan), snapshot(completed)
-        // child-2: snapshot(running), snapshot(cancelled)
-        // child-3: snapshot(running), EOF disconnect snapshot(unknown)
-        assert_eq!(subagent_events.len(), 9, "events={subagent_events:#?}");
-        assert_eq!(subagent_events[0]["runId"], "child-1");
-        assert_eq!(subagent_events[0]["snapshot"]["state"], "running");
-        assert_eq!(subagent_events[0]["snapshot"]["name"], "Code explorer");
-        assert_eq!(subagent_events[0]["snapshot"]["support"]["cancel"], true);
-        assert_eq!(
-            subagent_events[1]["update"]["content"]["text"],
-            "Inspecting repo"
-        );
-        assert_eq!(subagent_events[2]["update"]["toolCallId"], "tc-child-1");
-        assert_eq!(subagent_events[3]["update"]["sessionUpdate"], "plan");
-        assert_eq!(subagent_events[4]["snapshot"]["state"], "completed");
-        assert_eq!(subagent_events[6]["runId"], "child-2");
-        assert_eq!(subagent_events[6]["snapshot"]["state"], "cancelled");
-        assert_eq!(
-            subagent_events[6]["snapshot"]["reason"]["code"],
-            "cancelled"
-        );
-        assert_eq!(subagent_events[8]["runId"], "child-3");
-        assert_eq!(subagent_events[8]["snapshot"]["state"], "unknown");
-        assert_eq!(subagent_events[8]["snapshot"]["outputIncomplete"], true);
-        assert_eq!(
-            subagent_events[8]["snapshot"]["reason"]["code"],
-            "disconnected"
-        );
-        rpc.shutdown();
-    }
-
-    #[test]
-    fn v2_opening_phase_drops_replayed_child_output_but_seeds_running_subagent() {
-        let (rpc, sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::Opening {
-                version: AcpProtocolVersion::V2,
-                supports_load: true,
-                supports_resume: true,
-            };
-        }
-        let replay = [
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "subagent_update",
-                        "sessionId": "child-replayed",
-                        "title": "Still running",
-                        "state": { "state": "running" }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "child-replayed",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "replayed-child-output-dropped" }
-                    }
-                }
-            }),
-        ];
-        let mut wire = String::new();
-        for f in &replay {
-            wire.push_str(&serde_json::to_string(f).unwrap());
-            wire.push('\n');
-        }
-        let pool = InboundRpcPool::new();
-        run_stdout_reader_with_limit(
-            BufReader::new(wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        assert!(
-            sink.events.lock().is_empty(),
-            "replayed V2 child output must not be emitted during Opening"
-        );
-
-        // Transition to Ready and verify post-open live output is accepted.
-        {
-            let mut st = rpc.state.lock();
-            assert!(st.v2_child_session_ids.contains("child-replayed"));
-            st.phase = ConnPhase::Ready {
-                version: AcpProtocolVersion::V2,
-                session_id: "root-v2".to_string(),
-            };
-        }
-        let live = json!({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": "child-replayed",
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": { "type": "text", "text": "live-after-reopen" }
-                }
-            }
-        });
-        let live_wire = format!("{}\n", serde_json::to_string(&live).unwrap());
-        run_stdout_reader_with_limit(
-            BufReader::new(live_wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        drop(pool);
-        let subagent_events: Vec<Value> = sink
-            .events
-            .lock()
-            .iter()
-            .filter_map(|ev| match ev {
-                AcpInboundEvent::SubagentEvent { event } => Some(event.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(subagent_events[0]["runId"], "child-replayed");
-        assert_eq!(
-            subagent_events[0]["update"]["content"]["text"],
-            "live-after-reopen"
-        );
-        rpc.shutdown();
-    }
-
-    #[test]
-    fn v2_child_permission_request_routes_to_user_and_unknown_session_cancels() {
-        let (rpc, sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::InTurn {
-                version: AcpProtocolVersion::V2,
-                session_id: "root-v2".to_string(),
-                prompt_rpc_id: 1,
-                v2_prompt_accepted: true,
-            };
-            st.v2_child_session_ids.insert("child-perm".to_string());
-        }
-        let frames = [
-            // Unknown detached session -> auto-cancelled, never emitted to user.
-            json!({
-                "jsonrpc": "2.0",
-                "id": 77,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "foreign-session",
-                    "subject": { "toolCall": { "toolCallId": "tc-foreign", "title": "Foreign" } },
-                    "options": [{ "optionId": "allow", "kind": "allow_once" }]
-                }
-            }),
-            // Known child session -> reaches user with exact request id 78.
-            json!({
-                "jsonrpc": "2.0",
-                "id": 78,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "child-perm",
-                    "subject": { "toolCall": { "toolCallId": "tc-child", "title": "Run tests" } },
-                    "options": [{ "optionId": "allow_once", "kind": "allow_once" }]
-                }
-            }),
-        ];
-        let mut wire = String::new();
-        for f in &frames {
-            wire.push_str(&serde_json::to_string(f).unwrap());
-            wire.push('\n');
-        }
-        let pool = InboundRpcPool::new();
-        run_stdout_reader_with_limit(
-            BufReader::new(wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        drop(pool);
-        emit_disconnected_subagents(&rpc);
-
-        let perms: Vec<(String, String, String)> = sink
-            .events
-            .lock()
-            .iter()
-            .filter_map(|ev| match ev {
-                AcpInboundEvent::PermissionRequest {
-                    request_id,
-                    tool_call_id,
-                    title,
-                    ..
-                } => Some((request_id.clone(), tool_call_id.clone(), title.clone())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            perms,
-            vec![(
-                "78".to_string(),
-                "tc-child".to_string(),
-                "Run tests".to_string()
-            )]
-        );
-        // Verify replying to request "78" writes back JSON-RPC id 78 to the agent.
-        let reply_effects = rpc
-            .state
-            .lock()
-            .apply(ConnEvent::ReplyPermission {
-                request_id: "78".to_string(),
-                outcome_json: json!({ "outcome": "selected", "optionId": "allow_once" }),
-            })
-            .unwrap();
-        assert!(matches!(
-            reply_effects.as_slice(),
-            [ConnEffect::WriteJson(msg)]
-                if msg["id"] == json!(78)
-                    && msg["result"]["outcome"]["optionId"] == "allow_once"
-        ));
-        rpc.shutdown();
-    }
-
-    #[test]
-    fn v2_child_whole_agent_message_without_chunks_appears_once() {
-        let (rpc, sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::InTurn {
-                version: AcpProtocolVersion::V2,
-                session_id: "root-v2".to_string(),
-                prompt_rpc_id: 1,
-                v2_prompt_accepted: true,
-            };
-        }
-        let frames = [
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "subagent_update",
-                        "sessionId": "child-whole",
-                        "title": "Whole reply worker",
-                        "state": { "state": "running" }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "child-whole",
-                    "update": {
-                        "sessionUpdate": "agent_message",
-                        "messageId": "msg-whole-1",
-                        "content": [{ "type": "text", "text": "Final answer in one message" }]
-                    }
-                }
-            }),
-        ];
-        let mut wire = String::new();
-        for f in &frames {
-            wire.push_str(&serde_json::to_string(f).unwrap());
-            wire.push('\n');
-        }
-        let pool = InboundRpcPool::new();
-        run_stdout_reader_with_limit(
-            BufReader::new(wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        drop(pool);
-
-        let texts: Vec<String> = sink
-            .events
-            .lock()
-            .iter()
-            .filter_map(|ev| match ev {
-                AcpInboundEvent::SubagentEvent { event }
-                    if event["type"] == "output"
-                        && event["update"]["sessionUpdate"] == "agent_message_chunk" =>
-                {
-                    event["update"]["content"]["text"]
-                        .as_str()
-                        .map(ToOwned::to_owned)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(texts, vec!["Final answer in one message".to_string()]);
-        rpc.shutdown();
-    }
-
-    #[test]
-    fn v2_child_streamed_chunks_then_agent_message_same_id_does_not_duplicate() {
-        let (rpc, sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::InTurn {
-                version: AcpProtocolVersion::V2,
-                session_id: "root-v2".to_string(),
-                prompt_rpc_id: 1,
-                v2_prompt_accepted: true,
-            };
-        }
-        let frames = [
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "subagent_update",
-                        "sessionId": "child-stream",
-                        "title": "Streaming worker",
-                        "state": { "state": "running" }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "child-stream",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "messageId": "msg-stream-1",
-                        "content": { "type": "text", "text": "Hello " }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "child-stream",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "messageId": "msg-stream-1",
-                        "content": { "type": "text", "text": "world" }
-                    }
-                }
-            }),
-            // Redundant final snapshot with same messageId and identical concatenated text
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "child-stream",
-                    "update": {
-                        "sessionUpdate": "agent_message",
-                        "messageId": "msg-stream-1",
-                        "content": [{ "type": "text", "text": "Hello world" }]
-                    }
-                }
-            }),
-            // Non-redundant whole message with a new messageId must still be emitted
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "child-stream",
-                    "update": {
-                        "sessionUpdate": "agent_message",
-                        "messageId": "msg-stream-2",
-                        "content": [{ "type": "text", "text": "Second message" }]
-                    }
-                }
-            }),
-        ];
-        let mut wire = String::new();
-        for f in &frames {
-            wire.push_str(&serde_json::to_string(f).unwrap());
-            wire.push('\n');
-        }
-        let pool = InboundRpcPool::new();
-        run_stdout_reader_with_limit(
-            BufReader::new(wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        drop(pool);
-
-        let texts: Vec<String> = sink
-            .events
-            .lock()
-            .iter()
-            .filter_map(|ev| match ev {
-                AcpInboundEvent::SubagentEvent { event }
-                    if event["type"] == "output"
-                        && event["update"]["sessionUpdate"] == "agent_message_chunk" =>
-                {
-                    event["update"]["content"]["text"]
-                        .as_str()
-                        .map(ToOwned::to_owned)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            texts,
-            vec![
-                "Hello ".to_string(),
-                "world".to_string(),
-                "Second message".to_string()
-            ]
-        );
-        rpc.shutdown();
-    }
-
-    #[test]
-    fn v2_unannounced_session_update_creates_no_card_and_cancels_permission() {
-        let (rpc, sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::InTurn {
-                version: AcpProtocolVersion::V2,
-                session_id: "root-v2".to_string(),
-                prompt_rpc_id: 1,
-                v2_prompt_accepted: true,
-            };
-        }
-        let frames = [
-            // Update from an unannounced foreign session must be dropped (not registered).
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "unannounced-sess",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": "should not create card" }
-                    }
-                }
-            }),
-            // Subsequent permission request from that same unannounced session must be cancelled.
-            json!({
-                "jsonrpc": "2.0",
-                "id": 91,
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": "unannounced-sess",
-                    "subject": { "toolCall": { "toolCallId": "tc-rogue", "title": "Rogue" } },
-                    "options": [{ "optionId": "allow", "kind": "allow_once" }]
-                }
-            }),
-        ];
-        let mut wire = String::new();
-        for f in &frames {
-            wire.push_str(&serde_json::to_string(f).unwrap());
-            wire.push('\n');
-        }
-        let pool = InboundRpcPool::new();
-        run_stdout_reader_with_limit(
-            BufReader::new(wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        drop(pool);
-
-        assert!(
-            !rpc.state
-                .lock()
-                .v2_child_session_ids
-                .contains("unannounced-sess"),
-            "unannounced session must not be registered as a child"
-        );
-        assert!(
-            sink.events.lock().is_empty(),
-            "unannounced session must neither emit subagent card nor surface permission request"
-        );
-        rpc.shutdown();
-    }
-
-    #[test]
-    fn v2_root_whole_agent_message_and_streamed_dedup() {
-        let (rpc, sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.phase = ConnPhase::InTurn {
-                version: AcpProtocolVersion::V2,
-                session_id: "root-v2".to_string(),
-                prompt_rpc_id: 1,
-                v2_prompt_accepted: true,
-            };
-        }
-        let frames = [
-            // Whole main reply with no prior chunks
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "agent_message",
-                        "messageId": "root-msg-1",
-                        "content": [{ "type": "text", "text": "Whole main reply" }]
-                    }
-                }
-            }),
-            // Streamed chunks followed by redundant agent_message snapshot with same messageId
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "messageId": "root-msg-2",
-                        "content": { "type": "text", "text": "Part A + " }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "messageId": "root-msg-2",
-                        "content": { "type": "text", "text": "Part B" }
-                    }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "root-v2",
-                    "update": {
-                        "sessionUpdate": "agent_message",
-                        "messageId": "root-msg-2",
-                        "content": [{ "type": "text", "text": "Part A + Part B" }]
-                    }
-                }
-            }),
-        ];
-        let mut wire = String::new();
-        for f in &frames {
-            wire.push_str(&serde_json::to_string(f).unwrap());
-            wire.push('\n');
-        }
-        let pool = InboundRpcPool::new();
-        run_stdout_reader_with_limit(
-            BufReader::new(wire.as_bytes()),
-            &rpc,
-            &ReaderCallbacks::default(),
-            &pool,
-            MAX_ACP_STDOUT_LINE_BYTES,
-        );
-        drop(pool);
-
-        let texts: Vec<String> = sink
-            .events
-            .lock()
-            .iter()
-            .filter_map(|ev| match ev {
-                AcpInboundEvent::MessageChunk { text } => Some(text.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            texts,
-            vec![
-                "Whole main reply".to_string(),
-                "Part A + ".to_string(),
-                "Part B".to_string()
-            ]
-        );
-        rpc.shutdown();
-    }
-}
+#[path = "reader_tests.rs"]
+mod tests;

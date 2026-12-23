@@ -411,6 +411,23 @@ pub struct GithubReadCredential {
     pub token: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUsageReport {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub acp_session_id: String,
+    pub user_id: String,
+    pub machine_id: String,
+    pub cli_type: String,
+    pub usage: serde_json::Value,
+    pub model_usage: serde_json::Map<String, serde_json::Value>,
+}
+
+pub trait UsageReportingPort: Send + Sync {
+    fn upsert_session_usage(&self, report: &SessionUsageReport) -> PortResult<bool>;
+}
+
 pub trait BackendPort: Send + Sync {
     /// Check membership and the exact enabled repository before preparing a new checkout.
     /// Catalog-only backends retain their existing host Git transport.
@@ -446,6 +463,18 @@ pub trait BackendPort: Send + Sync {
         Err(PortError::capability_unavailable("githubRepositoryCatalog"))
     }
 
+    /// The shared `setup` or `cleanup` script configuration of an enabled repository. Only the
+    /// worktree script runner may ask; discovery never exposes scripts.
+    fn github_worktree_script(
+        &self,
+        _workspace: &WorkspaceId,
+        _requester: &UserId,
+        _repo: &str,
+        _phase: &str,
+    ) -> PortResult<Option<serde_json::Value>> {
+        Err(PortError::capability_unavailable("githubRepositoryCatalog"))
+    }
+
     fn profile(&self) -> &BackendProfile;
     fn capabilities(&self) -> &CapabilitySet {
         &self.profile().discovery.capabilities
@@ -466,6 +495,12 @@ pub trait BackendPort: Send + Sync {
     fn cloud_attachment_upload(
         &self,
     ) -> Option<&dyn crate::attachments::CloudAttachmentUploadPort> {
+        None
+    }
+    fn notifications(&self) -> Option<&dyn crate::notifications::CloudNotificationPort> {
+        None
+    }
+    fn usage_reporting(&self) -> Option<&dyn UsageReportingPort> {
         None
     }
 }

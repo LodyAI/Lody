@@ -1636,3 +1636,44 @@ void test('app-server-bridge rejects session-scoped and preview-comment docs on 
   )
   assert.deepEqual(receivedBinaryDocs, [])
 })
+
+void test('authorizeUiClientRpc permits zero-key desktop signing and recovery passkey E2EE actions while rejecting key-bearing actions', () => {
+  const scope = { accountId: 'acct-1', workspaceIds: ['ws-a'], accountEpoch: 1, workspaceEpoch: 1 }
+  for (const action of [
+    'desktop_sign_permission_response',
+    'desktop_sign_schedule_declaration',
+    'desktop_sign_fork_claim_resolution',
+    'desktop_recovery_passkey_available',
+    'desktop_recovery_passkey_default_label',
+    'desktop_list_recovery_passkeys',
+    'desktop_add_recovery_passkey',
+    'desktop_remove_recovery_passkey'
+  ]) {
+    assert.deepEqual(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        { command: { domain: 'e2ee', action, workspace_id: 'ws-a', payload: {} } },
+        scope
+      ),
+      { ok: true, workspaceId: 'ws-a', docId: undefined },
+      `expected UiClient to permit zero-key action '${action}'`
+    )
+  }
+
+  for (const forbiddenAction of [
+    'unwrap_kek',
+    'export_private_key',
+    'sign_raw_bytes',
+    'local_only_custody_read'
+  ]) {
+    assert.equal(
+      authorizeUiClientRpc(
+        METHOD_CLIENT_EXECUTE,
+        { command: { domain: 'e2ee', action: forbiddenAction, workspace_id: 'ws-a', payload: {} } },
+        scope
+      ).ok,
+      false,
+      `expected UiClient to forbid action '${forbiddenAction}'`
+    )
+  }
+})

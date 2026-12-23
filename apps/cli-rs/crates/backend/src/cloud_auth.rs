@@ -683,3 +683,169 @@ pub fn check_daemon_start_auth_preflight(
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogoutOutcome {
+    pub removed_credentials: bool,
+    pub removed_server_profile: bool,
+    pub user_email: Option<String>,
+}
+
+impl LogoutOutcome {
+    pub fn removed(&self) -> bool {
+        self.removed_credentials || self.removed_server_profile
+    }
+}
+
+/// Clears saved CLI authentication (`credentials.json` and `server-profile.json`) while
+/// preserving `machine-id` (re-persisting it from `credentials.json` before deletion, matching
+/// TS `AuthClient.logout`), `workspace-catalog.json`, local session state, and any running daemon.
+pub fn logout_credentials(
+    base_data_dir: &Path,
+    effective_data_dir: &Path,
+) -> PortResult<LogoutOutcome> {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    for dir in [
+        effective_data_dir.to_path_buf(),
+        base_data_dir.to_path_buf(),
+    ] {
+        if !candidate_dirs.contains(&dir) {
+            candidate_dirs.push(dir);
+        }
+    }
+    if let Ok(Some(profile)) = load_server_profile(base_data_dir) {
+        let scoped = profile.scoped_data_dir(base_data_dir);
+        if !candidate_dirs.contains(&scoped) {
+            candidate_dirs.push(scoped);
+        }
+    }
+
+    let mut removed_credentials = false;
+    let mut user_email: Option<String> = None;
+
+    for dir in candidate_dirs {
+        let creds_path = dir.join("credentials.json");
+        if !creds_path.exists() {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&creds_path)
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        {
+            if let Some(machine_id) = parsed
+                .pointer("/machine/machineId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                let machine_id_path = dir.join("machine-id");
+                atomic_write_private_file(&machine_id_path, machine_id.as_bytes())?;
+            }
+            if user_email.is_none() {
+                user_email = parsed
+                    .pointer("/user/email")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|email| !email.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+        }
+        std::fs::remove_file(&creds_path).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                format!("failed to remove credentials file: {e}"),
+                e,
+            )
+        })?;
+        removed_credentials = true;
+    }
+
+    let removed_server_profile = lody_core::profile::clear_server_profile(base_data_dir)?;
+    Ok(LogoutOutcome {
+        removed_credentials,
+        removed_server_profile,
+        user_email,
+    })
+}
+
+#[cfg(test)]
+mod logout_tests {
+    use super::*;
+    use lody_core::BackendCapabilities;
+    use lody_core::profile::{ServerId, WellKnownDiscoveryDoc};
+    use lody_ports::AuthMethodDescriptor;
+
+    #[test]
+    fn logout_credentials_removes_tokens_and_profile_while_preserving_machine_id_and_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_dir = tmp.path();
+
+        let profile = ServerProfile {
+            server_id: ServerId("selfhosted-test".to_string()),
+            server_origin: "https://lody.example.test".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-1".to_string(),
+                control_api_url: "https://lody.example.test/api".to_string(),
+                auth_issuer_url: "https://lody.example.test".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::BrowserTokenExchange],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        save_server_profile(base_dir, &profile).unwrap();
+        let scoped_dir = profile.scoped_data_dir(base_dir);
+        std::fs::create_dir_all(&scoped_dir).unwrap();
+
+        let creds = json!({
+            "version": 3,
+            "token": "cli_secret_token",
+            "user": { "id": "u_1", "email": "alice@example.test", "name": "Alice" },
+            "machine": { "machineId": "m_keep_123", "machineName": "MacBook" },
+        });
+        std::fs::write(
+            base_dir.join("credentials.json"),
+            serde_json::to_vec(&creds).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            scoped_dir.join("credentials.json"),
+            serde_json::to_vec(&creds).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            base_dir.join("workspace-catalog.json"),
+            r#"{"version":1,"workspaces":[]}"#,
+        )
+        .unwrap();
+
+        let outcome = logout_credentials(base_dir, &scoped_dir).unwrap();
+        assert!(outcome.removed());
+        assert!(outcome.removed_credentials);
+        assert!(outcome.removed_server_profile);
+        assert_eq!(outcome.user_email.as_deref(), Some("alice@example.test"));
+        assert!(!base_dir.join("credentials.json").exists());
+        assert!(!scoped_dir.join("credentials.json").exists());
+        assert!(load_server_profile(base_dir).unwrap().is_none());
+        assert_eq!(
+            std::fs::read_to_string(base_dir.join("machine-id")).unwrap(),
+            "m_keep_123"
+        );
+        assert_eq!(
+            std::fs::read_to_string(scoped_dir.join("machine-id")).unwrap(),
+            "m_keep_123"
+        );
+        assert!(base_dir.join("workspace-catalog.json").exists());
+
+        // Second logout when already signed out succeeds cleanly with removed == false.
+        let second = logout_credentials(base_dir, &scoped_dir).unwrap();
+        assert!(!second.removed());
+        assert!(!second.removed_credentials);
+        assert!(!second.removed_server_profile);
+    }
+}

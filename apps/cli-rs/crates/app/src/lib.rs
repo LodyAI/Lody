@@ -251,6 +251,12 @@ pub enum AppCommand {
         #[serde(default)]
         mcp_server_ids: Vec<String>,
         prompt: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        mode_id: Option<String>,
+        #[serde(default)]
+        model_id: Option<String>,
     },
     SendChat {
         workspace_id: WorkspaceId,
@@ -1470,6 +1476,15 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineRpcProxy"))
     }
     fn refresh_local_project_git_metadata(&self) {}
+    /// Returns a formatted unread completed-operation notice for MCP tool replies, if any.
+    fn mcp_unread_inbox_notice(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> Option<String> {
+        None
+    }
     /// Workspace RPCs are restricted to approved builtin launch settings.
     fn cloud_provider_check(
         &self,
@@ -1507,6 +1522,14 @@ pub trait ApplicationService: Send + Sync {
         _on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
     ) -> PortResult<AcpAuthenticateOutcome> {
         Err(PortError::capability_unavailable("acpAuthentication"))
+    }
+    fn refresh_provider_rate_limits(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _config_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
     }
     fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
     fn set_remote_sync_handle(&self, _handle: Arc<dyn RemoteSyncHandle>) {}
@@ -1767,6 +1790,11 @@ pub trait ApplicationService: Send + Sync {
             "session control unavailable",
         ))
     }
+
+    /// Cancels every active running turn in `workspace_id` while preserving pending input
+    /// (called when remote workspace access or account authentication is revoked).
+    fn cancel_active_turns_for_workspace(&self, _workspace_id: &WorkspaceId) {}
+
     fn has_web_preview(&self) -> bool {
         false
     }

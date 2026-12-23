@@ -873,6 +873,9 @@ async fn activate_invoker_session(runtime: &DaemonRuntime, ws: &WorkspaceId, use
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "Seed invoker turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

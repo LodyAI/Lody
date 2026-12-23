@@ -365,6 +365,7 @@ fn e2ee_capabilities(
     caps["codeCollabV3E2eeDiffList"] = json!(1);
     if remote_control {
         caps["e2eeRemoteControl"] = json!(E2EE_REMOTE_CONTROL_PROTOCOL_VERSION);
+        caps["e2eeAcpInteraction"] = json!(2);
         crate::sorbet_capabilities::advertise_encrypted_control(&mut caps);
     }
     if snapshot.capabilities.code_collab_v3_e2ee_save == Some(1) {
@@ -436,15 +437,18 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["androidEmulatorQuality"] = json!(1);
     caps["androidEmulatorShutdown"] = json!(1);
     caps["localProjectHistoryProvider"] = json!(1);
+    caps["multiRepoProject"] = json!(1);
     caps["providerSetup"] = json!(1);
     caps["magpieImport"] = json!(1);
     caps["codeCollabOnDemandQueries"] = json!(1);
     caps["magpieCodexSkills"] = json!(1);
     caps["subagentEvents"] = json!(1);
     caps["acpAuthenticationInteractions"] = json!(2);
+    caps["providerRateLimitsRefresh"] = json!(1);
     crate::sorbet_capabilities::advertise(&mut caps);
     caps["managedRuntimeUpdates"] = json!(1);
     caps["agentAccountProfiles"] = json!(1);
+    caps["codexAuthProfiles"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
@@ -1569,6 +1573,14 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.control_agents_with_capabilities(workspace_id, operation, published_capabilities)
     }
 
+    fn check_shared_execution_approved(
+        &self,
+        workspace_id: &WorkspaceId,
+        item: Value,
+    ) -> PortResult<bool> {
+        self.check_execution_approval(workspace_id, item)
+    }
+
     fn ensure_machine_agent_store_migrated(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         self.ensure_encrypted_agent_store_migrated(workspace_id)
     }
@@ -1606,7 +1618,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Vec<Value>> {
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.is_ordinary_workspace(workspace_id)
+            && self.can_use_agent_store(workspace_id)
         {
             return self.owner_list_provider_setup_configs(workspace_id);
         }
@@ -1620,7 +1632,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Vec<Value>> {
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.is_ordinary_workspace(workspace_id)
+            && self.can_use_agent_store(workspace_id)
         {
             return self.owner_list_unmigrated_agent_configs(workspace_id);
         }
@@ -1634,7 +1646,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
         config_id: &str,
     ) -> PortResult<Option<Value>> {
         let is_ordinary = self.is_ordinary_workspace(workspace_id);
-        if !is_ordinary && self.workspace_e2ee_state(workspace_id).is_none() {
+        let can_use_owner_store = is_ordinary || self.workspace_e2ee_state(workspace_id).is_some();
+        if !can_use_owner_store {
             return Ok(None);
         }
         if !is_ordinary && machine_id == self.machine_id().0 {
@@ -1642,7 +1655,6 @@ impl DataPlaneSyncPort for LoroEngineHub {
         }
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && is_ordinary
             && let Some(config) = self.owner_read(workspace_id, config_id, false)?
         {
             return Ok(config);
@@ -2176,6 +2188,28 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_read::read_session_doc_snapshot_fields(self, workspace_id, session_id)
     }
 
+    fn publish_terminal_notification(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        notification: &Value,
+    ) -> PortResult<()> {
+        crate::session_loro::publish_terminal_notification(
+            self,
+            workspace_id,
+            session_id,
+            notification,
+        )
+    }
+
+    fn read_terminal_notification(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Option<Value>> {
+        crate::session_loro::read_terminal_notification(self, workspace_id, session_id)
+    }
+
     fn roost_read_raw_entries(
         &self,
         workspace_id: &WorkspaceId,
@@ -2482,6 +2516,54 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::read_mq_entries(self, workspace_id, session_id)
     }
 
+    fn restore_machine_document(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<bool> {
+        let meta_room = RoomKey::meta();
+        let machine_room_id = format!("machine-{machine_id}");
+        if self.flock_get_optional(workspace_id, &meta_room, &["e", &machine_room_id])?
+            == Some(Value::Bool(true))
+        {
+            return Ok(false);
+        }
+        self.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
+        self.flock_put(
+            workspace_id,
+            &meta_room,
+            &["e", &machine_room_id],
+            &json!(true),
+        )?;
+        self.ensure_room(
+            workspace_id,
+            &RoomKey::doc(machine_room_id),
+            BTreeMap::new(),
+        )?;
+        Ok(true)
+    }
+
+    fn republish_machine_agents(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+        LoroEngineHub::republish_machine_agents(self, workspace_id)
+    }
+
+    fn delete_machine_flock_session_launch_config(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        session_id: &str,
+    ) -> PortResult<bool> {
+        let mf_room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
+        if self
+            .flock_get_optional(workspace_id, &mf_room, &["sessionLaunchConfig", session_id])?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        self.flock_delete(workspace_id, &mf_room, &["sessionLaunchConfig", session_id])?;
+        Ok(true)
+    }
+
     fn repair_user_turn_status_if_matches(
         &self,
         workspace_id: &WorkspaceId,
@@ -2716,9 +2798,94 @@ mod tests {
         // Never advertise capabilities that the Rust daemon does not serve.
         assert_eq!(caps["machineIdentityRestore"], 1);
         assert_eq!(caps.get("managedDaemonUpdates"), None);
+        assert_eq!(caps["acpAuthenticationInteractions"], 2);
+        assert_eq!(caps["providerRateLimitsRefresh"], 1);
         assert_eq!(caps["projectRepositoryMembers"], 1);
         assert_eq!(caps["bugReportClientLog"], 1);
         assert_eq!(caps["piExtensions"], 1);
         assert_eq!(caps["localProjectHistoryProvider"], 1);
+        assert_eq!(caps["multiRepoProject"], 1);
+    }
+
+    #[test]
+    fn restore_machine_document_recovers_missing_and_soft_deleted_entries_and_is_idempotent() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-restore".into()));
+        let ws = WorkspaceId("ws-restore".into());
+
+        // Missing -> restored.
+        assert!(
+            hub.restore_machine_document(&ws, "m-restore")
+                .expect("restore missing")
+        );
+        assert_eq!(
+            hub.flock_get_optional(&ws, &RoomKey::meta(), &["e", "machine-m-restore"])
+                .expect("read"),
+            Some(json!(true))
+        );
+        // Already true -> no-op.
+        assert!(
+            !hub.restore_machine_document(&ws, "m-restore")
+                .expect("idempotent")
+        );
+
+        // Soft-deleted (false) -> restored.
+        hub.flock_put(
+            &ws,
+            &RoomKey::meta(),
+            &["e", "machine-m-restore"],
+            &json!(false),
+        )
+        .expect("soft delete");
+        assert!(
+            hub.restore_machine_document(&ws, "m-restore")
+                .expect("restore deleted")
+        );
+        assert_eq!(
+            hub.flock_get_optional(&ws, &RoomKey::meta(), &["e", "machine-m-restore"])
+                .expect("read after restore"),
+            Some(json!(true))
+        );
+    }
+
+    #[test]
+    fn delete_machine_flock_session_launch_config_removes_only_target_row() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-del".into()));
+        let ws = WorkspaceId("ws-del".into());
+        let mf = RoomKey::flock("ws-del:mf:m-del");
+
+        hub.flock_put(
+            &ws,
+            &mf,
+            &["sessionLaunchConfig", "sess-del"],
+            &json!({ "env": {} }),
+        )
+        .expect("put del");
+        hub.flock_put(
+            &ws,
+            &mf,
+            &["sessionLaunchConfig", "sess-keep"],
+            &json!({ "env": {} }),
+        )
+        .expect("put keep");
+
+        assert!(
+            hub.delete_machine_flock_session_launch_config(&ws, "m-del", "sess-del")
+                .expect("delete")
+        );
+        // Second call is idempotent no-op.
+        assert!(
+            !hub.delete_machine_flock_session_launch_config(&ws, "m-del", "sess-del")
+                .expect("idempotent")
+        );
+        assert_eq!(
+            hub.flock_get_optional(&ws, &mf, &["sessionLaunchConfig", "sess-del"])
+                .expect("read del"),
+            None
+        );
+        assert!(
+            hub.flock_get_optional(&ws, &mf, &["sessionLaunchConfig", "sess-keep"])
+                .expect("read keep")
+                .is_some()
+        );
     }
 }
