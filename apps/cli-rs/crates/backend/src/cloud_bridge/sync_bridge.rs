@@ -566,4 +566,60 @@ impl CloudCoordinator {
             }
         }
     }
+
+    pub(super) fn push_room_blocking_on(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        workspace_id: &str,
+        room: lody_ports::DataPlaneRoom,
+        timeout_ms: u64,
+    ) -> PortResult<()> {
+        let Some((link, entry)) = self.mark_room_dirty(workspace_id, &room) else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Remote workspace synchronization is pending",
+            ));
+        };
+        let done = Arc::new((
+            Mutex::new(None::<PortResult<()>>),
+            parking_lot::Condvar::new(),
+        ));
+        let done_cb = Arc::clone(&done);
+        let coord = Arc::clone(self);
+        let ws_owned = workspace_id.to_string();
+        rt.spawn(async move {
+            let res = {
+                let _guard = entry.lock.lock().await;
+                if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                    Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "Remote workspace link is unavailable",
+                    ))
+                } else {
+                    coord
+                        .push_room_delta_locked(&ws_owned, &room, &entry, &link)
+                        .await
+                }
+            };
+            if let Err(ref err) = res {
+                coord.maybe_schedule_room_push_retry(&ws_owned, &room, &entry, &link, err);
+            }
+            let mut g = done_cb.0.lock();
+            *g = Some(res);
+            done_cb.1.notify_all();
+        });
+        let mut guard = done.0.lock();
+        if guard.is_none()
+            && done
+                .1
+                .wait_for(&mut guard, std::time::Duration::from_millis(timeout_ms))
+                .timed_out()
+        {
+            return Err(PortError::retryable(
+                "Timed out waiting for workspace synchronization",
+                None,
+            ));
+        }
+        guard.take().unwrap_or(Ok(()))
+    }
 }

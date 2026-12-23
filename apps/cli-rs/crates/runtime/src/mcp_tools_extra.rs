@@ -30,6 +30,95 @@ use url::Url;
 
 const MAX_CREATE_OPTIONS_MATCHES: usize = 20;
 const MAX_SESSION_PR_LINKS: usize = 32;
+const WORKDIR_GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
+const MCP_CONFIGURE_SYNC_TIMEOUT_MS: u64 = 8_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkdirGitStatus {
+    branch_name: Option<String>,
+    detached: bool,
+    head_commit: Option<String>,
+    remote_branch: Option<String>,
+    ahead_count: Option<u64>,
+    dirty: bool,
+    dirty_file_count: usize,
+}
+
+/// Pure parser mirroring TS `parseGitStatusPorcelainV2Branch`.
+fn parse_git_status_porcelain_v2_branch(stdout: &str) -> WorkdirGitStatus {
+    let mut branch_name = None;
+    let mut detached = false;
+    let mut head_commit = None;
+    let mut remote_branch = None;
+    let mut ahead_count = None;
+    let mut dirty_file_count = 0usize;
+
+    for raw_line in stdout.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("# ") {
+            if let Some(oid) = line.strip_prefix("# branch.oid ").map(str::trim) {
+                if !oid.is_empty() && oid != "(initial)" {
+                    head_commit = Some(oid.chars().take(7).collect());
+                }
+            } else if let Some(head) = line.strip_prefix("# branch.head ").map(str::trim) {
+                if head == "(detached)" {
+                    detached = true;
+                } else if !head.is_empty() {
+                    branch_name = Some(head.to_string());
+                }
+            } else if let Some(upstream) = line.strip_prefix("# branch.upstream ").map(str::trim) {
+                if !upstream.is_empty() {
+                    remote_branch = Some(upstream.to_string());
+                }
+            } else if let Some(ab) = line.strip_prefix("# branch.ab ").map(str::trim)
+                && let Some(ahead_part) = ab.strip_prefix('+').and_then(|s| s.split(' ').next())
+                && let Ok(parsed) = ahead_part.parse::<u64>()
+            {
+                ahead_count = Some(parsed);
+            }
+            continue;
+        }
+        dirty_file_count += 1;
+    }
+
+    WorkdirGitStatus {
+        branch_name,
+        detached,
+        head_commit,
+        remote_branch,
+        ahead_count,
+        dirty: dirty_file_count > 0,
+        dirty_file_count,
+    }
+}
+
+async fn probe_workdir_git_status(workdir: &Path) -> Option<WorkdirGitStatus> {
+    if !workdir.is_dir() {
+        return None;
+    }
+    let output = tokio::time::timeout(
+        WORKDIR_GIT_PROBE_TIMEOUT,
+        tokio::process::Command::new("git")
+            .args(["status", "--porcelain=v2", "--branch"])
+            .current_dir(workdir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(parse_git_status_porcelain_v2_branch(&stdout))
+}
 
 fn mcp_outcome_err(err: McpStructuredError) -> AppResponse {
     AppResponse::McpOrchestration(McpOrchestrationOutcome::Error { error: err })
@@ -366,7 +455,12 @@ impl DaemonRuntime {
                     .flatten()
             });
 
-        let mut raw_projects: Vec<(String, String, String)> = Vec::new();
+        struct RemoteProjectGit {
+            is_git: bool,
+            current_branch: Option<String>,
+            default_branch: Option<String>,
+        }
+        let mut raw_projects: Vec<(String, String, String, Option<RemoteProjectGit>)> = Vec::new();
         if selected_machine_id == self.deps.machine_id.0 {
             let local_projects =
                 project_ops::with_project_store(&self.deps, &req.workspace_id, |store| {
@@ -377,6 +471,7 @@ impl DaemonRuntime {
                     proj.project_id.0,
                     proj.name,
                     proj.root_path.to_string_lossy().into_owned(),
+                    None,
                 ));
             }
         } else {
@@ -404,13 +499,35 @@ impl DaemonRuntime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 if let (Some(pid), Some(name), Some(root_path)) = (pid, name, root_path) {
-                    raw_projects.push((pid.to_string(), name.to_string(), root_path.to_string()));
+                    let is_git = obj.get("git").and_then(Value::as_bool).unwrap_or(false);
+                    let cur_branch = obj
+                        .get("currentBranch")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let def_branch = obj
+                        .get("defaultBranch")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    raw_projects.push((
+                        pid.to_string(),
+                        name.to_string(),
+                        root_path.to_string(),
+                        Some(RemoteProjectGit {
+                            is_git,
+                            current_branch: cur_branch,
+                            default_branch: def_branch,
+                        }),
+                    ));
                 }
             }
         }
 
         let mut local_projects_json = Vec::new();
-        for (pid, name, root_path) in raw_projects {
+        for (pid, name, root_path, remote_git) in raw_projects {
             let matches = if let Some(ref q) = req.local_project_query {
                 matches_discovery_query(Some(q), &[Some(&pid), Some(&name), Some(&root_path)])
             } else {
@@ -446,6 +563,16 @@ impl DaemonRuntime {
                         row.insert("defaultBranch".to_string(), json!(def_branch));
                     }
                 }
+            } else if let Some(rg) = remote_git {
+                row.insert("isGit".to_string(), json!(rg.is_git));
+                if rg.is_git {
+                    if let Some(cur) = rg.current_branch {
+                        row.insert("currentBranch".to_string(), json!(cur));
+                    }
+                    if let Some(def) = rg.default_branch {
+                        row.insert("defaultBranch".to_string(), json!(def));
+                    }
+                }
             } else {
                 row.insert("isGit".to_string(), json!(false));
             }
@@ -475,12 +602,57 @@ impl DaemonRuntime {
             }
             current_obj.insert("workContext".to_string(), meta.execution_context.clone());
 
+            let live_git = if current_machine_id == self.deps.machine_id.0 {
+                if let Ok(Some(loro_meta)) =
+                    dp.read_session_meta_entry(&req.workspace_id, &req.invoking_session_id.0)
+                {
+                    match crate::loro_workdir::resolve_loro_session_workdir(
+                        &self.deps,
+                        &dp,
+                        self.project_catalog_data_dir.as_deref(),
+                        &req.workspace_id,
+                        &loro_meta,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => probe_workdir_git_status(&resolved.cwd).await,
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut git_obj = Map::new();
-            if let Some(ref b) = meta.branch {
+            let effective_branch = if let Some(ref live) = live_git {
+                if live.detached {
+                    None
+                } else {
+                    live.branch_name.as_deref()
+                }
+            } else {
+                meta.branch.as_deref()
+            };
+            if let Some(b) = effective_branch {
                 git_obj.insert("branchName".to_string(), json!(b));
             }
             if let Some(base) = current_fields.and_then(|f| non_empty_str(f, "baseBranch")) {
                 git_obj.insert("baseBranch".to_string(), json!(base));
+            }
+            if let Some(ref live) = live_git {
+                if let Some(ref sha) = live.head_commit {
+                    git_obj.insert("headCommit".to_string(), json!(sha));
+                }
+                if let Some(ref remote) = live.remote_branch {
+                    git_obj.insert("remoteBranch".to_string(), json!(remote));
+                }
+                if let Some(ahead) = live.ahead_count {
+                    git_obj.insert("aheadCount".to_string(), json!(ahead));
+                }
+                git_obj.insert("dirty".to_string(), json!(live.dirty));
+                git_obj.insert("dirtyFileCount".to_string(), json!(live.dirty_file_count));
             }
             let open_prs: Vec<Value> = meta
                 .pull_requests
@@ -713,7 +885,27 @@ impl DaemonRuntime {
         }
         server_summary.insert("enabledByDefault".to_string(), json!(false));
 
-        let synced = !self.is_connected_composition();
+        let push_sink = self.push_sink_slot.read().clone();
+        let (synced, sync_error) = if !self.is_connected_composition() {
+            (true, None)
+        } else if let Some(sink) = push_sink {
+            let ws_push = req.workspace_id.0.clone();
+            let room_push = wf_room.clone();
+            match tokio::task::spawn_blocking(move || {
+                sink.push_room_blocking(&ws_push, room_push, MCP_CONFIGURE_SYNC_TIMEOUT_MS)
+            })
+            .await
+            {
+                Ok(Ok(())) => (true, None),
+                Ok(Err(err)) => (false, Some(err.to_string())),
+                Err(err) => (false, Some(err.to_string())),
+            }
+        } else {
+            (
+                false,
+                Some("Remote workspace synchronization is pending".to_string()),
+            )
+        };
         let mut resp = Map::new();
         resp.insert("ok".to_string(), json!(true));
         resp.insert("changed".to_string(), json!(true));
@@ -721,7 +913,11 @@ impl DaemonRuntime {
         if !synced {
             resp.insert(
                 "syncError".to_string(),
-                json!("Remote workspace synchronization is pending"),
+                json!(
+                    sync_error.unwrap_or_else(
+                        || "Remote workspace synchronization is pending".to_string()
+                    )
+                ),
             );
             resp.insert(
                 "warning".to_string(),
@@ -2673,5 +2869,71 @@ mod queue_tests {
                 assert_eq!(withdraw("other", id), ("not_owner", None));
             }
         }
+    }
+
+    #[test]
+    fn parse_git_status_porcelain_v2_branch_matches_ts_semantics() {
+        let normal = parse_git_status_porcelain_v2_branch(
+            "# branch.oid 0123456789abcdef\n# branch.head feature/demo\n# branch.upstream origin/feature/demo\n# branch.ab +3 -1\n1 .M N... 100644 100644 100644 abc def file.rs\n? untracked.txt\n",
+        );
+        assert_eq!(normal.branch_name.as_deref(), Some("feature/demo"));
+        assert!(!normal.detached);
+        assert_eq!(normal.head_commit.as_deref(), Some("0123456"));
+        assert_eq!(normal.remote_branch.as_deref(), Some("origin/feature/demo"));
+        assert_eq!(normal.ahead_count, Some(3));
+        assert!(normal.dirty);
+        assert_eq!(normal.dirty_file_count, 2);
+
+        let detached = parse_git_status_porcelain_v2_branch(
+            "# branch.oid deadbeefcafebabe\n# branch.head (detached)\n",
+        );
+        assert!(detached.detached);
+        assert!(detached.branch_name.is_none());
+        assert_eq!(detached.head_commit.as_deref(), Some("deadbee"));
+        assert!(!detached.dirty);
+        assert_eq!(detached.dirty_file_count, 0);
+
+        let unborn =
+            parse_git_status_porcelain_v2_branch("# branch.oid (initial)\n# branch.head main\n");
+        assert!(unborn.head_commit.is_none());
+        assert_eq!(unborn.branch_name.as_deref(), Some("main"));
+    }
+
+    #[tokio::test]
+    async fn probe_workdir_git_status_observes_branch_dirty_and_detached_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "init"]);
+
+        let clean = probe_workdir_git_status(dir.path()).await.unwrap();
+        assert_eq!(clean.branch_name.as_deref(), Some("main"));
+        assert!(!clean.detached);
+        assert!(clean.head_commit.as_ref().is_some_and(|s| s.len() == 7));
+        assert!(!clean.dirty);
+        assert_eq!(clean.dirty_file_count, 0);
+
+        std::fs::write(dir.path().join("scratch.txt"), "dirty\n").unwrap();
+        let dirty = probe_workdir_git_status(dir.path()).await.unwrap();
+        assert!(dirty.dirty);
+        assert_eq!(dirty.dirty_file_count, 1);
+
+        git(&["checkout", "--detach", "HEAD"]);
+        let detached = probe_workdir_git_status(dir.path()).await.unwrap();
+        assert!(detached.detached);
+        assert!(detached.branch_name.is_none());
     }
 }

@@ -1432,6 +1432,16 @@ pub trait DataPlanePushSink: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+
+    /// Push local changes for `room` and wait up to `timeout_ms` for the remote write result.
+    fn push_room_blocking(
+        &self,
+        _workspace_id: &str,
+        _room: DataPlaneRoom,
+        _timeout_ms: u64,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("push_room_blocking"))
+    }
 }
 
 /// Atomic snapshot of a TS schedule document's authorization records and Loro causal fence.

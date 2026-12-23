@@ -1420,6 +1420,15 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineRpcProxy"))
     }
     fn refresh_local_project_git_metadata(&self) {}
+    /// Returns a formatted unread completed-operation notice for MCP tool replies, if any.
+    fn mcp_unread_inbox_notice(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> Option<String> {
+        None
+    }
     /// Workspace RPCs are restricted to approved builtin launch settings.
     fn cloud_provider_check(
         &self,

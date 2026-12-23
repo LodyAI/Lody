@@ -53,7 +53,7 @@ impl DaemonRuntime {
         workspace_id: WorkspaceId,
         query: McpCatalogQuery,
     ) -> PortResult<AppResponse> {
-        let (requester_user_id, _caller_sid) =
+        let (requester_user_id, caller_sid) =
             self.authorize_mcp_caller(caller, &workspace_id).await?;
         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
 
@@ -66,7 +66,31 @@ impl DaemonRuntime {
                     .await
             }
             McpCatalogQuery::McpServers(q) => {
-                self.catalog_list_mcp_servers(&workspace_id, &requester_user_id, &q)
+                let selected_ids = (!caller_sid.0.is_empty())
+                    .then(|| {
+                        let ctx = crate::invocation_context::resolve_active_invocation_context(
+                            self,
+                            caller,
+                            &workspace_id,
+                            &caller_sid,
+                        )
+                        .ok()
+                        .flatten()?;
+                        let arr = ctx.input_config.get("mcpServerIds")?.as_array()?;
+                        Some(
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .flatten();
+                self.catalog_list_mcp_servers(
+                    &workspace_id,
+                    &requester_user_id,
+                    &q,
+                    selected_ids.as_deref(),
+                )
             }
             McpCatalogQuery::AgentConfigs(McpCatalogResourceQuery::List(q)) => {
                 self.catalog_list_agent_configs(&workspace_id, &requester_user_id, &q, now_ms)
@@ -820,6 +844,7 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         requester_user_id: &UserId,
         q: &McpCatalogMcpQuery,
+        selected_ids: Option<&[String]>,
     ) -> PortResult<AppResponse> {
         let dp = self.require_data_plane()?;
         let wf_room = DataPlaneRoom::FlockDoc {
@@ -837,7 +862,7 @@ impl DaemonRuntime {
         } else {
             servers
                 .iter()
-                .filter_map(|(id, raw)| summarize_discovery_mcp(id, raw, None))
+                .filter_map(|(id, raw)| summarize_discovery_mcp(id, raw, selected_ids))
                 .collect()
         };
 
