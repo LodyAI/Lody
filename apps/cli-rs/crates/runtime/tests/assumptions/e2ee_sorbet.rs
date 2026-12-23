@@ -336,6 +336,22 @@ impl SorbetControlPort for RecordingSorbetControl {
                     },
                 })
             }
+            SorbetControlCommand::PluginsScan { workspace, .. } => {
+                Ok(SorbetControlResult::PluginsScan {
+                    scan: json!({ "workspace": workspace, "entries": [] }),
+                })
+            }
+            SorbetControlCommand::PluginsConfigGet => {
+                Ok(SorbetControlResult::PluginsConfigGet { config: json!({}) })
+            }
+            SorbetControlCommand::PluginsConfigUpdate { patch } => {
+                Ok(SorbetControlResult::PluginsConfigUpdate { config: patch })
+            }
+            SorbetControlCommand::PluginsEntryConfigure { entry } => {
+                Ok(SorbetControlResult::PluginsEntryConfigure {
+                    config: json!({ "entries": { "echo": entry } }),
+                })
+            }
         }
     }
 
@@ -830,6 +846,16 @@ async fn e2ee_sorbet_providers_create_full_loop_and_all_10_commands_execute_with
                 }
             }),
         ),
+        ("sorbet/plugins-scan", json!({ "workspace": "/work" })),
+        ("sorbet/plugins-config-get", json!({})),
+        (
+            "sorbet/plugins-config-update",
+            json!({ "patch": { "discovery": { "piUser": true } } }),
+        ),
+        (
+            "sorbet/plugins-entry-configure",
+            json!({ "entryId": "directory:lint", "enabled": null, "config": { "apiKey": "x" } }),
+        ),
     ];
 
     for (idx, (m, p)) in extra_cases.into_iter().enumerate() {
@@ -863,7 +889,15 @@ async fn e2ee_sorbet_providers_create_full_loop_and_all_10_commands_execute_with
     }
 
     let recorded = h.sorbet.recorded_commands();
-    assert_eq!(recorded.len(), 10);
+    assert_eq!(recorded.len(), 14);
+    // Clearing an override needs the explicit null, and plugin settings pass through unread.
+    assert_eq!(
+        serde_json::to_value(&recorded[13]).expect("plugin command"),
+        json!({
+            "method": "sorbet/plugins-entry-configure",
+            "entryId": "directory:lint", "enabled": null, "config": { "apiKey": "x" }
+        })
+    );
 
     // Verify StoreMirrorSink wrote sanitized sorbetStore rows to Machine Flock with zero secrets.
     let (mut flock, bundle_json) = read_sorbet_mirror_flock(&h.hub, &h.workspace_id, &h.machine_id);
