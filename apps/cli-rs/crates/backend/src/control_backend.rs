@@ -386,6 +386,24 @@ impl ConvexControlBackend {
     /// when `creds` is `None` (sign-out, account switch, or daemon disable).
     pub fn set_cli_credentials(&self, creds: Option<CloudCredentials>) -> PortResult<()> {
         let mut next_cfg = self.current_convex().config().clone();
+        let prev_user = next_cfg
+            .credentials
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let next_user = creds
+            .as_ref()
+            .and_then(|c| c.user_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(provider) = &self.auth_provider
+            && (next_user.is_none() || prev_user != next_user)
+        {
+            provider.clear_cache();
+        }
         next_cfg.credentials = creds.unwrap_or(CloudCredentials {
             token: String::new(),
             user_id: None,
@@ -750,14 +768,7 @@ impl AuthAndAccessPort for ConvexControlBackend {
     }
 
     fn cached_user_id(&self) -> Option<UserId> {
-        if let Some(provider) = &self.auth_provider {
-            return provider
-                .cached_convex_bearer()
-                .as_deref()
-                .and_then(parse_jwt_sub)
-                .map(UserId);
-        }
-        if let Some(uid) = self
+        let stored_user_id = self
             .current_convex()
             .config()
             .credentials
@@ -765,8 +776,24 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            return Some(UserId(uid.to_string()));
+            .map(ToOwned::to_owned);
+        if let Some(provider) = &self.auth_provider {
+            if let Some(sub) = provider
+                .cached_convex_bearer()
+                .as_deref()
+                .and_then(parse_jwt_sub)
+            {
+                if let Some(stored) = &stored_user_id
+                    && stored != &sub
+                {
+                    return Some(UserId(stored.clone()));
+                }
+                return Some(UserId(sub));
+            }
+            return stored_user_id.map(UserId);
+        }
+        if let Some(uid) = stored_user_id {
+            return Some(UserId(uid));
         }
         self.optional_token()
             .as_deref()

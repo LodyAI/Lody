@@ -47,6 +47,9 @@ pub trait ConvexAuthProvider: Send + Sync {
     /// Drops `rejected` from any cache after a Convex `401`; returns `true` only when a
     /// fresh [`Self::convex_bearer`] call can yield a different token worth one retry.
     fn invalidate(&self, rejected: &str) -> bool;
+
+    /// Clears any in-memory cached Convex JWT (called on logout or account switch).
+    fn clear_cache(&self) {}
 }
 
 /// Live host credential source (e.g. the mobile shell's Better Auth session).
@@ -85,6 +88,10 @@ impl ConvexAuthProvider for BrokeredConvexAuth {
 
     fn invalidate(&self, rejected: &str) -> bool {
         self.broker.invalidate_if_matches(rejected)
+    }
+
+    fn clear_cache(&self) {
+        self.broker.clear();
     }
 }
 
@@ -325,6 +332,13 @@ impl ConvexJwtBroker {
                 .as_ref()
                 .is_some_and(|entry| entry.credential == credential)
         {
+            *guard = None;
+        }
+    }
+
+    /// Clears the cached JWT unconditionally (used on logout or account switch).
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.cache.write() {
             *guard = None;
         }
     }
