@@ -695,6 +695,12 @@ fn verify_receipt_evidence(
         return Ok(EvidenceCheckResult::Current);
     }
 
+    if let Some(reason) =
+        crate::automation_capacity::capacity_recovery_superseded(&runtime.deps, scope, receipt)?
+    {
+        return Ok(EvidenceCheckResult::Superseded { reason });
+    }
+
     if let Some(guard) = crate::delivery_runner::check_delivery_step_guard(runtime, scope, receipt)?
     {
         return Ok(match guard {
