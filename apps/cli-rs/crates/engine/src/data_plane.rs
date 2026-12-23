@@ -444,6 +444,7 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["acpAuthenticationInteractions"] = json!(2);
     crate::sorbet_capabilities::advertise(&mut caps);
     caps["managedRuntimeUpdates"] = json!(1);
+    caps["agentAccountProfiles"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
@@ -1568,13 +1569,17 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.control_agents_with_capabilities(workspace_id, operation, published_capabilities)
     }
 
+    fn ensure_machine_agent_store_migrated(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.ensure_encrypted_agent_store_migrated(workspace_id)
+    }
+
     fn read_provider_config(
         &self,
         ws: &WorkspaceId,
         mid: &str,
         id: &str,
     ) -> PortResult<Option<Value>> {
-        if mid != self.machine_id().0 || !self.is_ordinary_workspace(ws) {
+        if mid != self.machine_id().0 || !self.can_use_agent_store(ws) {
             return Ok(None);
         }
         Ok(self.owner_read(ws, id, true)?.flatten())
@@ -1587,11 +1592,25 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Option<Vec<Value>>> {
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.is_ordinary_workspace(workspace_id)
+            && self.can_use_agent_store(workspace_id)
         {
             return self.owner_list_agent_configs(workspace_id);
         }
         Ok(None)
+    }
+
+    fn read_private_machine_provider_setup_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.is_ordinary_workspace(workspace_id)
+        {
+            return self.owner_list_provider_setup_configs(workspace_id);
+        }
+        Ok(Vec::new())
     }
 
     fn read_unmigrated_private_machine_agent_configs(
@@ -1617,6 +1636,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let is_ordinary = self.is_ordinary_workspace(workspace_id);
         if !is_ordinary && self.workspace_e2ee_state(workspace_id).is_none() {
             return Ok(None);
+        }
+        if !is_ordinary && machine_id == self.machine_id().0 {
+            return self.read_encrypted_own_agent_config(workspace_id, config_id);
         }
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()

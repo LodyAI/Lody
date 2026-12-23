@@ -46,9 +46,19 @@ fn resolve_tool_name(update: &Value, meta: Option<&Value>) -> Option<String> {
 pub(crate) enum ParsedSessionUpdate {
     MessageChunk {
         text: String,
+        message_id: Option<String>,
     },
     ThoughtChunk {
         text: String,
+        message_id: Option<String>,
+    },
+    MessageSnapshot {
+        text: String,
+        message_id: Option<String>,
+    },
+    ThoughtSnapshot {
+        text: String,
+        message_id: Option<String>,
     },
     StateUpdate {
         state: String,
@@ -101,6 +111,10 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                     raw: update.clone(),
                 };
             }
+            let message_id = update
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
             if let Some(content) = update.get("content")
                 && let Some(text) = content.get("text").and_then(Value::as_str)
             {
@@ -111,10 +125,12 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 if matches!(content_type, "thought" | "thinking") {
                     return ParsedSessionUpdate::ThoughtChunk {
                         text: text.to_string(),
+                        message_id,
                     };
                 }
                 return ParsedSessionUpdate::MessageChunk {
                     text: text.to_string(),
+                    message_id,
                 };
             }
             ParsedSessionUpdate::Other {
@@ -123,6 +139,10 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
             }
         }
         "agent_thought_chunk" | "session_thought_chunk" | "thought_chunk" => {
+            let message_id = update
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
             if let Some(text) = update
                 .get("content")
                 .and_then(|c| c.get("text"))
@@ -131,7 +151,31 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
             {
                 return ParsedSessionUpdate::ThoughtChunk {
                     text: text.to_string(),
+                    message_id,
                 };
+            }
+            ParsedSessionUpdate::Other {
+                kind: kind.to_string(),
+                raw: update.clone(),
+            }
+        }
+        "agent_message" | "agent_thought" => {
+            let message_id = update
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            if let Some(blocks) = update.get("content").and_then(Value::as_array) {
+                let text: String = blocks
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect();
+                if !text.is_empty() {
+                    return if kind == "agent_thought" {
+                        ParsedSessionUpdate::ThoughtSnapshot { text, message_id }
+                    } else {
+                        ParsedSessionUpdate::MessageSnapshot { text, message_id }
+                    };
+                }
             }
             ParsedSessionUpdate::Other {
                 kind: kind.to_string(),
@@ -266,6 +310,7 @@ pub(crate) struct RouterObservationState {
     pub latest_usage: Option<Value>,
     pub latest_session_info: Option<Value>,
     pub last_tool_meta: Option<Value>,
+    pub v2_streamed_messages: crate::v2_subagents::V2StreamedMessageTracker,
 }
 
 pub(crate) struct RoutedUpdateResult {
@@ -287,11 +332,51 @@ pub(crate) fn route_session_update(
     for update in transformed {
         let parsed = parse_session_update(&update);
         match parsed {
-            ParsedSessionUpdate::MessageChunk { text } => {
+            ParsedSessionUpdate::MessageChunk { text, message_id } => {
+                if is_v2 {
+                    obs.v2_streamed_messages.record_chunk(
+                        session_id,
+                        "assistant",
+                        message_id.as_deref(),
+                        &text,
+                    );
+                }
                 events.push(AcpInboundEvent::MessageChunk { text });
             }
-            ParsedSessionUpdate::ThoughtChunk { text } => {
+            ParsedSessionUpdate::ThoughtChunk { text, message_id } => {
+                if is_v2 {
+                    obs.v2_streamed_messages.record_chunk(
+                        session_id,
+                        "thought",
+                        message_id.as_deref(),
+                        &text,
+                    );
+                }
                 events.push(AcpInboundEvent::ThoughtChunk { text });
+            }
+            ParsedSessionUpdate::MessageSnapshot { text, message_id } => {
+                if !text.is_empty()
+                    && obs.v2_streamed_messages.accept_whole_message(
+                        session_id,
+                        "assistant",
+                        message_id.as_deref(),
+                        &text,
+                    )
+                {
+                    events.push(AcpInboundEvent::MessageChunk { text });
+                }
+            }
+            ParsedSessionUpdate::ThoughtSnapshot { text, message_id } => {
+                if !text.is_empty()
+                    && obs.v2_streamed_messages.accept_whole_message(
+                        session_id,
+                        "thought",
+                        message_id.as_deref(),
+                        &text,
+                    )
+                {
+                    events.push(AcpInboundEvent::ThoughtChunk { text });
+                }
             }
             ParsedSessionUpdate::StateUpdate {
                 state,

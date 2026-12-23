@@ -276,6 +276,7 @@ impl WiredE2eeBundle {
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
         self.keyring_bridge.attach_hub(engine_hub);
+        self.keyring_bridge.attach_runtime(runtime.clone());
         let service = Arc::new(runtime.clone()) as Arc<dyn ApplicationService>;
         let project_control: Arc<dyn E2eeLocalProjectControlPort> =
             Arc::new(EntryLocalProjectControlAdapter {
@@ -475,6 +476,7 @@ fn resolve_profile_and_token(
 /// Bridges the lifecycle controller to the hub keyring and legacy migration keys.
 pub struct HubKeyringBridgeAdapter {
     adapter: OnceLock<(Arc<LoroEngineHub>, HubKeyringAdapter)>,
+    runtime: OnceLock<DaemonRuntime>,
     _fallback_fence: LocalFsE2eeWipeFence,
 }
 
@@ -488,7 +490,14 @@ impl HubKeyringBridgeAdapter {
     pub fn deferred(fallback_fence: LocalFsE2eeWipeFence) -> Self {
         Self {
             adapter: OnceLock::new(),
+            runtime: OnceLock::new(),
             _fallback_fence: fallback_fence,
+        }
+    }
+
+    pub fn attach_runtime(&self, runtime: DaemonRuntime) {
+        if self.runtime.set(runtime).is_err() {
+            lody_telemetry::tracing::debug!("HubKeyringBridgeAdapter runtime already attached");
         }
     }
 
@@ -545,7 +554,15 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
             sealing_held: state.sealing_held,
             receiving_held: state.receiving_held,
         };
-        adapter.apply_state(&WorkspaceId(workspace_id.to_string()), &hub_state)
+        let ws = WorkspaceId(workspace_id.to_string());
+        adapter.apply_state(&ws, &hub_state)?;
+        if !state.receiving_held
+            && !state.epoch_keys.is_empty()
+            && let Some(rt) = self.runtime.get()
+        {
+            rt.notify_e2ee_workspace_unlocked(&ws);
+        }
+        Ok(())
     }
 
     async fn clear_namespace(&self, workspace_id: &str) -> PortResult<()> {

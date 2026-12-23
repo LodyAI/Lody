@@ -1436,6 +1436,15 @@ impl LoroEngineHub {
         self.remote_bootstrapped_rooms.write().insert(key);
     }
 
+    pub(crate) fn is_remote_room_bootstrapped(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> bool {
+        let key = (workspace_id.0.clone(), room.kind, room.id.clone());
+        self.remote_bootstrapped_rooms.read().contains(&key)
+    }
+
     pub(crate) fn clear_remote_workspace_bootstrap(&self, workspace_id: &WorkspaceId) {
         self.remote_sync_pending_rooms
             .write()

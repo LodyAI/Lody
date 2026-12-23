@@ -42,7 +42,6 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-
 #[cfg(test)]
 #[path = "capability_parity_tests.rs"]
 mod capability_parity_tests;
@@ -54,7 +53,6 @@ const LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES: &[&str] =
 const PROVIDER_SETUP_UNSUPPORTED_MSG: &str =
     "Provider setup is not supported on local machine RPC.";
 const PROVIDER_SETUP_JOB_TIMEOUT: Duration = Duration::from_secs(310);
-
 pub(crate) fn list_dsh_providers(
     runtime: &DaemonRuntime,
     workspace_id: Option<&WorkspaceId>,
@@ -179,6 +177,7 @@ pub(crate) fn control_machine_agent_config(
     if !matches!(action.as_str(), "list" | "approvals")
         && outcome.get("ok").and_then(Value::as_bool) == Some(true)
     {
+        runtime.schedule_workspace_profile_reconcile(workspace_id);
         notify_agent_config_rooms_changed(runtime, workspace_id);
         if has_setup_checker
             && (setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel"))
@@ -360,13 +359,32 @@ pub(crate) fn settle_provider_setup_after_auth(
     }
 }
 
+impl DaemonRuntime {
+    /// Triggers encrypted private agent store migration and resumes any pending
+    /// provider setup jobs once the workspace is unlocked (gated on first Machine Flock sync).
+    pub fn notify_e2ee_workspace_unlocked(&self, workspace_id: &WorkspaceId) {
+        resume_pending_provider_setups(self, workspace_id);
+    }
+}
+
 pub(crate) fn resume_pending_provider_setups(runtime: &DaemonRuntime, workspace_id: &WorkspaceId) {
-    if runtime.provider_setup_checker.read().is_none() || runtime.root_cancel.is_cancelled() {
+    if runtime.root_cancel.is_cancelled() {
         return;
     }
     let Some(dp) = runtime.data_plane.as_ref() else {
         return;
     };
+    if let Err(err) = dp.ensure_machine_agent_store_migrated(workspace_id) {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            error = %err,
+            "encrypted machine agent store migration failed on workspace attach"
+        );
+        return;
+    }
+    if runtime.provider_setup_checker.read().is_none() {
+        return;
+    }
     if runtime
         .provider_setup_workers
         .lock()
@@ -395,35 +413,21 @@ fn verify_workspace_and_owner(
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
 ) -> PortResult<()> {
-    if matches!(
-        runtime
-            .deps
-            .engine
-            .read_workspace_security_mode(workspace_id),
-        Ok(WorkspaceSecurityMode::Encrypted { .. })
-    ) {
-        return Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            "e2ee_feature_unavailable",
-        ));
-    }
-
     let mounted = {
         let guard = runtime.workspaces.read();
         guard
             .get(workspace_id)
             .map(|mount| mount.security_mode().clone())
     };
-    if let Some(ref mode) = mounted
-        && !matches!(mode, WorkspaceSecurityMode::Plaintext)
-    {
-        return Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            "e2ee_feature_unavailable",
-        ));
-    }
-
-    let mut known_active_plaintext = workspace_id.0 == LOCAL_WORKSPACE_ID || mounted.is_some();
+    let mut known_active = workspace_id.0 == LOCAL_WORKSPACE_ID
+        || mounted.is_some()
+        || matches!(
+            runtime
+                .deps
+                .engine
+                .read_workspace_security_mode(workspace_id),
+            Ok(WorkspaceSecurityMode::Encrypted { .. })
+        );
     let mut catalog_owner: Option<String> = None;
 
     if let Some(dir) = runtime.project_catalog_data_dir.as_deref() {
@@ -446,12 +450,6 @@ fn verify_workspace_and_owner(
                         format!("workspace '{}' is not active", workspace_id.0),
                     ));
                 }
-                if row_has_e2ee_evidence(row) {
-                    return Err(PortError::new(
-                        PortErrorKind::CapabilityUnavailable,
-                        "e2ee_feature_unavailable",
-                    ));
-                }
                 if is_local_workspace_row(row, &workspace_id.0)
                     && let Some(ws_owner) =
                         non_empty_str(row.pointer("/accessSnapshot/ownerUserId"))
@@ -463,12 +461,12 @@ fn verify_workspace_and_owner(
                         "workspace owner does not match local machine owner",
                     ));
                 }
-                known_active_plaintext = true;
+                known_active = true;
             }
         }
     }
 
-    if !known_active_plaintext {
+    if !known_active {
         return Err(PortError::new(
             PortErrorKind::NotFound,
             format!(
@@ -479,13 +477,7 @@ fn verify_workspace_and_owner(
     }
 
     match runtime.resolve_workspace_mode(workspace_id)? {
-        WorkspaceSecurityMode::Plaintext => {}
-        WorkspaceSecurityMode::Encrypted { .. } => {
-            return Err(PortError::new(
-                PortErrorKind::CapabilityUnavailable,
-                "e2ee_feature_unavailable",
-            ));
-        }
+        WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Encrypted { .. } => {}
         WorkspaceSecurityMode::Unknown => {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -603,48 +595,4 @@ fn is_local_workspace_row(row: &Value, ws_id: &str) -> bool {
     ws_id == LOCAL_WORKSPACE_ID
         || ws_id.starts_with("lw_")
         || row.get("slug").and_then(Value::as_str) == Some("local")
-}
-
-fn row_has_e2ee_evidence(row: &Value) -> bool {
-    let has_genesis = row
-        .get("genesisHash")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_e2ee_fields = ["e2eeBinding", "e2ee", "encryption"]
-        .iter()
-        .any(|k| !row[*k].is_null());
-    let non_plaintext_mode = match row.get("contentMode").and_then(Value::as_str) {
-        Some("plaintext") => false,
-        Some(_) => true,
-        None => false,
-    };
-    has_genesis || has_e2ee_fields || non_plaintext_mode
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn row_has_e2ee_evidence_rejects_genesis_bindings_and_non_plaintext() {
-        assert!(!row_has_e2ee_evidence(&json!({
-            "workspaceId": "lw_1",
-            "slug": "local",
-            "contentMode": "plaintext"
-        })));
-        assert!(row_has_e2ee_evidence(&json!({
-            "workspaceId": "ws_e2ee",
-            "contentMode": "e2ee"
-        })));
-        assert!(row_has_e2ee_evidence(&json!({
-            "workspaceId": "ws_gen",
-            "contentMode": "plaintext",
-            "genesisHash": "abcd"
-        })));
-        assert!(row_has_e2ee_evidence(&json!({
-            "workspaceId": "ws_bind",
-            "contentMode": "plaintext",
-            "e2eeBinding": { "v": 1 }
-        })));
-    }
 }

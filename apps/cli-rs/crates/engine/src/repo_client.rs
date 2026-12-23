@@ -405,6 +405,34 @@ impl EnginePort for RepoEngineClient {
         Err(PortError::capability_unavailable("promoteNextQueuedDraft"))
     }
 
+    fn is_message_queue_paused(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        if self
+            .read_session_meta(workspace_id, session_id)?
+            .is_some_and(|meta| meta.queue_paused)
+        {
+            return Ok(true);
+        }
+        let room = session_doc_room(session_id);
+        match self.hub.engine().execute(ClientRequest::DocRead {
+            namespace: workspace_id.0.clone(),
+            room,
+            path: WirePath(JsonPath::from(vec![
+                PathSeg::Key("meta".to_string()),
+                PathSeg::Key("queuePaused".to_string()),
+            ])),
+        }) {
+            Ok(RpcResult::DocSnapshot { value, .. }) => {
+                Ok(wire_to_value(&value)?.as_bool() == Some(true))
+            }
+            Ok(_) | Err(RepoError::RoomNotFound(_) | RepoError::InvalidPatch(_)) => Ok(false),
+            Err(err) => Err(map_v2_err(err)),
+        }
+    }
+
     fn set_message_queue_paused(
         &self,
         workspace_id: &WorkspaceId,

@@ -15,6 +15,7 @@ pub mod session;
 pub mod sorbet;
 pub mod sorbet_control;
 mod subagent_events;
+mod v2_subagents;
 
 pub use managed_runtime::pi_extensions_supported;
 pub use protocol::{ProtocolVersionCache, RpcId};
