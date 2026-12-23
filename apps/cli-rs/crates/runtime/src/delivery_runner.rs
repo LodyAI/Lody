@@ -490,7 +490,7 @@ pub(crate) async fn advance_workspace_delivery(
                     let prompt = build_delivery_request_prompt(
                         step,
                         &options,
-                        PrProvider::Github,
+                        step.pr().map(|p| p.provider).unwrap_or(PrProvider::Github),
                         project_group,
                     );
                     decision.progress.last_step = Some(last_step);
@@ -657,7 +657,10 @@ fn cancel_unsent_delivery_receipts(
             receipt.state,
             AutomationReceiptState::Accepted
                 | AutomationReceiptState::Waiting
+                | AutomationReceiptState::Resolved
                 | AutomationReceiptState::Blocked
+                | AutomationReceiptState::Submitting
+                | AutomationReceiptState::Queued
         ) {
             store
                 .update_receipt_if_state(

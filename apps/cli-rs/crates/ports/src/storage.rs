@@ -1304,6 +1304,13 @@ pub trait AutomationStorePort: Send + Sync {
         wait_id: &str,
         now_ms: i64,
     ) -> PortResult<()>;
+    fn prune_terminal_waits(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _cutoff_ms: i64,
+    ) -> PortResult<usize> {
+        Ok(0)
+    }
     fn cancel_item(
         &self,
         scope: &AutomationWorkspaceScope,

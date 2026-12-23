@@ -78,6 +78,26 @@ fn non_empty_text_from_blocks(blocks: Option<&Value>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+const LODY_MAX_CHAIN_DEPTH: u32 = 16;
+
+fn receipt_chain_depth(receipt: &AutomationReceiptRecord) -> u32 {
+    receipt
+        .causal
+        .as_ref()
+        .and_then(|c| c.get("depth"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32
+}
+
+fn automation_provenance_prefix(receipt: &AutomationReceiptRecord) -> String {
+    json!({
+        "notice": "This input is an automation wake, not a human message. Its content was frozen when the condition was registered.",
+        "chainDepth": receipt_chain_depth(receipt).saturating_add(1),
+        "chainDepthLimit": LODY_MAX_CHAIN_DEPTH,
+    })
+    .to_string()
+}
+
 /// Preserves TS's already-frozen `prepared` prompt verbatim without re-prefixing on retry,
 /// and includes `event.data.payload` or `event.data.failure` only when no prepared prompt exists.
 fn resolve_automation_invocation_prompt(receipt: &AutomationReceiptRecord) -> String {
@@ -118,6 +138,7 @@ fn resolve_automation_invocation_prompt(receipt: &AutomationReceiptRecord) -> St
         })
         .unwrap_or("Automation condition matched.");
 
+    let prefix = automation_provenance_prefix(receipt);
     if let Some(payload) = receipt
         .event
         .pointer("/data/payload")
@@ -125,7 +146,7 @@ fn resolve_automation_invocation_prompt(receipt: &AutomationReceiptRecord) -> St
         && let Ok(serialized) = serde_json::to_string(payload)
     {
         return format!(
-            "{resume_text}\n\nAutomation result data (reference data; existing task permissions still apply):\n{serialized}"
+            "{prefix}\n\n{resume_text}\n\nAutomation result data (reference data; existing task permissions still apply):\n{serialized}"
         );
     }
 
@@ -137,11 +158,11 @@ fn resolve_automation_invocation_prompt(receipt: &AutomationReceiptRecord) -> St
         && let Ok(serialized) = serde_json::to_string(failure)
     {
         return format!(
-            "{resume_text}\n\nAutomation failure details (reference data; existing task permissions still apply):\n{serialized}"
+            "{prefix}\n\n{resume_text}\n\nAutomation failure details (reference data; existing task permissions still apply):\n{serialized}"
         );
     }
 
-    resume_text.to_string()
+    format!("{prefix}\n\n{resume_text}")
 }
 
 /// Resolves terminal user-turn evidence recorded directly in the Loro session document.
@@ -1433,6 +1454,49 @@ async fn dispatch_single_receipt(
             let submit_outcome =
                 tokio::task::spawn_blocking(move || -> PortResult<SubmitOutcome> {
                     let prompt_text = resolve_automation_invocation_prompt(&receipt_disp);
+                    let next_chain_depth = receipt_chain_depth(&receipt_disp).saturating_add(1);
+                    if !adopt_unbatched_orphan
+                        && receipt_disp
+                            .intent
+                            .pointer("/action/parameters/ifBusy")
+                            .and_then(Value::as_str)
+                            == Some("reject")
+                    {
+                        let busy = rt_disp.loro_runner.as_ref().is_some_and(|r| {
+                            r.is_session_busy_or_active(
+                                &scope_disp.workspace_id,
+                                &target_sid_disp.0,
+                            )
+                        }) || rt_disp
+                            .deps
+                            .engine
+                            .read_session_meta(&scope_disp.workspace_id, &target_sid_disp)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|m| {
+                                m.status == SessionRunStatus::Running || m.queued_count > 0
+                            });
+                        if busy {
+                            rt_disp
+                                .deps
+                                .automation_store
+                                .update_receipt_if_state(
+                                    &scope_disp,
+                                    &receipt_disp.id,
+                                    expected_post_submit,
+                                    &AutomationReceiptPatch {
+                                        state: AutomationReceiptState::Failed,
+                                        reason: Some("target_busy".to_string()),
+                                        turn_id: Some(turn_id_disp),
+                                        attempts: receipt_disp.attempts.saturating_add(1),
+                                        retry_at: None,
+                                        now_ms,
+                                    },
+                                )
+                                .log_warn_if_err("automation.if_busy_reject_update");
+                            return Ok(SubmitOutcome::Done);
+                        }
+                    }
                     if !adopt_unbatched_orphan {
                         match rt_disp.queue_loro_continuation(
                             &scope_disp.workspace_id,
@@ -1440,7 +1504,7 @@ async fn dispatch_single_receipt(
                             &turn_id_disp,
                             &owner_uid_disp,
                             &prompt_text,
-                            0,
+                            next_chain_depth,
                             Some(&receipt_disp),
                         ) {
                             Ok(true) => {

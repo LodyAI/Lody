@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "automation_maintenance.rs"]
+mod automation_maintenance;
+
 use crate::{SqliteDataLayout, map_sql_err, sha256_hex};
 use lody_ports::{
     AutomationActivityCursor, AutomationActivityPage, AutomationMatchResult,
@@ -1821,6 +1824,14 @@ impl AutomationStorePort for SqliteAutomationStore {
         Ok(())
     }
 
+    fn prune_terminal_waits(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        cutoff_ms: i64,
+    ) -> PortResult<usize> {
+        automation_maintenance::prune_terminal_waits_impl(self, scope, cutoff_ms)
+    }
+
     fn cancel_item(
         &self,
         scope: &AutomationWorkspaceScope,
@@ -2754,7 +2765,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             .prepare(
                 "SELECT payload FROM events
                  WHERE session_id = ?1 AND observed_at >= ?2
-                 ORDER BY sequence ASC
+                 ORDER BY sequence DESC
                  LIMIT ?3",
             )
             .map_err(map_sql_err)?;

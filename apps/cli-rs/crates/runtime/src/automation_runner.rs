@@ -32,6 +32,7 @@ use tokio::sync::{Notify, watch};
 pub const MANAGED_RUN_LOG_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 pub const MANAGED_RUN_TAIL_BYTES: usize = 4 * 1024;
 const MANAGED_RUN_LOG_RETENTION_MS: i64 = 7 * 24 * 60 * 60_000;
+const TERMINAL_WAIT_RETENTION_MS: i64 = 48 * 60 * 60_000;
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const WORKFLOW_OBSERVATION_FRESHNESS_MS: i64 = 120_000;
 pub(crate) const SIGNING_RETRY_DELAY_MS: i64 = 15_000;
@@ -1213,6 +1214,13 @@ pub async fn tick_workspace_automations(
                 }
                 Err(err) => return Err(err),
             }
+            deps_init
+                .automation_store
+                .prune_terminal_waits(
+                    &scope_init,
+                    now_ms.saturating_sub(TERMINAL_WAIT_RETENTION_MS),
+                )
+                .log_warn_if_err("automation.prune_terminal_waits");
         }
         let due = match deps_init
             .automation_store
@@ -1317,11 +1325,25 @@ pub async fn tick_workspace_automations(
             now_ms,
         };
         let sandbox = Arc::clone(&runtime.deps.automation_sandbox);
-        let eval_res = tokio::task::spawn_blocking(move || {
+        let eval_future = tokio::task::spawn_blocking(move || {
             sandbox.evaluate_program(&program, &eval_ctx, host_ops)
-        })
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        });
+        let eval_res = match claimed.expires_at {
+            Some(exp) => {
+                let remaining_ms = exp.saturating_sub(now_ms).max(1) as u64;
+                match tokio::time::timeout(Duration::from_millis(remaining_ms), eval_future).await {
+                    Ok(joined) => joined
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
+                    Err(_) => Err(PortError::new(
+                        PortErrorKind::Timeout,
+                        "AUTOMATION_CHECK_TIMEOUT",
+                    )),
+                }
+            }
+            None => eval_future
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
+        };
 
         let (check_input, reads, evidence) = match eval_res {
             Ok(eval) => match eval.matched {
@@ -1350,6 +1372,29 @@ pub async fn tick_workspace_automations(
             evidence,
             now_ms,
         };
+        let cancel_immediately = match &check_input {
+            WaitCheckInput::CheckFailed { error_message } => {
+                error_message.contains("AUTOMATION_SESSION_ARCHIVED")
+                    || error_message.contains("AUTOMATION_SESSION_UNAVAILABLE")
+            }
+            _ => false,
+        };
+        if cancel_immediately {
+            let deps_cancel = Arc::clone(&runtime.deps);
+            let scope_cancel = scope.clone();
+            let wait_id = claimed.id.clone();
+            tokio::task::spawn_blocking(move || -> PortResult<()> {
+                drop(
+                    deps_cancel
+                        .automation_store
+                        .cancel_item(&scope_cancel, &wait_id, now_ms)?,
+                );
+                Ok(())
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            continue;
+        }
         let immediate_terminal_err = match &check_input {
             WaitCheckInput::CheckFailed { error_message } => {
                 error_message.contains("AUTOMATION_RESULT_WITHOUT_OBSERVATION")
