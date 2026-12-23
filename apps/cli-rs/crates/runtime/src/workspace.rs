@@ -1502,17 +1502,20 @@ impl DaemonRuntime {
             && let Some(receipt) = self.deps.automation_store.get_receipt(scope, inv_id)?
             && let Some(obj) = val.as_object_mut()
         {
-            obj.insert(
-                "continuation".to_string(),
-                json!({
-                    "id": receipt.id,
-                    "state": receipt.state,
-                    "reason": receipt.reason,
-                    "turnId": receipt.turn_id,
-                    "attempts": receipt.attempts,
-                    "retryAt": receipt.retry_at,
-                }),
-            );
+            let mut cont = serde_json::Map::new();
+            cont.insert("id".to_string(), json!(receipt.id));
+            cont.insert("state".to_string(), json!(receipt.state));
+            if let Some(reason) = &receipt.reason {
+                cont.insert("reason".to_string(), json!(reason));
+            }
+            if let Some(turn_id) = &receipt.turn_id {
+                cont.insert("turnId".to_string(), json!(turn_id));
+            }
+            cont.insert("attempts".to_string(), json!(receipt.attempts));
+            if let Some(retry_at) = receipt.retry_at {
+                cont.insert("retryAt".to_string(), json!(retry_at));
+            }
+            obj.insert("continuation".to_string(), Value::Object(cont));
         }
         Ok(val)
     }

@@ -32,7 +32,10 @@ pub use cloud_auth::{
     is_machine_pairing_credential, login_with_credential_blocking, resolve_cloud_auth_endpoints,
     validate_cli_token_blocking, write_credentials_v3,
 };
-pub use cloud_bridge::{CloudSyncBridge, InMemoryCredentialReloader};
+pub use cloud_bridge::{
+    CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook, PreparedManagedUpgrade,
+    ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook, current_rust_daemon_platform,
+};
 pub use cloud_config::{
     CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
     bootstrap_credentials_from_electron_session_blocking, canonical_http_origin,
@@ -63,9 +66,9 @@ pub use e2ee_machine_backend::{
 };
 pub use e2ee_machine_controller::{
     ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
-    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeWipeFencePort,
-    LocalFsE2eeWipeFence, NoopE2eeKeyringBridge, PairingConfirmation, PairingEvent,
-    VerifiedWorkspaceLedgerSnapshot,
+    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eePluginCustodyHook,
+    E2eeRemovedTombstone, E2eeWipeFencePort, LocalFsE2eeWipeFence, NoopE2eeKeyringBridge,
+    PairingConfirmation, PairingEvent, VerifiedWorkspaceLedgerSnapshot,
 };
 pub use e2ee_mount_fsm::{
     E2eeMountEffect, E2eeMountEvent, E2eeWorkspaceMountState, transition as transition_e2ee_mount,

@@ -38,6 +38,48 @@ fn e2ee_pairing_unavailable() -> PortError {
 }
 
 impl ApplicationService for DaemonRuntime {
+    fn verify_session_machine_access(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        requester_user_id: &str,
+    ) -> PortResult<bool> {
+        let requester = requester_user_id.trim();
+        if requester.is_empty() {
+            return Ok(false);
+        }
+        let local_project_id = self
+            .data_plane
+            .as_ref()
+            .and_then(|dp| {
+                dp.read_session_meta_entry(workspace_id, &session_id.0)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|meta| meta.local_project_id)
+            .map(|pid| pid.trim().to_string())
+            .filter(|pid| !pid.is_empty())
+            .map(LocalProjectId);
+        let backend = self.deps.backend.as_ref().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Machine access verification is unavailable.",
+            )
+        })?;
+        match backend
+            .control_plane()
+            .verify_machine_access(&lody_ports::MachineAccessCheck {
+                workspace_id: workspace_id.clone(),
+                requester_user_id: UserId(requester.to_string()),
+                machine_id: Some(self.deps.machine_id.clone()),
+                local_project_id,
+            }) {
+            Ok(lody_ports::MachineAccessDecision::Allowed) => Ok(true),
+            Ok(lody_ports::MachineAccessDecision::Denied { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn verified_session_control(
         &self,
         caller: &VerifiedPrincipal,
@@ -47,6 +89,7 @@ impl ApplicationService for DaemonRuntime {
     ) -> PortResult<Value> {
         use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
         match method {
+            "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),
             "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
             "session/steer" => rpc::session_steer(self, caller, ws, &params),
             "session/withdraw-input" => rpc::session_withdraw_input(self, caller, ws, &params),
@@ -459,6 +502,12 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn project_history(&self) -> Option<Arc<dyn lody_app::ProjectHistoryPort>> {
+        Some(Arc::new(
+            crate::history_import::service::RuntimeProjectHistory::new(self.clone()),
+        ))
+    }
+
     fn session_fork(&self) -> Option<Arc<dyn lody_app::SessionForkPort>> {
         Some(Arc::new(crate::session_fork::RuntimeSessionFork::new(
             self.clone(),
@@ -648,6 +697,56 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn plugin_machine_rpc_encrypted(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        machine_owner: bool,
+        scope_grant: Option<Value>,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot invoke plugin RPCs",
+            ));
+        }
+        let resolver = self
+            .encrypted_plugin_root_resolver
+            .read()
+            .clone()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+        let encrypted_root = resolver
+            .encrypted_plugin_root(workspace_id)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+        let user_id = caller
+            .effective_user_id()
+            .map(|u| u.0.clone())
+            .unwrap_or_else(|| "local-host".to_string());
+        self.plugin_worker.call_encrypted_machine_rpc(
+            &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            &self.deps.machine_id.0,
+            &user_id,
+            machine_owner,
+            &encrypted_root,
+            scope_grant,
+            method,
+            params,
+        )
+    }
+
     fn plugin_control_http(
         &self,
         caller: &VerifiedPrincipal,
@@ -664,6 +763,38 @@ impl ApplicationService for DaemonRuntime {
             .effective_user_id()
             .map(|u| u.0.clone())
             .unwrap_or_else(|| "local-host".to_string());
+        if let Some(enc_ws_id) = body
+            .get("encryptedWorkspaceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target_ws = WorkspaceId(enc_ws_id.to_string());
+            let resolver = self
+                .encrypted_plugin_root_resolver
+                .read()
+                .clone()
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        "Encrypted workspace not running",
+                    )
+                })?;
+            let encrypted_root = resolver.encrypted_plugin_root(&target_ws)?.ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+            return self.plugin_worker.call_encrypted_plugin_control(
+                &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+                &target_ws,
+                &self.deps.machine_id.0,
+                &user_id,
+                &encrypted_root,
+                body,
+            );
+        }
         self.plugin_worker.call_plugin_control(
             &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
             workspace_id,
@@ -705,6 +836,16 @@ impl ApplicationService for DaemonRuntime {
         params: Value,
     ) -> PortResult<Value> {
         machine_agent_config::control_machine_agent_config(self, caller, workspace_id, params)
+    }
+
+    fn control_sorbet(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        crate::sorbet_rpc::control_sorbet(self, caller, workspace_id, method, params)
     }
 
     fn cloud_attachment_upload(&self) -> Option<&dyn lody_ports::CloudAttachmentUploadPort> {
@@ -810,6 +951,22 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn android_emulator_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+        path: lody_app::DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        mcp_simulator_runtime::handle_android_emulator_control(
+            self,
+            caller,
+            workspace_id,
+            params,
+            path,
+        )
+    }
+
     fn propose_schedule_with_options(
         &self,
         caller: &VerifiedPrincipal,
@@ -836,6 +993,14 @@ impl ApplicationService for DaemonRuntime {
                 target,
             ),
         )
+    }
+
+    fn list_dsh_providers(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> PortResult<Vec<(String, String)>> {
+        crate::machine_agent_config::list_dsh_providers(self, workspace_id)
     }
 
     fn code_collab_extended_rpc(
@@ -883,11 +1048,15 @@ impl ApplicationService for DaemonRuntime {
                 .collect(),
             _ => Vec::new(),
         };
+        let allow_machine_owner_gh = matches!(
+            caller,
+            VerifiedPrincipal::LocalHost { .. } | VerifiedPrincipal::EncryptedMember { .. }
+        );
         self.block_on_sync(
             "tokio runtime unavailable for git-host-control",
             async move {
                 Ok(service
-                    .execute_control_operation(params, &local_projects)
+                    .execute_control_operation(params, &local_projects, allow_machine_owner_gh)
                     .await)
             },
         )

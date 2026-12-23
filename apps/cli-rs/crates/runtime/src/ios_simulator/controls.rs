@@ -504,30 +504,39 @@ impl SimulatorControls {
     pub async fn initialize(&self) -> PortResult<()> {
         if self.software_keyboard {
             let udid = self.udid.clone();
-            drop(
-                tokio::task::spawn_blocking(move || {
-                    run_xcrun(&[
-                        "simctl",
-                        "spawn",
-                        &udid,
-                        "defaults",
-                        "write",
-                        "com.apple.Preferences",
-                        "AutomaticMinimizationEnabled",
-                        "-bool",
-                        "false",
-                    ]);
-                    run_xcrun(&[
-                        "simctl",
-                        "spawn",
-                        &udid,
-                        "notifyutil",
-                        "-p",
-                        "com.apple.keyboard.preferences.changed",
-                    ]);
-                })
-                .await,
-            );
+            let gb = std::sync::Arc::clone(&self.guest_buttons);
+            let timeout = self.guest_button_timeout;
+            tokio::spawn(async move {
+                drop(
+                    tokio::task::spawn_blocking(move || {
+                        run_xcrun(&[
+                            "simctl",
+                            "spawn",
+                            &udid,
+                            "defaults",
+                            "write",
+                            "com.apple.Preferences",
+                            "AutomaticMinimizationEnabled",
+                            "-bool",
+                            "false",
+                        ]);
+                        run_xcrun(&[
+                            "simctl",
+                            "spawn",
+                            &udid,
+                            "notifyutil",
+                            "-p",
+                            "com.apple.keyboard.preferences.changed",
+                        ]);
+                    })
+                    .await,
+                );
+                let gb_prep = std::sync::Arc::clone(&gb);
+                let prep = tokio::task::spawn_blocking(move || gb_prep.prepare());
+                if tokio::time::timeout(timeout, prep).await.is_err() {
+                    drop(tokio::task::spawn_blocking(move || gb.close()).await);
+                }
+            });
         }
         self.post_baguette("orientation?value=portrait", None)
             .await?;
