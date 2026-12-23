@@ -674,7 +674,7 @@ impl DaemonRuntime {
             ));
         }
 
-        if driving.kind == IntentKind::MachineDerived && driving.is_self_device {
+        if driving.is_self_device {
             let reason = authorize_device_for_targets(
                 &self.e2ee_gateway,
                 workspace_id,

@@ -1600,5 +1600,130 @@ async fn encrypted_delegation_flattens_human_root_and_never_elevates_unshared_me
             .is_some_and(|names| names.iter().any(|n| n == "docs-mcp")),
         "owner-rooted grandchild must mount docs-mcp"
     );
+
+    // 4. A driving MemberMessage signed by this machine's own device (owner) is allowed with no
+    //    `derivedFrom` (matching TS `resolveDerivationOrigin`).
+    let self_member_sid = "sess-self-device-member";
+    fx.seed_session_meta(
+        self_member_sid,
+        "loro",
+        vec![
+            ("cliType", json!("builtin")),
+            ("agentType", json!("claude")),
+            ("agentConfigId", json!("cfg-claude")),
+            ("processingUserMsgId", json!("self-m-u1")),
+            ("latestUserMsgId", json!("self-m-u1")),
+        ],
+    );
+    let self_member_cfg = json!({
+        "prompt": "self device member msg",
+        "cliType": "builtin",
+        "agentType": "claude",
+    });
+    let self_member_intent = sign_member(
+        self_member_sid,
+        "self-m-u1",
+        &self_member_cfg,
+        local_device_id,
+        machine_key.private_scalar(),
+    );
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            self_member_sid,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "self-m-u1".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "handled".to_string(),
+                text: "self device member msg".to_string(),
+                items: None,
+                input_config: self_member_cfg,
+                timestamp: "2026-01-01T00:00:02.000Z".to_string(),
+                e2ee_intent: Some(self_member_intent),
+                derived_from: None,
+            },
+        )
+        .expect("seed self-device MemberMessage turn");
+    let self_child_resp = exec_cmd(
+        &fx,
+        VerifiedPrincipal::AgentSession {
+            workspace_id: fx.ws.clone(),
+            session_id: SessionId(self_member_sid.to_string()),
+            machine_id: MachineId(MID.to_string()),
+            account_id: Some(UserId(USER.to_string())),
+        },
+        AppCommand::McpSessionCreate {
+            req: McpCreateRequest {
+                workspace_id: fx.ws.clone(),
+                invoking_session_id: SessionId(self_member_sid.to_string()),
+                operation_id: Some("op-self-device-member".to_string()),
+                prompt: Some("self-device child".to_string()),
+                resume: None,
+                standalone: Some(true),
+                parent_conversation_id: None,
+                use_current_session_as_parent: Some(false),
+                work_context: Some(json!({ "kind": "chat" })),
+                agent_config_id: Some("cfg-claude".to_string()),
+                agent_role_id: None,
+                agent_role_machine_id: None,
+                title: Some("Self Device Child".to_string()),
+                machine_id: Some(MID.to_string()),
+                delivery_mode: None,
+                mode_id: None,
+                model_id: None,
+                config_option_values: None,
+                mcp_server_ids: Some(vec!["docs-mcp".to_string()]),
+                deadline_seconds: None,
+                attachments: None,
+                items: None,
+                defaults: None,
+                wait: Some(false),
+                session_id: None,
+                adapter_id: None,
+                source_turn_id: None,
+            },
+        },
+    )
+    .await;
+    let AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload }) = self_child_resp
+    else {
+        panic!("expected json outcome from self-device member create: {self_child_resp:?}");
+    };
+    let target = if !payload["items"][0]["target"].is_null() {
+        &payload["items"][0]["target"]
+    } else {
+        &payload["completion"]["value"]["items"][0]["target"]
+    };
+    let self_child_sid = target["sessionId"].as_str().expect("self child sid");
+    let self_child_tid = target["userTurnId"].as_str().expect("self child tid");
+    fx.wait_roost_turn_handled(self_child_sid, self_child_tid)
+        .await;
+    let self_child_backend = fx
+        .hub
+        .read_session_meta_entry(&fx.ws, self_child_sid)
+        .expect("self child meta")
+        .and_then(|m| m.history_backend)
+        .unwrap_or_else(|| "loro".to_string());
+    let stored_self_child = history(&fx, self_child_sid, &self_child_backend)
+        .into_iter()
+        .find(|e| e["id"] == self_child_tid)
+        .expect("stored self child");
+    assert!(
+        stored_self_child
+            .get("derivedFrom")
+            .is_none_or(Value::is_null),
+        "self-device owner MemberMessage must yield no derivedFrom: {stored_self_child}"
+    );
+    assert!(
+        fx.acp
+            .launched_mcp_names
+            .lock()
+            .expect("mcp names")
+            .last()
+            .is_some_and(|names| names.iter().any(|n| n == "docs-mcp")),
+        "self-device owner child must mount docs-mcp"
+    );
     fx.runtime.shutdown().await;
 }
