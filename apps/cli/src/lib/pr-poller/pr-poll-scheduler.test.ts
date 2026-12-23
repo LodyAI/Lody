@@ -1,5 +1,7 @@
 import { computeDiscoveryFingerprint } from './pr-poll-targets';
 import { planPullRequestLifecycle, planSessionPullRequestLink } from '@lody/shared';
+import { FakeProcessTable } from '@lody/shared/node/process-testing';
+import { Effect } from 'effect';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   installWasmFaultMonitor,
@@ -18,6 +20,7 @@ import type { PrObservation, PrPollQueryOutcome } from './github-graphql-client'
 import type { ResolvedGitHubCredential } from './github-credential-resolver';
 import { loadPrPollerConfig, type PrPollerConfig } from './pr-poller-config';
 import { INITIAL_SYNC_RETRY_MS, INITIAL_SYNC_WAIT_MS, PrPollScheduler } from './pr-poll-scheduler';
+import { makePrStatusPoller } from './pr-status-poller';
 import { emptyPrPollerState, type PrPollerState, type PrPollerStateStore } from './pr-poller-state';
 import type {
   AssociatePullRequestArgs,
@@ -255,6 +258,7 @@ describe('PrPollScheduler', () => {
   let clientHandler: (batch: PrPollBatchQuery, token: string) => Promise<PrPollQueryOutcome>;
   let stateStore: ReturnType<typeof makeStateStore>;
   let logger: Logger;
+  let followed: string[];
 
   /**
    * Advances in 1s steps so the manual `now` never runs far ahead of the fake
@@ -280,6 +284,9 @@ describe('PrPollScheduler', () => {
       stateStore: stateStore.store,
       logger,
       client,
+      followPullRequests: (prUrls) => {
+        followed = Array.from(prUrls);
+      },
       nowMs: () => now,
     });
   }
@@ -319,6 +326,7 @@ describe('PrPollScheduler', () => {
     vi.useFakeTimers();
     now = T0;
     logger = createTestLogger();
+    followed = [];
     stateStore = makeStateStore();
     clientHandler = async (batch) => successOutcome(batch);
     client = {
@@ -1512,6 +1520,197 @@ describe('PrPollScheduler', () => {
 
     expect(calls()).toHaveLength(2); // initial + invalid token; no token-2 request
     expect(calls().some((call) => call.token === 'token-2')).toBe(false);
+  });
+
+  describe('PR event listeners', () => {
+    const prUrl = prMeta(11).url;
+    let prState: Partial<PrObservation>;
+
+    /** An active session on `feat/x`, so both the status and the discovery timer are fast. */
+    async function startActive(
+      hooks: FakeWorkspace['automationHooks'] = {}
+    ): Promise<FakeWorkspace> {
+      const workspace = new FakeWorkspace('ws1');
+      workspace.automationHooks = hooks;
+      workspace.metas.set(
+        sid('s1'),
+        makeMeta({
+          project: { kind: 'github', repoFullName: 'owner/repo' } as SessionMeta['project'],
+          branchName: 'feat/x',
+          lastMessageAt: now + 60 * 60_000,
+          pullRequests: [prMeta(11)],
+        })
+      );
+      await startWith([workspace]);
+      await advance(config.highIntervalMs + 1_000);
+      return workspace;
+    }
+
+    async function callsDuring(ms: number): Promise<number> {
+      const before = calls().length;
+      await advance(ms);
+      return calls().length - before;
+    }
+
+    beforeEach(() => {
+      prState = { ciState: 'p', mergeState: 'b' };
+      clientHandler = async (batch) => {
+        const outcome = successOutcome(batch);
+        if (outcome.kind === 'success')
+          for (const item of outcome.batch.pullRequests)
+            item.pr = observation(item.prNumber, prState);
+        return outcome;
+      };
+    });
+
+    it('replaces the fast timer with events, and restores it when the listener detaches', async () => {
+      await startActive();
+      expect(followed).toEqual([prUrl]);
+      expect(await callsDuring(config.lowStatusIntervalMs)).toBe(15);
+
+      scheduler.onPullRequestSignal(prUrl, 'attached');
+      expect(await callsDuring(config.highIntervalMs)).toBe(1);
+      expect(await callsDuring(config.lowStatusIntervalMs)).toBe(5);
+
+      await advance(30_000);
+      prState = { ciState: 's', mergeState: 'c' };
+      scheduler.onPullRequestSignal(prUrl, 'changed');
+      expect(await callsDuring(1_000)).toBe(1);
+      expect(followed).toEqual([prUrl]);
+      expect(await callsDuring(config.lowStatusIntervalMs - 2_000)).toBe(0);
+      expect(await callsDuring(2_000)).toBe(1);
+
+      scheduler.onPullRequestSignal(prUrl, 'detached');
+      expect(await callsDuring(config.lowStatusIntervalMs)).toBe(15);
+    });
+
+    it('keeps the fast timer for a branch that has no PR yet', async () => {
+      prState = { ciState: 's', mergeState: 'c' };
+      const workspace = await startActive();
+      scheduler.onPullRequestSignal(prUrl, 'attached');
+      await advance(config.highIntervalMs);
+      workspace.metas.set(sid('s1'), { ...workspace.metas.get(sid('s1'))!, branchName: 'feat/y' });
+      workspace.notifyMetaChanged(sid('s1'));
+      await advance(3_000);
+      const before = calls().length;
+      await advance(60_000);
+      const searched = calls()
+        .slice(before)
+        .map(({ batch }) => batch.discoveryAliases[0]?.branch);
+      expect(searched).toEqual(['feat/y', 'feat/y', 'feat/y']);
+    });
+
+    it('keeps reading a settled PR every minute while Auto delivery waits on it', async () => {
+      prState = { ciState: 's', mergeState: 'c' };
+      await startActive({ deliveryObservationOwners: () => new Set([sid('s1')]) });
+      scheduler.onPullRequestSignal(prUrl, 'attached');
+      await advance(config.highIntervalMs);
+      expect(await callsDuring(config.lowStatusIntervalMs)).toBe(5);
+    });
+
+    it('reads a background PR with running checks on its events', async () => {
+      const workspace = new FakeWorkspace('ws1');
+      workspace.metas.set(
+        sid('s1'),
+        makeMeta({
+          pullRequests: [prMeta(11)],
+          pullRequestState: { [prUrl]: { s: 'p', m: 'b', t: now } },
+        })
+      );
+      await startWith([workspace]);
+      expect(followed).toEqual([prUrl]);
+      await advance(1_000);
+      scheduler.onPullRequestSignal(prUrl, 'attached');
+      expect(await callsDuring(config.highIntervalMs)).toBe(1);
+      await advance(config.highIntervalMs);
+      scheduler.onPullRequestSignal(prUrl, 'changed');
+      expect(await callsDuring(1_000)).toBe(1);
+    });
+
+    it('runs gh for a viewed PR, reads on its events, and stops it with the poller', async () => {
+      const table = new FakeProcessTable();
+      let spawnedPid: number | undefined;
+      const poller = makePrStatusPoller({
+        config,
+        stateStore: stateStore.store,
+        logger,
+        client,
+        nodeProcess: {
+          ...table.api,
+          spawn: (...args) => {
+            const child = table.api.spawn(...args);
+            spawnedPid = child.pid;
+            return child;
+          },
+        },
+        nowMs: () => now,
+      });
+      const workspace = new FakeWorkspace('ws1');
+      workspace.metas.set(sid('s1'), makeMeta({ lastMessageAt: now, pullRequests: [prMeta(11)] }));
+      Effect.runSync(poller.start);
+      poller.registerWorkspace(workspace.handle());
+      await advance(15_000);
+      expect(table.spawned.map(({ command }) => command)).toEqual(['gh']);
+      const pid = spawnedPid ?? 0;
+      const listener = table.childOf(pid);
+
+      const before = calls().length;
+      listener?.stderr.write('Listening for events.\n');
+      await advance(config.activeStatusIntervalMs - 10_000);
+      expect(calls().length - before).toBe(1);
+      listener?.stdout.write('{}\n');
+      await advance(1_000);
+      expect(calls().length - before).toBe(2);
+
+      const stopped = Effect.runPromise(poller.stop);
+      await advance(5_000);
+      await stopped;
+      expect(table.isAlive(pid)).toBe(false);
+    });
+
+    it('never reads more often than the fast timer, however many events arrive', async () => {
+      await startActive();
+      scheduler.onPullRequestSignal(prUrl, 'attached');
+      const before = calls().length;
+      for (let second = 0; second < 60; second += 1) {
+        scheduler.onPullRequestSignal(prUrl, 'changed');
+        await advance(1_000);
+      }
+      expect(calls().length - before).toBe(3);
+    });
+
+    it('reads again when an event lands during a query', async () => {
+      await startActive();
+      scheduler.onPullRequestSignal(prUrl, 'attached');
+      await advance(2 * config.highIntervalMs);
+      const answer = Promise.withResolvers<void>();
+      const respond = clientHandler;
+      clientHandler = async (batch, token) => {
+        await answer.promise;
+        return respond(batch, token);
+      };
+      const before = calls().length;
+      scheduler.onPullRequestSignal(prUrl, 'changed');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls().length - before).toBe(1);
+      now += 1_000;
+      scheduler.onPullRequestSignal(prUrl, 'changed');
+      now += 1_000;
+      answer.resolve();
+      expect(await callsDuring(config.highIntervalMs)).toBe(1);
+    });
+
+    it('keeps an event due when the query it caused fails', async () => {
+      await startActive();
+      scheduler.onPullRequestSignal(prUrl, 'attached');
+      await advance(2 * config.highIntervalMs);
+      const respond = clientHandler;
+      clientHandler = async () => ({ kind: 'network-error', message: 'offline' });
+      scheduler.onPullRequestSignal(prUrl, 'changed');
+      expect(await callsDuring(1_000)).toBe(1);
+      clientHandler = respond;
+      expect(await callsDuring(config.highIntervalMs)).toBe(1);
+    });
   });
 
   describe('explicit PR links', () => {

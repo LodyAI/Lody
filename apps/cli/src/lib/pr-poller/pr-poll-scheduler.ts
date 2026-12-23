@@ -1,4 +1,8 @@
-import { discoveryRefreshInterval, statusRefreshInterval } from './pr-poll-priority';
+import {
+  attachedStatusInterval,
+  discoveryRefreshInterval,
+  statusRefreshInterval,
+} from './pr-poll-priority';
 import { collectStatusTargets } from './pr-poll-targets';
 import { selectWorkflowHead } from './workflow-runs';
 import {
@@ -37,12 +41,14 @@ import {
 } from './pr-poll-quota';
 import { emptyPrPollerState, type PrPollerState, type PrPollerStateStore } from './pr-poller-state';
 import { selectHighOwners, type PrPollLane } from './pr-poll-priority';
+import type { PullRequestSignal } from './pr-event-listeners';
 import {
   computeNextWakeAtMs,
   pickNextBatch,
   planDueBatches,
   pollRepoIdentity,
   prPollTargetKey,
+  selectPullRequestsToFollow,
   type PrPollBatchPlan,
   type SchedulableTarget,
 } from './pr-poll-select';
@@ -156,6 +162,8 @@ export type PrPollSchedulerDeps = {
     Partial<Pick<GitHubGraphQlClient, 'executeWorkflows'>>;
   /** Optional machine-local Git host service for GitLab (self-hosted and gitlab.com) polling. */
   gitHostService?: GitHostService;
+  /** Receives, after every wake, the PRs that deserve an event listener. */
+  followPullRequests?: (prUrls: ReadonlySet<string>) => void;
   nowMs?: () => number;
 };
 
@@ -178,6 +186,11 @@ export class PrPollScheduler {
   private state: PrPollerState = emptyPrPollerState();
   /** In-memory attempt stamps (spacing between attempts, incl. failures). */
   private readonly lastAttemptAtMs = new Map<string, number>();
+  /** By PR URL, exactly while its event listener is attached. The first read fills `headBranch`. */
+  private readonly attachedPrs = new Map<
+    string,
+    { eventAtMs: number; headBranch: string | null }
+  >();
   /** Anti-starvation streaks across wakes (see `pickNextBatch`). */
   private consecutiveHighDispatches = 0;
   /** Consecutive status-batch dispatches keyed by `${credentialScope}|${lane}`. */
@@ -362,6 +375,23 @@ export class PrPollScheduler {
       clearTimeout(runtime.presenceWakeTimer);
     }
     this.deps.logger.debug(`[pr-poller] Unregistered workspace ${workspaceId}`);
+  }
+
+  /**
+   * GitHub replays nothing, so attaching counts as a change: the read it causes
+   * covers everything missed before it.
+   */
+  onPullRequestSignal(prUrl: string, signal: PullRequestSignal): void {
+    const known = this.attachedPrs.get(prUrl);
+    if (signal === 'detached') {
+      this.attachedPrs.delete(prUrl);
+    } else if (signal === 'attached' || known) {
+      this.attachedPrs.set(prUrl, {
+        eventAtMs: this.nowMs(),
+        headBranch: known?.headBranch ?? null,
+      });
+    }
+    this.scheduleWake();
   }
 
   /** Test/debug introspection: in-memory scheduling state. */
@@ -604,27 +634,38 @@ export class PrPollScheduler {
           ownerMeta && workflowDemand
             ? collectStatusTargets(ownerMeta, true, knownInstances)
             : entry.statusTargets;
+        const attachedTargets: Array<{ target: SchedulableTarget; headBranch: string | null }> = [];
         for (const statusTarget of statusTargets) {
           const prState = ownerMeta?.pullRequestState?.[statusTarget.url];
           const activePrSignal =
             statusTarget.pendingLink === 'checking' ||
             ((statusTarget.status === 'open' || statusTarget.status === 'draft') &&
               (prState?.m === 'q' || prState?.s === 'p' || prState?.s === 'x'));
-          targets.push(
-            this.makeTarget(runtime, entry, {
-              kind: 'status',
-              repoFullName: statusTarget.repoFullName,
-              remoteRepo: statusTarget.remoteRepo,
-              lane,
-              // A link the provider could not read retries at the slow discovery cadence.
-              desiredIntervalMs:
-                statusTarget.pendingLink === 'unreadable'
-                  ? config.lowDiscoveryIntervalMs
-                  : statusRefreshInterval(lane, workflowDemand, config, activePrSignal),
-              qualifier: String(statusTarget.prNumber),
-              status: statusTarget,
-            })
-          );
+          const attachedPr = this.attachedPrs.get(statusTarget.url);
+          // A link the provider could not read retries at the slow discovery cadence.
+          const polledIntervalMs =
+            statusTarget.pendingLink === 'unreadable'
+              ? config.lowDiscoveryIntervalMs
+              : statusRefreshInterval(lane, workflowDemand, config, activePrSignal);
+          const target = this.makeTarget(runtime, entry, {
+            kind: 'status',
+            repoFullName: statusTarget.repoFullName,
+            remoteRepo: statusTarget.remoteRepo,
+            lane,
+            desiredIntervalMs: attachedPr
+              ? attachedStatusInterval(
+                  polledIntervalMs,
+                  workflowDemand || deliveryDemand,
+                  prState,
+                  config
+                )
+              : polledIntervalMs,
+            eventAtMs: attachedPr?.eventAtMs ?? null,
+            qualifier: String(statusTarget.prNumber),
+            status: statusTarget,
+          });
+          targets.push(target);
+          if (attachedPr) attachedTargets.push({ target, headBranch: attachedPr.headBranch });
         }
         for (const discoveryTarget of entry.discoveryTargets ??
           (entry.discoveryTarget ? [entry.discoveryTarget] : [])) {
@@ -658,13 +699,21 @@ export class PrPollScheduler {
           if (desiredIntervalMs === null) {
             continue;
           }
+          // A branch whose open PR has a listener shares that PR's reads. Any
+          // other branch may get its first PR, which no listener would report.
+          const branchPr = attachedTargets.find(
+            ({ target, headBranch }) =>
+              headBranch === discoveryTarget.branch &&
+              remoteReposEqual(target.remoteRepo, discoveryTarget.remoteRepo)
+          )?.target;
           targets.push(
             this.makeTarget(runtime, entry, {
               kind: 'discovery',
               repoFullName: discoveryTarget.repoFullName,
               remoteRepo: discoveryTarget.remoteRepo,
               lane,
-              desiredIntervalMs,
+              desiredIntervalMs: Math.max(desiredIntervalMs, branchPr?.desiredIntervalMs ?? 0),
+              eventAtMs: branchPr?.eventAtMs ?? null,
               qualifier: discoveryTarget.memberId
                 ? JSON.stringify([discoveryTarget.memberId, discoveryTarget.branch])
                 : discoveryTarget.branch,
@@ -688,6 +737,7 @@ export class PrPollScheduler {
       remoteRepo: RemoteRepoRef;
       lane: SchedulableTarget['lane'];
       desiredIntervalMs: number;
+      eventAtMs: number | null;
       qualifier: string;
     }
   ): SchedulableTarget {
@@ -706,7 +756,9 @@ export class PrPollScheduler {
       workspaceId: runtime.handle.workspaceId,
       ownerSessionId: entry.ownerSessionId,
       minIntervalMs:
-        args.lane === 'high' ? this.deps.config.highIntervalMs : this.deps.config.lowMinIntervalMs,
+        args.lane === 'high' || args.eventAtMs !== null
+          ? this.deps.config.highIntervalMs
+          : this.deps.config.lowMinIntervalMs,
       lastSuccessAtMs: this.state.targets[key]?.lastSuccessAtMs ?? null,
       lastAttemptAtMs: this.lastAttemptAtMs.get(key) ?? null,
     };
@@ -825,8 +877,10 @@ export class PrPollScheduler {
       }
     }
     const afterMs = this.nowMs();
+    const nextTargets = this.buildTargets(afterMs);
+    this.deps.followPullRequests?.(selectPullRequestsToFollow(nextTargets, this.deps.config));
     this.scheduleWakeAt(
-      computeNextWakeAtMs(this.buildTargets(afterMs), deferredHints, afterMs, MAX_WAKE_INTERVAL_MS)
+      computeNextWakeAtMs(nextTargets, deferredHints, afterMs, MAX_WAKE_INTERVAL_MS)
     );
   }
 
@@ -1350,6 +1404,10 @@ export class PrPollScheduler {
         if (this.state.repoCooldowns[cooldownKey]) {
           delete this.state.repoCooldowns[cooldownKey];
           this.deps.stateStore.deleteRepoCooldown(cooldownKey);
+        }
+        for (const { pr } of outcome.batch.pullRequests) {
+          const attachedPr = pr ? this.attachedPrs.get(pr.url) : undefined;
+          if (pr && attachedPr) attachedPr.headBranch = pr.headRefName;
         }
         const ownerResults = await this.applyResults(runtime, batch, outcome.batch);
         const fingerprintChanged = this.markRefreshedTargets(

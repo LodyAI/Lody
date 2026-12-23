@@ -1,4 +1,4 @@
-import type { SessionId } from '@lody/shared';
+import type { SessionId, SessionPullRequestStateMeta } from '@lody/shared';
 
 /**
  * Priority projection (spec `specs/pr-status-reconciler.md` — 优先级投影).
@@ -79,6 +79,27 @@ export function statusRefreshInterval(
     return Math.min(config.activeStatusIntervalMs, config.lowStatusIntervalMs);
   }
   return config.lowStatusIntervalMs;
+}
+
+/**
+ * Desired refresh interval while an event listener is attached to the PR. The
+ * remaining reads cover what GitHub sends no event for: commit statuses, CI
+ * starts and merge-queue moves. Those matter while checks or the merge state
+ * are open, or while an automation waits on the PR.
+ */
+export function attachedStatusInterval(
+  polledIntervalMs: number,
+  automationDemand: boolean,
+  state: SessionPullRequestStateMeta | undefined,
+  config: { activeStatusIntervalMs: number; lowStatusIntervalMs: number }
+): number {
+  const checksFinished = state?.s === 's' || state?.s === 'f' || state?.s === 'e';
+  const mergeStateKnown = state?.m !== undefined && state.m !== 'q';
+  const settled = checksFinished && mergeStateKnown && !automationDemand;
+  return Math.max(
+    polledIntervalMs,
+    settled ? config.lowStatusIntervalMs : config.activeStatusIntervalMs
+  );
 }
 
 export type DiscoveryRefreshOptions = {
