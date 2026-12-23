@@ -2009,6 +2009,26 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    /// Writes and commits the `notification` map on the session control document
+    /// (desktop terminal notification payload, before `SessionMeta.notificationId` is updated).
+    fn publish_terminal_notification(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _notification: &Value,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Reads the `notification` map from the session control document, if present.
+    fn read_terminal_notification(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(None)
+    }
+
     fn roost_read_raw_entries(
         &self,
         _workspace_id: &WorkspaceId,

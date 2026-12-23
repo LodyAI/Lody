@@ -2175,6 +2175,28 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_read::read_session_doc_snapshot_fields(self, workspace_id, session_id)
     }
 
+    fn publish_terminal_notification(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        notification: &Value,
+    ) -> PortResult<()> {
+        crate::session_loro::publish_terminal_notification(
+            self,
+            workspace_id,
+            session_id,
+            notification,
+        )
+    }
+
+    fn read_terminal_notification(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Option<Value>> {
+        crate::session_loro::read_terminal_notification(self, workspace_id, session_id)
+    }
+
     fn roost_read_raw_entries(
         &self,
         workspace_id: &WorkspaceId,

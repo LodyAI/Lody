@@ -33,6 +33,7 @@ use tokio::sync::{Notify, mpsc};
 impl LoroSessionRunner {
     pub(crate) fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
         self.diff_stats.set_data_dir(data_dir.clone());
+        self.notifications.set_data_dir(data_dir.clone());
         self.data_dir = data_dir;
         self
     }

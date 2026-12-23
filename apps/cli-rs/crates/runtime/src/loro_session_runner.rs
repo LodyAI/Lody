@@ -155,9 +155,14 @@ impl LoroSessionRunner {
         let notifications = Arc::new(crate::notifications::NotificationDispatcher::new(
             Arc::clone(&deps.engine),
             Arc::clone(&deps.projects),
+            Arc::clone(&deps.inbox),
+            deps.machine_id.clone(),
+            Arc::clone(&deps.clock),
             deps.backend.clone(),
             Arc::clone(&data_plane),
+            Arc::clone(&push_sink),
             Arc::clone(&remote_sync),
+            None,
         ));
         Self {
             deps,

@@ -89,6 +89,56 @@ pub(crate) fn session_preview(
     Ok(loro_to_json(&map.get_deep_value()))
 }
 
+pub(crate) fn publish_terminal_notification(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    notification: &Value,
+) -> PortResult<()> {
+    let Some(obj) = notification.as_object() else {
+        return Ok(());
+    };
+    let lock = hub.session_doc_lock(ws, sid);
+    let _guard = lock.lock();
+    let (room, doc) = load_session_doc(hub, ws, sid)?;
+    let before = doc.oplog_vv();
+    let map = doc.get_map("notification");
+    let existing_keys: Vec<String> = map.keys().map(|k| k.to_string()).collect();
+    for k in existing_keys {
+        if !obj.contains_key(&k) {
+            map.delete(&k)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        }
+    }
+    for (k, v) in obj {
+        if v.is_null() {
+            map.delete(k)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        } else {
+            map.insert(k, json_to_loro_value(v))
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        }
+    }
+    commit_session_doc_delta(hub, ws, &room, &doc, &before)
+}
+
+pub(crate) fn read_terminal_notification(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+) -> PortResult<Option<Value>> {
+    let lock = hub.session_doc_lock(ws, sid);
+    let _guard = lock.lock();
+    let (_, doc) = load_session_doc(hub, ws, sid)?;
+    let map = doc.get_map("notification");
+    let val = loro_to_json(&map.get_deep_value());
+    if val.as_object().is_some_and(|m| !m.is_empty()) {
+        Ok(Some(val))
+    } else {
+        Ok(None)
+    }
+}
+
 fn load_session_doc(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,

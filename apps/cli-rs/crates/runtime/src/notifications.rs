@@ -11,14 +11,17 @@
 
 use lody_kernel::TurnOutcome;
 use lody_ports::{
-    BackendPort, DataPlaneSyncPort, EnginePort, NotificationOutcome, NotificationPresentation,
+    BackendPort, ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, EnginePort,
+    InboxStorePort, MachineId, NotificationOutcome, NotificationPresentation,
     PermissionNotificationRequest, PermissionResolutionRequest, ProjectStorePort, RemoteSyncHandle,
     SessionId, TurnOutcomeNotificationRequest, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
 use parking_lot::{Mutex, RwLock};
-use serde_json::Value;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
 const MAX_LABEL_CHARS: usize = 160;
@@ -88,7 +91,7 @@ pub(crate) fn notification_reply_preview(assistant_entry: &Value) -> Option<Stri
     None
 }
 
-/// Evaluates whether a terminal turn should emit a mobile push notification, matching
+/// Evaluates whether a terminal turn should emit a notification, matching
 /// TS `projectTurnAttention` + `turnNotificationAudience` + `resolveEffectiveTurnAudience`.
 pub(crate) fn evaluate_turn_notification_outcome(
     turn_id: &str,
@@ -96,6 +99,7 @@ pub(crate) fn evaluate_turn_notification_outcome(
     outcome: TurnOutcome,
     interrupted: bool,
     deleted_or_archived: bool,
+    inherited_human_origin: bool,
 ) -> Option<NotificationOutcome> {
     if deleted_or_archived {
         return None;
@@ -115,28 +119,61 @@ pub(crate) fn evaluate_turn_notification_outcome(
         return None;
     }
 
-    if let Some(entry) = user_entry {
-        if entry
-            .pointer("/inputConfig/_lodyAutomation")
-            .is_some_and(|v| !v.is_null())
-        {
-            return None;
-        }
-        let standalone_create = entry
-            .pointer("/inputConfig/_lodyStandaloneCreate")
-            .and_then(Value::as_bool)
-            == Some(true);
-        if !standalone_create {
-            match entry.pointer("/author/kind").and_then(Value::as_str) {
-                None | Some("human" | "user" | "external") => {}
-                // Delegated child sessions (`agent`), `system`, or unknown author kinds
-                // do not alert the human user.
-                Some(_) => return None,
-            }
+    // Missing input history entry -> audience is unknown (TS `turnNotificationAudience`).
+    let entry = user_entry?;
+    if entry
+        .pointer("/inputConfig/_lodyAutomation")
+        .is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let standalone_create = entry
+        .pointer("/inputConfig/_lodyStandaloneCreate")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !inherited_human_origin && !standalone_create {
+        match entry.pointer("/author/kind").and_then(Value::as_str) {
+            None | Some("human" | "user" | "external") => {}
+            Some("system") if is_human_inbox_continuation(turn_id, entry) => {}
+            // Delegated child sessions (`agent`), `system`, or unknown author kinds
+            // do not alert the human user.
+            Some(_) => return None,
         }
     }
 
     Some(notification_outcome)
+}
+
+fn is_human_inbox_continuation(turn_id: &str, entry: &Value) -> bool {
+    if !turn_id.starts_with("inbox-") {
+        return false;
+    }
+    match entry
+        .pointer("/inputConfig/chainDepth")
+        .and_then(Value::as_u64)
+    {
+        None | Some(0) => true,
+        Some(_) => false,
+    }
+}
+
+fn terminal_notification_presentation_json(presentation: &NotificationPresentation) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("kind".to_string(), json!(presentation.kind));
+    if let Some(title) = &presentation.conversation_title {
+        obj.insert("conversationTitle".to_string(), json!(title));
+    }
+    if let Some(schedule) = &presentation.schedule_name {
+        obj.insert("scheduleName".to_string(), json!(schedule));
+    }
+    if let Some(project) = &presentation.project_name {
+        obj.insert("projectName".to_string(), json!(project));
+    }
+    if let Some(pr) = presentation.pull_request_number {
+        obj.insert("pullRequestNumber".to_string(), json!(pr));
+    }
+    // Deliberately omit `replyPreview` from the synced desktop control-doc projection.
+    Value::Object(obj)
 }
 
 /// Detects whether a permission prompt is an `AskUserQuestion` elicitation rather than
@@ -277,34 +314,142 @@ pub(crate) fn build_notification_presentation(
     }
 }
 
+struct PendingPermissionState {
+    record_done_rx: watch::Receiver<bool>,
+    resolved: Arc<AtomicBool>,
+}
+
 /// Coordinates best-effort background push notifications and permission inbox
 /// lifecycle calls without ever blocking or failing a session turn.
 pub(crate) struct NotificationDispatcher {
     engine: Arc<dyn EnginePort>,
     projects: Arc<dyn ProjectStorePort>,
+    inbox: Arc<dyn InboxStorePort>,
+    machine_id: MachineId,
+    clock: Arc<dyn ClockPort>,
     backend: Option<Arc<dyn BackendPort>>,
     data_plane: Arc<dyn DataPlaneSyncPort>,
+    push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     remote_sync: Arc<RwLock<Option<Arc<dyn RemoteSyncHandle>>>>,
-    /// Per-`request_id` completion signal so `resolvePermissionRequested` runs
-    /// strictly after `recordPermissionRequested` finishes.
-    inflight_records: Arc<Mutex<BTreeMap<String, watch::Receiver<bool>>>>,
+    data_dir: Arc<RwLock<Option<PathBuf>>>,
+    /// `(workspace_id, session_id)` pairs whose human-origin success notification
+    /// was held back while delegated Operations or pending receipts finish.
+    held_human_sessions: Arc<Mutex<BTreeSet<(String, String)>>>,
+    /// Per-`request_id` completion signal and resolved flag so
+    /// `resolvePermissionRequested` runs after `recordPermissionRequested` and
+    /// an already-answered request does not send a stale mobile push.
+    pending_permissions: Arc<Mutex<BTreeMap<String, PendingPermissionState>>>,
+    /// Remembers the recipient used when `recordPermissionRequested` ran so
+    /// `resolvePermissionRequested` clears the same member's alert.
+    permission_recipients: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl NotificationDispatcher {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         engine: Arc<dyn EnginePort>,
         projects: Arc<dyn ProjectStorePort>,
+        inbox: Arc<dyn InboxStorePort>,
+        machine_id: MachineId,
+        clock: Arc<dyn ClockPort>,
         backend: Option<Arc<dyn BackendPort>>,
         data_plane: Arc<dyn DataPlaneSyncPort>,
+        push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
         remote_sync: Arc<RwLock<Option<Arc<dyn RemoteSyncHandle>>>>,
+        data_dir: Option<PathBuf>,
     ) -> Self {
         Self {
             engine,
             projects,
+            inbox,
+            machine_id,
+            clock,
             backend,
             data_plane,
+            push_sink,
             remote_sync,
-            inflight_records: Arc::new(Mutex::new(BTreeMap::new())),
+            data_dir: Arc::new(RwLock::new(data_dir)),
+            held_human_sessions: Arc::new(Mutex::new(BTreeSet::new())),
+            pending_permissions: Arc::new(Mutex::new(BTreeMap::new())),
+            permission_recipients: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub(crate) fn set_data_dir(&self, data_dir: Option<PathBuf>) {
+        *self.data_dir.write() = data_dir;
+    }
+
+    fn resolve_workspace_slug(&self, workspace_id: &WorkspaceId) -> String {
+        let Some(dir) = self.data_dir.read().clone() else {
+            return workspace_id.0.clone();
+        };
+        let path = dir.join("workspace-catalog.json");
+        let Some(catalog) = crate::ts_schedule_sync_gate::read_json_file(&path) else {
+            return workspace_id.0.clone();
+        };
+        catalog
+            .get("workspaces")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter().find(|row| {
+                    row.get("workspaceId").and_then(Value::as_str) == Some(workspace_id.0.as_str())
+                })
+            })
+            .and_then(|row| row.get("slug").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| workspace_id.0.clone())
+    }
+
+    fn read_history_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        is_roost: bool,
+        entry_id: &str,
+    ) -> Option<Value> {
+        if entry_id.is_empty() {
+            return None;
+        }
+        if is_roost {
+            self.data_plane
+                .roost_read_raw_entries(workspace_id, session_id)
+                .ok()?
+                .into_iter()
+                .rev()
+                .find(|row| row.get("id").and_then(Value::as_str) == Some(entry_id))
+        } else {
+            self.data_plane
+                .read_loro_session_history_entry(workspace_id, session_id, entry_id)
+                .ok()
+                .flatten()
+        }
+    }
+
+    fn has_pending_delegated_work(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
+        if let Ok(active) = self.inbox.list_active_operations()
+            && active.iter().any(|op| {
+                op.workspace_id == workspace_id.0 && op.requester_session_id == session_id
+            })
+        {
+            return true;
+        }
+        if let Ok(receipts) = self
+            .inbox
+            .pending_operation_receipts(workspace_id, &self.machine_id.0)
+            && receipts
+                .iter()
+                .any(|op| op.requester_session_id == session_id)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn notify_room_updated(&self, workspace_id: &WorkspaceId, room: DataPlaneRoom) {
+        if let Some(sink) = self.push_sink.read().as_ref().cloned() {
+            sink.notify_room_updated(&workspace_id.0, room);
         }
     }
 
@@ -349,8 +494,9 @@ impl NotificationDispatcher {
             .map(|p| p.name)
     }
 
-    /// Spawns a best-effort background task to send a turn completion/failure/interruption
-    /// push notification after the turn slot has been released.
+    /// Spawns a best-effort background task to publish the desktop terminal
+    /// notification projection and send a mobile push notification after the turn
+    /// slot has been released.
     pub(crate) fn spawn_turn_outcome(
         self: &Arc<Self>,
         workspace_id: WorkspaceId,
@@ -360,14 +506,6 @@ impl NotificationDispatcher {
         outcome: TurnOutcome,
         interrupted: bool,
     ) {
-        if self
-            .backend
-            .as_ref()
-            .and_then(|b| b.notifications())
-            .is_none()
-        {
-            return;
-        }
         let this = Arc::clone(self);
         tokio::spawn(async move {
             this.deliver_turn_outcome(
@@ -391,13 +529,6 @@ impl NotificationDispatcher {
         outcome: TurnOutcome,
         interrupted: bool,
     ) {
-        let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
-            return;
-        };
-        if backend.notifications().is_none() {
-            return;
-        }
-
         let meta_map = self
             .data_plane
             .read_session_meta_fields_map(workspace_id, session_id)
@@ -407,11 +538,15 @@ impl NotificationDispatcher {
             m.get("deleted").and_then(Value::as_bool) == Some(true)
                 || m.get("isArchived").and_then(Value::as_bool) == Some(true)
         });
-        let user_entry = self
-            .data_plane
-            .read_loro_session_history_entry(workspace_id, session_id, turn_id)
-            .ok()
-            .flatten();
+        let is_roost = meta_map
+            .as_ref()
+            .and_then(|m| m.get("historyBackend").and_then(Value::as_str))
+            == Some("roost");
+        let user_entry = self.read_history_entry(workspace_id, session_id, is_roost, turn_id);
+
+        let session_key = (workspace_id.0.clone(), session_id.to_string());
+        let inherited_human_origin =
+            turn_id.starts_with("inbox-") && self.held_human_sessions.lock().contains(&session_key);
 
         let Some(notification_outcome) = evaluate_turn_notification_outcome(
             turn_id,
@@ -419,9 +554,20 @@ impl NotificationDispatcher {
             outcome,
             interrupted,
             deleted_or_archived,
+            inherited_human_origin,
         ) else {
             return;
         };
+
+        // Failures and interruptions alert immediately. Success waits until all
+        // delegated Operations and unconsumed receipts for this session finish.
+        if notification_outcome == NotificationOutcome::Succeeded {
+            if self.has_pending_delegated_work(workspace_id, session_id) {
+                self.held_human_sessions.lock().insert(session_key);
+                return;
+            }
+            self.held_human_sessions.lock().remove(&session_key);
+        }
 
         let Some(recipient_user_id) =
             Self::resolve_recipient_user_id(meta_map.as_ref(), user_entry.as_ref(), None)
@@ -430,6 +576,82 @@ impl NotificationDispatcher {
         };
 
         let encrypted = self.is_workspace_encrypted(workspace_id);
+
+        // For encrypted workspaces, omit presentation so no plaintext title, project name,
+        // or reply preview crosses the cloud boundary or synced projection.
+        let presentation = if encrypted {
+            None
+        } else {
+            let assistant_entry =
+                self.read_history_entry(workspace_id, session_id, is_roost, assistant_id);
+            meta_map.as_ref().map(|meta| {
+                let local_name = self.lookup_local_project_name(meta);
+                build_notification_presentation(
+                    meta,
+                    turn_id,
+                    user_entry.as_ref(),
+                    assistant_entry.as_ref(),
+                    local_name.as_deref(),
+                )
+            })
+        };
+
+        // 1. Desktop terminal notification projection (TS `publishTerminalNotification`):
+        // runs independently of mobile push, even when desktop is open or cloud is offline.
+        // Commit control doc first, then expose `SessionMeta.notificationId` second.
+        let notif_id = uuid::Uuid::new_v4().to_string();
+        let mut desktop_notif = serde_json::Map::new();
+        desktop_notif.insert("id".to_string(), json!(notif_id));
+        desktop_notif.insert("recipientId".to_string(), json!(recipient_user_id));
+        desktop_notif.insert("turnId".to_string(), json!(turn_id));
+        desktop_notif.insert("outcome".to_string(), json!(notification_outcome.as_str()));
+        desktop_notif.insert("createdAt".to_string(), json!(self.clock.now_epoch_ms().0));
+        if let Some(pres) = presentation.as_ref() {
+            desktop_notif.insert(
+                "presentation".to_string(),
+                terminal_notification_presentation_json(pres),
+            );
+        }
+        if let Err(err) = self.data_plane.publish_terminal_notification(
+            workspace_id,
+            session_id,
+            &Value::Object(desktop_notif),
+        ) {
+            lody_telemetry::tracing::debug!(
+                session_id,
+                error = %err,
+                "notifications.publish_terminal_notification_failed"
+            );
+        } else {
+            self.notify_room_updated(
+                workspace_id,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("session-{session_id}"),
+                },
+            );
+            if let Err(err) = self.data_plane.update_loro_session_meta_fields(
+                workspace_id,
+                session_id,
+                &BTreeMap::from([("notificationId".to_string(), json!(notif_id))]),
+            ) {
+                lody_telemetry::tracing::debug!(
+                    session_id,
+                    error = %err,
+                    "notifications.publish_terminal_notification_meta_failed"
+                );
+            } else {
+                self.notify_room_updated(workspace_id, DataPlaneRoom::Meta);
+            }
+        }
+
+        // 2. Mobile push via cloud notifications endpoint (only when configured,
+        // authorized for encrypted workspaces, and recipient desktop is not open).
+        let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if backend.notifications().is_none() {
+            return;
+        }
         if encrypted {
             let owner = tokio::task::spawn_blocking({
                 let backend = Arc::clone(&backend);
@@ -458,34 +680,9 @@ impl NotificationDispatcher {
             return;
         }
 
-        // For encrypted workspaces, omit presentation so no plaintext title, project name,
-        // or reply preview crosses the cloud boundary.
-        let presentation = if encrypted {
-            None
-        } else {
-            let assistant_entry = if assistant_id.is_empty() {
-                None
-            } else {
-                self.data_plane
-                    .read_loro_session_history_entry(workspace_id, session_id, assistant_id)
-                    .ok()
-                    .flatten()
-            };
-            meta_map.as_ref().map(|meta| {
-                let local_name = self.lookup_local_project_name(meta);
-                build_notification_presentation(
-                    meta,
-                    turn_id,
-                    user_entry.as_ref(),
-                    assistant_entry.as_ref(),
-                    local_name.as_deref(),
-                )
-            })
-        };
-
         let request = TurnOutcomeNotificationRequest {
             workspace_id: workspace_id.clone(),
-            workspace_slug: workspace_id.0.clone(),
+            workspace_slug: self.resolve_workspace_slug(workspace_id),
             session_id: SessionId(session_id.to_string()),
             user_id: UserId(recipient_user_id),
             occurrence_id: turn_id.to_string(),
@@ -511,7 +708,8 @@ impl NotificationDispatcher {
     }
 
     /// Spawns background tasks to record a permission/question in the server inbox
-    /// and send the mobile push alert (unless the recipient's desktop is open).
+    /// and send the mobile push alert (unless the recipient's desktop is open or
+    /// the request was already answered).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_permission_requested(
         self: &Arc<Self>,
@@ -532,7 +730,14 @@ impl NotificationDispatcher {
             return;
         }
         let (tx, rx) = watch::channel(false);
-        self.inflight_records.lock().insert(request_id.clone(), rx);
+        let resolved = Arc::new(AtomicBool::new(false));
+        self.pending_permissions.lock().insert(
+            request_id.clone(),
+            PendingPermissionState {
+                record_done_rx: rx,
+                resolved: Arc::clone(&resolved),
+            },
+        );
 
         let this = Arc::clone(self);
         tokio::spawn(async move {
@@ -545,6 +750,7 @@ impl NotificationDispatcher {
                 &tool_call_id,
                 title.as_deref(),
                 tx,
+                resolved,
             )
             .await;
         });
@@ -561,6 +767,7 @@ impl NotificationDispatcher {
         tool_call_id: &str,
         title: Option<&str>,
         record_done_tx: watch::Sender<bool>,
+        resolved: Arc<AtomicBool>,
     ) {
         let _guard = RecordDoneGuard(Some(record_done_tx));
         let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
@@ -575,19 +782,13 @@ impl NotificationDispatcher {
             .read_session_meta_fields_map(workspace_id, session_id)
             .ok()
             .flatten();
-        let user_entry = self
-            .data_plane
-            .read_loro_session_history_entry(workspace_id, session_id, turn_id)
-            .ok()
-            .flatten();
-        let assistant_entry = if assistant_id.is_empty() {
-            None
-        } else {
-            self.data_plane
-                .read_loro_session_history_entry(workspace_id, session_id, assistant_id)
-                .ok()
-                .flatten()
-        };
+        let is_roost = meta_map
+            .as_ref()
+            .and_then(|m| m.get("historyBackend").and_then(Value::as_str))
+            == Some("roost");
+        let user_entry = self.read_history_entry(workspace_id, session_id, is_roost, turn_id);
+        let assistant_entry =
+            self.read_history_entry(workspace_id, session_id, is_roost, assistant_id);
 
         let Some(recipient_user_id) =
             Self::resolve_recipient_user_id(meta_map.as_ref(), user_entry.as_ref(), None)
@@ -616,6 +817,10 @@ impl NotificationDispatcher {
             }
         }
 
+        self.permission_recipients
+            .lock()
+            .insert(request_id.to_string(), recipient_user_id.clone());
+
         let request_kind =
             detect_permission_request_kind(title, assistant_entry.as_ref(), tool_call_id);
 
@@ -643,7 +848,7 @@ impl NotificationDispatcher {
 
         let request = PermissionNotificationRequest {
             workspace_id: workspace_id.clone(),
-            workspace_slug: workspace_id.0.clone(),
+            workspace_slug: self.resolve_workspace_slug(workspace_id),
             session_id: SessionId(session_id.to_string()),
             user_id: UserId(recipient_user_id.clone()),
             request_id: request_id.to_string(),
@@ -676,7 +881,13 @@ impl NotificationDispatcher {
         }
         drop(_guard);
 
-        // 2. Send mobile push unless recipient desktop is in the foreground.
+        // 2. Skip mobile push if the user already answered while recording was in flight
+        // (mirrors TS `if (!resolved) notifyPermissionRequested`).
+        if resolved.load(Ordering::SeqCst) {
+            return;
+        }
+
+        // 3. Send mobile push unless recipient desktop is in the foreground.
         if self.is_recipient_desktop_open(&recipient_user_id) {
             lody_telemetry::tracing::debug!(
                 session_id,
@@ -720,7 +931,11 @@ impl NotificationDispatcher {
         {
             return;
         }
-        let wait_rx = self.inflight_records.lock().remove(&request_id);
+        let pending = self.pending_permissions.lock().remove(&request_id);
+        let wait_rx = pending.map(|state| {
+            state.resolved.store(true, Ordering::SeqCst);
+            state.record_done_rx
+        });
         let this = Arc::clone(self);
         tokio::spawn(async move {
             if let Some(mut rx) = wait_rx
@@ -752,21 +967,27 @@ impl NotificationDispatcher {
         request_id: &str,
         tool_call_id: &str,
     ) {
+        let recorded_recipient = self.permission_recipients.lock().remove(request_id);
         let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
             return;
         };
         if backend.notifications().is_none() {
             return;
         }
-        let meta_map = self
-            .data_plane
-            .read_session_meta_fields_map(workspace_id, session_id)
-            .ok()
-            .flatten();
-        let Some(recipient_user_id) =
-            Self::resolve_recipient_user_id(meta_map.as_ref(), None, None)
-        else {
-            return;
+        let recipient_user_id = match recorded_recipient {
+            Some(uid) => uid,
+            None => {
+                let meta_map = self
+                    .data_plane
+                    .read_session_meta_fields_map(workspace_id, session_id)
+                    .ok()
+                    .flatten();
+                let Some(uid) = Self::resolve_recipient_user_id(meta_map.as_ref(), None, None)
+                else {
+                    return;
+                };
+                uid
+            }
         };
         if self.is_workspace_encrypted(workspace_id) {
             let owner = tokio::task::spawn_blocking({
@@ -842,6 +1063,7 @@ mod tests {
         perm_notified: Mutex<Vec<PermissionNotificationRequest>>,
         perm_resolved: Mutex<Vec<PermissionResolutionRequest>>,
         order: Mutex<Vec<String>>,
+        record_gate: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     }
 
     impl CloudNotificationPort for RecordingNotifications {
@@ -867,6 +1089,10 @@ mod tests {
         ) -> PortResult<()> {
             self.order.lock().push("perm_record".to_string());
             self.perm_recorded.lock().push(request.clone());
+            let gate = self.record_gate.lock().clone();
+            if let Some(barrier) = gate {
+                barrier.wait();
+            }
             Ok(())
         }
         fn resolve_permission_requested(
@@ -876,6 +1102,80 @@ mod tests {
             self.order.lock().push("perm_resolve".to_string());
             self.perm_resolved.lock().push(request.clone());
             Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct StubInbox {
+        active_ops: Mutex<Vec<lody_ports::StoredOperationRecord>>,
+        pending_receipts: Mutex<Vec<lody_ports::StoredOperationRecord>>,
+    }
+
+    impl InboxStorePort for StubInbox {
+        fn store_name(&self) -> &'static str {
+            "stub-notif-inbox"
+        }
+        fn admit_turn(
+            &self,
+            _: &lody_ports::AdmittedTurnInput,
+        ) -> PortResult<lody_ports::AdmissionVerdict> {
+            Ok(lody_ports::AdmissionVerdict::Admitted)
+        }
+        fn update_submission_stage(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &lody_ports::TurnId,
+            _: lody_ports::SubmissionStage,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn claim_next_runnable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<lody_ports::AdmittedTurnInput>> {
+            Ok(None)
+        }
+        fn record_delegated_result(
+            &self,
+            _: &lody_ports::DelegatedResultRecord,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+            Ok(())
+        }
+        fn list_active_operations(&self) -> PortResult<Vec<lody_ports::StoredOperationRecord>> {
+            Ok(self.active_ops.lock().clone())
+        }
+        fn pending_operation_receipts(
+            &self,
+            workspace_id: &WorkspaceId,
+            owner_machine_id: &str,
+        ) -> PortResult<Vec<lody_ports::StoredOperationRecord>> {
+            Ok(self
+                .pending_receipts
+                .lock()
+                .iter()
+                .filter(|op| {
+                    op.workspace_id == workspace_id.0 && op.owner_machine_id == owner_machine_id
+                })
+                .cloned()
+                .collect())
+        }
+    }
+
+    struct FixedClock(u64);
+    impl ClockPort for FixedClock {
+        fn now_epoch_ms(&self) -> lody_ports::EpochMs {
+            lody_ports::EpochMs(self.0)
+        }
+        fn now_monotonic_ms(&self) -> lody_ports::MonotonicMs {
+            lody_ports::MonotonicMs(self.0)
+        }
+        fn now_iso_utc(&self) -> String {
+            "2026-12-23T00:00:00.000Z".to_string()
         }
     }
 
@@ -1025,6 +1325,7 @@ mod tests {
         dispatcher: Arc<NotificationDispatcher>,
         hub: Arc<lody_engine::LoroEngineHub>,
         stub_engine: Arc<StubEngine>,
+        inbox: Arc<StubInbox>,
         recorded: Arc<RecordingNotifications>,
         remote_sync: Arc<StubRemoteSync>,
     }
@@ -1040,6 +1341,7 @@ mod tests {
         });
         let engine: Arc<dyn EnginePort> = Arc::clone(&stub_engine) as Arc<dyn EnginePort>;
         let data_plane: Arc<dyn DataPlaneSyncPort> = Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>;
+        let inbox = Arc::new(StubInbox::default());
         let notifications = Arc::new(RecordingNotifications::default());
         let profile = BackendProfile {
             profile_id: ProfileId("test".into()),
@@ -1071,16 +1373,22 @@ mod tests {
         let dispatcher = Arc::new(NotificationDispatcher::new(
             engine,
             Arc::new(EmptyProjects),
+            Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            MachineId("m-1".into()),
+            Arc::new(FixedClock(1_700_000_000_000)),
             Some(backend),
             data_plane,
+            Arc::new(RwLock::new(None)),
             Arc::new(RwLock::new(Some(
                 Arc::clone(&remote_sync) as Arc<dyn RemoteSyncHandle>
             ))),
+            None,
         ));
         TestDispatcherHarness {
             dispatcher,
             hub,
             stub_engine,
+            inbox,
             recorded: notifications,
             remote_sync,
         }
@@ -1088,27 +1396,62 @@ mod tests {
 
     #[test]
     fn turn_outcome_suppression_rules_match_ts() {
+        let human = json!({ "id": "t1", "role": "user", "userId": "u1" });
+        // Missing input history entry -> unknown audience -> never notifies.
+        assert_eq!(
+            evaluate_turn_notification_outcome(
+                "t1",
+                None,
+                TurnOutcome::Completed,
+                false,
+                false,
+                false
+            ),
+            None
+        );
         // Cancelled turn never notifies.
         assert_eq!(
-            evaluate_turn_notification_outcome("t1", None, TurnOutcome::Canceled, false, false),
+            evaluate_turn_notification_outcome(
+                "t1",
+                Some(&human),
+                TurnOutcome::Canceled,
+                false,
+                false,
+                false
+            ),
             None
         );
         // Deleted/archived session never notifies.
         assert_eq!(
-            evaluate_turn_notification_outcome("t1", None, TurnOutcome::Completed, false, true),
+            evaluate_turn_notification_outcome(
+                "t1",
+                Some(&human),
+                TurnOutcome::Completed,
+                false,
+                true,
+                false
+            ),
             None
         );
         // Interrupted turn maps to Unknown.
         assert_eq!(
-            evaluate_turn_notification_outcome("t1", None, TurnOutcome::Completed, true, false),
+            evaluate_turn_notification_outcome(
+                "t1",
+                Some(&human),
+                TurnOutcome::Completed,
+                true,
+                false,
+                false
+            ),
             Some(NotificationOutcome::Unknown)
         );
         // Automation turn suppressed by prefix or inputConfig.
         assert_eq!(
             evaluate_turn_notification_outcome(
                 "automation:run-1",
-                None,
+                Some(&human),
                 TurnOutcome::Completed,
+                false,
                 false,
                 false
             ),
@@ -1120,6 +1463,7 @@ mod tests {
                 Some(&json!({ "inputConfig": { "_lodyAutomation": { "id": "a1" } } })),
                 TurnOutcome::Completed,
                 false,
+                false,
                 false
             ),
             None
@@ -1130,6 +1474,7 @@ mod tests {
                 "t3",
                 Some(&json!({ "author": { "kind": "agent", "sessionId": "parent" } })),
                 TurnOutcome::Completed,
+                false,
                 false,
                 false
             ),
@@ -1144,6 +1489,7 @@ mod tests {
                 })),
                 TurnOutcome::Completed,
                 false,
+                false,
                 false
             ),
             Some(NotificationOutcome::Succeeded)
@@ -1156,6 +1502,7 @@ mod tests {
                     &json!({ "scheduleRun": { "scheduleId": "s1", "turnId": "schedule:s1:r1", "title": "Nightly" } })
                 ),
                 TurnOutcome::Failed,
+                false,
                 false,
                 false
             ),
@@ -1241,6 +1588,7 @@ mod tests {
                 "tc-1",
                 Some("AskUserQuestion"),
                 tx,
+                Arc::new(AtomicBool::new(false)),
             )
             .await;
         assert_eq!(recorded.perm_recorded.lock().len(), 1);
@@ -1322,6 +1670,7 @@ mod tests {
                 "tc-1",
                 Some("/secret/file.rs"),
                 tx,
+                Arc::new(AtomicBool::new(false)),
             )
             .await;
         assert!(recorded.completed.lock().is_empty());
@@ -1338,6 +1687,22 @@ mod tests {
                 ("userId".into(), json!("owner-1")),
                 ("title".into(), json!("TOP SECRET TITLE")),
             ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid_own,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-own".into(),
+                user_id: "owner-1".into(),
+                author: None,
+                status: "handled".into(),
+                timestamp: "2026-12-23T00:00:00Z".into(),
+                text: "owner secret prompt".into(),
+                items: None,
+                input_config: json!({}),
+            },
         )
         .unwrap();
         hub.mutate_loro_session_doc(
@@ -1394,6 +1759,7 @@ mod tests {
                 "tc-secret",
                 Some("/secret/password.txt"),
                 tx2,
+                Arc::new(AtomicBool::new(false)),
             )
             .await;
         let rec = &recorded.perm_recorded.lock()[0];
@@ -1404,5 +1770,591 @@ mod tests {
         assert!(notif.session_title.is_none());
         assert!(notif.tool_title.is_none());
         assert!(notif.presentation.is_none());
+    }
+
+    #[tokio::test]
+    async fn roost_session_reads_roost_history_and_missing_input_is_unknown_audience() {
+        let TestDispatcherHarness {
+            dispatcher,
+            hub,
+            recorded,
+            ..
+        } = make_test_dispatcher(Some("user-1"), false);
+        let ws = WorkspaceId("ws-roost-notif".into());
+        let sid = "sess-roost";
+        hub.create_loro_session_meta(
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("id".into(), json!(sid)),
+                ("userId".into(), json!("user-1")),
+                ("title".into(), json!("Roost task")),
+                ("historyBackend".into(), json!("roost")),
+            ]),
+        )
+        .unwrap();
+
+        // 1. Missing user entry -> unknown audience -> must NOT notify.
+        dispatcher
+            .deliver_turn_outcome(&ws, sid, "missing-turn", "", TurnOutcome::Completed, false)
+            .await;
+        assert!(
+            recorded.completed.lock().is_empty(),
+            "missing user entry must be treated as unknown audience and not notify"
+        );
+
+        // 2. Child-agent turn in Roost history -> must NOT notify.
+        hub.roost_upsert_raw_entry(
+            &ws,
+            sid,
+            &json!({
+                "id": "roost-agent-turn",
+                "role": "user",
+                "userId": "user-1",
+                "author": { "kind": "agent", "sessionId": "parent-sess" },
+                "items": [{ "type": "text", "text": "delegated" }]
+            }),
+        )
+        .unwrap();
+        dispatcher
+            .deliver_turn_outcome(
+                &ws,
+                sid,
+                "roost-agent-turn",
+                "",
+                TurnOutcome::Completed,
+                false,
+            )
+            .await;
+        assert!(
+            recorded.completed.lock().is_empty(),
+            "child-agent turn in Roost history must not notify"
+        );
+
+        // 3. Human turn + assistant reply in Roost history -> notifies WITH replyPreview.
+        hub.roost_upsert_raw_entry(
+            &ws,
+            sid,
+            &json!({
+                "id": "roost-human-turn",
+                "role": "user",
+                "userId": "user-1",
+                "items": [{ "type": "text", "text": "hi" }]
+            }),
+        )
+        .unwrap();
+        hub.roost_upsert_raw_entry(
+            &ws,
+            sid,
+            &json!({
+                "id": "roost-asst-1",
+                "role": "assistant",
+                "items": [{ "type": "text", "text": "Roost reply excerpt" }]
+            }),
+        )
+        .unwrap();
+        dispatcher
+            .deliver_turn_outcome(
+                &ws,
+                sid,
+                "roost-human-turn",
+                "roost-asst-1",
+                TurnOutcome::Completed,
+                false,
+            )
+            .await;
+        let completed = recorded.completed.lock();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            completed[0]
+                .presentation
+                .as_ref()
+                .and_then(|p| p.reply_preview.as_deref()),
+            Some("Roost reply excerpt")
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_terminal_notification_publishes_meta_notification_id_when_desktop_open() {
+        let hub = lody_engine::LoroEngineHub::in_memory(MachineId("m-1".into()));
+        let stub_engine = Arc::new(StubEngine {
+            inner: lody_engine::RepoEngineClient::new(Arc::clone(&hub)),
+            encrypted_workspaces: Mutex::new(std::collections::BTreeSet::new()),
+        });
+        let remote_sync = Arc::new(StubRemoteSync {
+            desktop_open: AtomicBool::new(true),
+        });
+        // Run with backend = None (offline / local-only) AND desktop_open = true.
+        let dispatcher = Arc::new(NotificationDispatcher::new(
+            Arc::clone(&stub_engine) as Arc<dyn EnginePort>,
+            Arc::new(EmptyProjects),
+            Arc::new(StubInbox::default()),
+            MachineId("m-1".into()),
+            Arc::new(FixedClock(1_700_000_000_000)),
+            None,
+            Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
+            Arc::new(RwLock::new(None)),
+            Arc::new(RwLock::new(Some(
+                Arc::clone(&remote_sync) as Arc<dyn RemoteSyncHandle>
+            ))),
+            None,
+        ));
+        let ws = WorkspaceId("ws-desktop-notif".into());
+        let sid = "sess-desktop";
+        hub.create_loro_session_meta(
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("id".into(), json!(sid)),
+                ("userId".into(), json!("user-1")),
+                ("title".into(), json!("Desktop task")),
+            ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-desk".into(),
+                user_id: "user-1".into(),
+                author: None,
+                status: "handled".into(),
+                timestamp: "2026-12-23T00:00:00Z".into(),
+                text: "go".into(),
+                items: None,
+                input_config: json!({}),
+            },
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst-desk".into(),
+                user_turn_id: "t-desk".into(),
+                timestamp: "2026-12-23T00:00:01Z".into(),
+                started_at: 1000,
+                model_info: None,
+            },
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendAssistantText {
+                assistant_id: "asst-desk".into(),
+                text: "Sensitive reply text must not appear in desktop projection".into(),
+            },
+        )
+        .unwrap();
+
+        dispatcher
+            .deliver_turn_outcome(
+                &ws,
+                sid,
+                "t-desk",
+                "asst-desk",
+                TurnOutcome::Completed,
+                false,
+            )
+            .await;
+
+        let notif = hub
+            .read_terminal_notification(&ws, sid)
+            .unwrap()
+            .expect("control doc notification map");
+        let notif_id = notif
+            .get("id")
+            .and_then(Value::as_str)
+            .expect("notification id");
+        assert!(
+            uuid::Uuid::parse_str(notif_id).is_ok(),
+            "terminal notification id must be a UUID"
+        );
+        assert_eq!(
+            notif.get("recipientId").and_then(Value::as_str),
+            Some("user-1")
+        );
+        assert_eq!(notif.get("turnId").and_then(Value::as_str), Some("t-desk"));
+        assert_eq!(
+            notif.get("outcome").and_then(Value::as_str),
+            Some("succeeded")
+        );
+        assert_eq!(
+            notif.get("createdAt").and_then(Value::as_u64),
+            Some(1_700_000_000_000)
+        );
+        let pres = notif
+            .get("presentation")
+            .and_then(Value::as_object)
+            .expect("presentation");
+        assert_eq!(
+            pres.get("conversationTitle").and_then(Value::as_str),
+            Some("Desktop task")
+        );
+        assert!(
+            !pres.contains_key("replyPreview"),
+            "desktop terminal notification projection must omit replyPreview"
+        );
+
+        let meta = hub
+            .read_session_meta_fields_map(&ws, sid)
+            .unwrap()
+            .expect("meta");
+        assert_eq!(
+            meta.get("notificationId").and_then(Value::as_str),
+            Some(notif_id),
+            "SessionMeta.notificationId must match the control doc notification id"
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_resolution_uses_request_recipient_when_different_from_session_owner() {
+        let TestDispatcherHarness {
+            dispatcher,
+            hub,
+            recorded,
+            ..
+        } = make_test_dispatcher(Some("owner-1"), false);
+        let ws = WorkspaceId("ws-member-perm".into());
+        let sid = "sess-shared";
+        hub.create_loro_session_meta(
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("id".into(), json!(sid)),
+                ("userId".into(), json!("owner-1")),
+            ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-member".into(),
+                user_id: "member-2".into(),
+                author: None,
+                status: "processing".into(),
+                timestamp: "2026-12-23T00:00:00Z".into(),
+                text: "run cmd".into(),
+                items: None,
+                input_config: json!({}),
+            },
+        )
+        .unwrap();
+        let (tx, _rx) = watch::channel(false);
+        dispatcher
+            .deliver_permission_requested(
+                &ws,
+                sid,
+                "t-member",
+                "",
+                "req-member",
+                "tc-1",
+                Some("Shell"),
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        dispatcher
+            .deliver_permission_resolved(&ws, sid, "req-member", "tc-1")
+            .await;
+        assert_eq!(recorded.perm_recorded.lock()[0].user_id.0, "member-2");
+        assert_eq!(
+            recorded.perm_resolved.lock()[0].user_id.0,
+            "member-2",
+            "resolvePermissionRequested must target the recipient used for the request"
+        );
+    }
+
+    fn sample_operation(ws: &str, sid: &str, op_id: &str) -> lody_ports::StoredOperationRecord {
+        lody_ports::StoredOperationRecord {
+            workspace_id: ws.to_string(),
+            owner_machine_id: "m-1".to_string(),
+            requester_session_id: sid.to_string(),
+            requester_user_id: "user-1".to_string(),
+            operation_id: op_id.to_string(),
+            kind: lody_ports::OperationKind::SessionCreate,
+            fingerprint: "fp-1".to_string(),
+            canonical_command_json: "{}".to_string(),
+            frozen_config_json: "{}".to_string(),
+            initiator_chain_depth: 0,
+            created_at: "2026-12-23T00:00:00Z".to_string(),
+            deadline_at: "2026-12-23T12:00:00Z".to_string(),
+            state: lody_ports::OperationState::Active,
+            items: Vec::new(),
+            completion_json: None,
+            finished_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_work_holds_back_success_until_final_inbox_turn_while_failure_alerts_immediately()
+     {
+        let TestDispatcherHarness {
+            dispatcher,
+            hub,
+            inbox,
+            recorded,
+            ..
+        } = make_test_dispatcher(Some("user-1"), false);
+        let ws = WorkspaceId("ws-delegated".into());
+        let sid = "sess-parent";
+        hub.create_loro_session_meta(
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("id".into(), json!(sid)),
+                ("userId".into(), json!("user-1")),
+                ("title".into(), json!("Parent task")),
+            ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-human-1".into(),
+                user_id: "user-1".into(),
+                author: None,
+                status: "handled".into(),
+                timestamp: "2026-12-23T00:00:00Z".into(),
+                text: "delegate this".into(),
+                items: None,
+                input_config: json!({}),
+            },
+        )
+        .unwrap();
+
+        // Active delegated operation -> success must be held back.
+        inbox
+            .active_ops
+            .lock()
+            .push(sample_operation(&ws.0, sid, "op-1"));
+        dispatcher
+            .deliver_turn_outcome(&ws, sid, "t-human-1", "", TurnOutcome::Completed, false)
+            .await;
+        assert!(
+            recorded.completed.lock().is_empty(),
+            "success must be held back while delegated operation is active"
+        );
+
+        // Failure still alerts immediately even with active delegated operation.
+        dispatcher
+            .deliver_turn_outcome(&ws, sid, "t-human-1", "", TurnOutcome::Failed, false)
+            .await;
+        assert_eq!(recorded.completed.lock().len(), 1);
+        assert_eq!(
+            recorded.completed.lock()[0].outcome,
+            NotificationOutcome::Failed
+        );
+        recorded.completed.lock().clear();
+
+        // Operation finishes, receipt is delivered as `inbox-...` turn with author.kind == "system".
+        inbox.active_ops.lock().clear();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "inbox-op-1".into(),
+                user_id: "user-1".into(),
+                author: Some(json!({ "v": 1, "kind": "system" })),
+                status: "handled".into(),
+                timestamp: "2026-12-23T00:01:00Z".into(),
+                text: "delegated result".into(),
+                items: None,
+                input_config: json!({ "chainDepth": 0 }),
+            },
+        )
+        .unwrap();
+        dispatcher
+            .deliver_turn_outcome(&ws, sid, "inbox-op-1", "", TurnOutcome::Completed, false)
+            .await;
+        assert_eq!(
+            recorded.completed.lock().len(),
+            1,
+            "final inbox continuation turn must notify for the original human request"
+        );
+        assert_eq!(
+            recorded.completed.lock()[0].outcome,
+            NotificationOutcome::Succeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn answered_permission_before_notify_skips_mobile_push() {
+        let TestDispatcherHarness {
+            dispatcher,
+            hub,
+            recorded,
+            ..
+        } = make_test_dispatcher(Some("user-1"), false);
+        let ws = WorkspaceId("ws-answered-perm".into());
+        let sid = "sess-perm";
+        hub.create_loro_session_meta(
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("id".into(), json!(sid)),
+                ("userId".into(), json!("user-1")),
+            ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-perm".into(),
+                user_id: "user-1".into(),
+                author: None,
+                status: "processing".into(),
+                timestamp: "2026-12-23T00:00:00Z".into(),
+                text: "run".into(),
+                items: None,
+                input_config: json!({}),
+            },
+        )
+        .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        *recorded.record_gate.lock() = Some(Arc::clone(&barrier));
+        dispatcher.spawn_permission_requested(
+            ws.clone(),
+            sid.to_string(),
+            "t-perm".into(),
+            String::new(),
+            "req-fast".into(),
+            "tc-1".into(),
+            Some("Shell".into()),
+        );
+        // Wait until record_permission_requested has started, then answer immediately before notify runs.
+        for _ in 0..100 {
+            if !recorded.perm_recorded.lock().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        dispatcher.spawn_permission_resolved(
+            ws.clone(),
+            sid.to_string(),
+            "req-fast".into(),
+            "tc-1".into(),
+        );
+        // Unblock record_permission_requested now that the user already answered.
+        tokio::task::spawn_blocking(move || barrier.wait())
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if !recorded.perm_resolved.lock().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            recorded.perm_notified.lock().is_empty(),
+            "answered permission must not send mobile push after record completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn uses_workspace_slug_from_catalog_and_falls_back_to_workspace_id() {
+        let TestDispatcherHarness {
+            dispatcher,
+            hub,
+            recorded,
+            ..
+        } = make_test_dispatcher(Some("user-1"), false);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("workspace-catalog.json"),
+            json!({
+                "workspaces": [
+                    { "workspaceId": "ws-with-slug", "slug": "my-team-slug" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dispatcher.set_data_dir(Some(dir.path().to_path_buf()));
+
+        let ws_slug = WorkspaceId("ws-with-slug".into());
+        let sid = "sess-slug";
+        hub.create_loro_session_meta(
+            &ws_slug,
+            sid,
+            &BTreeMap::from([
+                ("id".into(), json!(sid)),
+                ("userId".into(), json!("user-1")),
+            ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws_slug,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-slug".into(),
+                user_id: "user-1".into(),
+                author: None,
+                status: "handled".into(),
+                timestamp: "2026-12-23T00:00:00Z".into(),
+                text: "go".into(),
+                items: None,
+                input_config: json!({}),
+            },
+        )
+        .unwrap();
+
+        dispatcher
+            .deliver_turn_outcome(&ws_slug, sid, "t-slug", "", TurnOutcome::Completed, false)
+            .await;
+        assert_eq!(
+            recorded.completed.lock()[0].workspace_slug,
+            "my-team-slug",
+            "workspaceSlug must come from workspace-catalog.json when available"
+        );
+
+        let ws_fallback = WorkspaceId("ws-no-slug".into());
+        hub.create_loro_session_meta(
+            &ws_fallback,
+            sid,
+            &BTreeMap::from([
+                ("id".into(), json!(sid)),
+                ("userId".into(), json!("user-1")),
+            ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws_fallback,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-fb".into(),
+                user_id: "user-1".into(),
+                author: None,
+                status: "handled".into(),
+                timestamp: "2026-12-23T00:00:00Z".into(),
+                text: "go".into(),
+                items: None,
+                input_config: json!({}),
+            },
+        )
+        .unwrap();
+        dispatcher
+            .deliver_turn_outcome(&ws_fallback, sid, "t-fb", "", TurnOutcome::Completed, false)
+            .await;
+        assert_eq!(
+            recorded.completed.lock()[1].workspace_slug,
+            "ws-no-slug",
+            "workspaceSlug must fall back to workspaceId when absent from catalog"
+        );
     }
 }
