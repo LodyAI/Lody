@@ -191,33 +191,6 @@ impl LoroSessionRunner {
         }
     }
 
-    fn note_known_workspace(&self, workspace_id: &WorkspaceId) {
-        if !workspace_id.0.is_empty() && workspace_id.0 != "*" {
-            self.known_workspaces.lock().insert(workspace_id.0.clone());
-        }
-    }
-
-    pub(crate) fn set_history_sync_timeout(&self, timeout: Duration) {
-        *self.history_sync_timeout.write() = timeout;
-    }
-
-    fn wake_history_sync_slot(&self, workspace_id: &WorkspaceId, session_id: &str) {
-        if let Some(slot) = self
-            .slots
-            .lock()
-            .get(&(workspace_id.0.clone(), session_id.to_string()))
-            .cloned()
-        {
-            slot.lock()
-                .history_sync_tx
-                .send_modify(|seq| *seq = seq.wrapping_add(1));
-        }
-    }
-
-    fn current_permission_timeout_ms(&self) -> u64 {
-        u64::try_from(self.permission_timeout.read().as_millis()).unwrap_or(u64::MAX)
-    }
-
     fn is_workspace_encrypted(&self, workspace_id: &WorkspaceId) -> bool {
         matches!(
             self.deps.engine.read_workspace_security_mode(workspace_id),
@@ -1431,7 +1404,12 @@ impl LoroSessionRunner {
                 return;
             }
         };
-        let (mut cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
+        let (mut cfg, cwd, fingerprint, gitlab_config_entries) = (
+            prepared.cfg,
+            prepared.cwd,
+            prepared.fingerprint,
+            prepared.gitlab_config_entries,
+        );
         if slot.lock().ownership_lost
             || slot.lock().state.is_archived()
             || self.shutdown_token.is_cancelled()
@@ -1668,6 +1646,7 @@ impl LoroSessionRunner {
             &fingerprint,
             &external_mcp_mounts,
             &mcp_selection_digest,
+            &gitlab_config_entries,
             workspace_encrypted,
             slot,
             &sink,
@@ -1703,6 +1682,7 @@ impl LoroSessionRunner {
         fingerprint: &str,
         external_mcp_mounts: &[McpServerMount],
         mcp_selection_digest: &str,
+        gitlab_config_entries: &[(String, String)],
         workspace_encrypted: bool,
         slot: &Arc<Mutex<SessionSlot>>,
         sink: &LoroHistorySink,
@@ -1753,6 +1733,7 @@ impl LoroSessionRunner {
                                 fingerprint: fingerprint.to_string(),
                                 external_mcp_mounts: external_mcp_mounts.to_vec(),
                                 mcp_selection_digest: mcp_selection_digest.to_owned(),
+                                gitlab_config_entries: gitlab_config_entries.to_vec(),
                                 session_config:
                                     crate::session_history_sink::session_startup_config_from_turn(
                                         turn,

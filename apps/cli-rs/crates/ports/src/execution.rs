@@ -824,11 +824,33 @@ pub struct WorktreeLease {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitHostInstanceDescriptor {
+    pub id: String,
+    pub kind: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRepoRef {
+    pub provider: String,
+    pub base_url: String,
+    pub repo_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalProjectGitSummary {
     pub git: bool,
     pub current_branch: Option<String>,
     pub default_branch: Option<String>,
     pub github_repo_full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_repo: Option<RemoteRepoRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmatched_remote_host: Option<String>,
 }
 
 impl LocalProjectGitSummary {
@@ -838,6 +860,8 @@ impl LocalProjectGitSummary {
             current_branch: None,
             default_branch: None,
             github_repo_full_name: None,
+            remote_repo: None,
+            unmatched_remote_host: None,
         }
     }
 }
@@ -1072,6 +1096,17 @@ pub struct ProjectSkillsListing {
 pub struct GithubCheckout {
     pub repository: String,
     pub environment: std::collections::BTreeMap<String, String>,
+    /// Explicit local branch or commit ref to branch from without fetching origin (fork only).
+    pub local_fork_source: Option<String>,
+}
+
+/// Secret-free origin URL plus an isolated git environment scoped to one GitLab instance.
+pub struct GitLabCheckout {
+    pub repo_id: String,
+    pub clone_url: String,
+    pub environment: std::collections::BTreeMap<String, String>,
+    /// Explicit local branch or commit ref to branch from without fetching origin (fork only).
+    pub local_fork_source: Option<String>,
 }
 
 pub trait WorktreePort: Send + Sync {
@@ -1103,6 +1138,16 @@ pub trait WorktreePort: Send + Sync {
     ) -> PortResult<WorktreeLease> {
         Err(PortError::capability_unavailable("githubPrivateCheckout"))
     }
+    /// Managed GitLab checkout with host-scoped env config entries and a secret-free origin URL.
+    fn checkout_gitlab(
+        &self,
+        _checkout: GitLabCheckout,
+        _session: &SessionId,
+        _base: Option<&str>,
+        _restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        Err(PortError::capability_unavailable("gitlabCheckout"))
+    }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
     fn is_git_workdir_dirty(&self, _workdir: &Path) -> PortResult<bool> {
@@ -1110,6 +1155,13 @@ pub trait WorktreePort: Send + Sync {
     }
     fn inspect_git_summary(&self, _root: &Path) -> LocalProjectGitSummary {
         LocalProjectGitSummary::non_git()
+    }
+    fn inspect_git_summary_with_hosts(
+        &self,
+        root: &Path,
+        _git_hosts: &[GitHostInstanceDescriptor],
+    ) -> LocalProjectGitSummary {
+        self.inspect_git_summary(root)
     }
     fn probe_local_project_member(&self, _root: &Path) -> ProjectLocalMemberProbe {
         ProjectLocalMemberProbe::non_git()

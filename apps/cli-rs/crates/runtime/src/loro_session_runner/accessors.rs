@@ -67,6 +67,33 @@ impl LoroSessionRunner {
         Arc::clone(&self.tonbo_hold.read())
     }
 
+    pub(super) fn note_known_workspace(&self, workspace_id: &WorkspaceId) {
+        if !workspace_id.0.is_empty() && workspace_id.0 != "*" {
+            self.known_workspaces.lock().insert(workspace_id.0.clone());
+        }
+    }
+
+    pub(crate) fn set_history_sync_timeout(&self, timeout: Duration) {
+        *self.history_sync_timeout.write() = timeout;
+    }
+
+    pub(super) fn wake_history_sync_slot(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        if let Some(slot) = self
+            .slots
+            .lock()
+            .get(&(workspace_id.0.clone(), session_id.to_string()))
+            .cloned()
+        {
+            slot.lock()
+                .history_sync_tx
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
+    }
+
+    pub(super) fn current_permission_timeout_ms(&self) -> u64 {
+        u64::try_from(self.permission_timeout.read().as_millis()).unwrap_or(u64::MAX)
+    }
+
     pub(crate) async fn reply_permission(
         &self,
         workspace_id: &WorkspaceId,

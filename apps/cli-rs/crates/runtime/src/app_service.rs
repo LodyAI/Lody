@@ -3,7 +3,7 @@ pub mod git_hosts;
 #[path = "mcp_feedback_runtime.rs"]
 mod mcp_feedback_runtime;
 #[path = "mcp_simulator_runtime.rs"]
-mod mcp_simulator_runtime;
+pub(crate) mod mcp_simulator_runtime;
 #[path = "mcp_today_runtime.rs"]
 mod mcp_today_runtime;
 #[path = "session_edit.rs"]
@@ -377,6 +377,10 @@ impl ApplicationService for DaemonRuntime {
     ) {
         self.handle_data_plane_room_changed(workspace_id, room);
         ts_schedule_sync_gate::handle_schedule_room_changed(self, workspace_id, room);
+    }
+
+    fn refresh_local_project_git_metadata(&self) {
+        Self::refresh_local_project_git_metadata(self);
     }
 
     fn bootstrap_trusted_local_workspace_supervisor(
@@ -799,6 +803,22 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn ios_simulator_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+        path: lody_app::DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        mcp_simulator_runtime::handle_ios_simulator_control(
+            self,
+            caller,
+            workspace_id,
+            params,
+            path,
+        )
+    }
+
     fn propose_schedule_with_options(
         &self,
         caller: &VerifiedPrincipal,
@@ -883,7 +903,7 @@ impl ApplicationService for DaemonRuntime {
     }
 }
 
-fn git_host_service_for_dir(
+pub(crate) fn git_host_service_for_dir(
     data_dir: std::path::PathBuf,
     clock: Arc<dyn ClockPort>,
 ) -> Arc<git_hosts::GitHostService> {

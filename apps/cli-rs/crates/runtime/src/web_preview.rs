@@ -36,6 +36,7 @@ enum WorkerCallOutcome {
 }
 
 type Pending = Arc<Mutex<BTreeMap<u64, mpsc::Sender<WorkerCallOutcome>>>>;
+type DeviceTunnelCallbacks = Arc<Mutex<BTreeMap<String, Box<dyn FnOnce() + Send>>>>;
 type BeforeLaunchHook = Arc<dyn Fn() -> PortResult<()> + Send + Sync>;
 
 struct PendingCandidateJob {
@@ -227,6 +228,7 @@ pub(super) struct Supervisor {
     before_launch: Mutex<Option<BeforeLaunchHook>>,
     pending_candidates: Mutex<BTreeMap<(String, String), PendingCandidateState>>,
     active_e2ee_devices: ActiveE2eeDevices,
+    device_tunnel_callbacks: DeviceTunnelCallbacks,
 }
 
 struct Worker {
@@ -865,6 +867,7 @@ impl Supervisor {
         let e2ee_gateway = Arc::clone(&ctx.e2ee_gateway);
         let owned_tokio = ctx.owned_tokio.clone();
         let active_e2ee_devices = Arc::clone(&self.active_e2ee_devices);
+        let device_tunnels = Arc::clone(&self.device_tunnel_callbacks);
         let machine_id = ctx.machine_id.clone();
         let clock = Arc::clone(&ctx.clock);
 
@@ -875,6 +878,14 @@ impl Supervisor {
                 };
                 if frame["type"] == "worker-idle-exit" {
                     idle_for_reader.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                if frame["type"] == "device-tunnel-closed" {
+                    if let Some(tid) = frame["tunnelId"].as_str()
+                        && let Some(cb) = device_tunnels.lock().remove(tid)
+                    {
+                        cb();
+                    }
                     continue;
                 }
                 if frame["type"] == "host-rpc" {
@@ -960,6 +971,9 @@ impl Supervisor {
                 };
                 drop(sender.send(outcome));
             }
+            for (_, cb) in std::mem::take(&mut *device_tunnels.lock()) {
+                cb();
+            }
             mark_runtime_lost_sessions(&dp, &sink, &clock, &holds_for_reader, !was_idle);
             let (lock, cvar) = &*done_for_reader;
             *lock.lock() = true;
@@ -978,6 +992,27 @@ impl Supervisor {
         })
     }
 
+    pub(crate) fn register_device_tunnel_closed(
+        &self,
+        tunnel_id: String,
+        cb: Box<dyn FnOnce() + Send>,
+    ) {
+        self.device_tunnel_callbacks.lock().insert(tunnel_id, cb);
+    }
+
+    pub(crate) fn unregister_device_tunnel_closed(&self, tunnel_id: &str) {
+        self.device_tunnel_callbacks.lock().remove(tunnel_id);
+    }
+
+    pub(crate) fn call_device_tunnel(
+        &self,
+        ctx: &LaunchContext,
+        method: &str,
+        frame: Value,
+    ) -> PortResult<Value> {
+        self.call_with_ctx(ctx, method, frame)
+    }
+
     fn call(&self, rt: &DaemonRuntime, method: &str, frame: Value) -> PortResult<Value> {
         self.call_with_ctx(&LaunchContext::from_runtime(rt), method, frame)
     }
@@ -991,7 +1026,10 @@ impl Supervisor {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(unavailable("Web preview worker is shutting down"));
         }
-        let timeout = if method == "session/preview-create" {
+        let timeout = if matches!(
+            method,
+            "session/preview-create" | "device-preview/tunnel-open"
+        ) {
             CREATE_CALL_TIMEOUT
         } else {
             DEFAULT_CALL_TIMEOUT
