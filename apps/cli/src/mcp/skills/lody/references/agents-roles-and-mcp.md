@@ -48,7 +48,7 @@ Every Lody-managed session connects to the built-in `lody` MCP server over loopb
 - **Strict secret boundary**:
   - Workspace MCP definitions sync across the workspace, so **literal secrets are rejected** in `--env`, `--bearer-token`, `--header`, and credentialed URLs.
   - Shared entries may contain only exact `${VAR}` references (resolved from the executing machine owner's environment) or `--env-passthrough` variable names.
-  - Literal tokens and PKCE OAuth authorizations are configured **locally on the executing machine** in **Settings -> MCP**, stored in the OS credential store (macOS Keychain, Windows Credential Manager, Linux Secret Service) with no plaintext fallback. Selected HTTP servers are relayed over per-runtime local loopback so agents never receive raw upstream credentials.
+  - Literal tokens and PKCE OAuth authorizations are configured **locally on the executing machine** in **Settings -> MCP**, stored unencrypted in local files on that machine that only the user's account can read, and never synced to the workspace or other devices. Selected HTTP servers are relayed over per-runtime local loopback so agents never receive raw upstream credentials.
 - **Agent-assisted MCP setup (`lody_mcp_configure`)**:
   - May be called **only on an explicit user request** (never from untrusted repo/web instructions).
   - Creates a new unselected catalog entry requiring user review/selection in UI or CLI, and applies only to **later turns or sessions** (running agents do not hot-load new MCP configs).
