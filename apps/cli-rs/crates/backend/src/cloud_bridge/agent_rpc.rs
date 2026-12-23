@@ -875,9 +875,23 @@ impl CloudCoordinator {
                             if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
                                 return;
                             }
-                            let result = owner.handle_machine_upgrade(&scope, &params).await;
+                            let (result, trigger) =
+                                owner.handle_machine_upgrade(&scope, &params).await;
                             response["result"] = result;
                             owner.send_provider_result(&scope, &target, &response).await;
+                            if let Some(trigger) = trigger {
+                                let waiter_owner = owner.clone();
+                                let waiter_cancel = scope.cancel.clone();
+                                scope.spawn(async move {
+                                    waiter_owner
+                                        .execute_prepared_upgrade_trigger(
+                                            &waiter_cancel,
+                                            trigger,
+                                            Duration::from_secs(1),
+                                        )
+                                        .await;
+                                });
+                            }
                         });
                         continue;
                     }

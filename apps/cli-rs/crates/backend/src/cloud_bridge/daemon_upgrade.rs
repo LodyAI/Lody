@@ -575,10 +575,43 @@ mod tests {
             }
         });
 
+        let truncated_script = b"#!/bin/sh\n# truncated archive\nexit 0\n";
+        let truncated_gz = gzip_bytes(truncated_script);
+        let truncated_manifest = json!({
+            "format": 1,
+            "product": "lody-cloud",
+            "distribution": "lody-rs-daemon",
+            "version": "0.125.0-nightly.5",
+            "channel": "nightly",
+            "platform": "linux-x64",
+            "source": "a".repeat(40),
+            "binary": {
+                "file": "lody.gz",
+                "sha256": sha256_hex(&truncated_gz),
+                "size": truncated_gz.len(),
+                "contentSha256": sha256_hex(truncated_script),
+                "contentSize": truncated_script.len()
+            }
+        });
+        let truncated_half = truncated_gz[..truncated_gz.len() / 2].to_vec();
         let good_gz_srv = good_gz.clone();
         let bad_gz_srv = bad_hash_gz.clone();
         let bad_probe_gz_srv = bad_probe_gz.clone();
         let app = Router::new()
+            .route(
+                "/api/runtimes/lody-rs-daemon/0.125.0-nightly.5/linux-x64/manifest.json",
+                get(move || {
+                    let m = truncated_manifest.to_string();
+                    async move { m }
+                }),
+            )
+            .route(
+                "/api/runtimes/lody-rs-daemon/0.125.0-nightly.5/linux-x64/lody.gz",
+                get(move || {
+                    let b = truncated_half.clone();
+                    async move { b }
+                }),
+            )
             .route(
                 "/api/runtimes/lody-rs-daemon/channels/linux-x64/nightly.json",
                 get(move || {
@@ -702,6 +735,22 @@ mod tests {
             .await
             .is_err()
         );
+        // Cut-off / truncated download is refused and cleans up its .partial file.
+        assert!(
+            resolve_and_stage_rust_daemon_release_inner(
+                &origin,
+                &releases_dir,
+                "linux-x64",
+                "0.125.0-nightly.5",
+                None,
+                true
+            )
+            .await
+            .is_err()
+        );
+        let truncated_dir = releases_dir.join(sha256_hex(truncated_script));
+        assert!(!truncated_dir.join("lody").exists());
+        assert!(!truncated_dir.join("lody.gz.partial").exists());
 
         srv.abort();
     }

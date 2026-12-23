@@ -53,7 +53,65 @@ fn decode_client_log(val: &Value) -> (String, String, bool) {
     }
 }
 
+pub(super) struct PreparedUpgradeTrigger {
+    pub upgrade: super::daemon_upgrade::PreparedManagedUpgrade,
+    pub prepare_upgrade: super::auth_reload::PrepareManagedUpgradeHook,
+    pub pending_restart: Arc<std::sync::atomic::AtomicBool>,
+    pub expires_at_ms: u64,
+}
+
 impl CloudCoordinator {
+    pub(super) async fn execute_prepared_upgrade_trigger(
+        self: &Arc<Self>,
+        cancel: &tokio_util::sync::CancellationToken,
+        trigger: PreparedUpgradeTrigger,
+        poll_interval: Duration,
+    ) {
+        if trigger.upgrade.switch_policy != "immediate" {
+            loop {
+                if cancel.is_cancelled() {
+                    trigger
+                        .pending_restart
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                if self.ctx.clock.now_epoch_ms().as_u64() >= trigger.expires_at_ms {
+                    lody_telemetry::tracing::warn!(
+                        operation_id = %trigger.upgrade.operation_id,
+                        "prepared daemon upgrade expired while waiting for active sessions; old daemon remains running"
+                    );
+                    trigger
+                        .pending_restart
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                if self.active_session_presence.lock().is_empty() {
+                    break;
+                }
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        trigger
+                            .pending_restart
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    () = tokio::time::sleep(poll_interval) => {}
+                }
+            }
+        }
+        let op_id = trigger.upgrade.operation_id.clone();
+        if let Err(err) = (trigger.prepare_upgrade)(trigger.upgrade) {
+            trigger
+                .pending_restart
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            lody_telemetry::tracing::error!(
+                operation_id = %op_id,
+                error = %err,
+                "could not persist prepared daemon upgrade intent; old daemon remains running"
+            );
+        }
+    }
+
     pub(super) async fn handle_bug_report(
         self: &Arc<Self>,
         link: &WorkspaceCloudLink,
@@ -414,7 +472,7 @@ impl CloudCoordinator {
         self: &Arc<Self>,
         link: &WorkspaceCloudLink,
         params: &Value,
-    ) -> Value {
+    ) -> (Value, Option<PreparedUpgradeTrigger>) {
         let mid = &self.ctx.machine_id;
         let request_id = params["requestId"].as_str().unwrap_or("");
         let fail = |disposition: &str, err: &str, target_version: Option<&str>| {
@@ -430,7 +488,7 @@ impl CloudCoordinator {
             if let Some(tv) = target_version {
                 body["targetVersion"] = json!(tv);
             }
-            body
+            (body, None)
         };
         let machine_user_id = self.cloud_user_id.lock().clone();
         if params["requesterUserId"].as_str() != Some(machine_user_id.as_str()) {
@@ -587,20 +645,28 @@ impl CloudCoordinator {
             }
         };
         let resolved_version = staged.version.clone();
-        if let Err(err) = prepare_upgrade(super::daemon_upgrade::PreparedManagedUpgrade {
-            operation_id: request_id.to_string(),
-            version: staged.version,
-            executable_path: staged.executable_path,
-            sha256_hex: staged.sha256_hex,
-            switch_policy: switch_policy.to_string(),
-        }) {
-            pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
-            return fail(
-                "error",
-                &format!("Could not persist upgrade intent: {err}"),
-                Some(&resolved_version),
-            );
-        }
+        let expires_at_ms = parsed["executionExpiresAtMs"]
+            .as_u64()
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| {
+                self.ctx
+                    .clock
+                    .now_epoch_ms()
+                    .as_u64()
+                    .saturating_add(120_000)
+            });
+        let trigger = PreparedUpgradeTrigger {
+            upgrade: super::daemon_upgrade::PreparedManagedUpgrade {
+                operation_id: request_id.to_string(),
+                version: staged.version,
+                executable_path: staged.executable_path,
+                sha256_hex: staged.sha256_hex,
+                switch_policy: switch_policy.to_string(),
+            },
+            prepare_upgrade,
+            pending_restart,
+            expires_at_ms,
+        };
         let mut ok_body = json!({
             "type": "machine/upgrade_response",
             "machineId": mid,
@@ -613,7 +679,7 @@ impl CloudCoordinator {
         if let Some(cv) = cli_version {
             ok_body["currentVersion"] = json!(cv);
         }
-        ok_body
+        (ok_body, Some(trigger))
     }
 }
 
@@ -891,7 +957,7 @@ mod tests {
             .await;
         assert_eq!(el_restart["disposition"], "unsupported_launch_mode");
         assert!(el_hook.is_none());
-        let el_upgrade = coord
+        let (el_upgrade, el_up_trigger) = coord
             .handle_machine_upgrade(
                 &link,
                 &json!({
@@ -901,6 +967,7 @@ mod tests {
             )
             .await;
         assert_eq!(el_upgrade["disposition"], "unsupported_launch_mode");
+        assert!(el_up_trigger.is_none());
 
         // 4. Standalone daemon mode verifies machine/restart, handles 403, then accepts once.
         let restart_calls = Arc::new(AtomicUsize::new(0));
@@ -955,7 +1022,7 @@ mod tests {
         assert!(dup_hook.is_none());
 
         // 5. Standalone daemon mode without upgrade hook honestly reports unsupported_install.
-        let daemon_upgrade = coord
+        let (daemon_upgrade, daemon_up_trigger) = coord
             .handle_machine_upgrade(
                 &link,
                 &json!({
@@ -965,6 +1032,7 @@ mod tests {
             )
             .await;
         assert_eq!(daemon_upgrade["disposition"], "unsupported_install");
+        assert!(daemon_up_trigger.is_none());
 
         // 6. Machine identity restore writes intent, refuses active session/foreign user, and restarts.
         std::fs::write(
@@ -1294,7 +1362,7 @@ mod tests {
         let enc_cap = coord.machine_lifecycle_capability(Some("ws_plain"));
         assert!(!enc_cap.can_remote_upgrade);
         assert_eq!(enc_cap.reason.as_deref(), Some("unsupported_install"));
-        let enc_res = coord
+        let (enc_res, enc_trigger) = coord
             .handle_machine_upgrade(
                 &link,
                 &json!({
@@ -1306,6 +1374,7 @@ mod tests {
             )
             .await;
         assert_eq!(enc_res["disposition"], "unsupported_install");
+        assert!(enc_trigger.is_none());
         assert!(queued.lock().is_empty());
 
         // Plaintext-only machine advertises capability, enforces verify 403, then stages + accepts.
@@ -1314,7 +1383,7 @@ mod tests {
         assert!(plain_cap.can_remote_upgrade);
         assert!(plain_cap.reason.is_none());
 
-        let denied = coord
+        let (denied, denied_trigger) = coord
             .handle_machine_upgrade(
                 &link,
                 &json!({
@@ -1326,9 +1395,15 @@ mod tests {
             )
             .await;
         assert_eq!(denied["disposition"], "unauthorized");
+        assert!(denied_trigger.is_none());
 
         *verify_status.lock() = StatusCode::OK;
-        let accepted = coord
+        // 1. Immediate upgrade queues even while an active session is present.
+        coord.active_session_presence.lock().insert(
+            ("ws_plain".to_string(), "sess_1".to_string()),
+            json!({ "status": "running" }),
+        );
+        let (accepted, trigger) = coord
             .handle_machine_upgrade(
                 &link,
                 &json!({
@@ -1345,15 +1420,13 @@ mod tests {
         assert_eq!(accepted["disposition"], "accepted");
         assert_eq!(accepted["currentVersion"], "0.124.0-nightly.1");
         assert_eq!(accepted["targetVersion"], "0.125.0-nightly.1");
-        {
-            let items = queued.lock();
-            assert_eq!(items.len(), 1);
-            assert_eq!(items[0].operation_id, "u_ok");
-            assert_eq!(items[0].sha256_hex, content_sha);
-            assert_eq!(items[0].switch_policy, "immediate");
-        }
+        assert!(
+            queued.lock().is_empty(),
+            "must send response before queueing"
+        );
+        let trigger = trigger.expect("upgrade trigger");
 
-        let dup = coord
+        let (dup, dup_trigger) = coord
             .handle_machine_upgrade(
                 &link,
                 &json!({
@@ -1365,6 +1438,93 @@ mod tests {
             )
             .await;
         assert_eq!(dup["disposition"], "already_pending");
+        assert!(dup_trigger.is_none());
+
+        coord
+            .execute_prepared_upgrade_trigger(&root_cancel, trigger, Duration::from_millis(10))
+            .await;
+        {
+            let items = queued.lock();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].operation_id, "u_ok");
+            assert_eq!(items[0].sha256_hex, content_sha);
+            assert_eq!(items[0].switch_policy, "immediate");
+        }
+        // Reset pending_restart (in production, the restarted daemon starts with false).
+        coord
+            .session
+            .remote_upgrade_config()
+            .4
+            .store(false, Ordering::SeqCst);
+
+        // 2. When-idle upgrade waits while an active session runs, and abandons on expiry.
+        let (idle_exp_res, idle_exp_trigger) = coord
+            .handle_machine_upgrade(
+                &link,
+                &json!({
+                    "requestId": "u_idle_exp",
+                    "requesterUserId": "u_owner",
+                    "requestToken": "rt_idle_exp",
+                    "targetVersion": "nightly",
+                    "upgrade": { "switchPolicy": "when-idle", "channel": "nightly" }
+                }),
+            )
+            .await;
+        assert_eq!(idle_exp_res["disposition"], "accepted");
+        let mut expired_trigger = idle_exp_trigger.expect("when-idle trigger");
+        expired_trigger.expires_at_ms = clock.now_epoch_ms().as_u64();
+        coord
+            .execute_prepared_upgrade_trigger(
+                &root_cancel,
+                expired_trigger,
+                Duration::from_millis(10),
+            )
+            .await;
+        assert_eq!(queued.lock().len(), 1, "expired when-idle must not queue");
+        assert!(
+            !coord
+                .session
+                .remote_upgrade_config()
+                .4
+                .load(Ordering::SeqCst),
+            "expired when-idle must clear pending_restart"
+        );
+
+        // 3. When-idle upgrade proceeds once the active session clears.
+        let (idle_res, idle_trigger) = coord
+            .handle_machine_upgrade(
+                &link,
+                &json!({
+                    "requestId": "u_idle_ok",
+                    "requesterUserId": "u_owner",
+                    "requestToken": "rt_idle_ok",
+                    "targetVersion": "nightly",
+                    "upgrade": { "switchPolicy": "when-idle", "channel": "nightly" }
+                }),
+            )
+            .await;
+        assert_eq!(idle_res["disposition"], "accepted");
+        let coord_wait = Arc::clone(&coord);
+        let cancel_wait = root_cancel.clone();
+        let waiter = tokio::spawn(async move {
+            coord_wait
+                .execute_prepared_upgrade_trigger(
+                    &cancel_wait,
+                    idle_trigger.expect("when-idle ok trigger"),
+                    Duration::from_millis(10),
+                )
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            queued.lock().len(),
+            1,
+            "when-idle must wait while session is active"
+        );
+        coord.active_session_presence.lock().clear();
+        waiter.await.unwrap();
+        assert_eq!(queued.lock().len(), 2);
+        assert_eq!(queued.lock()[1].operation_id, "u_idle_ok");
 
         root_cancel.cancel();
         server.abort();
