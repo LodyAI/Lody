@@ -96,6 +96,8 @@ impl WorktreePort for ExtraGitWorktree {
                 current_branch: Some("feat/d20".to_string()),
                 default_branch: Some("main".to_string()),
                 github_repo_full_name: Some("lodyai/lody".to_string()),
+                remote_repo: None,
+                unmatched_remote_host: None,
             }
         } else {
             LocalProjectGitSummary::non_git()

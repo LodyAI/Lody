@@ -2575,8 +2575,22 @@ impl DaemonRuntime {
                     local_project_id.as_ref(),
                     root_path,
                 )?;
+                let descriptors = self
+                    .loro_runner
+                    .as_ref()
+                    .and_then(|r| r.data_dir())
+                    .map(|dir| {
+                        crate::app_service::git_hosts::store::GitHostStore::new(
+                            dir.to_path_buf(),
+                            Arc::clone(&self.deps.clock),
+                        )
+                        .list_descriptors(false)
+                    })
+                    .unwrap_or_default();
                 Ok(AppResponse::ProjectGitSummary(
-                    self.deps.worktree.inspect_git_summary(&root),
+                    self.deps
+                        .worktree
+                        .inspect_git_summary_with_hosts(&root, &descriptors),
                 ))
             }
             AppQuery::ProbeLocalProjectMember {
