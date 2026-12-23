@@ -1146,6 +1146,12 @@ async fn dispatch_single_receipt(
         .intent
         .pointer("/action/kind")
         .and_then(Value::as_str);
+    if action_kind == Some("session.archive") {
+        return crate::automation_pr_events::execute_archive_receipt(
+            runtime, scope, receipt, now_ms,
+        )
+        .await;
+    }
     let target_kind = receipt
         .intent
         .pointer("/action/parameters/target/kind")

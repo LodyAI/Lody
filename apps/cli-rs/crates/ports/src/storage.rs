@@ -1462,6 +1462,17 @@ pub trait AutomationStorePort: Send + Sync {
     ) -> PortResult<Option<AutomationReceiptRecord>> {
         Ok(None)
     }
+    fn publish_event_and_policy_receipt(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _event: &Value,
+        _rule: Option<&Value>,
+        _intent: Option<&Value>,
+        _receipt_key: &str,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
+    }
     fn has_pending_supervisor_work(
         &self,
         _scope: &AutomationWorkspaceScope,
