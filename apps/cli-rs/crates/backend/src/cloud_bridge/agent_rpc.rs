@@ -94,6 +94,7 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
             | "session/preview-create"
             | "session/preview-status"
             | "session/preview-revoke"
+            | "android-emulator/control"
             | "session/cancel"
             | "session/steer"
             | "session/withdraw-input"
@@ -187,6 +188,9 @@ pub(super) fn published_agent_capabilities_for(
             "providerSetup",
             "previewControl",
             "previewStopProcess",
+            "androidEmulator",
+            "androidEmulatorQuality",
+            "androidEmulatorShutdown",
         ],
         (true, false) => &[
             "machineAgentConfig",
@@ -200,6 +204,9 @@ pub(super) fn published_agent_capabilities_for(
             "rpcSecretV2",
             "previewControl",
             "previewStopProcess",
+            "androidEmulator",
+            "androidEmulatorQuality",
+            "androidEmulatorShutdown",
         ],
         (false, false) => &["machineAgentConfig", "machineDiskStatus", "rpcSecretV2"],
     }
@@ -683,7 +690,8 @@ impl CloudCoordinator {
                 "machine/preview-control"
                 | "session/preview-create"
                 | "session/preview-status"
-                | "session/preview-revoke" => {
+                | "session/preview-revoke"
+                | "android-emulator/control" => {
                     if let Some(handler) = self.ctx.preview_control.clone()
                         && let Ok(permit) = preview_slots.clone().try_acquire_owned()
                     {
@@ -693,17 +701,84 @@ impl CloudCoordinator {
                         let args = req["params"].clone();
                         let target = reply.to_owned();
                         let workspace = WorkspaceId(ws.clone());
+                        let machine_id_owned = self.ctx.machine_id.clone();
                         link.spawn(async move {
                             let _slot = permit;
                             if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
                                 return;
                             }
+                            let is_android = method == "android-emulator/control";
+                            let response_key = args.get("responseKey").cloned();
+                            let proof_request_id = args
+                                .pointer("/proof/requestId")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            let session_id = args
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            let ws_for_ctx = workspace.0.clone();
                             match tokio::task::spawn_blocking(move || {
                                 handler(&workspace, &method, args)
                             })
                             .await
                             {
-                                Ok(Ok(result)) => response["result"] = result,
+                                Ok(Ok(mut result)) => {
+                                    if is_android
+                                        && let Some(viewer_url) = result
+                                            .pointer("/preview/viewerUrl")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned)
+                                    {
+                                        let seal_res = (|| -> Result<Value, String> {
+                                            let key_val = response_key
+                                                .ok_or_else(|| "missing responseKey".to_string())?;
+                                            let pub_key: lody_core::e2ee::rpc_secret::RpcSecretPublicKeyV2 =
+                                                serde_json::from_value(key_val)
+                                                    .map_err(|e| format!("invalid responseKey: {e}"))?;
+                                            let req_id = proof_request_id
+                                                .ok_or_else(|| "missing proof.requestId".to_string())?;
+                                            let sid = session_id
+                                                .ok_or_else(|| "missing sessionId".to_string())?;
+                                            let ctx = serde_json::to_string(&json!([
+                                                "android-emulator/control",
+                                                ws_for_ctx,
+                                                machine_id_owned,
+                                                sid,
+                                                req_id
+                                            ]))
+                                            .map_err(|e| format!("serialize context: {e}"))?;
+                                            let env = lody_core::e2ee::rpc_secret::encrypt_rpc_secret_v2(
+                                                &pub_key,
+                                                &viewer_url,
+                                                &ctx,
+                                            )
+                                            .map_err(|e| format!("encrypt viewerUrl: {e}"))?;
+                                            serde_json::to_value(env)
+                                                .map_err(|e| format!("serialize envelope: {e}"))
+                                        })();
+                                        match seal_res {
+                                            Ok(env_val) => {
+                                                if let Some(prev) = result
+                                                    .get_mut("preview")
+                                                    .and_then(Value::as_object_mut)
+                                                {
+                                                    prev.remove("viewerUrl");
+                                                    prev.insert("viewerUrlEnvelope".into(), env_val);
+                                                }
+                                                response["result"] = result;
+                                            }
+                                            Err(err) => {
+                                                response["error"] = json!({
+                                                    "code": "request_failed",
+                                                    "message": err,
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        response["result"] = result;
+                                    }
+                                }
                                 Ok(Err(err)) => {
                                     response["error"] = preview_error_json(&err);
                                 }

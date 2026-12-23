@@ -270,6 +270,13 @@ fn dispatch(
         "session/preview-create" | "session/preview-status" | "session/preview-revoke" => {
             session_preview(&context.service, principal, workspace_id, method, params)
         }
+        "android-emulator/control" => context.service.android_emulator_control(
+            principal,
+            workspace_id,
+            params.clone(),
+            true,
+            false,
+        ),
         "project/probe-local-member" => {
             let local_project_id = params
                 .get("localProjectId")

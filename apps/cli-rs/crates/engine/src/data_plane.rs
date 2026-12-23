@@ -405,6 +405,9 @@ fn default_machine_protocol_capabilities() -> Value {
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
         "bugReportClientLog": 1,
+        "androidEmulator": 1,
+        "androidEmulatorQuality": 1,
+        "androidEmulatorShutdown": 1,
     });
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"

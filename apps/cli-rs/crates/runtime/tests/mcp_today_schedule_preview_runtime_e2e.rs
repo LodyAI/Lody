@@ -1050,7 +1050,7 @@ fn simulator_preview_control_returns_structured_host_gated_responses() {
     assert_eq!(status_idle["success"], true);
     assert!(status_idle.get("preview").is_none());
 
-    // Stop with unknown operationId returns structured unavailable error.
+    // Stop with unknown operationId is an idempotent no-op matching TS DevicePreviewService.
     let stop_missing = runtime
         .simulator_preview_control(
             &caller,
@@ -1060,8 +1060,8 @@ fn simulator_preview_control_returns_structured_host_gated_responses() {
             json!({ "action": "stop", "operationId": "op-nonexistent" }),
         )
         .unwrap();
-    assert_eq!(stop_missing["success"], false);
-    assert_eq!(stop_missing["error"], "unavailable");
+    assert_eq!(stop_missing["success"], true);
+    assert!(stop_missing.get("preview").is_none());
 
     // List on android returns either a real device array or structured `environment` error.
     let android_list = runtime

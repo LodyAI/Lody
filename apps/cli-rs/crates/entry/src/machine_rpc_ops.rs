@@ -686,6 +686,41 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 .await,
             )
         }
+        "android-emulator/control" | "android-emulator/agent-control" => Some(
+            async {
+                reject_wildcard_workspace(&workspace_id)?;
+                let sid = parse_nonempty_str(params, "sessionId")?;
+                assert_owner_session_matches(owner_session_id, &sid)?;
+                let from_agent = method == "android-emulator/agent-control";
+                if !from_agent {
+                    let req_user = parse_nonempty_str(params, "requestedByUserId")?;
+                    if req_user != st.current_local_user_id() {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "android-emulator owner mismatch",
+                        ));
+                    }
+                }
+                let service = st.service.clone();
+                let caller = caller.clone();
+                let args = params.clone();
+                tokio::task::spawn_blocking(move || {
+                    service.android_emulator_control(
+                        &caller,
+                        &workspace_id,
+                        args,
+                        false,
+                        from_agent,
+                    )
+                })
+                .await
+                .map_err(|_| {
+                    PortError::new(PortErrorKind::Internal, "android-emulator join failed")
+                })?
+                .map(MachineRpcOpOutcome::Ok)
+            }
+            .await,
+        ),
         "session/preview-status" => Some(
             handle_rpc_preview_status(st, caller, workspace_id, owner_session_id, params).await,
         ),

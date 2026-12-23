@@ -1770,6 +1770,18 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("lody_simulator_preview"))
     }
 
+    /// Handles `android-emulator/control` and `android-emulator/agent-control` RPCs.
+    fn android_emulator_control(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+        _remote: bool,
+        _from_agent: bool,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("androidEmulator"))
+    }
+
     /// Proposes a schedule with optional `destination` and `target` routing fields.
     /// Defaults to forwarding the core proposal fields through `AppCommand::ProposeSchedule`.
     #[allow(clippy::too_many_arguments)]
