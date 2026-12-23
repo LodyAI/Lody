@@ -203,8 +203,10 @@ impl CloudRegistrationTracker {
         );
     }
 
-    pub(super) fn record_presence_success(&self, workspace_id: &str, now_ms: u64) {
-        self.presence.lock().insert(
+    pub(super) fn record_presence_success(&self, workspace_id: &str, now_ms: u64) -> bool {
+        let mut guard = self.presence.lock();
+        let was_online = guard.get(workspace_id).is_some_and(|p| p.published);
+        guard.insert(
             workspace_id.to_string(),
             WorkspacePresenceState {
                 published: true,
@@ -214,6 +216,7 @@ impl CloudRegistrationTracker {
                 updated_at_ms: Some(now_ms),
             },
         );
+        !was_online
     }
 
     pub(super) fn record_presence_failure(
@@ -833,8 +836,12 @@ impl CloudCoordinator {
 
     pub(super) fn record_presence_publish_success(&self, workspace_id: &str) {
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
-        self.registration
+        let became_online = self
+            .registration
             .record_presence_success(workspace_id, now_ms);
+        if became_online && let Some(hook) = self.session.workspace_online_hook() {
+            hook(WorkspaceId(workspace_id.to_string()));
+        }
     }
 
     pub(super) fn record_presence_publish_failure(&self, workspace_id: &str, err: &PortError) {

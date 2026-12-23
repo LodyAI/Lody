@@ -397,6 +397,42 @@ macro_rules! open_standard_daemon_host {
                     machine_id.clone(),
                 )?,
             };
+            engine_hub.set_clock(::std::sync::Arc::clone(&ctx.clock));
+            {
+                let base_env = (ctx.agent_env_builder)(::std::path::Path::new(""));
+                lody_agent::login_shell_env::warmup_login_shell_env(
+                    base_env.clone(),
+                    ::std::sync::Arc::clone(&ctx.clock),
+                );
+                if let ::std::option::Option::Some(ver) =
+                    lody_agent::detect_node_version_for_env(&base_env, ::std::option::Option::None)
+                {
+                    engine_hub.set_host_node_version(::std::option::Option::Some(ver));
+                } else {
+                    let hub_weak = ::std::sync::Arc::downgrade(&engine_hub);
+                    if let ::std::result::Result::Err(err) = ::std::thread::Builder::new()
+                        .name("lody-node-version-probe".to_string())
+                        .spawn(move || {
+                            let shell_env =
+                                lody_agent::login_shell_env::get_cached_login_shell_env();
+                            if let ::std::option::Option::Some(ver) =
+                                lody_agent::detect_node_version_for_env(
+                                    &base_env,
+                                    shell_env.as_ref(),
+                                )
+                                && let ::std::option::Option::Some(hub) = hub_weak.upgrade()
+                            {
+                                hub.set_host_node_version(::std::option::Option::Some(ver));
+                            }
+                        })
+                    {
+                        lody_telemetry::tracing::debug!(
+                            error = %err,
+                            "host.node_version_probe_spawn_failed"
+                        );
+                    }
+                }
+            }
 
             let mut runtime = lody_runtime::DaemonRuntime::new(lody_runtime::DaemonDependencies {
                 machine_id,
@@ -475,6 +511,9 @@ macro_rules! open_standard_daemon_host {
 
             let runtime = ::std::sync::Arc::new(runtime);
             runtime.enable_default_provider_setup();
+            engine_hub.set_preview_control_enabled(lody_app::ApplicationService::has_web_preview(
+                runtime.as_ref(),
+            ));
             let service = ::std::sync::Arc::clone(&runtime)
                 as ::std::sync::Arc<dyn lody_app::ApplicationService>;
             ::std::result::Result::Ok((machine_id_str, runtime, service, engine_hub))

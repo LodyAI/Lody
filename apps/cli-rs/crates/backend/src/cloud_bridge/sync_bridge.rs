@@ -198,6 +198,10 @@ impl CloudSyncBridge {
         self.remote_lifecycle.write().automation.hook = hook;
     }
 
+    pub fn set_workspace_online_hook(&self, hook: Option<super::auth_reload::WorkspaceOnlineHook>) {
+        self.remote_lifecycle.write().on_workspace_online = hook;
+    }
+
     #[doc(hidden)]
     pub fn has_remote_automation_hook(&self) -> bool {
         self.remote_lifecycle.read().automation.hook.is_some()

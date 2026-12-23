@@ -94,6 +94,66 @@ pub(crate) fn map_v2_err(err: RepoError) -> PortError {
     }
 }
 
+pub(crate) fn is_disk_full_storage_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("sqlite_full")
+        || lower.contains("database or disk is full")
+        || lower.contains("enospc")
+        || lower.contains("no space left on device")
+        || lower.contains("not enough space on the disk")
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn node_version_at_least(current: &str, required: &str) -> bool {
+    match (parse_semver_triple(current), parse_semver_triple(required)) {
+        (Some(c), Some(r)) => c >= r,
+        _ => false,
+    }
+}
+
+pub(crate) fn apply_builtin_pi_capabilities(
+    caps: &mut Value,
+    os: &str,
+    arch: &str,
+    host_node_version: Option<&str>,
+) {
+    if !matches!(os, "macos" | "linux" | "windows") || !matches!(arch, "aarch64" | "x86_64") {
+        if let Some(map) = caps.as_object_mut() {
+            map.remove("builtinPi");
+            map.remove("piExtensions");
+        }
+        return;
+    }
+    let Ok(manifest) = serde_json::from_str::<Value>(include_str!(
+        "../../../../cli/src/agent/pi-runtime-manifest.json"
+    )) else {
+        return;
+    };
+    let Some(min_node) = manifest["minNodeVersion"].as_str() else {
+        return;
+    };
+    if !host_node_version.is_some_and(|v| node_version_at_least(v, min_node)) {
+        if let Some(map) = caps.as_object_mut() {
+            map.remove("builtinPi");
+            map.remove("piExtensions");
+        }
+        return;
+    }
+    caps["builtinPi"] = serde_json::json!(1);
+    if manifest["piExtensionsProtocolVersion"].as_u64() == Some(1) {
+        caps["piExtensions"] = serde_json::json!(1);
+    }
+}
+
 pub(crate) fn value_to_wire(val: &Value) -> PortResult<WireValue> {
     let jv = serde_to_json_value(val, JsonCodecOptions::default())
         .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
@@ -208,6 +268,16 @@ pub struct LoroEngineHub {
     pub(crate) cold_export_lock: Mutex<()>,
     /// True only when this host is a standalone supervised Rust daemon on a supported platform.
     pub(crate) managed_daemon_updates: std::sync::atomic::AtomicBool,
+    /// True when the daemon can serve web preview control (`has_web_preview()`).
+    pub(crate) preview_control_enabled: std::sync::atomic::AtomicBool,
+    /// Last recorded disk-full storage write failure (`SQLITE_FULL` / `ENOSPC`).
+    pub(crate) storage_write_failure: Mutex<Option<lody_ports::StorageWriteFailureSnapshot>>,
+    /// Injected clock used to timestamp storage write failures without direct `SystemTime::now()`.
+    pub(crate) clock: RwLock<Option<Arc<dyn lody_ports::ClockPort>>>,
+    /// Host Node version injected by the daemon host (including login-shell PATH resolution).
+    pub(crate) host_node_version: RwLock<Option<String>>,
+    /// Workspaces/machines registered via `register_local_machine`, for capability republication.
+    pub(crate) registered_machines: RwLock<BTreeSet<(WorkspaceId, String)>>,
 }
 
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
@@ -376,6 +446,11 @@ impl LoroEngineHub {
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
             cold_export_lock: Mutex::new(()),
             managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
+            preview_control_enabled: std::sync::atomic::AtomicBool::new(false),
+            storage_write_failure: Mutex::new(None),
+            clock: RwLock::new(None),
+            host_node_version: RwLock::new(None),
+            registered_machines: RwLock::new(BTreeSet::new()),
         }))
     }
 
@@ -408,11 +483,64 @@ impl LoroEngineHub {
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
             cold_export_lock: Mutex::new(()),
             managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
+            preview_control_enabled: std::sync::atomic::AtomicBool::new(false),
+            storage_write_failure: Mutex::new(None),
+            clock: RwLock::new(None),
+            host_node_version: RwLock::new(None),
+            registered_machines: RwLock::new(BTreeSet::new()),
         })
+    }
+
+    pub fn set_clock(&self, clock: Arc<dyn lody_ports::ClockPort>) {
+        *self.clock.write() = Some(clock);
+    }
+
+    pub fn set_host_node_version(&self, version: Option<String>) {
+        let changed = {
+            let mut guard = self.host_node_version.write();
+            if *guard == version {
+                false
+            } else {
+                *guard = version.clone();
+                true
+            }
+        };
+        if changed {
+            self.republish_builtin_pi_capabilities(version.as_deref());
+        }
+    }
+
+    fn republish_builtin_pi_capabilities(&self, host_node_version: Option<&str>) {
+        let targets: Vec<(WorkspaceId, String)> =
+            self.registered_machines.read().iter().cloned().collect();
+        let meta = RoomKey::meta();
+        for (ws, mid) in targets {
+            let machine = format!("machine-{mid}");
+            let key = ["m", &machine, "protocolCapabilities"];
+            if let Ok(Some(mut caps)) = self.flock_get_optional(&ws, &meta, &key)
+                && caps.is_object()
+            {
+                let orig = caps.clone();
+                apply_builtin_pi_capabilities(
+                    &mut caps,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    host_node_version,
+                );
+                if orig != caps && self.flock_put(&ws, &meta, &key, &caps).is_ok() {
+                    self.notify_push_sink(&ws.0, DataPlaneRoom::Meta);
+                }
+            }
+        }
     }
 
     pub fn set_managed_daemon_updates(&self, enabled: bool) {
         self.managed_daemon_updates
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn set_preview_control_enabled(&self, enabled: bool) {
+        self.preview_control_enabled
             .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
@@ -594,7 +722,40 @@ impl LoroEngineHub {
     }
 
     pub fn execute(&self, request: ClientRequest) -> PortResult<RpcResult> {
-        self.engine.execute(request).map_err(map_v2_err)
+        self.engine.execute(request).map_err(|err| {
+            let now_ms = self
+                .clock
+                .read()
+                .as_ref()
+                .map_or(0, |clock| clock.now_epoch_ms().as_u64());
+            self.observe_repo_error(&err, now_ms);
+            map_v2_err(err)
+        })
+    }
+
+    pub(crate) fn observe_repo_error(&self, err: &RepoError, now_ms: u64) {
+        if let RepoError::Storage(msg) = err
+            && is_disk_full_storage_message(msg)
+        {
+            let mut guard = self.storage_write_failure.lock();
+            match guard.as_mut() {
+                Some(existing) => {
+                    existing.last_seen_at_ms = now_ms;
+                    existing.count = existing.count.saturating_add(1);
+                }
+                None => {
+                    *guard = Some(lody_ports::StorageWriteFailureSnapshot {
+                        first_seen_at_ms: now_ms,
+                        last_seen_at_ms: now_ms,
+                        count: 1,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn storage_write_failure(&self) -> Option<lody_ports::StorageWriteFailureSnapshot> {
+        *self.storage_write_failure.lock()
     }
 
     /// Looks up a raw user turn or queued message entry by `(workspace_id, session_id, turn_id)`
@@ -1710,5 +1871,136 @@ mod managed_daemon_updates_tests {
             .expect("read caps")
             .expect("caps exist");
         assert!(caps_enc.get("managedDaemonUpdates").is_none());
+    }
+
+    #[test]
+    fn preview_control_capabilities_advertised_for_local_and_encrypted_when_enabled() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-prev".to_string()));
+        let ws_local = WorkspaceId("local".to_string());
+        let ws_enc = WorkspaceId("ws-enc".to_string());
+        let reg = lody_ports::LocalMachineRegistration {
+            machine_id: "m-prev".to_string(),
+            owner_user_id: "u-owner".to_string(),
+            host_type: lody_ports::MachineHostType::User,
+            cli_version: "0.125.0-nightly.1".to_string(),
+            os: "darwin".to_string(),
+            machine_name: "Test".to_string(),
+        };
+
+        // Default (preview disabled) omits previewControl and previewStopProcess.
+        hub.register_local_machine(&ws_local, &reg).expect("reg");
+        let caps_off = hub
+            .flock_get_optional(
+                &ws_local,
+                &RoomKey::meta(),
+                &["m", "machine-m-prev", "protocolCapabilities"],
+            )
+            .expect("read")
+            .expect("caps");
+        assert!(caps_off.get("previewControl").is_none());
+        assert!(caps_off.get("previewStopProcess").is_none());
+
+        // When enabled, both local and encrypted workspaces advertise previewControl: 2 and previewStopProcess: 1.
+        hub.set_preview_control_enabled(true);
+        hub.register_local_machine(&ws_local, &reg)
+            .expect("reg local");
+        let caps_local = hub
+            .flock_get_optional(
+                &ws_local,
+                &RoomKey::meta(),
+                &["m", "machine-m-prev", "protocolCapabilities"],
+            )
+            .expect("read")
+            .expect("caps");
+        assert_eq!(caps_local["previewControl"], 2);
+        assert_eq!(caps_local["previewStopProcess"], 1);
+
+        hub.configure_workspace_e2ee(&ws_enc, [7u8; 32], [9u8; 32], &[])
+            .expect("configure e2ee");
+        hub.register_local_machine(&ws_enc, &reg).expect("reg enc");
+        let caps_enc = hub
+            .flock_get_optional(
+                &ws_enc,
+                &RoomKey::meta(),
+                &["m", "machine-m-prev", "protocolCapabilities"],
+            )
+            .expect("read")
+            .expect("caps");
+        assert_eq!(caps_enc["previewControl"], 2);
+        assert_eq!(caps_enc["previewStopProcess"], 1);
+    }
+
+    #[test]
+    fn storage_write_failure_records_only_disk_full_errors_and_increments_count() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-disk".to_string()));
+        assert_eq!(hub.storage_write_failure(), None);
+
+        // Non-disk-full storage errors must NOT emit storage_write_failed.
+        hub.observe_repo_error(
+            &RepoError::Storage("SQLITE_BUSY: database is locked".to_string()),
+            1_000,
+        );
+        hub.observe_repo_error(&RepoError::Storage("permission denied".to_string()), 1_500);
+        assert_eq!(hub.storage_write_failure(), None);
+
+        // SQLITE_FULL triggers storage_write_failed.
+        hub.observe_repo_error(
+            &RepoError::Storage("database or disk is full (SQLITE_FULL)".to_string()),
+            2_000,
+        );
+        let first = hub.storage_write_failure().expect("recorded");
+        assert_eq!(first.first_seen_at_ms, 2_000);
+        assert_eq!(first.last_seen_at_ms, 2_000);
+        assert_eq!(first.count, 1);
+
+        // ENOSPC increments count and updates last_seen_at_ms while keeping first_seen_at_ms.
+        hub.observe_repo_error(
+            &RepoError::Storage("No space left on device (os error 28)".to_string()),
+            3_500,
+        );
+        let second = hub.storage_write_failure().expect("updated");
+        assert_eq!(second.first_seen_at_ms, 2_000);
+        assert_eq!(second.last_seen_at_ms, 3_500);
+        assert_eq!(second.count, 2);
+    }
+
+    #[test]
+    fn host_node_version_update_republishes_builtin_pi_and_pi_extensions() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-node".to_string()));
+        let ws = WorkspaceId("local".to_string());
+        let reg = lody_ports::LocalMachineRegistration {
+            machine_id: "m-node".to_string(),
+            owner_user_id: "u-owner".to_string(),
+            host_type: lody_ports::MachineHostType::User,
+            cli_version: "0.125.0-nightly.1".to_string(),
+            os: "darwin".to_string(),
+            machine_name: "Test".to_string(),
+        };
+
+        // Registered before login-shell Node is known: omits builtinPi and piExtensions.
+        hub.register_local_machine(&ws, &reg).expect("reg");
+        let caps_before = hub
+            .flock_get_optional(
+                &ws,
+                &RoomKey::meta(),
+                &["m", "machine-m-node", "protocolCapabilities"],
+            )
+            .expect("read")
+            .expect("caps");
+        assert!(caps_before.get("builtinPi").is_none());
+        assert!(caps_before.get("piExtensions").is_none());
+
+        // Later, login-shell probe resolves Node 22.19.0 -> republishes both capabilities.
+        hub.set_host_node_version(Some("22.19.0".to_string()));
+        let caps_after = hub
+            .flock_get_optional(
+                &ws,
+                &RoomKey::meta(),
+                &["m", "machine-m-node", "protocolCapabilities"],
+            )
+            .expect("read")
+            .expect("caps");
+        assert_eq!(caps_after["builtinPi"], 1);
+        assert_eq!(caps_after["piExtensions"], 1);
     }
 }

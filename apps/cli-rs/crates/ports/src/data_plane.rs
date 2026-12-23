@@ -1609,6 +1609,15 @@ pub fn is_empty_acp_capability_catalog(entry: &Value) -> bool {
 pub type LoroSessionWriter =
     dyn Fn(&LoroSessionDocMutation) -> PortResult<Option<String>> + Send + Sync;
 
+/// Tracks disk-full storage write failures (`SQLITE_FULL` / `ENOSPC`) surfaced
+/// as the `storage_write_failed` runtime issue to Electron's storage guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageWriteFailureSnapshot {
+    pub first_seen_at_ms: u64,
+    pub last_seen_at_ms: u64,
+    pub count: u64,
+}
+
 pub trait DataPlaneSyncPort: Send + Sync {
     /// Register the daemon's push sink so direct engine writes outside `runtime`
     /// still wake local and remote data-plane listeners.
@@ -1721,6 +1730,10 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _key: &[&str],
     ) -> PortResult<()> {
         Ok(())
+    }
+
+    fn storage_write_failure(&self) -> Option<StorageWriteFailureSnapshot> {
+        None
     }
 
     fn mark_remote_room_sync_pending(

@@ -619,12 +619,14 @@ pub enum AppQuery {
         root_path: Option<PathBuf>,
         skill_dirs: Vec<String>,
         known_fingerprint: Option<String>,
+        include_display_names: bool,
     },
     ListGlobalSkills {
         home_dir: PathBuf,
         known_fingerprint: Option<String>,
         data_dir: Option<PathBuf>,
         magpie_gateway_url: Option<String>,
+        include_display_names: bool,
     },
     ListWorktreeFiles {
         workspace_id: WorkspaceId,
@@ -1689,6 +1691,11 @@ pub trait ApplicationService: Send + Sync {
     /// Summarizes local E2EE custody and workspace state for `lody doctor`.
     fn e2ee_doctor_summary(&self) -> Value {
         json!({ "enabled": false, "workspaces": [] })
+    }
+
+    /// Returns the last disk-full storage write failure (`SQLITE_FULL` / `ENOSPC`), if any.
+    fn storage_write_failure(&self) -> Option<lody_ports::StorageWriteFailureSnapshot> {
+        None
     }
 
     /// Returns whether `workspace_id` is currently managed as an encrypted workspace.

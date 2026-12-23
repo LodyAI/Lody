@@ -706,6 +706,12 @@ impl ApplicationService for DaemonRuntime {
             .unwrap_or_else(|| json!({ "enabled": false, "workspaces": [] }))
     }
 
+    fn storage_write_failure(&self) -> Option<lody_ports::StorageWriteFailureSnapshot> {
+        self.data_plane
+            .as_ref()
+            .and_then(|dp| dp.storage_write_failure())
+    }
+
     fn is_workspace_encrypted(&self, workspace_id: &str) -> bool {
         self.local_e2ee_control()
             .is_some_and(|handler| handler.is_workspace_encrypted(workspace_id))

@@ -2381,6 +2381,14 @@ impl DaemonRuntime {
         }
     }
 
+    pub fn flush_workspace_usage(&self, workspace_id: &WorkspaceId) {
+        if let Some(ref runner) = self.loro_runner {
+            runner
+                .usage
+                .flush_workspace_pending(self.deps.backend.as_ref(), workspace_id);
+        }
+    }
+
     pub async fn shutdown(&self) {
         self.shutdown_with_budget(self.settling_timeout.max(self.cancel_drain_timeout))
             .await;
@@ -2677,7 +2685,7 @@ impl DaemonRuntime {
                 root_path,
                 skill_dirs,
                 known_fingerprint,
-                ..
+                include_display_names,
             } => {
                 let resolved_root = self.resolve_project_root_for_query(
                     &workspace_id,
@@ -2688,6 +2696,7 @@ impl DaemonRuntime {
                     &resolved_root,
                     &skill_dirs,
                     known_fingerprint.as_deref(),
+                    include_display_names,
                 )?;
                 Ok(AppResponse::ProjectSkillsListed(listing))
             }
@@ -2696,12 +2705,14 @@ impl DaemonRuntime {
                 known_fingerprint,
                 data_dir,
                 magpie_gateway_url,
+                include_display_names,
             } => {
                 let listing = self.deps.worktree.list_global_skills(
                     &home_dir,
                     known_fingerprint.as_deref(),
                     data_dir.as_deref(),
                     magpie_gateway_url.as_deref(),
+                    include_display_names,
                 )?;
                 Ok(AppResponse::ProjectSkillsListed(listing))
             }

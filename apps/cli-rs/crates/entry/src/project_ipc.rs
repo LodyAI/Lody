@@ -1353,12 +1353,23 @@ async fn handle_project_control_inner(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned);
+            let include_display_names = match payload.get("includeDisplayNames") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return Err(invalid_request_error(
+                        "local-project/list-skills",
+                        "includeDisplayNames must be a boolean",
+                    ));
+                }
+            };
             let q = AppQuery::ListProjectSkills {
                 workspace_id,
                 local_project_id,
                 root_path,
                 skill_dirs,
                 known_fingerprint,
+                include_display_names,
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
@@ -1380,6 +1391,16 @@ async fn handle_project_control_inner(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned);
+            let include_display_names = match payload.get("includeDisplayNames") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return Err(invalid_request_error(
+                        "local-project/list-global-skills",
+                        "includeDisplayNames must be a boolean",
+                    ));
+                }
+            };
             let magpie_gateway_url = match payload.get("magpieGatewayUrl") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(raw)) => Some(raw.clone()),
@@ -1395,6 +1416,7 @@ async fn handle_project_control_inner(
                 known_fingerprint,
                 data_dir: Some(st.data_dir.clone()),
                 magpie_gateway_url,
+                include_display_names,
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
