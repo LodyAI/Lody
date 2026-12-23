@@ -9,7 +9,7 @@ use crate::loro_session_runner::LoroTurnSettlement;
 use lody_kernel::automation_identity;
 use lody_ports::{
     AutomationReceiptPatch, AutomationReceiptRecord, AutomationReceiptState,
-    AutomationWorkspaceScope, DataPlaneSyncPort, ScheduleRunState, WorkspaceId,
+    AutomationWorkspaceScope, DataPlaneSyncPort, PortResult, ScheduleRunState, WorkspaceId,
     WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
