@@ -676,7 +676,7 @@ fn resolve_session_agent_config(
 ) -> Result<
     (
         AgentConfigRecord,
-        Option<crate::managed_profile::ResolvedAgentProfile>,
+        Option<crate::managed_profile::ResolvedManagedProfile>,
     ),
     String,
 > {
@@ -694,9 +694,7 @@ fn resolve_session_agent_config(
                 let profile = if let Some(data_dir) =
                     crate::managed_profile::resolve_profile_data_dir(data_dir)
                 {
-                    if let Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(
-                        profile,
-                    )) = crate::managed_profile::resolve_profile_for_provider(
+                    let resolved = crate::managed_profile::resolve_profile_for_provider(
                         &data_dir,
                         &workspace_id.0,
                         &deps.machine_id.0,
@@ -704,14 +702,11 @@ fn resolve_session_agent_config(
                         &binding,
                         false,
                     )
-                    .map_err(|e| e.message)?
-                    {
-                        cfg.env
-                            .insert(profile.home_env_key().to_string(), profile.home_string());
-                        Some(profile)
-                    } else {
-                        None
+                    .map_err(|e| e.message)?;
+                    if let Some(ref profile) = resolved {
+                        profile.apply_config_env(&mut cfg.env, None, None);
                     }
+                    resolved
                 } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
                     return Err("Managed account profile data directory unavailable".to_string());
                 } else {
@@ -794,7 +789,7 @@ fn can_auto_title_overwrite(meta_fields: &serde_json::Map<String, Value>) -> boo
 fn run_isolated_title_prompt(
     runtime: &DaemonRuntime,
     cfg: &AgentConfigRecord,
-    managed_profile: Option<&crate::managed_profile::ResolvedAgentProfile>,
+    managed_profile: Option<&crate::managed_profile::ResolvedManagedProfile>,
     prompt_text: &str,
     timeout: Duration,
 ) -> Result<Option<String>, (SessionGenerateTitleErrorCode, String)> {
@@ -1024,7 +1019,7 @@ pub(crate) fn persist_agent_pushed_title(
 async fn run_isolated_title_prompt_async(
     deps: Arc<DaemonDependencies>,
     cfg: AgentConfigRecord,
-    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
+    managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     prompt_text: String,
     timeout: Duration,
     cancel: CancellationToken,

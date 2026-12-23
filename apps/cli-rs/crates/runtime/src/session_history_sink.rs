@@ -1898,7 +1898,7 @@ pub(crate) async fn resolve_loro_turn_config_with_profile(
     turn: &LoroPendingUserTurn,
 ) -> PortResult<(
     AgentConfigRecord,
-    Option<crate::managed_profile::ResolvedAgentProfile>,
+    Option<crate::managed_profile::ResolvedManagedProfile>,
 )> {
     let requested_cli_type = non_empty_trimmed(turn.cli_type.as_deref())
         .unwrap_or(&meta.cli_type)

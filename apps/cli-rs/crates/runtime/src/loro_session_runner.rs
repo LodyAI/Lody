@@ -1704,7 +1704,7 @@ impl LoroSessionRunner {
         turn_id: &str,
         assistant_id: &str,
         cfg: &AgentConfigRecord,
-        managed_profile: Option<&crate::managed_profile::ResolvedAgentProfile>,
+        managed_profile: Option<&crate::managed_profile::ResolvedManagedProfile>,
         switching_agent: bool,
         handover: Option<&AgentSwitchHandoverPlan>,
         cwd: &Path,

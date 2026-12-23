@@ -823,7 +823,7 @@ async fn prepare_loro_session_workdir_for_start_result(
 
 pub(crate) struct PreparedLoroTurnStart {
     pub cfg: AgentConfigRecord,
-    pub managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
+    pub managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     pub cwd: PathBuf,
     pub fingerprint: String,
     pub gitlab_config_entries: Vec<(String, String)>,
@@ -886,7 +886,7 @@ pub(crate) async fn prepare_loro_turn_start(
     let mut fingerprint = build_loro_adapter_fingerprint(&cfg, &cwd);
     if let Some(ref p) = managed_profile {
         fingerprint.push_str("#acct=");
-        fingerprint.push_str(&p.profile.profile_id);
+        fingerprint.push_str(p.profile_id());
     }
     {
         let mut guard = slot.lock();
