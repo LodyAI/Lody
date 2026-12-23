@@ -1920,6 +1920,7 @@ async fn serve_local_daemon_inner(
                     local_user_id.clone(),
                     host,
                 );
+                let revoke_svc = controls.clone();
                 let ctx = RemoteSyncContext {
                     host_type,
                     session_control: Some(Arc::new(move |ws, user, method, params| {
@@ -1933,6 +1934,11 @@ async fn serve_local_daemon_inner(
                                 PortError::new(PortErrorKind::Unavailable, "daemon stopping")
                             })?
                             .verified_session_control(&caller, ws, method, params)
+                    })),
+                    on_workspace_access_revoked: Some(Arc::new(move |ws| {
+                        if let Some(service) = revoke_svc.upgrade() {
+                            service.cancel_active_turns_for_workspace(ws);
+                        }
                     })),
                     preview_control: Some(Arc::new(move |ws, method, params| {
                         let caller_user_id = if method == "machine/preview-control" {
@@ -2275,6 +2281,7 @@ async fn serve_local_daemon_inner(
                 resolved_uid.clone(),
                 host,
             );
+            let revoke_svc = Arc::downgrade(&svc);
             let ctx = RemoteSyncContext {
                 host_type,
                 session_control: Some(Arc::new(move |ws, user, method, params| {
@@ -2288,6 +2295,11 @@ async fn serve_local_daemon_inner(
                             PortError::new(PortErrorKind::Unavailable, "daemon stopping")
                         })?
                         .verified_session_control(&caller, ws, method, params)
+                })),
+                on_workspace_access_revoked: Some(Arc::new(move |ws| {
+                    if let Some(service) = revoke_svc.upgrade() {
+                        service.cancel_active_turns_for_workspace(ws);
+                    }
                 })),
                 preview_control: Some(Arc::new(move |ws, method, params| {
                     let caller_user_id = if method == "machine/preview-control" {

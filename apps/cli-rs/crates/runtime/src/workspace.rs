@@ -282,6 +282,15 @@ impl WorkspaceMount {
         }
     }
 
+    pub fn session_handles(&self) -> Vec<SessionHandle> {
+        match &self.state {
+            MountState::Active { sessions, .. } => {
+                sessions.iter().map(|(_, handle)| handle.clone()).collect()
+            }
+            MountState::Detaching { .. } => Vec::new(),
+        }
+    }
+
     pub fn insert_session(&mut self, session_id: SessionId, handle: SessionHandle) {
         if let MountState::Active { sessions, .. } = &mut self.state {
             sessions.insert(session_id, handle);

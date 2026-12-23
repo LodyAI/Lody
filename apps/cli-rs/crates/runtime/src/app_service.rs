@@ -104,6 +104,33 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn cancel_active_turns_for_workspace(&self, workspace_id: &WorkspaceId) {
+        let ws = workspace_id.clone();
+        let loro_runner = self.loro_runner.clone();
+        let handles: Vec<crate::actor::SessionHandle> = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .map(|mount| mount.session_handles())
+            .unwrap_or_default();
+        let fut = async move {
+            if let Some(runner) = loro_runner {
+                runner.cancel_active_turns_in_workspace(&ws).await;
+            }
+            for handle in handles {
+                lody_telemetry::ResultObserveExt::log_debug_if_err(
+                    handle.cancel(false).await,
+                    "runtime.cancel_active_turns_for_workspace",
+                );
+            }
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            drop(rt.spawn(fut));
+        } else if let Some(rt) = &self.owned_tokio {
+            drop(rt.spawn(fut));
+        }
+    }
+
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
         self.block_on_sync("tokio runtime unavailable", self.execute_async(caller, cmd))
     }

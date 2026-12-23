@@ -799,6 +799,19 @@ impl CloudCoordinator {
         }
     }
 
+    pub(super) fn handle_auth_revoked(&self) {
+        let active_workspace_ids: Vec<String> = {
+            let mut ids: std::collections::BTreeSet<String> =
+                self.workspace_links.lock().keys().cloned().collect();
+            ids.extend(self.known_cloud_workspaces.lock().keys().cloned());
+            ids.into_iter().collect()
+        };
+        for workspace_id in active_workspace_ids {
+            self.remove_workspace(&workspace_id);
+            self.notify_workspace_access_revoked(&workspace_id);
+        }
+    }
+
     pub(super) async fn refresh_catalog_loop(self: &Arc<Self>) {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
         ticker.tick().await;
@@ -843,24 +856,27 @@ impl CloudCoordinator {
                         &[&self.ctx.machine_id],
                     ));
                 }
-                CatalogRefreshStep::StopRevoked => loop {
-                    tokio::select! {
-                        _ = self.root_cancel.cancelled() => return,
-                        changed = catalog_rx.changed() => {
-                            if changed.is_err() {
-                                return;
-                            }
-                            if !self.auth_revoked.load(Ordering::SeqCst) {
-                                consecutive_unauthorized = 0;
-                                backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                                    0x4341_5441_4C4F_4752,
-                                    &[&self.ctx.machine_id],
-                                ));
-                                break;
+                CatalogRefreshStep::StopRevoked => {
+                    self.handle_auth_revoked();
+                    loop {
+                        tokio::select! {
+                            _ = self.root_cancel.cancelled() => return,
+                            changed = catalog_rx.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                if !self.auth_revoked.load(Ordering::SeqCst) {
+                                    consecutive_unauthorized = 0;
+                                    backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                                        0x4341_5441_4C4F_4752,
+                                        &[&self.ctx.machine_id],
+                                    ));
+                                    break;
+                                }
                             }
                         }
                     }
-                },
+                }
                 CatalogRefreshStep::Retry { retry_after_ms } => {
                     let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
                     let delay = backoff.on_connection_closed(None, now_mono, retry_after_ms);

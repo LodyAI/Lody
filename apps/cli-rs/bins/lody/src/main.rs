@@ -1171,14 +1171,26 @@ fn main() -> ExitCode {
         DispatchPlan::Logout { json } => {
             #[cfg(feature = "connected")]
             {
-                match lody_backend::clear_server_profile(&host_env.data_dir) {
-                    Ok(removed) => {
+                match lody_backend::logout_credentials(&host_env.data_dir, &effective_data_dir) {
+                    Ok(outcome) => {
                         if json {
-                            println!("{}", serde_json::json!({ "ok": true, "removed": removed }));
-                        } else if removed {
-                            println!("Cleared configured backend profile.");
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "removed": outcome.removed(),
+                                    "removedCredentials": outcome.removed_credentials,
+                                    "removedServerProfile": outcome.removed_server_profile,
+                                    "email": outcome.user_email,
+                                })
+                            );
+                        } else if outcome.removed() {
+                            if let Some(email) = outcome.user_email.as_deref() {
+                                println!("Logging out user: {email}");
+                            }
+                            println!("Successfully logged out.");
                         } else {
-                            println!("No backend profile configured.");
+                            println!("You are not logged in.");
                         }
                         ExitCode::SUCCESS
                     }
