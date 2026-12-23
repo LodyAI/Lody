@@ -355,11 +355,13 @@ async fn a_resumed_conversation_continues_after_failed_setup_with_a_warning() {
     runtime.shutdown().await;
 }
 
+#[cfg(target_os = "linux")]
 fn is_running(pid: &str) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))
 }
 
+#[cfg(target_os = "linux")]
 async fn start_blocked_setup(
     fx: &Fixture,
     acp: &Arc<ScriptedWorkdirAcpState>,

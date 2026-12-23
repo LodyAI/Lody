@@ -422,6 +422,7 @@ async fn resolve_loro_session_workdir_inner(
             persist_branch_name: None,
             persist_base_branch: None,
             gitlab_config_entries: Vec::new(),
+            session_worktree: None,
         });
     }
 

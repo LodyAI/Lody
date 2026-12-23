@@ -37,8 +37,8 @@ use base64::engine::general_purpose::STANDARD;
 pub use daemon_upgrade::{PreparedManagedUpgrade, current_rust_daemon_platform};
 use lody_ports::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, ErrorDisposition,
-    LoroMetaSessionInfo, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
-    RemoteSyncContext, RoomObserverGeneration, WorkspaceId,
+    LoroMetaSessionInfo, PortError, PortErrorKind, PortResult, RemoteSyncContext,
+    RoomObserverGeneration, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -443,83 +443,6 @@ impl CloudCoordinator {
         self.presence_states.lock().remove(workspace_id);
         self.registration.on_workspace_removed(workspace_id);
         self.notify_link_state_changed();
-    }
-
-    async fn reconcile_cloud_catalog(self: &Arc<Self>, bootstrap: RemoteCatalogBootstrap) -> bool {
-        {
-            let mut current_user = self.cloud_user_id.lock();
-            let incoming_user = bootstrap.user_id.trim();
-            if !incoming_user.is_empty() {
-                if !current_user.trim().is_empty() && current_user.as_str() != incoming_user {
-                    lody_telemetry::tracing::warn!(
-                        expected_user_id = %*current_user,
-                        incoming_user_id = %incoming_user,
-                        "rejecting cloud catalog reconciliation for mismatched account"
-                    );
-                    return false;
-                }
-                *current_user = incoming_user.to_string();
-                self.auth_revoked.store(false, Ordering::SeqCst);
-            }
-        }
-        let current_user_id = self.cloud_user_id.lock().clone();
-        let machine_name = bootstrap
-            .machine_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.ctx.default_machine_name);
-        catalog_cache::persist_refreshed_workspace_catalog(
-            &self.ctx.data_dir,
-            &current_user_id,
-            &self.ctx.machine_id,
-            machine_name,
-            &bootstrap.workspaces,
-            self.ctx.clock.now_epoch_ms().as_u64(),
-        );
-        let mut desired: BTreeMap<String, String> = bootstrap
-            .workspaces
-            .into_iter()
-            .map(|workspace| (workspace.workspace_id, workspace.role))
-            .collect();
-        let e2ee_roles = self.e2ee_workspace_roles.read().clone();
-        for id in self.e2ee_unlocked_workspace_ids() {
-            let role = e2ee_roles.get(&id).cloned().unwrap_or_default();
-            desired.entry(id).or_insert(role);
-        }
-        let removed: Vec<String> = {
-            let mut known = self.known_cloud_workspaces.lock();
-            let removed = known
-                .keys()
-                .filter(|k| !desired.contains_key(*k))
-                .cloned()
-                .collect();
-            *known = desired.clone();
-            removed
-        };
-        for workspace_id in removed {
-            self.remove_workspace(&workspace_id);
-            self.registration.remove_workspace(&workspace_id);
-            self.notify_workspace_access_revoked(&workspace_id);
-        }
-        for workspace_id in desired.into_keys() {
-            let existing = self.workspace_link_for(&workspace_id);
-            if existing
-                .as_ref()
-                .is_some_and(|link| link.cancel.is_cancelled() || link.auth.is_revoked())
-            {
-                self.remove_workspace(&workspace_id);
-            }
-            if self.workspace_link_for(&workspace_id).is_none()
-                && self.reserve_workspace_bootstrap(&workspace_id)
-            {
-                let coord = Arc::clone(self);
-                tokio::spawn(async move {
-                    coord.bootstrap_workspace_reserved(workspace_id).await;
-                });
-            }
-        }
-        true
     }
 
     fn workspace_link_for(&self, workspace_id: &str) -> Option<Arc<WorkspaceCloudLink>> {

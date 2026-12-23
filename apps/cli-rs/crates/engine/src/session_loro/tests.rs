@@ -2337,10 +2337,12 @@ mod cases {
         )
         .unwrap();
         assert_eq!(children().len(), 3);
+        let poll = meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1").unwrap();
+        assert_eq!(poll.len(), 3);
         assert_eq!(
-            meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
-                .unwrap()
-                .len(),
+            poll.iter()
+                .filter(|s| !s.linked_pull_requests.is_empty())
+                .count(),
             1
         );
         hub.flock_delete(&ws, &room, &["e", "session-a"]).unwrap();
@@ -2356,11 +2358,9 @@ mod cases {
         assert_eq!(changed.active.len(), 2);
         assert!(changed.tombstoned.is_empty());
         assert_eq!(children().len(), 2);
-        assert!(
-            meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
-                .unwrap()
-                .is_empty()
-        );
+        let poll_after = meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1").unwrap();
+        assert_eq!(poll_after.len(), 1);
+        assert!(poll_after.iter().all(|s| s.linked_pull_requests.is_empty()));
         hub.flock_put(&ws, &room, &["m", "session-a", "deletedAt"], &json!(10000))
             .unwrap();
         assert_eq!(children().len(), 1);
