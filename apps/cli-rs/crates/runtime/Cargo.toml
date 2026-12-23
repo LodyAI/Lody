@@ -11,9 +11,11 @@ test-support = []
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
+fancy-regex.workspace = true
 fd-lock.workspace = true
 flate2.workspace = true
 flock-rs.workspace = true

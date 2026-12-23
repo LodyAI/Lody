@@ -131,9 +131,6 @@ fn validate_local_agent_config(
     let Ok(binding) = crate::managed_profile::parse_provider_account_binding(&raw) else {
         return None;
     };
-    if binding.codex_auth.is_some() {
-        return None;
-    }
     if let Some(data_dir) = crate::managed_profile::resolve_profile_data_dir(None) {
         if crate::managed_profile::resolve_profile_for_provider(
             &data_dir,
@@ -147,7 +144,7 @@ fn validate_local_agent_config(
         {
             return None;
         }
-    } else if binding.account_profile.is_some() {
+    } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
         return None;
     }
     let agent_prompt = fields
@@ -1474,10 +1471,12 @@ pub(crate) async fn process_ts_active_run(
                 wake,
             });
         }
+        let trust = rt.e2ee_gateway.trust_port();
         let is_roost = materialize_prepared_session_with_backend(
             &dp_c,
             &ws,
             &prepared_val,
+            Some((rt.deps.engine.as_ref(), trust.as_ref(), &rt.deps.machine_id)),
             write_session_meta_fields_from_object,
         )?;
 

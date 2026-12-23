@@ -5,11 +5,13 @@ mod capabilities_probe;
 pub mod extensions;
 mod history_replay;
 pub mod launch;
+pub mod login_shell_env;
 mod managed_runtime;
 pub mod node_runtime;
 pub mod protocol;
 pub mod protocol_fsm;
 pub mod quirks;
+mod rate_limits;
 pub mod runtime_port;
 pub mod session;
 pub mod sorbet;
@@ -443,6 +445,23 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             &self.launch_paths,
             provider_env,
         )
+    }
+
+    fn query_acp_rate_limits(
+        &self,
+        config: &AgentConfigRecord,
+    ) -> PortResult<Vec<serde_json::Value>> {
+        let launch_paths = self.merged_launch_paths(config);
+        rate_limits::query_acp_rate_limits(
+            &self.in_flight,
+            &self.version_cache,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            config,
+            &launch_paths,
+        )
+        .map_err(PortError::from)
     }
 }
 
@@ -1039,6 +1058,7 @@ rl.on("line", (line) => {
             selected_option_id: None,
             cancelled: false,
             notes: None,
+            meta: None,
         };
         assert_eq!(
             AcpSessionPort::reply_permission(&session2, &bad)

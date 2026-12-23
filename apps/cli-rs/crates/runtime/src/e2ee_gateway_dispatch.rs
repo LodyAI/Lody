@@ -41,6 +41,7 @@ pub struct DaemonE2eeBusinessRpcExecutor {
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
+    acp_interactions: Arc<crate::e2ee_acp_interaction::E2eeAcpInteractionStore>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
 }
@@ -50,6 +51,9 @@ struct DispatchContext {
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
+    acp_interactions: Arc<crate::e2ee_acp_interaction::E2eeAcpInteractionStore>,
+    envelope_request_id: Option<String>,
+    requester_transport_key_hex: Option<String>,
     trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
@@ -68,6 +72,9 @@ impl DaemonE2eeBusinessRpcExecutor {
             code_collab,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
             machine_id,
             data_dir,
         }
@@ -107,6 +114,8 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
             CodeCollabAccess::Member,
             None,
             None,
+            None,
+            None,
             workspace_id,
             method,
             params,
@@ -138,6 +147,8 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         self.execute_inner(
             &authorized.principal,
             access,
+            Some(&authorized.request_id),
+            Some(&authorized.requester_transport_key_hex),
             authorized.plugin_scope_grant.clone(),
             authorized.trust_port().cloned(),
             workspace_id,
@@ -154,6 +165,8 @@ impl DaemonE2eeBusinessRpcExecutor {
         &self,
         principal: &VerifiedPrincipal,
         access: CodeCollabAccess,
+        envelope_request_id: Option<&str>,
+        requester_transport_key_hex: Option<&str>,
         plugin_scope_grant: Option<Value>,
         trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
         workspace_id: &WorkspaceId,
@@ -164,6 +177,9 @@ impl DaemonE2eeBusinessRpcExecutor {
         let code_collab = self.code_collab.as_ref().map(Arc::clone);
         let local_project_control = self.local_project_control.as_ref().map(Arc::clone);
         let agent_config_exchanges = Arc::clone(&self.agent_config_exchanges);
+        let acp_interactions = Arc::clone(&self.acp_interactions);
+        let envelope_request_id = envelope_request_id.map(str::to_string);
+        let requester_transport_key_hex = requester_transport_key_hex.map(str::to_string);
         let machine_id = self.machine_id.clone();
         let data_dir = self.data_dir.clone();
         let principal = principal.clone();
@@ -177,6 +193,9 @@ impl DaemonE2eeBusinessRpcExecutor {
                     code_collab,
                     local_project_control,
                     agent_config_exchanges,
+                    acp_interactions,
+                    envelope_request_id,
+                    requester_transport_key_hex,
                     trust,
                     machine_id,
                     data_dir,
@@ -401,6 +420,44 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/provider-rate-limits-refresh" => {
+            let config_id = params
+                .get("configId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid_input("missing params.configId"))?;
+            let success =
+                context
+                    .service
+                    .refresh_provider_rate_limits(principal, workspace_id, config_id)?;
+            Ok(json!({
+                "type": "machine/provider-rate-limits-refresh_response",
+                "machineId": context.machine_id.0,
+                "configId": config_id,
+                "success": success,
+            }))
+        }
+        "machine/acp-interaction" => {
+            let (Some(envelope_request_id), Some(requester_transport_key_hex)) = (
+                context.envelope_request_id.as_deref(),
+                context.requester_transport_key_hex.as_deref(),
+            ) else {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_acp_invalid_context",
+                ));
+            };
+            context.acp_interactions.handle(
+                &context.service,
+                principal,
+                workspace_id,
+                &context.machine_id,
+                envelope_request_id,
+                requester_transport_key_hex,
+                params,
+            )
+        }
         "machine/git-host-control" => {
             if matches!(access, CodeCollabAccess::Member)
                 && params.get("action").and_then(Value::as_str) == Some("list-github-prs")
@@ -1670,6 +1727,11 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
@@ -1738,6 +1800,11 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
@@ -1799,9 +1866,14 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
         };
         for method in ["machine/automation-control", "session/automation-control"] {
             let err = dispatch(
@@ -1810,9 +1882,12 @@ mod tests {
                     code_collab: None,
                     local_project_control: None,
                     agent_config_exchanges: Arc::clone(&ctx.agent_config_exchanges),
+                    acp_interactions: Arc::clone(&ctx.acp_interactions),
                     trust: None,
                     machine_id: ctx.machine_id.clone(),
                     data_dir: None,
+                    envelope_request_id: None,
+                    requester_transport_key_hex: None,
                 },
                 &principal,
                 CodeCollabAccess::Owner,
@@ -1834,6 +1909,11 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,

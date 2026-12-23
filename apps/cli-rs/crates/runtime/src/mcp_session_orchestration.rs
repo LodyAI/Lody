@@ -43,9 +43,11 @@ use mcp_session_orchestration_media::{
     unpack_defaults_and_meta, validate_and_resolve_attachments,
 };
 use mcp_session_role::{
-    McpCreateCanonicalInput, build_mcp_session_create_canonical_command, compose_agent_turn_prompt,
+    McpCreateCanonicalInput, apply_role_work_context_inheritance,
+    build_mcp_session_create_canonical_command, compose_agent_turn_prompt,
     resolve_mcp_session_create_role,
 };
+pub(crate) use mcp_session_role::{check_remote_gitlab_capability, resolve_gitlab_project};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1042,7 +1044,7 @@ impl DaemonRuntime {
             }
         };
 
-        let (requester_uid, data_plane, metas, _raw_fields, invoking_active_tid, chain_depth) =
+        let (requester_uid, data_plane, metas, raw_fields, invoking_active_tid, chain_depth) =
             match self
                 .resolve_invoking_state(caller, &req.workspace_id, &req.invoking_session_id, true)
                 .await
@@ -1148,12 +1150,34 @@ impl DaemonRuntime {
         };
         let is_remote = target_machine_id != local_machine_id;
 
-        let default_role_work_context = json!({ "kind": "chat" });
-        let work_context_val = match req.work_context.as_ref() {
-            Some(v) => v,
-            None if resolved_role.is_some() => &default_role_work_context,
-            None => return Ok(err_resp("INVALID_INPUT", "workContext is required", false)),
-        };
+        let standalone = req.standalone == Some(true);
+        let invoking_raw_project = raw_fields
+            .get(&req.invoking_session_id.0)
+            .and_then(|m| m.get("project"));
+        let (inherited_work_context, effective_use_current_session_as_parent) =
+            if resolved_role.is_some() {
+                apply_role_work_context_inheritance(
+                    self,
+                    &req.workspace_id,
+                    &requester_uid,
+                    &local_machine_id,
+                    invoking_raw_project,
+                    &target_machine_id,
+                    req.use_current_session_as_parent,
+                    req.work_context.as_ref(),
+                    standalone,
+                    req.parent_conversation_id.is_some(),
+                )
+                .await
+            } else {
+                (None, req.use_current_session_as_parent)
+            };
+        let default_work_context = json!({ "kind": "chat" });
+        let work_context_val = req
+            .work_context
+            .as_ref()
+            .or(inherited_work_context.as_ref())
+            .unwrap_or(&default_work_context);
         let Some(wc_obj) = work_context_val.as_object() else {
             return Ok(err_resp(
                 "INVALID_INPUT",
@@ -1164,9 +1188,8 @@ impl DaemonRuntime {
         let wc_kind = wc_obj.get("kind").and_then(Value::as_str).map(str::trim);
 
         let invoking_meta = metas.get(&req.invoking_session_id.0);
-        let standalone = req.standalone == Some(true);
         if standalone
-            && (req.use_current_session_as_parent == Some(true)
+            && (effective_use_current_session_as_parent == Some(true)
                 || req
                     .parent_conversation_id
                     .as_ref()
@@ -1178,7 +1201,7 @@ impl DaemonRuntime {
                 false,
             ));
         }
-        if req.use_current_session_as_parent == Some(true) {
+        if effective_use_current_session_as_parent == Some(true) {
             if is_remote {
                 return Ok(err_resp(
                     "INVALID_INPUT",
@@ -1193,7 +1216,7 @@ impl DaemonRuntime {
                     false,
                 ));
             }
-            if matches!(wc_kind, Some("local" | "github"))
+            if matches!(wc_kind, Some("local" | "github" | "gitlab"))
                 || wc_obj.get("projectId").is_some_and(|v| !v.is_null())
                 || wc_obj.get("localProjectId").is_some_and(|v| !v.is_null())
                 || wc_obj.get("worktree").is_some_and(|v| !v.is_null())
@@ -1218,7 +1241,7 @@ impl DaemonRuntime {
                         false,
                     ));
                 }
-                if req.use_current_session_as_parent == Some(true) {
+                if effective_use_current_session_as_parent == Some(true) {
                     return Ok(err_resp(
                         "INVALID_INPUT",
                         "Cannot specify both parentConversationId and useCurrentSessionAsParent=true",
@@ -1326,7 +1349,7 @@ impl DaemonRuntime {
                     title: non_empty_trimmed_owned(req.title.as_deref()),
                     standalone,
                     parent_conversation_id: &req.parent_conversation_id,
-                    use_current_session_as_parent: req.use_current_session_as_parent,
+                    use_current_session_as_parent: effective_use_current_session_as_parent,
                     delivery_mode: non_empty_trimmed_owned(req.delivery_mode.as_deref()),
                     mode_id: effective_mode_id.as_deref(),
                     model_id: effective_model_id.as_deref(),
@@ -1504,13 +1527,6 @@ impl DaemonRuntime {
                             ));
                         }
                     };
-                    if branch.is_some() && !use_worktree {
-                        return Ok(err_resp(
-                            "INVALID_INPUT",
-                            "workContext.branch requires workContext.worktree=true",
-                            false,
-                        ));
-                    }
                     let mut proj_map = match data_plane.read_local_project_entry(
                         &req.workspace_id,
                         &local_machine_id,
@@ -1556,9 +1572,9 @@ impl DaemonRuntime {
                     };
                     if use_worktree {
                         proj_map.insert("useWorktree".to_string(), json!(true));
-                        if let Some(ref b) = branch {
-                            proj_map.insert("branch".to_string(), json!(b));
-                        }
+                    }
+                    if let Some(ref b) = branch {
+                        proj_map.insert("branch".to_string(), json!(b));
                     }
                     Some(Value::Object(proj_map))
                 }
@@ -1576,10 +1592,18 @@ impl DaemonRuntime {
                         ));
                     }
                 },
+                Some("gitlab") => match resolve_gitlab_project(wc_obj) {
+                    Ok(project) => Some(project),
+                    Err(error) => {
+                        return Ok(AppResponse::McpOrchestration(
+                            McpOrchestrationOutcome::Error { error },
+                        ));
+                    }
+                },
                 _ => {
                     return Ok(err_resp(
                         "INVALID_INPUT",
-                        "workContext.kind must be 'chat', 'local' or 'github'",
+                        "workContext.kind must be 'chat', 'local', 'github' or 'gitlab'",
                         false,
                     ));
                 }
@@ -1679,7 +1703,7 @@ impl DaemonRuntime {
                 title: non_empty_trimmed_owned(req.title.as_deref()),
                 standalone,
                 parent_conversation_id: &req.parent_conversation_id,
-                use_current_session_as_parent: req.use_current_session_as_parent,
+                use_current_session_as_parent: effective_use_current_session_as_parent,
                 delivery_mode: non_empty_trimmed_owned(req.delivery_mode.as_deref()),
                 mode_id: effective_mode_id.as_deref(),
                 model_id: effective_model_id.as_deref(),
@@ -1884,7 +1908,7 @@ impl DaemonRuntime {
                 Some(None) => {
                     meta_fields.insert("parentConversationId".to_string(), Value::Null);
                 }
-                None if req.use_current_session_as_parent == Some(true) => {
+                None if effective_use_current_session_as_parent == Some(true) => {
                     meta_fields.insert(
                         "parentSessionId".to_string(),
                         json!(req.invoking_session_id.0),
@@ -1990,7 +2014,30 @@ impl DaemonRuntime {
             .ok()
             .flatten()
             .filter(|m| m.contains_key("createdAt") || m.contains_key("latestUserMsgId"));
+        let target_machine_id = meta_fields
+            .get("machineId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let target_local_projects =
+            crate::machine_input_intent::extract_touched_local_project_ids_btree(
+                Some(&meta_fields),
+                None,
+            );
+        let local_derived_from = if target_machine_id == self.deps.machine_id.0 {
+            self.resolve_encrypted_delegation_derived_from(
+                &data_plane,
+                &req.workspace_id,
+                &req.invoking_session_id.0,
+                trusted_source_turn_id.as_deref(),
+                &target_local_projects,
+            )
+            .await
+        } else {
+            Ok(None)
+        };
         let materialize_res = (|| -> PortResult<()> {
+            let derived_from = local_derived_from?;
             if existing_target_meta.is_none() {
                 data_plane.create_loro_session_meta(
                     &req.workspace_id,
@@ -2009,19 +2056,40 @@ impl DaemonRuntime {
                     && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
             });
             if !already_has_turn {
+                let input_config = Value::Object(cfg_obj);
+                let e2ee_intent = if target_machine_id == self.deps.machine_id.0 {
+                    let trust = self.e2ee_gateway.trust_port();
+                    crate::machine_input_intent::maybe_sign_machine_turn_input(
+                        self.deps.engine.as_ref(),
+                        trust.as_ref(),
+                        &req.workspace_id,
+                        &self.deps.machine_id,
+                        &target_machine_id,
+                        &target_sid,
+                        &user_turn_id,
+                        &input_config,
+                        derived_from.as_ref(),
+                        None,
+                        None,
+                    )?
+                } else {
+                    None
+                };
                 data_plane.mutate_loro_session_doc(
                     &req.workspace_id,
                     &target_sid,
                     is_roost,
-                    &LoroSessionDocMutation::AppendUserTurn {
+                    &LoroSessionDocMutation::AppendSignedUserTurn {
                         turn_id: user_turn_id.clone(),
                         user_id: requester_uid.0.clone(),
                         author: Some(author),
                         status: "pending".to_string(),
                         text: prompt.clone(),
                         items: turn_items,
-                        input_config: Value::Object(cfg_obj),
+                        input_config,
                         timestamp: now_iso,
+                        e2ee_intent,
+                        derived_from,
                     },
                 )?;
             }

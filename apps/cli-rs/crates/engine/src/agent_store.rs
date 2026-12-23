@@ -16,9 +16,9 @@ type Rows = BTreeMap<String, Value>;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Receipt {
-    id: String,
-    result: Value,
+pub(crate) struct Receipt {
+    pub(crate) id: String,
+    pub(crate) result: Value,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -34,10 +34,10 @@ pub(crate) struct AgentStore {
     deleted: BTreeSet<String>,
     pending_review: Vec<Value>,
     #[serde(default)]
-    approved: Rows,
+    pub(crate) approved: Rows,
     #[serde(default)]
-    awaiting: Rows,
-    operations: VecDeque<Receipt>,
+    pub(crate) awaiting: Rows,
+    pub(crate) operations: VecDeque<Receipt>,
     // Long-lived requests can still be in the stream after a daemon restart.
     // Store only a digest and expiry, never an interaction or its parameters.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -84,13 +84,30 @@ fn valid_migrated_agent_config(c: &Value, id: &str, mid: &str) -> bool {
         })
 }
 
+/// Matches `MANAGED_BUILTIN_RUNTIMES` in `packages/shared/src/ai.ts`.
+fn managed_builtin_display_name(agent_type: &str) -> Option<&'static str> {
+    match agent_type {
+        "antigravity" => Some("Antigravity"),
+        "kimi" => Some("Kimi Code"),
+        "devin" => Some("Devin"),
+        "grok" => Some("Grok"),
+        "claude" => Some("Claude Code"),
+        "codex" => Some("Codex"),
+        "pi" => Some("Pi"),
+        _ => None,
+    }
+}
+
+fn managed_builtin_agent_type(c: &Value) -> Option<&str> {
+    if c["cliType"].as_str() != Some("builtin") {
+        return None;
+    }
+    let agent_type = c["agentType"].as_str()?;
+    managed_builtin_display_name(agent_type).map(|_| agent_type)
+}
+
 fn is_plain_local_agent(c: &Value) -> bool {
-    // Matches `MANAGED_BUILTIN_RUNTIMES` in `packages/shared/src/ai.ts`.
-    c["cliType"].as_str() == Some("builtin")
-        && matches!(
-            c["agentType"].as_str(),
-            Some("antigravity" | "kimi" | "devin" | "grok" | "claude" | "codex" | "pi")
-        )
+    managed_builtin_agent_type(c).is_some()
         && c["env"].as_object().is_some_and(|env| env.is_empty())
         && [
             "customAcp",
@@ -106,7 +123,7 @@ fn is_plain_local_agent(c: &Value) -> bool {
         .all(|k| c.get(*k).is_none_or(Value::is_null))
 }
 
-fn unavailable() -> PortError {
+pub(crate) fn unavailable() -> PortError {
     PortError::new(
         PortErrorKind::Unavailable,
         "Private Agent store unavailable",
@@ -154,6 +171,29 @@ fn display(config: &Value) -> Value {
 }
 
 impl AgentStore {
+    fn validate_loaded(&self, mid: &str) -> PortResult<()> {
+        if self.version != 1 {
+            return Err(unavailable());
+        }
+        let mut seen = BTreeSet::new();
+        for row in &self.rows {
+            let c = match row["key"][0].as_str() {
+                Some("agentConfig") => &row["value"],
+                Some("providerSetup") => &row["value"]["config"],
+                _ => continue,
+            };
+            let id = row["key"][1].as_str().ok_or_else(unavailable)?;
+            if !seen.insert(id)
+                || c["machineId"] != mid
+                || c["id"] != id
+                || !c["env"].is_object()
+                || self.deleted.contains(id)
+            {
+                return Err(unavailable());
+            }
+        }
+        Ok(())
+    }
     fn load(root: &Path, ws: &WorkspaceId, mid: &str, path: &Path) -> PortResult<Self> {
         let store: Self = match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable())?,
@@ -189,29 +229,10 @@ impl AgentStore {
             }
             Err(_) => return Err(unavailable()),
         };
-        if store.version != 1 {
-            return Err(unavailable());
-        }
-        let mut seen = BTreeSet::new();
-        for row in &store.rows {
-            let c = match row["key"][0].as_str() {
-                Some("agentConfig") => &row["value"],
-                Some("providerSetup") => &row["value"]["config"],
-                _ => continue,
-            };
-            let id = row["key"][1].as_str().ok_or_else(unavailable)?;
-            if !seen.insert(id)
-                || c["machineId"] != mid
-                || c["id"] != id
-                || !c["env"].is_object()
-                || store.deleted.contains(id)
-            {
-                return Err(unavailable());
-            }
-        }
+        store.validate_loaded(mid)?;
         Ok(store)
     }
-    fn persist(&self, path: &Path) -> PortResult<()> {
+    pub(crate) fn persist(&self, path: &Path) -> PortResult<()> {
         let dir = path.parent().ok_or_else(unavailable)?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -299,6 +320,9 @@ impl AgentStore {
         json!({"ok":true,"configs":configs,"preparing":preparing,"pendingReview":pending})
     }
     fn publish(&mut self, id: &str, c: Value, setup: bool) -> Value {
+        if let Some(agent_type) = managed_builtin_agent_type(&c).map(str::to_owned) {
+            self.remove("builtinAgentOptOut", &agent_type);
+        }
         self.sequence += 1;
         self.revisions.insert(id.into(), self.sequence);
         self.remove("providerSetup", id);
@@ -310,7 +334,7 @@ impl AgentStore {
         }
         json!({"ok":true,"id":id,"revision":self.sequence})
     }
-    fn apply(&mut self, mut op: Value, mid: &str, now: u64) -> Value {
+    pub(crate) fn apply(&mut self, mut op: Value, mid: &str, now: u64) -> Value {
         let action = op["action"].as_str().unwrap_or_default().to_owned();
         if matches!(action.as_str(), "approve" | "revoke") {
             let Some(hash) = op["hash"]
@@ -447,6 +471,13 @@ impl AgentStore {
             }
             _ => return conflict(),
         }
+        let deleted_builtin_type = if action == "delete" {
+            self.get("agentConfig", id)
+                .and_then(managed_builtin_agent_type)
+                .map(str::to_owned)
+        } else {
+            None
+        };
         self.revisions.remove(id);
         self.setup_revisions.remove(id);
         self.deleted.insert(id.into());
@@ -464,11 +495,24 @@ impl AgentStore {
                     )
                 )
         });
+        if let Some(agent_type) = deleted_builtin_type {
+            let remaining = self.rows.iter().any(|r| {
+                r["key"][0] == "agentConfig"
+                    && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+            });
+            if !remaining && self.get("builtinAgentOptOut", &agent_type).is_none() {
+                self.put(
+                    "builtinAgentOptOut",
+                    &agent_type,
+                    json!({"v": 1, "removedAt": now}),
+                );
+            }
+        }
         json!({"ok":true,"id":id})
     }
 }
 impl LoroEngineHub {
-    fn owner_path(&self, ws: &WorkspaceId) -> PortResult<PathBuf> {
+    pub(crate) fn owner_path(&self, ws: &WorkspaceId) -> PortResult<PathBuf> {
         let dir = self
             .data_dir()
             .and_then(Path::parent)
@@ -607,7 +651,7 @@ impl LoroEngineHub {
         &self,
         ws: &WorkspaceId,
     ) -> PortResult<Vec<Value>> {
-        if !self.is_ordinary_workspace(ws) {
+        if !self.can_use_agent_store(ws) {
             return Ok(Vec::new());
         }
         let path = self.owner_path(ws)?;
@@ -753,7 +797,7 @@ impl LoroEngineHub {
         self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, false)
     }
 
-    fn load_and_migrate_store(
+    pub(crate) fn load_and_migrate_store(
         &self,
         stores: &mut BTreeMap<WorkspaceId, AgentStore>,
         ws: &WorkspaceId,
@@ -762,7 +806,11 @@ impl LoroEngineHub {
         room: &RoomKey,
         keep_all: bool,
     ) -> PortResult<()> {
-        let can_migrate = keep_all || self.is_remote_room_bootstrapped(ws, room);
+        let can_migrate = if keep_all {
+            !self.is_remote_room_sync_pending(ws, room)
+        } else {
+            self.is_remote_room_bootstrapped(ws, room)
+        };
         if stores
             .get(ws)
             .is_some_and(|store| store.migrated || !can_migrate)
@@ -840,6 +888,23 @@ impl LoroEngineHub {
                     store.put("providerSetup", id, row);
                 }
             }
+            for (key, row) in self.flock_scan_prefix(ws, room, &["builtinAgentOptOut"])? {
+                let Some(agent_type) = key.get(1) else {
+                    continue;
+                };
+                if managed_builtin_display_name(agent_type).is_none()
+                    || store.get("builtinAgentOptOut", agent_type).is_some()
+                {
+                    continue;
+                }
+                let has_owner_config = store.rows.iter().any(|r| {
+                    r["key"][0] == "agentConfig"
+                        && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+                });
+                if !has_owner_config {
+                    store.put("builtinAgentOptOut", agent_type, row);
+                }
+            }
             store.migrated = true;
             store.persist(file)?;
         }
@@ -897,6 +962,64 @@ impl LoroEngineHub {
                     .and_then(|id| store.get("providerSetup", id))
                     .map(|s| s["attempt"].clone())
                     .unwrap_or(Value::Null));
+            }
+            Some("_ensure_defaults") => {
+                let is_local_ws = ws.0 == "local" || ws.0.starts_with("lw_");
+                let sync_ready = is_local_ws
+                    || (self.is_remote_room_bootstrapped(ws, &RoomKey::meta())
+                        && self.is_remote_room_bootstrapped(ws, &room));
+                if !sync_ready || !store.migrated {
+                    return Ok(json!({"ok": true, "created": []}));
+                }
+                let mut next = store.clone();
+                let mut created = Vec::new();
+                if let Some(entries) = op["defaults"].as_array() {
+                    for entry in entries {
+                        let Some(cli_type) = entry["cliType"].as_str() else {
+                            continue;
+                        };
+                        let Some(id) = entry["id"].as_str().filter(|s| !s.trim().is_empty()) else {
+                            continue;
+                        };
+                        let Some(display_name) = managed_builtin_display_name(cli_type) else {
+                            continue;
+                        };
+                        if next.get("builtinAgentOptOut", cli_type).is_some() {
+                            continue;
+                        }
+                        if cli_type == "pi"
+                            && next.rows.iter().any(|r| {
+                                r["key"][0] == "agentConfig"
+                                    && r["value"]["cliType"] == "registry"
+                                    && r["value"]["agentType"] == "pi-acp"
+                            })
+                        {
+                            continue;
+                        }
+                        if next.rows.iter().any(|r| {
+                            r["key"][0] == "agentConfig"
+                                && r["value"]["cliType"] == "builtin"
+                                && r["value"]["agentType"] == cli_type
+                        }) {
+                            continue;
+                        }
+                        let cfg = json!({
+                            "id": id,
+                            "machineId": mid,
+                            "name": display_name,
+                            "cliType": "builtin",
+                            "agentType": cli_type,
+                            "env": {}
+                        });
+                        next.publish(id, cfg, false);
+                        created.push(Value::String(id.to_string()));
+                    }
+                }
+                if !created.is_empty() {
+                    next.persist(&file)?;
+                    *store = next;
+                }
+                json!({"ok": true, "created": created})
             }
             Some("_jobs") => {
                 return Ok(json!(
@@ -965,6 +1088,20 @@ impl LoroEngineHub {
                 }
             }
         };
+        let _changed = self.publish_agent_store_to_flock(ws, &room, store)?;
+        if !published_capabilities.is_empty() {
+            self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
+        }
+        Ok(result)
+    }
+
+    fn publish_agent_store_to_flock(
+        &self,
+        ws: &WorkspaceId,
+        room: &RoomKey,
+        store: &AgentStore,
+    ) -> PortResult<bool> {
+        let mut changed = false;
         for family in ["agentConfig", "providerSetup"] {
             let mut desired = Rows::new();
             for r in &store.rows {
@@ -980,25 +1117,147 @@ impl LoroEngineHub {
                 }
                 desired.insert(id.into(), v);
             }
-            for (key, old) in self.flock_scan_prefix(ws, &room, &[family])? {
+            for (key, old) in self.flock_scan_prefix(ws, room, &[family])? {
                 let Some(id) = key.get(1) else { continue };
                 match desired.remove(id) {
-                    Some(v) if old != v => self.flock_put(ws, &room, &[family, id], &v)?,
+                    Some(v) if old != v => {
+                        self.flock_put(ws, room, &[family, id], &v)?;
+                        changed = true;
+                    }
                     None if store.deleted.contains(id)
                         || store.get("agentConfig", id).is_some() =>
                     {
-                        self.flock_delete(ws, &room, &[family, id])?
+                        self.flock_delete(ws, room, &[family, id])?;
+                        changed = true;
                     }
                     _ => {}
                 }
             }
             for (id, v) in desired {
-                self.flock_put(ws, &room, &[family, &id], &v)?;
+                self.flock_put(ws, room, &[family, &id], &v)?;
+                changed = true;
             }
         }
-        if !published_capabilities.is_empty() {
-            self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
+        let mut desired_opt_outs = Rows::new();
+        for r in &store.rows {
+            if r["key"][0] != "builtinAgentOptOut" {
+                continue;
+            }
+            let agent_type = r["key"][1].as_str().ok_or_else(unavailable)?;
+            desired_opt_outs.insert(agent_type.into(), r["value"].clone());
         }
-        Ok(result)
+        for (key, old) in self.flock_scan_prefix(ws, room, &["builtinAgentOptOut"])? {
+            let Some(agent_type) = key.get(1) else {
+                continue;
+            };
+            match desired_opt_outs.remove(agent_type) {
+                Some(v) if old != v => {
+                    self.flock_put(ws, room, &["builtinAgentOptOut", agent_type], &v)?;
+                    changed = true;
+                }
+                None if store.migrated => {
+                    self.flock_delete(ws, room, &["builtinAgentOptOut", agent_type])?;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        for (agent_type, v) in desired_opt_outs {
+            self.flock_put(ws, room, &["builtinAgentOptOut", &agent_type], &v)?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Re-publishes this machine's authoritative private Agent store rows into
+    /// `<ws>:mf:<mid>` whenever another client altered or removed them.
+    /// Mirrors TS `WorkspaceDocument.publishMachineAgents()`.
+    pub(crate) fn republish_machine_agents(&self, ws: &WorkspaceId) -> PortResult<bool> {
+        if !self.can_use_agent_store(ws) || self.data_dir().is_none() {
+            return Ok(false);
+        }
+        let room = RoomKey::flock(format!("{}:mf:{}", ws.0, self.machine_id().0));
+        match self.with_migrated_owner_store(ws, |store| {
+            self.publish_agent_store_to_flock(ws, &room, store)
+        })? {
+            Some(res) => res,
+            None => Ok(false),
+        }
+    }
+}
+
+#[cfg(test)]
+mod republish_tests {
+    use super::*;
+    use lody_ports::MachineId;
+    use serde_json::json;
+
+    #[test]
+    fn republish_machine_agents_restores_tampered_and_deleted_shared_rows_idempotently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-pub".into())).expect("open hub");
+        let ws = WorkspaceId("local".into());
+        let mf_room = RoomKey::flock("local:mf:m-pub");
+
+        let save = hub
+            .control_agents(
+                &ws,
+                json!({
+                    "action": "save",
+                    "operationId": "11111111-1111-4111-8111-111111111111",
+                    "expectedRevision": null,
+                    "_now": 1000,
+                    "config": {
+                        "id": "agent-1",
+                        "name": "My Claude",
+                        "cliType": "builtin",
+                        "agentType": "claude",
+                        "machineId": "m-pub",
+                        "env": { "ANTHROPIC_API_KEY": "sk-secret" }
+                    }
+                }),
+            )
+            .expect("save agent");
+        assert_eq!(save["ok"], true);
+
+        // Already in sync -> no-op.
+        assert!(!hub.republish_machine_agents(&ws).expect("idempotent"));
+
+        // Simulate another client tampering with the published display row.
+        hub.flock_put(
+            &ws,
+            &mf_room,
+            &["agentConfig", "agent-1"],
+            &json!({ "id": "agent-1", "name": "Tampered" }),
+        )
+        .expect("tamper");
+        assert!(
+            hub.republish_machine_agents(&ws)
+                .expect("republish after tamper")
+        );
+        let restored = hub
+            .flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-1"])
+            .expect("read")
+            .expect("row present");
+        assert_eq!(restored["name"], "My Claude");
+        assert!(
+            restored["env"].get("ANTHROPIC_API_KEY").is_none(),
+            "published row must strip secret env values"
+        );
+
+        // Simulate another client deleting the published row.
+        hub.flock_delete(&ws, &mf_room, &["agentConfig", "agent-1"])
+            .expect("delete");
+        assert!(
+            hub.republish_machine_agents(&ws)
+                .expect("republish after delete")
+        );
+        assert!(
+            hub.flock_get_optional(&ws, &mf_room, &["agentConfig", "agent-1"])
+                .expect("read")
+                .is_some()
+        );
+        // Second call is a no-op.
+        assert!(!hub.republish_machine_agents(&ws).expect("idempotent 2"));
     }
 }

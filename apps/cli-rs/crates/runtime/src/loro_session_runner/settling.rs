@@ -103,13 +103,30 @@ impl LoroSessionRunner {
                 let tid = turn_id.to_string();
                 let aid = assistant_id.to_string();
                 let clock = Arc::clone(&self.deps.clock);
+                let notifications = Arc::clone(&self.notifications);
+                let ws_cancel = workspace_id.clone();
+                let sid_cancel = session_id.to_string();
                 Some(Box::new(move || {
                     let tid = tid.clone();
                     let aid = aid.clone();
                     let clock = Arc::clone(&clock);
                     let pending_perms = pending_perms.clone();
                     let port_for_cancel = port_for_cancel.clone();
+                    let notifications = Arc::clone(&notifications);
+                    let ws_cancel = ws_cancel.clone();
+                    let sid_cancel = sid_cancel.clone();
                     Box::pin(async move {
+                        let cancelled_ids: Vec<(String, String)> = pending_perms
+                            .iter()
+                            .map(|(req_id, meta)| {
+                                (
+                                    req_id.clone(),
+                                    meta.as_ref()
+                                        .map(|m| m.tool_call_id.clone())
+                                        .unwrap_or_default(),
+                                )
+                            })
+                            .collect();
                         cancel_pending_permissions_for_settling(
                             sink_ref,
                             &clock,
@@ -119,6 +136,14 @@ impl LoroSessionRunner {
                             port_for_cancel,
                         )
                         .await;
+                        for (req_id, tcid) in cancelled_ids {
+                            notifications.spawn_permission_resolved(
+                                ws_cancel.clone(),
+                                sid_cancel.clone(),
+                                req_id,
+                                tcid,
+                            );
+                        }
                     })
                 }))
             },
@@ -164,10 +189,51 @@ impl LoroSessionRunner {
                 );
             })),
             await_native_work: None,
-            notify_completion: None,
+            notify_completion: {
+                let defer_for_native_work = outcome == TurnOutcome::Completed
+                    && finalization_ctx.has_native_background_work;
+                {
+                    let mut guard = slot.lock();
+                    guard.pending_native_completion = if defer_for_native_work {
+                        Some(crate::kernel_action_exec::PendingNativeCompletion {
+                            turn_id: turn_id.to_string(),
+                            assistant_id: assistant_id.to_string(),
+                            outcome,
+                        })
+                    } else {
+                        None
+                    };
+                }
+                if defer_for_native_work {
+                    None
+                } else {
+                    let notifications = Arc::clone(&self.notifications);
+                    let ws_notify = workspace_id.clone();
+                    let sid_notify = session_id.to_string();
+                    let tid_notify = turn_id.to_string();
+                    let aid_notify = assistant_id.to_string();
+                    Some(Box::new(move |interrupted| {
+                        notifications.spawn_turn_outcome(
+                            ws_notify.clone(),
+                            sid_notify.clone(),
+                            tid_notify.clone(),
+                            aid_notify.clone(),
+                            outcome,
+                            interrupted,
+                        );
+                        Box::pin(async {})
+                    }))
+                }
+            },
         };
 
         let settled_error_text = error_text.clone();
+        let error_failure = if matches!(reason, TurnTerminalReason::AgentFailed { .. }) {
+            slot.lock().last_acp_failure.take()
+        } else {
+            slot.lock().last_acp_failure = None;
+            None
+        };
         let report = run_finalization_pipeline(
             FinalizationRunnerInput {
                 workspace_id,
@@ -178,6 +244,7 @@ impl LoroSessionRunner {
                 reason: &reason,
                 finalization_ctx,
                 error_text,
+                error_failure,
                 workdir,
                 diff_scope: DiffCaptureScopeFallback::default_scope(),
                 diff_store: &self.deps.diff_store,
@@ -267,19 +334,53 @@ impl LoroSessionRunner {
         if self.shutdown_token.is_cancelled() {
             return;
         }
-        let Some((events_rx, generation, is_roost)) = ({
-            let guard = slot.lock();
+        let (pump_args, orphaned_completion) = {
+            let mut guard = slot.lock();
             if guard.idle_pump.is_some() || guard.state.is_archived() {
                 return;
             }
-            guard.warm.as_ref().and_then(|w| {
+            let pump = guard.warm.as_ref().and_then(|w| {
                 if w.exited.load(Ordering::SeqCst) {
                     return None;
                 }
                 let active_gen = Generation(guard.state.next_generation.0.saturating_sub(1).max(1));
                 Some((Arc::clone(&w.events_rx), active_gen, guard.is_roost))
-            })
-        }) else {
+            });
+            let orphaned = if pump.is_none() {
+                guard
+                    .pending_native_completion
+                    .take()
+                    .map(|pending| (pending, guard.is_roost))
+            } else {
+                None
+            };
+            (pump, orphaned)
+        };
+        if let Some((pending, is_roost)) = orphaned_completion {
+            let runner = self.clone();
+            let ws = workspace_id.clone();
+            let sid = session_id.clone();
+            tokio::spawn(async move {
+                let sink = runner.history_sink_for(&ws, &sid, is_roost);
+                crate::session_history_sink::execute_native_completion_sink(
+                    &sink,
+                    &runner.deps.clock,
+                    &pending.turn_id,
+                    true,
+                )
+                .await;
+                runner.notifications.spawn_turn_outcome(
+                    ws,
+                    sid,
+                    pending.turn_id,
+                    pending.assistant_id,
+                    pending.outcome,
+                    true,
+                );
+            });
+            return;
+        }
+        let Some((events_rx, generation, is_roost)) = pump_args else {
             return;
         };
 
@@ -316,6 +417,7 @@ impl LoroSessionRunner {
         tool_call_id: String,
         title: String,
         options: Vec<Value>,
+        meta: Option<Value>,
         slot: &Arc<Mutex<SessionSlot>>,
         sink: &LoroHistorySink,
         text_buf: &mut String,
@@ -329,7 +431,9 @@ impl LoroSessionRunner {
             request_id: request_id.clone(),
         });
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let auto_resolve_at_ms = extract_auto_resolve_at_ms(&options);
+        let mut meta = meta;
+        crate::actor::materialize_elicitation_deadline(meta.as_mut(), now_ms);
+        let auto_resolve_at_ms = extract_auto_resolve_at_ms(&options, meta.as_ref(), now_ms);
         let actions = {
             let mut guard = slot.lock();
             if !matches!(&guard.state.phase, SessionPhase::Running(running) if running.generation == generation)
@@ -369,6 +473,8 @@ impl LoroSessionRunner {
                     tool_call_id: tcid,
                     ..
                 } => {
+                    let notify_req_id = req_id.clone();
+                    let notify_tcid = tcid.clone();
                     sink.publish_permission_prompt(
                         turn_id,
                         assistant_id,
@@ -377,10 +483,20 @@ impl LoroSessionRunner {
                             tool_call_id: tcid,
                             title: Some(title.clone()),
                             options: options.clone(),
+                            meta: meta.clone(),
                             now_ms,
                         },
                     )
                     .await;
+                    self.notifications.spawn_permission_requested(
+                        workspace_id.clone(),
+                        session_id.to_string(),
+                        turn_id.to_string(),
+                        assistant_id.to_string(),
+                        notify_req_id,
+                        notify_tcid,
+                        Some(title.clone()),
+                    );
                     self.check_permission_replies(workspace_id, session_id)
                         .await;
                 }

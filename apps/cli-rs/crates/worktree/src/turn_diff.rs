@@ -2366,7 +2366,32 @@ impl DiffStorePort for LocalTurnDiffStore {
             });
         }
 
-        let (candidates, baseline_rev) = collect_candidate_changed_paths(workdir, scope);
+        // Each repository of a project group is compared on its own.
+        let repositories = crate::project_group::member_repositories(workdir);
+        let mut candidates = Vec::new();
+        if repositories.is_empty() {
+            let (paths, baseline_rev) = collect_candidate_changed_paths(workdir, scope);
+            candidates.extend(paths.into_iter().map(|path| {
+                (
+                    path.clone(),
+                    workdir.to_path_buf(),
+                    path,
+                    baseline_rev.clone(),
+                )
+            }));
+        }
+        for repository in repositories {
+            let dir = workdir.join(&repository);
+            let (paths, baseline_rev) = collect_candidate_changed_paths(&dir, scope);
+            candidates.extend(paths.into_iter().map(|path| {
+                (
+                    format!("{repository}/{path}"),
+                    dir.clone(),
+                    path,
+                    baseline_rev.clone(),
+                )
+            }));
+        }
         if candidates.is_empty() {
             return Ok(TurnDiffSummary {
                 session_id: session_id.clone(),
@@ -2379,7 +2404,7 @@ impl DiffStorePort for LocalTurnDiffStore {
         let head_proof = store.allocate_head_proof()?;
         let mut events = Vec::new();
 
-        for rel_path in candidates {
+        for (rel_path, git_dir, git_path, baseline_rev) in candidates {
             let disk_path = workdir.join(&rel_path);
             let new_text = if disk_path.exists() {
                 let Some(txt) = read_utf8_if_text(&disk_path) else {
@@ -2394,7 +2419,7 @@ impl DiffStorePort for LocalTurnDiffStore {
                 TrackedLatestText::Tracked { text } => text,
                 TrackedLatestText::TooLarge { .. } => continue,
                 TrackedLatestText::Untracked => {
-                    read_git_revision_file(workdir, &baseline_rev, &rel_path)
+                    read_git_revision_file(&git_dir, &baseline_rev, &git_path)
                 }
             };
 

@@ -1307,6 +1307,48 @@ mod cases {
     }
 
     #[test]
+    fn set_user_turn_status_if_pending_apply_never_overwrites_other_status() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-1".to_string()));
+        let ws = WorkspaceId("ws-pa-guard".to_string());
+        for (sid, is_roost) in [("s-loro-guard", false), ("s-roost-guard", true)] {
+            let apply = |m: &LoroSessionDocMutation| {
+                mutate_loro_session_doc(&hub, &ws, sid, is_roost, m, None).unwrap()
+            };
+            let status = || {
+                let entries = if is_roost {
+                    roost_read_raw_entries(&hub, &ws, sid).unwrap()
+                } else {
+                    read_loro_session_history_entries(&hub, &ws, sid).unwrap()
+                };
+                entries[0]["status"].as_str().unwrap().to_string()
+            };
+            apply(&LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-1".into(),
+                user_id: "u-1".into(),
+                author: None,
+                status: "pending_apply".into(),
+                text: "steer me".into(),
+                items: None,
+                input_config: json!({}),
+                timestamp: "2026-12-23T00:00:00.000Z".into(),
+            });
+            let guard = LoroSessionDocMutation::SetUserTurnStatusIfPendingApply {
+                turn_id: "t-1".into(),
+                status: "processing".into(),
+            };
+            apply(&guard);
+            assert_eq!(status(), "processing", "{sid}");
+            apply(&LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: "t-1".into(),
+                status: "seen".into(),
+                mark_read: true,
+            });
+            apply(&guard);
+            assert_eq!(status(), "seen", "{sid}");
+        }
+    }
+
+    #[test]
     fn map_v2_err_distinguishes_storage_conflict_auth_and_unsupported_errors() {
         use crate::hub::map_v2_err;
         use loro_repo_types::RoostErrorKind;
@@ -2295,10 +2337,12 @@ mod cases {
         )
         .unwrap();
         assert_eq!(children().len(), 3);
+        let poll = meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1").unwrap();
+        assert_eq!(poll.len(), 3);
         assert_eq!(
-            meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
-                .unwrap()
-                .len(),
+            poll.iter()
+                .filter(|s| !s.linked_pull_requests.is_empty())
+                .count(),
             1
         );
         hub.flock_delete(&ws, &room, &["e", "session-a"]).unwrap();
@@ -2314,11 +2358,9 @@ mod cases {
         assert_eq!(changed.active.len(), 2);
         assert!(changed.tombstoned.is_empty());
         assert_eq!(children().len(), 2);
-        assert!(
-            meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
-                .unwrap()
-                .is_empty()
-        );
+        let poll_after = meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1").unwrap();
+        assert_eq!(poll_after.len(), 1);
+        assert!(poll_after.iter().all(|s| s.linked_pull_requests.is_empty()));
         hub.flock_put(&ws, &room, &["m", "session-a", "deletedAt"], &json!(10000))
             .unwrap();
         assert_eq!(children().len(), 1);
