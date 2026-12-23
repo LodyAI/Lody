@@ -388,6 +388,33 @@ pub trait ArtifactRegistryPort: Send + Sync {
         })
     }
 
+    fn acp_binary_install_cancellable(
+        &self,
+        agent_type: &str,
+        _cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpBinaryInstallOutcome> {
+        self.acp_binary_install(agent_type, on_progress)
+    }
+
+    /// Returns `(runtime_name, target_version)` for each already-installed
+    /// managed runtime whose pinned manifest version is newer and host-compatible.
+    fn list_available_managed_runtime_updates(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Removes superseded cached versions for a managed runtime while keeping
+    /// the pinned target, current installation, most-recent reusable fallback,
+    /// repair trees (`.gen-*`), and unreadable directories intact.
+    fn prune_superseded_managed_runtime_versions(&self, _agent_type: &str) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Best-effort startup cache cleanup across all managed runtimes.
+    fn prepare_managed_runtime_cache(&self) -> PortResult<()> {
+        Ok(())
+    }
+
     fn probe_acp_capabilities(
         &self,
         _config: &AgentConfigRecord,
@@ -649,6 +676,9 @@ pub enum AcpInboundEvent {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
+    },
+    SubagentEvent {
+        event: Value,
     },
     PromptFinished {
         stop_reason: String,
@@ -1260,6 +1290,8 @@ pub trait WorktreePort: Send + Sync {
         &self,
         _home_dir: &Path,
         _known_fingerprint: Option<&str>,
+        _data_dir: Option<&Path>,
+        _magpie_gateway_url: Option<&str>,
     ) -> PortResult<ProjectSkillsListing> {
         Ok(ProjectSkillsListing {
             groups: Vec::new(),

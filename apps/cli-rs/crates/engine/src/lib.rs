@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 mod agent_store;
 pub mod at_rest;
@@ -17,6 +18,7 @@ pub mod schedules;
 mod schedules_mutations;
 mod session_loro;
 mod session_read;
+mod sorbet_capabilities;
 mod workspace_bundle;
 
 pub use at_rest::AtRestKeyRegistry;

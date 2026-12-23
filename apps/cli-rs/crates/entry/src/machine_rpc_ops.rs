@@ -688,18 +688,22 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 .await,
             )
         }
-        "ios-simulator/control" | "ios-simulator/agent-control" => Some(
+        "ios-simulator/control"
+        | "ios-simulator/agent-control"
+        | "android-emulator/control"
+        | "android-emulator/agent-control" => Some(
             async {
                 reject_wildcard_workspace(&workspace_id)?;
                 let sid = parse_nonempty_str(params, "sessionId")?;
                 assert_owner_session_matches(owner_session_id, &sid)?;
-                let from_agent = method == "ios-simulator/agent-control";
+                let is_android = method.starts_with("android-emulator/");
+                let from_agent = method.ends_with("/agent-control");
                 if !from_agent {
                     let req_user = parse_nonempty_str(params, "requestedByUserId")?;
                     if req_user != st.current_local_user_id() {
                         return Err(PortError::new(
                             PortErrorKind::Forbidden,
-                            "ios-simulator owner mismatch",
+                            "device-preview owner mismatch",
                         ));
                     }
                 }
@@ -707,15 +711,15 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 let caller = caller.clone();
                 let args = params.clone();
                 tokio::task::spawn_blocking(move || {
-                    service.ios_simulator_control(
-                        &caller,
-                        &workspace_id,
-                        args,
-                        lody_app::DevicePreviewCallerPath::Local { from_agent },
-                    )
+                    let path = lody_app::DevicePreviewCallerPath::Local { from_agent };
+                    if is_android {
+                        service.android_emulator_control(&caller, &workspace_id, args, path)
+                    } else {
+                        service.ios_simulator_control(&caller, &workspace_id, args, path)
+                    }
                 })
                 .await
-                .map_err(|_| PortError::new(PortErrorKind::Internal, "ios-simulator join failed"))?
+                .map_err(|_| PortError::new(PortErrorKind::Internal, "device-preview join failed"))?
                 .map(MachineRpcOpOutcome::Ok)
             }
             .await,
@@ -773,9 +777,22 @@ pub(crate) async fn dispatch_machine_rpc_op(
                     "Sorbet credentials scope mismatch",
                 )))
             } else {
-                Some(Ok(MachineRpcOpOutcome::Err200(
-                    "Sorbet credentials unsupported".to_string(),
-                )))
+                let service = Arc::clone(&st.service);
+                let caller = caller.clone();
+                let method = other.to_owned();
+                let params = params.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        reject_wildcard_workspace(&workspace_id)?;
+                        service.control_sorbet(&caller, &workspace_id, &method, &params)
+                    })
+                    .await
+                    .map_err(|_| PortError::new(PortErrorKind::Internal, "Sorbet join failed"))
+                    .map(|outcome| match outcome {
+                        Ok(value) => MachineRpcOpOutcome::Ok(value),
+                        Err(err) => MachineRpcOpOutcome::Err200(err.message),
+                    }),
+                )
             }
         }
         _ => None,
@@ -872,24 +889,26 @@ pub(crate) async fn handle_rpc_machine_pi_extensions(
 }
 
 pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
-    matches!(
-        method,
-        "local-project/control"
-            | "local-project/git-state"
-            | "local-project/list-branches"
-            | "project/probe-local-member"
-            | "machine/pi-extensions"
-            | "session/live-status"
-            | "machine/memory"
-            | "machine/provider-rate-limits-refresh"
-            | "machine/git-host-control"
-            | "file/list-dir"
-            | "file/preview"
-            | "file/download-chunk"
-            | "code-collab/open-current-diff"
-            | "code-collab/open-all-changes-diff"
-            | "code-collab/open-turn-diff"
-    )
+    crate::plaintext_streams_parity::is_plaintext_streams_parity_method(method)
+        || matches!(
+            method,
+            "local-project/control"
+                | "local-project/git-state"
+                | "local-project/list-branches"
+                | "project/probe-local-member"
+                | "machine/pi-extensions"
+                | "session/live-status"
+                | "machine/memory"
+                | "machine/provider-rate-limits-refresh"
+                | "machine/git-host-control"
+                | "file/list-dir"
+                | "file/preview"
+                | "file/download-chunk"
+                | "code-collab/open-current-diff"
+                | "code-collab/open-all-changes-diff"
+                | "code-collab/open-turn-diff"
+        )
+        || is_sorbet_rpc_method(method)
 }
 
 fn verify_optional_requested_by_user_id(params: &Value, local_user_id: &str) -> PortResult<()> {
@@ -931,6 +950,17 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
         profile_id: lody_app::ProfileId("cloud".into()),
         user_id: lody_app::UserId(rpc_host.local_user_id.clone()),
     };
+    if crate::plaintext_streams_parity::is_plaintext_streams_parity_method(method) {
+        return crate::plaintext_streams_parity::dispatch_plaintext_streams_parity_rpc(
+            rt_handle,
+            rpc_host.service,
+            caller,
+            &rpc_host.local_user_id,
+            ws,
+            method,
+            params,
+        );
+    }
     match method {
         "local-project/control" => {
             rt_handle.block_on(crate::project_ipc::execute_remote_project_control(
@@ -1057,6 +1087,10 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
                 .service
                 .code_collab_extended_rpc(&caller, ws, owner_session_id, method, inner)
         }
+        // Arrives only through the sealed `machine/sorbet-control` exchange.
+        other if is_sorbet_rpc_method(other) => {
+            rpc_host.service.control_sorbet(&caller, ws, method, params)
+        }
         _ => Err(PortError::new(
             PortErrorKind::CapabilityUnavailable,
             format!("unsupported streams RPC method: {method}"),
@@ -1064,13 +1098,13 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
     }
 }
 
-type ProviderCheckFn = Arc<
+pub type ProviderCheckFn = Arc<
     dyn Fn(&WorkspaceId, &str, &Value, &(dyn Fn(Value) + Send + Sync)) -> PortResult<Value>
         + Send
         + Sync,
 >;
 
-pub(crate) fn build_remote_provider_check(
+pub fn build_remote_provider_check(
     rt_handle: tokio::runtime::Handle,
     service: std::sync::Weak<dyn lody_app::ApplicationService>,
     data_dir: std::path::PathBuf,
@@ -1129,4 +1163,56 @@ pub(crate) fn build_remote_provider_check(
             },
         )
     })
+}
+
+pub(crate) async fn handle_dsh_providers_response(
+    service: Arc<dyn lody_app::ApplicationService>,
+    caller: VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+) -> Value {
+    let ws_hint =
+        (!workspace_id.0.trim().is_empty() && workspace_id.0.trim() != "*").then_some(workspace_id);
+    let providers =
+        tokio::task::spawn_blocking(move || service.list_dsh_providers(&caller, ws_hint.as_ref()))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, name)| lody_wire::DshProviderItemWire { id, name })
+            .collect();
+    serde_json::to_value(lody_wire::MachineDshProvidersResponse {
+        kind: "machine/dsh-providers_response".to_string(),
+        providers,
+    })
+    .unwrap_or(Value::Null)
+}
+
+pub(crate) fn dispatch_plaintext_remote_preview(
+    svc: &dyn lody_app::ApplicationService,
+    caller: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+    method: &str,
+    params: Value,
+) -> PortResult<Value> {
+    if method == "ios-simulator/control" {
+        return svc.ios_simulator_control(
+            caller,
+            ws,
+            params,
+            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+        );
+    }
+    if method == "android-emulator/control" {
+        return svc.android_emulator_control(
+            caller,
+            ws,
+            params,
+            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+        );
+    }
+    if !svc.has_web_preview() {
+        return Err(PortError::capability_unavailable("previewControl"));
+    }
+    svc.web_preview(caller, ws, method, params)
 }

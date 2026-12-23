@@ -26,7 +26,9 @@ mod mcp_session_read;
 pub mod mcp_skills;
 mod named_pipe;
 mod pair_cli;
+mod plaintext_streams_parity;
 mod preview_ipc;
+mod project_history_ipc;
 mod project_ipc;
 pub mod runner;
 mod session_call_tool;
@@ -62,6 +64,7 @@ use lody_app::{
     MachineIdentityRestoreOutcome, PortError, PortErrorKind, PortResult, SessionId, TurnId,
     VerifiedPrincipal, WorkspaceId,
 };
+pub use machine_rpc_ops::build_remote_provider_check;
 pub use mcp_http::{
     MCP_HTTP_MACHINE_ID_HEADER, MCP_HTTP_SESSION_ID_HEADER, MCP_HTTP_WORKDIR_B64_HEADER,
     MCP_HTTP_WORKSPACE_ID_HEADER, McpDispatcher, McpHttpTokenRegistry, McpHttpTokenScope,

@@ -1149,6 +1149,11 @@ pub enum LoroSessionDocMutation {
         assistant_id: String,
         entries: Vec<Value>,
     },
+    ApplySubagentEvent {
+        assistant_id: Option<String>,
+        event: Value,
+        now_ms: u64,
+    },
     FinishAssistantTurn {
         assistant_id: String,
         ended_at: u64,
@@ -1217,6 +1222,17 @@ pub enum LoroSessionDocMutation {
     },
     EnsurePreparedHistoryEntries {
         entries: Vec<Value>,
+    },
+    /// Stores turns imported from an agent with the state the next import compares against.
+    /// Fails when the session no longer has `expected_turns` turns.
+    ImportExternalHistory {
+        expected_turns: usize,
+        /// Drop the turns already there instead of appending to them.
+        replace: bool,
+        turns: Vec<Value>,
+        cursor: Value,
+        /// Model, mode and options in use, and the user turn they belong to.
+        runtime_config: Option<(String, Value)>,
     },
 }
 
@@ -1811,6 +1827,15 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(LoroSessionControlSnapshot::default())
     }
 
+    /// `externalHistoryCursor` of an imported session, or null.
+    fn read_external_history_cursor(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Value> {
+        Ok(Value::Null)
+    }
+
     /// Publish a targeted, non-pausing cancellation only while the admitted
     /// input is still ready and the observed control has not been superseded.
     fn interrupt_queued_turn(
@@ -2338,6 +2363,32 @@ pub type ProviderCheck = Arc<
 >;
 
 pub type PreviewControl = Arc<dyn Fn(&WorkspaceId, &str, Value) -> PortResult<Value> + Send + Sync>;
+
+/// Classifies a `machine/acp-capabilities-refresh` probe outcome into a durable
+/// provider-setup settlement status (`"verified"`, `"awaiting-auth"`, or `"failed"`)
+/// and optional `failureCode`, shared by both local and cloud setup workers.
+pub fn classify_provider_setup_outcome(outcome: Option<&Value>) -> (&'static str, Option<&str>) {
+    let failure_code = outcome.and_then(|v| v["failureCode"].as_str());
+    let status = match outcome {
+        Some(v) if v["authRequired"] == true => "awaiting-auth",
+        Some(v)
+            if v["success"] == true
+                && !v["capability"]["configOptions"]
+                    .as_array()
+                    .is_some_and(|opts| {
+                        opts.iter().any(|o| {
+                            o["category"] == "model"
+                                && o["type"] == "select"
+                                && o["options"].as_array().is_none_or(Vec::is_empty)
+                        })
+                    }) =>
+        {
+            "verified"
+        }
+        _ => "failed",
+    };
+    (status, failure_code)
+}
 
 /// Dispatch only after the cloud verified an exact, single-use session edit.
 pub type SessionControl =
