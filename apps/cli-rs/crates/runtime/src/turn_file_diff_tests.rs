@@ -811,3 +811,292 @@ async fn unresolvable_non_git_old_text_skips_file_without_failing_turn() {
     let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
     assert!(file_diff_map(&entry).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_folder_repeated_diff_on_in_progress_and_completed_gives_one_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let plain_dir = tmp.path().join("plain-dup-diff");
+    fs::create_dir_all(&plain_dir).expect("create plain");
+    let file_path = plain_dir.join("doc.txt");
+    fs::write(&file_path, "line1\nupdated\n").expect("write final");
+
+    let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
+    let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
+    let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
+    let ws = WorkspaceId("ws-dup-diff".into());
+    let sid = "s-dup-diff";
+    let tid = "t-dup-diff";
+    let aid = "assistant-t-dup-diff";
+
+    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
+    let content = json!([{
+        "type": "diff",
+        "path": file_path,
+        "oldText": "line1\norig\n",
+        "newText": "line1\nupdated\n",
+    }]);
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-repeat",
+        "in_progress",
+        Some("edit"),
+        None,
+        None,
+        Some(content.clone()),
+    );
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-repeat",
+        "completed",
+        Some("edit"),
+        None,
+        None,
+        Some(content),
+    );
+
+    runner
+        .run_settling(
+            &ws,
+            sid,
+            tid,
+            aid,
+            Generation(1),
+            TurnTerminalReason::Completed,
+            TurnOutcome::Completed,
+            completed_ctx(false),
+            None,
+            Some(plain_dir),
+            &slot,
+            &sink,
+            true,
+        )
+        .await;
+
+    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
+    let diffs = file_diff_map(&entry);
+    assert_eq!(diffs.len(), 1, "expected 1 file entry: {diffs:?}");
+    assert_eq!(diffs.get("doc.txt"), Some(&(1, 1)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_folder_two_different_edits_combine_counts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let plain_dir = tmp.path().join("plain-two-edits");
+    fs::create_dir_all(&plain_dir).expect("create plain");
+    let file_path = plain_dir.join("multi.txt");
+    fs::write(&file_path, "one\ntwo_v3\nthree_new\nfour\n").expect("write final");
+
+    let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
+    let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
+    let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
+    let ws = WorkspaceId("ws-two-edits".into());
+    let sid = "s-two-edits";
+    let tid = "t-two-edits";
+    let aid = "assistant-t-two-edits";
+
+    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
+    // Edit 1: two -> two_v3
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-1",
+        "completed",
+        Some("edit"),
+        None,
+        None,
+        Some(json!([{
+            "type": "diff",
+            "path": file_path,
+            "oldText": "one\ntwo\nthree\nfour\n",
+            "newText": "one\ntwo_v3\nthree\nfour\n",
+        }])),
+    );
+    // Edit 2: three -> three_new
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-2",
+        "completed",
+        Some("edit"),
+        None,
+        None,
+        Some(json!([{
+            "type": "diff",
+            "path": file_path,
+            "oldText": "one\ntwo_v3\nthree\nfour\n",
+            "newText": "one\ntwo_v3\nthree_new\nfour\n",
+        }])),
+    );
+
+    runner
+        .run_settling(
+            &ws,
+            sid,
+            tid,
+            aid,
+            Generation(1),
+            TurnTerminalReason::Completed,
+            TurnOutcome::Completed,
+            completed_ctx(false),
+            None,
+            Some(plain_dir),
+            &slot,
+            &sink,
+            true,
+        )
+        .await;
+
+    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
+    let diffs = file_diff_map(&entry);
+    assert_eq!(diffs.get("multi.txt"), Some(&(2, 2)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_folder_codex_unified_diff_update_and_delete_give_exact_counts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let plain_dir = tmp.path().join("plain-codex");
+    fs::create_dir_all(&plain_dir).expect("create plain");
+    fs::write(plain_dir.join("app.txt"), "alpha\nbeta_new\ndelta\ngamma\n").expect("write app");
+
+    let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
+    let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
+    let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
+    let ws = WorkspaceId("ws-codex".into());
+    let sid = "s-codex";
+    let tid = "t-codex";
+    let aid = "assistant-t-codex";
+
+    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
+    let update_patch = concat!(
+        "--- a/app.txt\n",
+        "+++ b/app.txt\n",
+        "@@ -1,3 +1,4 @@\n",
+        " alpha\n",
+        "-beta\n",
+        "+beta_new\n",
+        "+delta\n",
+        " gamma\n",
+    );
+    let delete_patch = concat!(
+        "--- a/gone.txt\n",
+        "+++ /dev/null\n",
+        "@@ -1,2 +0,0 @@\n",
+        "-bye1\n",
+        "-bye2\n",
+    );
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-codex",
+        "completed",
+        Some("edit"),
+        None,
+        Some(json!({
+            "changes": {
+                "app.txt": { "type": "update", "unified_diff": update_patch },
+                "gone.txt": { "type": "delete", "unified_diff": delete_patch },
+            }
+        })),
+        None,
+    );
+
+    runner
+        .run_settling(
+            &ws,
+            sid,
+            tid,
+            aid,
+            Generation(1),
+            TurnTerminalReason::Completed,
+            TurnOutcome::Completed,
+            completed_ctx(false),
+            None,
+            Some(plain_dir),
+            &slot,
+            &sink,
+            true,
+        )
+        .await;
+
+    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
+    let diffs = file_diff_map(&entry);
+    assert_eq!(
+        diffs.get("app.txt"),
+        Some(&(2, 1)),
+        "update counts: {diffs:?}"
+    );
+    assert_eq!(
+        diffs.get("gone.txt"),
+        Some(&(0, 2)),
+        "delete counts: {diffs:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_folder_mismatched_unified_diff_skips_file_without_failing_turn() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let plain_dir = tmp.path().join("plain-mismatch");
+    fs::create_dir_all(&plain_dir).expect("create plain");
+    fs::write(plain_dir.join("app.txt"), "actual_line\n").expect("write app");
+
+    let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
+    let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
+    let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
+    let ws = WorkspaceId("ws-mismatch".into());
+    let sid = "s-mismatch";
+    let tid = "t-mismatch";
+    let aid = "assistant-t-mismatch";
+
+    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
+    let bad_patch = concat!(
+        "--- a/app.txt\n",
+        "+++ b/app.txt\n",
+        "@@ -1,1 +1,1 @@\n",
+        "-old\n",
+        "+does_not_match_disk\n",
+    );
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-bad",
+        "completed",
+        Some("edit"),
+        None,
+        Some(json!({
+            "changes": {
+                "app.txt": { "type": "update", "unified_diff": bad_patch },
+            }
+        })),
+        None,
+    );
+
+    runner
+        .run_settling(
+            &ws,
+            sid,
+            tid,
+            aid,
+            Generation(1),
+            TurnTerminalReason::Completed,
+            TurnOutcome::Completed,
+            completed_ctx(false),
+            None,
+            Some(plain_dir),
+            &slot,
+            &sink,
+            true,
+        )
+        .await;
+
+    assert!(matches!(slot.lock().state.phase, SessionPhase::Idle { .. }));
+    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
+    assert!(file_diff_map(&entry).is_empty());
+}

@@ -513,16 +513,19 @@ pub enum TurnFileEvidenceEvent {
     },
     Update {
         path: String,
+        unified_diff: Option<String>,
         content_diff: Option<TurnFileReplacement>,
         replacement: Option<TurnFileReplacement>,
     },
     Delete {
         path: String,
+        unified_diff: Option<String>,
         deleted_text: Option<String>,
     },
     Move {
         path: String,
         move_path: String,
+        unified_diff: Option<String>,
     },
 }
 

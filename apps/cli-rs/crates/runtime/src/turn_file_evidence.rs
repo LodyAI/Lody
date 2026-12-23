@@ -21,8 +21,10 @@ struct ToolEvidenceAcc {
     locations: Vec<Value>,
     replacement: Option<TurnFileReplacement>,
     diffs_by_path: BTreeMap<String, DiffBlockAcc>,
-    /// Standard ACP `diff` paths already emitted by this tool call (avoids duplicate gap events).
-    emitted_diff_paths: BTreeSet<String>,
+    /// Index in `events` of the StandardDiff emitted per path by this tool call.
+    /// Repeated updates for the same `(tool_call_id, path)` overwrite that slot in place so
+    /// the latest content wins while preserving chronological tool-call order.
+    emitted_diff_indices: BTreeMap<String, usize>,
     v2_diffs: Option<Vec<Value>>,
 }
 
@@ -115,13 +117,18 @@ impl TurnFileEvidenceCollector {
                             is_create,
                         },
                     );
-                    // Emit standard ACP diff blocks as soon as they appear (matching TS).
-                    acc.emitted_diff_paths.insert(path.to_string());
-                    self.events.push(TurnFileEvidenceEvent::StandardDiff {
+                    let ev = TurnFileEvidenceEvent::StandardDiff {
                         path: path.to_string(),
                         old_text,
                         new_text: new_text.to_string(),
-                    });
+                    };
+                    if let Some(&idx) = acc.emitted_diff_indices.get(path) {
+                        self.events[idx] = ev;
+                    } else {
+                        let idx = self.events.len();
+                        acc.emitted_diff_indices.insert(path.to_string(), idx);
+                        self.events.push(ev);
+                    }
                 }
             }
         }
@@ -178,7 +185,7 @@ impl TurnFileEvidenceCollector {
             }
             // Skip duplicate gap event when this tool call already emitted a strong StandardDiff
             // for the same path. Only emit if repairing a null-oldText create with a replacement.
-            if acc.emitted_diff_paths.contains(diff_path)
+            if acc.emitted_diff_indices.contains_key(diff_path)
                 && !(diff_acc.is_create && replacement.is_some())
             {
                 continue;
@@ -194,6 +201,7 @@ impl TurnFileEvidenceCollector {
                 });
                 emitted.push(TurnFileEvidenceEvent::Update {
                     path: diff_path.clone(),
+                    unified_diff: None,
                     content_diff,
                     replacement: replacement.clone(),
                 });
@@ -237,6 +245,7 @@ impl TurnFileEvidenceCollector {
                     .or(replacement);
                 emitted.push(TurnFileEvidenceEvent::Update {
                     path,
+                    unified_diff: None,
                     content_diff: None,
                     replacement: single_edit,
                 });
@@ -305,6 +314,10 @@ fn edit_evidence_from_raw_changes(raw_value: &Value) -> Vec<TurnFileEvidenceEven
         let Some(record) = change.as_object() else {
             continue;
         };
+        let unified_diff = record
+            .get("unified_diff")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         if let Some(move_path) = record
             .get("move_path")
             .and_then(Value::as_str)
@@ -313,6 +326,7 @@ fn edit_evidence_from_raw_changes(raw_value: &Value) -> Vec<TurnFileEvidenceEven
             out.push(TurnFileEvidenceEvent::Move {
                 path: entry_path.clone(),
                 move_path: move_path.to_string(),
+                unified_diff,
             });
             continue;
         }
@@ -326,10 +340,12 @@ fn edit_evidence_from_raw_changes(raw_value: &Value) -> Vec<TurnFileEvidenceEven
             }),
             "delete" => out.push(TurnFileEvidenceEvent::Delete {
                 path: entry_path.clone(),
+                unified_diff,
                 deleted_text: None,
             }),
             _ => out.push(TurnFileEvidenceEvent::Update {
                 path: entry_path.clone(),
+                unified_diff,
                 content_diff: None,
                 replacement: None,
             }),
@@ -377,18 +393,23 @@ fn parse_git_patch_headers(patch_text: &str) -> Vec<TurnFileEvidenceEvent> {
     let mut current_new: Option<String> = None;
     let mut rename_from: Option<String> = None;
     let mut rename_to: Option<String> = None;
+    let mut section_lines: Vec<&str> = Vec::new();
 
     let flush = |out: &mut Vec<TurnFileEvidenceEvent>,
                  old: &mut Option<String>,
                  new: &mut Option<String>,
                  rfrom: &mut Option<String>,
-                 rto: &mut Option<String>| {
+                 rto: &mut Option<String>,
+                 lines: &mut Vec<&str>| {
+        let unified_diff = (!lines.is_empty()).then(|| lines.join("\n"));
+        lines.clear();
         if let (Some(f), Some(t)) = (rfrom.take(), rto.take())
             && f != t
         {
             out.push(TurnFileEvidenceEvent::Move {
                 path: f,
                 move_path: t,
+                unified_diff,
             });
             *old = None;
             *new = None;
@@ -400,14 +421,17 @@ fn parse_git_patch_headers(patch_text: &str) -> Vec<TurnFileEvidenceEvent> {
             (None, Some(n)) => out.push(TurnFileEvidenceEvent::Add { path: n }),
             (Some(o), None) => out.push(TurnFileEvidenceEvent::Delete {
                 path: o,
+                unified_diff,
                 deleted_text: None,
             }),
             (Some(o), Some(n)) if o != n => out.push(TurnFileEvidenceEvent::Move {
                 path: o,
                 move_path: n,
+                unified_diff,
             }),
             (Some(o), Some(_)) => out.push(TurnFileEvidenceEvent::Update {
                 path: o,
+                unified_diff,
                 content_diff: None,
                 replacement: None,
             }),
@@ -423,8 +447,13 @@ fn parse_git_patch_headers(patch_text: &str) -> Vec<TurnFileEvidenceEvent> {
                 &mut current_new,
                 &mut rename_from,
                 &mut rename_to,
+                &mut section_lines,
             );
-        } else if let Some(rest) = line.strip_prefix("rename from ") {
+            section_lines.push(line);
+            continue;
+        }
+        section_lines.push(line);
+        if let Some(rest) = line.strip_prefix("rename from ") {
             rename_from = normalize_patch_path(rest);
         } else if let Some(rest) = line.strip_prefix("rename to ") {
             rename_to = normalize_patch_path(rest);
@@ -440,6 +469,7 @@ fn parse_git_patch_headers(patch_text: &str) -> Vec<TurnFileEvidenceEvent> {
         &mut current_new,
         &mut rename_from,
         &mut rename_to,
+        &mut section_lines,
     );
     out
 }
@@ -476,6 +506,7 @@ fn edit_evidence_from_v2_diffs(diffs: &[Value]) -> Vec<TurnFileEvidenceEvent> {
                                     .map(ToOwned::to_owned);
                                 out.push(TurnFileEvidenceEvent::Delete {
                                     path: p.to_string(),
+                                    unified_diff: None,
                                     deleted_text,
                                 });
                             }
@@ -494,6 +525,7 @@ fn edit_evidence_from_v2_diffs(diffs: &[Value]) -> Vec<TurnFileEvidenceEvent> {
                                 };
                                 out.push(TurnFileEvidenceEvent::Update {
                                     path: p.to_string(),
+                                    unified_diff: None,
                                     content_diff,
                                     replacement: None,
                                 });
@@ -507,6 +539,7 @@ fn edit_evidence_from_v2_diffs(diffs: &[Value]) -> Vec<TurnFileEvidenceEvent> {
                                 out.push(TurnFileEvidenceEvent::Move {
                                     path: old_p.to_string(),
                                     move_path: new_p.to_string(),
+                                    unified_diff: None,
                                 });
                             }
                         }

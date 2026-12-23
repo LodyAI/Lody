@@ -289,6 +289,229 @@ pub(crate) fn reconstruct_old_text_from_verified_pair(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HunkOp {
+    Context,
+    Remove,
+    Add,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedHunk {
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+    lines: Vec<(HunkOp, String)>,
+    old_has_trailing_newline: bool,
+    new_has_trailing_newline: bool,
+}
+
+fn parse_hunk_range(token: &str, prefix: char) -> Option<(usize, usize)> {
+    let body = token.strip_prefix(prefix)?;
+    if let Some((start_s, count_s)) = body.split_once(',') {
+        Some((start_s.parse().ok()?, count_s.parse().ok()?))
+    } else {
+        Some((body.parse().ok()?, 1))
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let (ranges, _) = rest.split_once(" @@")?;
+    let mut parts = ranges.split_whitespace();
+    let old_tok = parts.next()?;
+    let new_tok = parts.next()?;
+    let (_, old_count) = parse_hunk_range(old_tok, '-')?;
+    let (new_start, new_count) = parse_hunk_range(new_tok, '+')?;
+    Some((old_count, new_start, new_count))
+}
+
+fn parse_single_file_hunks(patch_text: &str) -> Option<Vec<ParsedHunk>> {
+    let mut hunks = Vec::new();
+    let mut lines = patch_text.lines().peekable();
+    let mut file_headers = 0usize;
+    while let Some(line) = lines.next() {
+        if line.starts_with("diff --git ") {
+            file_headers += 1;
+            if file_headers > 1 {
+                return None;
+            }
+            continue;
+        }
+        if !line.starts_with("@@ ") {
+            continue;
+        }
+        let (old_count, new_start, new_count) = parse_hunk_header(line)?;
+        let mut hunk_lines: Vec<(HunkOp, String)> = Vec::new();
+        let mut seen_old = 0usize;
+        let mut seen_new = 0usize;
+        let mut old_has_nl = true;
+        let mut new_has_nl = true;
+        let mut last_op: Option<HunkOp> = None;
+
+        while seen_old < old_count || seen_new < new_count {
+            let body_line = lines.next()?;
+            if body_line.starts_with("\\ No newline at end of file") {
+                match last_op {
+                    Some(HunkOp::Context) => {
+                        old_has_nl = false;
+                        new_has_nl = false;
+                    }
+                    Some(HunkOp::Remove) => old_has_nl = false,
+                    Some(HunkOp::Add) => new_has_nl = false,
+                    None => return None,
+                }
+                continue;
+            }
+            if let Some(rest) = body_line.strip_prefix(' ') {
+                seen_old += 1;
+                seen_new += 1;
+                last_op = Some(HunkOp::Context);
+                hunk_lines.push((HunkOp::Context, rest.to_string()));
+            } else if let Some(rest) = body_line.strip_prefix('-') {
+                seen_old += 1;
+                last_op = Some(HunkOp::Remove);
+                hunk_lines.push((HunkOp::Remove, rest.to_string()));
+            } else {
+                let rest = body_line.strip_prefix('+')?;
+                seen_new += 1;
+                last_op = Some(HunkOp::Add);
+                hunk_lines.push((HunkOp::Add, rest.to_string()));
+            }
+        }
+        while let Some(next_line) = lines.peek().copied() {
+            if next_line.starts_with("\\ No newline at end of file") {
+                lines.next();
+                match last_op {
+                    Some(HunkOp::Context) => {
+                        old_has_nl = false;
+                        new_has_nl = false;
+                    }
+                    Some(HunkOp::Remove) => old_has_nl = false,
+                    Some(HunkOp::Add) => new_has_nl = false,
+                    None => return None,
+                }
+            } else {
+                break;
+            }
+        }
+        if seen_old != old_count || seen_new != new_count {
+            return None;
+        }
+        hunks.push(ParsedHunk {
+            old_count,
+            new_start,
+            new_count,
+            lines: hunk_lines,
+            old_has_trailing_newline: old_has_nl,
+            new_has_trailing_newline: new_has_nl,
+        });
+    }
+    Some(hunks)
+}
+
+fn split_lines_preserve_trailing_newline(text: &str) -> (Vec<String>, bool) {
+    if text.is_empty() {
+        return (Vec::new(), false);
+    }
+    let has_nl = text.ends_with('\n');
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    (body.split('\n').map(ToOwned::to_owned).collect(), has_nl)
+}
+
+fn join_lines_with_trailing_newline(lines: &[String], has_nl: bool) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join("\n");
+    if has_nl {
+        out.push('\n');
+    }
+    out
+}
+
+/// Strictly reverse-applies a single-file unified diff against `current_text` (or `""` for
+/// deletes). Any hunk line mismatch or malformed header returns `None`.
+pub(crate) fn reconstruct_old_text_from_unified_diff(
+    is_delete: bool,
+    unified_diff: &str,
+    current_text: &str,
+    allow_pure_rename: bool,
+) -> Option<String> {
+    let hunks = parse_single_file_hunks(unified_diff)?;
+    if hunks.is_empty() {
+        if is_delete
+            && unified_diff
+                .lines()
+                .any(|l| l.starts_with("deleted file mode "))
+        {
+            return Some(String::new());
+        }
+        if !is_delete && allow_pure_rename {
+            let pure = unified_diff.trim().is_empty()
+                || unified_diff
+                    .lines()
+                    .any(|l| l.starts_with("similarity index 100%"))
+                || (unified_diff.lines().any(|l| l.starts_with("rename from "))
+                    && unified_diff.lines().any(|l| l.starts_with("rename to ")));
+            if pure {
+                return Some(current_text.to_string());
+            }
+        }
+        return None;
+    }
+
+    let base_text = if is_delete { "" } else { current_text };
+    let (mut doc_lines, mut doc_has_nl) = split_lines_preserve_trailing_newline(base_text);
+
+    for hunk in hunks.iter().rev() {
+        let start_idx = if hunk.new_count == 0 {
+            hunk.new_start
+        } else {
+            hunk.new_start.checked_sub(1)?
+        };
+        let end_idx = start_idx.checked_add(hunk.new_count)?;
+        if end_idx > doc_lines.len() {
+            return None;
+        }
+        let mut cursor = start_idx;
+        let mut restored_lines = Vec::with_capacity(hunk.old_count);
+        for (op, text) in &hunk.lines {
+            match op {
+                HunkOp::Context => {
+                    if doc_lines.get(cursor).map(String::as_str) != Some(text.as_str()) {
+                        return None;
+                    }
+                    cursor += 1;
+                    restored_lines.push(text.clone());
+                }
+                HunkOp::Add => {
+                    if doc_lines.get(cursor).map(String::as_str) != Some(text.as_str()) {
+                        return None;
+                    }
+                    cursor += 1;
+                }
+                HunkOp::Remove => {
+                    restored_lines.push(text.clone());
+                }
+            }
+        }
+        if cursor != end_idx {
+            return None;
+        }
+        let touches_eof = end_idx == doc_lines.len();
+        if touches_eof {
+            if hunk.new_count > 0 && doc_has_nl != hunk.new_has_trailing_newline {
+                return None;
+            }
+            doc_has_nl = hunk.old_has_trailing_newline;
+        }
+        doc_lines.splice(start_idx..end_idx, restored_lines);
+    }
+
+    Some(join_lines_with_trailing_newline(&doc_lines, doc_has_nl))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinalChangeKind {
     Add,
     Update,
@@ -307,14 +530,17 @@ enum FileStep {
     },
     Add,
     Update {
+        unified_diff: Option<String>,
         content_diff: Option<TurnFileReplacement>,
         replacement: Option<TurnFileReplacement>,
     },
     Delete {
+        unified_diff: Option<String>,
         deleted_text: Option<String>,
     },
     MoveFrom {
         dst_abs: PathBuf,
+        unified_diff: Option<String>,
     },
     MoveTo,
 }
@@ -387,14 +613,33 @@ fn reconstruct_old_text_from_steps(
             FileStep::Add | FileStep::MoveTo => {
                 cursor = Some(None);
             }
-            FileStep::Delete { deleted_text } => {
-                cursor = Some(Some(deleted_text.clone()?));
+            FileStep::Delete {
+                unified_diff,
+                deleted_text,
+            } => {
+                let restored = unified_diff
+                    .as_deref()
+                    .and_then(|patch| {
+                        reconstruct_old_text_from_unified_diff(true, patch, "", false)
+                    })
+                    .or_else(|| deleted_text.clone())?;
+                cursor = Some(Some(restored));
             }
-            FileStep::MoveFrom { dst_abs } => {
+            FileStep::MoveFrom {
+                dst_abs,
+                unified_diff,
+            } => {
                 let dst_text = read_disk_file_state(dst_abs)??;
-                cursor = Some(Some(dst_text));
+                let restored = match unified_diff.as_deref() {
+                    Some(patch) => {
+                        reconstruct_old_text_from_unified_diff(false, patch, &dst_text, true)?
+                    }
+                    None => dst_text,
+                };
+                cursor = Some(Some(restored));
             }
             FileStep::Update {
+                unified_diff,
                 content_diff,
                 replacement,
             } => {
@@ -402,6 +647,11 @@ fn reconstruct_old_text_from_steps(
                 let restored = content_diff
                     .as_ref()
                     .and_then(|p| reconstruct_old_text_from_verified_pair(cur, p))
+                    .or_else(|| {
+                        unified_diff.as_deref().and_then(|patch| {
+                            reconstruct_old_text_from_unified_diff(false, patch, cur, false)
+                        })
+                    })
                     .or_else(|| {
                         replacement
                             .as_ref()
@@ -501,6 +751,7 @@ pub(crate) fn capture_turn_snapshot_with_evidence(
             }
             TurnFileEvidenceEvent::Update {
                 path,
+                unified_diff,
                 content_diff,
                 replacement,
             } => {
@@ -509,24 +760,34 @@ pub(crate) fn capture_turn_snapshot_with_evidence(
                         resolved,
                         FinalChangeKind::Update,
                         FileStep::Update {
+                            unified_diff: unified_diff.clone(),
                             content_diff: content_diff.clone(),
                             replacement: replacement.clone(),
                         },
                     );
                 }
             }
-            TurnFileEvidenceEvent::Delete { path, deleted_text } => {
+            TurnFileEvidenceEvent::Delete {
+                path,
+                unified_diff,
+                deleted_text,
+            } => {
                 if let Some(resolved) = resolve_evidence_path(roots, path) {
                     record(
                         resolved,
                         FinalChangeKind::Delete,
                         FileStep::Delete {
+                            unified_diff: unified_diff.clone(),
                             deleted_text: deleted_text.clone(),
                         },
                     );
                 }
             }
-            TurnFileEvidenceEvent::Move { path, move_path } => {
+            TurnFileEvidenceEvent::Move {
+                path,
+                move_path,
+                unified_diff,
+            } => {
                 let src = resolve_evidence_path(roots, path);
                 let dst = resolve_evidence_path(roots, move_path);
                 match (src, dst) {
@@ -535,7 +796,10 @@ pub(crate) fn capture_turn_snapshot_with_evidence(
                         record(
                             old_r,
                             FinalChangeKind::Delete,
-                            FileStep::MoveFrom { dst_abs },
+                            FileStep::MoveFrom {
+                                dst_abs,
+                                unified_diff: unified_diff.clone(),
+                            },
                         );
                         record(new_r, FinalChangeKind::Add, FileStep::MoveTo);
                     }
@@ -546,7 +810,10 @@ pub(crate) fn capture_turn_snapshot_with_evidence(
                         record(
                             old_r,
                             FinalChangeKind::Delete,
-                            FileStep::Delete { deleted_text: None },
+                            FileStep::Delete {
+                                unified_diff: unified_diff.clone(),
+                                deleted_text: None,
+                            },
                         );
                     }
                     (Some(same_r), Some(_)) => {
@@ -554,6 +821,7 @@ pub(crate) fn capture_turn_snapshot_with_evidence(
                             same_r,
                             FinalChangeKind::Update,
                             FileStep::Update {
+                                unified_diff: unified_diff.clone(),
                                 content_diff: None,
                                 replacement: None,
                             },
