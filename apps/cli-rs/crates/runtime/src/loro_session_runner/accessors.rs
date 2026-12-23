@@ -432,7 +432,6 @@ impl LoroSessionRunner {
         is_roost: bool,
     ) -> (
         Option<serde_json::Value>,
-        Option<serde_json::Value>,
         Option<serde_json::Map<String, serde_json::Value>>,
     ) {
         let dp = Arc::clone(&self.data_plane);
@@ -460,7 +459,7 @@ impl LoroSessionRunner {
             (raw_entry, meta_fields)
         })
         .await
-        .unwrap_or((None, None, None))
+        .unwrap_or((None, None))
     }
 
     pub(crate) fn data_dir(&self) -> Option<&Path> {
