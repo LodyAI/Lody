@@ -54,8 +54,8 @@ describe('local Roost history writes', () => {
     const seed = new Uint8Array(32).fill(74);
     const options = {
       dbPath: join(directory, 'history.db'),
-      seed,
-      allowedOwners: [Identity.fromSeed(seed).owner()],
+      owner: Identity.fromLegacySeed(seed).owner(),
+      allowedOwners: [Identity.fromLegacySeed(seed).owner()],
       maxQueuedRequests: 16,
       maxQueuedBytes: 8 * 1024 * 1024,
     };
@@ -126,8 +126,8 @@ describe('local Roost history writes', () => {
       const seed = new Uint8Array(32).fill(73);
       const options = {
         dbPath: join(directory, 'history.db'),
-        seed,
-        allowedOwners: [Identity.fromSeed(seed).owner()],
+        owner: Identity.fromLegacySeed(seed).owner(),
+        allowedOwners: [Identity.fromLegacySeed(seed).owner()],
         maxQueuedRequests: 16,
         maxQueuedBytes: 8 * 1024 * 1024,
       };
@@ -326,10 +326,10 @@ describe('local Roost history writes', () => {
     ]);
     const directory = await mkdtemp(join(tmpdir(), 'lody-roost-writes-'));
     const seed = new Uint8Array(32).fill(9);
-    const owner = Identity.fromSeed(seed).owner();
+    const owner = Identity.fromLegacySeed(seed).owner();
     const client = new RoostNativeClient({
       dbPath: join(directory, 'history.db'),
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [owner],
       clockMs: 1_700_000_000_000n,
       maxQueuedRequests: 16,
@@ -416,11 +416,11 @@ it('recovers verified native change intervals and refuses a missing interval aft
   const { RoostNativeClient } = await import('@loro-dev/roost-node');
   const directory = await mkdtemp(join(tmpdir(), 'lody-roost-changes-'));
   const seed = new Uint8Array(32).fill(17);
-  const owner = Identity.fromSeed(seed).owner();
+  const owner = Identity.fromLegacySeed(seed).owner();
   const dbPath = join(directory, 'history.db');
   let client = new RoostNativeClient({
     dbPath,
-    seed,
+    owner: Identity.fromLegacySeed(seed).owner(),
     allowedOwners: [owner],
     clockMs: 1_700_000_000_000n,
     maxQueuedRequests: 16,
@@ -452,7 +452,7 @@ it('recovers verified native change intervals and refuses a missing interval aft
     await client.close();
     client = new RoostNativeClient({
       dbPath,
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [owner],
       clockMs: 1_700_000_000_000n,
       maxQueuedRequests: 16,
@@ -549,8 +549,8 @@ describe('Production Roost compact renderer receipts', () => {
     const directory = await mkdtemp(join(tmpdir(), 'lody-renderer-receipts-'));
     const options = {
       dbPath: join(directory, 'renderer-receipts.db'),
-      seed,
-      allowedOwners: [Identity.fromSeed(seed).owner()],
+      owner: Identity.fromLegacySeed(seed).owner(),
+      allowedOwners: [Identity.fromLegacySeed(seed).owner()],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     };
@@ -683,10 +683,10 @@ it('stages all content operations exactly like Native, including Unicode and own
   const { RoostNativeClient } = await import('@loro-dev/roost-node');
   const directory = await mkdtemp(join(tmpdir(), 'lody-roost-staging-'));
   const seed = new Uint8Array(32).fill(39),
-    owner = Identity.fromSeed(seed).owner();
+    owner = Identity.fromLegacySeed(seed).owner();
   const options = {
     dbPath: join(directory, 'history.db'),
-    seed,
+    owner: Identity.fromLegacySeed(seed).owner(),
     allowedOwners: [owner],
     maxQueuedRequests: 16,
     maxQueuedBytes: 8 * 1024 * 1024,
@@ -823,8 +823,8 @@ describe('local Roost release-candidate binding', () => {
     const directory = await mkdtemp(join(tmpdir(), 'lody-roost-multiwriter-'));
     const seedB = new Uint8Array(32).fill(42);
     const seedC = new Uint8Array(32).fill(43);
-    const ownerB = Identity.fromSeed(seedB).owner();
-    const ownerC = Identity.fromSeed(seedC).owner();
+    const ownerB = Identity.fromLegacySeed(seedB).owner();
+    const ownerC = Identity.fromLegacySeed(seedC).owner();
     const sessionId = 'multiwriter-session' as import('@lody/shared').SessionId;
     const streamId = `lody-session:${sessionId}`;
 
@@ -833,7 +833,7 @@ describe('local Roost release-candidate binding', () => {
     const makeClient = (name: string, seed: Uint8Array, clockMs: bigint) =>
       new RoostNativeClient({
         dbPath: join(directory, `${name}.db`),
-        seed,
+        owner: Identity.fromLegacySeed(seed).owner(),
         allowedOwners: 'any',
         clockMs,
         maxQueuedRequests: 32,
@@ -1129,18 +1129,15 @@ describe('local Roost release-candidate binding', () => {
           items: [{ type: 'text', text: 'bulk-0' }],
           fileDiff: [],
         },
-        ...Array.from(
-          { length: 31 },
-          (_, idx): SessionHistoryInput => ({
-            id: `bulk-a-${String(idx + 1).padStart(2, '0')}`,
-            role: 'assistant',
-            userTurnId: bulkStart,
-            timestamp: `2026-11-01T00:01:${String(idx + 1).padStart(2, '0')}.000Z`,
-            finished: true,
-            items: [{ type: 'text', text: `bulk-reply-${idx + 1}` }],
-            fileDiff: [],
-          })
-        ),
+        ...Array.from({ length: 31 }, (_, idx): SessionHistoryInput => ({
+          id: `bulk-a-${String(idx + 1).padStart(2, '0')}`,
+          role: 'assistant',
+          userTurnId: bulkStart,
+          timestamp: `2026-11-01T00:01:${String(idx + 1).padStart(2, '0')}.000Z`,
+          finished: true,
+          items: [{ type: 'text', text: `bulk-reply-${idx + 1}` }],
+          fileDiff: [],
+        })),
       ];
       for (const turn of bulkTurns) {
         await backendA.appendHistoryTurn(turn);
@@ -1435,8 +1432,8 @@ describe('local Roost release-candidate binding', () => {
     const directory = await mkdtemp(join(tmpdir(), 'lody-roost-crosspage-dup-'));
     const seedB = new Uint8Array(32).fill(52);
     const seedC = new Uint8Array(32).fill(53);
-    const ownerB = Identity.fromSeed(seedB).owner();
-    const ownerC = Identity.fromSeed(seedC).owner();
+    const ownerB = Identity.fromLegacySeed(seedB).owner();
+    const ownerC = Identity.fromLegacySeed(seedC).owner();
     const sessionId = 'crosspage-dup-session' as import('@lody/shared').SessionId;
     const streamId = `lody-session:${sessionId}`;
 
@@ -1444,7 +1441,7 @@ describe('local Roost release-candidate binding', () => {
     const nowMs = BigInt(Date.now());
     const clientB = new RoostNativeClient({
       dbPath: join(directory, 'writer-b.db'),
-      seed: seedB,
+      owner: Identity.fromLegacySeed(seedB).owner(),
       allowedOwners: 'any',
       clockMs: nowMs - 60_000n,
       maxQueuedRequests: 32,
@@ -1452,7 +1449,7 @@ describe('local Roost release-candidate binding', () => {
     });
     const clientC = new RoostNativeClient({
       dbPath: join(directory, 'writer-c.db'),
-      seed: seedC,
+      owner: Identity.fromLegacySeed(seedC).owner(),
       allowedOwners: 'any',
       clockMs: nowMs + 60_000n,
       maxQueuedRequests: 32,
@@ -1589,14 +1586,14 @@ describe('local Roost release-candidate binding', () => {
     ]);
     const directory = await mkdtemp(join(tmpdir(), 'lody-roost-batch-order-'));
     const seedB = new Uint8Array(32).fill(62);
-    const ownerB = Identity.fromSeed(seedB).owner();
+    const ownerB = Identity.fromLegacySeed(seedB).owner();
     const sessionId = 'batch-order-sync-session' as import('@lody/shared').SessionId;
     const streamId = `lody-session:${sessionId}`;
 
     installRoostNodeSessionBackend({ dbPath: join(directory, 'writer-a.db') });
     const clientB = new RoostNativeClient({
       dbPath: join(directory, 'writer-b.db'),
-      seed: seedB,
+      owner: Identity.fromLegacySeed(seedB).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,

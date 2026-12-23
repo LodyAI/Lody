@@ -228,14 +228,14 @@ impl ClientHostBridge for TestHostBridge {
 
 struct PlaintextE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    writer_seed: [u8; 32],
+    owner: [u8; 32],
 }
 
 impl PlaintextE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
-            writer_seed: seed,
+            owner,
         }
     }
 
@@ -281,8 +281,8 @@ impl ClientE2eeEngine for PlaintextE2eeEngine {
         Ok(bytes.to_vec())
     }
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        if method == "lodyInternal/roostWriterOwner" {
+            return Ok(json!({ "ownerB64": STANDARD.encode(self.owner) }));
         }
         Err(PortError::capability_unavailable(method))
     }
@@ -357,7 +357,7 @@ async fn attach_workspace(runtime: &LodyClientRuntime, ws: &WorkspaceId) {
 
 async fn seal_roost_turn(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -388,7 +388,7 @@ async fn seal_roost_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )

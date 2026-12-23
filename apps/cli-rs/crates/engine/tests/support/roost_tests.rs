@@ -110,6 +110,17 @@ fn sync_roost_room_via_export_import(
     );
 }
 
+/// The expected value comes from Node's `crypto`: the Ed25519 public key of
+/// `sha256("lody/roost-writer-seed/v1\0machine-1")`, which wire v1 daemons wrote as owner.
+#[test]
+fn daemon_roost_owner_stays_the_wire_v1_public_key() {
+    let hub = LoroEngineHub::in_memory(MachineId("machine-1".to_string()));
+    assert_eq!(
+        roost_owner_hex(hub.roost_owner_b64()).expect("owner hex"),
+        "90fe79b7e08ab1772af2a81183bb0bf83f1abb04ee36c0ad3fff0d4f327c58df"
+    );
+}
+
 #[test]
 #[ignore = "requires TS-generated fixture; run node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --roundtrip"]
 fn ts_3878436b5_real_fixture_projects_identically_in_rust() {
@@ -332,7 +343,7 @@ fn legacy_session_history_and_completed_queued_turn_are_retained_without_redispa
         hub_old
             .ensure_room(&ws, &legacy_room, BTreeMap::new())
             .expect("ensure legacy room");
-        let old_seed = hub_old.roost_writer_seed_b64().to_string();
+        let old_owner_b64 = hub_old.roost_owner_b64().to_string();
 
         let old_user = json!({
             "id": queued_turn_id,
@@ -354,7 +365,7 @@ fn legacy_session_history_and_completed_queued_turn_are_retained_without_redispa
             &hub_old,
             &ws,
             &legacy_room,
-            &old_seed,
+            &old_owner_b64,
             vec![RoostBatchWrite::Create {
                 parents: Vec::new(),
                 content_json: json!({ "rawEntry": old_user }).to_string(),
@@ -365,7 +376,7 @@ fn legacy_session_history_and_completed_queued_turn_are_retained_without_redispa
             &hub_old,
             &ws,
             &legacy_room,
-            &old_seed,
+            &old_owner_b64,
             vec![RoostBatchWrite::Create {
                 parents: Vec::new(),
                 content_json: json!({ "rawEntry": old_asst }).to_string(),
@@ -458,8 +469,8 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
     hub_a
         .ensure_room(&ws, &room, BTreeMap::new())
         .expect("ensure peer a room");
-    let seed_a = hub_a.roost_writer_seed_b64().to_string();
-    let owner_a_hex = derive_roost_owner_hex(&seed_a).expect("peer a owner");
+    let owner_b64_a = hub_a.roost_owner_b64().to_string();
+    let owner_a_hex = roost_owner_hex(&owner_b64_a).expect("peer a owner");
 
     let user_entry = json!({
         "id": "u-a-1",
@@ -473,7 +484,7 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
         hub: &hub_a,
         workspace_id: &ws,
         room: &room,
-        seed: &seed_a,
+        owner_b64: &owner_b64_a,
     };
     let (u_turn_id, _, u_sealed) =
         create_lody_turn(writer_a, "u-a-1", "primary", Vec::new(), &user_entry, true)
@@ -522,7 +533,7 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
         &hub_a,
         &ws,
         &room,
-        &seed_a,
+        &owner_b64_a,
         vec![
             RoostBatchWrite::CreateOnce {
                 key_b64: perm_key.clone(),
@@ -635,7 +646,7 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
         &hub_a,
         &ws,
         &room,
-        &seed_a,
+        &owner_b64_a,
         vec![
             RoostBatchWrite::CreateOnce {
                 key_b64: sup_key.clone(),
@@ -964,7 +975,7 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
     hub_src
         .ensure_room(&ws, &room, BTreeMap::new())
         .expect("ensure src room");
-    let seed = hub_src.roost_writer_seed_b64().to_string();
+    let owner_b64 = hub_src.roost_owner_b64().to_string();
 
     let mut primary_writes = Vec::with_capacity(550 * 2);
     for i in 0..550usize {
@@ -988,7 +999,7 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
             expected_next_seq: 1,
         });
     }
-    execute_batch(&hub_src, &ws, &room, &seed, primary_writes).expect("seed 550 primaries");
+    execute_batch(&hub_src, &ws, &room, &owner_b64, primary_writes).expect("seed 550 primaries");
 
     let sealed_primaries = collect_room_sealed_primaries(&hub_src, &ws, &room);
     assert_eq!(sealed_primaries.len(), 550);
@@ -1026,7 +1037,7 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
             expected_next_seq: 1,
         });
     }
-    execute_batch(&hub_src, &ws, &room, &seed, sup_writes).expect("seed 40 supersessions");
+    execute_batch(&hub_src, &ws, &room, &owner_b64, sup_writes).expect("seed 40 supersessions");
 
     sync_roost_room_via_export_import(&hub_src, &hub_dst, &ws, &room);
     assert!(matches!(
@@ -1096,7 +1107,7 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
     hub_big_src
         .ensure_room(&big_ws, &big_room, BTreeMap::new())
         .expect("ensure big src room");
-    let big_seed = hub_big_src.roost_writer_seed_b64().to_string();
+    let big_owner_b64 = hub_big_src.roost_owner_b64().to_string();
 
     let mut big_primaries = Vec::with_capacity(520 * 2);
     for i in 0..520usize {
@@ -1120,8 +1131,14 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
             expected_next_seq: 1,
         });
     }
-    execute_batch(&hub_big_src, &big_ws, &big_room, &big_seed, big_primaries)
-        .expect("seed 520 big primaries");
+    execute_batch(
+        &hub_big_src,
+        &big_ws,
+        &big_room,
+        &big_owner_b64,
+        big_primaries,
+    )
+    .expect("seed 520 big primaries");
     let big_sealed = collect_room_sealed_primaries(&hub_big_src, &big_ws, &big_room);
     assert_eq!(big_sealed.len(), 520);
 
@@ -1148,7 +1165,7 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
         &hub_big_src,
         &big_ws,
         &big_room,
-        &big_seed,
+        &big_owner_b64,
         vec![
             RoostBatchWrite::CreateOnce {
                 key_b64: giant_key.clone(),
@@ -1209,13 +1226,13 @@ fn envelope_primary_without_content_id_projects_business_id_across_state_permiss
     hub_a
         .ensure_room(&ws, &room, BTreeMap::new())
         .expect("ensure room a");
-    let seed_a = hub_a.roost_writer_seed_b64().to_string();
-    let owner_a_hex = derive_roost_owner_hex(&seed_a).expect("owner a hex");
+    let owner_b64_a = hub_a.roost_owner_b64().to_string();
+    let owner_a_hex = roost_owner_hex(&owner_b64_a).expect("owner a hex");
     let writer_a = RoostRoomWriter {
         hub: &hub_a,
         workspace_id: &ws,
         room: &room,
-        seed: &seed_a,
+        owner_b64: &owner_b64_a,
     };
 
     // Native/TS primaries omit `id` in envelope content and store it on `lodyHistory.businessId`.
@@ -1284,7 +1301,7 @@ fn envelope_primary_without_content_id_projects_business_id_across_state_permiss
         &hub_a,
         &ws,
         &room,
-        &seed_a,
+        &owner_b64_a,
         vec![
             RoostBatchWrite::CreateOnce {
                 key_b64: perm_key.clone(),
@@ -1520,8 +1537,8 @@ fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_an
     hub.ensure_room(&ws, &room, BTreeMap::new())
         .expect("ensure canonical room");
 
-    let seed = hub.roost_writer_seed_b64().to_string();
-    let owner_hex = derive_roost_owner_hex(&seed).expect("owner hex");
+    let owner_b64 = hub.roost_owner_b64().to_string();
+    let owner_hex = roost_owner_hex(&owner_b64).expect("owner hex");
     let legacy_raw = json!({
         "lodyTurnId": "legacy-lody-1",
         "role": "user",
@@ -1534,7 +1551,7 @@ fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_an
         &hub,
         &ws,
         &room,
-        &seed,
+        &owner_b64,
         vec![RoostBatchWrite::Create {
             parents: Vec::new(),
             content_json: legacy_raw.to_string(),
@@ -1546,7 +1563,7 @@ fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_an
             hub: &hub,
             workspace_id: &ws,
             room: &room,
-            seed: &seed,
+            owner_b64: &owner_b64,
         },
         &legacy_turn_id,
         seq_1,
@@ -1587,7 +1604,7 @@ fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_an
             hub: &hub,
             workspace_id: &ws,
             room: &room,
-            seed: &seed,
+            owner_b64: &owner_b64,
         },
         "legacy-lody-1",
         &format!("state:{legacy_turn_id}:{owner_hex}:bad"),

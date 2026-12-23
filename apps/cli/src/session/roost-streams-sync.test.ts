@@ -272,10 +272,10 @@ function createFakeStreamServer(baseUrl = 'https://streams.invalid'): FakeStream
 
 async function openNativeOwner(dbPath: string, seedByte: number): Promise<RoostStreamsSyncOwner> {
   const seed = new Uint8Array(32).fill(seedByte);
-  const owner = Identity.fromSeed(seed).owner();
+  const owner = Identity.fromLegacySeed(seed).owner();
   const client = new RoostNativeClient({
     dbPath,
-    seed,
+    owner: Identity.fromLegacySeed(seed).owner(),
     allowedOwners: 'any',
     maxQueuedRequests: 32,
     maxQueuedBytes: 8 * 1024 * 1024,
@@ -463,6 +463,70 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
         expect(getOffsets[0]).toBe(savedNextOffset);
       } finally {
         await sync2.close();
+      }
+    });
+  });
+
+  it('downloads a stream again when its saved progress predates the wire version it now reads', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const cursorKey = {
+        table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
+        key: roostStreamsSyncRemoteId('lody', physicalStreamId),
+      };
+      const syncOnce = async (owner: RoostStreamsSyncOwner) => {
+        const sync = new RoostStreamsSyncLegacy({
+          workspaceId,
+          streamsBaseUrl: server.baseUrl,
+          webSocketEnabled: false,
+          auth: () => Effect.succeed('tok-progress'),
+          isOwned: async () => true,
+          acquireOwner: async () => ({ ...owner, release: async () => {} }),
+          resolveLocalStream: async () => localStreamId,
+          fetch: server.fetch,
+          logger: getDefaultLogger(),
+          idleUnsubscribeMs: 0,
+        });
+        try {
+          await expect(sync.syncSession(sessionId)).resolves.toBe(true);
+        } finally {
+          await sync.close();
+        }
+      };
+
+      const writer = await openNativeOwner(join(dir, 'writer.sqlite3'), 34);
+      const upgraded = await openNativeOwner(join(dir, 'upgraded.sqlite3'), 35);
+      try {
+        const writerStream = writer.client.stream(localStreamId);
+        const created = await writerStream.create([], JSON.stringify({ from: 'newer-device' }));
+        await syncOnce(writer);
+        const [saved] = await writerStream.readIndex([cursorKey]);
+        const progress = JSON.parse(new TextDecoder().decode(saved!)) as Record<string, unknown>;
+
+        // An SDK that cannot read a frame drops it and still moves the cursor past it, so the older
+        // build leaves this state: progress at the end of the stream, and no turn.
+        const upgradedStream = upgraded.client.stream(localStreamId);
+        const older = new TextEncoder().encode(JSON.stringify({ ...progress, version: 1 }));
+        expect(
+          await upgradedStream.compareAndWriteIndex(
+            [{ ...cursorKey, value: null }],
+            [{ ...cursorKey, value: older }]
+          )
+        ).toBe(true);
+
+        await syncOnce(upgraded);
+        const read = await upgradedStream.readTurn(created.updates[0]!.turnId);
+        expect(read.kind === 'found' && JSON.parse(read.turn.contentJson)).toEqual({
+          from: 'newer-device',
+        });
+
+        // The new progress is trusted: the next sync resumes instead of downloading again.
+        server.requests.length = 0;
+        await syncOnce(upgraded);
+        expect(server.requests.map((request) => request.offset)).not.toContain('-1');
+      } finally {
+        await Promise.all([writer.release(), upgraded.release()]);
       }
     });
   });
@@ -2255,7 +2319,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
     });
   });
 
-  it('verifies Ed25519 seals bidirectionally between browser/peer, CLI owner, and CLI remote-read on {workspaceId}:sh:{sessionId}', async () => {
+  it('verifies seals bidirectionally between browser/peer, CLI owner, and CLI remote-read on {workspaceId}:sh:{sessionId}', async () => {
     await withTempDir(async (dir) => {
       const server = createFakeStreamServer();
       const peer = await openNativeOwner(join(dir, 'peer.sqlite3'), 91);
@@ -2452,7 +2516,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       const seed = new Uint8Array(32).fill(seedByte);
       const client = new RoostNativeClient({
         dbPath,
-        seed,
+        owner: Identity.fromLegacySeed(seed).owner(),
         allowedOwners: 'any',
         maxQueuedRequests: 32,
         maxQueuedBytes: 40 * 1024 * 1024,
@@ -2460,7 +2524,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       await client.ready;
       return {
         client,
-        owner: Identity.fromSeed(seed).owner(),
+        owner: Identity.fromLegacySeed(seed).owner(),
         release: () => client.close(),
       };
     };
@@ -3367,13 +3431,13 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
     const daemonSeed = new Uint8Array(32).fill(61);
     const daemonClient = new RoostNativeClient({
       dbPath: daemonHistoryDbPath,
-      seed: daemonSeed,
+      owner: Identity.fromLegacySeed(daemonSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 40 * 1024 * 1024,
     });
     await daemonClient.ready;
-    const daemonOwner = Identity.fromSeed(daemonSeed).owner();
+    const daemonOwner = Identity.fromLegacySeed(daemonSeed).owner();
     const daemonSync = new RoostStreamsSyncLegacy({
       workspaceId,
       streamsBaseUrl: server.baseUrl,

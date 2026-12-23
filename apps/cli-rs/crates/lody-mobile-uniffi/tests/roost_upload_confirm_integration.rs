@@ -387,14 +387,14 @@ impl ClientHostBridge for TestHostBridge {
 
 struct PlaintextE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    writer_seed: [u8; 32],
+    owner: [u8; 32],
 }
 
 impl PlaintextE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
-            writer_seed: seed,
+            owner,
         }
     }
 
@@ -443,8 +443,8 @@ impl ClientE2eeEngine for PlaintextE2eeEngine {
         Ok(bytes.to_vec())
     }
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        if method == "lodyInternal/roostWriterOwner" {
+            return Ok(json!({ "ownerB64": STANDARD.encode(self.owner) }));
         }
         Err(PortError::capability_unavailable(method))
     }
@@ -476,7 +476,7 @@ async fn start_plaintext_runtime(
     dir: &std::path::Path,
     streams_url: Option<String>,
     cloud: Option<Arc<SimStreamsCloud>>,
-    seed: [u8; 32],
+    owner: [u8; 32],
     now_ms: u64,
     rpc: Arc<RecordingRpcPort>,
 ) -> (
@@ -493,7 +493,7 @@ async fn start_plaintext_runtime(
         None => RepoEngine::open_dir(dir).expect("open real RepoEngine"),
     };
     let client = engine.connect_in_process(ClientOptions::default());
-    let e2ee = Arc::new(PlaintextE2eeEngine::new(seed));
+    let e2ee = Arc::new(PlaintextE2eeEngine::new(owner));
     let profile = test_profile(streams_url);
     let bridge = Arc::new(TestHostBridge {
         rpc,
@@ -616,7 +616,7 @@ async fn load_session_meta_fields(
 
 async fn seal_roost_turn(
     roost: &RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -649,7 +649,7 @@ async fn seal_roost_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1645,19 +1645,17 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
             .into_namespace_config(None);
         let ns = client.namespace(&ws.0, ns_cfg);
 
-        // Fetch the client's REAL Roost writer seed for locally-authored turns.
-        let seed_reply = e2ee
-            .execute_s5_rpc("lodyInternal/roostWriterSeed", json!({}))
+        // Fetch the client's REAL Roost owner for locally-authored turns.
+        let owner_reply = e2ee
+            .execute_s5_rpc("lodyInternal/roostWriterOwner", json!({}))
             .await
-            .expect("load real roost writer seed");
-        let local_seed_bytes = STANDARD
-            .decode(seed_reply["seedB64"].as_str().expect("seedB64"))
-            .expect("decode local seed");
-        let local_seed: [u8; 32] = local_seed_bytes
-            .try_into()
-            .expect("32-byte local writer seed");
-        let daemon_seed = [0x44u8; 32];
-        let spoof_seed = [0x99u8; 32];
+            .expect("load real roost owner");
+        let local_owner_bytes = STANDARD
+            .decode(owner_reply["ownerB64"].as_str().expect("ownerB64"))
+            .expect("decode local owner");
+        let local_owner: [u8; 32] = local_owner_bytes.try_into().expect("32-byte local owner");
+        let daemon_owner = [0x44u8; 32];
+        let spoof_owner = [0x99u8; 32];
 
         seed_machine(
             &ns,
@@ -1724,7 +1722,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
         // (a) Early pending user turn `u-early`.
         let _ = seal_roost_turn(
             &roost,
-            daemon_seed,
+            daemon_owner,
             "message",
             "u-early",
             "primary",
@@ -1742,7 +1740,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
         // (b) Early assistant turn `a-early-1` with genuine permission `req-early-1` (WITH entryId).
         let _ = seal_roost_turn(
             &roost,
-            daemon_seed,
+            daemon_owner,
             "message",
             "a-early-1",
             "primary",
@@ -1770,7 +1768,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
         // (c) Early assistant turn `a-early-2` with genuine permission `req-early-2` (WITHOUT entryId).
         let _ = seal_roost_turn(
             &roost,
-            daemon_seed,
+            daemon_owner,
             "message",
             "a-early-2",
             "primary",
@@ -1798,7 +1796,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
         // (d) Early proposal `p-early` with genuine role proposal + schedule edit proposal.
         let _ = seal_roost_turn(
             &roost,
-            daemon_seed,
+            daemon_owner,
             "message",
             "p-early",
             "primary",
@@ -1846,7 +1844,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
         // (e) Early superseded user turn `u-superseded`.
         let (sup_target_tid, _, sup_target_hash) = seal_roost_turn(
             &roost,
-            daemon_seed,
+            daemon_owner,
             "message",
             "u-superseded",
             "primary",
@@ -1862,7 +1860,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
         .await;
         let _ = seal_roost_turn(
             &roost,
-            daemon_seed,
+            daemon_owner,
             "supersession",
             "sup-early",
             "supersession",
@@ -1877,7 +1875,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
         // (f) Early locally-sealed user turn `u-unconfirmed` recorded in `lody_mc_supp_v1` (Trap #3!).
         let (unconfirmed_tid, _, _) = seal_roost_turn(
             &roost,
-            local_seed,
+            local_owner,
             "message",
             "u-unconfirmed",
             "primary",
@@ -1897,7 +1895,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
             let biz = format!("filler-{idx:03}");
             let _ = seal_roost_turn(
                 &roost,
-                daemon_seed,
+                daemon_owner,
                 "message",
                 &biz,
                 "primary",
@@ -1914,10 +1912,10 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
             .await;
         }
 
-        // 3. Append spoofed duplicate `businessId` primaries AT THE TAIL by `spoof_seed`!
+        // 3. Append spoofed duplicate `businessId` primaries AT THE TAIL by `spoof_owner`!
         let _ = seal_roost_turn(
             &roost,
-            spoof_seed,
+            spoof_owner,
             "message",
             "u-early",
             "primary",
@@ -1937,7 +1935,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
         ] {
             let _ = seal_roost_turn(
                 &roost,
-                spoof_seed,
+                spoof_owner,
                 "message",
                 biz,
                 "primary",
@@ -1964,7 +1962,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
         }
         let _ = seal_roost_turn(
             &roost,
-            spoof_seed,
+            spoof_owner,
             "message",
             "p-early",
             "primary",
@@ -2198,7 +2196,7 @@ fn cross_page_anti_hijack_over_128_turns_in_encrypted_workspace() {
         // so `confirm_room_upload_bounded([roost, doc])` observes the transient fault cleanly.
         let _ = seal_roost_turn(
             &roost,
-            local_seed,
+            local_owner,
             "message",
             "u-unpushed-trigger",
             "primary",
@@ -2690,10 +2688,10 @@ fn retry_roost_pending_input_clears_suppression_and_guards_ambiguous_states() {
 
         // Settle `u-supp-1` with a real daemon assistant reply (also yielding `daemon_owner` 64-hex)
         // + canonical `state:{primary_32hex}:{owner_64hex}:1` patch so `send2` goes direct to Roost.
-        let daemon_seed = [0x63u8; 32];
+        let daemon_owner_id = [0x63u8; 32];
         let (_, daemon_owner, _) = seal_roost_turn(
             &roost,
-            daemon_seed,
+            daemon_owner_id,
             "message",
             "a-supp-1",
             "primary",
@@ -2711,7 +2709,7 @@ fn retry_roost_pending_input_clears_suppression_and_guards_ambiguous_states() {
         .await;
         let _ = seal_roost_turn(
             &roost,
-            daemon_seed,
+            daemon_owner_id,
             "message",
             "u-supp-1",
             &format!("state:{t1_hex}:{daemon_owner}:1"),
@@ -2796,7 +2794,7 @@ fn retry_roost_pending_input_clears_suppression_and_guards_ambiguous_states() {
         // Simulate server already acknowledging `u-supp-2` via daemon `state:handled` patch.
         let _ = seal_roost_turn(
             &roost,
-            daemon_seed,
+            daemon_owner_id,
             "message",
             "u-supp-2",
             &format!("state:{t2_hex}:{daemon_owner}:1"),
@@ -2884,7 +2882,7 @@ fn retry_roost_pending_input_clears_suppression_and_guards_ambiguous_states() {
         ] {
             let _ = seal_roost_turn(
                 &roost,
-                daemon_seed,
+                daemon_owner_id,
                 "message",
                 biz_id,
                 "primary",

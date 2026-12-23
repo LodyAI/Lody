@@ -397,7 +397,7 @@ fn rpc_parity_journey() {
             json!({ "domain": "session", "action": "resolve_permission",
                     "workspace_id": ws, "session_id": sid_perm, "payload": {
                         "requestId": request_id, "optionId": "allow-once",
-                        "writerSeedB64": seed, "ownerHex": "ab".repeat(32),
+                        "ownerB64": seed, "ownerHex": "ab".repeat(32),
                         "assistantId": "assistant-roost-seal" } }),
         );
         let rejected = matches!(
