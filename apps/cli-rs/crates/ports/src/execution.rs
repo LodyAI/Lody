@@ -816,6 +816,11 @@ pub trait AcpSessionPort: Send + Sync {
     fn cancel_subagent(&self, _task_id: &str) -> PortResult<()> {
         Err(PortError::capability_unavailable("subagentCancel"))
     }
+    /// Deletes an ephemeral session (such as title generation) when the agent advertises
+    /// `sessionCapabilities.delete`. Returns `Ok(false)` without sending a request otherwise.
+    fn delete_session(&self) -> PortResult<bool> {
+        Ok(false)
+    }
     fn terminate(&self) -> PortResult<()>;
     /// Returns the OS PID of the underlying ACP child process when still managed by this port.
     fn process_id(&self) -> Option<u32> {

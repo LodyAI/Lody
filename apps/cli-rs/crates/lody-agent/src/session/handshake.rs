@@ -26,6 +26,7 @@ pub struct NegotiatedAcpCapabilities {
     pub auth_methods: Vec<AcpAuthMethodSummary>,
     pub options_probe: bool,
     pub session_fork: bool,
+    pub session_delete: bool,
     pub session_archive: bool,
     pub session_native_archive: bool,
     pub session_set_title: bool,
@@ -183,6 +184,7 @@ pub fn extract_negotiated_capabilities(
             auth_methods,
             options_probe: bool_or_obj(session.and_then(|s| s.get("options"))),
             session_fork: bool_or_obj(session.and_then(|s| s.get("fork"))),
+            session_delete: bool_or_obj(session.and_then(|s| s.get("delete"))),
             session_archive,
             session_native_archive,
             session_set_title: bool_or_obj(
@@ -228,6 +230,9 @@ pub fn extract_negotiated_capabilities(
         || meta
             .and_then(|m| read_lody_extension_meta(m, lody_meta_keys::FORK_AT_TURN, "forkAtTurn"))
             .is_some();
+    let session_delete = session_caps
+        .and_then(|s| s.get("delete"))
+        .is_some_and(|v| !v.is_null() && !matches!(v, Value::Bool(false)));
     let session_archive = lody_ext.archive_mode.is_some();
     let session_set_title = lody_ext.session_title;
     let session_load_legacy = caps
@@ -243,6 +248,7 @@ pub fn extract_negotiated_capabilities(
         auth_methods,
         options_probe: false,
         session_fork,
+        session_delete,
         session_archive,
         session_native_archive: false,
         session_set_title,
@@ -1004,5 +1010,44 @@ mod tests {
             select_session_open_plan(AcpProtocolVersion::V1, true, true, false, Some("  ")),
             SessionOpenPlan::New
         );
+    }
+
+    #[test]
+    fn extract_negotiated_capabilities_detects_session_delete_for_v1_and_v2() {
+        let v1_yes = extract_negotiated_capabilities(
+            AcpProtocolVersion::V1,
+            &json!({ "agentCapabilities": { "sessionCapabilities": { "delete": {} } } }),
+        );
+        assert!(v1_yes.session_delete);
+
+        let v1_no = extract_negotiated_capabilities(
+            AcpProtocolVersion::V1,
+            &json!({ "agentCapabilities": { "sessionCapabilities": { "fork": {} } } }),
+        );
+        assert!(!v1_no.session_delete);
+
+        let v1_false = extract_negotiated_capabilities(
+            AcpProtocolVersion::V1,
+            &json!({ "agentCapabilities": { "sessionCapabilities": { "delete": false } } }),
+        );
+        assert!(!v1_false.session_delete);
+
+        let v2_yes = extract_negotiated_capabilities(
+            AcpProtocolVersion::V2,
+            &json!({ "capabilities": { "session": { "delete": {} } } }),
+        );
+        assert!(v2_yes.session_delete);
+
+        let v2_null = extract_negotiated_capabilities(
+            AcpProtocolVersion::V2,
+            &json!({ "capabilities": { "session": { "delete": null } } }),
+        );
+        assert!(!v2_null.session_delete);
+
+        let v2_no = extract_negotiated_capabilities(
+            AcpProtocolVersion::V2,
+            &json!({ "capabilities": { "session": {} } }),
+        );
+        assert!(!v2_no.session_delete);
     }
 }
